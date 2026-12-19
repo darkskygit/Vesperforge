@@ -999,6 +999,7 @@ pub fn render_workbench_frame(
         app.fold.inspected_turn = app.turn_detail_target().map(|(turn, _)| turn);
         app.fold.waiting_job = matches!(draw_pulse, PulseState::WaitingJob { .. });
         app.fold.has_draft = !draft_text.trim().is_empty();
+        app.fold.deny_and_steer_focus = app.deny_and_steer_focus();
         // The approval split menu flips up from the card top while a card shows.
         app.fold.split_menu_deck_top = deck_top;
         app.locate_before_stream();

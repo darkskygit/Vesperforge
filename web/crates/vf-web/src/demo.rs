@@ -1133,7 +1133,7 @@ pub fn btw_search_fixture(name: &str) -> Option<BtwSearchFixture> {
 
 /// Every fixture scene by name. A name outside this list loads the active session.
 pub const DEMO_SCENES: &[&str] = &[
-    "active", "apply-conflict", "apply-preflight", "approval-device", "approval-plain", "approval-split",
+    "active", "apply-conflict", "apply-preflight", "approval-deny-and-steer", "approval-device", "approval-plain", "approval-split",
     "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "archive-running-session",
     "ask-card-focused", "ask-card-long-detail", "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered",
     "ask-row-skipped", "at-empty-query", "at-files", "at-folder-drill", "at-team-members",
@@ -1898,6 +1898,12 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
     if let Some(base_scene) = base_scene {
         let mut demo = load_demo(base_scene, mode);
         demo.state_name = name.to_owned();
+        return demo;
+    }
+    if name == "approval-deny-and-steer" {
+        let mut demo = load_demo("approval-plain", mode);
+        demo.state_name = name.to_owned();
+        demo.draft = Some(BranchDraft { text: "Run only the deck tests first".to_owned(), ..BranchDraft::default() });
         return demo;
     }
     if let Some(demo) = load_plan_and_ask_demo(name) {
@@ -4284,6 +4290,8 @@ fn render_deck_states_showcase(
             border_pulse: 0.0,
             queue_editing: false,
             queue_only: false,
+            run_send: None,
+            approval: crate::deck::DeckApproval::None,
             input_extra_h: 0.0,
         };
         let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms);
@@ -4440,7 +4448,7 @@ mod workbench_tests {
         let frame = app.render_frame(1440.0, 900.0, 1.0);
         let Some(deck) = frame.scene.hit_regions.iter().rev().find(|h| h.action == "deck:bg").map(|h| h.rect) else { panic!("deck") };
         let ctl = vf_gpui::layout::Rect::new(deck.x, deck.y + deck.h - 40.0, deck.w, 40.0);
-        crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(ctl), &["Qwen3.8-27B", "High", "Ask"], &["Steer", "queue"]);
 
     }
 

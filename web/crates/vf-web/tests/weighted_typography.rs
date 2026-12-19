@@ -951,7 +951,7 @@ fn apply_click_substate(
 }
 
 #[test]
-fn weighted_typography_all_305_scenes_ab_invariants() {
+fn weighted_typography_all_306_scenes_ab_invariants() {
     let start = Instant::now();
     let viewports = [
         (1440.0_f32, 900.0_f32, false),
@@ -1056,10 +1056,10 @@ fn weighted_typography_all_305_scenes_ab_invariants() {
         all
     });
 
-    assert_eq!(DEMO_SCENES.len() + CLICK_SUBSTATES.len(), 305);
+    assert_eq!(DEMO_SCENES.len() + CLICK_SUBSTATES.len(), 306);
     let elapsed = start.elapsed();
     eprintln!(
-        "weighted_typography: 305 scenes x 3 viewports x 2 measurers = 1830 frames in {:.3}s",
+        "weighted_typography: 306 scenes x 3 viewports x 2 measurers = 1836 frames in {:.3}s",
         elapsed.as_secs_f64()
     );
 

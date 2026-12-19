@@ -669,6 +669,8 @@ pub struct StreamFold {
     current: BTreeMap<(i64, usize), (String, String, u64)>,
     /// Whether the Deck draft is currently non-empty (controls `Deny and steer`).
     pub has_draft: bool,
+    /// The approval whose `Deny and steer` has the keyboard focus, as `call_node_id:fingerprint`.
+    pub deny_and_steer_focus: Option<String>,
     /// Expanded `N more lines` approval or step request previews, keyed by approval or step id.
     pub expanded_previews: BTreeSet<String>,
     /// Currently open approval split-button dropdown (`approval_id`).
@@ -758,6 +760,7 @@ impl Default for StreamFold {
             approval_card_bounds: BTreeMap::new(),
             current: BTreeMap::new(),
             has_draft: false,
+            deny_and_steer_focus: None,
             expanded_previews: BTreeSet::new(),
             split_menu_for: None,
             split_menu_deck_top: 0.0,
@@ -4019,7 +4022,12 @@ fn render_stream_card(
             let full_allow_w = allow_w + split_w;
             let deny = ButtonSpec::new(ButtonKind::Secondary.style(), "Deny");
             let deny_w = crate::tokens::pointer_size(deny.width(measurer), coarse);
-            let ds = fold.has_draft.then(|| ButtonSpec::new(ButtonKind::Secondary.style(), "Deny and steer"));
+            // A focused `Deny and steer` draws the focus ring and, with a keyboard, the `↵` that denies and steers.
+            let ds_focused = fold.deny_and_steer_focus.as_deref() == Some(approval_id.as_str());
+            let ds = fold.has_draft.then(|| {
+                let spec = ButtonSpec::new(ButtonKind::Secondary.style().focused(ds_focused), "Deny and steer");
+                if ds_focused && !keys.hide_shortcuts { spec.trailing(ButtonTrailing::Keycap("↵")) } else { spec }
+            });
             let ds_w = ds.as_ref().map_or(0.0, |btn| crate::tokens::pointer_size(btn.width(measurer), coarse));
             let btn_gap = 8.0;
             let row_step = if coarse { crate::tokens::TOUCH_TARGET + btn_gap } else { 36.0 };

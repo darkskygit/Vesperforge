@@ -1293,6 +1293,10 @@ impl VfWebApp {
         let rail_session = rail_fixture.as_ref().and_then(|fixture| fixture.session.as_ref());
         let uid = rail_session.map_or_else(|| crate::demo::session_uid(name), |session| &session.uid);
         let mut snapshot = demo.path_snapshot(uid);
+        // A kernel run parked on an approval keeps its turn key, which `Deny and steer` binds to.
+        if name == "approval-deny-and-steer" && let Some(run) = snapshot.run.as_mut() {
+            run.turn_key = Some("fixture".into());
+        }
         if let Some(session) = rail_session {
             snapshot.archived = session.archived;
             snapshot.workspace = Some(session.workspace_root.clone());
@@ -1417,6 +1421,9 @@ impl VfWebApp {
             let mut draft = self.demo.draft.clone().unwrap_or_default();
             if let Some(attachments) = self.demo.draft_attachments.clone() { draft.attachments = attachments; }
             self.composer.drafts.insert((sid.clone(), branch), draft);
+        }
+        if name == "approval-deny-and-steer" {
+            self.hold_enter_for_approval();
         }
         self.queue_tray = crate::tray_queue::QueueTrayState::default();
         self.queue_tray.expanded = self.demo.queue_expanded;
@@ -3086,7 +3093,9 @@ impl VfWebApp {
             return None;
         }
         let branch_id = self.state.active_branch_id()?.to_owned();
-        if !self.composer.can_send(&session_uid, &branch_id, offline) {
+        if !self.composer.can_send(&session_uid, &branch_id, offline)
+            || crate::bridge::draft_blocked_by_modality(&self.state, &self.composer.draft_for(&session_uid, &branch_id).attachments)
+        {
             return None;
         }
         let turn_key = match crate::composer::composer_route(&self.state, &branch_id) {
@@ -3097,6 +3106,12 @@ impl VfWebApp {
         let (_, overlay) = self.state.active_approval()?;
         let approval = overlay.pending_approval.clone()?;
         Some((session_uid, branch_id, run_id, turn_key, approval))
+    }
+
+    /// The bound approval whose `Deny and steer` has the focus, as `call_node_id:fingerprint`.
+    pub(crate) fn deny_and_steer_focus(&self) -> Option<String> {
+        let bound = self.deny_and_steer_binding.as_ref().filter(|_| self.composer.deny_and_steer_focused)?;
+        Some(format!("{}:{}", bound.approval.call_node_id, bound.approval.fingerprint))
     }
 
     fn sync_deny_and_steer_binding(&mut self) {

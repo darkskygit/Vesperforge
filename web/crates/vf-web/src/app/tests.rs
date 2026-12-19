@@ -4691,6 +4691,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Active",
         "Ready",
         "Send",
+        "Stop",
         "New",
         "Open the session tree",
         "Fork a new branch at the active head",
@@ -9414,7 +9415,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
     let f_hdr = app_hdr.render_frame(390.0, 844.0, 1.0);
     let title_parts: Vec<&str> = f_hdr.scene.commands.iter().filter_map(|c| match c {
         vf_gpui::scene::DrawCommand::Text { text, mono: false, weight: 500, .. }
-            if text != "Allow once" && text != "Send" && text != "Run tool" => Some(text.as_str()),
+            if text != "Allow once" && text != "Send" && text != "Stop" && text != "Run tool" => Some(text.as_str()),
         _ => None,
     }).collect();
     assert!(!title_parts.iter().any(|t| t.contains('\u{2026}')), "header title must not use ellipsis: {title_parts:?}");
@@ -9586,7 +9587,7 @@ fn a_branch_summary_run_counts_from_its_start_and_enter_only_queues() {
 
     app.composer.set_draft_text("sum", "main", "ask, reworded".to_owned());
     let texts = frame_texts(&mut app, 1440.0);
-    assert!(texts.iter().any(|t| t == "Summarizing") && texts.iter().any(|t| t == "queue"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Summarizing") && texts.iter().any(|t| t == "Queue"), "{texts:?}");
     assert!(!texts.iter().any(|t| t == "steer" || t == "Prefilling"), "{texts:?}");
     assert_eq!(app.submit_composer("sum", "main"), None, "Enter sends nothing to the summary run");
     let draft = app.composer.draft_for("sum", "main");
@@ -10888,7 +10889,7 @@ fn the_pulse_previews_only_shell_commands_and_allows_only_plain_bash_calls_of_th
 }
 
 #[test]
-fn a_pause_card_out_of_view_keeps_send_placeholder_and_escape_as_in_view() {
+fn a_pause_card_out_of_view_keeps_the_primary_key_placeholder_and_escape_as_in_view() {
     let deck = |app: &mut VfWebApp| {
         let frame = settle_frames(app, 1440.0, 900.0);
         let vm = crate::deck_vm::build_deck_vm(app, pulse_of(app), String::new(), false, false, false);
@@ -10907,7 +10908,7 @@ fn a_pause_card_out_of_view_keeps_send_placeholder_and_escape_as_in_view() {
     assert_eq!(in_pulse, crate::pulse::PulseState::Idle);
     assert!(matches!(out_pulse, crate::pulse::PulseState::ApprovalOutOfView { .. }));
     assert!(!in_running && !out_running, "a parked run is not working");
-    assert!(!in_stop && !out_stop, "the primary key stays Send: in={in_stop} out={out_stop}");
+    assert!(in_stop && out_stop, "a pending approval keeps Stop: in={in_stop} out={out_stop}");
     assert_eq!(in_placeholder, out_placeholder);
     assert_eq!(in_escape, out_escape);
 
@@ -10950,4 +10951,145 @@ fn jump_to_an_approval_at_the_end_lands_in_one_frame_and_follows_new_output() {
     assert!(total(&app) > before + 300.0, "the new reply makes the stream longer");
     assert!((app.transcript_scroll.scroll_y - (total(&app) - app.last_transcript_viewport_h)).abs() <= 1.0,
         "the view follows the new end: {} of {}", app.transcript_scroll.scroll_y, total(&app));
+}
+
+/// The deck texts and the stop and send keys of one frame.
+fn deck_keys(app: &mut VfWebApp, w: f32, h: f32) -> (Vec<String>, Option<vf_gpui::layout::Rect>, Option<vf_gpui::layout::Rect>) {
+    let frame = settle_frames(app, w, h);
+    let texts = frame.scene.commands.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect();
+    let key = |action: &str| frame.scene.hit_regions.iter().find(|r| r.action == action).map(|r| r.rect);
+    (texts, key("composer:stop"), key("composer:send"))
+}
+
+#[test]
+fn a_solo_running_draft_makes_steer_or_queue_primary_and_its_click_hands_the_draft_to_the_run() {
+    let nodes = json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "answer", "created_ms": 2}
+    ]);
+    for (w, h) in [(1440.0, 900.0), (800.0, 900.0), (390.0, 844.0)] {
+        let mut app = summary_session(2, nodes.clone(), json!({"id": 5, "epoch": 1, "status": "running", "turn_key": "t-5"}), json!([]));
+        let (texts, stop, send) = deck_keys(&mut app, w, h);
+        assert!(stop.is_some() && send.is_none() && texts.iter().any(|t| t == "Stop"), "{w}: an empty draft keeps Stop");
+
+        app.composer.set_draft_text("sum", "main", "keep the timeout".to_owned());
+        let (texts, stop, send) = deck_keys(&mut app, w, h);
+        let (Some(stop), Some(send)) = (stop, send) else { panic!("{w}: stop icon and Steer key: {texts:?}") };
+        assert!(stop.right() <= send.x && stop.w < send.w, "{w}: the stop icon sits left of Steer: {stop:?} {send:?}");
+        assert!(texts.iter().any(|t| t == "Steer") && !texts.iter().any(|t| t == "Stop" || t == "steer"), "{w}: {texts:?}");
+
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:send", "", &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::Submit { submit: SubmitKind::Steer, turn_key, text, .. }]
+            if turn_key == "t-5" && text == "keep the timeout"), "{w}: {intents:?}");
+        let (texts, stop, send) = deck_keys(&mut app, w, h);
+        assert!(stop.is_some() && send.is_none() && texts.iter().any(|t| t == "Stop"), "{w}: the sent draft restores Stop");
+    }
+
+    let summary = json!({"id": 5, "epoch": 1, "status": "running", "turn_key": "branch_summary", "started_ms": 999_900});
+    let mut app = summary_session(2, nodes, summary, json!([]));
+    app.composer.set_draft_text("sum", "main", "ask, reworded".to_owned());
+    let (texts, stop, send) = deck_keys(&mut app, 1440.0, 900.0);
+    assert!(stop.is_some() && send.is_some() && texts.iter().any(|t| t == "Queue"), "{texts:?}");
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:send", "", &mut intents);
+    assert!(intents.is_empty(), "Queue sends nothing to the summary run: {intents:?}");
+    assert_eq!(app.composer.draft_for("sum", "main").queued.len(), 1);
+}
+
+#[test]
+fn enter_on_a_draft_during_an_approval_focuses_deny_and_steer_and_only_the_second_enter_denies_and_steers() {
+    let mut app = approval_between_long_turns("cargo test --workspace");
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.transcript_scroll.follow_tail = false;
+    app.transcript_scroll.scroll_y = 0.0;
+    app.composer.focused = true;
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "try the other flag".to_owned() });
+    let (texts, stop, send) = deck_keys(&mut app, 1440.0, 900.0);
+    assert!(!approval_in_view(&app, 900.0), "the card starts below the viewport");
+    assert!(stop.is_some() && send.is_none(), "a pending approval keeps Stop: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Stop") && !texts.iter().any(|t| t == "Steer" || t == "Send"), "{texts:?}");
+
+    let enter = |app: &mut VfWebApp| app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".into(), shift: false, key_code: 13, is_composing: false, modified: false, inner: false,
+    });
+    app.now_ms += 600;
+    let first = enter(&mut app);
+    assert!(first.is_empty(), "the first Enter sends nothing: {first:?}");
+    assert!(app.composer.deny_and_steer_focused);
+    let draft = app.composer.draft_for("sum", "main");
+    assert!(draft.text == "try the other flag" && draft.sent_steers.is_empty() && draft.queued.is_empty());
+    let (texts, stop, send) = deck_keys(&mut app, 1440.0, 900.0);
+    assert!(approval_in_view(&app, 900.0), "the first Enter brings the card into view");
+    assert!(stop.is_some() && send.is_none() && texts.iter().any(|t| t == "deny and steer"), "{texts:?}");
+    assert_eq!(app.fold.deny_and_steer_focus.as_deref(), Some("21:fp21"), "the card draws the focus at once");
+    let &(top, bottom) = app.fold.approval_card_bounds.get(&21).expect("card");
+    let visible = app.last_transcript_viewport_h - (app.stream_bottom_pad - 48.0);
+    assert!(top - app.transcript_scroll.scroll_y >= 16.0 && app.transcript_scroll.scroll_y + visible - bottom >= 16.0,
+        "the card keeps 16 px from the top and the Deck: {top} {bottom} at {}", app.transcript_scroll.scroll_y);
+    let frame = app.last_frame.clone().expect("frame");
+    let ds = frame.hit_regions.iter().find(|r| r.action == "approval:deny_and_steer").map(|r| r.rect).expect("Deny and steer");
+    assert!(frame.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Text { text, x, y, .. }
+        if text == "\u{21b5}" && ds.contains(*x + 1.0, *y + 1.0))), "the focused key shows its keycap");
+
+    // Editing the draft or Escape drops the focus, so the next Enter only focuses again.
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "try the other flag twice".to_owned() });
+    assert!(!app.composer.deny_and_steer_focused);
+    let (texts, _, _) = deck_keys(&mut app, 1440.0, 900.0);
+    assert!(app.fold.deny_and_steer_focus.is_none() && !texts.iter().any(|t| t == "deny and steer"), "{texts:?}");
+    assert!(enter(&mut app).is_empty() && app.composer.deny_and_steer_focused);
+    app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Escape".into(), shift: false, key_code: 27, is_composing: false, modified: false, inner: false,
+    });
+    assert!(!app.composer.deny_and_steer_focused);
+    assert!(enter(&mut app).is_empty() && app.composer.deny_and_steer_focused);
+
+    let second = enter(&mut app);
+    let approval = ApprovalId { call_node_id: 21, fingerprint: "fp21".to_owned() };
+    assert!(matches!(second.as_slice(), [ClientIntent::ResolveApproval { decision: ApprovalDecision::Deny, approval: a, .. }]
+        if *a == approval), "the second Enter denies first: {second:?}");
+    let mut intents = Vec::new();
+    app.handle_approval_resolved(approval, ApprovalDecision::Deny, true, None, &mut intents);
+    assert!(matches!(intents.as_slice(), [ClientIntent::Submit { submit: SubmitKind::Steer, turn_key, text, .. }]
+        if turn_key == "t-5" && text == "try the other flag twice"), "then steers: {intents:?}");
+}
+
+#[test]
+fn a_click_on_deny_and_steer_denies_then_steers_once_it_is_armed() {
+    let mut app = approval_between_long_turns("cargo test");
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "use the other flag".to_owned() });
+    let mut intents = Vec::new();
+    app.handle_hit_action("approval:deny_and_steer", "21:fp21", &mut intents);
+    assert!(intents.is_empty(), "the key re-arms for 500 ms: {intents:?}");
+    app.now_ms += 500;
+    app.handle_hit_action("approval:deny_and_steer", "21:stale", &mut intents);
+    assert!(intents.is_empty(), "a stale card does nothing: {intents:?}");
+    app.handle_hit_action("approval:deny_and_steer", "21:fp21", &mut intents);
+    let approval = ApprovalId { call_node_id: 21, fingerprint: "fp21".to_owned() };
+    assert!(matches!(intents.as_slice(), [ClientIntent::ResolveApproval { decision: ApprovalDecision::Deny, approval: a }] if *a == approval),
+        "the click denies first: {intents:?}");
+    let mut intents = Vec::new();
+    app.handle_approval_resolved(approval, ApprovalDecision::Deny, true, None, &mut intents);
+    assert!(matches!(intents.as_slice(), [ClientIntent::Submit { submit: SubmitKind::Steer, turn_key, text, .. }]
+        if turn_key == "t-5" && text == "use the other flag"), "then steers: {intents:?}");
+}
+
+#[test]
+fn btw_during_an_approval_asks_aside_and_leaves_deny_and_steer_alone() {
+    let mut app = approval_between_long_turns("cargo test");
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.composer.focused = true;
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "/btw why".to_owned() });
+    app.now_ms += 600;
+    let intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".into(), shift: false, key_code: 13, is_composing: false, modified: false, inner: false,
+    });
+    let all: Vec<&ClientIntent> = intents.iter().chain(app.frame_intents.iter()).collect();
+    assert!(all.iter().any(|i| matches!(i, ClientIntent::AskBtw { question, .. } if question == "why")), "{all:?}");
+    assert!(!app.composer.deny_and_steer_focused);
+    assert!(!all.iter().any(|i| matches!(i, ClientIntent::ResolveApproval { .. } | ClientIntent::Submit { .. })), "{all:?}");
 }

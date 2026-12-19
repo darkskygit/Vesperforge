@@ -321,14 +321,17 @@ impl VfWebApp {
                 .split_once(':')
                 .and_then(|(call_id, _)| call_id.parse::<i64>().ok())
                 .and_then(|call_id| self.fold.approval_card_bounds.get(&call_id));
-            if let Some(&(top, _)) = card {
+            if let Some(&(top, bottom)) = card {
                 // Lands on the clamped offset in one frame. At the end of the stream it follows
-                // the tail again, so output after the decision stays in view.
+                // the tail again, so output after the decision stays in view. The card keeps at
+                // least 16 px from the top and from the Deck when it fits between them.
                 self.scroll_motion = None;
                 let total_h: f32 = self.last_transcript_metrics.iter().map(|item| item.height.max(0.0)).sum();
                 let max_scroll = (total_h - self.last_transcript_viewport_h.max(0.0)).max(0.0);
+                let visible = self.last_transcript_viewport_h - (self.stream_bottom_pad - 48.0).max(0.0);
+                let lowest = (bottom + 16.0 - visible).min(top - 16.0);
                 let scroll = &mut self.transcript_scroll;
-                scroll.scroll_y = (top - 48.0).clamp(0.0, max_scroll);
+                scroll.scroll_y = (top - 48.0).max(lowest).clamp(0.0, max_scroll);
                 scroll.follow_tail = total_h > 0.0 && max_scroll - scroll.scroll_y <= 1.0;
                 if scroll.follow_tail {
                     scroll.anchor_id = None;
@@ -889,9 +892,6 @@ impl VfWebApp {
                 } else if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id) {
                     intents.push(intent);
                 }
-            }
-            "composer:deny_and_steer" => {
-                self.trigger_deny_and_steer(intents);
             }
             "composer:cancel_fork_edit" => {
                 self.composer.cancel_fork_edit(&session_uid, &branch_id);
@@ -1947,10 +1947,11 @@ impl VfWebApp {
             }
             "approval:deny_and_steer" => {
                 self.sync_deny_and_steer_binding();
-                if self.deny_and_steer_binding.is_some() {
-                    self.composer.deny_and_steer_focused = true;
-                    self.composer.focused = true;
-                    intents.push(ClientIntent::FocusComposer);
+                let bound = self.deny_and_steer_binding.as_ref().is_some_and(|b| {
+                    payload.is_empty() || payload == format!("{}:{}", b.approval.call_node_id, b.approval.fingerprint)
+                });
+                if bound {
+                    self.trigger_deny_and_steer(intents);
                 }
             }
             "diff:revert_file" => {

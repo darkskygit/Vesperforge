@@ -83,6 +83,13 @@ pub(crate) fn build_deck_vm(
     };
 
     let show_model_controls = !app.state.model_catalog_unavailable();
+    let approval = if is_team || team_launchpad || app.state.active_approval().is_none() {
+        crate::deck::DeckApproval::None
+    } else if app.composer.deny_and_steer_focused {
+        crate::deck::DeckApproval::DenyAndSteer
+    } else {
+        crate::deck::DeckApproval::Waiting
+    };
 
     use crate::deck::SendState;
     let send = if is_team || team_launchpad {
@@ -154,6 +161,8 @@ pub(crate) fn build_deck_vm(
             .editing_queue_id
             .is_some(),
         queue_only: app.state.active_branch_id().is_some_and(|b| app.state.run_is_summary(b)),
+        run_send: run_send(app, running && !is_team && !team_launchpad && approval == crate::deck::DeckApproval::None),
+        approval,
         input_extra_h: 0.0,
         model_menu: (app.composer.model_menu_open && !is_team && show_model_controls).then(|| {
             let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
@@ -162,6 +171,25 @@ pub(crate) fn build_deck_vm(
         send,
         focused: app.composer.focused && !app.has_modal_overlay() && app.fold.pause_focus.is_none(),
         drop_target: app.composer.drop_target_active,
+    }
+}
+
+/// The primary key label for a draft the working run can take. `None` keeps `Stop`.
+fn run_send(app: &VfWebApp, solo_running: bool) -> Option<&'static str> {
+    use crate::composer::ComposerRoute;
+    let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
+        return None;
+    };
+    if !solo_running {
+        return None;
+    }
+    if app.composer.draft_for(&session.uid, branch).editing_queue_id.is_some() {
+        return Some("Save");
+    }
+    match crate::composer::composer_route(&app.state, branch) {
+        ComposerRoute::Steer { .. } => Some("Steer"),
+        ComposerRoute::Queue => Some("Queue"),
+        ComposerRoute::Prompt | ComposerRoute::Reply { .. } | ComposerRoute::Inspect { .. } | ComposerRoute::StopOnly => None,
     }
 }
 

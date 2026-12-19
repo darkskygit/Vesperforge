@@ -320,6 +320,9 @@ impl VfWebApp {
                     self.frame_intents.extend(intents);
                     return None;
                 }
+                if self.hold_enter_for_approval() {
+                    return None;
+                }
                 self.set_permission_mode_optimistic(
                     crate::state::PermissionMode::Plan,
                     &mut intents,
@@ -337,6 +340,9 @@ impl VfWebApp {
                 let action = command.action.clone();
                 return self.expand_project_slash(&action, session_uid, branch_id);
             }
+        }
+        if self.hold_enter_for_approval() {
+            return None;
         }
         self.submit_composer(session_uid, branch_id)
     }
@@ -802,6 +808,26 @@ impl VfWebApp {
         self.composer
             .begin_pending_send(session_uid, branch_id, target, draft);
         Some(intent)
+    }
+
+    /// A message sent while an approval waits goes nowhere. The send moves the focus to
+    /// `Deny and steer` and brings the card into view, so only a second `↵` denies the call and
+    /// then steers. Returns whether it held the send.
+    pub(super) fn hold_enter_for_approval(&mut self) -> bool {
+        if self.state.active_approval().is_none() {
+            return false;
+        }
+        self.sync_deny_and_steer_binding();
+        if let Some(approval) = self.deny_and_steer_binding.as_ref().map(|b| b.approval.clone()) {
+            self.composer.deny_and_steer_focused = true;
+            if self.state.approval_out_of_view.is_some() {
+                let payload = format!("{}:{}", approval.call_node_id, approval.fingerprint);
+                let mut intents = Vec::new();
+                self.handle_hit_action("pulse:jump_approval", &payload, &mut intents);
+                self.frame_intents.extend(intents);
+            }
+        }
+        true
     }
 
     pub(super) fn stop_active_run(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {

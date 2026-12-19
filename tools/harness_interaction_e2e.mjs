@@ -1591,14 +1591,17 @@ async function main() {
     check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
       "a live run is one 28 px row with the running command, and the last remark stays below it");
     await shot("running");
-    // While the run works: typing shows `↵ steer` and `⌥↵ queue`, and `⌥↵` puts the draft in the tray.
+    // While the run works: typing turns the primary key into `Steer ↵` with a stop icon and `⌥↵ queue`
+    // beside it, and `⌥↵` puts the draft in the tray.
     await evaluate('document.getElementById("vf-composer").focus()');
     await cdp.send("Input.insertText", { text: "QUEUED 跑完再说" });
     await until("draft synced", () => evaluate(`document.getElementById("vf-composer").value === "QUEUED 跑完再说"`));
-    await until("steer hint", async () => (await texts()).includes("steer"), 3000).catch(() => null);
+    await until("steer key", async () => (await texts()).includes("Steer"), 3000).catch(() => null);
     const hintTexts = await texts();
-    check(hintTexts.includes("steer") && hintTexts.includes("queue") && !hintTexts.some(t => t === "⌥↵ steer"),
-      "a running deck with a draft shows ↵ steer and ⌥↵ queue");
+    const steerHits = await hits();
+    check(hintTexts.includes("Steer") && hintTexts.includes("queue") && !hintTexts.includes("Stop")
+      && steerHits.some(h => h.action === "composer:stop") && steerHits.some(h => h.action === "composer:send"),
+      "a running deck with a draft shows a stop icon, Steer ↵ and ⌥↵ queue");
     const optionEnter = async () => {
       await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", modifiers: 1, windowsVirtualKeyCode: 13 });
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", modifiers: 1, windowsVirtualKeyCode: 13 });
@@ -1834,7 +1837,7 @@ async function main() {
     check(await hasText("TEXT_ONE"), "the remark before the held call stays readable above the approval card");
     await shot("permission-ask-approval");
     // A short stage puts the held card below the view once the stream scrolls to its top. The bar
-    // then points at the card, keeps `Send` and jumps back to it.
+    // then points at the card, keeps `Stop` and jumps back to it.
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 480, deviceScaleFactor: 2, mobile: false });
     await until("short stage", () => evaluate("innerHeight === 480"), 3000);
     await waitFrames(2);
@@ -1852,8 +1855,8 @@ async function main() {
       `the bar names the wait and previews the held command (${JSON.stringify(barTexts)})`);
     check(hidden.some(h => h.action === "approval:allow_once" && jumpBar && inBand(h, jumpBar)),
       "a short bash command that fits shows Allow once in the bar");
-    check(!hidden.some(h => h.action === "composer:stop") && hidden.some(h => h.action === "composer:send" || h.action === "composer:send_empty"),
-      "an approval out of view keeps Send in the deck");
+    check(hidden.some(h => h.action === "composer:stop") && !hidden.some(h => h.action.startsWith("composer:send")),
+      "an approval out of view keeps Stop in the deck");
     await shot("permission-ask-approval-out-of-view");
     await click("pulse:jump_approval");
     const back = await until("approval card back in view", async () => {

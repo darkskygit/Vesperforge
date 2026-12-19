@@ -159,7 +159,7 @@ mod scenes {
             ("ctx-popover-full", &["⌘K", "+39", "−1"], false),
             ("danger", &["Full access", "Stop"], true),
             ("topbar-narrow-full-access", &["Full access"], true),
-            ("deck-running-typing", &["Stop"], true),
+            ("deck-running-typing", &["Steer"], true),
             ("changes-apply-header", &["Apply"], true),
             ("changes-apply-header", &["Changes"], false),
             ("apply-preflight", &["Apply", "Cancel"], true),

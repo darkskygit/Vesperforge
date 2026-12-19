@@ -62,7 +62,7 @@ pub enum PulseState {
 
 impl PulseState {
     /// Whether the bar shows a run at work. A pause card out of view names what a parked run waits
-    /// for, so the Deck keeps `Send` as it does while the card is in view.
+    /// for, which is not work in progress.
     pub fn shows_work(&self) -> bool {
         !matches!(self, Self::Idle | Self::QuestionOutOfView { .. } | Self::ApprovalOutOfView { .. })
     }

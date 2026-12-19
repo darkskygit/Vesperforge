@@ -67,6 +67,11 @@ pub struct DeckViewModel {
     pub queue_editing: bool,
     /// The run cannot be steered, so `↵` queues the draft.
     pub queue_only: bool,
+    /// Label of the primary key while a solo run works and can take the draft: `Steer`, `Queue` or
+    /// `Save`. `None` keeps `Stop` as the primary key.
+    pub run_send: Option<&'static str>,
+    /// A pending approval on a solo deck, and what `↵` does with it.
+    pub approval: DeckApproval,
     /// Height the text area grows by for a draft that wraps to more lines.
     pub input_extra_h: f32,
 }
@@ -91,6 +96,17 @@ pub(crate) fn context_ruler(scene: &mut SceneBuilder, pal: &Palette2026, rect: R
         scene.fill_rect(Rect::new(rect.x, rect.y, fill, rect.h), color, radius);
     }
     crate::ui::input::track_marker(scene, pal, rect, rect.x + rect.w * handoff.clamp(0.1, 0.95), true);
+}
+
+/// A pending approval on a solo deck. The primary key stays `Stop` so the draft never steers past it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeckApproval {
+    #[default]
+    None,
+    /// The first `↵` with a draft moves the focus to `Deny and steer` and sends nothing.
+    Waiting,
+    /// `Deny and steer` has the focus: the next `↵` denies the call and then steers.
+    DenyAndSteer,
 }
 
 /// What the send key can do now.
@@ -310,7 +326,7 @@ pub(crate) fn render_command_deck_with_pointer(
         } else {
             !vm.team_launchpad && vm.show_model_controls && !(compact && vm.is_launchpad && vm.workspace_git)
         };
-    let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
+    let send_lbl = vm.run_send.unwrap_or(if vm.queue_editing { "Save" } else { "Send" });
     let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
     let uploading = vm.send == SendState::Uploading;
     let armed = vm.send == SendState::Ready;
@@ -332,8 +348,37 @@ pub(crate) fn render_command_deck_with_pointer(
             spec
         }
     };
-    let stopping = vm.running && (!vm.is_team || vm.input_text.trim().is_empty());
-    let team_stop = if vm.is_team && vm.running && !stopping { button_h + 6.0 } else { 0.0 };
+    // A draft the run can take makes its key primary and moves stop to an icon on its left. A
+    // pending approval keeps `Stop`, so `↵` never steers past the card.
+    let model_leading = match vm.model_residency {
+        Some(ModelResidency::Hot { .. }) => Some(ButtonLeading::Dot(pal.green)),
+        Some(ModelResidency::Loading { .. }) => Some(ButtonLeading::HalfDot(pal.activity)),
+        Some(ModelResidency::Cold) => Some(ButtonLeading::HollowDot(pal.fg3)),
+        None => None,
+    };
+    let model_base = ButtonSpec::new(ghost, "").ink(pal.fg1).trailing(ButtonTrailing::Chevron);
+    let model_base = match model_leading {
+        Some(leading) => model_base.leading(leading),
+        None => model_base,
+    };
+    // A coarse pointer keeps at least 8 px between the stop icon and the key.
+    let stop_gap = if coarse { 8.0 } else { 6.0 };
+    // The key and the stop icon fit beside the tight model button with 48 px of its name and the
+    // collapsed permission button. A narrower row keeps `Stop`.
+    let steer_room = || {
+        let tight = |spec: ButtonSpec<'_>| ButtonSpec { style: spec.style.compact(), ..spec }.width(measurer);
+        let key = ButtonSpec::new(ButtonKind::Primary.style(), vm.run_send.unwrap_or_default()).width(measurer);
+        !vm.show_model_controls
+            || lx + tight(model_base) + LABEL_GAP + 48.0 + control_space(true) + tight(perm_base) + 8.0 + button_h + stop_gap + key + 6.0
+                <= ctl.right()
+    };
+    let draft = !vm.input_text.trim().is_empty();
+    let stopping = if vm.is_team {
+        vm.running && !draft
+    } else {
+        vm.approval != DeckApproval::None || vm.running && !(draft && vm.run_send.is_some() && steer_room())
+    };
+    let side_stop = if vm.running && !stopping { button_h + stop_gap } else { 0.0 };
     if let Some(rcpt) = &vm.recipient_label {
         let non_lead = !vm.reply_bound && rcpt != "@Lead";
         let label_ink = if non_lead { pal.accent_ink } else { pal.fg1 };
@@ -355,7 +400,7 @@ pub(crate) fn render_command_deck_with_pointer(
         let overhead = base.width(measurer) + LABEL_GAP;
         // The recipient leaves room for the permission selector and the primary button.
         let keep_perm_w = if compact { perm_base.width(measurer) } else { perm_spec.width(measurer) };
-        let min_right = 6.0 + primary_spec(stopping, false).width(measurer) + team_stop + 8.0;
+        let min_right = 6.0 + primary_spec(stopping, false).width(measurer) + side_stop + 8.0;
         let max_w = (ctl.right() - min_right - lx - 4.0 - keep_perm_w)
             .min(if compact { 146.0 } else { 248.0 }).max(overhead);
         let label = truncate_end(measurer, rcpt, ui_tm.size, false, FontWeight::Medium, max_w - overhead);
@@ -378,21 +423,10 @@ pub(crate) fn render_command_deck_with_pointer(
     let show_workspace = vm.is_launchpad && !vm.team_launchpad && vm.workspace_git;
     let mut tight_row = false;
     if !vm.is_team && vm.show_model_controls {
-        let primary_width = |show_keycap| primary_spec(vm.running, show_keycap).width(measurer);
+        let primary_width = |show_keycap| primary_spec(stopping, show_keycap).width(measurer) + side_stop;
         let ws_w_est = if show_workspace { ws_spec.width(measurer) + 4.0 } else { 0.0 };
         let eff_text = vm.model_effort.as_deref().unwrap_or("");
         let full_nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false, FontWeight::Regular);
-        let model_leading = match vm.model_residency {
-            Some(ModelResidency::Hot { .. }) => Some(ButtonLeading::Dot(pal.green)),
-            Some(ModelResidency::Loading { .. }) => Some(ButtonLeading::HalfDot(pal.activity)),
-            Some(ModelResidency::Cold) => Some(ButtonLeading::HollowDot(pal.fg3)),
-            None => None,
-        };
-        let model_base = ButtonSpec::new(ghost, "").ink(pal.fg1).trailing(ButtonTrailing::Chevron);
-        let model_base = match model_leading {
-            Some(leading) => model_base.leading(leading),
-            None => model_base,
-        };
         // Lays out the model button, the permission button and the ruler with regular or tight padding.
         let fit = |tight: bool| {
             let style_of = |style: ButtonStyle| if tight { style.compact() } else { style };
@@ -482,7 +516,7 @@ pub(crate) fn render_command_deck_with_pointer(
         let fits = |perm: &ButtonSpec<'_>, keycap: bool, ruler: bool| {
             let ruler_w = if ruler { RULER_W + control_space(tight_row) } else { 0.0 };
             lx + perm.width(measurer) + control_space(tight_row) + ws_w + ruler_w
-                <= ctl.right() - 6.0 - primary_spec(stopping, keycap).width(measurer) - team_stop - 8.0
+                <= ctl.right() - 6.0 - primary_spec(stopping, keycap).width(measurer) - side_stop - 8.0
         };
         if compact {
             if !fits(&perm_spec, show_keycap, show_context_ruler) {
@@ -536,51 +570,50 @@ pub(crate) fn render_command_deck_with_pointer(
         }
     }
 
-    // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
+    // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵`, `Steer ↵` or `Queue ↵` (accent)
     let rx = ctl.right() - 6.0;
     let primary = primary_spec(stopping, show_keycap);
     let sr_w = primary.width(measurer);
     let sr = Rect::new(rx - sr_w, button_y, sr_w, button_h);
+    let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
+    // Key hints left of the stop keys. `⌥↵` holds a draft until the run ends. While a queued item is
+    // open, `esc` drops the edit. Once `Deny and steer` has the focus, `↵` denies and steers.
+    let hints: &[(String, &str)] = &if vm.approval == DeckApproval::DenyAndSteer {
+        vec![("↵".to_owned(), "deny and steer")]
+    } else if stopping || vm.is_team {
+        Vec::new()
+    } else if vm.queue_editing {
+        vec![("esc".to_owned(), "cancel")]
+    } else if vm.run_send == Some("Steer") {
+        vec![(vm.keys.chord("Alt+Enter"), "queue")]
+    } else {
+        Vec::new()
+    };
+    let hints_w = hints.iter()
+        .map(|(keys, word)| keycap_width(measurer, keys) + 6.0 + measurer.measure_width(word, ui_tm.size, false, FontWeight::Regular))
+        .sum::<f32>() + 12.0 * hints.len().saturating_sub(1) as f32;
+    let hints_right = sr.x - side_stop - 10.0;
+    if show_keycap && !hints.is_empty() && hints_right - hints_w >= left_end + 8.0 {
+        let mut hx = hints_right;
+        for (keys, word) in hints {
+            let kbd_w = keycap_width(measurer, keys);
+            let word_w = measurer.measure_width(word, ui_tm.size, false, FontWeight::Regular);
+            hx -= word_w;
+            label_in(scene, Rect::new(hx, button_y, word_w, button_h), *word, pal.fg3, ui_tm,
+                FontWeight::Regular, TextAlign::Left);
+            hx -= 6.0 + kbd_w;
+            crate::ui::keycap(scene, pal, Rect::new(hx, cy - KEYCAP_H * 0.5, kbd_w, KEYCAP_H), keys,
+                crate::ui::KeycapStyle::Default);
+            hx -= 12.0;
+        }
+    }
     if stopping {
-        let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
         primary.render(scene, pal, measurer, sr, Some(control_hit(stop_action, sr)));
 
-        // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
-        // item is open, `↵` saves it back and `esc` drops the edit.
-        let mut hints = if vm.queue_editing {
-            vec![("esc".to_owned(), "cancel"), ("↵".to_owned(), "save")]
-        } else if vm.queue_only {
-            vec![("↵".to_owned(), "queue")]
-        } else {
-            vec![(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
-        };
-        let hints_w = |hints: &[(String, &str)]| hints.iter()
-            .map(|(keys, word)| keycap_width(measurer, keys) + 6.0 + measurer.measure_width(word, ui_tm.size, false, FontWeight::Regular))
-            .sum::<f32>() + 12.0 * hints.len().saturating_sub(1) as f32;
-        let clears = |hints: &[(String, &str)]| sr.x - 10.0 - hints_w(hints) >= left_end + 8.0;
-        // A short row keeps `↵ steer` alone before it drops the hints.
-        if !clears(&hints) && !vm.queue_editing && !vm.queue_only {
-            hints.remove(0);
-        }
-        if show_keycap && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) && clears(&hints) {
-            let mut hx = sr.x - 10.0;
-            for (keys, word) in &hints {
-                let kbd_w = keycap_width(measurer, keys);
-                let word_w = measurer.measure_width(word, ui_tm.size, false, FontWeight::Regular);
-                hx -= word_w;
-                label_in(scene, Rect::new(hx, button_y, word_w, button_h), *word, pal.fg3, ui_tm,
-                    FontWeight::Regular, TextAlign::Left);
-                hx -= 6.0 + kbd_w;
-                crate::ui::keycap(scene, pal, Rect::new(hx, cy - KEYCAP_H * 0.5, kbd_w, KEYCAP_H), keys,
-                    crate::ui::KeycapStyle::Default);
-                hx -= 12.0;
-            }
-        }
     } else {
-        if vm.is_team && vm.running {
-            let stop = Rect::new(sr.x - button_h - 6.0, button_y, button_h, button_h);
-            icon_button(scene, pal, stop, ghost, IconId::Stop,
-                control_hit("team:stop_all", stop), ("Stop all", None));
+        if vm.running {
+            let stop = Rect::new(sr.x - button_h - stop_gap, button_y, button_h, button_h);
+            icon_button(scene, pal, stop, ghost, IconId::Stop, control_hit(stop_action, stop), (stop_lbl, (!vm.is_team).then_some("esc")));
         }
         primary.render(scene, pal, measurer, sr, armed.then(|| control_hit("composer:send", sr)));
         match &vm.send {
@@ -733,6 +766,8 @@ mod tests {
             border_pulse: 0.0,
             queue_editing: false,
             queue_only: false,
+            run_send: None,
+            approval: crate::deck::DeckApproval::None,
             input_extra_h: 0.0,
         };
         let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
@@ -831,6 +866,8 @@ mod tests {
             border_pulse: 0.0,
             queue_editing,
             queue_only,
+            run_send: running.then_some(if queue_editing { "Save" } else if queue_only { "Queue" } else { "Steer" }),
+            approval: crate::deck::DeckApproval::None,
             input_extra_h: 0.0,
         };
         tweak(&mut vm);
@@ -843,9 +880,10 @@ mod tests {
     fn deck_buttons_center_their_parts_and_keep_even_keycaps() {
         let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
         let measure = FixedMeasurer;
-        for running in [false, true] {
-            let (frame, _) = render_test_deck_at("keep the timeout", running, false, false, false, false, stage, "Qwen3.8-27B", 2.0, "Ask", &|_| {});
-            let primary = if running { "composer:stop" } else { "composer:send" };
+        for (running, input) in [(false, "keep the timeout"), (true, ""), (true, "keep the timeout")] {
+            let (frame, _) = render_test_deck_at(input, running, false, false, false, false, stage, "Qwen3.8-27B", 2.0, "Ask", &|_| {});
+            let stopping = running && input.is_empty();
+            let primary = if stopping { "composer:stop" } else { "composer:send" };
             for action in [primary, "composer:model_menu", "composer:perm_menu"] {
                 let hit = frame.hit_regions.iter().find(|h| h.action == action).unwrap_or_else(|| panic!("{action}"));
                 let face = hit.rect.snap(2.0);
@@ -873,7 +911,7 @@ mod tests {
                     assert!((part.2 - face.center_y()).abs() <= 0.25, "{action} part off center {part:?} {face:?}");
                 }
             }
-            let cap = if running { "esc" } else { "↵" };
+            let cap = if stopping { "esc" } else { "↵" };
             let cap_text = frame.commands.iter().find_map(|cmd| match cmd {
                 vf_gpui::scene::DrawCommand::Text { text, y, line_height, x, .. } if text == cap
                     && *x > frame.hit_regions.iter().find(|h| h.action == primary).unwrap().rect.x => Some((*y, *line_height)),
@@ -955,8 +993,8 @@ mod tests {
                 let (frame, _) = render_test_deck_in("keep the timeout", running, false, false, false, narrow, stage, "Qwen3.8-27B");
                 let text = texts(&frame);
                 let shown = |label: &str| text.iter().any(|(_, s)| s == label);
-                let keycap = if running { "esc" } else { "↵" };
-                for label in ["Qwen3.8-27B", "High", "Ask", keycap] {
+                let primary = if running { "Steer" } else { "Send" };
+                for label in ["Qwen3.8-27B", "High", "Ask", primary, "↵"] {
                     assert!(shown(label), "stage {} running={running}: {label} missing", stage.w);
                 }
                 assert!(frame.hit_regions.iter().any(|h| h.action == "composer:usage_menu"), "stage {}: context ruler", stage.w);
@@ -967,12 +1005,13 @@ mod tests {
     #[test]
     fn a_deck_wider_than_compact_keeps_the_permission_label_and_never_overlaps() {
         let long_model = "long-model-name-".repeat(8);
-        let (mut steer_only, mut both) = (0, 0);
+        let (mut hinted, mut dropped) = (0, 0);
         for permission in ["Ask", "Full access", "Sandbox auto", "Workspace write"] {
             for deck_w in (260..=800).step_by(9) {
                 let stage = Rect::new(0.0, 40.0, deck_w as f32 + 20.0, 860.0);
                 for (running, coarse, input, model) in [(false, false, "", long_model.as_str()), (true, false, "", long_model.as_str()),
-                    (true, true, "", long_model.as_str()), (true, false, "keep the timeout", "Qwen3.8-27B")] {
+                    (true, true, "", long_model.as_str()), (true, false, "keep the timeout", "Qwen3.8-27B"),
+                    (true, true, "keep the timeout", "Qwen3.8-27B")] {
                     let (frame, _) = render_test_deck_at(input, running, false, false, coarse, true, stage,
                         model, 1.0, permission, &|_| {});
                     let deck = Rect::new(10.0, 0.0, deck_w as f32, 900.0);
@@ -981,29 +1020,38 @@ mod tests {
                         assert!(label, "{permission} at deck {deck_w} running={running} coarse={coarse}");
                     }
                     let hit = |action: &str| frame.hit_regions.iter().find(|h| h.action == action).map(|h| h.rect);
-                    let primary = hit(if running { "composer:stop" } else { "composer:send" }).expect("primary");
+                    // A row too narrow for the stop icon and `Steer` keeps `Stop`.
+                    let steering = running && !input.is_empty() && hit("composer:send").is_some();
+                    if running && !input.is_empty() && deck_w >= 300 {
+                        assert!(steering, "{permission} deck {deck_w} coarse={coarse}: Steer fits");
+                    }
+                    let primary = hit(if running && !steering { "composer:stop" } else { "composer:send" }).expect("primary");
+                    let side_stop = steering.then(|| hit("composer:stop").expect("stop icon"));
                     let row = [hit("composer:attach"), hit("composer:model_menu"), hit("composer:perm_menu"),
-                        hit("composer:usage_menu"), Some(primary)];
+                        hit("composer:usage_menu"), side_stop, Some(primary)];
                     let row: Vec<Rect> = row.into_iter().flatten().collect();
                     for pair in row.windows(2) {
                         assert!(pair[0].right() <= pair[1].x + 0.01, "{permission} deck {deck_w} coarse={coarse}: {pair:?}");
                     }
                     assert!(primary.right() <= deck.right() + 0.01, "deck {deck_w}: {row:?}");
-                    // Key hints start right of the last control on the left, and `⌥↵ queue` never shows alone.
+                    if coarse {
+                        assert!(row.iter().all(|r| r.h >= 44.0), "deck {deck_w}: touch targets {row:?}");
+                    }
+                    // `⌥↵ queue` starts right of the last control on the left, or drops.
                     let words = texts(&frame);
-                    let word_x = |word: &str| words.iter().find(|(_, s)| s == word).map(|(x, _)| *x);
-                    if let Some(steer_x) = word_x("steer") {
-                        let left_end = row[..row.len() - 1].iter().map(|r| r.right()).fold(f32::MIN, f32::max);
-                        let hint_left = steer_x - 6.0 - keycap_width(&FixedMeasurer, "↵");
-                        assert!(hint_left >= left_end + 7.99, "deck {deck_w}: hints at {hint_left} over {left_end}");
-                        if word_x("queue").is_some() { both += 1 } else { steer_only += 1 }
-                    } else {
-                        assert!(word_x("queue").is_none(), "deck {deck_w}: queue without steer");
+                    if let Some(queue_x) = words.iter().find(|(_, s)| s == "queue").map(|(x, _)| *x) {
+                        let left_end = row[..row.len() - 2].iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+                        let hint_left = queue_x - 6.0 - keycap_width(&FixedMeasurer, "⌥↵");
+                        assert!(hint_left >= left_end + 7.99, "deck {deck_w}: hint at {hint_left} over {left_end}");
+                        assert!(queue_x < row[row.len() - 2].x, "deck {deck_w}: hint left of the stop icon");
+                        hinted += 1;
+                    } else if running && !input.is_empty() && !coarse {
+                        dropped += 1;
                     }
                 }
             }
         }
-        assert!(steer_only > 0 && both > 0, "the sweep shows both hints and `↵ steer` alone: {steer_only} {both}");
+        assert!(hinted > 0 && dropped > 0, "the sweep shows and drops the queue hint: {hinted} {dropped}");
     }
 
     #[test]
@@ -1033,37 +1081,55 @@ mod tests {
     }
 
     #[test]
-    fn running_deck_hints_enter_steers_and_option_enter_queues_only_while_typing() {
+    fn a_running_draft_makes_steer_primary_with_a_stop_icon_and_an_empty_draft_restores_stop() {
         let typing = running_frame("keep the timeout");
         let t = texts(&typing);
         let x_of = |word: &str| t.iter().find(|(_, s)| s == word).map(|(x, _)| *x);
-        let (Some(steer), Some(queue), Some(stop)) = (x_of("steer"), x_of("queue"), x_of("Stop")) else {
-            panic!("hints missing: {t:?}");
+        let hit = |action: &str| typing.hit_regions.iter().find(|h| h.action == action).map(|h| h.rect);
+        let (Some(queue), Some(stop), Some(steer)) = (x_of("queue"), hit("composer:stop"), hit("composer:send")) else {
+            panic!("steer keys missing: {t:?}");
         };
-        assert!(steer < queue && queue < stop, "`↵ steer` then `⌥↵ queue` left of Stop");
-        assert!(!t.iter().any(|(_, s)| s.contains("⌥↵ steer")));
+        assert!(queue < stop.x && stop.right() <= steer.x, "`⌥↵ queue`, then the stop icon, then `Steer ↵`");
+        assert!(x_of("Steer").is_some_and(|x| x > steer.x) && x_of("Stop").is_none() && x_of("steer").is_none(), "{t:?}");
+        let accent = Palette2026::for_mode(ThemeMode::Light).accent_bg.to_css();
+        assert!(typing.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::FillRect { rect, color, .. }
+            if *color == accent && rect.x <= steer.x + 0.5 && rect.right() >= steer.right() - 0.5)), "`Steer` fills accent_bg");
         let deck_ctl = Rect::new(0.0, 740.0, 1280.0, 60.0);
-        crate::ui::assert_chrome_copy_whitelist(&typing, Some(deck_ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
+        crate::ui::assert_chrome_copy_whitelist(&typing, Some(deck_ctl), &["Qwen3.8-27B", "High", "Ask"], &["Steer", "queue"]);
 
-        let empty = texts(&running_frame(""));
-        assert!(!empty.iter().any(|(_, s)| s == "steer" || s == "queue"), "no key hints for an empty draft");
-        assert!(empty.iter().any(|(_, s)| s == "Steer or queue"));
+        let empty = running_frame("");
+        let t = texts(&empty);
+        assert!(t.iter().any(|(_, s)| s == "Stop") && !t.iter().any(|(_, s)| s == "Steer" || s == "queue"), "{t:?}");
+        assert!(t.iter().any(|(_, s)| s == "Steer or queue"));
+        assert!(!empty.hit_regions.iter().any(|h| h.action == "composer:send"));
     }
 
     #[test]
-    fn a_run_that_cannot_be_steered_hints_only_enter_queue() {
+    fn a_pending_approval_keeps_stop_and_hints_deny_and_steer_once_it_has_the_focus() {
+        for (approval, hint) in [(DeckApproval::Waiting, false), (DeckApproval::DenyAndSteer, true)] {
+            for running in [false, true] {
+                let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
+                let (frame, _) = render_test_deck_at("try the other flag", running, false, false, false, false, stage,
+                    "Qwen3.8-27B", 1.0, "Ask", &|vm| vm.approval = approval);
+                let t = texts(&frame);
+                assert!(t.iter().any(|(_, s)| s == "Stop") && !t.iter().any(|(_, s)| s == "Steer" || s == "Send"), "{t:?}");
+                assert!(!frame.hit_regions.iter().any(|h| h.action == "composer:send"), "{approval:?}: no send key");
+                assert_eq!(frame.hit_regions.iter().filter(|h| h.action == "composer:stop").count(), 1);
+                assert_eq!(t.iter().any(|(_, s)| s == "deny and steer"), hint, "{approval:?}: {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_summary_run_makes_queue_primary_and_an_open_queue_edit_saves() {
         let t = texts(&deck_frame_with("keep the timeout", true, false, true));
         let words: Vec<&str> = t.iter().map(|(_, s)| s.as_str()).collect();
-        assert!(words.contains(&"queue") && words.contains(&"↵"), "{words:?}");
-        assert!(!words.contains(&"steer") && !words.iter().any(|w| w.contains('⌥')), "{words:?}");
-    }
-
-    #[test]
-    fn an_open_queue_edit_hints_save_and_cancel_and_the_idle_button_saves() {
+        assert!(words.contains(&"Queue") && words.contains(&"↵"), "{words:?}");
+        assert!(!words.contains(&"steer") && !words.contains(&"queue") && !words.iter().any(|w| w.contains('⌥')), "{words:?}");
         let editing = texts(&deck_frame("edited follow up", true, true));
         let words: Vec<&str> = editing.iter().map(|(_, s)| s.as_str()).collect();
-        assert!(words.contains(&"save") && words.contains(&"cancel"), "{words:?}");
-        assert!(!words.contains(&"steer") && !words.contains(&"queue"));
+        assert!(words.contains(&"Save") && words.contains(&"cancel"), "{words:?}");
+        assert!(!words.contains(&"Steer") && !words.contains(&"queue"));
         let idle = texts(&deck_frame("edited follow up", false, true));
         assert!(idle.iter().any(|(_, s)| s == "Save") && !idle.iter().any(|(_, s)| s == "Send"));
     }
