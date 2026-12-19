@@ -364,6 +364,14 @@ pub struct AttachmentBlobRef {
     pub mime: String,
 }
 
+/// The uploaded files of a team brief or post, as the kernel command carries them.
+fn blob_parts(attachments: &[AttachmentBlobRef]) -> Vec<vf_harness_proto::events::ContentPart> {
+    attachments
+        .iter()
+        .map(|blob| vf_harness_proto::events::ContentPart::Blob { hash: blob.hash.clone(), mime: blob.mime.clone() })
+        .collect()
+}
+
 /// Plugin metadata and declared views loaded from the harness registry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginRegistration {
@@ -831,6 +839,7 @@ pub enum ClientIntent {
         brief: String,
         selection: Option<vf_harness_proto::models::ModelSelection>,
         session_uid: Option<String>,
+        attachments: Vec<AttachmentBlobRef>,
     },
     TeamPost {
         op_id: String,
@@ -840,6 +849,7 @@ pub enum ClientIntent {
         reply_to: Option<i64>,
         needs_reply: bool,
         selected_ids: Vec<String>,
+        attachments: Vec<AttachmentBlobRef>,
     },
     StopTeamMembers {
         team_id: i64,
@@ -1141,6 +1151,7 @@ impl ClientIntent {
                 brief,
                 selection,
                 session_uid,
+                attachments,
             } => {
                 let command = KernelCommand::CreateTeam {
                     op: OpId(op_id.clone()),
@@ -1149,7 +1160,7 @@ impl ClientIntent {
                     brief: brief.clone(),
                     selection: selection.clone(),
                     session_uid: session_uid.clone(),
-                    attachments: Vec::new(),
+                    attachments: blob_parts(attachments),
                 };
                 return Ok(json!({
                     "kind": "create_team",
@@ -1164,6 +1175,7 @@ impl ClientIntent {
                 reply_to,
                 needs_reply,
                 selected_ids,
+                attachments,
             } => {
                 let command = KernelCommand::Post {
                     op: OpId(op_id.clone()),
@@ -1173,7 +1185,7 @@ impl ClientIntent {
                     reply_to: *reply_to,
                     needs_reply: *needs_reply,
                     selected_ids: selected_ids.clone(),
-                    attachments: Vec::new(),
+                    attachments: blob_parts(attachments),
                 };
                 return Ok(json!({
                     "kind": "team_post",

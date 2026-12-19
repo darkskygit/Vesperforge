@@ -146,6 +146,8 @@ impl VfWebApp {
             return;
         }
         self.global.origin = Some(session.to_owned());
+        // A plugin run is a single agent's turn.
+        self.launchpad_team = None;
         if !self.page_run_allowed(&run.plugin) { return; }
         let Some(addr) = self.page_run_addr() else {
             self.page_run_error(None);

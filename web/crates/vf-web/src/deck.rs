@@ -74,6 +74,8 @@ pub struct DeckViewModel {
     pub approval: DeckApproval,
     /// Height the text area grows by for a draft that wraps to more lines.
     pub input_extra_h: f32,
+    /// The draft can take files: every editable deck, not a read only view.
+    pub attachable: bool,
 }
 
 /// Gap between the parts of a regular button, the room a label adds besides its own width.
@@ -141,6 +143,9 @@ pub struct DeckMenuItem {
     pub action: Option<(String, String)>,
     /// A choice the host cannot take. It draws dimmed in the list of choices, not under a rule.
     pub disabled: bool,
+    /// The last row of an empty conversation's permission menu, which switches between a team and
+    /// a single agent. It sits under its own rule, has no check column and wraps its detail.
+    pub switch: bool,
 }
 
 /// A menu opened from a deck control. It opens above the control.
@@ -296,7 +301,7 @@ pub(crate) fn render_command_deck_with_pointer(
     // `[+]` attach button (`28x28`)
     let plus_r = Rect::new(lx, button_y, 28.0, button_h);
     let mut menu_anchor: Option<(DeckMenuKind, Rect)> = None;
-    if !vm.is_team && !vm.team_launchpad {
+    if vm.attachable {
         icon_button(scene, pal, plus_r, ButtonKind::Ghost.style(), IconId::Plus,
             control_hit("composer:attach", Rect::new(plus_r.right() + 2.0 - button_h, button_y, button_h, button_h)),
             ("Attach files", None));
@@ -769,6 +774,7 @@ mod tests {
             run_send: None,
             approval: crate::deck::DeckApproval::None,
             input_extra_h: 0.0,
+            attachable: true,
         };
         let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
         render_command_deck(
@@ -869,6 +875,7 @@ mod tests {
             run_send: running.then_some(if queue_editing { "Save" } else if queue_only { "Queue" } else { "Steer" }),
             approval: crate::deck::DeckApproval::None,
             input_extra_h: 0.0,
+            attachable: true,
         };
         tweak(&mut vm);
         let mut scene = SceneBuilder::new(stage.right(), stage.bottom(), dpr);

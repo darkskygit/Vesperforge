@@ -379,12 +379,8 @@ impl VfWebApp {
             }
             return true;
         }
-        if action == "launchpad:team" {
-            if self.is_empty_launchpad() && self.launchpad_team.is_some() {
-                self.launchpad_team = None;
-            } else {
-                self.open_team_launchpad(intents);
-            }
+        if action == "launchpad:mode" {
+            self.set_launchpad_mode(payload == "team", intents);
             return true;
         }
         if action == "launchpad:team_preset" {
@@ -1142,7 +1138,7 @@ impl VfWebApp {
                 if self.composer.slash_menu_open
                     && self
                         .composer
-                        .filtered_slash_commands(&draft.text)
+                        .filtered_slash_commands(&draft.text, self.hide_solo_slash())
                         .iter()
                         .any(|item| item.action == payload)
                 {
@@ -1150,9 +1146,8 @@ impl VfWebApp {
                 }
             }
             "composer:remove_attachment" => {
-                if !session_uid.is_empty() {
-                    self.composer
-                        .remove_attachment(&session_uid, &branch_id, payload);
+                if let Some((scope, branch)) = self.active_composer_draft_key() {
+                    self.composer.remove_attachment(&scope, &branch, payload);
                 }
             }
             "ring0:toggle_host_menu" => {
@@ -1693,10 +1688,10 @@ impl VfWebApp {
                 }
             }
             "composer:retry_attachment" => {
-                if !session_uid.is_empty() {
+                if let Some((scope, branch)) = self.active_composer_draft_key() {
                     self.composer.update_attachment_state(
-                        &session_uid,
-                        &branch_id,
+                        &scope,
+                        &branch,
                         payload,
                         AttachmentUploadState::Uploading { progress_pct: 0 },
                     );

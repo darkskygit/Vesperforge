@@ -277,7 +277,14 @@ fn pg5_real_launchpad_and_pulse_transitions_settle_to_none() {
     use vf_harness_proto::events::RunPhase;
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
     load(&mut app, "motion", 0);
+    // An empty session starts as a team. This gate sends a single agent's prompt, picked from the
+    // last row of the permission menu.
+    let closed = frame(&mut app, 0);
+    click(&mut app, &closed, "composer:perm_menu", false);
+    let menu = frame(&mut app, 400);
+    click(&mut app, &menu, "launchpad:mode", false);
     let launchpad = frame(&mut app, 1_000);
+    assert!(launchpad.composer_placeholder != "Brief the team", "the switch row picked a single agent");
     let top = hit_rect(&launchpad, "deck:bg").y;
     app.dispatch_ui_event(UiEvent::ComposerInput { text: "Inspect the final layout.".into() });
     app.dispatch_ui_event(UiEvent::ComposerKeyDown {

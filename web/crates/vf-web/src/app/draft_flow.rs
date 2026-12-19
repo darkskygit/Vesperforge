@@ -119,7 +119,8 @@ impl VfWebApp {
             Some(team) if *sid == format!("team:{}", team.snapshot.team) => {
                 team.pending_posts.iter().any(|(_, p)| p.message <= 0)
             }
-            _ => self.composer.has_pending_send_for(sid, bid),
+            _ => self.composer.has_pending_send_for(sid, bid)
+                || self.team_create.as_ref().is_some_and(|create| create.session == *sid && bid == "main"),
         });
         self.draft_store = store;
         writes

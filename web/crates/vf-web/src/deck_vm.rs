@@ -95,12 +95,22 @@ pub(crate) fn build_deck_vm(
     let send = if is_team || team_launchpad {
         if app.team.as_ref().is_some_and(|team| team.snapshot.archived || team.snapshot.team == 0) {
             SendState::Empty
-        } else if team_launchpad && app.state.model_selection.is_none() {
-            SendState::Blocked { reason: "No model".to_owned() }
-        } else if input_text.trim().is_empty() || disabled {
+        } else if team_launchpad && (app.state.model_catalog_unavailable() || app.state.model_selection.is_none()) {
+            let reason = if app.state.models_reachable { "No model" } else { "Engine unreachable" };
+            SendState::Blocked { reason: reason.to_owned() }
+        } else if disabled {
             SendState::Empty
         } else {
-            SendState::Ready
+            let files = draft_attachments(app);
+            if let Some(state) = upload_state(&files) {
+                state
+            } else if let Some(reason) = app.team_send_blocked() {
+                SendState::Blocked { reason }
+            } else if input_text.trim().is_empty() && files.is_empty() {
+                SendState::Empty
+            } else {
+                SendState::Ready
+            }
         }
     } else { send_state(app) };
     DeckViewModel {
@@ -164,6 +174,7 @@ pub(crate) fn build_deck_vm(
         run_send: run_send(app, running && !is_team && !team_launchpad && approval == crate::deck::DeckApproval::None),
         approval,
         input_extra_h: 0.0,
+        attachable: !disabled && app.active_composer_draft_key().is_some(),
         model_menu: (app.composer.model_menu_open && !is_team && show_model_controls).then(|| {
             let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
             crate::bridge::build_model_menu(&app.state, draft_has_image)
@@ -172,6 +183,37 @@ pub(crate) fn build_deck_vm(
         focused: app.composer.focused && !app.has_modal_overlay() && app.fold.pause_focus.is_none(),
         drop_target: app.composer.drop_target_active,
     }
+}
+
+/// Lines the draft takes in a text area `width` wide: the more of the measured wrap and the wrap
+/// the host's own text field reports, so the text area never holds fewer lines than it shows.
+pub(crate) fn composer_lines(app: &VfWebApp, text: &str, width: f32) -> usize {
+    use vf_gpui::text::TextMeasurer;
+    if text.is_empty() {
+        return 1;
+    }
+    let prompt = crate::tokens::TypeRole::Prompt.metrics();
+    let wrapped = crate::browser_measure::LiveMeasurer::new(&app.measurer)
+        .wrap_lines(text, width.max(1.0), prompt.size, false, vf_gpui::scene::FontWeight::Regular)
+        .len()
+        .max(1);
+    let host = app.composer.dom_wrap.as_ref().and_then(|wrap| wrap.lines_for(text, width));
+    host.map_or(wrapped, |lines| wrapped.max(lines))
+}
+
+/// Lines the deck in the stream shows before its text area scrolls: half the stage, in whole
+/// lines, and never fewer than five.
+pub(crate) fn flow_max_lines(stage_h: f32) -> usize {
+    let line_h = crate::tokens::TypeRole::Prompt.metrics().line_height;
+    ((stage_h * 0.5 / line_h).floor() as usize).max(5)
+}
+
+/// How far the deck in the stream grows upward for the draft, and whether its text area scrolls.
+pub(crate) fn flow_input_growth(app: &VfWebApp, text: &str, width: f32, stage_h: f32) -> (f32, bool) {
+    let line_h = crate::tokens::TypeRole::Prompt.metrics().line_height;
+    let lines = composer_lines(app, text, width);
+    let max_lines = flow_max_lines(stage_h);
+    ((lines.min(max_lines) - 1) as f32 * line_h, lines > max_lines)
 }
 
 /// The primary key label for a draft the working run can take. `None` keeps `Stop`.
@@ -194,10 +236,7 @@ fn run_send(app: &VfWebApp, solo_running: bool) -> Option<&'static str> {
 }
 
 fn draft_attachments(app: &VfWebApp) -> Vec<crate::composer::DraftAttachment> {
-    let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
-        return Vec::new();
-    };
-    app.composer.draft_for(&session.uid, branch).attachments
+    app.active_draft_attachments()
 }
 
 /// The chip's dot follows the reported state of the model named on it.
@@ -220,23 +259,8 @@ fn send_state(app: &VfWebApp) -> crate::deck::SendState {
         };
     }
     let attachments = draft_attachments(app);
-    if attachments
-        .iter()
-        .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }))
-    {
-        return crate::deck::SendState::Uploading;
-    }
-    if let Some(failed) = attachments
-        .iter()
-        .find(|a| matches!(a.state, AttachmentUploadState::Failed { .. }))
-    {
-        let message = match &failed.state {
-            AttachmentUploadState::Failed { message } => message.as_str(),
-            _ => "",
-        };
-        return crate::deck::SendState::Blocked {
-            reason: format!("{}  {message}", failed.name),
-        };
+    if let Some(state) = upload_state(&attachments) {
+        return state;
     }
     if crate::bridge::draft_blocked_by_modality(&app.state, &attachments) {
         let model = crate::bridge::selected_model(&app.state).map_or("", |m| m.id.as_str());
@@ -262,6 +286,20 @@ fn send_state(app: &VfWebApp) -> crate::deck::SendState {
         return crate::deck::SendState::Empty;
     }
     crate::deck::SendState::Ready
+}
+
+/// The send key waits while a file uploads and names the first file that failed.
+fn upload_state(files: &[crate::composer::DraftAttachment]) -> Option<crate::deck::SendState> {
+    use crate::composer::AttachmentUploadState;
+    if files.iter().any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. })) {
+        return Some(crate::deck::SendState::Uploading);
+    }
+    files.iter().find_map(|file| match &file.state {
+        AttachmentUploadState::Failed { message } => {
+            Some(crate::deck::SendState::Blocked { reason: format!("{}  {message}", file.name) })
+        }
+        _ => None,
+    })
 }
 
 /// The context popover reads the window, the line, a pending preset and the cache: a fresh
@@ -359,7 +397,18 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
         checked,
         action: action.map(|(a, p)| (a.to_owned(), p.to_owned())),
         disabled: false,
+        switch: false,
     };
+    // An empty conversation ends its permission menu with the switch to the other kind of run.
+    let switch_row = |team: bool| {
+        let (label, detail, mode) = if team {
+            ("Single agent", "One agent with Plan and Ask modes", "single")
+        } else {
+            ("Team", "A lead hands work to members", "team")
+        };
+        DeckMenuItem { switch: true, ..item(label, Some(detail.to_owned()), false, Some(("launchpad:mode", mode))) }
+    };
+    let can_switch = is_launchpad && !is_team && app.is_empty_launchpad() && app.team_available();
     if is_team && app.recipient_menu_open {
         let chips = app.team.as_ref().map(|t| t.recipient_chips()).unwrap_or_default();
         let enabled = app.team.as_ref().is_some_and(|t| t.snapshot.receive_external);
@@ -395,6 +444,9 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
             items.push(item("Sandbox", Some(preset.sandbox().to_owned()), false, None));
             if !is_team && preset != TeamPresetOption::Full && app.state.permissions.is_some_and(|p| p.has_wider_project_guards) {
                 items.push(item("Project guards allow wider access than this preset.", None, false, None));
+            }
+            if can_switch {
+                items.push(switch_row(true));
             }
             return Some(DeckMenu { kind: DeckMenuKind::Permission, items, session_rules: Vec::new() });
         }
@@ -434,6 +486,9 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
             let network = if network { "network on" } else { "network off" };
             let fact = if p.sandbox_available { format!("{sandbox}, {network}") } else { "unavailable".to_owned() };
             items.push(item("Sandbox", Some(fact), false, None));
+        }
+        if can_switch {
+            items.push(switch_row(false));
         }
         return Some(DeckMenu {
             kind: DeckMenuKind::Permission,

@@ -6,8 +6,17 @@ pub(crate) struct TeamCreate {
     pub op: String,
     pub brief: String,
     pub launchpad_draft: String,
+    /// The brief's files, given back to the Launchpad draft when the team cannot start.
+    pub attachments: Vec<DraftAttachment>,
     pub preset: team::TeamPresetOption,
     pub session: String,
+}
+
+impl TeamCreate {
+    /// The brief's files, shown on the brief while the team starts.
+    pub(crate) fn blobs(&self) -> Vec<vf_harness_proto::tree::BlobRef> {
+        post_blobs(&self.attachments)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +106,50 @@ impl VfWebApp {
             .or(self.launchpad_team)
     }
 
+    /// A conversation can start a team when it has a session and does not work in an isolated
+    /// copy, whose changes a team cannot share. The brief checks the workspace when it is sent.
+    pub(crate) fn team_available(&self) -> bool {
+        self.state.session.is_some() && !self.state.is_read_only_member() && self.state.worktree_info.is_none()
+    }
+
+    /// An empty conversation starts as a team when the host can run one.
+    pub(crate) fn default_launchpad_team(&self) -> Option<team::TeamPresetOption> {
+        (self.is_empty_launchpad() && self.team_available()).then_some(team::TeamPresetOption::WorkspaceWrite)
+    }
+
+    /// An empty conversation seen for the first time starts as a team. The same one keeps the
+    /// kind picked for it, and a conversation with a message has none.
+    pub(crate) fn settle_launchpad_team(&mut self) {
+        if !self.is_empty_launchpad() {
+            self.launchpad_team = None;
+            self.launchpad_addr = None;
+            return;
+        }
+        let addr = self.state.session.as_ref().map(|s| s.uid.clone())
+            .zip(self.state.active_branch_id().map(str::to_owned));
+        if addr != self.launchpad_addr {
+            self.launchpad_addr = addr;
+            self.launchpad_team = self.default_launchpad_team();
+        } else if self.launchpad_team == Some(team::TeamPresetOption::Full) && !self.team_full_allowed() {
+            self.launchpad_team = Some(team::TeamPresetOption::WorkspaceWrite);
+        }
+    }
+
+    /// Switches an empty conversation between a team and a single agent. The draft, its files and
+    /// the focus stay. A team starts from `Workspace write`, and a single agent from the host's mode.
+    pub(super) fn set_launchpad_mode(&mut self, team: bool, intents: &mut Vec<ClientIntent>) {
+        self.permission_menu_open = false;
+        if !self.is_empty_launchpad() {
+            return;
+        }
+        self.launchpad_team = (team && self.team_available()).then_some(team::TeamPresetOption::WorkspaceWrite);
+        if self.launchpad_team.is_some() {
+            self.launchpad_worktree = false;
+        }
+        self.composer.focused = true;
+        intents.push(ClientIntent::FocusComposer);
+    }
+
     pub(crate) fn team_full_allowed(&self) -> bool {
         self.state.permissions.is_some_and(|p| p.allow_full_access)
     }
@@ -145,13 +198,19 @@ impl VfWebApp {
         }
         let selection = self.state.model_selection.clone()?;
         let workspace = self.current_workspace()?;
-        let launchpad_draft = self.composer.draft_for(session, branch).text;
+        let draft = self.composer.draft_for(session, branch);
+        let launchpad_draft = draft.text;
+        let attachments = draft.attachments;
         let brief = launchpad_draft.trim().to_owned();
-        if brief.is_empty() || session.is_empty() {
+        if (brief.is_empty() && attachments.is_empty()) || session.is_empty() || !files_ready(&attachments)
+            || crate::bridge::draft_blocked_by_modality(&self.state, &attachments)
+        {
             return None;
         }
+        let blobs = ready_blobs(&attachments);
         let op = self.state.next_op_id();
         self.composer.set_draft_text(session, branch, String::new());
+        self.composer.clear_attachments(session, branch);
         let motion_cause = self.motion_cause;
         self.load_team_snapshot(TeamSnapshot {
             team: 0,
@@ -174,6 +233,7 @@ impl VfWebApp {
             op: op.clone(),
             brief: brief.clone(),
             launchpad_draft,
+            attachments,
             preset,
             session: session.to_owned(),
         });
@@ -186,6 +246,7 @@ impl VfWebApp {
             brief,
             selection: Some(selection),
             session_uid: Some(session.to_owned()),
+            attachments: blobs,
         })
     }
 
@@ -204,8 +265,45 @@ impl VfWebApp {
         self.launchpad_team = Some(pending.preset);
         self.composer
             .set_draft_text(&pending.session, "main", pending.launchpad_draft);
+        for file in pending.attachments {
+            self.composer.add_attachment(&pending.session, "main", file);
+        }
         self.frame_intents.push(ClientIntent::FocusComposer);
         self.team_error(message);
+    }
+
+    /// Why a team draft cannot go: it holds an image and no one it goes to reads images. A brief
+    /// goes to the lead model the deck selects. A post goes to the person it answers or to the
+    /// picked recipients, and `@everyone` reaches every active member. A recipient whose model is
+    /// unknown can read it.
+    pub(crate) fn team_send_blocked(&self) -> Option<String> {
+        let files = self.active_draft_attachments();
+        if !files.iter().any(|file| file.mime.starts_with("image/")) {
+            return None;
+        }
+        let reads = |model: &str| self.state.models.iter().find(|m| m.id == model).and_then(|m| m.status.reads_images());
+        let Some(team) = &self.team else {
+            let model = crate::bridge::selected_model(&self.state)?;
+            return (model.status.reads_images() == Some(false)).then(|| format!("{} reads text only", model.id));
+        };
+        let targets = match team.reply_to.as_ref() {
+            Some((id, _)) => team.question(*id).and_then(|post| post.from.clone()).into_iter().collect(),
+            None => team.selected_targets.clone(),
+        };
+        let active = team.snapshot.members.iter().filter(|member| member.status != "exited");
+        let mut models: Vec<Option<&str>> = Vec::new();
+        for target in &targets {
+            match target.as_str() {
+                "everyone" => models.extend(active.clone().map(|member| member.model.as_deref())),
+                "lead" => models.extend(active.clone()
+                    .filter(|member| member.lead || member.session == team.snapshot.lead)
+                    .map(|member| member.model.as_deref())),
+                uid => models.push(active.clone().find(|member| member.session == uid).and_then(|member| member.model.as_deref())),
+            }
+        }
+        let first = models.first().copied().flatten()?;
+        models.iter().all(|model| model.is_some_and(|model| reads(model) == Some(false)))
+            .then(|| format!("{first} reads text only"))
     }
 
     pub fn team_error(&mut self, message: &str) {
@@ -220,6 +318,7 @@ impl VfWebApp {
         body: String,
         reply_to: Option<i64>,
         selected_ids: Vec<String>,
+        files: Vec<DraftAttachment>,
     ) -> Option<ClientIntent> {
         if self.is_offline() || self.address_loading {
             return None;
@@ -264,9 +363,13 @@ impl VfWebApp {
             created_ms: now,
             deliveries: Vec::new(),
             kind: None,
-            blobs: Vec::new(),
+            blobs: post_blobs(&files),
         };
         team.pending_posts.push((op_id.clone(), optimistic));
+        let attachments = ready_blobs(&files);
+        if !files.is_empty() {
+            team.pending_files.insert(op_id.clone(), files);
+        }
         Some(ClientIntent::TeamPost {
             op_id,
             team_id,
@@ -275,6 +378,7 @@ impl VfWebApp {
             reply_to,
             needs_reply: false,
             selected_ids,
+            attachments,
         })
     }
 
@@ -305,8 +409,12 @@ impl VfWebApp {
             return;
         }
         let (_, post) = team.pending_posts.remove(index);
+        let files = team.pending_files.remove(op).unwrap_or_default();
         if let Some(message) = message {
             let key = format!("team:{team_id}");
+            for file in files {
+                self.composer.add_attachment(&key, "main", file);
+            }
             let draft = self.composer.draft_for(&key, "main").text;
             if post.selected_ids.is_empty() {
                 let text = if draft.is_empty() {
@@ -354,7 +462,7 @@ impl VfWebApp {
                 choices.insert(option.id);
             }
             team.question_cursor = index;
-        } else if let Some(intent) = self.send_team_post(option.label, Some(id), vec![option.id]) {
+        } else if let Some(intent) = self.send_team_post(option.label, Some(id), vec![option.id], Vec::new()) {
             intents.push(intent);
         }
     }
@@ -386,7 +494,7 @@ impl VfWebApp {
             .collect::<Vec<_>>()
             .join(", ");
         let ids = options.iter().map(|o| o.id.clone()).collect();
-        if let Some(intent) = self.send_team_post(body, Some(id), ids) {
+        if let Some(intent) = self.send_team_post(body, Some(id), ids, Vec::new()) {
             intents.push(intent);
         }
     }
@@ -552,4 +660,43 @@ impl VfWebApp {
             Vec::new()
         }
     }
+}
+
+/// Every file of the draft finished its upload.
+pub(super) fn files_ready(files: &[DraftAttachment]) -> bool {
+    files.iter().all(|file| matches!(file.state, AttachmentUploadState::Ready { .. }))
+}
+
+/// The uploaded files a brief or post sends.
+pub(super) fn ready_blobs(files: &[DraftAttachment]) -> Vec<crate::state::AttachmentBlobRef> {
+    files
+        .iter()
+        .filter_map(|file| match &file.state {
+            AttachmentUploadState::Ready { recipe_hash } => {
+                Some(crate::state::AttachmentBlobRef { hash: recipe_hash.clone(), mime: file.mime.clone() })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The files of a post the person just sent. The upload hash names the content, so a thumbnail
+/// draws from the image the tray already shows.
+fn post_blobs(files: &[DraftAttachment]) -> Vec<vf_harness_proto::tree::BlobRef> {
+    files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| match &file.state {
+            AttachmentUploadState::Ready { recipe_hash } => Some(vf_harness_proto::tree::BlobRef {
+                slot: format!("attachment:{index}"),
+                recipe_hash: recipe_hash.clone(),
+                content_hash: recipe_hash.clone(),
+                mime: file.mime.clone(),
+                byte_len: file.byte_len,
+                audience: None,
+                image_size: file.size,
+            }),
+            _ => None,
+        })
+        .collect()
 }

@@ -1,0 +1,381 @@
+use super::*;
+use crate::tokens::RectExt;
+
+const IMAGE_HASH: &str = "abababababababababababababababababababababababababababababababab";
+
+fn empty_session(uid: &str, models: Value) -> PathSnapshot {
+    serde_json::from_value(json!({
+        "addr": {"session": uid, "branch": "main"},
+        "workspace": "/work/release",
+        "head": null, "rev": 1, "nodes": [],
+        "branches": [{"session_uid": uid, "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 0}],
+        "models": models,
+        "selection": {"model": "model-a", "effort": "high"},
+        "permissions": {"mode": "ask", "sandbox": "workspace-write", "allow_network": false}
+    }))
+    .unwrap_or_else(|err| panic!("snapshot: {err}"))
+}
+
+fn image_models() -> Value {
+    json!([{"id": "model-a", "efforts": ["high"], "input_modalities": ["text", "image"]},
+        {"id": "model-t", "input_modalities": ["text"]}])
+}
+
+fn launchpad_app() -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_path_snapshot(empty_session("launchpad", image_models()));
+    app
+}
+
+fn attach_ready(app: &mut VfWebApp, id: &str, mime: &str) {
+    app.dispatch_ui_event(UiEvent::ComposerPasteFiles {
+        files: vec![AttachmentMeta {
+            id: id.to_owned(),
+            name: format!("{id}.png"),
+            mime: mime.to_owned(),
+            byte_len: 64,
+            width: Some(40),
+            height: Some(30),
+            preview: None,
+        }],
+    });
+    app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
+        id: id.to_owned(),
+        state: AttachmentUploadState::Ready { recipe_hash: IMAGE_HASH.to_owned() },
+    });
+}
+
+fn permission_rows(app: &mut VfWebApp) -> Vec<(String, Option<String>, bool)> {
+    app.permission_menu_open = true;
+    let vm = crate::deck_vm::build_deck_vm(app, crate::pulse::PulseState::Idle, String::new(), false, false, true);
+    vm.menu.map_or_else(Vec::new, |menu| {
+        menu.items.into_iter().map(|item| (item.label, item.action.map(|(a, p)| format!("{a}:{p}")), item.switch)).collect()
+    })
+}
+
+fn active_team(models: Value, members: Value) -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_path_snapshot(empty_session("lead", models));
+    let snap: team::TeamSnapshot = serde_json::from_value(json!({
+        "team": 4, "lead": "lead", "members": members,
+    }))
+    .unwrap_or_else(|err| panic!("team: {err}"));
+    app.load_team_snapshot(snap);
+    app
+}
+
+fn hit(app: &mut VfWebApp, action: &str, payload: &str) -> Vec<ClientIntent> {
+    let mut intents = Vec::new();
+    app.handle_hit_action(action, payload, &mut intents);
+    intents
+}
+
+fn member(session: &str, lead: bool, model: &str) -> Value {
+    json!({"session": session, "name": session, "lead": lead, "status": "active", "model": model})
+}
+
+#[test]
+fn empty_sessions_start_as_a_team_and_the_permission_menu_switches_the_kind() {
+    let mut app = launchpad_app();
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite), "a new session starts as a team");
+    let rows = permission_rows(&mut app);
+    let last = rows.last().cloned().unwrap_or_else(|| panic!("no rows"));
+    assert_eq!(last, ("Single agent".to_owned(), Some("launchpad:mode:single".to_owned()), true));
+    assert_eq!(rows.iter().filter(|row| row.2).count(), 1);
+
+    app.composer.set_draft_text("launchpad", "main", "Ship the release".to_owned());
+    attach_ready(&mut app, "att-1", "image/png");
+    app.composer.focused = false;
+    let control = |app: &mut VfWebApp, action: &str| {
+        app.permission_menu_open = false;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        frame.scene.hit_regions.iter().find(|h| h.action == action).map(|h| h.rect)
+            .unwrap_or_else(|| panic!("no {action}"))
+    };
+    let team_controls = [control(&mut app, "composer:attach"), control(&mut app, "composer:model_menu")];
+    let intents = hit(&mut app, "launchpad:mode", "single");
+    assert_eq!([control(&mut app, "composer:attach"), control(&mut app, "composer:model_menu")], team_controls,
+        "the attach and model keys hold still across the switch");
+    assert_eq!(app.launchpad_team, None);
+    assert!(!app.permission_menu_open, "the row closes the menu");
+    app.permission_menu_open = false;
+    assert!(app.composer.focused && intents.contains(&ClientIntent::FocusComposer), "the focus stays in the composer");
+    let draft = app.composer.draft_for("launchpad", "main");
+    assert_eq!(draft.text, "Ship the release");
+    assert_eq!(draft.attachments.len(), 1, "the draft keeps its files");
+    let last = permission_rows(&mut app).last().cloned().unwrap_or_else(|| panic!("no rows"));
+    assert_eq!(last, ("Team".to_owned(), Some("launchpad:mode:team".to_owned()), true));
+
+    hit(&mut app, "launchpad:mode", "team");
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite), "a team starts again from Workspace write");
+
+    // The choice holds only for this empty session. A reload keeps it and another session starts as a team.
+    hit(&mut app, "launchpad:mode", "single");
+    app.load_path_snapshot(empty_session("launchpad", image_models()));
+    assert_eq!(app.launchpad_team, None);
+    app.load_path_snapshot(empty_session("next", image_models()));
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+
+    // A path snapshot without its workspace still starts as a team. The brief checks the workspace when sent.
+    let mut bare = empty_session("bare", image_models());
+    bare.workspace = None;
+    app.load_path_snapshot(bare);
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+}
+
+#[test]
+fn escape_keeps_team_mode_and_a_worktree_session_offers_no_switch() {
+    let mut app = launchpad_app();
+    app.composer.focused = true;
+    app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Escape".to_owned(), shift: false, key_code: 27, is_composing: false, modified: false, inner: false,
+    });
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite), "Esc never leaves team mode");
+
+    app.set_worktree_info("launchpad", Some(serde_json::from_value(json!({
+        "kind": "worktree", "root": "/work/release-wt", "source": "/work/release"
+    })).unwrap_or_else(|err| panic!("worktree: {err}"))));
+    assert_eq!(app.launchpad_team, None, "an isolated worktree runs a single agent");
+    assert!(permission_rows(&mut app).iter().all(|row| !row.2), "no switch row without a team host");
+    hit(&mut app, "launchpad:mode", "team");
+    assert_eq!(app.launchpad_team, None);
+}
+
+#[test]
+fn the_switch_row_leaves_with_the_first_message() {
+    let mut app = launchpad_app();
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "launchpad", "branch": "main"}, "workspace": "/work/release",
+        "head": 1, "rev": 2,
+        "nodes": [{"id": 1, "session_uid": "launchpad", "kind": "user", "body": "hello", "created_ms": 1}],
+        "branches": [{"session_uid": "launchpad", "id": "main", "name": "main", "head_node_id": 1, "rev": 2, "updated_ms": 0}],
+        "models": image_models(), "selection": {"model": "model-a", "effort": "high"},
+        "permissions": {"mode": "ask", "sandbox": "workspace-write", "allow_network": false}
+    })).unwrap_or_else(|err| panic!("snapshot: {err}")));
+    assert_eq!(app.launchpad_team, None);
+    app.permission_menu_open = true;
+    let vm = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, String::new(), false, false, false);
+    assert!(vm.menu.is_some_and(|menu| menu.items.iter().all(|item| !item.switch)));
+}
+
+#[test]
+fn a_team_brief_carries_its_files_and_a_refused_brief_gives_them_back() {
+    let mut app = launchpad_app();
+    let vm = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, String::new(), false, false, true);
+    assert!(vm.attachable, "the team Launchpad shows the attach key");
+    app.composer.set_draft_text("launchpad", "main", "Read the screenshot".to_owned());
+    attach_ready(&mut app, "att-1", "image/png");
+    assert_eq!(crate::tray_attachments::measure_height(&app), crate::tray_attachments::TRAY_ATTACH_H);
+    let intent = app.submit_composer("launchpad", "main");
+    let Some(ClientIntent::CreateTeam { attachments, op_id, .. }) = intent else { panic!("brief: {intent:?}") };
+    assert_eq!(attachments, vec![crate::state::AttachmentBlobRef { hash: IMAGE_HASH.to_owned(), mime: "image/png".to_owned() }]);
+    let projected = ClientIntent::CreateTeam {
+        op_id: op_id.clone(), workspace: "/w".to_owned(), preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
+        brief: "b".to_owned(), selection: None, session_uid: None, attachments,
+    }.project(&mut app.state).unwrap_or_else(|err| panic!("project: {err}"));
+    assert_eq!(projected["command"]["attachments"], json!([{"type": "blob", "hash": IMAGE_HASH, "mime": "image/png"}]));
+    assert!(app.composer.draft_for("launchpad", "main").attachments.is_empty(), "the files move with the brief");
+    assert_eq!(app.team_create.as_ref().map(|pending| pending.blobs().len()), Some(1), "the pending brief shows its file");
+
+    app.fail_team_create(&op_id, "No team");
+    let draft = app.composer.draft_for("launchpad", "main");
+    assert_eq!(draft.text, "Read the screenshot");
+    assert_eq!(draft.attachments.len(), 1, "a refused brief gives its files back");
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+}
+
+#[test]
+fn a_team_post_carries_its_files_shows_them_at_once_and_a_refused_post_gives_them_back() {
+    let mut app = active_team(image_models(), json!([member("lead", true, "model-a"), member("w1", false, "model-a")]));
+    assert_eq!(app.active_composer_draft_key(), Some(("team:4".to_owned(), "main".to_owned())));
+    attach_ready(&mut app, "att-1", "image/png");
+    assert_eq!(app.composer.draft_for("team:4", "main").attachments.len(), 1, "a paste lands in the team draft");
+    assert!(app.composer.draft_for("lead", "main").attachments.is_empty());
+    let intent = app.submit_team_post();
+    let Some(ClientIntent::TeamPost { attachments, op_id, body, .. }) = intent else { panic!("post: {intent:?}") };
+    assert!(body.is_empty(), "a post may carry files alone");
+    assert_eq!(attachments.len(), 1);
+    let team = app.team.as_ref().unwrap_or_else(|| panic!("team"));
+    let (_, pending) = team.pending_posts.last().unwrap_or_else(|| panic!("pending post"));
+    assert_eq!(pending.blobs.first().map(|blob| blob.content_hash.as_str()), Some(IMAGE_HASH),
+        "the pending post draws the image the tray already showed");
+    let message = pending.message;
+    app.open_viewer("viewer:open", &format!("post:{message}:0"));
+    assert!(app.viewer.is_open(), "a pending post's image opens the viewer");
+    app.reset_viewer();
+
+    app.settle_team_post(4, &op_id, None, Some("Refused".to_owned()));
+    assert_eq!(app.composer.draft_for("team:4", "main").attachments.len(), 1, "a refused post gives its files back");
+}
+
+#[test]
+fn a_posted_image_opens_the_viewer_from_the_team_stream() {
+    let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
+    let snap: team::TeamSnapshot = serde_json::from_value(json!({
+        "team": 4, "lead": "lead", "last_seq": 2, "members": [member("lead", true, "model-a"), member("w1", false, "model-a")],
+        "main": [{"type": "post", "message": 7, "to": "w1", "body": "Look at this", "created_ms": 10,
+            "blobs": [{"slot": "attachment:0", "recipe_hash": IMAGE_HASH, "content_hash": IMAGE_HASH,
+                "mime": "image/png", "byte_len": 64, "image_size": [40, 30]}]}],
+    }))
+    .unwrap_or_else(|err| panic!("team: {err}"));
+    app.load_team_snapshot(snap);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let thumb = frame.scene.hit_regions.iter().find(|hit| hit.action == "viewer:open" && hit.payload == "post:7:0");
+    assert!(thumb.is_some(), "the human post draws its thumbnail");
+    app.open_viewer("viewer:open", "post:7:0");
+    assert_eq!(app.viewer.current().map(|item| item.hash.clone()).as_deref(), Some(IMAGE_HASH));
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 4, "lead": "lead", "last_seq": 3, "members": [member("lead", true, "model-a")], "main": [],
+    })).unwrap_or_else(|err| panic!("team: {err}")));
+    app.drop_orphaned_viewer();
+    assert!(!app.viewer.is_open(), "the viewer closes when its post leaves");
+}
+
+#[test]
+fn a_team_send_blocks_images_only_when_every_recipient_reads_text() {
+    let models = image_models();
+    let mut app = active_team(models.clone(), json!([member("lead", true, "model-a"), member("w1", false, "model-t")]));
+    attach_ready(&mut app, "att-1", "image/png");
+    assert_eq!(app.team_send_blocked(), None, "the Lead reads images");
+    if let Some(team) = app.team.as_mut() { team.selected_targets = vec!["w1".to_owned()]; }
+    assert_eq!(app.team_send_blocked().as_deref(), Some("model-t reads text only"));
+    assert!(app.submit_team_post().is_none(), "Enter never sends an image a text model would get");
+    if let Some(team) = app.team.as_mut() { team.selected_targets = vec!["everyone".to_owned()]; }
+    assert_eq!(app.team_send_blocked(), None, "everyone sends while the Lead reads images");
+
+    let mut app = active_team(models, json!([member("lead", true, "model-t"), member("w1", false, "model-t")]));
+    attach_ready(&mut app, "att-1", "image/png");
+    if let Some(team) = app.team.as_mut() { team.selected_targets = vec!["everyone".to_owned()]; }
+    assert_eq!(app.team_send_blocked().as_deref(), Some("model-t reads text only"));
+
+    let mut app = launchpad_app();
+    app.state.model_selection = Some(serde_json::from_value(json!({"model": "model-t", "effort": "auto"}))
+        .unwrap_or_else(|err| panic!("selection: {err}")));
+    attach_ready(&mut app, "att-1", "image/png");
+    let vm = crate::deck_vm::build_deck_vm(&app, crate::pulse::PulseState::Idle, "x".to_owned(), false, false, true);
+    assert_eq!(vm.send, crate::deck::SendState::Blocked { reason: "model-t reads text only".to_owned() });
+}
+
+#[test]
+fn the_launchpad_deck_grows_down_then_moves_up_then_scrolls() {
+    let line_h = crate::tokens::TypeRole::Prompt.metrics().line_height;
+    let mut app = launchpad_app();
+    let deck = |app: &mut VfWebApp, lines: usize| {
+        let text = (0..lines).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        app.composer.set_draft_text("launchpad", "main", text);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let deck = frame.scene.hit_regions.iter().find(|hit| hit.action == "deck:bg").map(|hit| hit.rect)
+            .unwrap_or_else(|| panic!("deck"));
+        let input = frame.scene.dom_anchors.iter().find(|a| a.id == "vf-composer").map(|a| a.rect)
+            .unwrap_or_else(|| panic!("composer"));
+        (deck, input, frame.composer_scrolls)
+    };
+    let (rest, rest_input, _) = deck(&mut app, 1);
+    let (two, ..) = deck(&mut app, 2);
+    assert_eq!(two, rest, "two lines fit the resting deck");
+    let (five, five_input, scrolls) = deck(&mut app, 5);
+    assert_eq!(five.y, rest.y, "the deck first grows down from where it rests");
+    assert!((five.h - rest.h - 3.0 * line_h).abs() < 0.01 && !scrolls);
+    assert!(five_input.h >= 5.0 * line_h && (five_input.h - rest_input.h - 3.0 * line_h).abs() < 0.01);
+    let mut previous = five;
+    let mut moved_up = false;
+    let mut lines = 5;
+    let floor = 900.0 - 24.0;
+    let stage_bottom = 900.0;
+    loop {
+        lines += 1;
+        let (next, input, scrolls) = deck(&mut app, lines);
+        if scrolls {
+            assert_eq!(next, previous, "the deck holds once both edges are reached");
+            assert!(input.h < lines as f32 * line_h);
+            break;
+        }
+        assert!(input.h >= lines as f32 * line_h, "line {lines} fits without scrolling");
+        assert!((next.h - previous.h - line_h).abs() < 0.01, "each line grows the deck by one line");
+        if next.y < previous.y {
+            if moved_up {
+                assert!((next.bottom() - previous.bottom()).abs() < 0.01, "the bottom holds while the group moves up");
+            }
+            assert!((next.bottom() - floor).abs() < 0.01, "the deck bottom stops 24 px above the stage bottom");
+            moved_up = true;
+        } else {
+            assert!(!moved_up, "the deck never grows down again once the group moves up");
+        }
+        assert!(next.bottom() < stage_bottom);
+        previous = next;
+        assert!(lines < 60, "the deck stops growing");
+    }
+    assert!(moved_up, "the group moves up before the text area scrolls");
+    let title = previous.y - 41.0;
+    assert!((title - (crate::tokens::TOPBAR_H + 24.0)).abs() < line_h, "the group stops 24 px below the top bar");
+    let (back, ..) = deck(&mut app, 1);
+    assert_eq!(back, rest, "removing lines walks the same path back");
+}
+
+#[test]
+fn a_stream_draft_grows_upward_to_half_the_stage_then_scrolls() {
+    let line_h = crate::tokens::TypeRole::Prompt.metrics().line_height;
+    let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
+    let anchor = |app: &mut VfWebApp, lines: usize| {
+        let text = (0..lines).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        app.composer.set_draft_text("team:4", "main", text);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let rect = frame.scene.dom_anchors.iter().find(|a| a.id == "vf-composer").map(|a| a.rect)
+            .unwrap_or_else(|| panic!("composer"));
+        (rect, frame.composer_scrolls)
+    };
+    let (one, _) = anchor(&mut app, 1);
+    let mut cap = 0;
+    for lines in 2..80 {
+        let (rect, scrolls) = anchor(&mut app, lines);
+        if scrolls {
+            cap = lines - 1;
+            let (held, _) = anchor(&mut app, lines - 1);
+            assert_eq!(rect, held, "past the limit the composer scrolls instead of growing");
+            break;
+        }
+        assert!((rect.h - one.h - (lines - 1) as f32 * line_h).abs() < 0.01, "line {lines} grows a whole line");
+        assert!((rect.bottom() - one.bottom()).abs() < 0.01, "the text area grows upward");
+        assert!(rect.h >= lines as f32 * line_h);
+    }
+    let stage_h = 900.0 - crate::tokens::TOPBAR_H;
+    assert_eq!(cap, crate::deck_vm::flow_max_lines(stage_h), "the limit is half the stage in whole lines");
+    assert!(cap >= 5 && cap as f32 * line_h <= stage_h * 0.5);
+}
+
+#[test]
+fn the_host_wrap_count_grows_the_deck_when_it_wraps_more_lines() {
+    let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
+    app.composer.set_draft_text("team:4", "main", "short".to_owned());
+    let rect = |app: &mut VfWebApp| app.render_frame(1440.0, 900.0, 1.0).scene.dom_anchors.iter()
+        .find(|a| a.id == "vf-composer").map(|a| a.rect).unwrap_or_else(|| panic!("composer"));
+    let one = rect(&mut app);
+    app.dispatch_ui_event(UiEvent::ComposerWrap { text: "short".to_owned(), width: one.w, lines: 3 });
+    let three = rect(&mut app);
+    assert!((three.h - one.h - 2.0 * crate::tokens::TypeRole::Prompt.metrics().line_height).abs() < 0.01);
+    app.dispatch_ui_event(UiEvent::ComposerWrap { text: "short".to_owned(), width: one.w + 40.0, lines: 3 });
+    assert_eq!(rect(&mut app), one, "a count for another width does not apply");
+}
+
+#[test]
+fn the_team_launchpad_slash_menu_hides_single_agent_commands_and_enter_runs_the_row_shown() {
+    let mut app = launchpad_app();
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "/".to_owned() });
+    assert!(app.composer.slash_menu_open);
+    let shown: Vec<String> = crate::mention_menu::build_slash_items(&app.composer, &app.state, "/", app.hide_solo_slash())
+        .into_iter().filter(|item| item.action == "composer:run_slash").map(|item| item.label).collect();
+    for solo in ["/tree", "/fork", "/rewind", "/handoff", "/review", "/btw", "/plan", "/memory"] {
+        assert!(!shown.iter().any(|label| label == solo), "a team Launchpad hides {solo}");
+    }
+    assert!(shown.iter().any(|label| label == "/clear") && shown.iter().any(|label| label == "/model"));
+    let keyed: Vec<String> = app.composer.filtered_slash_commands("/", app.hide_solo_slash())
+        .into_iter().map(|cmd| cmd.command.to_owned()).collect();
+    assert_eq!(shown, keyed, "the rows drawn are the rows the keys walk");
+    app.composer.slash_selected = 1;
+    let outcome = app.composer.handle_key_down("launchpad", "main", "Enter", false, 13, false, app.hide_solo_slash());
+    assert_eq!(outcome, crate::composer::ComposerKeyOutcome::RunSlash(keyed[1].clone()), "Enter runs the selected row");
+    let palette = crate::bridge::build_palette_items(&app.state, &app.sessions, &[], 0, app.hide_solo_slash());
+    assert!(!palette.iter().any(|item| item.payload == "/tree"), "the palette hides single agent commands too");
+}

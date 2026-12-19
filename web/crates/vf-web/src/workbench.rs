@@ -725,6 +725,7 @@ pub fn render_workbench_frame(
     };
     let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
     let active_deck_rect;
+    let mut composer_scrolls = false;
     let mut toast_deck = None;
     let mut composer_pointer_inert = overlay_obscuring
         || app.sessions_new_menu_open
@@ -764,8 +765,10 @@ pub fn render_workbench_frame(
         let starters = build_launchpad_starters(&app.sessions, &project_cmds, changes_summary.files);
         let models = build_launchpad_models(&app.state);
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        let attachments_target_h = if app.team_preset().is_some() { 0.0 } else { crate::tray_attachments::measure_height(app) };
+        let attachments_target_h = crate::tray_attachments::measure_height(app);
         let (_, attachments_h) = app.deck_tray.sync(0.0, attachments_target_h, app.now_ms);
+        let hero_text_w = crate::tokens::single_axis_bounds(stage.x, stage.w, narrow).1 - 30.0;
+        let input_lines = crate::deck_vm::composer_lines(app, &draft_text, hero_text_w);
         let ws_editor_rows = app.workspace_editor_rows();
         let ws_editor_view = app.workspace_editor.as_ref().map(|editor| {
             let show_spinner = editor.submitting_since_ms.is_some_and(|started| {
@@ -792,7 +795,7 @@ pub fn render_workbench_frame(
             &ws_path,
             ws_editor_view.as_ref(),
             &starters,
-            app.launchpad_team.is_some(),
+            input_lines,
             &models,
             empty_catalog.as_ref(),
             attachments_h,
@@ -817,6 +820,8 @@ pub fn render_workbench_frame(
             ));
         }
         let mut vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), deck_disabled, false, true);
+        vm.input_extra_h = launchpad_drawn.input_extra_h;
+        composer_scrolls = launchpad_drawn.input_scrolls;
         if app.launchpad_send_waiting {
             vm.placeholder.clear();
         }
@@ -905,26 +910,14 @@ pub fn render_workbench_frame(
                 .is_some_and(|r| r.phase == RunPhase::Running);
         crate::tray_queue::sync(app, deck_running, narrow);
         let queue_target_h = if has_team { 0.0 } else { crate::tray_queue::measure_height(app) };
-        let attachments_target_h = if app.team_preset().is_some() { 0.0 } else { crate::tray_attachments::measure_height(app) };
+        let attachments_target_h = crate::tray_attachments::measure_height(app);
         let (queue_h, attachments_h) =
             app.deck_tray
                 .sync(queue_target_h, attachments_target_h, app.now_ms);
         let tray_h = queue_h + attachments_h;
-        // A draft that wraps grows the text area upward, up to 40 percent of the stage.
-        let input_extra_h = {
-            let prompt_tm = TypeRole::Prompt.metrics();
-            let text_w = (deck_rect.w - 30.0).max(80.0);
-            let lines = if draft_text.is_empty() {
-                1
-            } else {
-                crate::browser_measure::LiveMeasurer::new(&app.measurer)
-                    .wrap_lines(&draft_text, text_w, prompt_tm.size, false, FontWeight::Regular)
-                    .len()
-                    .max(1)
-            };
-            let max_extra = (stage.h * 0.4 - 28.0).max(0.0);
-            ((lines - 1) as f32 * prompt_tm.line_height).min(max_extra)
-        };
+        // A draft that wraps grows the text area upward by whole lines, up to half the stage.
+        let (input_extra_h, scrolls) = crate::deck_vm::flow_input_growth(app, &draft_text, deck_rect.w - 30.0, stage.h);
+        composer_scrolls = scrolls;
         deck_rect = crate::deck_tray::DeckTrayState::apply_to_deck_rect(deck_rect, tray_h + input_extra_h);
 
         let launchpad_sent = std::mem::take(&mut app.launchpad_send_waiting);
@@ -1018,11 +1011,12 @@ pub fn render_workbench_frame(
             let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
             let checkpoint = align_moving_tail.then(|| scene.checkpoint());
             let sticky = (team.sticky_shown, team.sticky_started_ms);
+            let brief_files = app.team_create.as_ref().map(|pending| pending.blobs()).unwrap_or_default();
             let mut draw = |scene: &mut SceneBuilder, team: &mut crate::app::team::TeamState, scroll_y| crate::team_feed::render(
                 scene, &pal, &measure, team, &app.state, &mut app.fold, stage, scroll_y,
                 app.bento_scroll_x, app.now_ms, wall_ms, app.state.clock_offset_ms, narrow, bottom_pad,
                 peeked_uid, selection_enabled, &mut app.turn_tops,
-                app.team_create.as_ref().map(|pending| pending.brief.as_str()), app.reduced_motion, anchoring,
+                app.team_create.as_ref().map(|pending| (pending.brief.as_str(), brief_files.as_slice())), app.reduced_motion, anchoring,
             );
             let layout = draw(&mut scene, team, effective_scroll_y);
             if let Some(target) = tail_offset(layout, effective_scroll_y)
@@ -1402,7 +1396,7 @@ pub fn render_workbench_frame(
         {
             (crate::mention_menu::build_at_items(&app.state, app.team.as_ref(), query), true, app.mention_selected)
         } else if app.composer.slash_menu_open {
-            (crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text, app.team.is_some()), false, app.composer.slash_selected)
+            (crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text, app.hide_solo_slash()), false, app.composer.slash_selected)
         } else { return None };
         if items.is_empty() { return None; }
         let selected = selected.min(items.len().saturating_sub(1));
@@ -1593,6 +1587,7 @@ pub fn render_workbench_frame(
         next_timer_ms: app.compute_next_timer_ms(),
         live_announcement: app.live_announcement.take(),
         composer_clip: None,
+        composer_scrolls,
         intents: std::mem::take(&mut app.frame_intents),
     }
 }

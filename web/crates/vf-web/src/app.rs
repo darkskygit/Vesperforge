@@ -295,6 +295,12 @@ pub enum UiEvent {
     ComposerInput {
         text: String,
     },
+    /// Lines the host's text field wraps `text` to at `width`.
+    ComposerWrap {
+        text: String,
+        width: f32,
+        lines: usize,
+    },
     ClearTextSelection,
     ComposerFocus {
         focused: bool,
@@ -564,6 +570,9 @@ pub struct RenderedAppFrame {
     /// Clip rect of the composer while a layout transition animates (section 14.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_clip: Option<Rect>,
+    /// The draft has more lines than the composer shows. Until then the composer never scrolls.
+    #[serde(default)]
+    pub composer_scrolls: bool,
     /// Reads and queued submits the shell runs without a user event.
     #[serde(
         default,
@@ -695,6 +704,8 @@ pub struct VfWebApp {
     pub state: ClientState,
     pub team: Option<team::TeamState>,
     pub(crate) launchpad_team: Option<team::TeamPresetOption>,
+    /// The empty conversation `launchpad_team` was chosen for. Another one starts as a team again.
+    pub(crate) launchpad_addr: Option<(String, String)>,
     pub(crate) team_create: Option<team_flow::TeamCreate>,
     pub(crate) retire_member: Option<RetireMember>,
     pub(crate) archive_team: Option<ArchiveTeam>,
@@ -925,8 +936,13 @@ impl VfWebApp {
             && self.state.external_approval().is_none()
             && !self
                 .composer
-                .filtered_slash_commands(&draft.text)
+                .filtered_slash_commands(&draft.text, self.hide_solo_slash())
                 .is_empty()
+    }
+
+    /// A team, its Launchpad and a read only member view hide the commands only a single agent runs.
+    pub(crate) fn hide_solo_slash(&self) -> bool {
+        self.team_preset().is_some() || self.state.is_read_only_member()
     }
 
     /// True when a pending Plan or Ask card can receive `Tab` focus from the Deck.
@@ -1024,6 +1040,7 @@ impl VfWebApp {
             state: ClientState::new(safe_mode),
             team: None,
             launchpad_team: None,
+            launchpad_addr: None,
             team_create: None,
             retire_member: None,
             archive_team: None,
@@ -1871,10 +1888,6 @@ impl VfWebApp {
         }
     }
 
-    pub fn team_text_only(&self) -> bool {
-        self.team_preset().is_some()
-    }
-
     pub(crate) fn is_empty_launchpad(&self) -> bool {
         self.team.is_none()
             && self.state.active_branch_path().iter().all(|node| node.kind == NodeKind::Config)
@@ -1976,7 +1989,6 @@ impl VfWebApp {
         self.draft_store.signed_in();
         self.team = None;
         self.team_create = None;
-        self.launchpad_team = None;
         let before = self.snapshot_marks();
         let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         if !snap.models.is_empty() {
@@ -1986,6 +1998,7 @@ impl VfWebApp {
             }
         }
         self.state.load_snapshot(snap);
+        self.settle_launchpad_team();
         self.reconcile_page_runs();
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
@@ -2169,6 +2182,9 @@ impl VfWebApp {
     ) {
         if self.state.session.as_ref().is_some_and(|s| s.uid == session_uid) {
             self.state.worktree_info = info;
+            if !self.team_available() {
+                self.launchpad_team = None;
+            }
         }
     }
 
@@ -2385,11 +2401,6 @@ impl VfWebApp {
         }
         if snap.member.is_none() {
             self.team_create = None;
-            let same_launchpad = self.state.session.as_ref().is_some_and(|session| session.uid == snap.addr.session)
-                && self.state.active_branch_id() == Some(snap.addr.branch.as_str());
-            if !same_launchpad {
-                self.launchpad_team = None;
-            }
             self.retire_member = None;
             self.archive_team = None;
         }
@@ -2399,11 +2410,7 @@ impl VfWebApp {
         self.state.load_path_snapshot(snap);
         self.drop_orphaned_viewer();
         self.restore_run_telemetry();
-        if !self.is_empty_launchpad() {
-            self.launchpad_team = None;
-        } else if self.launchpad_team == Some(team::TeamPresetOption::Full) && !self.team_full_allowed() {
-            self.launchpad_team = Some(team::TeamPresetOption::WorkspaceWrite);
-        }
+        self.settle_launchpad_team();
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
         self.sync_project_declarations();
@@ -3823,7 +3830,7 @@ impl VfWebApp {
             || self.viewer.is_animating(self.now_ms)
             || self.handoff_tick.is_animating(self.now_ms)
             || (self.host_menu_open && self.host_menu_controls.is_animating(self.now_ms))
-            || (self.team_preset().is_none() && self.send_waits_for_upload())
+            || self.send_waits_for_upload()
             || self.streaming_reveal.is_animating()
             || self.any_surface_anim_active()
             || (!self.reduced_motion && self.btw.is_animating())
@@ -4655,6 +4662,13 @@ impl VfWebApp {
                     self.state.toast_action = None;
                 }
             }
+            UiEvent::ComposerWrap { text, width, lines } => {
+                let wrap = crate::composer::DomWrap { text, width, lines: lines.max(1) };
+                if self.composer.dom_wrap.as_ref() != Some(&wrap) {
+                    self.composer.dom_wrap = Some(wrap);
+                    self.needs_rerender = true;
+                }
+            }
             UiEvent::ComposerInput { text } => {
                 if self.state.is_read_only_member() {
                     return intents;
@@ -4853,12 +4867,6 @@ impl VfWebApp {
                     && !self.composer.slash_menu_open
                     && !self.mention_open
                 {
-                    if self.launchpad_team.is_some() {
-                        if self.composer.draft_for(&session_uid, &branch_id).text.trim().is_empty() {
-                            self.launchpad_team = None;
-                        }
-                        return intents;
-                    }
                     if self.composer.cancel_queue_edit(&session_uid, &branch_id) {
                         return intents;
                     }
@@ -4944,7 +4952,7 @@ impl VfWebApp {
                     && key_code != 229
                 {
                     let draft = self.composer.draft_for(&session_uid, &branch_id);
-                    let items = crate::mention_menu::build_slash_items(&self.composer, &self.state, &draft.text, self.team.is_some());
+                    let items = crate::mention_menu::build_slash_items(&self.composer, &self.state, &draft.text, self.hide_solo_slash());
                     if !items.is_empty() {
                         match key.as_str() {
                             "ArrowDown" => {
@@ -4985,6 +4993,7 @@ impl VfWebApp {
                     shift,
                     key_code,
                     is_composing,
+                    self.hide_solo_slash(),
                 );
                 match outcome {
                     ComposerKeyOutcome::Submit => {
@@ -5024,15 +5033,11 @@ impl VfWebApp {
             }
             UiEvent::ComposerPasteFiles { files } | UiEvent::StageDropFiles { files } => {
                 self.composer.drop_target_active = false;
-                if self.team_preset().is_some() {
-                    self.team_error("Team posts take text only");
-                    return intents;
-                }
-                for f in files {
-                    if !session_uid.is_empty() {
+                if let Some((scope, branch)) = self.active_composer_draft_key() {
+                    for f in files {
                         self.composer.add_attachment(
-                            &session_uid,
-                            &branch_id,
+                            &scope,
+                            &branch,
                             DraftAttachment {
                                 id: f.id,
                                 name: f.name,
@@ -5047,18 +5052,16 @@ impl VfWebApp {
                 }
             }
             UiEvent::StageDragOver { active } => {
-                self.composer.drop_target_active = active && self.team_preset().is_none();
+                self.composer.drop_target_active = active && self.active_composer_draft_key().is_some();
             }
             UiEvent::ComposerAttachmentUpdated { id, state } => {
-                if !session_uid.is_empty() {
-                    self.composer
-                        .update_attachment_state(&session_uid, &branch_id, &id, state);
+                if let Some((scope, branch)) = self.active_composer_draft_key() {
+                    self.composer.update_attachment_state(&scope, &branch, &id, state);
                 }
             }
             UiEvent::ComposerAttachmentRemoved { id } => {
-                if !session_uid.is_empty() {
-                    self.composer
-                        .remove_attachment(&session_uid, &branch_id, &id);
+                if let Some((scope, branch)) = self.active_composer_draft_key() {
+                    self.composer.remove_attachment(&scope, &branch, &id);
                 }
             }
             UiEvent::Visibility { hidden } => {
@@ -5593,11 +5596,19 @@ impl VfWebApp {
         }
         let Some(item) = self.viewer.current() else { return };
         let hash = item.hash.as_str();
+        let in_team = self.team.as_ref().is_some_and(|team| {
+            team.snapshot.main.iter().filter_map(|entry| match entry {
+                team::TeamMainEntry::Post(post) => Some(post),
+                _ => None,
+            }).chain(team.pending_posts.iter().map(|(_, post)| post))
+                .any(|post| post.blobs.iter().any(|blob| blob.content_hash == hash))
+        }) || self.team_create.as_ref().is_some_and(|create| create.blobs().iter().any(|blob| blob.content_hash == hash));
         let in_peek = self.active_member_peek().and_then(|_| self.peek_stream.as_deref())
             .is_some_and(|state| state.active_branch_path().iter().flat_map(|node| &node.blobs)
                 .any(|blob| blob.content_hash == hash));
         if !self.state.active_branch_path().iter().flat_map(|node| &node.blobs).any(|blob| blob.content_hash == hash)
             && !in_peek
+            && !in_team
             && !self.active_draft_attachments().iter().any(|a| crate::tray_attachments::image_handle(a) == Some(hash))
             && !self.active_plugin().and_then(|id| self.state.plugin_view_data.get(id)).is_some_and(|data| contains_hash(data, hash))
         {
@@ -5605,17 +5616,47 @@ impl VfWebApp {
         }
     }
 
-    /// Opens the image viewer on a stream thumbnail (`node:index`) or a draft attachment.
+    /// The team post and file index a thumbnail payload names: `post:{message}:{index}`, or a
+    /// brief's prompt drawn before the Lead stored it, whose node id is the negated message id.
+    pub(crate) fn team_post_image(&self, payload: &str) -> Option<(i64, usize)> {
+        payload.strip_prefix("post:").and_then(parse_viewer_payload).or_else(|| {
+            parse_viewer_payload(payload).filter(|(node, _)| *node < 0 && self.team.is_some()).map(|(node, idx)| (-node, idx))
+        })
+    }
+
+    /// The files of a team post by its message id, the person's pending posts included. Message
+    /// `0` is the brief of a team still starting.
+    pub(crate) fn team_post_files(&self, message: i64) -> Option<Vec<crate::stream::StreamAttachment>> {
+        if message == 0 && let Some(create) = &self.team_create {
+            return Some(create.blobs().iter().map(crate::bridge::stream_attachment).collect());
+        }
+        let team = self.team.as_ref()?;
+        team.snapshot.main.iter().find_map(|entry| match entry {
+            team::TeamMainEntry::Post(post) if post.message == message => Some(post),
+            _ => None,
+        }).or_else(|| team.pending_posts.iter().map(|(_, post)| post).find(|post| post.message == message))
+            .map(crate::team_feed::post_attachments)
+    }
+
+    /// Opens the image viewer on a stream thumbnail (`node:index`), a team post thumbnail
+    /// (`post:message:index`) or a draft attachment.
     fn open_viewer(&mut self, action: &str, payload: &str) {
         let origin = self.last_frame.as_ref().and_then(|f| {
             let id = format!("{action}:{payload}");
             f.hit_regions.iter().rev().find(|r| r.id == id).map(|r| r.rect)
         });
+        let post = self.team_post_image(payload);
         let (items, index) = if action == "viewer:open_draft" {
             let draft = self.active_draft_attachments();
             let all = crate::tray_attachments::viewer_items(&draft);
             let index = all.iter().position(|(id, _)| id == payload);
             (all.into_iter().map(|(_, item)| item).collect::<Vec<_>>(), index)
+        } else if let Some((message, idx)) = post {
+            let Some(files) = self.team_post_files(message) else { return };
+            let images: Vec<_> = files.iter().enumerate().filter(|(_, a)| a.is_image())
+                .map(|(i, a)| (i, a.viewer_item())).collect();
+            let index = images.iter().position(|(i, _)| *i == idx);
+            (images.into_iter().map(|(_, item)| item).collect(), index)
         } else {
             let Some((node, idx)) = payload
                 .split_once(':')
@@ -6511,6 +6552,8 @@ fn find_plugin_group(data: &Value, hash: &str) -> Option<(Vec<Value>, usize)> {
 mod tests;
 #[cfg(test)]
 mod menu_tests;
+#[cfg(test)]
+mod team_default_tests;
 
 #[cfg(all(test, feature = "visual-fixture"))]
 mod fixture_clock_tests {
@@ -6532,4 +6575,10 @@ mod fixture_clock_tests {
         live.set_clock_offset_ms(-28_800_000);
         assert_eq!(live.state.clock_offset_ms, -28_800_000);
     }
+}
+
+/// Splits a viewer payload `id:index`.
+fn parse_viewer_payload(payload: &str) -> Option<(i64, usize)> {
+    let (id, index) = payload.rsplit_once(':')?;
+    Some((id.parse().ok()?, index.parse().ok()?))
 }

@@ -1236,12 +1236,15 @@ function syncDomAnchors(frame) {
   InputAnchorPool.syncEphemeral(ephemeralAnchor, frame);
 }
 
+function reportComposerWrap(t = textarea, width = parseFloat(t.style.width), height = t.style.height, top = t.scrollTop) {
+  t.style.height = "0px"; const lines = Math.max(1, Math.round(t.scrollHeight / parseFloat(t.style.lineHeight))); t.style.height = height; t.scrollTop = top;
+  if (t.value && width) dispatchAndExecute({ type: "composer_wrap", text: t.value, width, lines }); }
 // The two DOM text inputs the canvas anchors: the resident composer and the ephemeral input of
 // the command palette and inline filters. Neither is ever disabled or removed, which would end
 // an input method composition and drop its undo stack. A hidden input is parked off screen on
 // the compositor, and a moving one only changes its transform.
 const InputAnchorPool = {
-  composerParked: true,
+  composerParked: true, wrapText: "", wrapW: 0,
   // The composer was hidden during a composition. It gives up focus at compositionend.
   composerBlurPending: false,
   rename: null,
@@ -1287,7 +1290,7 @@ const InputAnchorPool = {
       this.place(textarea, anchor);
       this.composerParked = false;
       this.composerBlurPending = false;
-      textarea.style.pointerEvents = anchor.inert ? "none" : "auto";
+      textarea.style.pointerEvents = anchor.inert ? "none" : "auto"; if (!textarea.classList.toggle("vf-scrolls", Boolean(frame.composer_scrolls)) && textarea.scrollTop) textarea.scrollTop = 0;
       textarea.style.color = frame.composer_theme.foreground;
       textarea.style.fontFamily = frame.composer_theme.font_sans;
       textarea.style.fontSize = `${frame.composer_theme.font_size_px}px`;
@@ -1310,6 +1313,7 @@ const InputAnchorPool = {
       if (!imeComposing && textarea.value !== frame.composer_text) {
         textarea.value = frame.composer_text;
       }
+      if (textarea.value && (textarea.value !== this.wrapText || Math.abs(anchor.rect.w - this.wrapW) >= 0.5)) { this.wrapText = textarea.value; this.wrapW = anchor.rect.w; queueMicrotask(() => this.composerParked || reportComposerWrap()); }
       return;
     }
     textarea.style.pointerEvents = "";
@@ -3529,10 +3533,6 @@ function keepLocalPreview(handle, bitmap) {
 
 async function uploadAndAttachFiles(files, eventType) {
   if (files.length === 0) return;
-  if (client?.team_text_only()) {
-    await dispatchAndExecute({ type: eventType, files: [] });
-    return;
-  }
   const metas = await Promise.all(files.map(async (file, idx) => {
     const meta = {
       id: `att-${Date.now()}-${idx}`,

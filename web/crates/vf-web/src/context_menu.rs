@@ -314,6 +314,10 @@ impl VfWebApp {
             "view:image" => Some((payload.to_owned(), "image".to_owned())),
             "viewer:image" => self.viewer.current().filter(|item| item.hash.len() == 64).map(|item| (item.hash.clone(), item.name.clone())),
             _ => {
+                if let Some((message, idx)) = self.team_post_image(payload) {
+                    let files = self.team_post_files(message)?;
+                    return files.get(idx).filter(|a| a.is_image()).map(|a| (a.content_hash.clone(), a.name.clone()));
+                }
                 let (node, idx) = payload.split_once(':')?;
                 let (node, idx) = (node.parse::<i64>().ok()?, idx.parse::<usize>().ok()?);
                 let turns = self.stream_turns();

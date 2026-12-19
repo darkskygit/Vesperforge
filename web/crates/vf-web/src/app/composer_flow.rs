@@ -114,6 +114,8 @@ impl VfWebApp {
                 source_branch,
             } => {
                 if sid != source_session && self.state.nodes.is_empty() {
+                    // An edited prompt carried to a new session stays with a single agent.
+                    self.launchpad_team = None;
                     self.composer
                         .clear_branch_draft(&source_session, &source_branch);
                     self.composer
@@ -268,6 +270,10 @@ impl VfWebApp {
         branch_id: &str,
     ) -> Option<ClientIntent> {
         if self.launchpad_team.is_some() {
+            // A project command fills the brief from its template before the brief goes out.
+            if let Some(action) = self.project_slash_action(session_uid, branch_id) {
+                return self.expand_project_slash(&action, session_uid, branch_id);
+            }
             return self.submit_launchpad_team(session_uid, branch_id);
         }
         let draft = self.composer.draft_for(session_uid, branch_id);
@@ -331,20 +337,23 @@ impl VfWebApp {
                 self.composer.set_draft_text(session_uid, branch_id, prompt);
                 return self.submit_composer(session_uid, branch_id);
             }
-            if let Some(command) = self
-                .composer
-                .project_commands
-                .iter()
-                .find(|cmd| cmd.label.eq_ignore_ascii_case(name))
-            {
-                let action = command.action.clone();
-                return self.expand_project_slash(&action, session_uid, branch_id);
-            }
+        }
+        if let Some(action) = self.project_slash_action(session_uid, branch_id) {
+            return self.expand_project_slash(&action, session_uid, branch_id);
         }
         if self.hold_enter_for_approval() {
             return None;
         }
         self.submit_composer(session_uid, branch_id)
+    }
+
+    /// The action of the project command a draft not yet expanded starts with.
+    fn project_slash_action(&self, session_uid: &str, branch_id: &str) -> Option<String> {
+        let draft = self.composer.draft_for(session_uid, branch_id);
+        let (name, _) = split_slash(&draft.text).filter(|_| !draft.expanded_slash)?;
+        self.composer.project_commands.iter()
+            .find(|cmd| cmd.label.eq_ignore_ascii_case(name))
+            .map(|cmd| cmd.action.clone())
     }
 
     pub(super) fn expand_project_slash(
@@ -458,11 +467,23 @@ impl VfWebApp {
         }
     }
 
-    pub(super) fn active_draft_attachments(&self) -> Vec<DraftAttachment> {
-        let (Some(session), Some(branch)) = (self.state.session.as_ref(), self.state.active_branch_id()) else {
-            return Vec::new();
-        };
-        self.composer.draft_for(&session.uid, branch).attachments
+    /// The draft the composer edits: the team's draft in a team, else the active branch's. A
+    /// read only member view has none.
+    pub fn active_composer_draft_key(&self) -> Option<(String, String)> {
+        if let Some(key) = self.active_team_draft_key() {
+            return Some((key, "main".to_owned()));
+        }
+        if self.team.is_some() || self.state.is_read_only_member() {
+            return None;
+        }
+        let session = self.state.session.as_ref().filter(|session| !session.uid.is_empty())?;
+        Some((session.uid.clone(), self.state.active_branch_id()?.to_owned()))
+    }
+
+    pub(crate) fn active_draft_attachments(&self) -> Vec<DraftAttachment> {
+        self.active_composer_draft_key()
+            .map(|(scope, branch)| self.composer.draft_for(&scope, &branch).attachments)
+            .unwrap_or_default()
     }
 
     /// The send key shows a spinner while an attachment uploads.
@@ -488,11 +509,14 @@ impl VfWebApp {
         }
         let draft = self.composer.draft_for(&tkey, "main");
         let body = draft.text.trim().to_owned();
-        if body.is_empty() {
+        if (body.is_empty() && draft.attachments.is_empty())
+            || !super::team_flow::files_ready(&draft.attachments)
+            || self.team_send_blocked().is_some()
+        {
             return None;
         }
         let reply_to = self.team.as_ref()?.reply_to.as_ref().map(|(id, _)| *id);
-        let intent = self.send_team_post(body, reply_to, Vec::new())?;
+        let intent = self.send_team_post(body, reply_to, Vec::new(), draft.attachments)?;
         if let Some(team) = self.team.as_mut() {
             team.reply_to = None;
         }
@@ -849,9 +873,7 @@ impl VfWebApp {
         branch_id: &str,
         intents: &mut Vec<ClientIntent>,
     ) {
-        if (self.team.is_some() || self.state.is_read_only_member())
-            && matches!(cmd, "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan" | "/memory")
-        {
+        if self.hide_solo_slash() && crate::composer::is_solo_only_slash(cmd) {
             return;
         }
         if cmd == "/team" {

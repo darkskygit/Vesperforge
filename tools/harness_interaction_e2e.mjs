@@ -658,7 +658,7 @@ async function main() {
         vfObserved.client = this;
         const out = dispatch.call(this, raw);
         const ev = JSON.parse(raw);
-        if (ev.type !== "tick" && ev.type !== "pointer_move") vfTrace.push([ev.type, out.slice(0, 300)]);
+        if (ev.type !== "tick" && ev.type !== "pointer_move") vfTrace.push([ev.type, out.slice(0, 1200)]);
         return out;
       };
     })()`);
@@ -681,15 +681,48 @@ async function main() {
         state.requests.length > sent && (await evaluate('document.getElementById("vf-composer").value')) === "", 10_000);
     };
 
+    const pasteImage = name => evaluate(`(async () => {
+      const c = document.createElement("canvas");
+      c.width = 640; c.height = 400;
+      const g = c.getContext("2d");
+      const grad = g.createLinearGradient(0, 0, 640, 400);
+      grad.addColorStop(0, "#2463EB"); grad.addColorStop(1, "#E3B341");
+      g.fillStyle = grad; g.fillRect(0, 0, 640, 400);
+      g.fillStyle = "#fff"; g.fillRect(40, 40, 120, 80);
+      const blob = await new Promise(r => c.toBlob(r, "image/png"));
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], ${JSON.stringify(name)}, { type: "image/png" }));
+      const area = document.getElementById("vf-composer");
+      area.focus();
+      area.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    const uploadedTrayThumb = label => until(label, async () => {
+      const thumb = await hit("viewer:open_draft");
+      const uploading = await hit("composer:send_waiting");
+      return thumb?.rect.h === 48 && !uploading ? thumb : null;
+    }, 10_000);
+
     await navigate("/recovery");
     await evaluate(`document.querySelector('input[name=token]').value = ${JSON.stringify(token)}; document.querySelector('form').requestSubmit(); true`);
     await until("signed in", () => evaluate("document.querySelector('h1')?.textContent === 'Recovery'"));
     const codeSession = await api("/v1/sessions", { cwd: workspace });
     const failSession = await api("/v1/sessions", { cwd: workspace });
-    const open = async addr => {
+    // Every empty session starts as a team. A check of a single agent picks it from the last row of
+    // the permission menu, as a person does.
+    const teamPlaceholder = 'vfObserved.frame?.composer_placeholder === "Brief the team"';
+    const useSingleAgent = async () => {
+      await waitFrames();
+      if (!(await evaluate(teamPlaceholder))) return;
+      await click("composer:perm_menu");
+      await click("launchpad:mode", "single");
+      await until("a single agent", () => evaluate(`!(${teamPlaceholder})`));
+    };
+    const open = async (addr, { team = false } = {}) => {
       await navigate(`/?${new URLSearchParams({ session: addr.session, branch: addr.branch })}`);
       await waitForWasmObserver(evaluate);
       await until(`snapshot of ${addr.session}`, () => evaluate("vfObserved.snapshotLoads > 0"));
+      if (!team) await useSingleAgent();
     };
 
     const dragReplyAcrossCode = async () => {
@@ -2636,23 +2669,164 @@ async function main() {
     })()`);
     await until("model catalog auto-recovered", () => hit("composer:model_menu"));
 
+    // Fifty drafts of ASCII, CJK, long words, newlines and pasted lines, at two widths: the composer
+    // grows by whole lines, its text field never scrolls before the limit and its height matches the
+    // canvas deck. The Launchpad grows down, then moves up, then scrolls. The stream grows upward to
+    // half the stage, then scrolls.
+    const growWords = ["release", "checklist", "parser", "benchmark", "workspace", "deterministic"];
+    const growCjk = "团队发布检查需要逐项核对构建产物与测试结果，确保没有遗漏。";
+    const growSamples = [
+      ...Array.from({ length: 10 }, (_, i) => ({ kind: "ascii", text: Array.from({ length: 6 + i * 9 }, (_, k) => growWords[k % 6]).join(" ") })),
+      ...Array.from({ length: 10 }, (_, i) => ({ kind: "cjk", text: growCjk.repeat(2 + i * 3).slice(0, 30 + i * 70) })),
+      ...Array.from({ length: 10 }, (_, i) => ({ kind: "long-word", text: `混合 mixed ${"supercalifragilistic".repeat(1 + i * 2)} 长词，then ${growCjk.slice(0, 10 + i * 3)} end` })),
+      ...Array.from({ length: 10 }, (_, i) => ({ kind: "newline", text: Array.from({ length: 2 + i * 4 }, (_, k) => `line ${k}`).join("\n") })),
+      ...Array.from({ length: 10 }, (_, i) => ({ kind: "paste", text: Array.from({ length: 1 + i * 5 }, (_, k) =>
+        `${k}. ${growWords[k % 6]} 粘贴的第${k}行 ${"x".repeat((k % 7) * 9)}`).join("\n") })),
+    ];
+    check(growSamples.length === 50, "the autogrow gate covers 50 drafts");
+    const setGrowDraft = async (text, paste) => {
+      await evaluate(`(() => { const el = document.getElementById("vf-composer"); el.focus();
+        el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      if (paste) {
+        await cdp.send("Input.insertText", { text });
+      } else {
+        await evaluate(`(() => { const el = document.getElementById("vf-composer"); el.value = ${JSON.stringify(text)};
+          el.setSelectionRange(el.value.length, el.value.length);
+          el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+        await waitFrames(2);
+        // Typing keeps the caret line in view. A script that sets the value scrolls to the caret itself.
+        await evaluate('(() => { const el = document.getElementById("vf-composer"); el.scrollTop = el.scrollHeight; return true; })()');
+      }
+      await until("the draft renders", () => evaluate(`vfObserved.frame?.composer_text === ${JSON.stringify(text)}`));
+    };
+    const measureGrow = () => evaluate(`(() => {
+      const el = document.getElementById("vf-composer");
+      const frame = vfObserved.frame;
+      const lh = parseFloat(el.style.lineHeight) || 22;
+      const height = el.style.height, top = el.scrollTop;
+      el.style.height = "0px";
+      const lines = Math.max(1, Math.round(el.scrollHeight / lh));
+      el.style.height = height; el.scrollTop = top;
+      const hitRect = action => frame.scene.hit_regions.findLast(r => r.action === action)?.rect ?? null;
+      return { lines, lh, scrolls: Boolean(frame.composer_scrolls), scrollTop: el.scrollTop,
+        overflow: el.scrollHeight - el.clientHeight, clientH: el.clientHeight,
+        anchor: frame.scene.dom_anchors.find(a => a.id === "vf-composer")?.rect ?? null,
+        deck: hitRect("deck:bg"), title: hitRect("launchpad:workspace_edit"),
+        fade: ["--vf-fade-top", "--vf-fade-bottom"].map(name => parseFloat(getComputedStyle(el).getPropertyValue(name)) || 0),
+        vh: innerHeight };
+    })()`);
+    // A draft has settled once the field holds every line or the deck says it scrolls.
+    const settledGrow = () => until("the composer settles on the draft", async () => {
+      await waitFrames(2);
+      const m = await measureGrow();
+      return m.scrolls || m.clientH >= m.lines * m.lh - 0.5 ? m : null;
+    }, 5000);
+    const growHolds = (m, rest, launchpad) => {
+      const problems = [];
+      if (Math.abs(m.clientH - m.anchor.h) >= 1) problems.push(`field ${m.clientH} vs canvas ${m.anchor.h}`);
+      if (!m.scrolls) {
+        if (m.scrollTop !== 0 || m.overflow > 1) problems.push(`scrolled ${m.scrollTop} overflow ${m.overflow}`);
+        if (m.clientH < m.lines * m.lh - 0.5) problems.push(`${m.lines} lines in ${m.clientH} px`);
+        if (m.fade.some(px => px !== 0)) problems.push(`fade before the limit (${m.fade})`);
+      } else if (m.fade[0] !== 12 || m.scrollTop <= 0) {
+        problems.push(`the clipped top does not fade over 12 px (${m.fade}, scrolled ${m.scrollTop})`);
+      }
+      if (launchpad) {
+        const floor = m.vh - 24;
+        const grow = m.deck.h - rest.deck.h;
+        if (Math.abs(grow / m.lh - Math.round(grow / m.lh)) > 0.01) problems.push(`deck grew ${grow} px`);
+        const bottom = m.deck.y + m.deck.h;
+        if (bottom < floor - 0.5 && Math.abs(m.deck.y - rest.deck.y) > 0.5) problems.push(`deck moved before the floor (${m.deck.y})`);
+        if (bottom >= floor - 0.5 && Math.abs(bottom - floor) > 0.5) problems.push(`deck bottom ${bottom} past ${floor}`);
+        const titleTop = m.title.y + 3.5;
+        if (m.scrolls && (Math.abs(bottom - floor) > 0.5 || titleTop > 40 + 24 + m.lh || titleTop < 40 + 24 - 0.5)) {
+          problems.push(`scrolls before both edges (title ${titleTop}, bottom ${bottom})`);
+        }
+        const roomLines = Math.floor((floor - (40 + 24 + 41) - rest.deck.h) / m.lh) + 2;
+        if (m.scrolls !== (m.lines > roomLines)) problems.push(`scrolls ${m.scrolls} with ${m.lines} of ${roomLines} lines`);
+      } else {
+        const cap = Math.max(5, Math.floor((m.vh - 40) * 0.5 / m.lh));
+        const shown = Math.min(m.lines, cap);
+        if (Math.abs(m.anchor.h - rest.anchor.h - (shown - 1) * m.lh) > 0.5) problems.push(`field ${m.anchor.h} for ${shown} lines`);
+        if (Math.abs(m.anchor.y + m.anchor.h - rest.anchor.y - rest.anchor.h) > 0.5) problems.push("the field bottom moved");
+        if (m.scrolls !== (m.lines > cap)) problems.push(`scrolls ${m.scrolls} with ${m.lines} of ${cap} lines`);
+      }
+      return problems;
+    };
+    const runGrowGate = async (label, launchpad, shotPrefix) => {
+      let phases = new Set();
+      for (const [width, height] of [[1440, 900], [800, 900]]) {
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false });
+        await setGrowDraft(launchpad ? "" : "x", false);
+        await waitFrames(3);
+        const rest = await measureGrow();
+        for (const [index, sample] of growSamples.entries()) {
+          await setGrowDraft(sample.text, sample.kind === "paste");
+          const m = await settledGrow();
+          const problems = growHolds(m, rest, launchpad);
+          check(problems.length === 0, `autogrow ${label} ${width}px sample ${index} ${sample.kind} ${m.lines} lines${problems.length ? `: ${problems.join(", ")}` : ""}`);
+          if (launchpad) {
+            const bottom = m.deck.y + m.deck.h;
+            phases.add(m.scrolls ? "scroll" : bottom >= m.vh - 24.5 ? "up" : m.deck.h > rest.deck.h ? "down" : "rest");
+          }
+        }
+      }
+      if (launchpad) check(["rest", "down", "up", "scroll"].every(p => phases.has(p)), `autogrow ${label} reaches every Launchpad phase (${[...phases].join(", ")})`);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+      for (const [name, lines] of shotPrefix ? [["a", 1], ["b", 8], ["c", 22], ["d", 60]] : []) {
+        await setGrowDraft(Array.from({ length: lines }, (_, k) => `${k + 1}. ${growWords[k % 6]} ${growCjk.slice(0, 12)}`).join("\n"), false);
+        await settledGrow();
+        await shot(`${shotPrefix}-${name}`);
+      }
+      await setGrowDraft("", false);
+    };
+    const growSession = await api("/v1/sessions", { cwd: workspace });
+    await open(growSession, { team: true });
+    await until("the grow Launchpad starts as a team", () => evaluate(teamPlaceholder)).catch(async error => {
+      log(`NOTE grow Launchpad: ${await evaluate("JSON.stringify({ placeholder: vfObserved.frame?.composer_placeholder, search: location.search, loads: vfObserved.snapshotLoads })")}`);
+      throw error;
+    });
+    await runGrowGate("launchpad", true, "autogrow-launchpad");
+
     const solo = await api("/v1/sessions", { cwd: workspace });
     // Give the Rail its own title so the marker below identifies transcript content.
     await rename(solo, "Solo control session");
     await open(solo);
     await sendPrompt("SOLO_ONLY_REFERENCE");
     await until("solo reference visible", () => hasText("SOLO_ONLY_REFERENCE"));
+    await waitIdle(solo, "solo reference turn done");
+    await runGrowGate("stream", false, "autogrow-stream");
     const teamLaunchpad = await api("/v1/sessions", { cwd: workspace });
-    await open(teamLaunchpad);
-    await click("launchpad:team");
-    await until("team composer focused", () => evaluate(
-      'document.activeElement?.id === "vf-composer" && vfObserved.frame?.composer_placeholder === "Brief the team"'));
+    await open(teamLaunchpad, { team: true });
+    await until("a new session starts as a team", () => evaluate(teamPlaceholder));
+    check(!(await hasText("Start a team")) && Boolean(await hit("composer:attach")),
+      "the team Launchpad has no mode chip and keeps the attach key");
+    await click("composer:perm_menu");
+    const switchRow = await until("the permission menu ends with Single agent", () => hit("launchpad:mode", "single"));
+    const menuRows = (await hits()).filter(h => h.action === "launchpad:team_preset" || h.action === "launchpad:mode");
+    check(menuRows.at(-1)?.payload === "single" && switchRow.rect.h === 30,
+      "the team permission menu ends with a 30 px Single agent row");
+    await shot("team-launchpad-permissions");
+    await click("launchpad:mode", "single");
+    await until("the switch closes the menu and the deck is a single agent", async () =>
+      !(await hit("launchpad:mode", "single")) && await evaluate(`!(${teamPlaceholder})`));
+    await click("composer:perm_menu");
+    await until("the single agent menu ends with Team", () => hit("launchpad:mode", "team"));
+    await shot("single-launchpad-permissions");
+    await click("launchpad:mode", "team");
+    await until("team composer back", () => evaluate(teamPlaceholder));
+    await key("Escape", "Escape", 27);
+    check(await evaluate(teamPlaceholder), "Escape keeps team mode");
     await installTrace();
     await click("composer:model_menu");
     await click("composer:select_effort", "high");
     await until("the selected effort keeps team mode", async () =>
       (await texts()).includes("high") && await evaluate(
         'vfObserved.frame?.composer_placeholder === "Brief the team" && !vfObserved.frame?.composer_disabled'));
+    await pasteImage("team-brief.png");
+    check(Boolean(await uploadedTrayThumb("the team brief shows its image in the tray")),
+      "a pasted image lands in the team Launchpad tray and uploads");
+    await shot("team-launchpad-attachment");
     const brief = "TEAM_RELEASE_BRIEF 团队发布检查";
     const beforeIme = state.requests.length;
     await until("team composer focused for IME", () => evaluate(`(() => {
@@ -2679,6 +2853,13 @@ async function main() {
     const createIntent = await evaluate('vfTrace.find(([, intents]) => intents.includes("create_team"))?.[1] ?? ""');
     check(createIntent.includes('"model":"mock-1"') && createIntent.includes('"effort":"high"'),
       "team creation sends the Launchpad model and effort");
+    await until("the brief image reaches the Lead model", () =>
+      state.requests.some(request => JSON.stringify(request.messages ?? "").includes("image_url")));
+    const leadBrief = (await api(`/v1/sessions/${createdTeam.lead}/branches/main`)).nodes
+      .find(node => node.kind === "user" && node.blobs?.length);
+    check(leadBrief?.blobs?.[0]?.mime === "image/png", "team creation sends the brief's image to the Lead");
+    check(Boolean(await until("the brief shows its thumbnail in the team stream", () => hit("viewer:open"), 8000)),
+      "the brief shows its thumbnail in the team stream");
     await until("team brief, members and public messages are visible", async () => {
       const scene = (await texts()).join(" ");
       return ["团队发布检查", "verifier", "publisher", "Both members are checking the release.",
@@ -2733,6 +2914,37 @@ async function main() {
     const teamTabs = (await hits()).filter(h => h.action === "inspector:tab").map(h => h.payload).sort();
     check(JSON.stringify(teamTabs) === JSON.stringify(["changes", "team"]), "the team drawer has Team and Changes tabs");
     await click("inspector:close");
+    // A post to the Lead and a member carries its image, shows it at once and opens the viewer.
+    await click("team:recipient_menu");
+    await click("team:toggle_recipient", publisher.session);
+    await key("Escape", "Escape", 27);
+    await pasteImage("team-post.png");
+    check(Boolean(await uploadedTrayThumb("the team post shows its image in the tray")),
+      "a pasted image lands in the active team tray and uploads");
+    await shot("team-active-attachment");
+    await evaluate('document.getElementById("vf-composer").focus()');
+    await cdp.send("Input.insertText", { text: "TEAM_POST_WITH_IMAGE" });
+    await until("team post draft synced", async () => (await composerValue()) === "TEAM_POST_WITH_IMAGE");
+    await click("composer:send");
+    // The pending post draws its image at once. Once stored it takes its message id, so the
+    // click waits for the stored post's thumbnail.
+    const postThumb = await until("the stored team post draws its thumbnail", async () =>
+      (await hits()).find(h => h.action === "viewer:open" && /^post:\d+:/.test(h.payload)), 8000);
+    check(Boolean(postThumb), `the person's team post draws its image (${postThumb?.payload})`);
+    const posted = (await api(teamPath)).main.find(entry => entry.body === "TEAM_POST_WITH_IMAGE");
+    check(posted?.blobs?.[0]?.mime === "image/png", "the stored team post carries its image");
+    await shot("team-post-thumbnail");
+    await until("the woken Lead finishes before the thumbnail is clicked", async () => !(await hit("team:stop_all")), 30_000);
+    await click("viewer:open", postThumb.payload);
+    await until("viewer opens on the team post image", () => hit("viewer:close"), 3000);
+    const postViewer = await until("team post image sized", async () => {
+      const v = await hit("viewer:image");
+      return v && v.rect.w === 640 && v.rect.h === 400 ? v : null;
+    }, 3000);
+    check(Boolean(postViewer), "the viewer shows the team post image at its own size");
+    await shot("team-post-lightbox");
+    await key("Escape", "Escape", 27);
+    await until("team post viewer closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:closing")), 3000);
     await open(solo);
     await until("solo returns independently", async () =>
       await hasText("SOLO_ONLY_REFERENCE") && !(await hasText("Which release should we publish?")));

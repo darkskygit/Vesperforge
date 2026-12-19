@@ -634,7 +634,7 @@ The composer is a native DOM `<textarea>` that GPUI positions and sizes every fr
 |---|---|
 | Pulse Bar | Shown while a run works: the phase (`Loading weights`, `Prefilling`, `Decoding`). Prefill and decode share one phrase: phase, rate in 13 px mono Medium, `tok/s` and a speed line. Prefill with chunk progress shows `1.9k tok/s` (rates from 1000 up as `1.9k`, below as whole numbers) from the last two progress events, then `64k of 140k`, `cached 54%` and the timer on the right with a 2 px progress line. Prefill without chunk progress shows only `Prefilling` with its stage segment solid, `cached` and the timer, and nothing in it moves but the timer. A run that writes a branch summary shows `Summarizing` and the timer for its whole length. The timer counts from the run's start on the server, also after a reload. Decoding shows the rate counted from stream delta frames between the first and the newest frame of the window, from the second frame on, then `prefill 1.9k tok/s` (the final prefill rate of the call), `cached 94%` and the timer. The 64 by 14 speed line slot stays while a rate shows: below two samples it draws a 1.5 px `line2` baseline, and the first sample is taken at the first rate. A tool step, or a prefill without chunk counts, starts the rates of the next model call. `cached` shows only above zero. The Pulse Bar measures its own width and both groups of text. As it runs out of room, it drops the secondary prefill figure, then `cached`, then the speed line. The phase, current rate and timer stay separated. A bar no wider than a compact Deck puts 9 px between its readouts. The rates belong to the branch on screen and its current run. When a pending `ask_user` card scrolls out of view, the whole Pulse Bar shows its question and scrolls back to the card on click (never shown for Plan cards). When every pending approval card on the path scrolls out of view, the Pulse Bar shows `Awaiting approval` and `Jump`, which scrolls back to that card (the focused one first) and follows the tail again when the card ends the stream. A `bash` or `job_start` call also shows its command. The bar offers `Allow once` only for a `bash` call of the branch on screen with no reason and no scope beyond its tool, and only when the whole command fits on one line. A card scrolled out of view keeps the Deck's primary key as it was in view: `Send` for a question and `Stop` for an approval. A question out of view takes the bar first. A spring opens it and pushes the deck top up in the same frame that the stream updates its bottom padding. |
 | Tray | Between the Pulse Bar and the text area. The queue rows come first, then the attachment thumbnails. Its height tweens over `M_ENTER` when it grows and `M_EXIT` when it shrinks. |
-| Text area | `Prompt` text. Placeholder is `Ask, or type / for commands` by default, `Plan, or type / for commands` in Plan mode, `Revise the plan` while revising a pending Plan card, `Answer` when a pending `ask_user` allows custom text, or `Steer or queue` while a run works. When a pending `ask_user` disallows custom text, the `Send` button is disabled. A draft that wraps grows the deck upward a line at a time, up to 40 percent of the stage height, then scrolls with no visible scroll bar. |
+| Text area | `Prompt` text. Placeholder is `Ask, or type / for commands` by default, `Plan, or type / for commands` in Plan mode, `Revise the plan` while revising a pending Plan card, `Answer` when a pending `ask_user` allows custom text, or `Steer or queue` while a run works. When a pending `ask_user` disallows custom text, the `Send` button is disabled. A draft that wraps grows the deck upward a whole line at a time with no height motion. The text area holds every line until it reaches half the stage height, rounded down to whole lines and never fewer than five. Only then does it scroll, with no visible scroll bar, keeping the caret line in view and fading each clipped edge over 12 px. The deck counts the more of its own wrap and the wrap the host's text field reports, so the field never scrolls before the limit. |
 | Control row | 40 px (44 px with a coarse pointer). Left: `+` attachment picker, model and effort, permission, the 34 by 4 context ruler. Right: `Send ↵` in `accent_bg`, or `Stop esc` in `fg1` while a run works. While a solo run works and the draft is not empty, the primary key turns into `Steer ↵` in `accent_bg` and stop moves to a square icon key on its left, as in a team. `⌥↵ queue` shows left of the stop icon in 12 px `fg3` with a key cap, and drops when it would reach the controls on the left. A branch summary run cannot be steered, so the key reads `Queue ↵` and queues the draft until the summary lands. An open queue edit reads `Save ↵` with `esc cancel`. An empty draft brings `Stop esc` back, and a run whose turn cannot be steered keeps it. While an approval waits, the deck keeps `Stop esc` whatever the draft holds, so no key steers past the card. The Deck measures its own width and drops the effort label, the context ruler and then the primary button's keycap before it truncates the model name. A Deck wider than 480 px always keeps the permission label, because it is the one safety fact on the row. A Deck 480 px wide or narrower drops the permission label before the model name loses its room, keeps at least 48 px of the name, hides the workspace label and shortens the recipient. A Team row without model controls gives way the same way: a wide row drops the ruler and then the keycap, a compact row drops the permission label and the keycap and then the ruler, and the recipient shortens to leave room for the permission selector. A collapsed permission selector keeps its icon, chevron and tooltip. Keycaps and key hints follow the keyboard, not the width: they hide when the pointer cannot hover. |
 
 The queue tray holds two kinds of rows for the active session and branch: steers sent to the running turn that the kernel has not picked up yet, and follow-ups that wait for the run to end.
@@ -684,18 +684,50 @@ On an empty Launchpad session, clicking the workspace identity row replaces it i
 
 The Launchpad places the model bar and idle starter chips on `card_well`. A raised tile marks the selected model, with hairlines between model columns. The tile uses `bg1` in Light and `float` in Dark. Starter chips use hover and selection fills.
 
-`Start a team` switches the Launchpad composer to `Brief the team`. The draft stays when switching
-modes. The model and effort stay selectable. The permission menu offers `Read-only`, `Workspace
-write` and `Full` when the host allows it. The sandbox row describes the selected preset. Sending
-the brief uses the empty session as the Lead and opens the Team stage. A rejected brief returns to
-the Launchpad with the draft and preset.
+Every empty session starts as a team with `Workspace write`: a new session, `Mod+N` and the first
+launch alike. The composer reads `Brief the team` and `Send` carries the team icon. No starter chip
+or sentence names the mode. A host that cannot run a team, such as an isolated worktree session,
+starts a single agent and offers no switch. An edited prompt carried to a new session and a plugin
+run stay with a single agent.
+
+The model and effort stay selectable. The permission menu offers `Read-only`, `Workspace write`
+and `Full` when the host allows it. The sandbox row describes the selected preset. On an empty
+session the menu ends with one more row under its own rule, with no check column and no icon: its
+label in `Ui` `fg1` and its sentence in `Meta` `fg2`, 30 px tall and 44 px with a coarse pointer.
+A team shows `Single agent` with `One agent with Plan and Ask modes`, and a single agent shows `Team`
+with `A lead hands work to members`. When the sentence does not fit beside the label it wraps under
+it and the row grows. Clicking the row closes the menu and switches the deck in the same frame
+with no motion. The draft, its files and the focus stay. A team starts again from `Workspace
+write` and a single agent from the host's mode. The choice holds only for this empty session, and
+the row leaves with the first message. `Esc` never leaves team mode. The `/` menu and the command
+palette of a team, its Launchpad and a read only member view leave out the commands only a single
+agent runs: `/tree`, `/fork`, `/rewind`, `/handoff`, `/review`, `/btw`, `/plan` and `/memory`. A
+project command fills the brief from its template before the brief goes out.
+
+A brief and a team post take files like a prompt: the `+` key, paste and drop work on every
+editable deck and hide only on a read only view. The tray shows the thumbnails above the text. A
+brief that carries an image the Lead's model cannot read, or a post whose recipients all run models
+that read text only, keeps `Send` dimmed with `<model> reads text only`. `@everyone` sends while
+the Lead or any member reads images. Sending the brief uses the empty session as the Lead and
+opens the Team stage. A rejected brief or post returns to the composer with its draft, files and
+preset.
+
+A long draft grows the hero deck by whole lines with no height motion. First the group keeps its
+top where the empty draft rests and the deck grows down, pushing the starter chips and the model
+bar with their 14 px gap kept, clipped by the window instead of scrolled. When the deck bottom
+reaches 24 px above the stage bottom, the bottom holds and the whole group moves up until the
+workspace name is 24 px below the top bar. Only when both edges are reached does the text area
+scroll, keeping the caret line in view and fading each clipped edge over 12 px. Removing lines
+walks the same path back.
 
 ### 9.8 Team stream and Right Stage
 
 Opening a team follows its roster and conversation alongside the Lead's main branch. The canvas
 uses the standard stream rows for Lead reasoning, tools, replies and turn receipts, interleaved
 with the person's posts and messages addressed to the person. The team post supplies the prompt
-bubble once. The Lead's incoming mail and internal wake prompts stay hidden.
+bubble once. The Lead's incoming mail and internal wake prompts stay hidden. A post's files show
+as the prompt's thumbnails 8 px under its text, the person's pending posts included, and an image
+opens the viewer like a prompt's.
 
 Member cards stay in join order with the Lead first. Member cards and the overflow card use `card_well` with hover feedback. The selected member uses `sel`. Team questions use the `pause_card` surface. The second line shows `Thinking`, the
 current tool or `Writing` while the member runs, and adds the step's elapsed time at ten seconds.
@@ -1013,7 +1045,7 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 | Team key | Action |
 |---|---|
 | `Enter` | Send a post, start the team from the Launchpad, or confirm the focused question option |
-| `Esc` | Close the open menu, clear a reply binding, or leave team mode on an empty Launchpad draft |
+| `Esc` | Close the open menu or clear a reply binding. It never leaves team mode |
 | `Tab` | Move between the composer and the latest unanswered question |
 | `Up`, `Down` | In the composer: step through your own posts in this team |
 | `Up`, `Down`, `1` to `4`, `Space` | Move the question cursor and choose or toggle options |

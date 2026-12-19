@@ -39,7 +39,6 @@ pub struct LaunchpadModelItem {
 pub enum StarterAction {
     ReviewModified { count: usize },
     ResumeSession { uid: String, title: String },
-    StartTeam,
     SlashCommand { cmd: String },
 }
 
@@ -85,8 +84,43 @@ pub enum EmptyCatalogNotice {
 #[derive(Clone, Copy, Debug)]
 pub struct LaunchpadRender {
     pub deck_rect: Rect,
+    /// Height the deck's text area grows by for a draft longer than its base lines.
+    pub input_extra_h: f32,
+    /// The draft has more lines than the stage can show, so the text area scrolls.
+    pub input_scrolls: bool,
     pub workspace_input_rect: Option<Rect>,
     pub workspace_field_rect: Option<Rect>,
+}
+
+/// Room the Launchpad keeps between its group and the top and bottom of the stage.
+const LAUNCHPAD_EDGE: f32 = 24.0;
+/// Lines the hero deck's text area holds before it grows.
+pub(crate) const LAUNCHPAD_BASE_LINES: usize = 2;
+/// Distance from the top of the workspace title to the top of the deck.
+const TITLE_TO_DECK: f32 = 41.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Growth {
+    top_y: f32,
+    extra_h: f32,
+    scrolls: bool,
+}
+
+/// A long draft grows the deck down from where it rests, pushing the rows below it. Once the deck
+/// bottom is `LAUNCHPAD_EDGE` above the stage bottom, the whole group moves up instead, until the
+/// title is `LAUNCHPAD_EDGE` below the stage top. Only then does the text area scroll. The deck
+/// grows by whole lines, and removing lines walks the same path back.
+fn launchpad_growth(stage: Rect, rest_top: f32, deck_h: f32, lines: usize) -> Growth {
+    let line_h = TypeRole::Prompt.metrics().line_height;
+    let floor_y = stage.bottom() - LAUNCHPAD_EDGE;
+    let ceiling = (stage.y + LAUNCHPAD_EDGE).min(rest_top);
+    let room = (floor_y - (ceiling + TITLE_TO_DECK) - deck_h).max(0.0);
+    let max_lines = LAUNCHPAD_BASE_LINES + (room / line_h).floor() as usize;
+    let shown = lines.clamp(LAUNCHPAD_BASE_LINES, max_lines);
+    let extra_h = (shown - LAUNCHPAD_BASE_LINES) as f32 * line_h;
+    let rest_bottom = rest_top + TITLE_TO_DECK + deck_h;
+    let shift = (rest_bottom + extra_h - floor_y).max(0.0) - (rest_bottom - floor_y).max(0.0);
+    Growth { top_y: (rest_top - shift).max(ceiling), extra_h, scrolls: lines > max_lines }
 }
 
 /// Side padding and gap between the parts of a starter chip.
@@ -106,7 +140,7 @@ pub fn render_launchpad(
     workspace_path: &str,
     workspace_editor: Option<&WorkspaceEditorView<'_>>,
     starters: &[StarterAction],
-    team_mode: bool,
+    input_lines: usize,
     models: &[LaunchpadModelItem],
     empty_catalog: Option<&EmptyCatalogNotice>,
     attachments_h: f32,
@@ -123,7 +157,10 @@ pub fn render_launchpad(
     // the tray were empty, and the tray grows upward, lifting the deck top and the title.
     let total_h = 42.0 + deck_body_h + 44.0 + 68.0;
     let center_y = stage.y + stage.h * 0.46;
-    let top_y = (center_y - total_h * 0.5).max(stage.y + 24.0 + lift) - lift;
+    let rest_top = (center_y - total_h * 0.5).max(stage.y + LAUNCHPAD_EDGE + lift) - lift;
+    let grow = launchpad_growth(stage, rest_top, deck_h, input_lines);
+    let top_y = grow.top_y;
+    let deck_h = deck_h + grow.extra_h;
 
     // 1. Workspace identity (`vesperforge` 20/28 semibold + `~/Source/Vesperforge` 12/20 mono fg3)
     //    or inline workspace path editor when active.
@@ -233,7 +270,7 @@ pub fn render_launchpad(
     }
 
     // 2. Hero Command Deck rect (caller renders the unified deck inside this rect)
-    let deck_rect = Rect::new(axis_x, top_y + 41.0, axis_w, deck_h);
+    let deck_rect = Rect::new(axis_x, top_y + TITLE_TO_DECK, axis_w, deck_h);
     let _ = R_DECK;
 
     // 3. Starter chips row (`margin-top: 14px`)
@@ -257,12 +294,6 @@ pub fn render_launchpad(
                     "sessions:open",
                     uid.clone(),
                 ),
-                StarterAction::StartTeam => (
-                    "Start a team".to_owned(),
-                    false,
-                    "launchpad:team",
-                    String::new(),
-                ),
                 StarterAction::SlashCommand { cmd } => (
                     cmd.clone(),
                     true,
@@ -273,9 +304,7 @@ pub fn render_launchpad(
             let label_tm = if is_cmd { mono_tm } else { ui_tm };
             let tw = measurer.measure_width(&label_text, label_tm.size, is_cmd, FontWeight::Regular);
             let icon_space = if is_cmd { 0.0 } else { 16.0 + STARTER_GAP };
-            let team_selected = team_mode && matches!(starter, StarterAction::StartTeam);
-            let close_space = if team_selected { STARTER_GAP + 12.0 } else { 0.0 };
-            let chip_w = (2.0 * STARTER_PAD + icon_space + tw + close_space).min(axis_w);
+            let chip_w = (2.0 * STARTER_PAD + icon_space + tw).min(axis_w);
             if sx + chip_w > axis_x + axis_w && sx > axis_x {
                 sx = axis_x;
                 sy += chip_h + 8.0;
@@ -283,27 +312,21 @@ pub fn render_launchpad(
             let chip_rect = Rect::new(sx, sy, chip_w, chip_h);
             let hit_id = format!("launchpad:starter:{idx}");
             let motion = scene.motion(&hit_id);
-            let fill = if team_selected { pal.accent_soft } else {
-                pal.hover.mix(pal.card_well, motion.hover * f32::from(pal.hover.a) / 255.0)
-            };
+            let fill = pal.hover.mix(pal.card_well, motion.hover * f32::from(pal.hover.a) / 255.0);
             scene.fill_rect(chip_rect, fill, R_CHIP);
             scene.mark_hit_styled(&hit_id);
             let mut row = InlineRow::new(chip_rect, STARTER_PAD, STARTER_PAD, STARTER_GAP);
-            if team_selected {
-                scene.icon(IconId::X, row.take_right(12.0).centered(12.0, 12.0), pal.fg3, ICON_STROKE);
-            }
 
             if !is_cmd {
                 let ic = match starter {
                     StarterAction::ReviewModified { .. } => IconId::Diff,
                     StarterAction::ResumeSession { .. } => IconId::Retry,
-                    StarterAction::StartTeam => IconId::Team,
                     StarterAction::SlashCommand { .. } => IconId::Terminal,
                 };
-                scene.icon(ic, row.take_left(16.0).centered(16.0, 16.0), if team_selected { pal.accent_ink } else { pal.fg2 }, ICON_STROKE);
+                scene.icon(ic, row.take_left(16.0).centered(16.0, 16.0), pal.fg2, ICON_STROKE);
             }
             label_in(scene, row.take_left(tw), &label_text,
-                if team_selected { pal.accent_ink } else if is_cmd { pal.fg2 } else { pal.fg1 },
+                if is_cmd { pal.fg2 } else { pal.fg1 },
                 label_tm, FontWeight::Regular, TextAlign::Left);
             scene.push_hit(HitRegion {
                 id: hit_id,
@@ -440,6 +463,8 @@ pub fn render_launchpad(
 
     LaunchpadRender {
         deck_rect,
+        input_extra_h: grow.extra_h,
+        input_scrolls: grow.scrolls,
         workspace_input_rect,
         workspace_field_rect,
     }

@@ -307,6 +307,17 @@ command = "audit"
         new URL(entry.name).pathname === ${JSON.stringify(branchPath(address))} && entry.responseStatus === 200)`);
     assert(cdp.responses.slice(responseStart).some(response =>
       new URL(response.url).pathname === "/pkg/vf_web_bg.wasm" && (response.status === 200 || response.status === 304)));
+    await useSingleAgent();
+  }
+
+  // Every empty session starts as a team. These checks run a single agent, picked from the last
+  // row of the permission menu as a person does.
+  async function useSingleAgent() {
+    const team = 'slashFixture.frame?.composer_placeholder === "Brief the team"';
+    if (!(await evaluate(team))) return;
+    await clickSettled("permission button", hitId("composer:perm_menu"));
+    await clickSettled("Single agent row", hitId("launchpad:mode:single"));
+    await visible("a single agent", `!(${team})`);
   }
 
   async function navigate(address) {

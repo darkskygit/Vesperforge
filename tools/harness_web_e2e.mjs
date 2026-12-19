@@ -1376,6 +1376,14 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
       return Boolean(frame && !frame.composer_disabled && !frame.security_dialog_open &&
         composer && !composer.disabled && composer.getClientRects().length);
     })()`));
+    // Every empty session starts as a team. These checks run a single agent, picked from the last
+    // row of the permission menu as a person does.
+    const team = 'globalThis.harnessObservations?.frame?.composer_placeholder === "Brief the team"';
+    if (await evaluate(team)) {
+      await click("composer:perm_menu");
+      await click("launchpad:mode", "single");
+      await until("a single agent", async () => !(await evaluate(team)));
+    }
     assert(await evaluate(`(() => {
       const composer = document.getElementById("vf-composer");
       composer.focus();

@@ -58,6 +58,7 @@ fn frame_with_anchors(anchors: Vec<DomAnchor>, composer_text: &str) -> RenderedA
         next_timer_ms: None,
         live_announcement: None,
         composer_clip: None,
+        composer_scrolls: false,
         intents: Vec::new(),
         away: None,
     }
@@ -809,5 +810,44 @@ fn composer_anchor_height_matches_editor_wrapped_lines_at_cjk_and_english_bounda
         );
         assert!(anchor.rect.h >= lines.len() as f32 * lh);
         assert_eq!(host.composer.scroll_y, 0.0);
+    }
+}
+
+#[test]
+fn a_composer_below_its_line_limit_never_scrolls_and_one_past_it_fades_its_clipped_edges() {
+    let m = FixedMeasurer(8.0);
+    let text = (0..8)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let comp = DomAnchor::composer("vf-composer", Rect::new(40.0, 500.0, 600.0, 88.0), true);
+    let fades = |overlay: &super::AnchorOverlay| {
+        overlay
+            .stage1
+            .iter()
+            .filter(|cmd| matches!(cmd, DrawCommand::GradientFill { .. }))
+            .count()
+    };
+    for (scrolls, expected_fades) in [(false, 0), (true, 1)] {
+        let mut host = TextInputHost::new();
+        let mut frame = frame_with_anchors(vec![comp.clone()], &text);
+        frame.composer_scrolls = scrolls;
+        let _ = host.sync_frame(&frame, ("s1", "main"), 100);
+        host.composer.cursor = host.composer.text.len();
+        assert_eq!(
+            host.handle_wheel(60.0, 520.0, 40.0, &m),
+            scrolls,
+            "the wheel scrolls only past the limit"
+        );
+        let overlay = host.build_overlay(&m, false);
+        if scrolls {
+            assert!(host.composer.scroll_y > 0.0, "the caret line stays in view");
+        } else {
+            assert_eq!(
+                host.composer.scroll_y, 0.0,
+                "below its limit the composer holds every line"
+            );
+        }
+        assert_eq!(fades(&overlay), expected_fades, "scrolls {scrolls}");
     }
 }

@@ -146,6 +146,25 @@
     #vf-composer::-webkit-scrollbar {
       display: none;
     }
+    /* A composer past its line limit scrolls inside and fades each clipped edge over 12 px. Below
+       the limit the deck clears vf-scrolls, the field does not scroll and nothing fades. */
+    @property --vf-fade-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
+    @property --vf-fade-bottom { syntax: "<length>"; inherits: false; initial-value: 0px; }
+    @keyframes vf-composer-edges {
+      from { --vf-fade-top: 0px; --vf-fade-bottom: 12px; }
+      1%, 99% { --vf-fade-top: 12px; --vf-fade-bottom: 12px; }
+      to { --vf-fade-top: 12px; --vf-fade-bottom: 0px; }
+    }
+    #vf-composer { overflow-y: hidden; }
+    #vf-composer.vf-scrolls { overflow-y: auto; }
+    @supports (animation-timeline: scroll()) {
+      #vf-composer.vf-scrolls {
+        mask-image: linear-gradient(to bottom, transparent 0, #000 var(--vf-fade-top),
+          #000 calc(100% - var(--vf-fade-bottom)), transparent 100%);
+        animation: vf-composer-edges linear both;
+        animation-timeline: scroll(self);
+      }
+    }
     #vf-ephemeral-input,
     #vf-ephemeral-textarea {
       z-index: 11;

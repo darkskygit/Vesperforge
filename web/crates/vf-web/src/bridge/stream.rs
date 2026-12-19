@@ -63,7 +63,7 @@ pub(crate) fn prompt_attachments(node: &vf_harness_proto::tree::Node) -> Vec<Str
     node.blobs.iter().map(stream_attachment).collect()
 }
 
-fn stream_attachment(b: &BlobRef) -> StreamAttachment {
+pub(crate) fn stream_attachment(b: &BlobRef) -> StreamAttachment {
     StreamAttachment {
         // The kernel names slots by position, which says nothing a person needs.
         name: if b.slot.starts_with("attachment:") { String::new() } else { b.slot.clone() },

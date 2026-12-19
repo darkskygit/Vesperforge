@@ -63,6 +63,8 @@ struct SlotGeom {
     fs: f32,
     lh: f32,
     mono: bool,
+    /// The draft has more lines than the slot shows. Until then the slot never scrolls.
+    scrolls: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +328,7 @@ impl TextInputHost {
                 fs: frame.composer_theme.font_size_px,
                 lh: frame.composer_theme.line_height_px,
                 mono: false,
+                scrolls: frame.composer_scrolls,
             });
             if !draft_changed
                 && !self.composer.is_composing()
@@ -384,6 +387,7 @@ impl TextInputHost {
                 fs,
                 lh,
                 mono,
+                scrolls: true,
             };
             let target_rename = rename.then(|| self.rename_session_uid.clone()).flatten();
             if a.inert {
@@ -889,6 +893,7 @@ impl TextInputHost {
     pub fn handle_wheel(&mut self, x: f32, y: f32, dy: f32, m: &dyn TextMeasurer) -> bool {
         if let Some(g) = self.composer_geom
             && !g.inert
+            && g.scrolls
             && rect_contains(offset_rect(g.clip.unwrap_or(g.rect), g.offset_y), x, y)
         {
             let l = self.composer.layout_lines(m, g.rect.w, g.fs, false);

@@ -23,8 +23,8 @@ mod intents;
 mod intents_ext;
 
 use fetch::{
-    active_branch_id, active_session_uid, branch_path, extract_error_message, session_path,
-    to_json_bytes, url_encode, wall_now_ms,
+    active_session_uid, branch_path, extract_error_message, session_path, to_json_bytes,
+    url_encode, wall_now_ms,
 };
 
 pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
@@ -589,19 +589,9 @@ impl LiveTransport {
         if files.is_empty() {
             return;
         }
-        if app.team_text_only() {
-            let ev = if is_paste {
-                UiEvent::ComposerPasteFiles { files: Vec::new() }
-            } else {
-                UiEvent::StageDropFiles { files: Vec::new() }
-            };
-            self.dispatch_and_execute(app, ev);
+        let Some((sid, bid)) = app.active_composer_draft_key() else {
             return;
-        }
-        let (sid, bid) = (active_session_uid(app), active_branch_id(app));
-        if sid.is_empty() {
-            return;
-        }
+        };
         let mut metas = Vec::with_capacity(files.len());
         let mut queued = Vec::with_capacity(files.len());
         for file in files {

@@ -279,13 +279,15 @@ pub(crate) fn render_deck_menu(
         .map(|item| {
             let label_w = measurer.measure_width(&item.label, ui_tm.size, false, FontWeight::Regular);
             let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
+            let detail_w = item
+                .detail
+                .as_deref()
+                .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false, FontWeight::Regular));
             if external_toggle {
                 2.0 * MENU_PAD + MENU_TEXT_X + label_w + DECK_SWITCH_TAIL
+            } else if item.switch {
+                2.0 * MENU_PAD + MENU_TEXT_X + label_w + detail_w + MENU_TEXT_X + DECK_MENU_SLACK
             } else {
-                let detail_w = item
-                    .detail
-                    .as_deref()
-                    .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false, FontWeight::Regular));
                 2.0 * MENU_PAD + DECK_TEXT_COL + label_w + detail_w + MENU_TEXT_X + DECK_MENU_SLACK
             }
         })
@@ -295,19 +297,28 @@ pub(crate) fn render_deck_menu(
     } else {
         &[]
     };
+    let max_w = (scene.viewport_width() - 2.0 * POPOVER_VIEWPORT_MARGIN).max(180.0);
     let w = widest_row
         .max(crate::perm_rules::session_rules_min_width(measurer, rules))
-        .clamp(180.0, 360.0);
-    let h = 2.0 * MENU_PAD
-        + row_h * menu.items.len().max(1) as f32
-        + crate::perm_rules::session_rules_extra_height(rules);
+        .clamp(180.0, 360.0)
+        .min(max_w);
+    let row_w = w - 2.0 * MENU_PAD;
+    let layouts: Vec<_> = menu.items.iter().map(|item| switch_layout(measurer, item, row_w, row_h)).collect();
+    let rows_h: f32 = layouts.iter().map(|layout| layout.height).sum::<f32>().max(row_h);
+    let h = 2.0 * MENU_PAD + rows_h + crate::perm_rules::session_rules_extra_height(rules);
     let x = anchor.x.min(scene.viewport_width() - w - POPOVER_VIEWPORT_MARGIN).max(POPOVER_VIEWPORT_MARGIN);
     let r = Rect::new(x, anchor.y - h - POPOVER_ANCHOR_GAP, w, h);
     float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, r, "composer:menu_bg");
-    for (i, item) in menu.items.iter().enumerate() {
-        let row = Rect::new(r.x + MENU_PAD, r.y + MENU_PAD + row_h * i as f32, r.w - 2.0 * MENU_PAD, row_h);
+    let mut y = r.y + MENU_PAD;
+    for (i, (item, layout)) in menu.items.iter().zip(&layouts).enumerate() {
+        let row = Rect::new(r.x + MENU_PAD, y, row_w, layout.height);
+        y += layout.height;
         let cy = row.y + row_h * 0.5;
+        if item.switch {
+            // The switch is a different kind of choice from the modes and facts above its rule.
+            scene.line(row.x + MENU_TEXT_X, row.y, row.right() - MENU_TEXT_X, row.y, pal.line, HAIRLINE);
+        }
         if let Some((action, payload)) = &item.action {
             let id = if payload.is_empty() { action.clone() } else { format!("{action}:{payload}") };
             crate::menu::menu_row_hover(scene, pal, row, &id);
@@ -324,27 +335,53 @@ pub(crate) fn render_deck_menu(
             scene.icon(IconId::Check, Rect::new(row.x + MENU_TEXT_X, cy - DECK_CHECK_SIZE * 0.5, DECK_CHECK_SIZE, DECK_CHECK_SIZE), pal.fg1, ICON_STROKE);
         }
         let fg = if item.action.is_some() { pal.fg1 } else { pal.fg3 };
-        let label_x = row.x + if external_toggle { MENU_TEXT_X } else { DECK_TEXT_COL };
+        let label_x = row.x + if external_toggle || item.switch { MENU_TEXT_X } else { DECK_TEXT_COL };
         let label_w = external_toggle.then_some((row.right() - DECK_SWITCH_TAIL - label_x).max(0.0));
         scene.text(label_x, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, label_w);
-        if let Some(detail) = &item.detail {
-            let dx = row.x + DECK_TEXT_COL + measurer.measure_width(&item.label, ui_tm.size, false, FontWeight::Regular) + 12.0;
-            // A choice explains itself in a sentence to read. A fact under the rule stays quiet.
-            let detail_fg = if item.action.is_some() || item.disabled { pal.fg2 } else { pal.fg3 };
-            scene.text(dx, cy - meta_tm.line_height * 0.5, detail, detail_fg, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - MENU_TEXT_X - dx).max(20.0)));
+        // A choice explains itself in a sentence to read. A fact under the rule stays quiet.
+        let detail_fg = if item.action.is_some() || item.disabled { pal.fg2 } else { pal.fg3 };
+        // The detail sits beside the label, or wraps under it in whole lines.
+        let detail_lines: Vec<(f32, f32, &str)> = match (&layout.wrapped, &item.detail) {
+            (Some(lines), _) => lines.iter().enumerate()
+                .map(|(i, line)| (label_x, cy + ui_tm.line_height * 0.5 + i as f32 * meta_tm.line_height, line.as_str()))
+                .collect(),
+            (None, Some(detail)) => {
+                let dx = label_x + measurer.measure_width(&item.label, ui_tm.size, false, FontWeight::Regular) + 12.0;
+                vec![(dx, cy - meta_tm.line_height * 0.5, detail.as_str())]
+            }
+            (None, None) => Vec::new(),
+        };
+        for (dx, dy, text) in detail_lines {
+            scene.text(dx, dy, text, detail_fg, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - MENU_TEXT_X - dx).max(20.0)));
         }
         if let Some((action, payload)) = &item.action {
             hit(scene, row, action, payload.clone());
         }
     }
-    crate::perm_rules::render_session_rules_section(
-        scene,
-        pal,
-        measurer,
-        r,
-        r.y + MENU_PAD + row_h * menu.items.len().max(1) as f32,
-        rules,
-    );
+    crate::perm_rules::render_session_rules_section(scene, pal, measurer, r, y.max(r.y + MENU_PAD + row_h), rules);
+}
+
+/// The height of a menu row and, for the switch row whose detail does not fit beside its label,
+/// the lines of the detail wrapped under the label.
+struct RowLayout {
+    height: f32,
+    wrapped: Option<Vec<String>>,
+}
+
+fn switch_layout(measurer: &dyn TextMeasurer, item: &crate::deck::DeckMenuItem, row_w: f32, row_h: f32) -> RowLayout {
+    let (ui_tm, meta_tm) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
+    let Some(detail) = item.detail.as_deref().filter(|_| item.switch) else {
+        return RowLayout { height: row_h, wrapped: None };
+    };
+    let text_w = row_w - 2.0 * MENU_TEXT_X;
+    let inline = measurer.measure_width(&item.label, ui_tm.size, false, FontWeight::Regular) + 12.0
+        + measurer.measure_width(detail, meta_tm.size, false, FontWeight::Regular);
+    if inline <= text_w {
+        return RowLayout { height: row_h, wrapped: None };
+    }
+    let lines = measurer.wrap_lines(detail, text_w.max(40.0), meta_tm.size, false, FontWeight::Regular);
+    // The label keeps its place in the row, and the detail lines follow it.
+    RowLayout { height: row_h + lines.len() as f32 * meta_tm.line_height, wrapped: Some(lines) }
 }
 
 /// Width of the context popover. Its fourth row fits `Hand off at`, the presets and `Hand off now`.
@@ -766,6 +803,42 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_row_wraps_its_sentence_under_the_label_in_a_narrow_menu() {
+        let pal = Palette2026::light();
+        let measurer = CachedTextMeasurer::new();
+        let switch = crate::deck::DeckMenuItem {
+            label: "Single agent".to_owned(),
+            detail: Some("One agent with Plan and Ask modes".to_owned()),
+            checked: false,
+            disabled: false,
+            switch: true,
+            action: Some(("launchpad:mode".to_owned(), "single".to_owned())),
+        };
+        let menu = DeckMenu { kind: crate::deck::DeckMenuKind::Permission, items: vec![switch], session_rules: Vec::new() };
+        for (viewport, touch, row_h) in [(1440.0, false, 30.0), (200.0, true, 44.0)] {
+            let mut scene = SceneBuilder::new(viewport, 900.0, 1.0);
+            let mut plates = crate::ui::surface::Plates::default();
+            render_deck_menu(&mut scene, &pal, &measurer, Rect::new(8.0, 780.0, 90.0, 28.0), &menu, touch, &mut plates);
+            let frame = scene.finish();
+            let row = frame.hit_regions.iter().find(|h| h.action == "launchpad:mode").map(|h| h.rect).expect("switch row");
+            let texts: Vec<(String, f32)> = frame.all_commands().filter_map(|cmd| match cmd {
+                DrawCommand::Text { text, y, .. } => Some((text.clone(), *y)),
+                _ => None,
+            }).collect();
+            let label_y = texts.iter().find(|(t, _)| t == "Single agent").map(|(_, y)| *y).expect("label");
+            let detail: String = texts.iter().filter(|(t, _)| t != "Single agent").map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" ");
+            assert_eq!(detail.split_whitespace().collect::<Vec<_>>().join(" "), "One agent with Plan and Ask modes", "the sentence is never cut");
+            if viewport > 1000.0 {
+                assert_eq!(row.h, row_h, "a wide menu keeps the 30 px row");
+                assert!(texts.iter().all(|(_, y)| (y - label_y).abs() < 4.0), "the sentence sits beside the label");
+            } else {
+                assert!(row.h > row_h, "a narrow menu grows the row for the wrapped sentence ({})", row.h);
+                assert!(texts.iter().any(|(_, y)| *y > label_y + 4.0), "the sentence wraps under the label");
+            }
+        }
+    }
+
+    #[test]
     fn deck_menu_toggle_row_aligns_label_to_menu_text_inset() {
         let pal = Palette2026::light();
         let measurer = CachedTextMeasurer::new();
@@ -777,6 +850,7 @@ mod tests {
                     detail: Some("Confirm risky actions".to_owned()),
                     checked: true,
                     disabled: false,
+                    switch: false,
                     action: Some(("composer:set_perm".to_owned(), "ask".to_owned())),
                 },
                 crate::deck::DeckMenuItem {
@@ -784,6 +858,7 @@ mod tests {
                     detail: None,
                     checked: true,
                     disabled: false,
+                    switch: false,
                     action: Some(("team:toggle_external_inbox".to_owned(), "off".to_owned())),
                 },
             ],

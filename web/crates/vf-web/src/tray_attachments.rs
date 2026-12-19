@@ -158,10 +158,7 @@ pub fn measure_height(app: &VfWebApp) -> f32 {
 }
 
 fn draft_items(app: &VfWebApp) -> Vec<DraftAttachment> {
-    let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
-        return Vec::new();
-    };
-    app.composer.draft_for(&session.uid, branch).attachments
+    app.active_draft_attachments()
 }
 
 /// The handle a thumbnail draws: the content hash once uploaded, else the local preview.

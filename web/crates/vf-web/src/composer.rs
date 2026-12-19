@@ -118,6 +118,11 @@ pub struct SlashCommandItem<'a> {
     pub action: &'a str,
 }
 
+/// A builtin command only a single agent can run. A team and a read only member view hide it.
+pub fn is_solo_only_slash(cmd: &str) -> bool {
+    matches!(cmd, "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan" | "/memory")
+}
+
 pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
     SlashCommandItem {
         command: "/tree",
@@ -311,7 +316,24 @@ pub struct ComposerState {
     pub drop_target_active: bool,
     pub model_menu_open: bool,
     pub usage_popover_open: bool,
+    /// Lines the host's own text field wraps the draft to, with the text and width it measured.
+    pub dom_wrap: Option<DomWrap>,
     next_queue_id: u64,
+}
+
+/// A wrap count the host measured in its text field. It counts only while the draft and the
+/// field width still match, so the deck never shows fewer lines than the field holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomWrap {
+    pub text: String,
+    pub width: f32,
+    pub lines: usize,
+}
+
+impl DomWrap {
+    pub(crate) fn lines_for(&self, text: &str, width: f32) -> Option<usize> {
+        (self.text == text && (self.width - width).abs() < 0.5).then_some(self.lines)
+    }
 }
 
 impl Default for ComposerState {
@@ -335,6 +357,7 @@ impl ComposerState {
             focused: false,
             deny_and_steer_focused: false,
             drop_target_active: false,
+            dom_wrap: None,
             model_menu_open: false,
             usage_popover_open: false,
             next_queue_id: 1,
@@ -975,11 +998,14 @@ impl ComposerState {
         !has_pending && (!d.text.trim().is_empty() || has_ready_att)
     }
 
-    pub fn filtered_slash_commands(&self, text: &str) -> Vec<SlashCommandItem<'_>> {
+    /// The slash commands matching `text`. `hide_solo` leaves out the ones only a single agent
+    /// can run, for a team or a read only member view.
+    pub fn filtered_slash_commands(&self, text: &str, hide_solo: bool) -> Vec<SlashCommandItem<'_>> {
         let query = text.trim().to_ascii_lowercase();
         BUILTIN_SLASH_COMMANDS
             .iter()
             .copied()
+            .filter(|cmd| !(hide_solo && is_solo_only_slash(cmd.command)))
             .chain(self.project_commands.iter().map(|cmd| SlashCommandItem {
                 command: &cmd.label,
                 description: &cmd.description,
@@ -998,6 +1024,7 @@ impl ComposerState {
         shift: bool,
         key_code: u32,
         dom_is_composing: bool,
+        hide_solo: bool,
     ) -> ComposerKeyOutcome {
         if self.is_composing || dom_is_composing || key_code == 229 {
             return ComposerKeyOutcome::IgnoreIme;
@@ -1005,7 +1032,7 @@ impl ComposerState {
 
         let current_text = self.draft_for(session_uid, branch_id).text;
         if self.slash_menu_open {
-            let matches = self.filtered_slash_commands(&current_text);
+            let matches = self.filtered_slash_commands(&current_text, hide_solo);
             match key {
                 "ArrowDown" if !matches.is_empty() => {
                     self.slash_selected = (self.slash_selected + 1) % matches.len();
@@ -1102,21 +1129,21 @@ mod tests {
         comp.set_draft_text("s1", "main", "nihao".to_owned());
 
         assert_eq!(
-            comp.handle_key_down("s1", "main", "Enter", false, 229, false),
+            comp.handle_key_down("s1", "main", "Enter", false, 229, false, false),
             ComposerKeyOutcome::IgnoreIme
         );
         comp.is_composing = true;
         assert_eq!(
-            comp.handle_key_down("s1", "main", "Enter", false, 13, true),
+            comp.handle_key_down("s1", "main", "Enter", false, 13, true, false),
             ComposerKeyOutcome::IgnoreIme
         );
         comp.is_composing = false;
         assert_eq!(
-            comp.handle_key_down("s1", "main", "Enter", true, 13, false),
+            comp.handle_key_down("s1", "main", "Enter", true, 13, false, false),
             ComposerKeyOutcome::InsertNewline
         );
         assert_eq!(
-            comp.handle_key_down("s1", "main", "Enter", false, 13, false),
+            comp.handle_key_down("s1", "main", "Enter", false, 13, false, false),
             ComposerKeyOutcome::Submit
         );
     }
@@ -1247,6 +1274,8 @@ mod tests {
             }))
             .unwrap_or_else(|err| panic!("fixture snapshot: {err}")),
         );
+        // The empty session runs a single agent, which offers `/tree`.
+        app.launchpad_team = None;
         // Wider than the built in estimate, as a real face is, and no exact string widths yet.
         let chars: String = (' '..='~').collect();
         let advances = vec![64.0; chars.chars().count()];

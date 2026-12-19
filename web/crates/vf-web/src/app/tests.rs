@@ -77,6 +77,11 @@ fn plugins_settings_marks_the_host_menu_with_a_round_error_dot() {
 
 /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
 /// reads, a command, a file write, a denied call, a pending approval and a failed run.
+/// Turns an empty session into a single agent, as its permission menu does.
+pub(super) fn single_agent(app: &mut VfWebApp) {
+    app.launchpad_team = None;
+}
+
 pub(super) fn rich_app(narrow: bool) -> VfWebApp {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     let snap = serde_json::from_value(json!({
@@ -776,7 +781,8 @@ fn a_wrapping_draft_grows_the_text_area_without_moving_the_deck_bottom() {
     assert!((three.y + three.h - (one.y + one.h)).abs() < 0.5, "the text area grows upward");
     app.composer.set_draft_text("rich", "main", "line\n".repeat(200));
     let Some(capped) = anchor(&mut app) else { panic!("composer anchor") };
-    assert!(capped.h <= 900.0 * 0.4 + 1.0, "growth stops at 40 percent of the stage ({})", capped.h);
+    assert!(capped.h <= 900.0 * 0.5 + 1.0, "growth stops at half the stage ({})", capped.h);
+    assert!(app.render_frame(1440.0, 900.0, 1.0).composer_scrolls, "past the limit the composer scrolls");
 }
 
 #[test]
@@ -1229,7 +1235,7 @@ fn every_rendered_hit_action_has_a_handler() {
         "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
         "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
         "composer:set_permission", "inspector:tab", "nav:show", "nav:close", "nav:filter", "nav:row", "prose:link", "prose:copy_code",
-        "launchpad:team", "turn:toggle_work", "turn:toggle_step",
+        "turn:toggle_work", "turn:toggle_step",
         "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
         "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:details",
         "viewer:open", "viewer:close", "viewer:scrim", "viewer:image", "viewer:open_draft",
@@ -1825,6 +1831,7 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     let error_color = app.theme.color(app.mode, "err");
     let radius = app.theme.geometry().radius_card;
     app.load_path_snapshot(snapshot("s1", vec![registration.clone()]));
+    single_agent(&mut app);
     assert_eq!(app.theme.color(app.mode, "err"), error_color);
     assert_eq!(app.theme.geometry().radius_card, radius);
     assert!(app.theme.diagnostics.is_empty());
@@ -1835,7 +1842,7 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
             .any(|diag| diag.code == "keybinding_conflict"
                 && diag.reserved_source == "repo.slash")
     );
-    assert_eq!(app.composer.filtered_slash_commands("/tree").len(), 1);
+    assert_eq!(app.composer.filtered_slash_commands("/tree", false).len(), 1);
     app.host_menu_open = true;
     let frame = app.render_frame(1280.0, 900.0, 1.0);
     for expected in [
@@ -1938,12 +1945,14 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     assert_eq!(app.theme.geometry().radius_card, radius);
     assert!(app.key_router.conflicts.is_empty());
     app.load_path_snapshot(snapshot("s1", vec![registration]));
+    single_agent(&mut app);
     assert!(!app.composer.project_commands.is_empty());
     app.begin_address_load();
     assert!(app.composer.project_commands.is_empty());
     assert!(app.key_router.conflicts.is_empty());
     assert_eq!(app.theme.geometry().radius_card, radius);
     app.load_path_snapshot(snapshot("s2", vec![]));
+    single_agent(&mut app);
     assert!(app.composer.project_commands.is_empty());
 }
 use vf_harness_proto::tree::Node;
@@ -2038,6 +2047,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         turn_summaries: Vec::new(),
         session_speed: None,
     });
+    single_agent(&mut app);
 
     app.dispatch_ui_event(UiEvent::ComposerInput {
         text: "send with image".to_owned(),
@@ -3860,6 +3870,7 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
     }))
     .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
     app.load_path_snapshot(snap);
+    single_agent(&mut app);
     app.set_session_diff("wt-1", GitDiffView { git: true, has_baseline: true, workspace_busy: false, file_hashes: Default::default(), base: None, files: Vec::new(), truncated: false });
 
     let frame = app.render_frame(1440.0, 900.0, 1.0);
@@ -8818,6 +8829,7 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
         turn_summaries: Vec::new(),
         session_speed: None,
     });
+    single_agent(&mut app);
     let solo_items = crate::mention_menu::build_slash_items(&app.composer, &app.state, "/mem", false);
     assert!(solo_items.iter().any(|i| i.label == "/memory"));
     let team_items = crate::mention_menu::build_slash_items(&app.composer, &app.state, "/mem", true);

@@ -301,51 +301,33 @@ pub fn build_slash_items(
     composer: &ComposerState,
     state: &ClientState,
     text: &str,
-    team: bool,
+    hide_solo: bool,
 ) -> Vec<MentionItem> {
     let query = text.trim().to_ascii_lowercase();
-    let mut out = Vec::new();
-    for cmd in BUILTIN_SLASH_COMMANDS {
-        if cmd.command == "/memory" && (team || state.is_read_only_member()) {
-            continue;
-        }
-        if cmd.command.to_ascii_lowercase().starts_with(&query) {
-            out.push(MentionItem {
-                kind: MentionKind::BuiltinCmd,
-                category: MentionCategory::Commands,
-                label: cmd.command.to_owned(),
-                dir: None,
-                description: cmd.description.to_owned(),
-                insert_text: cmd.command.to_owned(),
-                action: "composer:run_slash",
-                payload: cmd.action.to_owned(),
-                diff_added: 0,
-                diff_removed: 0,
-                member_status: None,
-                match_indices: (1..query.chars().count()).collect(),
-                is_dir: false,
-            });
-        }
-    }
-    for cmd in &composer.project_commands {
-        if cmd.label.to_ascii_lowercase().starts_with(&query) {
-            out.push(MentionItem {
-                kind: MentionKind::ProjectCmd,
-                category: MentionCategory::Commands,
-                label: cmd.label.clone(),
-                dir: None,
-                description: cmd.description.clone(),
-                insert_text: cmd.label.clone(),
-                action: "composer:run_slash",
-                payload: cmd.action.clone(),
-                diff_added: 0,
-                diff_removed: 0,
-                member_status: None,
-                match_indices: (1..query.chars().count()).collect(),
-                is_dir: false,
-            });
-        }
-    }
+    // The menu lists exactly the commands the keys and clicks run, in the same order.
+    let mut out: Vec<MentionItem> = composer
+        .filtered_slash_commands(text, hide_solo)
+        .into_iter()
+        .map(|cmd| MentionItem {
+            kind: if BUILTIN_SLASH_COMMANDS.iter().any(|b| b.command == cmd.command) {
+                MentionKind::BuiltinCmd
+            } else {
+                MentionKind::ProjectCmd
+            },
+            category: MentionCategory::Commands,
+            label: cmd.command.to_owned(),
+            dir: None,
+            description: cmd.description.to_owned(),
+            insert_text: cmd.command.to_owned(),
+            action: "composer:run_slash",
+            payload: cmd.action.to_owned(),
+            diff_added: 0,
+            diff_removed: 0,
+            member_status: None,
+            match_indices: (1..query.chars().count()).collect(),
+            is_dir: false,
+        })
+        .collect();
     for skill in &state.workspace_skills {
         let cmd_label = format!("/{}", skill.name);
         if cmd_label.to_ascii_lowercase().starts_with(&query) {

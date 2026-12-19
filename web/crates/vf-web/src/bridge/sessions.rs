@@ -16,8 +16,7 @@ pub fn build_launchpad_starters(
     project_commands: &[ProjectSlashCommand],
     changes_count: usize,
 ) -> Vec<StarterAction> {
-    // Keep the mode switch in place when the diff and recent sessions arrive.
-    let mut out = vec![StarterAction::StartTeam];
+    let mut out = Vec::new();
     if changes_count > 0 {
         out.push(StarterAction::ReviewModified {
             count: changes_count,
@@ -48,6 +47,7 @@ pub fn build_palette_items(
     sessions: &SessionListView,
     project_commands: &[ProjectSlashCommand],
     now_ms: u64,
+    hide_solo: bool,
 ) -> Vec<PaletteItem> {
     let mut out = Vec::new();
     let selected_id = state
@@ -88,7 +88,7 @@ pub fn build_palette_items(
         });
     }
     for item in BUILTIN_SLASH_COMMANDS {
-        if matches!(item.command, "/tree" | "/memory") && state.is_read_only_member() { continue; }
+        if hide_solo && crate::composer::is_solo_only_slash(item.command) { continue; }
         out.push(PaletteItem {
             group: PaletteGroup::Commands,
             title: if item.command == "/tree" { "Session tree".to_owned() } else { item.command.to_owned() },

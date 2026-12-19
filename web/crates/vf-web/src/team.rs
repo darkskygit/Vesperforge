@@ -92,6 +92,8 @@ pub struct TeamState {
     pub activity_read: usize,
     pub activity_expanded: std::collections::BTreeSet<i64>,
     pub pending_posts: Vec<(String, TeamPostView)>,
+    /// The draft files of each pending post, by its op, so a refused post gives them back.
+    pub(crate) pending_files: BTreeMap<String, Vec<crate::composer::DraftAttachment>>,
     /// Active reply target `(message_id, sender_label)` selected from a published post.
     pub reply_to: Option<(i64, String)>,
     /// Selected post recipients (local `lead`, `everyone`, member uids, or external team leads).
@@ -125,6 +127,7 @@ impl TeamState {
             activity_read: snapshot.activity.len(),
             activity_expanded: Default::default(),
             pending_posts: Vec::new(),
+            pending_files: BTreeMap::new(),
             reply_to: None,
             selected_targets: vec!["lead".to_owned()],
             selected_patch_member: None,
@@ -213,6 +216,8 @@ impl TeamState {
             pending.message <= 0 || !self.snapshot.main.iter().any(|entry|
             matches!(entry, TeamMainEntry::Post(post) if post.message == pending.message))
         });
+        let pending = &self.pending_posts;
+        self.pending_files.retain(|op, _| pending.iter().any(|(id, _)| id == op));
         let unanswered: BTreeSet<_> = self
             .snapshot
             .main

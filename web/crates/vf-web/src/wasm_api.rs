@@ -295,10 +295,6 @@ impl WasmClient {
         self.app.activate_team_launchpad(session)
     }
 
-    pub fn team_text_only(&self) -> bool {
-        self.app.team_text_only()
-    }
-
     pub fn fail_team_create(&mut self, op: &str, message: &str) {
         self.app.fail_team_create(op, message);
     }

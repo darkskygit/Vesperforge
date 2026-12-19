@@ -10,7 +10,7 @@ use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 use crate::app::team::{TeamMainEntry, TeamState};
 use crate::layout_row::{CARD_GAP_Y, TURN_GAP_Y};
 use crate::state::ClientState;
-use crate::stream::{StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
+use crate::stream::{StreamAttachment, StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
 use crate::tokens::{
     PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
@@ -289,7 +289,7 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
                     prompt: published.map_or_else(String::new, |post| post.body.clone()),
                     wake: None,
                     session_message: None,
-                    attachments: Vec::new(),
+                    attachments: published.map_or_else(Vec::new, |post| post_attachments(post)),
                     sibling_idx: 1,
                     sibling_total: 1,
                     blocks: vec![block],
@@ -326,7 +326,7 @@ pub(crate) fn render(
     selected_member: Option<&str>,
     selection: bool,
     tops: &mut Vec<(i64, f32)>,
-    pending_brief: Option<&str>,
+    pending_brief: Option<(&str, &[vf_harness_proto::tree::BlobRef])>,
     reduced_motion: bool,
     anchoring: bool,
 ) -> StreamLayout {
@@ -373,9 +373,10 @@ pub(crate) fn render(
     let mut scroll_delta = 0.0_f32;
     let mut question_in_view = None;
     let latest_question = team.latest_question();
-    if let Some(brief) = pending_brief {
+    if let Some((brief, files)) = pending_brief {
+        let pending_files: Vec<StreamAttachment> = files.iter().map(crate::bridge::stream_attachment).collect();
         scene.set_selectable_owner(i64::MIN, 0);
-        y = human_post(scene, pal, measure, x, y, width, brief, &[], "", narrow);
+        y = human_post(scene, pal, measure, x, y, width, brief, &[], "", narrow, &pending_files, "post:0");
     }
     let rows = weave(team, lead, wall_ms.max(0) as u64);
     let latest_lead = rows.iter().rposition(|row| matches!(row, FeedRow::Lead { .. }));
@@ -800,6 +801,8 @@ fn render_post(
             &targets,
             &reply_name,
             narrow,
+            &post_attachments(post),
+            &format!("post:{}", post.message),
         );
         if let Some(reply) = reply {
             let reply_shown = truncate_end(
@@ -899,6 +902,8 @@ fn human_post(
     targets: &[(String, Option<IconId>)],
     reply: &str,
     narrow: bool,
+    files: &[StreamAttachment],
+    owner: &str,
 ) -> f32 {
     let show = if narrow || targets.len() > 2 { 1 } else { 2 };
     let tags: Vec<_> = if reply.is_empty() {
@@ -950,7 +955,12 @@ fn human_post(
     }
     const PILL_TEXT_GAP: f32 = 4.0;
     let text_offset = if single_line { 0.0 } else { PILL_TOP_DELTA + PILL_H + PILL_TEXT_GAP };
-    let h = CARD_PAD_Y * 2.0 + text_offset + metrics.line_height * lines.len().max(1) as f32;
+    let text_h = metrics.line_height * lines.len().max(1) as f32;
+    // Thumbnails sit 8 px below the text, as under a prompt.
+    let thumbs = crate::stream::thumb_layout(files, max_width, narrow);
+    let files_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
+    let files_h = if files_h > 0.0 { files_h + 8.0 } else { 0.0 };
+    let h = CARD_PAD_Y * 2.0 + text_offset + text_h + files_h;
     scene.fill_rect(Rect::new(x, y, width, h), pal.bg2, crate::tokens::R_CARD);
     let mut tx = x + CARD_PAD_X;
     for (tag, icon, w) in tags {
@@ -998,7 +1008,14 @@ fn human_post(
         scene.selectable_break(start, SpanBreak::from_whitespace(after));
     }
     scene.selectable_break(first, SpanBreak::Block);
+    crate::stream::render_attachment_thumbs(scene, pal, measure, files, &thumbs, x + CARD_PAD_X,
+        y + CARD_PAD_Y + text_offset + text_h + 8.0, owner);
     y + h
+}
+
+/// The files of a team post, as a prompt shows them.
+pub(crate) fn post_attachments(post: &TeamPostView) -> Vec<StreamAttachment> {
+    post.blobs.iter().map(crate::bridge::stream_attachment).collect()
 }
 
 #[allow(clippy::too_many_arguments)]

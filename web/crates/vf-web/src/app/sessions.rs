@@ -468,11 +468,11 @@ impl super::VfWebApp {
             if self.demo.active && !self.demo.palette_items.is_empty() {
                 self.demo.palette_items.clone()
             } else {
-                crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
+                crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms, self.hide_solo_slash())
             }
             #[cfg(not(feature = "visual-fixture"))]
             {
-                crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
+                crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms, self.hide_solo_slash())
             }
         };
         let mut items = items;

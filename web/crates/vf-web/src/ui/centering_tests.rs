@@ -212,7 +212,8 @@ mod scenes {
         assert!(model.right() <= perm.x && perm.right() <= ruler.x, "{width} coarse {coarse}: {model:?} {perm:?} {ruler:?}");
         let icons_in = |r: vf_gpui::layout::Rect| -> Vec<vf_gpui::layout::Rect> {
             frame.all_commands().filter_map(|cmd| match cmd {
-                DrawCommand::Icon { rect, .. } if (rect.x + rect.w * 0.5) > r.x && (rect.x + rect.w * 0.5) < r.right() => Some(*rect),
+                DrawCommand::Icon { rect, .. } if (rect.x + rect.w * 0.5) > r.x && (rect.x + rect.w * 0.5) < r.right()
+                    && (rect.y + rect.h * 0.5) > r.y && (rect.y + rect.h * 0.5) < r.y + r.h => Some(*rect),
                 _ => None,
             }).collect()
         };

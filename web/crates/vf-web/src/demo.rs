@@ -2119,7 +2119,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             branch_count: 1,
             empty_state: true,
             starters: vec![
-                StarterAction::StartTeam,
                 StarterAction::ReviewModified { count: 3 },
                 StarterAction::ResumeSession {
                     uid: "demo-fetch".to_owned(),
@@ -4296,6 +4295,7 @@ fn render_deck_states_showcase(
             run_send: None,
             approval: crate::deck::DeckApproval::None,
             input_extra_h: 0.0,
+            attachable: true,
         };
         let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms);
         y += deck_h + 9.0;

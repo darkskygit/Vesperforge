@@ -573,6 +573,7 @@ fn dual_clients_sync_prompt_and_approval_bidirectional_over_http_sse() {
                 reply_to: None,
                 needs_reply: false,
                 selected_ids: Vec::new(),
+                attachments: Vec::new(),
             },
         ],
     );

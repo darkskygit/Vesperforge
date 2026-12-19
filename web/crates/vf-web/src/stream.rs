@@ -1865,6 +1865,47 @@ fn render_prompt_line_with_mentions(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Draws attachment thumbnails laid out by `thumb_layout` from `(x, y)`. An image opens the viewer
+/// at `{owner}:{index}`, and another file shows its extension.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_attachment_thumbs(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    attachments: &[StreamAttachment],
+    thumbs: &[Rect],
+    x: f32,
+    y: f32,
+    owner: &str,
+) {
+    for (idx, (att, tr)) in attachments.iter().zip(thumbs).enumerate() {
+        let r = Rect::new(x + tr.x, y + tr.y, tr.w, tr.h);
+        if att.is_image() {
+            let id_payload = format!("{owner}:{idx}");
+            let tip = crate::lightbox::tooltip_caption(measurer, &att.viewer_item());
+            crate::ui::media::thumb(scene, pal, r, &att.content_hash,
+                Some(ButtonHit::new("viewer:open", id_payload).tip(&tip, None)));
+        } else {
+            scene.fill_rect(r, pal.well, R_CHIP);
+            let icon = 16.0;
+            scene.icon(IconId::File, Rect::new(r.x + (r.w - icon) * 0.5, r.y + (r.h - icon) * 0.5 - 6.0, icon, icon), pal.fg2, ICON_STROKE);
+            let ext = att
+                .name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .or_else(|| att.mime.split_once('/').map(|(_, sub)| sub.to_owned()))
+                .unwrap_or_default();
+            let tm = TypeRole::mono_meta();
+            let ew = measurer.measure_width(&ext, tm.size, true, FontWeight::Regular);
+            if ew < r.w - 4.0 {
+                scene.text(r.x + (r.w - ew) * 0.5, r.y + r.h * 0.5 + 4.0, &ext, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+            }
+            crate::ui::hit_with_tooltip(scene, r, "turn:attachment", format!("{owner}:{idx}"), crate::lightbox::tooltip_caption(measurer, &att.viewer_item()), None);
+        }
+        scene.stroke_rect(r, pal.line, HAIRLINE, R_CHIP, false);
+    }
+}
+
 fn render_prompt_block(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -1946,33 +1987,8 @@ fn render_prompt_block(
     scene.selectable_break(start, SpanBreak::Block);
 
     // Thumbnails, 8 px below the text. A click or Space opens the viewer.
-    let ay = ty + text_h + 8.0;
-    for (idx, (att, tr)) in turn.attachments.iter().zip(&thumbs).enumerate() {
-        let r = Rect::new(card.x + pad_l + tr.x, ay + tr.y, tr.w, tr.h);
-        if att.is_image() {
-            let id_payload = format!("{}:{idx}", turn.node_id);
-            let tip = crate::lightbox::tooltip_caption(measurer, &att.viewer_item());
-            crate::ui::media::thumb(scene, pal, r, &att.content_hash,
-                Some(ButtonHit::new("viewer:open", id_payload).tip(&tip, None)));
-        } else {
-            scene.fill_rect(r, pal.well, R_CHIP);
-            let icon = 16.0;
-            scene.icon(IconId::File, Rect::new(r.x + (r.w - icon) * 0.5, r.y + (r.h - icon) * 0.5 - 6.0, icon, icon), pal.fg2, ICON_STROKE);
-            let ext = att
-                .name
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_lowercase())
-                .or_else(|| att.mime.split_once('/').map(|(_, sub)| sub.to_owned()))
-                .unwrap_or_default();
-            let tm = TypeRole::mono_meta();
-            let ew = measurer.measure_width(&ext, tm.size, true, FontWeight::Regular);
-            if ew < r.w - 4.0 {
-                scene.text(r.x + (r.w - ew) * 0.5, r.y + r.h * 0.5 + 4.0, &ext, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
-            }
-            crate::ui::hit_with_tooltip(scene, r, "turn:attachment", format!("{}:{idx}", turn.node_id), crate::lightbox::tooltip_caption(measurer, &att.viewer_item()), None);
-        }
-        scene.stroke_rect(r, pal.line, HAIRLINE, R_CHIP, false);
-    }
+    render_attachment_thumbs(scene, pal, measurer, &turn.attachments, &thumbs, card.x + pad_l, ty + text_h + 8.0,
+        &turn.node_id.to_string());
 
     // The menu button and sibling switcher use adjacent touch targets.
     let mut rx = card.right() - if prompt_menu { 44.0 } else { pad_r };

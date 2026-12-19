@@ -1,7 +1,7 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{DrawCommand, FontWeight, TextAlign};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::ThemeMode;
+use vf_gpui::theme::{Color, ThemeMode};
 use vf_web::tokens::{HAIRLINE, Palette2026, R_DECK_BTN, TypeRole};
 
 use crate::editor::TextEditState;
@@ -24,6 +24,9 @@ impl TextInputHost {
         let caret_off = active_caret_offset(ed);
         let (cl, caret_x) = ed.caret_pos_in_lines(&display, caret_off, &lines, m, g.fs, g.mono);
         ed.ensure_caret_visible(caret_x, cl, g.lh, g.rect.w, g.rect.h);
+        if !g.scrolls {
+            ed.scroll_y = 0.0;
+        }
 
         let (sa, _) = ed.selection_range();
         let (off, cw) = match &ed.preedit {
@@ -91,6 +94,7 @@ impl TextInputHost {
                 &muted,
                 &sel,
                 self.focus == FocusTarget::Composer && !g.inert && caret,
+                Some(pal.raised),
                 m,
             );
         }
@@ -139,6 +143,7 @@ impl TextInputHost {
                 &muted,
                 &sel,
                 self.focus == FocusTarget::Ephemeral && caret,
+                None,
                 m,
             );
         }
@@ -175,6 +180,7 @@ fn emit_editor(
     muted: &str,
     sel_bg: &str,
     draw_caret: bool,
+    edge_fade: Option<Color>,
     m: &dyn TextMeasurer,
 ) {
     let rect = offset_rect(g.rect, g.offset_y);
@@ -195,6 +201,9 @@ fn emit_editor(
     let caret_off = active_caret_offset(ed);
     let (cl, cx) = ed.caret_pos_in_lines(&display, caret_off, &lines, m, g.fs, g.mono);
     ed.ensure_caret_visible(cx, cl, g.lh, rect.w, rect.h);
+    if !g.scrolls {
+        ed.scroll_y = 0.0;
+    }
     let use_op = opacity < 0.999;
     if use_op {
         out.push(DrawCommand::PushLayer {
@@ -303,8 +312,30 @@ fn emit_editor(
             radius: 0.5,
         });
     }
+    if let Some(edge) = edge_fade.filter(|_| g.scrolls) {
+        // A slot at its line limit scrolls inside. Its clipped edges fade over 12 px.
+        let content_h = lines.len() as f32 * g.lh;
+        let (solid, clear) = (edge.to_css(), edge.faded(0.0).to_css());
+        if ed.scroll_y > 0.5 {
+            out.push(DrawCommand::GradientFill {
+                rect: Rect::new(clip.x, rect.y, clip.w, EDGE_FADE),
+                top: solid.clone(),
+                bottom: clear.clone(),
+            });
+        }
+        if ed.scroll_y + rect.h < content_h - 0.5 {
+            out.push(DrawCommand::GradientFill {
+                rect: Rect::new(clip.x, rect.y + rect.h - EDGE_FADE, clip.w, EDGE_FADE),
+                top: clear,
+                bottom: solid,
+            });
+        }
+    }
     out.push(DrawCommand::PopClip);
     if use_op {
         out.push(DrawCommand::PopLayer);
     }
 }
+
+/// Height of the fade on a scrolled slot's clipped edge.
+const EDGE_FADE: f32 = 12.0;
