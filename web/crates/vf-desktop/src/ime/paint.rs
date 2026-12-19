@@ -1,6 +1,8 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{DrawCommand, FontWeight, TextAlign};
 use vf_gpui::text::TextMeasurer;
+use vf_gpui::theme::ThemeMode;
+use vf_web::tokens::{HAIRLINE, Palette2026, R_DECK_BTN, TypeRole};
 
 use crate::editor::TextEditState;
 
@@ -19,23 +21,26 @@ impl TextInputHost {
         };
         let display = ed.display_text().into_owned();
         let lines = ed.layout_lines(m, g.rect.w, g.fs, g.mono);
-        let caret_off = ed.preedit_display_range().map_or(ed.cursor, |r| r.end);
+        let caret_off = active_caret_offset(ed);
         let (cl, caret_x) = ed.caret_pos_in_lines(&display, caret_off, &lines, m, g.fs, g.mono);
         ed.ensure_caret_visible(caret_x, cl, g.lh, g.rect.w, g.rect.h);
 
         let (sa, _) = ed.selection_range();
         let (off, cw) = match &ed.preedit {
-            Some(p) => p.clause.map_or((sa + p.text.len(), 2.0), |(cs, ce)| {
-                let w = m
-                    .measure_width(
-                        p.text.get(cs..ce).unwrap_or(""),
-                        g.fs,
-                        g.mono,
-                        FontWeight::Regular,
-                    )
-                    .max(2.0);
-                (sa + cs, w)
-            }),
+            Some(p) => match p.clause {
+                Some((cs, ce)) if cs < ce => {
+                    let w = m
+                        .measure_width(
+                            p.text.get(cs..ce).unwrap_or(""),
+                            g.fs,
+                            g.mono,
+                            FontWeight::Regular,
+                        )
+                        .max(2.0);
+                    (sa + cs, w)
+                }
+                _ => (sa, 2.0),
+            },
             None => (ed.cursor, 2.0),
         };
         let (li, cx) = ed.caret_pos_in_lines(&display, off, &lines, m, g.fs, g.mono);
@@ -61,13 +66,20 @@ impl TextInputHost {
 
     pub fn build_overlay(&mut self, m: &dyn TextMeasurer, dark: bool) -> AnchorOverlay {
         let mut out = AnchorOverlay::default();
-        let sel = if dark {
-            "rgba(96, 165, 250, 0.30)"
+        let pal = Palette2026::for_mode(if dark {
+            ThemeMode::Dark
         } else {
-            "rgba(59, 130, 246, 0.26)"
-        };
-        let (fg, muted) = (self.theme_fg.clone(), self.theme_muted.clone());
-        let caret = self.window_focused && !self.security_dialog_open && self.caret_visible;
+            ThemeMode::Light
+        });
+        let fg = pal.fg1.to_css();
+        let muted = pal.fg3.to_css();
+        let sel = pal.selection_wash.to_css();
+        let surf_bg = pal.card_well.to_css();
+        let surf_bd = pal.line2.to_css();
+        let ui_metrics = TypeRole::Ui.metrics();
+        let caret = self.window_focused
+            && !self.security_dialog_open
+            && (self.caret_visible || self.is_composing());
         if let Some(g) = self.composer_geom {
             emit_editor(
                 &mut out.stage1,
@@ -77,37 +89,32 @@ impl TextInputHost {
                 None,
                 &fg,
                 &muted,
-                sel,
+                &sel,
                 self.focus == FocusTarget::Composer && !g.inert && caret,
                 m,
             );
         }
         for surf in &self.surfaces {
-            let (bg, bd) = if dark {
-                ("#1e2024", "#374151")
-            } else {
-                ("#f3f4f6", "#d1d5db")
-            };
             out.stage1.push(DrawCommand::FillRect {
                 rect: surf.rect,
-                color: bg.into(),
-                radius: 8.0,
+                color: surf_bg.clone(),
+                radius: R_DECK_BTN,
             });
             out.stage1.push(DrawCommand::StrokeRect {
                 rect: surf.rect,
-                color: bd.into(),
-                width: 1.0,
-                radius: 8.0,
+                color: surf_bd.clone(),
+                width: HAIRLINE,
+                radius: R_DECK_BTN,
                 dashed: false,
             });
             out.stage1.push(DrawCommand::Text {
                 x: surf.rect.x + 12.0,
-                y: surf.rect.y + (surf.rect.h - 18.0) * 0.5,
+                y: surf.rect.y + (surf.rect.h - ui_metrics.line_height) * 0.5,
                 text: surf.label.clone(),
                 color: muted.clone(),
-                size: 13.0,
-                line_height: 18.0,
-                mono: false,
+                size: ui_metrics.size,
+                line_height: ui_metrics.line_height,
+                mono: ui_metrics.mono,
                 weight: 400,
                 italic: false,
                 max_width: Some((surf.rect.w - 24.0).max(16.0)),
@@ -130,12 +137,22 @@ impl TextInputHost {
                 Some(&s.placeholder),
                 &fg,
                 &muted,
-                sel,
+                &sel,
                 self.focus == FocusTarget::Ephemeral && caret,
                 m,
             );
         }
         out
+    }
+}
+
+fn active_caret_offset(ed: &TextEditState) -> usize {
+    match (&ed.preedit, ed.preedit_display_range()) {
+        (Some(p), Some(pr)) => match p.clause {
+            Some((cs, ce)) if cs == ce => pr.start + cs,
+            _ => pr.end,
+        },
+        _ => ed.cursor,
     }
 }
 
@@ -166,19 +183,17 @@ fn emit_editor(
         return;
     }
     let display = ed.display_text().into_owned();
-    let will_draw_caret = draw_caret && !ed.is_composing();
+    let will_draw_caret = draw_caret
+        && ed
+            .preedit
+            .as_ref()
+            .is_none_or(|p| p.clause.is_none_or(|(cs, ce)| cs == ce));
     if display.is_empty() && ph.is_none_or(str::is_empty) && !will_draw_caret {
         return;
     }
     let lines = ed.layout_lines(m, rect.w, g.fs, g.mono);
-    let (cl, cx) = ed.caret_pos_in_lines(
-        &display,
-        ed.preedit_display_range().map_or(ed.cursor, |r| r.end),
-        &lines,
-        m,
-        g.fs,
-        g.mono,
-    );
+    let caret_off = active_caret_offset(ed);
+    let (cl, cx) = ed.caret_pos_in_lines(&display, caret_off, &lines, m, g.fs, g.mono);
     ed.ensure_caret_visible(cx, cl, g.lh, rect.w, rect.h);
     let use_op = opacity < 0.999;
     if use_op {
@@ -238,7 +253,7 @@ fn emit_editor(
             if ly + g.lh < clip.y || ly > clip.y + clip.h {
                 continue;
             }
-            let seg = display.get(l.range.clone()).unwrap_or("");
+            let seg = display.get(l.visible.clone()).unwrap_or("");
             if !seg.is_empty() {
                 out.push(DrawCommand::Text {
                     x: bx,

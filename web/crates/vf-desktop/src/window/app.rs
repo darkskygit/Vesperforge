@@ -553,7 +553,15 @@ impl DesktopApp {
         let composing_target = target_window.or_else(|| self.active_window_id());
         if !matches!(
             action,
-            DesktopAction::Quit | DesktopAction::ShowWindow | DesktopAction::AppDidBecomeActive
+            DesktopAction::Quit
+                | DesktopAction::ShowWindow
+                | DesktopAction::AppDidBecomeActive
+                | DesktopAction::Undo
+                | DesktopAction::Redo
+                | DesktopAction::Cut
+                | DesktopAction::Copy
+                | DesktopAction::Paste
+                | DesktopAction::SelectAll
         ) && composing_target
             .and_then(|id| self.windows.get(&id))
             .is_some_and(|w| w.input_host.is_composing())
@@ -672,25 +680,32 @@ impl DesktopApp {
             win.apply_font_scale(applied);
             updated_scale = Some(applied);
         }
-        if let Some(edit) = out.edit_action
-            && !win.input_host.is_composing()
-        {
+        if let Some(edit) = out.edit_action {
             let now = win.now_ms();
             match edit {
                 EditAction::Undo => {
-                    let (handled, intents) = win.app.route_key_down_with_repeat(
-                        true,
-                        false,
-                        false,
-                        false,
-                        "z".to_owned(),
-                        false,
-                        &sid,
-                        &bid,
-                    );
-                    if handled {
-                        win.execute_intents(intents);
-                    } else if win.native_input && win.input_host.has_active_input() {
+                    let skip_tree_undo = win.native_input
+                        && (win.input_host.is_composing()
+                            || win.input_host.active_ephemeral_purpose().is_some());
+                    let handled = if skip_tree_undo {
+                        false
+                    } else {
+                        let (h, intents) = win.app.route_key_down_with_repeat(
+                            true,
+                            false,
+                            false,
+                            false,
+                            "z".to_owned(),
+                            false,
+                            &sid,
+                            &bid,
+                        );
+                        if h {
+                            win.execute_intents(intents);
+                        }
+                        h
+                    };
+                    if !handled && win.native_input && win.input_host.has_active_input() {
                         let evs = win.input_host.undo_active(now);
                         win.dispatch_ui_events(evs);
                         win.apply_ime_ops();
@@ -707,7 +722,9 @@ impl DesktopApp {
                     if win.native_input
                         && let Some((selected, evs)) = win.input_host.cut_active_selection(now)
                     {
-                        let _ = clipboard::write_clipboard_text(&selected);
+                        if !selected.is_empty() {
+                            let _ = clipboard::write_clipboard_text(&selected);
+                        }
                         win.dispatch_ui_events(evs);
                         win.apply_ime_ops();
                     }
@@ -729,7 +746,9 @@ impl DesktopApp {
                 }
                 EditAction::SelectAll => {
                     if win.native_input && win.input_host.has_active_input() {
-                        win.input_host.select_all_active(now);
+                        let evs = win.input_host.select_all_active(now);
+                        win.dispatch_ui_events(evs);
+                        win.apply_ime_ops();
                     }
                 }
             }

@@ -263,8 +263,20 @@ impl WindowSession {
 
     pub(super) fn handle_paste(&mut self) {
         match clipboard::read_clipboard() {
-            ClipboardContent::Files(paths) => self.attach_local_paths(paths, true),
+            ClipboardContent::Files(paths) => {
+                if self.native_input && self.input_host.is_composing() {
+                    let evs = self.input_host.flush_composing(self.now_ms());
+                    self.dispatch_ui_events(evs);
+                    self.apply_ime_ops();
+                }
+                self.attach_local_paths(paths, true);
+            }
             ClipboardContent::ImagePng { bytes, file_name } => {
+                if self.native_input && self.input_host.is_composing() {
+                    let evs = self.input_host.flush_composing(self.now_ms());
+                    self.dispatch_ui_events(evs);
+                    self.apply_ime_ops();
+                }
                 self.transport.attach_files(
                     &mut self.app,
                     vec![PendingUploadFile {
@@ -426,9 +438,15 @@ impl WindowSession {
         let ops = self.input_host.take_ime_ops();
         for op in ops {
             match op {
-                ImeHostOp::SetImeAllowed(on) => self.window.set_ime_allowed(on),
+                ImeHostOp::SetImeAllowed(on) => {
+                    self.window.set_ime_allowed(on);
+                    if !on {
+                        discard_macos_marked_text();
+                    }
+                }
                 ImeHostOp::ResetIme => {
                     self.window.set_ime_allowed(false);
+                    discard_macos_marked_text();
                     self.window.set_ime_allowed(true);
                 }
                 ImeHostOp::SetImeCursorArea { x, y, w: cw, h } => {
@@ -835,3 +853,18 @@ impl WindowSession {
         Some(target)
     }
 }
+
+#[cfg(target_os = "macos")]
+fn discard_macos_marked_text() {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        if let Some(cls) = objc2::runtime::AnyClass::get(c"NSTextInputContext") {
+            let ctx: *mut objc2::runtime::AnyObject = objc2::msg_send![cls, currentInputContext];
+            if !ctx.is_null() {
+                let _: () = objc2::msg_send![ctx, discardMarkedText];
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn discard_macos_marked_text() {}

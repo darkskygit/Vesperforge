@@ -97,8 +97,6 @@ pub struct TextInputHost {
     last_draft_key: Option<(String, String)>,
     rename_session_uid: Option<String>,
     dragging: Option<FocusTarget>,
-    theme_fg: String,
-    theme_muted: String,
     caret_visible: bool,
     caret_next_ms: Option<u64>,
     ime_allowed: bool,
@@ -127,8 +125,6 @@ impl TextInputHost {
             last_draft_key: None,
             rename_session_uid: None,
             dragging: None,
-            theme_fg: "#111827".into(),
-            theme_muted: "#6b7280".into(),
             caret_visible: true,
             caret_next_ms: None,
             ime_allowed: false,
@@ -246,6 +242,24 @@ impl TextInputHost {
         }
     }
 
+    /// Commits any active IME preedit in place, syncs text events, and optionally resets OS IME state.
+    fn flush_active_preedit(&mut self, events: &mut Vec<UiEvent>, reset_os_ime: bool) -> bool {
+        let raw = match self.active_editor().and_then(|ed| ed.preedit.as_ref()) {
+            Some(pre) => pre.text.clone(),
+            None => return false,
+        };
+        if let Some(ed) = self.active_editor_mut() {
+            let _ = ed.commit_preedit(&raw);
+        }
+        self.emit_text_sync(events, false);
+        self.visual_dirty = true;
+        self.last_ime_area = None;
+        if reset_os_ime && self.ime_allowed {
+            self.pending_ops.push(ImeHostOp::ResetIme);
+        }
+        true
+    }
+
     pub fn sync_frame(
         &mut self,
         frame: &RenderedAppFrame,
@@ -253,8 +267,6 @@ impl TextInputHost {
         now_ms: u64,
     ) -> Vec<UiEvent> {
         let mut events = Vec::new();
-        self.theme_fg = frame.composer_theme.foreground.clone();
-        self.theme_muted = frame.composer_theme.muted_foreground.clone();
         self.security_dialog_open = frame.security_dialog_open;
         self.surfaces.clear();
 
@@ -287,9 +299,18 @@ impl TextInputHost {
             .as_ref()
             .is_none_or(|(s, b)| s != draft_key.0 || b != draft_key.1);
         if draft_changed {
+            if self.focus == FocusTarget::Composer && self.composer.is_composing() {
+                let mut stale = Vec::new();
+                let _ = self.flush_active_preedit(&mut stale, !self.security_dialog_open);
+                events.push(UiEvent::ComposerComposition { active: false });
+            }
             self.last_draft_key = Some((draft_key.0.to_owned(), draft_key.1.to_owned()));
             self.composer.reset_for_session(&frame.composer_text);
             self.visual_dirty = true;
+            self.last_ime_area = None;
+        }
+        if self.security_dialog_open && self.is_composing() {
+            let _ = self.flush_active_preedit(&mut events, false);
         }
 
         if let Some(a) = comp_a
@@ -420,6 +441,9 @@ impl TextInputHost {
     }
 
     fn close_ephemeral(&mut self, now_ms: u64, events: &mut Vec<UiEvent>) {
+        if self.focus == FocusTarget::Ephemeral {
+            let _ = self.flush_active_preedit(events, false);
+        }
         self.finish_rename(true, events);
         if self.ephemeral.take().is_none() {
             return;
@@ -464,16 +488,8 @@ impl TextInputHost {
             return;
         }
         let prev = self.focus;
-        let cleared = self
-            .active_editor_mut()
-            .is_some_and(TextEditState::clear_preedit);
+        let _ = self.flush_active_preedit(events, false);
         if prev == FocusTarget::Composer {
-            if cleared {
-                events.push(UiEvent::ComposerComposition { active: false });
-                events.push(UiEvent::ComposerInput {
-                    text: self.composer.text.clone(),
-                });
-            }
             events.push(UiEvent::ComposerFocus { focused: false });
         }
         self.focus = next;
@@ -508,12 +524,7 @@ impl TextInputHost {
         self.window_focused = focused;
         if !focused {
             self.dragging = None;
-            if self
-                .active_editor_mut()
-                .is_some_and(TextEditState::clear_preedit)
-            {
-                self.emit_text_sync(&mut events, false);
-            }
+            let _ = self.flush_active_preedit(&mut events, false);
             self.caret_visible = false;
             self.caret_next_ms = None;
         } else {
@@ -595,20 +606,64 @@ impl TextInputHost {
         })
     }
 
+    pub fn handle_ime_disabled(&mut self, now_ms: u64) -> Vec<UiEvent> {
+        let mut evs = Vec::new();
+        if self.flush_active_preedit(&mut evs, false) {
+            self.touch_caret(now_ms);
+        }
+        evs
+    }
+
+    pub fn flush_composing(&mut self, now_ms: u64) -> Vec<UiEvent> {
+        let mut evs = Vec::new();
+        if self.flush_active_preedit(&mut evs, true) {
+            self.touch_caret(now_ms);
+        }
+        evs
+    }
+
     pub fn undo_active(&mut self, now_ms: u64) -> Vec<UiEvent> {
-        self.handle_ime_update(now_ms, false, TextEditState::undo)
+        let mut evs = Vec::new();
+        if !self.has_active_input() {
+            return evs;
+        }
+        let flushed = self.flush_active_preedit(&mut evs, true);
+        if self.active_editor_mut().is_some_and(TextEditState::undo) {
+            self.emit_text_sync(&mut evs, false);
+            self.touch_caret(now_ms);
+        } else if flushed {
+            self.touch_caret(now_ms);
+        }
+        evs
     }
 
     pub fn redo_active(&mut self, now_ms: u64) -> Vec<UiEvent> {
-        self.handle_ime_update(now_ms, false, TextEditState::redo)
+        let mut evs = Vec::new();
+        if !self.has_active_input() {
+            return evs;
+        }
+        let flushed = self.flush_active_preedit(&mut evs, true);
+        if self.active_editor_mut().is_some_and(TextEditState::redo) {
+            self.emit_text_sync(&mut evs, false);
+            self.touch_caret(now_ms);
+        } else if flushed {
+            self.touch_caret(now_ms);
+        }
+        evs
     }
 
-    pub fn select_all_active(&mut self, now_ms: u64) {
+    pub fn select_all_active(&mut self, now_ms: u64) -> Vec<UiEvent> {
+        let mut evs = Vec::new();
+        if !self.has_active_input() {
+            return evs;
+        }
+        let _ = self.flush_active_preedit(&mut evs, true);
         if let Some(ed) = self.active_editor_mut() {
             ed.select_all();
             self.refresh_blink(now_ms, true);
             self.visual_dirty = true;
         }
+        evs
     }
 
     pub fn copy_active_selection(&self) -> Option<String> {
@@ -624,16 +679,44 @@ impl TextInputHost {
     }
 
     pub fn cut_active_selection(&mut self, now_ms: u64) -> Option<(String, Vec<UiEvent>)> {
-        let selected = self.copy_active_selection()?;
-        let evs = self.handle_ime_update(now_ms, false, TextEditState::delete_backward);
-        Some((selected, evs))
+        if !self.has_active_input() {
+            return None;
+        }
+        let mut evs = Vec::new();
+        let flushed = self.flush_active_preedit(&mut evs, true);
+        if let Some(selected) = self.copy_active_selection() {
+            if self
+                .active_editor_mut()
+                .is_some_and(TextEditState::delete_backward)
+            {
+                self.emit_text_sync(&mut evs, false);
+                self.touch_caret(now_ms);
+            }
+            Some((selected, evs))
+        } else if flushed {
+            self.touch_caret(now_ms);
+            Some((String::new(), evs))
+        } else {
+            None
+        }
     }
 
     pub fn paste_text(&mut self, text: &str, now_ms: u64) -> Vec<UiEvent> {
-        if text.is_empty() {
+        if text.is_empty() || !self.has_active_input() {
             return Vec::new();
         }
-        self.handle_ime_update(now_ms, false, |ed| ed.insert_text(text))
+        let mut evs = Vec::new();
+        let flushed = self.flush_active_preedit(&mut evs, true);
+        if self
+            .active_editor_mut()
+            .is_some_and(|ed| ed.insert_text(text))
+        {
+            self.emit_text_sync(&mut evs, false);
+            self.touch_caret(now_ms);
+        } else if flushed {
+            self.touch_caret(now_ms);
+        }
+        evs
     }
 
     pub fn insert_composer_token(&mut self, token: &str, now_ms: u64) -> Vec<UiEvent> {
@@ -641,6 +724,7 @@ impl TextInputHost {
             return Vec::new();
         }
         let mut evs = self.focus_composer(false, now_ms);
+        let flushed = self.flush_active_preedit(&mut evs, true);
         let need_space = self
             .composer
             .text
@@ -655,25 +739,31 @@ impl TextInputHost {
         if self.composer.insert_text(&insert) {
             self.emit_text_sync(&mut evs, false);
             self.touch_caret(now_ms);
+        } else if flushed {
+            self.touch_caret(now_ms);
         }
         evs
     }
 
     pub fn set_workspace_editor_text(&mut self, path: &str, now_ms: u64) -> Vec<UiEvent> {
         let mut evs = Vec::new();
-        if let Some(eph) = &mut self.ephemeral
-            && eph.purpose == "workspace"
-            && !eph.geom.inert
+        if self
+            .ephemeral
+            .as_ref()
+            .is_some_and(|eph| eph.purpose == "workspace" && !eph.geom.inert)
         {
-            eph.editor.set_text_external(path);
-            eph.editor.move_doc(true, false);
-            evs.push(UiEvent::EphemeralInput {
-                id: eph.id.clone(),
-                purpose: eph.purpose.clone(),
-                text: path.to_owned(),
-                is_composing: false,
-            });
-            self.touch_caret(now_ms);
+            let _ = self.flush_active_preedit(&mut evs, true);
+            if let Some(eph) = &mut self.ephemeral {
+                eph.editor.set_text_external(path);
+                eph.editor.move_doc(true, false);
+                evs.push(UiEvent::EphemeralInput {
+                    id: eph.id.clone(),
+                    purpose: eph.purpose.clone(),
+                    text: path.to_owned(),
+                    is_composing: false,
+                });
+                self.touch_caret(now_ms);
+            }
         }
         evs
     }
@@ -697,6 +787,7 @@ impl TextInputHost {
             && rect_contains(offset_rect(eph.geom.rect, eph.geom.offset_y), x, y)
         {
             self.switch_focus(FocusTarget::Ephemeral, now_ms, &mut out.ui_events);
+            let _ = self.flush_active_preedit(&mut out.ui_events, true);
             let l = self.layout_active(m);
             if let Some(s) = &mut self.ephemeral {
                 s.editor.click(
@@ -716,16 +807,19 @@ impl TextInputHost {
             out.consumed = true;
             return out;
         }
-        if let Some(e) = &self.ephemeral
-            && !e.geom.inert
-        {
-            if e.purpose == "session-title" {
-                self.finish_rename(true, &mut out.ui_events);
-            } else {
-                out.ui_events.push(UiEvent::EphemeralBlur {
-                    id: e.id.clone(),
-                    purpose: e.purpose.clone(),
-                });
+        if self.ephemeral.as_ref().is_some_and(|e| !e.geom.inert) {
+            if self.focus == FocusTarget::Ephemeral {
+                let _ = self.flush_active_preedit(&mut out.ui_events, false);
+            }
+            if let Some(e) = &self.ephemeral {
+                if e.purpose == "session-title" {
+                    self.finish_rename(true, &mut out.ui_events);
+                } else {
+                    out.ui_events.push(UiEvent::EphemeralBlur {
+                        id: e.id.clone(),
+                        purpose: e.purpose.clone(),
+                    });
+                }
             }
         }
         if let Some(g) = self.composer_geom
@@ -734,6 +828,7 @@ impl TextInputHost {
         {
             self.composer_blurred = false;
             self.switch_focus(FocusTarget::Composer, now_ms, &mut out.ui_events);
+            let _ = self.flush_active_preedit(&mut out.ui_events, true);
             let l = self.layout_active(m);
             self.composer.click(
                 x - g.rect.x,

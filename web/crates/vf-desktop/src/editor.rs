@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 use vf_gpui::scene::FontWeight;
-use vf_gpui::text::TextMeasurer;
+use vf_gpui::text::{TextMeasurer, wrap_text_ranges};
 
 const UNDO_LIMIT: usize = 128;
 
@@ -18,6 +18,7 @@ pub struct Preedit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WrappedLine {
+    pub visible: Range<usize>,
     pub range: Range<usize>,
     pub width: f32,
 }
@@ -195,10 +196,6 @@ impl TextEditState {
         self.preferred_x = None;
     }
 
-    pub fn clear_preedit(&mut self) -> bool {
-        self.preedit.take().is_some()
-    }
-
     pub fn commit_preedit(&mut self, text: &str) -> bool {
         let had = self.preedit.take().is_some();
         self.insert_text(text) || had
@@ -320,8 +317,14 @@ impl TextEditState {
             let shared_soft_end = lines
                 .get(idx + 1)
                 .is_some_and(|next| next.range.start == l.range.end);
-            if shared_soft_end && l.range.end > l.range.start {
-                prev_grapheme(&self.text, l.range.end).max(l.range.start)
+            if shared_soft_end {
+                if l.visible.end < l.range.end {
+                    l.visible.end
+                } else if l.range.end > l.range.start {
+                    prev_grapheme(&self.text, l.range.end).max(l.range.start)
+                } else {
+                    l.range.end
+                }
             } else {
                 l.range.end
             }
@@ -403,45 +406,19 @@ impl TextEditState {
         let meas = |s: &str| m.measure_width(s, fs, mono, FontWeight::Regular);
         if !self.multiline {
             return vec![WrappedLine {
+                visible: 0..text.len(),
                 range: 0..text.len(),
                 width: meas(text),
             }];
         }
-        let lim = max_w.max(16.0);
-        let (mut out, mut p0) = (Vec::new(), 0usize);
-        for part in text.split('\n') {
-            let p1 = p0 + part.len();
-            if part.is_empty() {
-                out.push(WrappedLine {
-                    range: p0..p0,
-                    width: 0.0,
-                });
-            } else {
-                let (mut l0, mut ws_end, mut prev) = (p0, None, p0);
-                for (ro, g) in part.grapheme_indices(true) {
-                    let ge = p0 + ro + g.len();
-                    if meas(text.get(l0..ge).unwrap_or("")) > lim && prev > l0 {
-                        let brk = ws_end.filter(|&e| e > l0).unwrap_or(prev);
-                        out.push(WrappedLine {
-                            range: l0..brk,
-                            width: meas(text.get(l0..brk).unwrap_or("")),
-                        });
-                        l0 = brk;
-                        ws_end = None;
-                    }
-                    if g.chars().all(char::is_whitespace) {
-                        ws_end = Some(ge);
-                    }
-                    prev = ge;
-                }
-                out.push(WrappedLine {
-                    range: l0..p1,
-                    width: meas(text.get(l0..p1).unwrap_or("")),
-                });
-            }
-            p0 = p1 + 1;
-        }
-        out
+        wrap_text_ranges(m, text, max_w, fs, mono, FontWeight::Regular)
+            .into_iter()
+            .map(|r| WrappedLine {
+                width: meas(text.get(r.visible.clone()).unwrap_or("")),
+                visible: r.visible,
+                range: r.full,
+            })
+            .collect()
     }
 
     pub fn caret_pos_in_lines(
@@ -475,7 +452,10 @@ impl TextEditState {
         fs: f32,
         mono: bool,
     ) {
-        let off = self.hit_test_point(&self.text, lines, x, y, lh, m, fs, mono);
+        let off = {
+            let display = self.display_text();
+            self.hit_test_point(&display, lines, x, y, lh, m, fs, mono)
+        };
         if clicks >= 3 {
             self.anchor = self
                 .text
@@ -508,7 +488,10 @@ impl TextEditState {
         fs: f32,
         mono: bool,
     ) {
-        let off = self.hit_test_point(&self.text, lines, x, y, lh, m, fs, mono);
+        let off = {
+            let display = self.display_text();
+            self.hit_test_point(&display, lines, x, y, lh, m, fs, mono)
+        };
         self.set_cursor(off, true);
     }
 
@@ -822,5 +805,50 @@ mod tests {
         assert_eq!(ed.text, "other session");
         assert_eq!(ed.scroll_y, 0.0);
         assert!(!ed.undo());
+    }
+
+    #[test]
+    fn multiline_layout_matches_gpui_wrap_text_lines_across_cjk_and_mixed_cases() {
+        let m = FixedMeasurer(10.0);
+        let cases = [
+            ("中文长句测试，包含标点符号。还有「引号」和（括号）！", 60.0),
+            ("甲乙，丙丁。戊己？庚辛！", 30.0),
+            ("supercalifragilisticexpialidociouswithoutspaces", 50.0),
+            ("hello world   \nnext line   ", 65.0),
+            (
+                "使用Qwen3.8模型处理HTTP2请求，并验证test_v1-beta.2结果。",
+                80.0,
+            ),
+        ];
+        for (sample, max_w) in cases {
+            let mut ed = TextEditState::new(true, None);
+            ed.insert_text(sample);
+            let lines = ed.layout_lines(&m, max_w, 14.0, false);
+            let expected =
+                vf_gpui::text::wrap_text_lines(&m, sample, max_w, 14.0, false, FontWeight::Regular);
+            assert_eq!(
+                lines.len(),
+                expected.len(),
+                "line count mismatch for {sample:?}"
+            );
+            let visible: Vec<&str> = lines
+                .iter()
+                .map(|l| ed.text.get(l.visible.clone()).unwrap_or(""))
+                .collect();
+            assert_eq!(visible, expected, "visible lines mismatch for {sample:?}");
+        }
+    }
+
+    #[test]
+    fn click_and_drag_use_display_text_utf8_boundaries() {
+        let m = FixedMeasurer(10.0);
+        let mut ed = TextEditState::new(true, None);
+        ed.insert_text("你好世界");
+        let lines = ed.layout_lines(&m, 200.0, 14.0, false);
+        ed.click(20.0, 4.0, 1, false, 20.0, &lines, &m, 14.0, false);
+        assert_eq!(ed.text.get(..ed.cursor), Some("你好"));
+        ed.drag_to(30.0, 4.0, 20.0, &lines, &m, 14.0, false);
+        assert_eq!(ed.selection_range(), (6, 9));
+        assert_eq!(ed.text.get(6..9), Some("世"));
     }
 }

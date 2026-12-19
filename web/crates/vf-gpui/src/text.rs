@@ -471,6 +471,46 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
         .collect()
 }
 
+/// Byte ranges of one wrapped line in the source string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrappedLineRange {
+    /// Painted slice with trailing soft-break spaces trimmed.
+    pub visible: Range<usize>,
+    /// Full logical slice up to the next line start, excluding any line break.
+    pub full: Range<usize>,
+}
+
+/// Wraps `text` into byte ranges fitting `max_width` using `measurer` at `weight`.
+pub fn wrap_text_ranges<M: TextMeasurer + ?Sized>(
+    measurer: &M,
+    text: &str,
+    max_width: f32,
+    size_px: f32,
+    mono: bool,
+    weight: FontWeight,
+) -> Vec<WrappedLineRange> {
+    let ranges = wrap_ranges(text, max_width.max(size_px.max(12.0)), |range| {
+        measurer.measure_width(slice_text(text, range), size_px, mono, weight)
+    });
+    let bytes = text.as_bytes();
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(i, vis)| {
+            let next_start = ranges.get(i + 1).map_or(text.len(), |r| r.start);
+            let full_end = if next_start > vis.end && bytes[next_start - 1] == b'\n' {
+                next_start - 1
+            } else {
+                next_start
+            };
+            WrappedLineRange {
+                visible: vis.clone(),
+                full: vis.start..full_end,
+            }
+        })
+        .collect()
+}
+
 /// Wraps `text` into lines fitting `max_width` using `measurer` at `weight`.
 pub fn wrap_text_lines<M: TextMeasurer + ?Sized>(
     measurer: &M,
@@ -1100,5 +1140,40 @@ mod tests {
             measurer.insert_width(format!("token-{i}"), 13.0, false, FontWeight::Regular, 42.0);
         }
         assert_eq!(measurer.len(), 2048);
+    }
+
+    #[test]
+    fn wrap_text_ranges_matches_wrap_text_lines_and_separates_visible_from_full() {
+        struct Fixed(f32);
+        impl TextMeasurer for Fixed {
+            fn measure_width(&self, text: &str, _: f32, _: bool, _: FontWeight) -> f32 {
+                text.chars().count() as f32 * self.0
+            }
+        }
+        let m = Fixed(10.0);
+        let samples = [
+            ("hello world rust", 65.0),
+            ("aa  bb \n\nxyz", 40.0),
+            ("甲乙，丙丁。戊己？", 30.0),
+            ("使用Qwen3.8模型处理HTTP2请求", 60.0),
+            ("unbrokenlongwordwithoutspaces", 50.0),
+        ];
+        for (text, max_w) in samples {
+            let ranges = wrap_text_ranges(&m, text, max_w, 14.0, false, FontWeight::Regular);
+            let lines = wrap_text_lines(&m, text, max_w, 14.0, false, FontWeight::Regular);
+            assert_eq!(ranges.len(), lines.len(), "count mismatch for {text:?}");
+            for (r, line) in ranges.iter().zip(lines.iter()) {
+                assert_eq!(&text[r.visible.clone()], line.as_str());
+                assert!(r.visible.start == r.full.start && r.visible.end <= r.full.end);
+                assert!(!text[r.full.clone()].contains('\n'));
+            }
+        }
+        let r = wrap_text_ranges(&m, "hello world\nnext", 65.0, 14.0, false, FontWeight::Regular);
+        assert_eq!(&"hello world\nnext"[r[0].visible.clone()], "hello");
+        assert_eq!(&"hello world\nnext"[r[0].full.clone()], "hello ");
+        assert_eq!(&"hello world\nnext"[r[1].visible.clone()], "world");
+        assert_eq!(&"hello world\nnext"[r[1].full.clone()], "world");
+        assert_eq!(&"hello world\nnext"[r[2].visible.clone()], "next");
+        assert_eq!(&"hello world\nnext"[r[2].full.clone()], "next");
     }
 }

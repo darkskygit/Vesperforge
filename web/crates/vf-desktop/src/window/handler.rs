@@ -101,9 +101,6 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
             && event.state == ElementState::Pressed
         {
             let matched = self.windows.get(&window_id).and_then(|win| {
-                if win.input_host.is_composing() {
-                    return None;
-                }
                 let key_name = map_key_name(&event.logical_key)?;
                 let in_tree_search = win.native_input
                     && win.input_host.active_ephemeral_purpose() == Some("tree-search");
@@ -191,7 +188,8 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                             win.input_host.handle_ime_preedit(raw, clause, now)
                         }
                         Ime::Commit(text) => win.input_host.handle_ime_commit(text, now),
-                        Ime::Enabled | Ime::Disabled => Vec::new(),
+                        Ime::Disabled => win.input_host.handle_ime_disabled(now),
+                        Ime::Enabled => Vec::new(),
                     };
                     if !evs.is_empty() {
                         win.dispatch_ui_events(evs);
