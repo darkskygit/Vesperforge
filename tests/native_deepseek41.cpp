@@ -1786,6 +1786,7 @@ void test_cone_chunk_grid() {
             cones.push_back(&cone[lane].emplace(mini));
         }
         std::vector<Array> expected, actual;
+        uint64_t initial_id = 0;
         for (int step = 0; step < (lagging ? 4 : 8); ++step) {
             std::vector<PrefillSegment> segments;
             for (int lane = 0; lane < 4; ++lane) {
@@ -1797,10 +1798,12 @@ void test_cone_chunk_grid() {
             }
             forward_prefill_cohort(lifecycle_model, stocks, segments, nullptr, vf::precision::exact, false, expected);
             forward_prefill_cohort(lifecycle_model, cones, segments, nullptr, vf::precision::exact, true, actual);
+            if (step == 0) initial_id = cone_cohort_id(*cone[0]);
         }
         for (const auto& lane : cone) {
-            require_true(static_cast<bool>(lane->cone.active) == !lagging,
-                         "cohort did not flush only when a slow lane kept the ring pinned");
+            const uint64_t id = cone_cohort_id(*lane);
+            require_true(id != 0 && (lagging ? (id != initial_id) : (id == initial_id)),
+                         "cohort must restart immediately when a slow lane pins the ring");
             require_true(lane->cone.evicted_chunks == (lagging ? 0u : 5u),
                          "unexpected whole chunk eviction before the cohort changes");
         }
@@ -1859,14 +1862,20 @@ void test_cone_chunk_grid() {
                          "a new shared chunk did not start a new cohort id");
         }
         step(81, vf::precision::c_ds41_prefill);
+        const uint64_t candidate = cone_cohort_id(lanes[0]);
         for (const auto& lane : lanes) {
-            require_true(cone_cohort_id(lane) == 0, "plan change did not flush the exact cone");
+            require_true(candidate != 0 && candidate != second && cone_cohort_id(lane) == candidate,
+                         "plan change did not flush the exact cone and open a candidate cone");
         }
         step(99, vf::precision::c_ds41_prefill);
-        require_true(cone_cohort_id(lanes[0]) != 0, "candidate cone did not open");
-        step(113);
         for (const auto& lane : lanes) {
-            require_true(cone_cohort_id(lane) == 0, "plan change did not flush the candidate cone");
+            require_true(cone_cohort_id(lane) == candidate, "candidate cone did not stay active");
+        }
+        step(113);
+        const uint64_t resumed = cone_cohort_id(lanes[0]);
+        for (const auto& lane : lanes) {
+            require_true(resumed != 0 && resumed != candidate && cone_cohort_id(lane) == resumed,
+                         "plan change did not flush the candidate cone and open an exact cone");
         }
         std::printf("[Cone] cohort ids first=%llu second=%llu\n", static_cast<unsigned long long>(first),
                     static_cast<unsigned long long>(second));
@@ -4370,6 +4379,150 @@ void test_decode_engram_prefetch_order_and_zero_ulp() {
         }
     }
     std::puts("[engram prefetch] decode, single-lane verify and cohort verify match at 0 ULP");
+}
+
+void test_prefill_cone_width_transition_and_engram_async_eval() {
+    auto cfg = Config::production_40();
+    cfg.hidden_size = 64;
+    cfg.vocab_size = 256;
+    cfg.num_heads = 8;
+    cfg.head_dim = 64;
+    cfg.rope_head_dim = 32;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 32;
+    cfg.moe_experts = 8;
+    cfg.moe_topk = 2;
+    cfg.moe_inter_dim = 64;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 64;
+    cfg.index_topk = 16;
+    cfg.candidate_topk_blocks = 32;
+    cfg.max_position_embeddings = 8192;
+    cfg.prefill_chunk_rows = 32;
+    cfg.engram_n_cols = 4;
+    cfg.engram_head_dim = 32;
+    const auto model = build_mini_model(cfg, 7350u);
+
+    // Part A: width transitions (1 -> 2 -> 3 with new lane first -> 4) flush the old cohort
+    // and immediately reopen a fresh ConeCohort instead of running all 40 layers.
+    {
+        std::array<Session, 4> stock{Session(cfg), Session(cfg), Session(cfg), Session(cfg)};
+        std::array<Session, 4> cone{Session(cfg), Session(cfg), Session(cfg), Session(cfg)};
+        const auto run_step = [&](const std::vector<size_t>& order, int base, bool flush) {
+            std::vector<Session*> stock_lanes, cone_lanes;
+            std::vector<PrefillSegment> segments;
+            for (size_t idx : order) {
+                stock_lanes.push_back(&stock[idx]);
+                cone_lanes.push_back(&cone[idx]);
+                std::vector<int32_t> tokens(16);
+                for (int t = 0; t < 16; ++t) {
+                    tokens[static_cast<size_t>(t)] = (base + static_cast<int>(idx) * 31 + t * 5) % cfg.vocab_size;
+                }
+                segments.push_back({.tokens = std::move(tokens), .is_image = {},
+                                    .flush_cone = flush, .emit_logits = flush});
+            }
+            std::vector<Array> expected, actual;
+            forward_prefill_cohort(model, stock_lanes, segments, nullptr, vf::precision::exact, false, expected);
+            forward_prefill_cohort(model, cone_lanes, segments, nullptr, vf::precision::exact, true, actual);
+            if (flush) {
+                for (size_t i = 0; i < order.size(); ++i) {
+                    require_true(cone_cohort_id(cone[order[i]]) == 0,
+                                 "final staircase chunk left deferred cone active");
+                    require_true(compare_exact_f32(expected[i], actual[i],
+                                                   "cone width staircase lane " + std::to_string(order[i])).equal,
+                                 "cone width staircase diverged from stock at 0 ULP");
+                }
+            }
+        };
+
+        run_step({0}, 3, false);
+        const uint64_t id1 = cone_cohort_id(cone[0]);
+        require_true(id1 != 0, "width-1 step did not open a cone cohort");
+
+        run_step({0, 1}, 23, false);
+        const uint64_t id2 = cone_cohort_id(cone[0]);
+        require_true(id2 != 0 && id2 != id1 && cone_cohort_id(cone[1]) == id2,
+                     "width 1->2 transition did not reopen cone cohort");
+
+        run_step({2, 0, 1}, 47, false);
+        const uint64_t id3 = cone_cohort_id(cone[2]);
+        require_true(id3 != 0 && id3 != id2 &&
+                     cone_cohort_id(cone[0]) == id3 && cone_cohort_id(cone[1]) == id3,
+                     "width 2->3 transition with fresh leading lane did not reopen cone cohort");
+
+        run_step({0, 1, 2, 3}, 71, false);
+        const uint64_t id4 = cone_cohort_id(cone[0]);
+        for (const auto& s : cone) {
+            require_true(id4 != 0 && id4 != id3 && cone_cohort_id(s) == id4,
+                         "width 3->4 transition did not reopen cone cohort");
+        }
+
+        run_step({0, 1, 2, 3}, 97, false);
+        for (const auto& s : cone) {
+            require_true(cone_cohort_id(s) == id4, "steady width-4 step did not retain cohort");
+        }
+
+        run_step({0, 1, 2, 3}, 121, true);
+        std::puts("[Cone] width staircase 1->2->3->4 reopens cone and matches stock at 0 ULP");
+    }
+
+    // Part B: prefill run_trunk must call vf::async_eval before invoking Engram provider
+    // on both layer 1 (after l==0) and layer 14 (after l==13), with 0-ULP parity.
+    {
+        const int engram_dim = cfg.engram_n_cols * cfg.engram_head_dim;
+        const std::vector<int32_t> tokens{5, 11, 17, 23, 29, 37, 41, 53};
+        const int rows = static_cast<int>(tokens.size());
+        EngramLayerInput payload0, payload1;
+        payload0.embeddings_bf16 = synth_array({rows, engram_dim}, mx::bfloat16, 7360u, 0.25f);
+        payload1.embeddings_bf16 = synth_array({rows, engram_dim}, mx::bfloat16, 7361u, 0.25f);
+        mx::eval({*payload0.embeddings_bf16, *payload1.embeddings_bf16});
+
+        EngramBatchInput eager_engram;
+        eager_engram.by_layer.emplace(1, payload0);
+        eager_engram.by_layer.emplace(14, payload1);
+
+        for (bool use_cone : {false, true}) {
+            Session eager_sess(cfg), async_sess(cfg);
+            std::vector<Session*> eager_lanes{&eager_sess}, async_lanes{&async_sess};
+            std::vector<int> seen_layers;
+            EngramBatchInput provider_engram;
+            provider_engram.provider = [&](int layer, int table, std::span<const size_t> order) {
+                require_true(order.empty(), "single-lane prefill provider order must be empty");
+                require_true(layer == 1 || layer == 14, "unexpected Engram layer in 40-layer prefill");
+                require_true(table == (layer == 1 ? 0 : 1), "unexpected Engram table index");
+                const auto& prev_ring = async_sess.swa_rings[static_cast<size_t>(layer - 1)].ring_array();
+                require_true(prev_ring.status() != Array::Status::unscheduled,
+                             "prefill did not async_eval prior layers before Engram provider at layer " +
+                             std::to_string(layer));
+                seen_layers.push_back(layer);
+                return std::optional<EngramLayerInput>{layer == 1 ? payload0 : payload1};
+            };
+
+            const std::vector<PrefillSegment> first{
+                {.tokens = tokens, .is_image = {}, .flush_cone = !use_cone, .emit_logits = !use_cone},
+            };
+            std::vector<Array> eager_logits, async_logits;
+            forward_prefill_cohort(model, eager_lanes, first, &eager_engram, vf::precision::exact, use_cone, eager_logits);
+            forward_prefill_cohort(model, async_lanes, first, &provider_engram, vf::precision::exact, use_cone, async_logits);
+            require_true(seen_layers == std::vector<int>({1, 14}),
+                         "prefill did not resolve both Engram layers 1 and 14");
+
+            if (use_cone) {
+                flush_cone_tail(model, eager_sess, vf::precision::exact);
+                flush_cone_tail(model, async_sess, vf::precision::exact);
+                Array eager_dec(0.0f), async_dec(0.0f);
+                forward_decode_batch(model, eager_lanes, {61}, nullptr, nullptr, vf::precision::exact, eager_dec);
+                forward_decode_batch(model, async_lanes, {61}, nullptr, nullptr, vf::precision::exact, async_dec);
+                require_true(compare_exact_f32(eager_dec, async_dec, "prefill engram async_eval cone").equal,
+                             "prefill Engram async_eval changed cone output");
+            } else {
+                require_true(compare_exact_f32(eager_logits[0], async_logits[0], "prefill engram async_eval").equal,
+                             "prefill Engram async_eval changed full-trunk output");
+            }
+        }
+        std::puts("[engram prefetch] prefill async_eval before layers 1 and 14 matches at 0 ULP");
+    }
 }
 
 void test_single_stream_dspark_verify_zero_ulp() {
@@ -9004,6 +9157,7 @@ int main(int argc, char** argv) {
         test_copy_history_unanchored();
         test_dspark_copy_priority();
         test_decode_engram_prefetch_order_and_zero_ulp();
+        test_prefill_cone_width_transition_and_engram_async_eval();
         test_speculative_verify_zero_ulp();
         test_single_stream_dspark_verify_zero_ulp();
         test_independent_wide_prefill_groups_resume_at_zero_ulp();

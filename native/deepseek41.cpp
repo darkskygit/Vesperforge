@@ -1086,6 +1086,13 @@ void append_state_roots(const Session& session, std::vector<Array>& roots) {
     append_ratio2_roots(session, roots);
 }
 
+bool async_eval_before_engram(const Config& cfg, const EngramBatchInput* engram_inputs, int next_layer) {
+    return engram_inputs != nullptr &&
+           static_cast<bool>(engram_inputs->provider) &&
+           cfg.has_engram(next_layer) &&
+           engram_inputs->by_layer.find(next_layer) == engram_inputs->by_layer.end();
+}
+
 std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions,
                                        bool exact_trellis, bool nax_sparse_prefill, bool shard_prefill) {
     static std::atomic<uint64_t> next_id{1};
@@ -1427,7 +1434,8 @@ Array forward_prefill_multimodal(const Model& model,
                 route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+            if (l + 1 < cfg.num_layers &&
+                (async_eval_before_engram(cfg, engram_inputs, l + 1) || ((l + 1) % 8) == 0)) {
                 std::vector<Array> step_roots{h, pre_mix};
                 append_state_roots(session, step_roots);
                 vf::async_eval(std::move(step_roots));
@@ -1515,47 +1523,58 @@ void forward_prefill_cohort(const Model& model,
         if (session->cone.active && session->cone.active->chunks.empty()) adopt_cone(*session);
     }
     auto cohort = caller_sessions.front()->cone.active;
-    bool cone_enabled = use_cone && !any_full_logits &&
+    bool cone_eligible = use_cone && !any_full_logits &&
         mid > 0 && mid < cfg.num_layers && cfg.is_kv_source(mid) && cfg.compress_ratio(mid) == 1 &&
         cfg.cone_rows >= cfg.default_cone_rows() &&
         std::none_of(cfg.kv_sources.begin(), cfg.kv_sources.end(), [mid](int layer) { return layer > mid; }) &&
         std::none_of(cfg.engram_layers.begin(), cfg.engram_layers.end(), [mid](int layer) { return layer >= mid; }) &&
         std::none_of(cfg.dspark_target_layer_ids.begin(), cfg.dspark_target_layer_ids.end(),
                      [mid](int layer) { return layer < mid; });
+    const size_t width = caller_sessions.size();
+    for (size_t caller = 0; cone_eligible && caller < width; ++caller) {
+        const auto& session = *caller_sessions[caller];
+        const int len = static_cast<int>(segments[caller].tokens.size());
+        cone_eligible = !session.active_turn && !session.active_step && len > 0 && len <= cfg.prefill_chunk_rows;
+    }
 
     std::optional<size_t> expired = 0;
     std::vector<size_t> caller_by_lane;
-    if (cone_enabled) {
-        const size_t width = caller_sessions.size();
-        cone_enabled = !cohort || (cohort->lanes.size() == width &&
+    bool reuse_cohort = cone_eligible;
+    if (reuse_cohort) {
+        reuse_cohort = !cohort || (cohort->lanes.size() == width &&
                                    cohort->exact_trellis == exact_trellis &&
                                    cohort->nax_sparse_prefill == nax_sparse_prefill &&
                                    cohort->shard_prefill == shard_prefill);
         if (cohort) caller_by_lane.resize(width, width);
         std::vector<int> heads(width);
-        for (size_t caller = 0; cone_enabled && caller < width; ++caller) {
+        for (size_t caller = 0; reuse_cohort && caller < width; ++caller) {
             const auto& session = *caller_sessions[caller];
             const int len = static_cast<int>(segments[caller].tokens.size());
-            cone_enabled = session.cone.active == cohort && !session.active_turn &&
-                !session.active_step && len > 0 && len <= cfg.prefill_chunk_rows;
-            if (cone_enabled && cohort) {
+            reuse_cohort = session.cone.active == cohort;
+            if (reuse_cohort && cohort) {
                 const size_t lane = session.cone.lane;
-                cone_enabled = lane < width && caller_by_lane[lane] == width;
-                if (cone_enabled) {
+                reuse_cohort = lane < width && caller_by_lane[lane] == width;
+                if (reuse_cohort) {
                     caller_by_lane[lane] = caller;
                     heads[lane] = session.cursor + len;
                 }
             }
         }
-        if (cone_enabled && cohort) {
+        if (reuse_cohort && cohort) {
             expired = expired_cone_chunks(cfg, *cohort, heads);
-            cone_enabled = expired.has_value();
+            reuse_cohort = expired.has_value();
         }
     }
-    if (!cone_enabled) {
+    if (!reuse_cohort) {
         caller_by_lane.clear();
         for (auto* session : caller_sessions) flush_cone_tail(model, *session, plan);
+        cohort.reset();
+        expired = 0;
     }
+    const bool any_flush_cone = std::any_of(segments.begin(), segments.end(), [](const PrefillSegment& segment) {
+        return segment.flush_cone;
+    });
+    const bool cone_enabled = cone_eligible && (cohort != nullptr || !any_flush_cone);
     if (std::is_sorted(caller_by_lane.begin(), caller_by_lane.end())) caller_by_lane.clear();
 
     std::optional<ProfileScope> profile;
@@ -1616,7 +1635,8 @@ void forward_prefill_cohort(const Model& model,
                                                        route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (((l + 1) % 8) == 0 && l + 1 < layers) {
+            if (l + 1 < layers &&
+                (async_eval_before_engram(cfg, engram_inputs, l + 1) || ((l + 1) % 8) == 0)) {
                 std::vector<Array> step_roots{h, pre_mix};
                 for (const Session* session : sessions) append_state_roots(*session, step_roots);
                 vf::async_eval(std::move(step_roots));
@@ -1756,9 +1776,7 @@ void forward_prefill_cohort(const Model& model,
         cohort->chunks.push_back(std::move(chunk));
         mx::eval(std::move(roots));
     }
-    if (std::any_of(segments.begin(), segments.end(), [](const PrefillSegment& segment) {
-            return segment.flush_cone;
-        })) {
+    if (any_flush_cone) {
         replay_cone_decoder(model, *cohort, &segments, &out_logits, caller_by_lane);
         for (auto* session : sessions) adopt_cone(*session);
     }
