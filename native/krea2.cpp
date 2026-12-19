@@ -4,6 +4,7 @@
 #include "krea2.hpp"
 #include "h3_image.hpp"
 #include "image_vae_qwen16.hpp"
+#include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
 #include "stream_sync.hpp"
 
@@ -35,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -543,6 +545,122 @@ bool krea2_fused_quant_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+inline constexpr auto krea2_qk_norm_rope_header = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+inline float vf_krea2_rope_sub(float a, float b, float c, float d) {
+#pragma clang fp contract(off)
+    return a * b - c * d;
+}
+
+inline float vf_krea2_rope_add(float a, float b, float c, float d) {
+#pragma clang fp contract(off)
+    return a * b + c * d;
+}
+)metal";
+
+inline constexpr auto krea2_qk_norm_rope_3d_source = R"metal(
+#pragma clang fp reassociate(off)
+const uint lid = thread_position_in_threadgroup.x;
+const uint y_idx = threadgroup_position_in_grid.y;
+const uint row = threadgroup_position_in_grid.z;
+const uint L = uint(q_shape[0]);
+const uint HQ = uint(q_shape[1]);
+const uint HKV = uint(k_shape[1]);
+const bool is_k = y_idx >= HQ;
+const uint head = is_k ? (y_idx - HQ) : y_idx;
+const uint H = is_k ? HKV : HQ;
+constexpr uint ACTIVE_THREADS = uint(D) / 4u;
+const uint base = lid * 4u;
+
+float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+float sum = 0.0f;
+if (lid < ACTIVE_THREADS) {
+    const size_t x_off = (size_t(row) * size_t(H) + size_t(head)) * size_t(D) + size_t(base);
+    const device T* in_ptr = (is_k ? k : q) + x_off;
+    for (uint i = 0u; i < 4u; ++i) {
+        const float v = float(in_ptr[i]);
+        vals[i] = v;
+        sum += v * v;
+    }
+}
+sum = simd_sum(sum);
+const float inv = metal::precise::rsqrt(sum * (1.0f / float(D)) + norm_eps);
+
+if (lid < ACTIVE_THREADS) {
+    const device WT* w_ptr = (is_k ? k_w : q_w) + base;
+    T normed_t[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        const float wv = 1.0f + float(w_ptr[i]);
+        normed_t[i] = T((vals[i] * inv) * wv);
+    }
+
+    const size_t out_off = OUT_BHLD == 1
+        ? (size_t(head) * size_t(L) + size_t(row)) * size_t(D) + size_t(base)
+        : (size_t(row) * size_t(H) + size_t(head)) * size_t(D) + size_t(base);
+    device T* dst = (is_k ? k_out : q_out) + out_off;
+
+    if (row < uint(l_txt)) {
+        for (uint i = 0u; i < 4u; ++i) {
+            dst[i] = normed_t[i];
+        }
+    } else {
+        const size_t cs_base = size_t(row - uint(l_txt)) * size_t(uint(D) / 2u) + size_t(lid * 2u);
+        for (uint p = 0u; p < 2u; ++p) {
+            const float a = float(normed_t[2u * p]);
+            const float b = float(normed_t[2u * p + 1u]);
+            const float c = cosine[cs_base + size_t(p)];
+            const float s = sine[cs_base + size_t(p)];
+            dst[2u * p] = T(vf_krea2_rope_sub(a, c, b, s));
+            dst[2u * p + 1u] = T(vf_krea2_rope_add(b, c, a, s));
+        }
+    }
+}
+)metal";
+
+bool is_supported_qk_dtype(mx::Dtype dt) {
+    return dt == mx::float32 || dt == mx::bfloat16 || dt == mx::float16;
+}
+
+bool qk_zero_center_norm_3d_interleaved_rope_supported(
+    const Array& q,
+    const Array& k,
+    const Array& q_norm_scale,
+    const Array& k_norm_scale,
+    const Rope3DTable& rope,
+    int l_txt) {
+    if (q.ndim() != 3 || k.ndim() != 3 || q.shape(0) != k.shape(0) || q.shape(2) != k.shape(2)) {
+        return false;
+    }
+    const int seq = q.shape(0);
+    const int dh = q.shape(2);
+    if (q.shape(1) <= 0 || k.shape(1) <= 0 || (dh != 32 && dh != 64 && dh != 128)) {
+        return false;
+    }
+    if (!is_supported_qk_dtype(q.dtype()) || k.dtype() != q.dtype()) {
+        return false;
+    }
+    if (q_norm_scale.ndim() != 1 || k_norm_scale.ndim() != 1 ||
+        q_norm_scale.shape(0) != dh || k_norm_scale.shape(0) != dh ||
+        !is_supported_qk_dtype(q_norm_scale.dtype()) || k_norm_scale.dtype() != q_norm_scale.dtype()) {
+        return false;
+    }
+    if (l_txt < 0 || l_txt > seq) {
+        return false;
+    }
+    const int l_img = seq - l_txt;
+    if (rope.half_dim != dh / 2 ||
+        rope.cos.ndim() != 3 || rope.sin.ndim() != 3 ||
+        rope.cos.shape(0) != l_img || rope.sin.shape(0) != l_img ||
+        rope.cos.shape(1) != 1 || rope.sin.shape(1) != 1 ||
+        rope.cos.shape(2) != rope.half_dim || rope.sin.shape(2) != rope.half_dim ||
+        rope.cos.dtype() != mx::float32 || rope.sin.dtype() != mx::float32) {
+        return false;
+    }
+    return true;
+}
+
 std::span<const vf::image_proj::LoraBypass> find_loras(const LoraBypassMap* map, const std::string& prefix) {
     if (!map) {
         return {};
@@ -876,22 +994,37 @@ Array dit_forward_with_mod(const Weights& w,
             const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
             const auto sig_gate = mx::sigmoid(linear_typed_shared(h1, shared, bw, wgk, loras));
 
-            q = zero_center_rms_norm(q, bw.get(blk + ".attn.qnorm.scale"), cfg.norm_eps);
-            k = zero_center_rms_norm(k, bw.get(blk + ".attn.knorm.scale"), cfg.norm_eps);
+            const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
+            const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
+            Array q_packed(0.0f);
+            Array k_packed(0.0f);
+            if (krea2_fused_rope_enabled() &&
+                mx::default_device() == mx::Device::gpu &&
+                qk_zero_center_norm_3d_interleaved_rope_supported(
+                    q, k, qnorm_scale, knorm_scale, rope, l_txt)) {
+                std::tie(q_packed, k_packed) = qk_zero_center_norm_3d_interleaved_rope_fused(
+                    q, k, qnorm_scale, knorm_scale, rope, l_txt, cfg.norm_eps, true);
+            } else {
+                q = zero_center_rms_norm(q, qnorm_scale, cfg.norm_eps);
+                k = zero_center_rms_norm(k, knorm_scale, cfg.norm_eps);
 
-            // Text positions are (0, 0, 0) so RoPE is identity on [0, l_txt).
-            const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
-            const auto q_img = apply_3d_interleaved_rope_fp32(
-                mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
-            q = mx::concatenate({q_txt, q_img}, 0);
+                // Text positions are (0, 0, 0) so RoPE is identity on [0, l_txt).
+                const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
+                const auto q_img = apply_3d_interleaved_rope_fp32(
+                    mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
+                q = mx::concatenate({q_txt, q_img}, 0);
 
-            const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
-            const auto k_img = apply_3d_interleaved_rope_fp32(
-                mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
-            k = mx::concatenate({k_txt, k_img}, 0);
+                const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
+                const auto k_img = apply_3d_interleaved_rope_fp32(
+                    mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
+                k = mx::concatenate({k_txt, k_img}, 0);
+
+                q_packed = pack(q);
+                k_packed = pack(k);
+            }
 
             const auto attn = mx::fast::scaled_dot_product_attention(
-                pack(q), pack(k), pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
+                q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
             const std::string wok = blk + ".attn.wo";
             Array wo_out(0.0f);
@@ -1541,6 +1674,61 @@ Array apply_3d_interleaved_rope_fp32(const Array& x, const Rope3DTable& rope) {
     const auto pair = rotate({x_even, x_odd, rope.cos, rope.sin});
     const auto out = mx::reshape(mx::stack(pair, -1), {rows, heads, dh});
     return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
+}
+
+// Set VESPERFORGE_KREA2_FUSED_ROPE=0 to disable the fused ZeroCenter-QKNorm +
+// 3D interleaved RoPE + BHLD pack kernel and run the stock MLX path for A/B checks.
+bool krea2_fused_rope_enabled() {
+    const char* v = std::getenv("VESPERFORGE_KREA2_FUSED_ROPE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+std::pair<Array, Array> qk_zero_center_norm_3d_interleaved_rope_fused(
+    const Array& q,
+    const Array& k,
+    const Array& q_norm_scale,
+    const Array& k_norm_scale,
+    const Rope3DTable& rope,
+    int l_txt,
+    float eps,
+    bool output_bhld,
+    mx::StreamOrDevice stream) {
+    if (!qk_zero_center_norm_3d_interleaved_rope_supported(
+            q, k, q_norm_scale, k_norm_scale, rope, l_txt)) {
+        throw std::invalid_argument(
+            "qk_zero_center_norm_3d_interleaved_rope_fused requires [L, H, D] FP32/BF16/FP16 inputs with D in {32, 64, 128}");
+    }
+    const int seq = q.shape(0);
+    const int hq = q.shape(1);
+    const int hkv = k.shape(1);
+    const int dh = q.shape(2);
+    const mx::Shape q_out_shape = output_bhld ? mx::Shape{1, hq, seq, dh} : mx::Shape{seq, hq, dh};
+    const mx::Shape k_out_shape = output_bhld ? mx::Shape{1, hkv, seq, dh} : mx::Shape{seq, hkv, dh};
+    if (seq == 0) {
+        return {mx::zeros(q_out_shape, q.dtype(), stream), mx::zeros(k_out_shape, k.dtype(), stream)};
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_qk_norm_rope_3d",
+        {"q", "k", "q_w", "k_w", "cosine", "sine", "l_txt", "norm_eps"},
+        {"q_out", "k_out"},
+        krea2_qk_norm_rope_3d_source,
+        krea2_qk_norm_rope_header,
+        true);
+    auto outs = kernel(
+        {q, k, q_norm_scale, k_norm_scale, rope.cos, rope.sin,
+         Array(l_txt, mx::int32), Array(eps, mx::float32)},
+        {q_out_shape, k_out_shape},
+        {q.dtype(), k.dtype()},
+        {32, hq + hkv, seq},
+        {32, 1, 1},
+        {{"T", q.dtype()},
+         {"WT", q_norm_scale.dtype()},
+         {"D", dh},
+         {"OUT_BHLD", output_bhld ? 1 : 0}},
+        std::nullopt,
+        false,
+        stream);
+    return {std::move(outs[0]), std::move(outs[1])};
 }
 
 Array timestep_sinusoidal_cos_sin(float sigma, int dim) {

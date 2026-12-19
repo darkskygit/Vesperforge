@@ -1248,7 +1248,7 @@ void test_streamed_blocks_and_unloaded_timestep_mlp_0_ulp() {
         const Run full = run(cfg.num_layers, with_lora);
         check(full.streamed_sources == 0 && full.timestep_mlp_dropped,
               with_lora ? "resident_lora_drops_timestep_mlp" : "resident_drops_timestep_mlp");
-        for (const int resident : {4, 3, 1, 0}) {
+        for (const int resident : {4, 3, 2, 1, 0}) {
             const Run streamed = run(resident, with_lora);
             const bool ok = bit_equal_f32(full.latent, streamed.latent) &&
                 bit_equal_f32(full.pair_delta, streamed.pair_delta) &&
@@ -1740,6 +1740,246 @@ void test_krea2_fused_quant_vs_unfused_0_ulp() {
     }
 }
 
+void test_krea2_fused_qk_norm_rope_0_ulp() {
+    auto stock_qk_norm_rope = [](const Array& q,
+                                 const Array& k,
+                                 const Array& q_w,
+                                 const Array& k_w,
+                                 const Rope3DTable& rope,
+                                 int l_txt,
+                                 float eps,
+                                 bool output_bhld) -> std::pair<Array, Array> {
+        const int seq = q.shape(0);
+        const int hq = q.shape(1);
+        const int hkv = k.shape(1);
+        const int dh = q.shape(2);
+        auto qn = zero_center_rms_norm(q, q_w, eps);
+        auto kn = zero_center_rms_norm(k, k_w, eps);
+        const int l_img = seq - l_txt;
+        if (l_img > 0) {
+            if (l_txt > 0) {
+                const auto q_txt = mx::slice(qn, {0, 0, 0}, {l_txt, hq, dh});
+                const auto q_img = apply_3d_interleaved_rope_fp32(
+                    mx::slice(qn, {l_txt, 0, 0}, {seq, hq, dh}), rope);
+                qn = mx::concatenate({q_txt, q_img}, 0);
+
+                const auto k_txt = mx::slice(kn, {0, 0, 0}, {l_txt, hkv, dh});
+                const auto k_img = apply_3d_interleaved_rope_fp32(
+                    mx::slice(kn, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
+                kn = mx::concatenate({k_txt, k_img}, 0);
+            } else {
+                qn = apply_3d_interleaved_rope_fp32(qn, rope);
+                kn = apply_3d_interleaved_rope_fp32(kn, rope);
+            }
+        }
+        if (output_bhld) {
+            qn = mx::transpose(mx::expand_dims(qn, 0), {0, 2, 1, 3});
+            kn = mx::transpose(mx::expand_dims(kn, 0), {0, 2, 1, 3});
+        }
+        return {std::move(qn), std::move(kn)};
+    };
+
+    auto bit_equal_typed = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+            return false;
+        }
+        const auto ac = mx::contiguous(a);
+        const auto bc = mx::contiguous(b);
+        const mx::Dtype view_dt = a.dtype() == mx::float32 ? mx::uint32 : mx::uint16;
+        const auto eq = mx::array_equal(mx::view(ac, view_dt), mx::view(bc, view_dt));
+        mx::eval(eq);
+        return eq.item<bool>();
+    };
+
+    // Poison the MLX Metal allocator pool with NaN buffers before launching the fused kernel.
+    {
+        std::vector<Array> poison;
+        for (int i = 0; i < 4; ++i) {
+            poison.push_back(mx::full({64, 48, 128}, std::numeric_limits<float>::quiet_NaN(), mx::float32));
+            poison.push_back(mx::full({64, 48, 128}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+        }
+        mx::eval(poison);
+        poison.clear();
+    }
+
+    struct Case {
+        const char* name;
+        int hq;
+        int hkv;
+        int dh;
+        int l_txt;
+        int hp;
+        int wp;
+        mx::Dtype dt;
+        mx::Dtype wdt;
+        bool bhld;
+    };
+    const Case cases[] = {
+        {"krea2_48_12_d128_bf16_wbf16_bhld", 48, 12, 128, 7, 3, 4, mx::bfloat16, mx::bfloat16, true},
+        {"krea2_48_12_d128_bf16_wf32_bhld", 48, 12, 128, 5, 2, 3, mx::bfloat16, mx::float32, true},
+        {"krea2_48_12_d128_bf16_lhd", 48, 12, 128, 4, 2, 2, mx::bfloat16, mx::bfloat16, false},
+        {"krea2_48_12_d128_f32_bhld", 48, 12, 128, 3, 2, 3, mx::float32, mx::float32, true},
+        {"krea2_16_4_d64_f16_bhld", 16, 4, 64, 2, 2, 2, mx::float16, mx::float16, true},
+        {"krea2_8_2_d32_bf16_bhld", 8, 2, 32, 3, 2, 2, mx::bfloat16, mx::bfloat16, true},
+        {"krea2_ltxt0_all_img_bf16", 12, 3, 128, 0, 2, 3, mx::bfloat16, mx::bfloat16, true},
+        {"krea2_ltxt1_boundary_bf16", 12, 3, 128, 1, 2, 2, mx::bfloat16, mx::bfloat16, true},
+        {"krea2_all_txt_limg0_bf16", 12, 3, 128, 6, 0, 0, mx::bfloat16, mx::bfloat16, true},
+    };
+
+    uint32_t seed = 9100;
+    for (const auto& tc : cases) {
+        const int l_img = tc.hp * tc.wp;
+        const int seq = tc.l_txt + l_img;
+        DitConfig rcfg{};
+        rcfg.head_dim = tc.dh;
+        if (tc.dh == 128) {
+            rcfg.rope_axes_dim = {32, 48, 48};
+        } else if (tc.dh == 64) {
+            rcfg.rope_axes_dim = {16, 24, 24};
+        } else {
+            rcfg.rope_axes_dim = {8, 12, 12};
+        }
+        Rope3DTable rope;
+        if (l_img > 0) {
+            rope = build_3d_interleaved_rope(tc.hp, tc.wp, rcfg);
+        } else {
+            rope.half_dim = tc.dh / 2;
+            rope.cos = mx::zeros({0, 1, rope.half_dim}, mx::float32);
+            rope.sin = mx::zeros({0, 1, rope.half_dim}, mx::float32);
+        }
+        const Array q = synth_typed({seq, tc.hq, tc.dh}, seed, tc.dt, 0.7f);
+        const Array k = synth_typed({seq, tc.hkv, tc.dh}, seed, tc.dt, 0.7f);
+        const Array qw = synth_typed({tc.dh}, seed, tc.wdt, 0.25f);
+        const Array kw = synth_typed({tc.dh}, seed, tc.wdt, 0.25f);
+        const auto [qf, kf] = qk_zero_center_norm_3d_interleaved_rope_fused(
+            q, k, qw, kw, rope, tc.l_txt, 1e-5f, tc.bhld);
+        const auto [qs, ks] = stock_qk_norm_rope(q, k, qw, kw, rope, tc.l_txt, 1e-5f, tc.bhld);
+        const bool ok = bit_equal_typed(qf, qs) && bit_equal_typed(kf, ks);
+        check(ok, tc.name);
+    }
+
+    // Special values: all-zero rows, +Inf, -Inf, and NaN rows must match stock behavior
+    // (0 ULP on finite rows, identical non-finite propagation on NaN/Inf rows).
+    {
+        DitConfig rcfg{};
+        rcfg.head_dim = 128;
+        rcfg.rope_axes_dim = {32, 48, 48};
+        const auto rope = build_3d_interleaved_rope(2, 2, rcfg); // l_img = 4
+        const int l_txt = 2;
+        const int seq = l_txt + 4;
+        std::vector<float> q_host(static_cast<size_t>(seq * 4 * 128), 0.0f);
+        std::vector<float> k_host(static_cast<size_t>(seq * 2 * 128), 0.0f);
+        // Row 0 (txt): all zeros; Row 1 (txt): +Inf; Row 2 (img): all zeros;
+        // Row 3 (img): -Inf; Row 4 (img): NaN; Row 5 (img): finite non-zero.
+        q_host[1 * 4 * 128 + 0] = std::numeric_limits<float>::infinity();
+        q_host[3 * 4 * 128 + 3] = -std::numeric_limits<float>::infinity();
+        q_host[4 * 4 * 128 + 5] = std::numeric_limits<float>::quiet_NaN();
+        for (int c = 0; c < 128; ++c) {
+            q_host[5 * 4 * 128 + c] = 0.05f * static_cast<float>(c - 64);
+            k_host[5 * 2 * 128 + c] = -0.04f * static_cast<float>(c - 64);
+        }
+        k_host[1 * 2 * 128 + 1] = std::numeric_limits<float>::quiet_NaN();
+        k_host[3 * 2 * 128 + 2] = std::numeric_limits<float>::infinity();
+        const Array q = mx::astype(Array(q_host.data(), {seq, 4, 128}, mx::float32), mx::bfloat16);
+        const Array k = mx::astype(Array(k_host.data(), {seq, 2, 128}, mx::float32), mx::bfloat16);
+        const Array qw = synth_typed({128}, seed, mx::bfloat16, 0.2f);
+        const Array kw = synth_typed({128}, seed, mx::bfloat16, 0.2f);
+        const auto [qf, kf] = qk_zero_center_norm_3d_interleaved_rope_fused(
+            q, k, qw, kw, rope, l_txt, 1e-5f, true);
+        const auto [qs, ks] = stock_qk_norm_rope(q, k, qw, kw, rope, l_txt, 1e-5f, true);
+        auto match_with_nan = [](const Array& a, const Array& b) {
+            const auto ac = mx::contiguous(mx::astype(a, mx::float32));
+            const auto bc = mx::contiguous(mx::astype(b, mx::float32));
+            mx::eval(ac, bc);
+            const auto* ap = ac.data<float>();
+            const auto* bp = bc.data<float>();
+            for (size_t i = 0; i < ac.size(); ++i) {
+                if (std::isnan(ap[i]) || std::isnan(bp[i])) {
+                    if (!(std::isnan(ap[i]) && std::isnan(bp[i]))) {
+                        return false;
+                    }
+                } else if (std::memcmp(&ap[i], &bp[i], sizeof(float)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        check(match_with_nan(qf, qs) && match_with_nan(kf, ks),
+              "krea2_fused_rope_zero_inf_nan_parity");
+    }
+
+    // Unsupported shape (D = 96) and mismatched norm scale dtypes reject direct fused call,
+    // and dit_forward_step falls back to stock at 0 ULP when norm scale dtypes differ.
+    {
+        Rope3DTable rope96;
+        rope96.half_dim = 48;
+        rope96.cos = mx::ones({2, 1, 48}, mx::float32);
+        rope96.sin = mx::zeros({2, 1, 48}, mx::float32);
+        bool threw_d96 = false;
+        try {
+            (void)qk_zero_center_norm_3d_interleaved_rope_fused(
+                mx::zeros({3, 4, 96}, mx::bfloat16),
+                mx::zeros({3, 2, 96}, mx::bfloat16),
+                mx::zeros({96}, mx::bfloat16),
+                mx::zeros({96}, mx::bfloat16),
+                rope96, 1, 1e-5f, true);
+        } catch (const std::invalid_argument&) {
+            threw_d96 = true;
+        }
+        check(threw_d96, "krea2_fused_rope_rejects_unsupported_d96");
+
+        DitConfig cfg = make_synth_dit_cfg();
+        cfg.num_layers = 1;
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 9350);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        w.tensors.insert_or_assign(
+            "blocks.0.attn.knorm.scale",
+            mx::astype(w.get("blocks.0.attn.knorm.scale"), mx::float32));
+        const Array txt = synth_typed({4, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+        const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+        Array v_default(0.0f);
+        {
+            ScopedEnvVar enable_rope("VESPERFORGE_KREA2_FUSED_ROPE", nullptr);
+            v_default = dit_forward_step(w, lat, txt, rope, 0.65f, cfg);
+        }
+        Array v_stock(0.0f);
+        {
+            ScopedEnvVar disable_rope("VESPERFORGE_KREA2_FUSED_ROPE", "0");
+            v_stock = dit_forward_step(w, lat, txt, rope, 0.65f, cfg);
+        }
+        check(bit_equal_f32(v_default, v_stock),
+              "krea2_dit_mismatched_norm_dtype_fallback_0_ulp");
+    }
+
+    // End-to-end dit_forward_step A/B: default fused vs VESPERFORGE_KREA2_FUSED_ROPE=0.
+    for (const bool quant : {false, true}) {
+        DitConfig cfg = make_synth_dit_cfg();
+        cfg.num_layers = 2;
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, quant, quant ? 9400 : 9500);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        const Array txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+        const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+
+        Array v_fused(0.0f);
+        {
+            ScopedEnvVar enable_rope("VESPERFORGE_KREA2_FUSED_ROPE", nullptr);
+            v_fused = dit_forward_step(w, lat, txt, rope, 0.65f, cfg);
+        }
+        Array v_stock(0.0f);
+        {
+            ScopedEnvVar disable_rope("VESPERFORGE_KREA2_FUSED_ROPE", "0");
+            v_stock = dit_forward_step(w, lat, txt, rope, 0.65f, cfg);
+        }
+        check(bit_equal_f32(v_fused, v_stock),
+              quant ? "krea2_dit_fused_rope_i8_vs_stock_0_ulp"
+                    : "krea2_dit_fused_rope_bf16_vs_stock_0_ulp");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1754,6 +1994,7 @@ int main() {
     test_cfg_offset_and_paired_0_ulp();
     test_streamed_blocks_and_unloaded_timestep_mlp_0_ulp();
     test_krea2_fused_quant_vs_unfused_0_ulp();
+    test_krea2_fused_qk_norm_rope_0_ulp();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

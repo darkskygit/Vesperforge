@@ -118,6 +118,24 @@ Rope3DTable build_3d_interleaved_rope(int hp, int wp, const DitConfig& cfg);
 // Applies interleaved complex-pair RoPE in FP32 to x [L_img, H, D_h].
 Array apply_3d_interleaved_rope_fp32(const Array& x, const Rope3DTable& rope);
 
+// Returns false when VESPERFORGE_KREA2_FUSED_ROPE=0 is set in the environment,
+// disabling the fused ZeroCenter-QKNorm + 3D interleaved RoPE + BHLD pack kernel.
+bool krea2_fused_rope_enabled();
+
+// Fuses zero-centered FP32 Q/K RMSNorm (1 + w), text/image split with identity
+// on [0, l_txt), interleaved 3D RoPE on [l_txt, L), and optional [1, H, L, D_h]
+// pack into one Metal kernel. Supports GQA (Hq != Hkv) and D_h in {32, 64, 128}.
+std::pair<Array, Array> qk_zero_center_norm_3d_interleaved_rope_fused(
+    const Array& q,
+    const Array& k,
+    const Array& q_norm_scale,
+    const Array& k_norm_scale,
+    const Rope3DTable& rope,
+    int l_txt,
+    float eps = 1e-5f,
+    bool output_bhld = false,
+    mx::StreamOrDevice stream = {});
+
 // Sinusoidal timestep embedding [1, dim] in FP32 with [cos, sin] ordering for
 // 1000.0f * float(bf16(sigma)).
 Array timestep_sinusoidal_cos_sin(float sigma, int dim = 256);

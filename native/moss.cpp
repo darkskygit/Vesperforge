@@ -7,7 +7,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
-#include <sys/sysctl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -119,28 +118,17 @@ struct NativeMossRunHandle {
     bool use_nax_f32_out;
 };
 
-Weights load(const char* path, std::string_view prefix = {}) {
+Weights load(const char* path) {
     auto [tensors, metadata] = mx::load_safetensors(path);
     (void)metadata;
     Weights weights;
     for (auto& [name, tensor] : tensors) {
-        if (name.starts_with(prefix)) {
-            weights.tensors.emplace(name, std::move(tensor));
-        }
+        weights.tensors.emplace(name, std::move(tensor));
     }
     return weights;
 }
 
 constexpr uint64_t gib = 1024ULL * 1024 * 1024;
-
-uint64_t host_memory_bytes() {
-    uint64_t memsize = 0;
-    size_t len = sizeof(memsize);
-    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) != 0) {
-        return 0;
-    }
-    return memsize;
-}
 
 std::vector<uint8_t> extract_rgb_u8(const Array& image, int& h, int& w) {
     h = image.shape(1);
@@ -397,20 +385,14 @@ void generate(const Request& r) {
     Array positive(0.0f), negative(0.0f);
     std::fprintf(stderr, "MOSS text encoder\n");
     {
-        const auto w = load(r.text_encoder, "model.language_model.");
-        positive = encode(w, {r.positive_ids, r.positive_length});
+        std::optional<std::span<const uint32_t>> neg_ids;
         if (r.guidance != 1.0f) {
-            const bool identical_prompts = r.positive_length == r.negative_length
-                && std::equal(r.positive_ids, r.positive_ids + r.positive_length, r.negative_ids);
-            if (identical_prompts) {
-                negative = positive;
-                mx::eval(positive);
-            } else {
-                negative = encode(w, {r.negative_ids, r.negative_length});
-                mx::eval(positive, negative);
-            }
-        } else {
-            mx::eval(positive);
+            neg_ids.emplace(r.negative_ids, r.negative_length);
+        }
+        auto encoded = encode_text_file(r.text_encoder, {r.positive_ids, r.positive_length}, neg_ids);
+        positive = std::move(encoded.positive);
+        if (encoded.negative) {
+            negative = std::move(*encoded.negative);
         }
     }
     mx::synchronize();
@@ -803,21 +785,13 @@ extern "C" int vf_moss_encode_text(
         Array pos(0.0f);
         std::optional<Array> neg;
         {
-            const auto w = load(text_encoder_path, "model.language_model.");
-            pos = encode(w, {positive_ids, positive_length});
+            std::optional<std::span<const uint32_t>> neg_ids;
             if (guidance != 1.0f) {
-                const bool identical = positive_length == negative_length
-                    && std::equal(positive_ids, positive_ids + positive_length, negative_ids);
-                if (identical) {
-                    neg.emplace(pos);
-                    mx::eval(pos);
-                } else {
-                    neg.emplace(encode(w, {negative_ids, negative_length}));
-                    mx::eval(pos, *neg);
-                }
-            } else {
-                mx::eval(pos);
+                neg_ids.emplace(negative_ids, negative_length);
             }
+            auto encoded = encode_text_file(text_encoder_path, {positive_ids, positive_length}, neg_ids);
+            pos = std::move(encoded.positive);
+            neg = std::move(encoded.negative);
         }
         auto* cond = new EncodedConditioning();
         cond->positive = std::move(pos);
