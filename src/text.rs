@@ -1329,6 +1329,29 @@ impl TextModel {
         Self::load_checkpoint(path.as_ref(), LoadMode::Any, false, AutoMtp::OFF, |_| Ok(()))
     }
 
+    #[cfg(test)]
+    fn load_with_wired_limits(
+        path: impl AsRef<Path>,
+        wired_limits_override: Option<[u64; 4]>,
+    ) -> Result<Self, TextError> {
+        let path = path.as_ref();
+        let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
+        let convert = quant_convert::Options::default();
+        finish_steps(Self::load_checkpoint_steps_with_limits(
+            path,
+            LoadMode::Any,
+            false,
+            AutoMtp::OFF,
+            TextLoadOptions::default(),
+            |_| Ok(()),
+            checkpoint.as_ref(),
+            &convert,
+            true,
+            Self::checkpoint_want_mtp(false, AutoMtp::OFF),
+            wired_limits_override,
+        ))
+    }
+
     /// Load a Qwen3.8-27B (`language_model.mtp.*`) or Flash-Next (`mtp.*`) checkpoint
     /// with its draft head.
     pub fn load_mtp(path: impl AsRef<Path>) -> Result<Self, TextError> {
@@ -2141,6 +2164,35 @@ impl TextModel {
         clamp_glm_cache: bool,
         want_mtp: Option<bool>,
     ) -> Result<Self, TextError> {
+        Self::load_checkpoint_steps_with_limits(
+            path,
+            mode,
+            mtp,
+            auto_mtp,
+            options,
+            before_weights,
+            gguf,
+            convert,
+            clamp_glm_cache,
+            want_mtp,
+            None,
+        )
+        .await
+    }
+
+    async fn load_checkpoint_steps_with_limits(
+        path: &Path,
+        mode: LoadMode,
+        mtp: bool,
+        auto_mtp: AutoMtp,
+        options: TextLoadOptions,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+        gguf: Option<&gguf::Checkpoint>,
+        convert: &quant_convert::Options,
+        clamp_glm_cache: bool,
+        want_mtp: Option<bool>,
+        deepseek_wired_limits_override: Option<[u64; 4]>,
+    ) -> Result<Self, TextError> {
         let raw: serde_json::Value = match gguf {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
@@ -2189,11 +2241,12 @@ impl TextModel {
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_deepseek41_steps(
+            return Self::load_deepseek41_steps_with_limits(
                 path,
                 mode.streams(),
                 convert.cache.as_deref(),
                 want_mtp,
+                deepseek_wired_limits_override,
             )
             .await;
         }
@@ -2374,8 +2427,44 @@ impl TextModel {
     }
 
     #[cfg(test)]
+    const TEST_DEEPSEEK41_WIRED_LIMITS: Option<[u64; 4]> = Some([16 << 30, 16 << 30, 1, 0]);
+
+    #[cfg(test)]
     fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
-        finish_steps(Self::load_deepseek41_steps(path, streams, cache, None))
+        Self::load_deepseek41_for_test(path, streams, cache, None)
+    }
+
+    #[cfg(test)]
+    fn load_deepseek41_for_test(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        want_mtp: Option<bool>,
+    ) -> Result<Self, TextError> {
+        Self::load_deepseek41_with_limits(
+            path,
+            streams,
+            cache,
+            want_mtp,
+            Self::TEST_DEEPSEEK41_WIRED_LIMITS,
+        )
+    }
+
+    #[cfg(test)]
+    fn load_deepseek41_with_limits(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        want_mtp: Option<bool>,
+        wired_limits_override: Option<[u64; 4]>,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::load_deepseek41_steps_with_limits(
+            path,
+            streams,
+            cache,
+            want_mtp,
+            wired_limits_override,
+        ))
     }
 
     async fn load_deepseek41_steps(
@@ -2383,6 +2472,16 @@ impl TextModel {
         streams: usize,
         cache: Option<&Path>,
         want_mtp: Option<bool>,
+    ) -> Result<Self, TextError> {
+        Self::load_deepseek41_steps_with_limits(path, streams, cache, want_mtp, None).await
+    }
+
+    async fn load_deepseek41_steps_with_limits(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        want_mtp: Option<bool>,
+        wired_limits_override: Option<[u64; 4]>,
     ) -> Result<Self, TextError> {
         let env = crate::load_policy::EnvKnobs::from_env();
         let want_dspark = crate::load_policy::deepseek41_want_dspark(want_mtp, streams, &env);
@@ -2392,6 +2491,7 @@ impl TextModel {
             cache,
             want_dspark,
             None,
+            wired_limits_override,
             || Ok(()),
             || Ok(()),
         )
@@ -2407,12 +2507,17 @@ impl TextModel {
         checkpoint_bytes: u64,
         configure_wired: bool,
     ) -> Result<Self, TextError> {
+        #[cfg(test)]
+        let wired_limits_override = Self::TEST_DEEPSEEK41_WIRED_LIMITS;
+        #[cfg(not(test))]
+        let wired_limits_override = None;
         finish_steps(Self::deepseek41_steps_with_hooks(
             path,
             streams,
             None,
             include_mtp,
             Some((checkpoint_bytes, 0, configure_wired)),
+            wired_limits_override,
             || Ok(()),
             || Ok(()),
         ))
@@ -2442,6 +2547,7 @@ impl TextModel {
             None,
             include_mtp,
             Some((text_bytes, vision_bytes, false)),
+            None,
             || Ok(()),
             || Ok(()),
         ))
@@ -2475,6 +2581,7 @@ impl TextModel {
             cache,
             want_dspark,
             admitted,
+            Self::TEST_DEEPSEEK41_WIRED_LIMITS,
             after_inspect,
             after_fingerprint,
         ))
@@ -2486,6 +2593,7 @@ impl TextModel {
         cache: Option<&Path>,
         want_dspark: bool,
         admitted: Option<(u64, u64, bool)>,
+        wired_limits_override: Option<[u64; 4]>,
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
@@ -2514,7 +2622,11 @@ impl TextModel {
             let had_dspark_weights = manifest.has_dspark_weights();
             let has_dspark_config = manifest.config.dspark_config().is_some();
             crate::load_policy::select_deepseek41_dspark(
-                &mut manifest, crate::bench_memory::wired_limits(), streams, None, None,
+                &mut manifest,
+                wired_limits_override.or_else(crate::bench_memory::wired_limits),
+                streams,
+                None,
+                None,
             );
             #[cfg(not(test))]
             if want_dspark && !manifest.has_dspark_weights() && !quant_convert::is_quiet() {
@@ -2538,7 +2650,7 @@ impl TextModel {
 
         after_inspect().map_err(|err| file_error(path, err))?;
 
-        if let Some(limits) = crate::bench_memory::wired_limits()
+        if let Some(limits) = wired_limits_override.or_else(crate::bench_memory::wired_limits)
             && crate::load_policy::deepseek41_wired_limit(&manifest, limits, streams).is_none()
         {
             return Err(TextError::other("DeepSeek checkpoint exceeds available unified memory".into()));
@@ -9495,7 +9607,7 @@ mod tests {
     fn deepseek_affine_engram_matches_fp8_prefill_and_decode() {
         let tokens: Vec<u32> = (0..257).map(|i| 9 + i % 101).collect();
         let trace = |fixture: &deepseek41_fixture::Fixture| {
-            let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+            let model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
             let mut session = model.session(512).unwrap();
             session.set_plan(Plan::EXACT).unwrap();
             let prefill = session.prefill(&tokens).unwrap();
@@ -9544,7 +9656,7 @@ mod tests {
 
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         fixture.write_equivalent_engram(None);
-        let mut model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let mut model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
         model.ignore_live_host_pressure = true;
         let engram = model.deepseek_engram.as_deref().unwrap();
         let rows = &engram.rows;
@@ -9589,7 +9701,7 @@ mod tests {
     fn deepseek_engram_margin_prefill_holds_the_snapshot_point_after_restore() {
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         fixture.write_equivalent_engram(None);
-        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
         let rows = &model.deepseek_engram.as_ref().unwrap().rows;
         let tokens: Vec<u32> = (0..519).map(|i| 9 + i % 101).collect();
         let open = || {
@@ -9651,7 +9763,7 @@ mod tests {
     #[test]
     fn deepseek_affine8_dense_prefills_and_decodes() {
         let fixture = deepseek41_fixture::Fixture::with_affine_dense(64);
-        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+        let model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
         let mut session = model.session(128).unwrap();
         session.set_plan(Plan::EXACT).unwrap();
         let prefill = session.prefill(&[9, 13, 27, 41]).unwrap();
@@ -9671,7 +9783,7 @@ mod tests {
             if want_dspark {
                 fixture.add_dspark_with_shared_w1_rows(false, 1);
             }
-            let err = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(want_dspark))
+            let err = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(want_dspark))
                 .err()
                 .expect("a one-row shared expert gate must fail at load");
             let message = err.to_string();
@@ -9682,7 +9794,7 @@ mod tests {
     #[test]
     fn deepseek_wide_sampled_decode_matches_independent_sessions() {
         let (fixture, _) = deepseek41_fixture::Fixture::new();
-        let model = TextModel::load_batch_streams_with(&fixture.0, 32, |_| Ok(())).unwrap();
+        let model = TextModel::load_deepseek41_for_test(&fixture.0, 32, None, None).unwrap();
         let sampling = SamplingSpec { temperature: 0.9, top_k: Some(12), seed: 31, ..SamplingSpec::default() };
         for width in [8, 16, 32] {
             let mut sessions = Vec::with_capacity(width);
@@ -9946,7 +10058,7 @@ mod tests {
 
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         fixture.add_dspark(false);
-        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 32, None, Some(true)).unwrap();
+        let model = TextModel::load_deepseek41_for_test(&fixture.0, 32, None, Some(true)).unwrap();
         let mut batch = Vec::new();
         let mut reference = Vec::new();
         let mut seeds = Vec::new();
@@ -9994,7 +10106,7 @@ mod tests {
     #[test]
     fn deepseek_copy_batch_shares_rows_and_matches_serial_decode() {
         let (fixture, _) = super::deepseek41_fixture::Fixture::new();
-        let model = TextModel::load_batch(&fixture.0).unwrap();
+        let model = TextModel::load_deepseek41_for_test(&fixture.0, 4, None, None).unwrap();
         let prompt: Vec<u32> = (32..=47).chain([64, 65, 66, 67]).chain(32..47).collect();
         let make_lane = || {
             let mut lane = model.session(128).unwrap();
@@ -11558,7 +11670,7 @@ mod tests {
         let (fixture, _) = super::deepseek41_fixture::Fixture::new();
         let root = &fixture.0;
         let mut loader = TextModelLoader::new(TextModel::deepseek41_steps_with_hooks(
-            root, 1, None, false, None, || Ok(()), || Ok(()),
+            root, 1, None, false, None, TextModel::TEST_DEEPSEEK41_WIRED_LIMITS, || Ok(()), || Ok(()),
         ));
         let mut saw_waiting_io = false;
         let loaded = loop {
@@ -11887,7 +11999,7 @@ mod tests {
             ((16 * gib, 2), true, true),
             ((4 * gib, 1), false, true),
         ] {
-            let mut model = TextModel::load_deepseek41_with_mtp(&fixture.0, 1, None, Some(false)).unwrap();
+            let mut model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
             model.low_watermark_bytes = 8 * gib;
             let rows = &model.deepseek_engram.as_ref().unwrap().rows;
             if warm {
@@ -11923,6 +12035,32 @@ mod tests {
                 ).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn deepseek41_loader_rejects_elevated_host_pressure_and_loads_normal_pressure() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let gib = 1_u64 << 30;
+        let err = TextModel::load_deepseek41_with_limits(
+            &fixture.0,
+            1,
+            None,
+            Some(false),
+            Some([16 * gib, 16 * gib, 2, 0]),
+        )
+        .err()
+        .expect("elevated host memory pressure must reject DeepSeek load");
+        assert_eq!(err.to_string(), "DeepSeek checkpoint exceeds available unified memory");
+
+        let model = TextModel::load_deepseek41_with_limits(
+            &fixture.0,
+            1,
+            None,
+            Some(false),
+            Some([16 * gib, 16 * gib, 1, 0]),
+        )
+        .unwrap();
+        assert!(model.deepseek_engram.is_some());
     }
 
     #[test]
@@ -12954,7 +13092,16 @@ mod tests {
         let path = &fixture.0;
         let pinned = DeepSeek41Manifest::inspect_pinned(path, false).unwrap();
         let budget = pinned.manifest.device_projection_bytes(false, false, 0);
-        let mut loader = TextModel::load_deepseek41_admitted_steps(path, 1, false, budget);
+        let mut loader = TextModelLoader::new(TextModel::deepseek41_steps_with_hooks(
+            path,
+            1,
+            None,
+            false,
+            Some((budget, 0, false)),
+            TextModel::TEST_DEEPSEEK41_WIRED_LIMITS,
+            || Ok(()),
+            || Ok(()),
+        ));
         let (first, bytes) = loader.step_with_progress();
         assert!(first.is_pending());
         assert_eq!(bytes, 0);
@@ -13420,7 +13567,9 @@ mod tests {
         let root = &fixture.0;
         let plain = TextModel::load_deepseek41(root, 1, None).unwrap().source_weight_fingerprint();
         std::os::unix::fs::symlink(root.join("missing.safetensors"), root.join("adapter_model.safetensors")).unwrap();
-        let loaded = TextModel::load(root).unwrap().source_weight_fingerprint();
+        let loaded = TextModel::load_with_wired_limits(root, TextModel::TEST_DEEPSEEK41_WIRED_LIMITS)
+            .unwrap()
+            .source_weight_fingerprint();
         assert_eq!(loaded, plain);
         assert_eq!(Some(crate::session_cache::weights_fingerprint(root).unwrap()), plain);
     }
