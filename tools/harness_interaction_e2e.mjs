@@ -2748,7 +2748,8 @@ async function main() {
         const cap = Math.max(5, Math.floor((m.vh - 40) * 0.5 / m.lh));
         const shown = Math.min(m.lines, cap);
         if (Math.abs(m.anchor.h - rest.anchor.h - (shown - 1) * m.lh) > 0.5) problems.push(`field ${m.anchor.h} for ${shown} lines`);
-        if (Math.abs(m.anchor.y + m.anchor.h - rest.anchor.y - rest.anchor.h) > 0.5) problems.push("the field bottom moved");
+        const bottom = m.anchor.y + m.anchor.h, restBottom = rest.anchor.y + rest.anchor.h;
+        if (Math.abs(bottom - restBottom) > 0.5) problems.push(`the field bottom moved (${bottom} vs ${restBottom})`);
         if (m.scrolls !== (m.lines > cap)) problems.push(`scrolls ${m.scrolls} with ${m.lines} of ${cap} lines`);
       }
       return problems;
@@ -2758,7 +2759,8 @@ async function main() {
       for (const [width, height] of [[1440, 900], [800, 900]]) {
         await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false });
         await setGrowDraft(launchpad ? "" : "x", false);
-        await waitFrames(3);
+        // A deck that still eases into place would skew the rest frame, so it waits until no timer is armed.
+        await waitIdleFrames(`autogrow ${label} ${width}px rest`);
         const rest = await measureGrow();
         for (const [index, sample] of growSamples.entries()) {
           await setGrowDraft(sample.text, sample.kind === "paste");
