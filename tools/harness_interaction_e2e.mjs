@@ -1127,7 +1127,8 @@ async function main() {
     check(leaked.length === 0, `no step or narration shows while folded (${JSON.stringify(leaked.map(b => b.text))})`);
     await shot("collapsed");
     await click("turn:toggle_work");
-    await until("steps expanded", () => hasText("TEXT_ONE"), 3000).catch(() => null);
+    const foldSettled = () => evaluate("vfObserved.frame?.next_timer_ms == null");
+    await until("steps expanded", async () => (await hasText("TEXT_ONE")) && (await foldSettled()), 3000).catch(() => null);
     await waitFrames(2);
     const boxes = await textBoxes();
     const yOf = pred => boxes.find(pred)?.y ?? NaN;
@@ -1152,11 +1153,13 @@ async function main() {
       `thought rows show measured time only: ${JSON.stringify(thoughts.map(t => t.text))}`);
     const bashNode = toolSnap.nodes.find(n => n.kind === "tool_call" && n.meta?.tool === "bash");
     await click("turn:toggle_step", String(bashNode?.id));
-    await until("bash output", () => hasText("[exit 0]"), 3000).catch(() => null);
+    await until("bash output", async () => (await hasText("[exit 0]")) && (await foldSettled()), 3000).catch(() => null);
     const outBoxes = await textBoxes();
     const exitY = outBoxes.find(b => b.text === "[exit 0]")?.y ?? NaN;
-    check(outBoxes.find(b => b.text === "ls")?.y < exitY && exitY < (outBoxes.find(b => /^Thought/.test(b.text) && b.y > exitY)?.y ?? NaN),
-      "a step row opens its own output in place");
+    const lsOutY = outBoxes.find(b => b.text === "ls")?.y ?? NaN;
+    const nextThoughtY = outBoxes.find(b => /^Thought/.test(b.text) && b.y > exitY)?.y ?? NaN;
+    check(lsOutY < exitY && exitY < nextThoughtY,
+      `a step row opens its own output in place (ls ${lsOutY} < exit ${exitY} < next thought ${nextThoughtY})`);
     await shot("expanded");
     await click("turn:toggle_step", String(bashNode?.id));
     await click("turn:toggle_work");
