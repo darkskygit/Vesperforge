@@ -22,6 +22,7 @@ enum class StorageKind : int {
     Fp8PerRow = 3,
     Fp8Block128 = 4,
     Mxfp4 = 5,
+    Nvfp4 = 6,
 };
 
 struct ConvRotSpec {
@@ -76,13 +77,13 @@ Array normalize_weight_scale(const Array& raw_scale, int out_features, const std
 bool is_int8_convrot_layer(const Weights& w, const std::string& prefix);
 
 // Classifies the weight storage kind at `prefix` (Dense, Int8ConvRot, Fp8Scaled,
-// Fp8PerRow, Fp8Block128, or Mxfp4). Throws std::runtime_error on malformed metadata.
+// Fp8PerRow, Fp8Block128, Mxfp4, or Nvfp4). Throws std::runtime_error on malformed metadata.
 StorageKind classify_layer(const Weights& w, const std::string& prefix);
 
 // Returns true when `w` contains a supported scaled FP8 E4M3FN layer at `prefix`.
 bool is_fp8_layer(const Weights& w, const std::string& prefix);
 
-// Returns true when `w` contains a supported MXFP4 (G=32) layer at `prefix`.
+// Returns true when `w` contains a supported MXFP4 (G=32) or NVFP4 (G=16) layer at `prefix`.
 bool is_fp4_layer(const Weights& w, const std::string& prefix);
 
 // Returns the logical input feature width K for the weight at `prefix`
@@ -97,17 +98,31 @@ int prepare_convrot_weights(Weights& w);
 
 // Batch-evaluates and validates all scaled FP8 E4M3FN layers in `w` (per-tensor,
 // per-row, and 128x128 block-scaled) and normalizes scale tensors to contiguous
-// float32. Rejects MXFP8/NVFP4/unknown FP8 specs fail-closed.
+// float32. Rejects MXFP8 and unknown FP8 specs fail-closed.
 // Returns the number of FP8 layers prepared.
 int prepare_fp8_weights(Weights& w);
 
-// Batch-evaluates and validates all MXFP4 (G=32) layers in `w`, caching scale
-// and `.comfy_quant` validity so hot paths avoid synchronous mx::eval.
-// Returns the number of MXFP4 layers prepared.
+// Batch-evaluates and validates all MXFP4 (G=32) and NVFP4 (G=16) layers in `w`,
+// unswizzling cuBLAS-blocked NVFP4 scales to logical [N, K/16] and caching scale
+// and `.comfy_quant` validity without forcing eager evaluation of lazy `.weight` loads.
+// Returns the number of FP4 layers prepared.
 int prepare_fp4_weights(Weights& w);
 
+// Swaps the low and high nibbles of each byte in a packed NVFP4 weight tensor
+// (`((b & 0x0F) << 4) | (b >> 4)`) to convert ComfyUI hi_first packing to MLX lo_first.
+Array swap_nvfp4_nibbles(const Array& packed_u8);
+
+// Unswizzles a cuBLAS-blocked NVFP4 scale tensor of shape
+// [roundup(out_features, 128), roundup(k_blocks, 4)] back to logical row-major
+// [out_features, k_blocks].
+Array from_blocked_nvfp4_scale(const Array& blocked_u8, int out_features, int k_blocks);
+
+// Materializes nibble-swapped resident NVFP4 `.weight` tensors in place one layer at a
+// time so steady-state projections avoid per-step nibble swaps and extra weight copies.
+int finalize_nvfp4_weights(Weights& w);
+
 // Infers the float activation dtype from a weight tensor, defaulting to
-// bfloat16 when the tensor is stored as int8 or uint8 (FP8).
+// bfloat16 when the tensor is stored as int8 or uint8 (FP8 or FP4).
 mx::Dtype infer_activation_dtype(const Array& weight);
 
 // Applies symmetric orthogonal Conference-4 H_256 = (1/16) H_4^{\otimes 4}

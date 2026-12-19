@@ -1087,12 +1087,187 @@ fn validate_mxfp4_layer(map: &serde_json::Map<String, Value>, prefix: &str) -> b
     scale_shape == [out_features, packed_cols / 16]
 }
 
+fn validate_nvfp4_layer(map: &serde_json::Map<String, Value>, prefix: &str) -> bool {
+    let Some((out_features, packed_cols)) = find_u8_fp4_weight_shape(map, prefix) else {
+        return false;
+    };
+    if packed_cols % 8 != 0 {
+        return false;
+    }
+    if map.contains_key(&format!("{prefix}.weight_scale_inv")) {
+        return false;
+    }
+    let Some(scale_meta) = map.get(&format!("{prefix}.weight_scale")) else {
+        return false;
+    };
+    let Some(scale_dt) = scale_meta.get("dtype").and_then(Value::as_str) else {
+        return false;
+    };
+    if !scale_dt.eq_ignore_ascii_case("F8_E4M3") {
+        return false;
+    }
+    let Some(scale_shape) = parse_safetensors_shape(scale_meta) else {
+        return false;
+    };
+    let Some(n_pad) = out_features.checked_next_multiple_of(128) else {
+        return false;
+    };
+    let Some(k_pad) = (packed_cols / 8).checked_next_multiple_of(4) else {
+        return false;
+    };
+    if scale_shape != [n_pad, k_pad] {
+        return false;
+    }
+    let Some(s2_meta) = map.get(&format!("{prefix}.weight_scale_2")) else {
+        return false;
+    };
+    let Some(s2_dt) = s2_meta.get("dtype").and_then(Value::as_str) else {
+        return false;
+    };
+    if !s2_dt.eq_ignore_ascii_case("F32") {
+        return false;
+    }
+    let Some(s2_shape) = parse_safetensors_shape(s2_meta) else {
+        return false;
+    };
+    s2_shape.is_empty() || s2_shape == [1]
+}
+
+fn validate_quantization_metadata_header(
+    meta_obj: &serde_json::Map<String, Value>,
+    allow_dit_quant: bool,
+) -> Option<&'static str> {
+    let Some(raw_val) = meta_obj.get("_quantization_metadata") else {
+        return None;
+    };
+    let Some(raw_str) = raw_val.as_str() else {
+        return Some("unknown");
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw_str) else {
+        return Some("unknown");
+    };
+    let Some(layers_val) = root.get("layers") else {
+        return None;
+    };
+    let Some(layers) = layers_val.as_object() else {
+        return Some("unknown");
+    };
+    for spec in layers.values() {
+        let Some(spec_obj) = spec.as_object() else {
+            return Some("unknown");
+        };
+        let Some(fmt) = spec_obj.get("format").and_then(Value::as_str) else {
+            return Some("unknown");
+        };
+        match fmt {
+            "nvfp4" => {
+                if !allow_dit_quant {
+                    return Some("nvfp4");
+                }
+                for (k, v) in spec_obj {
+                    match k.as_str() {
+                        "format" => {}
+                        "group_size" => {
+                            if v.as_u64() != Some(16) {
+                                return Some("nvfp4");
+                            }
+                        }
+                        "full_precision_matrix_mult" => {
+                            if !v.is_boolean() {
+                                return Some("nvfp4");
+                            }
+                        }
+                        _ => return Some("nvfp4"),
+                    }
+                }
+            }
+            "mxfp4" => {
+                if !allow_dit_quant {
+                    return Some("mxfp4");
+                }
+                for (k, v) in spec_obj {
+                    match k.as_str() {
+                        "format" => {}
+                        "group_size" => {
+                            if v.as_u64() != Some(32) {
+                                return Some("mxfp4");
+                            }
+                        }
+                        _ => return Some("mxfp4"),
+                    }
+                }
+            }
+            "float8_e4m3fn"
+            | "fp8_e4m3fn"
+            | "float8_e4m3fn_rowwise"
+            | "float8_e4m3fn_blockwise" => {
+                if !allow_dit_quant {
+                    return Some("fp8");
+                }
+                for (k, v) in spec_obj {
+                    match k.as_str() {
+                        "format" => {}
+                        "group_size" => {
+                            if v.as_u64() != Some(128) {
+                                return Some("fp8");
+                            }
+                        }
+                        "convrot" => {
+                            if v.as_bool() != Some(false) {
+                                return Some("fp8");
+                            }
+                        }
+                        "per_row" => {
+                            if !v.is_boolean() {
+                                return Some("fp8");
+                            }
+                        }
+                        _ => return Some("fp8"),
+                    }
+                }
+            }
+            "int8_tensorwise" => {
+                let mut convrot_ok = false;
+                for (k, v) in spec_obj {
+                    match k.as_str() {
+                        "format" => {}
+                        "convrot" => {
+                            if v.as_bool() == Some(true) {
+                                convrot_ok = true;
+                            } else {
+                                return Some("unknown");
+                            }
+                        }
+                        "convrot_groupsize" => {
+                            if v.as_u64() != Some(256) {
+                                return Some("unknown");
+                            }
+                        }
+                        "per_row" => {
+                            if v.as_bool() != Some(true) {
+                                return Some("unknown");
+                            }
+                        }
+                        _ => return Some("unknown"),
+                    }
+                }
+                if !convrot_ok {
+                    return Some("unknown");
+                }
+            }
+            "mxfp8" | "float8_e8m0fnu" => return Some("mxfp8"),
+            _ => return Some("unknown"),
+        }
+    }
+    None
+}
+
 fn unsupported_krea2_quant_in_file(path: &Path, allow_dit_quant: bool) -> Option<&'static str> {
     if let Some(name) = file_name_lower(path) {
         if name.contains("mxfp8") {
             return Some("mxfp8");
         }
-        if name.contains("nvfp4") {
+        if !allow_dit_quant && name.contains("nvfp4") {
             return Some("nvfp4");
         }
         if !allow_dit_quant && name.contains("mxfp4") {
@@ -1104,12 +1279,20 @@ fn unsupported_krea2_quant_in_file(path: &Path, allow_dit_quant: bool) -> Option
     }
     let header = read_safetensors_header(path)?;
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&header) {
+        if let Some(Value::Object(meta_obj)) = map.get("__metadata__") {
+            if let Some(err) = validate_quantization_metadata_header(meta_obj, allow_dit_quant) {
+                return Some(err);
+            }
+        }
         for (key, meta) in &map {
             if key == "__metadata__" {
                 continue;
             }
-            if key.ends_with(".weight_scale_2") {
-                return Some("nvfp4");
+            if let Some(prefix) = key.strip_suffix(".weight_scale_2") {
+                if !allow_dit_quant || !validate_nvfp4_layer(&map, prefix) {
+                    return Some("nvfp4");
+                }
+                continue;
             }
             let Some(dtype) = meta.get("dtype").and_then(Value::as_str) else {
                 continue;
@@ -1123,7 +1306,13 @@ fn unsupported_krea2_quant_in_file(path: &Path, allow_dit_quant: bool) -> Option
                     if !allow_dit_quant {
                         return Some("fp8");
                     }
-                    if key.ends_with(".weight_scale") || key.ends_with(".weight_scale_inv") {
+                    if let Some(prefix) = key.strip_suffix(".weight_scale") {
+                        if !validate_nvfp4_layer(&map, prefix) {
+                            return Some("nvfp4");
+                        }
+                        continue;
+                    }
+                    if key.ends_with(".weight_scale_inv") {
                         return Some("nvfp4");
                     }
                     let Some(prefix) = key.strip_suffix(".weight") else {
@@ -1189,7 +1378,11 @@ fn unsupported_krea2_quant_in_file(path: &Path, allow_dit_quant: bool) -> Option
                                 return Some("mxfp4");
                             };
                             match scale_dt.to_ascii_uppercase().as_str() {
-                                "F8_E4M3" => return Some("nvfp4"),
+                                "F8_E4M3" => {
+                                    if !allow_dit_quant || !validate_nvfp4_layer(&map, prefix) {
+                                        return Some("nvfp4");
+                                    }
+                                }
                                 "U8" => {
                                     if !allow_dit_quant || !validate_mxfp4_layer(&map, prefix) {
                                         return Some("mxfp4");
@@ -1219,7 +1412,7 @@ fn check_krea2_weight_supported_mode(
     component: &str,
 ) -> Result<(), String> {
     let hint = if allow_dit_quant {
-        "use bf16, int8_convrot, scaled fp8 (F8_E4M3), or mxfp4"
+        "use bf16, int8_convrot, scaled fp8 (F8_E4M3), mxfp4, or nvfp4"
     } else {
         "use bf16 or int8_convrot"
     };
@@ -2021,18 +2214,58 @@ mod tests {
         let err = check_krea2_dit_weight_supported(&mxfp8_hdr).unwrap_err();
         assert!(err.contains("mxfp8"), "{err}");
 
-        // 5. NVFP4 (U8 weight + F8_E4M3 weight_scale + F32 weight_scale_2) -> rejected fail-closed.
-        let nvfp4_hdr = dir.path().join("krea2_turbo_q4.safetensors");
+        // 5. Valid NVFP4 DiT (U8 weight + F8_E4M3 blocked weight_scale + F32 weight_scale_2,
+        // including padded N % 128 != 0 and __metadata__["_quantization_metadata"]) -> accepted for DiT only.
+        let nvfp4_ok = dir.path().join("krea2_turbo_nvfp4.safetensors");
+        {
+            let qmeta = serde_json::json!({
+                "format_version": "1.0",
+                "layers": {
+                    "blocks.0.attn.wq": {"format": "nvfp4", "full_precision_matrix_mult": true}
+                }
+            })
+            .to_string();
+            let hdr = serde_json::json!({
+                "__metadata__": {"_quantization_metadata": qmeta},
+                "blocks.0.attn.wq.weight": {"dtype": "U8", "shape": [65, 24], "data_offsets": [0, 4]},
+                "blocks.0.attn.wq.weight_scale": {"dtype": "F8_E4M3", "shape": [128, 4], "data_offsets": [0, 4]},
+                "blocks.0.attn.wq.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [0, 4]},
+                "txtfusion.projector.weight": {"dtype": "BF16", "shape": [6144, 12], "data_offsets": [0, 4]}
+            })
+            .to_string();
+            let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(hdr.as_bytes());
+            bytes.extend_from_slice(&[0u8; 4]);
+            fs::write(&nvfp4_ok, bytes).unwrap();
+        }
+        assert!(check_krea2_dit_weight_supported(&nvfp4_ok).is_ok());
+        let nvfp4_te_err = check_krea2_non_dit_weight_supported(&nvfp4_ok, "text_encoder").unwrap_err();
+        assert!(nvfp4_te_err.contains("text_encoder") && nvfp4_te_err.contains("nvfp4"), "{nvfp4_te_err}");
+        let nvfp4_vae_err = check_krea2_non_dit_weight_supported(&nvfp4_ok, "vae").unwrap_err();
+        assert!(nvfp4_vae_err.contains("vae") && nvfp4_vae_err.contains("nvfp4"), "{nvfp4_vae_err}");
+
+        // 5a. NVFP4 missing weight_scale_2 or unpadded scale shape -> rejected fail-closed.
+        let nvfp4_no_s2 = dir.path().join("krea2_turbo_q4_nos2.safetensors");
         write_typed_safetensors(
-            &nvfp4_hdr,
+            &nvfp4_no_s2,
             &[
                 ("blocks.0.attn.wq.weight", "U8", &[6144, 3072]),
                 ("blocks.0.attn.wq.weight_scale", "F8_E4M3", &[6144, 384]),
-                ("blocks.0.attn.wq.weight_scale_2", "F32", &[]),
-                ("txtfusion.projector.weight", "BF16", &[6144, 12]),
             ],
         );
-        let err = check_krea2_dit_weight_supported(&nvfp4_hdr).unwrap_err();
+        let err = check_krea2_dit_weight_supported(&nvfp4_no_s2).unwrap_err();
+        assert!(err.contains("nvfp4"), "{err}");
+
+        let nvfp4_bad_shape = dir.path().join("krea2_turbo_q4_badshape.safetensors");
+        write_typed_safetensors(
+            &nvfp4_bad_shape,
+            &[
+                ("blocks.0.attn.wq.weight", "U8", &[65, 24]),
+                ("blocks.0.attn.wq.weight_scale", "F8_E4M3", &[65, 3]),
+                ("blocks.0.attn.wq.weight_scale_2", "F32", &[]),
+            ],
+        );
+        let err = check_krea2_dit_weight_supported(&nvfp4_bad_shape).unwrap_err();
         assert!(err.contains("nvfp4"), "{err}");
 
         // 5b. Valid MXFP4 DiT (.weight_packed U8 + U8 per-32 weight_scale) -> accepted for DiT only.

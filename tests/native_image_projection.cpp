@@ -1801,7 +1801,293 @@ void test_fp4_mxfp4_parity_and_validation() {
         }
     }
 
-    // 3. Fail-closed validation of malformed MXFP4 scales, NVFP4 weights, and bad .comfy_quant.
+        // 3. Fail-closed validation of malformed MXFP4 scales and bad .comfy_quant.
+        {
+            auto rejects = [](auto fn) {
+                try {
+                    (void)fn();
+                    return false;
+                } catch (const std::runtime_error&) {
+                    return true;
+                }
+            };
+            Weights w_mx_nan;
+            w_mx_nan.tensors.emplace("m.weight", mx::zeros({64, 128}, mx::uint8));
+            w_mx_nan.tensors.emplace("m.weight_scale", mx::full({64, 8}, uint8_t(0xFF), mx::uint8));
+
+            Weights w_nvfp4_no_s2;
+            w_nvfp4_no_s2.tensors.emplace("n.weight", mx::zeros({64, 128}, mx::uint8));
+            w_nvfp4_no_s2.tensors.emplace("n.weight_scale", mx::full({64, 16}, uint8_t(0x38), mx::uint8));
+
+            Weights w_bad_cq_fmt;
+            w_bad_cq_fmt.tensors.emplace("c.weight", mx::zeros({64, 128}, mx::uint8));
+            w_bad_cq_fmt.tensors.emplace("c.weight_scale", mx::full({64, 8}, uint8_t(127), mx::uint8));
+            w_bad_cq_fmt.tensors.emplace("c.comfy_quant", make_comfy_quant_u8(R"({"format": "nvfp4"})"));
+
+            Weights w_bad_cq_key;
+            w_bad_cq_key.tensors.emplace("k.weight", mx::zeros({64, 128}, mx::uint8));
+            w_bad_cq_key.tensors.emplace("k.weight_scale", mx::full({64, 8}, uint8_t(127), mx::uint8));
+            w_bad_cq_key.tensors.emplace("k.comfy_quant", make_comfy_quant_u8(R"({"format": "mxfp4", "per_row": true})"));
+
+            check(rejects([&] { return prepare_fp4_weights(w_mx_nan); }) &&
+                      rejects([&] { return prepare_fp4_weights(w_nvfp4_no_s2); }) &&
+                      rejects([&] { return prepare_fp4_weights(w_bad_cq_fmt); }) &&
+                      rejects([&] { return prepare_fp4_weights(w_bad_cq_key); }),
+                  "mxfp4_prepare_rejects_nan_scale_missing_s2_and_invalid_comfy_quant");
+        }
+}
+
+void test_fp4_nvfp4_comfy_parity_and_validation() {
+    uint32_t seed = 8600;
+
+    // Independent comfy-kitchen hi_first=True + cuBLAS to_blocked NVFP4 (G=16) encoder.
+    auto to_blocked_host = [](const std::vector<uint8_t>& logical, int n, int k_blocks) -> std::vector<uint8_t> {
+        const int n_pad = ((n + 127) / 128) * 128;
+        const int k_pad = ((k_blocks + 3) / 4) * 4;
+        const int n_cb = k_pad / 4;
+        std::vector<uint8_t> blocked(static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad), 0u);
+        for (int r = 0; r < n; ++r) {
+            const int rb = r / 128;
+            const int g4 = (r % 128) / 32;
+            const int lane32 = r % 32;
+            for (int c = 0; c < k_blocks; ++c) {
+                const int cb = c / 4;
+                const int k4 = c % 4;
+                const size_t dst = (((static_cast<size_t>(rb) * static_cast<size_t>(n_cb) + static_cast<size_t>(cb)) * 32u +
+                                     static_cast<size_t>(lane32)) * 4u + static_cast<size_t>(g4)) * 4u + static_cast<size_t>(k4);
+                blocked[dst] = logical[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(c)];
+            }
+        }
+        return blocked;
+    };
+
+    auto encode_nvfp4_comfy = [&](const std::vector<float>& wf, int n, int k, float s2,
+                                  Array& w_hi_out, Array& ws_blocked_out, Array& w_deq_ref_out) {
+        const int k_blocks = k / 16;
+        const int n_pad = ((n + 127) / 128) * 128;
+        const int k_pad = ((k_blocks + 3) / 4) * 4;
+        std::vector<uint8_t> packed(static_cast<size_t>(n) * static_cast<size_t>(k / 2), 0u);
+        std::vector<uint8_t> logical_s(static_cast<size_t>(n) * static_cast<size_t>(k_blocks), 0u);
+        std::vector<float> ref(static_cast<size_t>(n) * static_cast<size_t>(k), 0.0f);
+        for (int r = 0; r < n; ++r) {
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                float amax = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    amax = std::fmax(amax, std::fabs(wf[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j)]));
+                }
+                uint8_t sb = 0u;
+                float s_f32 = 0.0f;
+                if (amax > 0.0f) {
+                    const float target = std::fmin(amax / (6.0f * s2), 448.0f);
+                    sb = vf::metal41::encode_fp8_e4m3fn(target);
+                    if (sb == 0u) sb = 1u;
+                    if (sb > 0x7Eu) sb = 0x7Eu;
+                    s_f32 = vf::metal41::decode_fp8_e4m3fn(sb);
+                }
+                logical_s[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(kb)] = sb;
+                const float inv = (s_f32 > 0.0f) ? (1.0f / (s_f32 * s2)) : 0.0f;
+                for (int j = 0; j < 16; j += 2) {
+                    const size_t i0 = static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j);
+                    const uint8_t n0 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0] * inv) : 0u;
+                    const uint8_t n1 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0 + 1] * inv) : 0u;
+                    // comfy-kitchen hi_first=True: even element in high nibble, odd in low nibble.
+                    packed[static_cast<size_t>(r) * static_cast<size_t>(k / 2) + static_cast<size_t>(kb * 8 + j / 2)] =
+                        static_cast<uint8_t>(((n0 & 0x0Fu) << 4) | (n1 & 0x0Fu));
+                    ref[i0] = vf::metal41::decode_fp4_e2m1fn(n0) * s_f32 * s2;
+                    ref[i0 + 1] = vf::metal41::decode_fp4_e2m1fn(n1) * s_f32 * s2;
+                }
+            }
+        }
+        const auto blocked = to_blocked_host(logical_s, n, k_blocks);
+        w_hi_out = Array(packed.data(), {n, k / 2}, mx::uint8);
+        ws_blocked_out = Array(blocked.data(), {n_pad, k_pad}, mx::uint8);
+        w_deq_ref_out = Array(ref.data(), {n, k}, mx::float32);
+    };
+
+    // 1. Matrix sweep across N % 128 != 0, K % 32 == 16 (K=48, 80) and K % 32 == 0 (K=64, 128),
+    // including all-zero 16-element blocks (0x00 scale), float16 activation overflow guard,
+    // idempotent prepare_fp4_weights, finalize_nvfp4_weights parity, and VESPERFORGE_FP4_REF=1.
+    {
+        bool sweep_ok = true;
+        for (const int K : {48, 64, 80, 128}) {
+            for (const int N : {64, 65, 129}) {
+                const Array wf_arr = mx::random::normal({N, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++));
+                mx::eval(wf_arr);
+                std::vector<float> wf(static_cast<size_t>(N) * static_cast<size_t>(K));
+                std::memcpy(wf.data(), wf_arr.data<float>(), wf.size() * sizeof(float));
+                // Force an all-zero 16-element block in row 0 block 0 (scale == 0x00).
+                for (int j = 0; j < 16; ++j) wf[static_cast<size_t>(j)] = 0.0f;
+
+                Array w_hi(0), ws_blk(0), w_ref(0.0f);
+                const float s2 = 0.0025f;
+                encode_nvfp4_comfy(wf, N, K, s2, w_hi, ws_blk, w_ref);
+
+                Weights w;
+                w.tensors.emplace("nv.weight", w_hi);
+                w.tensors.emplace("nv.weight_scale", ws_blk);
+                w.tensors.emplace("nv.weight_scale_2", Array(s2, mx::float32));
+                if (N == 65) {
+                    w.tensors.emplace("nv.comfy_quant",
+                                      make_comfy_quant_u8(R"({"format": "nvfp4", "full_precision_matrix_mult": true})"));
+                    w.tensors.emplace("nv.bias", mx::random::normal({N}, mx::float32, 0.0f, 0.2f, mx::random::key(seed++)));
+                }
+                prepare_fp4_weights(w);
+                prepare_fp4_weights(w); // Must be idempotent (must not double-unswizzle).
+
+                for (const int M : {1, 17, 65}) {
+                    for (const mx::Dtype dt : {mx::float32, mx::bfloat16, mx::float16}) {
+                        const Array x = mx::astype(
+                            mx::random::normal({M, K}, mx::float32, 0.0f, 0.8f, mx::random::key(seed++)), dt);
+                        const Array y_unfin = linear_auto(x, w, "nv");
+                        Array y_ref_env(0.0f);
+                        {
+                            ScopedEnvVar ref_env("VESPERFORGE_FP4_REF", "1");
+                            y_ref_env = linear_auto(x, w, "nv");
+                        }
+                        Array y_dense = mx::matmul(mx::astype(x, mx::float32), mx::transpose(w_ref));
+                        if (w.has("nv.bias")) {
+                            y_dense = y_dense + w.get("nv.bias");
+                        }
+                        const float diff_dense = max_abs_diff_f32(y_unfin, y_dense);
+                        const float diff_ref = max_abs_diff_f32(y_unfin, y_ref_env);
+                        const float mag = mx::max(mx::abs(y_dense)).item<float>();
+                        const float tol = (dt == mx::float32)
+                            ? std::max(1e-3f, 2e-3f * mag)
+                            : std::max(0.125f, 3e-2f * mag);
+                        if (!(diff_dense <= tol) || !(diff_ref <= tol)) {
+                            std::printf("  [nvfp4 fail] M=%d N=%d K=%d dt=%d diff_dense=%g diff_ref=%g tol=%g\n",
+                                        M, N, K, static_cast<int>(dt.val()), diff_dense, diff_ref, tol);
+                            sweep_ok = false;
+                            break;
+                        }
+                    }
+                    if (!sweep_ok) break;
+                }
+                if (!sweep_ok) break;
+
+                // finalize_nvfp4_weights must match unfinalized path at 0 ULP and be idempotent.
+                const Array x_fin = mx::astype(
+                    mx::random::normal({8, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++)), mx::bfloat16);
+                const Array y_before_fin = linear_auto(x_fin, w, "nv");
+                const int n_fin1 = finalize_nvfp4_weights(w);
+                const int n_fin2 = finalize_nvfp4_weights(w);
+                const Array y_after_fin = linear_auto(x_fin, w, "nv");
+                if (n_fin1 != 1 || n_fin2 != 0 || !bit_equal_f32(y_before_fin, y_after_fin)) {
+                    sweep_ok = false;
+                    break;
+                }
+            }
+            if (!sweep_ok) break;
+        }
+        check(sweep_ok, "nvfp4_comfy_sweep_zero_block_unaligned_k48_f16_and_finalize_parity");
+    }
+
+    // 2. Alternating even/odd 16-element block scales (0.5 vs 128.0) and asymmetric even/odd
+    // nibbles (6.0 vs 0.5) to catch any hi_first nibble-order or cross-half-block mixing bug.
+    {
+        constexpr int M = 4, N = 130, K = 64;
+        const int k_blocks = K / 16;
+        std::vector<uint8_t> packed(static_cast<size_t>(N) * static_cast<size_t>(K / 2));
+        std::vector<uint8_t> logical_s(static_cast<size_t>(N) * static_cast<size_t>(k_blocks));
+        std::vector<float> ref(static_cast<size_t>(N) * static_cast<size_t>(K));
+        const uint8_t s_lo = vf::metal41::encode_fp8_e4m3fn(0.5f);
+        const uint8_t s_hi = vf::metal41::encode_fp8_e4m3fn(128.0f);
+        const float s2 = 0.01f;
+        for (int r = 0; r < N; ++r) {
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                const uint8_t sb = ((r + kb) & 1) ? s_hi : s_lo;
+                const float sf = vf::metal41::decode_fp8_e4m3fn(sb);
+                logical_s[static_cast<size_t>(r) * static_cast<size_t>(k_blocks) + static_cast<size_t>(kb)] = sb;
+                for (int j = 0; j < 16; j += 2) {
+                    // hi_first=True: even element = 6.0 (nib 7), odd element = -0.5 (nib 9)
+                    packed[static_cast<size_t>(r) * static_cast<size_t>(K / 2) + static_cast<size_t>(kb * 8 + j / 2)] =
+                        static_cast<uint8_t>((7u << 4) | 9u);
+                    ref[static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(kb * 16 + j)] = 6.0f * sf * s2;
+                    ref[static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(kb * 16 + j + 1)] = -0.5f * sf * s2;
+                }
+            }
+        }
+        const auto blocked = to_blocked_host(logical_s, N, k_blocks);
+        Weights w;
+        w.tensors.emplace("alt.weight", Array(packed.data(), {N, K / 2}, mx::uint8));
+        w.tensors.emplace("alt.weight_scale", Array(blocked.data(), {256, 4}, mx::uint8));
+        w.tensors.emplace("alt.weight_scale_2", Array(s2, mx::float32));
+        prepare_fp4_weights(w);
+        const Array x = mx::random::normal({M, K}, mx::float32, 0.0f, 1.0f, mx::random::key(seed++));
+        const Array y = linear_auto(x, w, "alt");
+        const Array y_ref = mx::matmul(x, mx::transpose(Array(ref.data(), {N, K}, mx::float32)));
+        const float diff = max_abs_diff_f32(y, y_ref);
+        const float mag = mx::max(mx::abs(y_ref)).item<float>();
+        check(diff <= std::max(1e-3f, 2e-3f * mag),
+              "nvfp4_alternating_halfblock_scales_0p5_128_and_nibble_order");
+    }
+
+    // 3. Tail 0x7F NaN poisoning on backing buffers (K=48 and K=64, N=65) + LoRA bypass.
+    {
+        bool tail_ok = true;
+        for (const int K : {48, 64}) {
+            const int N = 65;
+            const int k_blocks = K / 16;
+            const int n_pad = 128;
+            const int k_pad = ((k_blocks + 3) / 4) * 4;
+            const Array wf_arr = mx::random::normal({N, K}, mx::float32, 0.0f, 0.4f, mx::random::key(seed++));
+            mx::eval(wf_arr);
+            std::vector<float> wf(static_cast<size_t>(N) * static_cast<size_t>(K));
+            std::memcpy(wf.data(), wf_arr.data<float>(), wf.size() * sizeof(float));
+            Array w_hi(0), ws_blk(0), w_ref(0.0f);
+            encode_nvfp4_comfy(wf, N, K, 0.02f, w_hi, ws_blk, w_ref);
+            mx::eval(w_hi, ws_blk);
+
+            // Place into 0x7F-poisoned backing buffers with trailing poison rows and columns.
+            std::vector<uint8_t> w_big(static_cast<size_t>(N + 16) * static_cast<size_t>(K / 2 + 16), 0x7Fu);
+            const uint8_t* wp = w_hi.data<uint8_t>();
+            for (int r = 0; r < N; ++r) {
+                std::memcpy(w_big.data() + static_cast<size_t>(r) * static_cast<size_t>(K / 2 + 16),
+                            wp + static_cast<size_t>(r) * static_cast<size_t>(K / 2),
+                            static_cast<size_t>(K / 2));
+            }
+            std::vector<uint8_t> s_big(static_cast<size_t>(n_pad + 16) * static_cast<size_t>(k_pad + 4), 0x7Fu);
+            const uint8_t* sp = ws_blk.data<uint8_t>();
+            for (int r = 0; r < n_pad; ++r) {
+                std::memcpy(s_big.data() + static_cast<size_t>(r) * static_cast<size_t>(k_pad + 4),
+                            sp + static_cast<size_t>(r) * static_cast<size_t>(k_pad),
+                            static_cast<size_t>(k_pad));
+            }
+            const Array w_view = mx::slice(Array(w_big.data(), {N + 16, K / 2 + 16}, mx::uint8), {0, 0}, {N, K / 2});
+            const Array s_view = mx::slice(Array(s_big.data(), {n_pad + 16, k_pad + 4}, mx::uint8), {0, 0}, {n_pad, k_pad});
+
+            Weights w;
+            w.tensors.emplace("p.weight", w_view);
+            w.tensors.emplace("p.weight_scale", s_view);
+            w.tensors.emplace("p.weight_scale_2", Array(0.02f, mx::float32));
+            prepare_fp4_weights(w);
+
+            const Array x = mx::random::normal({12, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++));
+            const Array down = mx::random::normal({4, K}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+            const Array up = mx::random::normal({N, 4}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+            const std::vector<LoraBypass> loras{LoraBypass(down, up, 0.5f)};
+            const Array base = linear_auto(x, w, "p");
+            const Array with_lora = linear_auto(x, w, "p", loras);
+            const Array y_ref = mx::matmul(x, mx::transpose(w_ref));
+            const Array delta = Array(0.5f, mx::float32) * mx::matmul(mx::matmul(x, mx::transpose(down)), mx::transpose(up));
+            const float diff = max_abs_diff_f32(base, y_ref);
+            const float mag = mx::max(mx::abs(y_ref)).item<float>();
+            const float tol = std::max(1e-3f, 2e-3f * mag);
+            const float lora_diff = max_abs_diff_f32(with_lora, base + delta);
+            const bool finite_ok = mx::all(mx::isfinite(base)).item<bool>() &&
+                                   mx::all(mx::isfinite(with_lora)).item<bool>();
+            if (!finite_ok || !(diff <= tol) || !(lora_diff <= 1e-4f)) {
+                std::printf("  [nvfp4 tail fail] K=%d finite=%d diff=%g tol=%g lora_diff=%g\n",
+                            K, int(finite_ok), diff, tol, lora_diff);
+                tail_ok = false;
+                break;
+            }
+        }
+        check(tail_ok, "nvfp4_tail_0x7f_poisoned_k48_k64_and_lora_bypass");
+    }
+
+    // 4. Fail-closed rejection of 0x7F/0xFF scales, NaN/Inf/0/neg weight_scale_2,
+    // unpadded scale shape, missing weight_scale_2, and bad .comfy_quant.
     {
         auto rejects = [](auto fn) {
             try {
@@ -1811,35 +2097,87 @@ void test_fp4_mxfp4_parity_and_validation() {
                 return true;
             }
         };
-        Weights w_mx_nan;
-        w_mx_nan.tensors.emplace("m.weight", mx::zeros({64, 128}, mx::uint8));
-        w_mx_nan.tensors.emplace("m.weight_scale", mx::full({64, 8}, uint8_t(0xFF), mx::uint8));
+        auto make_bad = [&](uint8_t s_byte, float s2_val) {
+            Weights w;
+            w.tensors.emplace("n.weight", mx::zeros({65, 24}, mx::uint8));
+            w.tensors.emplace("n.weight_scale", mx::full({128, 4}, s_byte, mx::uint8));
+            w.tensors.emplace("n.weight_scale_2", Array(s2_val, mx::float32));
+            return w;
+        };
+        Weights w_nan_s = make_bad(0x7Fu, 1.0f);
+        Weights w_neg_s = make_bad(0xFFu, 1.0f);
+        Weights w_sign_s = make_bad(0x80u, 1.0f);
+        Weights w_s2_nan = make_bad(0x38u, std::numeric_limits<float>::quiet_NaN());
+        Weights w_s2_inf = make_bad(0x38u, std::numeric_limits<float>::infinity());
+        Weights w_s2_zero = make_bad(0x38u, 0.0f);
+        Weights w_s2_neg = make_bad(0x38u, -0.5f);
+        Weights w_unpadded;
+        w_unpadded.tensors.emplace("n.weight", mx::zeros({65, 24}, mx::uint8));
+        w_unpadded.tensors.emplace("n.weight_scale", mx::full({65, 3}, uint8_t(0x38), mx::uint8));
+        w_unpadded.tensors.emplace("n.weight_scale_2", Array(1.0f, mx::float32));
+        Weights w_bad_cq = make_bad(0x38u, 1.0f);
+        w_bad_cq.tensors.emplace("n.comfy_quant", make_comfy_quant_u8(R"({"format": "mxfp4"})"));
+        Weights w_bad_cq_convrot = make_bad(0x38u, 1.0f);
+        w_bad_cq_convrot.tensors.emplace("n.comfy_quant", make_comfy_quant_u8(R"({"format": "nvfp4", "convrot": true})"));
+        Weights w_ok_cq_fp_false = make_bad(0x38u, 1.0f);
+        w_ok_cq_fp_false.tensors.emplace(
+            "n.comfy_quant",
+            make_comfy_quant_u8(R"({"format": "nvfp4", "full_precision_matrix_mult": false})"));
 
-        Weights w_nvfp4_s2;
-        w_nvfp4_s2.tensors.emplace("n.weight", mx::zeros({64, 128}, mx::uint8));
-        w_nvfp4_s2.tensors.emplace("n.weight_scale", mx::full({64, 16}, uint8_t(0x38), mx::uint8));
-        w_nvfp4_s2.tensors.emplace("n.weight_scale_2", Array(1.0f, mx::float32));
+        check(rejects([&] { return prepare_fp4_weights(w_nan_s); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_neg_s); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_sign_s); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_s2_nan); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_s2_inf); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_s2_zero); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_s2_neg); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_unpadded); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_cq); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_cq_convrot); }) &&
+                  prepare_fp4_weights(w_ok_cq_fp_false) == 1,
+              "nvfp4_prepare_rejects_nan_neg_scales_bad_s2_unpadded_and_bad_comfy_quant");
+    }
 
-        Weights w_nvfp4_no_s2;
-        w_nvfp4_no_s2.tensors.emplace("n.weight", mx::zeros({64, 128}, mx::uint8));
-        w_nvfp4_no_s2.tensors.emplace("n.weight_scale", mx::full({64, 16}, uint8_t(0x38), mx::uint8));
+    // 5. Production Krea 2 shape (N=1536, K=6144, M in {1, 12, 600}, BF16) vs VESPERFORGE_FP4_REF=1.
+    {
+        constexpr int N = 1536;
+        constexpr int K = 6144;
+        constexpr int k_blocks = K / 16;
+        constexpr int n_pad = ((N + 127) / 128) * 128;
+        constexpr int k_pad = ((k_blocks + 3) / 4) * 4;
+        const Array w_packed = mx::random::randint(0, 256, {N, K / 2}, mx::uint8, mx::random::key(seed++));
+        const Array ws_blk = mx::random::randint(1, 0x60, {n_pad, k_pad}, mx::uint8, mx::random::key(seed++));
+        const float s2 = 0.002f;
 
-        Weights w_bad_cq_fmt;
-        w_bad_cq_fmt.tensors.emplace("c.weight", mx::zeros({64, 128}, mx::uint8));
-        w_bad_cq_fmt.tensors.emplace("c.weight_scale", mx::full({64, 8}, uint8_t(127), mx::uint8));
-        w_bad_cq_fmt.tensors.emplace("c.comfy_quant", make_comfy_quant_u8(R"({"format": "nvfp4"})"));
+        Weights w;
+        w.tensors.emplace("prod.weight", w_packed);
+        w.tensors.emplace("prod.weight_scale", ws_blk);
+        w.tensors.emplace("prod.weight_scale_2", Array(s2, mx::float32));
+        prepare_fp4_weights(w);
+        finalize_nvfp4_weights(w);
 
-        Weights w_bad_cq_key;
-        w_bad_cq_key.tensors.emplace("k.weight", mx::zeros({64, 128}, mx::uint8));
-        w_bad_cq_key.tensors.emplace("k.weight_scale", mx::full({64, 8}, uint8_t(127), mx::uint8));
-        w_bad_cq_key.tensors.emplace("k.comfy_quant", make_comfy_quant_u8(R"({"format": "mxfp4", "per_row": true})"));
-
-        check(rejects([&] { return prepare_fp4_weights(w_mx_nan); }) &&
-                  rejects([&] { return prepare_fp4_weights(w_nvfp4_s2); }) &&
-                  rejects([&] { return prepare_fp4_weights(w_nvfp4_no_s2); }) &&
-                  rejects([&] { return prepare_fp4_weights(w_bad_cq_fmt); }) &&
-                  rejects([&] { return prepare_fp4_weights(w_bad_cq_key); }),
-              "mxfp4_prepare_rejects_nan_scale_nvfp4_and_invalid_comfy_quant");
+        bool prod_ok = true;
+        for (const int M : {1, 12, 600}) {
+            const Array x = mx::astype(
+                mx::random::normal({M, K}, mx::float32, 0.0f, 0.25f, mx::random::key(seed++)),
+                mx::bfloat16);
+            const Array y_fast = linear_auto(x, w, "prod");
+            Array y_ref(0.0f);
+            {
+                ScopedEnvVar ref_env("VESPERFORGE_FP4_REF", "1");
+                y_ref = linear_auto(x, w, "prod");
+            }
+            const float diff = max_abs_diff_f32(y_fast, y_ref);
+            const float mag = mx::max(mx::abs(mx::astype(y_ref, mx::float32))).item<float>();
+            const float tol = std::max(0.25f, 3e-2f * mag);
+            if (!(diff <= tol) || !mx::all(mx::isfinite(y_fast)).item<bool>()) {
+                std::printf("  [nvfp4 prod fail] M=%d N=%d K=%d diff=%g mag=%g tol=%g\n",
+                            M, N, K, diff, mag, tol);
+                prod_ok = false;
+                break;
+            }
+        }
+        check(prod_ok, "nvfp4_production_shape_n1536_k6144_m1_12_600_bf16_matches_ref");
     }
 }
 
@@ -1859,6 +2197,7 @@ int main() {
     test_w8a8_small_apple11_tile_boundaries_0_ulp();
     test_fp8_quantize_decode_and_projection_nan_poison();
     test_fp4_mxfp4_parity_and_validation();
+    test_fp4_nvfp4_comfy_parity_and_validation();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

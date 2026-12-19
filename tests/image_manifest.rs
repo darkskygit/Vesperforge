@@ -612,18 +612,16 @@ fn krea2_admits_scaled_fp8_dit_only_and_fails_closed_on_unsupported_quants() {
         assert!(err.contains("fp8_e5m2"), "{err}");
     }
 
-    // 4. Reject mxfp8 and nvfp4 by filename and header, admit valid MXFP4 DiT,
-    // and independently reject unknown U8 suffixes and FP4 on text_encoder or vae.
-    for (tag, fname) in [
-        ("mxfp8", "krea2_turbo_mxfp8.safetensors"),
-        ("nvfp4", "krea2_turbo_nvfp4.safetensors"),
-    ] {
-        let dir = TempDir::new(&format!("krea2-{tag}"));
-        let tf = dir.path().join(fname);
+    // 4. Reject mxfp8 by filename and header, admit valid MXFP4 and NVFP4 DiT,
+    // and independently reject missing scale_2, invalid scale shape, unknown U8 suffixes,
+    // and FP4 on text_encoder or vae.
+    {
+        let dir = TempDir::new("krea2-mxfp8");
+        let tf = dir.path().join("krea2_turbo_mxfp8.safetensors");
         write_fake_safetensors(&tf, &["tproj.1.weight"]);
         let err = resolve_krea2_paths(&tf, None, None, None, None, None).unwrap_err();
         assert!(
-            err.contains(tag) && err.contains("bf16") && err.contains("int8_convrot"),
+            err.contains("mxfp8") && err.contains("bf16") && err.contains("int8_convrot"),
             "{err}"
         );
     }
@@ -651,10 +649,13 @@ fn krea2_admits_scaled_fp8_dit_only_and_fails_closed_on_unsupported_quants() {
         assert_eq!(resolved.transformer, tf);
     }
 
-    // 4b. Reject NVFP4 DiT header even with neutral filename.
+    // 4b. Valid NVFP4 DiT accepted (including blocked scale shape for N % 128 != 0 and K/16 % 4 != 0).
     {
-        let dir = TempDir::new("krea2-nvfp4-header");
-        let tf = dir.path().join("krea2_turbo_q4.safetensors");
+        let dir = TempDir::new("krea2-nvfp4-ok");
+        let tf = dir.path().join("krea2_turbo_nvfp4.safetensors");
+        let te = dir.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+        let vae = dir.path().join("vae/qwen_image_vae.safetensors");
+        let tok = dir.path().join("tokenizer/tokenizer.json");
         write_typed_safetensors(
             &tf,
             &[
@@ -662,9 +663,96 @@ fn krea2_admits_scaled_fp8_dit_only_and_fails_closed_on_unsupported_quants() {
                 ("blocks.0.attn.wq.weight", "U8", &[6144, 3072]),
                 ("blocks.0.attn.wq.weight_scale", "F8_E4M3", &[6144, 384]),
                 ("blocks.0.attn.wq.weight_scale_2", "F32", &[]),
+                ("blocks.0.attn.gate.weight", "U8", &[65, 24]),
+                ("blocks.0.attn.gate.weight_scale", "F8_E4M3", &[128, 4]),
+                ("blocks.0.attn.gate.weight_scale_2", "F32", &[1]),
+            ],
+        );
+        write_fake_safetensors(&te, &["model.language_model.embed_tokens.weight"]);
+        write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
+        let resolved = resolve_krea2_paths(dir.path(), None, None, None, None, None).unwrap();
+        assert_eq!(resolved.transformer, tf);
+    }
+
+    // 4b2. Reject NVFP4 DiT missing weight_scale_2 or with unpadded scale shape.
+    {
+        let dir = TempDir::new("krea2-nvfp4-missing-s2");
+        let tf = dir.path().join("krea2_turbo_q4.safetensors");
+        write_typed_safetensors(
+            &tf,
+            &[
+                ("tproj.1.weight", "BF16", &[6144, 6144]),
+                ("blocks.0.attn.wq.weight", "U8", &[6144, 3072]),
+                ("blocks.0.attn.wq.weight_scale", "F8_E4M3", &[6144, 384]),
             ],
         );
         let err = resolve_krea2_paths(&tf, None, None, None, None, None).unwrap_err();
+        assert!(err.contains("nvfp4"), "{err}");
+    }
+    {
+        let dir = TempDir::new("krea2-nvfp4-unpadded-scale");
+        let tf = dir.path().join("krea2_turbo_q4.safetensors");
+        write_typed_safetensors(
+            &tf,
+            &[
+                ("tproj.1.weight", "BF16", &[6144, 6144]),
+                ("blocks.0.attn.gate.weight", "U8", &[65, 24]),
+                ("blocks.0.attn.gate.weight_scale", "F8_E4M3", &[65, 3]),
+                ("blocks.0.attn.gate.weight_scale_2", "F32", &[]),
+            ],
+        );
+        let err = resolve_krea2_paths(&tf, None, None, None, None, None).unwrap_err();
+        assert!(err.contains("nvfp4"), "{err}");
+    }
+
+    // 4b3. _quantization_metadata: accept full_precision_matrix_mult=false and reject convrot=true for nvfp4.
+    {
+        let write_with_qmeta = |path: &Path, qmeta_json: &str| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            let escaped = serde_json::to_string(qmeta_json).unwrap();
+            let header = format!(
+                "{{\"__metadata__\":{{\"_quantization_metadata\":{escaped}}},\
+                  \"tproj.1.weight\":{{\"dtype\":\"BF16\",\"shape\":[6144,6144],\"data_offsets\":[0,4]}},\
+                  \"blocks.0.attn.wq.weight\":{{\"dtype\":\"U8\",\"shape\":[6144,3072],\"data_offsets\":[0,4]}},\
+                  \"blocks.0.attn.wq.weight_scale\":{{\"dtype\":\"F8_E4M3\",\"shape\":[6144,384],\"data_offsets\":[0,4]}},\
+                  \"blocks.0.attn.wq.weight_scale_2\":{{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}}}"
+            );
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(&[0u8; 4]);
+            fs::write(path, bytes).unwrap();
+        };
+        let dir_ok = TempDir::new("krea2-nvfp4-qmeta-fp-false");
+        let tf_ok = dir_ok.path().join("krea2_turbo_nvfp4.safetensors");
+        let te_ok = dir_ok.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+        let vae_ok = dir_ok.path().join("vae/qwen_image_vae.safetensors");
+        let tok_ok = dir_ok.path().join("tokenizer/tokenizer.json");
+        write_with_qmeta(
+            &tf_ok,
+            r#"{"layers":{"blocks.0.attn.wq":{"format":"nvfp4","full_precision_matrix_mult":false}}}"#,
+        );
+        write_fake_safetensors(&te_ok, &["model.language_model.embed_tokens.weight"]);
+        write_fake_safetensors(&vae_ok, &["decoder.upsamples.0.weight"]);
+        fs::create_dir_all(tok_ok.parent().unwrap()).unwrap();
+        fs::write(&tok_ok, "{}").unwrap();
+        assert_eq!(
+            resolve_krea2_paths(dir_ok.path(), None, None, None, None, None)
+                .unwrap()
+                .transformer,
+            tf_ok
+        );
+
+        let dir_bad = TempDir::new("krea2-nvfp4-qmeta-convrot");
+        let tf_bad = dir_bad.path().join("krea2_turbo_nvfp4.safetensors");
+        write_with_qmeta(
+            &tf_bad,
+            r#"{"layers":{"blocks.0.attn.wq":{"format":"nvfp4","convrot":true}}}"#,
+        );
+        let err = resolve_krea2_paths(&tf_bad, None, None, None, None, None).unwrap_err();
         assert!(err.contains("nvfp4"), "{err}");
     }
 
@@ -698,7 +786,7 @@ fn krea2_admits_scaled_fp8_dit_only_and_fails_closed_on_unsupported_quants() {
         assert!(err.contains("fp4"), "{err}");
     }
 
-    // 4e. Reject MXFP4 on text_encoder and vae independently.
+    // 4e. Reject MXFP4 and NVFP4 on text_encoder and vae independently.
     for (component, is_te) in [("text_encoder", true), ("vae", false)] {
         let dir = TempDir::new(&format!("krea2-mxfp4-{component}"));
         let tf = dir.path().join("krea2_turbo_bf16.safetensors");
@@ -730,6 +818,40 @@ fn krea2_admits_scaled_fp8_dit_only_and_fails_closed_on_unsupported_quants() {
         fs::write(&tok, "{}").unwrap();
         let err = resolve_krea2_paths(dir.path(), None, None, None, None, None).unwrap_err();
         assert!(err.contains(component) && err.contains("mxfp4"), "{err}");
+    }
+    for (component, is_te) in [("text_encoder", true), ("vae", false)] {
+        let dir = TempDir::new(&format!("krea2-nvfp4-{component}"));
+        let tf = dir.path().join("krea2_turbo_bf16.safetensors");
+        let te = dir.path().join("text_encoders/qwen3vl_4b.safetensors");
+        let vae = dir.path().join("vae/qwen_image_vae.safetensors");
+        let tok = dir.path().join("tokenizer/tokenizer.json");
+        write_fake_safetensors(&tf, &["tproj.1.weight"]);
+        if is_te {
+            write_typed_safetensors(
+                &te,
+                &[
+                    ("model.language_model.embed_tokens.weight", "BF16", &[16, 256]),
+                    ("model.language_model.layers.0.self_attn.q_proj.weight", "U8", &[256, 128]),
+                    ("model.language_model.layers.0.self_attn.q_proj.weight_scale", "F8_E4M3", &[256, 16]),
+                    ("model.language_model.layers.0.self_attn.q_proj.weight_scale_2", "F32", &[]),
+                ],
+            );
+            write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+        } else {
+            write_fake_safetensors(&te, &["model.language_model.embed_tokens.weight"]);
+            write_typed_safetensors(
+                &vae,
+                &[
+                    ("decoder.upsamples.0.weight", "U8", &[128, 32]),
+                    ("decoder.upsamples.0.weight_scale", "F8_E4M3", &[128, 4]),
+                    ("decoder.upsamples.0.weight_scale_2", "F32", &[]),
+                ],
+            );
+        }
+        fs::create_dir_all(tok.parent().unwrap()).unwrap();
+        fs::write(&tok, "{}").unwrap();
+        let err = resolve_krea2_paths(dir.path(), None, None, None, None, None).unwrap_err();
+        assert!(err.contains(component) && err.contains("nvfp4"), "{err}");
     }
 
     // 5. Reject FP8 text encoder and FP8 VAE (FP8 is DiT-only).

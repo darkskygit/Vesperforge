@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace vf::image_proj {
@@ -34,7 +35,7 @@ bool fp8_ref_enabled() {
 }
 
 // Set VESPERFORGE_FP4_REF=1 to select the exact decoded float32 reference path
-// in linear_mxfp4 for A/B numerical parity checks.
+// in MXFP4 and NVFP4 linear projections for A/B numerical parity checks.
 bool fp4_ref_enabled() {
     const char* v = std::getenv("VESPERFORGE_FP4_REF");
     return v && v[0] == '1' && v[1] == '\0';
@@ -326,6 +327,15 @@ inline constexpr auto decode_e8m0_source = R"metal(
     const uint64_t idx = uint64_t(thread_position_in_grid.x);
     if (idx < total) {
         out[idx] = vf_e8m0_to_f32(uint(x[idx]));
+    }
+)metal";
+
+inline constexpr auto swap_nvfp4_nibbles_source = R"metal(
+    const uint64_t total = uint64_t(uint32_t(params[0])) | (uint64_t(uint32_t(params[1])) << 32);
+    const uint64_t idx = uint64_t(thread_position_in_grid.x);
+    if (idx < total) {
+        const uchar b = x[idx];
+        out[idx] = uchar(((b & 0x0Fu) << 4) | (b >> 4));
     }
 )metal";
 
@@ -1460,14 +1470,14 @@ void ensure_fp8_comfy_quant_valid(const Weights& w, const std::string& prefix) {
     validate_fp8_comfy_quant_if_present(w, prefix);
 }
 
-void validate_fp4_comfy_quant_if_present(const Weights& w, const std::string& prefix) {
+void validate_fp4_comfy_quant_if_present(const Weights& w, const std::string& prefix, StorageKind kind) {
     const std::string cq_key = prefix + ".comfy_quant";
     if (!w.has(cq_key)) {
         return;
     }
     const auto& cq = w.get(cq_key);
     if (cq.dtype() != mx::uint8 || cq.ndim() != 1 || cq.size() == 0) {
-        throw std::runtime_error("Invalid MXFP4 .comfy_quant tensor dtype/shape for " + prefix);
+        throw std::runtime_error("Invalid FP4 .comfy_quant tensor dtype/shape for " + prefix);
     }
     Array host_owner(0);
     std::string_view sv;
@@ -1482,15 +1492,17 @@ void validate_fp4_comfy_quant_if_present(const Weights& w, const std::string& pr
     size_t pos = 0;
     skip_ws(sv, pos);
     if (pos >= sv.size() || sv[pos] != '{') {
-        throw std::runtime_error("Malformed MXFP4 .comfy_quant JSON for " + prefix + ": " + std::string(sv));
+        throw std::runtime_error("Malformed FP4 .comfy_quant JSON for " + prefix + ": " + std::string(sv));
     }
     ++pos;
     skip_ws(sv, pos);
 
     bool seen_format = false;
     bool seen_groupsize = false;
+    bool seen_full_prec = false;
     std::string format_val;
     int groupsize_val = 0;
+    bool full_prec_val = false;
 
     bool first = true;
     while (pos < sv.size()) {
@@ -1501,7 +1513,7 @@ void validate_fp4_comfy_quant_if_present(const Weights& w, const std::string& pr
         }
         if (!first) {
             if (pos >= sv.size() || sv[pos] != ',') {
-                throw std::runtime_error("Malformed MXFP4 .comfy_quant JSON for " + prefix + ": " + std::string(sv));
+                throw std::runtime_error("Malformed FP4 .comfy_quant JSON for " + prefix + ": " + std::string(sv));
             }
             ++pos;
         }
@@ -1509,39 +1521,52 @@ void validate_fp4_comfy_quant_if_present(const Weights& w, const std::string& pr
 
         std::string key;
         if (!parse_json_string(sv, pos, key)) {
-            throw std::runtime_error("Malformed MXFP4 .comfy_quant key for " + prefix + ": " + std::string(sv));
+            throw std::runtime_error("Malformed FP4 .comfy_quant key for " + prefix + ": " + std::string(sv));
         }
         skip_ws(sv, pos);
         if (pos >= sv.size() || sv[pos] != ':') {
-            throw std::runtime_error("Malformed MXFP4 .comfy_quant colon for " + prefix + ": " + std::string(sv));
+            throw std::runtime_error("Malformed FP4 .comfy_quant colon for " + prefix + ": " + std::string(sv));
         }
         ++pos;
 
         if (key == "format") {
             if (seen_format || !parse_json_string(sv, pos, format_val)) {
-                throw std::runtime_error("Invalid MXFP4 .comfy_quant format for " + prefix);
+                throw std::runtime_error("Invalid FP4 .comfy_quant format for " + prefix);
             }
             seen_format = true;
         } else if (key == "group_size") {
             if (seen_groupsize || !parse_json_int(sv, pos, groupsize_val)) {
-                throw std::runtime_error("Invalid MXFP4 .comfy_quant group_size for " + prefix);
+                throw std::runtime_error("Invalid FP4 .comfy_quant group_size for " + prefix);
             }
             seen_groupsize = true;
+        } else if (key == "full_precision_matrix_mult") {
+            if (seen_full_prec || !parse_json_bool(sv, pos, full_prec_val)) {
+                throw std::runtime_error("Invalid FP4 .comfy_quant full_precision_matrix_mult for " + prefix);
+            }
+            seen_full_prec = true;
         } else {
-            throw std::runtime_error("Unsupported MXFP4 .comfy_quant key '" + key + "' for " + prefix);
+            throw std::runtime_error("Unsupported FP4 .comfy_quant key '" + key + "' for " + prefix);
         }
     }
 
     skip_ws(sv, pos);
     if (pos != sv.size()) {
-        throw std::runtime_error("Trailing content in MXFP4 .comfy_quant JSON for " + prefix);
+        throw std::runtime_error("Trailing content in FP4 .comfy_quant JSON for " + prefix);
     }
-    if (!seen_format || format_val != "mxfp4" || (seen_groupsize && groupsize_val != 32)) {
-        throw std::runtime_error("Unsupported MXFP4 .comfy_quant spec for " + prefix + ": " + std::string(sv));
+    if (kind == StorageKind::Mxfp4) {
+        if (!seen_format || format_val != "mxfp4" || (seen_groupsize && groupsize_val != 32) || seen_full_prec) {
+            throw std::runtime_error("Unsupported MXFP4 .comfy_quant spec for " + prefix + ": " + std::string(sv));
+        }
+    } else if (kind == StorageKind::Nvfp4) {
+        if (!seen_format || format_val != "nvfp4" || (seen_groupsize && groupsize_val != 16)) {
+            throw std::runtime_error("Unsupported NVFP4 .comfy_quant spec for " + prefix + ": " + std::string(sv));
+        }
+    } else {
+        throw std::runtime_error("Unexpected FP4 storage kind for " + prefix);
     }
 }
 
-void ensure_fp4_comfy_quant_valid(const Weights& w, const std::string& prefix) {
+void ensure_fp4_comfy_quant_valid(const Weights& w, const std::string& prefix, StorageKind kind) {
     const std::string cq_key = prefix + ".comfy_quant";
     if (!w.has(cq_key)) {
         return;
@@ -1551,7 +1576,7 @@ void ensure_fp4_comfy_quant_valid(const Weights& w, const std::string& prefix) {
     if (it != w.validated_fp4_prefixes.end() && it->second == cq.id()) {
         return;
     }
-    validate_fp4_comfy_quant_if_present(w, prefix);
+    validate_fp4_comfy_quant_if_present(w, prefix, kind);
 }
 
 float scale_by_inv_e8m0_host(float v, uint8_t exp_u8) noexcept {
@@ -1575,10 +1600,127 @@ void ensure_mxfp4_scale_valid(const Array& w_scale_u8, const std::string& key_ct
     }
 }
 
+void ensure_nvfp4_scale_valid(const Array& w_scale_u8, const std::string& key_ctx) {
+    const Array ok = mx::all(mx::less_equal(w_scale_u8, Array(uint8_t(0x7Eu), mx::uint8)));
+    mx::eval(ok);
+    if (!ok.item<bool>()) {
+        throw std::runtime_error("NVFP4 E4M3 weight_scale must be in 0x00..0x7E (non-negative finite) for " + key_ctx);
+    }
+}
+
+float parse_nvfp4_scale2(const Array& s2, const std::string& key_ctx) {
+    if (s2.dtype() != mx::float32 || (s2.ndim() != 0 && !(s2.ndim() == 1 && s2.shape(0) == 1))) {
+        throw std::runtime_error("NVFP4 weight_scale_2 must be a float32 scalar for " + key_ctx);
+    }
+    Array eval_s2 = s2;
+    if (!eval_s2.is_available()) {
+        mx::eval(eval_s2);
+    }
+    const float val = eval_s2.item<float>();
+    if (!std::isfinite(val) || !(val > 0.0f)) {
+        throw std::runtime_error("NVFP4 weight_scale_2 must be finite and strictly positive for " + key_ctx);
+    }
+    return val;
+}
+
+Array linear_nvfp4_high_prec(const Array& x, const Weights& w,
+                             const std::string& prefix,
+                             std::span<const LoraBypass> loras) {
+    ensure_fp4_comfy_quant_valid(w, prefix, StorageKind::Nvfp4);
+    const auto& w_u8 = w.get(prefix + ".weight");
+    const int n = w_u8.shape(0);
+    const int k_bytes = w_u8.shape(1);
+    if (n <= 0 || k_bytes <= 0 || (k_bytes % 8) != 0) {
+        throw std::runtime_error("linear_nvfp4 invalid weight shape for " + prefix);
+    }
+    const int k = k_bytes * 2;
+    const int k_blocks = k / 16;
+    if (x.ndim() < 1 || x.shape(-1) != k) {
+        throw std::runtime_error("linear_nvfp4 input shape mismatch for " + prefix);
+    }
+    const size_t rows_sz = x.size() / static_cast<size_t>(k);
+    if (rows_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<int64_t>(rows_sz) * k > std::numeric_limits<int32_t>::max() ||
+        static_cast<int64_t>(n) * k > std::numeric_limits<int32_t>::max() ||
+        static_cast<int64_t>(rows_sz) * n > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("linear_nvfp4 matrix element count exceeds INT32_MAX for " + prefix);
+    }
+    const int rows = static_cast<int>(rows_sz);
+    mx::Shape out_shape = x.shape();
+    out_shape.back() = n;
+    if (rows == 0) {
+        return mx::zeros(out_shape, x.dtype());
+    }
+
+    const auto& raw_ws = w.get(prefix + ".weight_scale");
+    const auto uit = w.unswizzled_nvfp4_scales.find(prefix);
+    const bool already_unswizzled =
+        (uit != w.unswizzled_nvfp4_scales.end() && uit->second == raw_ws.id());
+    const Array ws_u8 = already_unswizzled ? raw_ws : from_blocked_nvfp4_scale(raw_ws, n, k_blocks);
+
+    const auto sit = w.validated_fp4_scales.find(prefix);
+    const bool scale_already_valid =
+        already_unswizzled && (sit != w.validated_fp4_scales.end() && sit->second == ws_u8.id());
+    if (!scale_already_valid) {
+        ensure_nvfp4_scale_valid(ws_u8, prefix);
+    }
+
+    const auto& raw_s2 = w.get(prefix + ".weight_scale_2");
+    float s2_val = 0.0f;
+    const auto s2it = w.validated_nvfp4_scale2.find(prefix);
+    if (s2it != w.validated_nvfp4_scale2.end() && s2it->second.first == raw_s2.id()) {
+        s2_val = s2it->second.second;
+    } else {
+        s2_val = parse_nvfp4_scale2(raw_s2, prefix);
+    }
+
+    const auto swit = w.swapped_nvfp4_weights.find(prefix);
+    const bool already_swapped =
+        (swit != w.swapped_nvfp4_weights.end() && swit->second == w_u8.id());
+    const Array w_lo = already_swapped ? w_u8 : swap_nvfp4_nibbles(w_u8);
+
+    std::optional<Array> bias;
+    if (w.has(prefix + ".bias")) {
+        const auto& b = w.get(prefix + ".bias");
+        if (b.ndim() != 1 || b.shape(0) != n) {
+            throw std::runtime_error("linear_nvfp4 bias shape mismatch for " + prefix);
+        }
+        bias = b;
+    }
+
+    Array y(0.0f);
+    if (mx::default_device() == mx::Device::gpu && !fp4_ref_enabled() && (k % 32) == 0) {
+        Array x_2d = mx::reshape(x, {rows, k});
+        if (x_2d.dtype() == mx::float16) {
+            x_2d = mx::astype(x_2d, mx::bfloat16);
+        }
+        const Array w_c = w_lo.flags().row_contiguous ? w_lo : mx::contiguous(w_lo);
+        const Array ws_c = ws_u8.flags().row_contiguous ? ws_u8 : mx::contiguous(ws_u8);
+        const Array w_u32 = mx::view(w_c, mx::uint32);
+        y = mx::quantized_matmul(x_2d, w_u32, ws_c, std::nullopt, true, 16, 4, "nvfp4");
+        y = (y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32)) * Array(s2_val, mx::float32);
+    } else {
+        const Array x_2d = mx::reshape(x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32), {rows, k});
+        const Array w_f32 = decode_fp4_e2m1fn_array(w_lo);
+        const Array ws_f32 = decode_fp8_e4m3fn_array(ws_u8);
+        const Array w_deq = mx::reshape(
+            mx::reshape(w_f32, {n, k_blocks, 16}) * mx::expand_dims(ws_f32, -1), {n, k}) *
+            Array(s2_val, mx::float32);
+        y = mx::matmul(x_2d, mx::transpose(w_deq));
+    }
+    if (bias.has_value()) {
+        const Array b32 = bias->dtype() == mx::float32 ? *bias : mx::astype(*bias, mx::float32);
+        y = (y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32)) + b32;
+    }
+    y = mx::reshape(y, out_shape);
+    y = apply_lora_bypasses(y, x, loras, x.dtype());
+    return y.dtype() == x.dtype() ? y : mx::astype(y, x.dtype());
+}
+
 Array linear_mxfp4_high_prec(const Array& x, const Weights& w,
                              const std::string& prefix,
                              std::span<const LoraBypass> loras) {
-    ensure_fp4_comfy_quant_valid(w, prefix);
+    ensure_fp4_comfy_quant_valid(w, prefix, StorageKind::Mxfp4);
     const auto& w_u8 = w.get(prefix + ".weight");
     const int n = w_u8.shape(0);
     const int k_bytes = w_u8.shape(1);
@@ -1896,10 +2038,40 @@ StorageKind classify_layer(const Weights& w, const std::string& prefix) {
     const int cols = wt.shape(1);
 
     const std::string s2key = prefix + ".weight_scale_2";
-    if (w.has(s2key)) {
-        throw std::runtime_error("Unsupported NVFP4 layer (weight_scale_2) for " + prefix);
-    }
     const std::string skey = find_fp8_scale_key(w, prefix);
+    if (w.has(s2key)) {
+        if (skey != prefix + ".weight_scale") {
+            throw std::runtime_error("NVFP4 layer requires .weight_scale (not .weight_scale_inv) for " + prefix);
+        }
+        const auto& sc = w.get(skey);
+        const auto& s2 = w.get(s2key);
+        if (sc.dtype() != mx::uint8 || sc.ndim() != 2) {
+            throw std::runtime_error("Unsupported NVFP4 .weight_scale dtype/rank for " + prefix);
+        }
+        if (s2.dtype() != mx::float32 || (s2.ndim() != 0 && !(s2.ndim() == 1 && s2.shape(0) == 1))) {
+            throw std::runtime_error("Unsupported NVFP4 .weight_scale_2 dtype/shape for " + prefix);
+        }
+        if ((cols % 8) != 0) {
+            throw std::runtime_error("NVFP4 packed weight columns must be divisible by 8 (K % 16 == 0) for " + prefix);
+        }
+        const int k_blocks = cols / 8;
+        const auto uit = w.unswizzled_nvfp4_scales.find(prefix);
+        if (uit != w.unswizzled_nvfp4_scales.end() && uit->second == sc.id()) {
+            if (sc.shape(0) == n && sc.shape(1) == k_blocks) {
+                return StorageKind::Nvfp4;
+            }
+            throw std::runtime_error("Unswizzled NVFP4 .weight_scale shape mismatch for " + prefix);
+        }
+        const int64_t n_pad = ((static_cast<int64_t>(n) + 127) / 128) * 128;
+        const int64_t k_pad = ((static_cast<int64_t>(k_blocks) + 3) / 4) * 4;
+        if (n_pad > std::numeric_limits<int>::max() || k_pad > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("NVFP4 .weight_scale padded dimensions overflow int for " + prefix);
+        }
+        if (sc.shape(0) == static_cast<int>(n_pad) && sc.shape(1) == static_cast<int>(k_pad)) {
+            return StorageKind::Nvfp4;
+        }
+        throw std::runtime_error("Unsupported NVFP4 .weight_scale shape for " + prefix);
+    }
     if (skey.empty()) {
         throw std::runtime_error("Missing .weight_scale or .weight_scale_inv for quantized uint8 layer " + prefix);
     }
@@ -1917,7 +2089,7 @@ StorageKind classify_layer(const Weights& w, const std::string& prefix) {
             return StorageKind::Mxfp4;
         }
         if (sc.ndim() == 2 && sc.shape(0) == n && (cols % 8) == 0 && sc.shape(1) == (cols / 8)) {
-            throw std::runtime_error("Unsupported NVFP4 layer for " + prefix);
+            throw std::runtime_error("NVFP4 layer missing .weight_scale_2 for " + prefix);
         }
         if (sc.ndim() == 2 && sc.shape(0) == n && (cols % 32) == 0 && sc.shape(1) == (cols / 32)) {
             throw std::runtime_error("Unsupported MXFP8 layer " + prefix);
@@ -1965,7 +2137,8 @@ bool is_fp4_layer(const Weights& w, const std::string& prefix) {
     if (!w.has(wkey) || w.get(wkey).dtype() != mx::uint8) {
         return false;
     }
-    return classify_layer(w, prefix) == StorageKind::Mxfp4;
+    const StorageKind kind = classify_layer(w, prefix);
+    return kind == StorageKind::Mxfp4 || kind == StorageKind::Nvfp4;
 }
 
 int logical_in_features(const Weights& w, const std::string& prefix) {
@@ -2045,7 +2218,7 @@ int prepare_fp8_weights(Weights& w) {
             tensor.dtype() == mx::uint8) {
             const std::string prefix = key.substr(0, key.size() - 7);
             const StorageKind kind = classify_layer(w, prefix);
-            if (kind == StorageKind::Mxfp4) {
+            if (kind == StorageKind::Mxfp4 || kind == StorageKind::Nvfp4) {
                 continue;
             }
             layers.emplace_back(prefix, kind);
@@ -2120,16 +2293,18 @@ int prepare_fp8_weights(Weights& w) {
 int prepare_fp4_weights(Weights& w) {
     w.validated_fp4_prefixes.clear();
     w.validated_fp4_scales.clear();
-    std::vector<std::string> layers;
+    w.validated_nvfp4_scale2.clear();
+    std::vector<std::pair<std::string, StorageKind>> layers;
     std::vector<Array> cq_batch;
     for (const auto& [key, tensor] : w.tensors) {
         if (key.size() > 7 && key.compare(key.size() - 7, 7, ".weight") == 0 &&
             tensor.dtype() == mx::uint8) {
             const std::string prefix = key.substr(0, key.size() - 7);
-            if (classify_layer(w, prefix) != StorageKind::Mxfp4) {
+            const StorageKind kind = classify_layer(w, prefix);
+            if (kind != StorageKind::Mxfp4 && kind != StorageKind::Nvfp4) {
                 continue;
             }
-            layers.push_back(prefix);
+            layers.emplace_back(prefix, kind);
             const std::string cq_key = prefix + ".comfy_quant";
             if (w.has(cq_key)) {
                 const auto& cq = w.get(cq_key);
@@ -2146,39 +2321,202 @@ int prepare_fp4_weights(Weights& w) {
     }
 
     std::vector<Array> eval_batch;
-    std::vector<std::pair<std::string, Array>> checks;
-    checks.reserve(layers.size());
+    std::vector<std::tuple<std::string, StorageKind, uintptr_t, Array>> scale_checks;
+    std::vector<std::pair<std::string, Array>> scale2_checks;
+    scale_checks.reserve(layers.size());
 
-    for (const auto& prefix : layers) {
+    for (const auto& [prefix, kind] : layers) {
         const std::string cq_key = prefix + ".comfy_quant";
         if (w.has(cq_key)) {
-            validate_fp4_comfy_quant_if_present(w, prefix);
+            validate_fp4_comfy_quant_if_present(w, prefix, kind);
             w.validated_fp4_prefixes.insert_or_assign(prefix, w.get(cq_key).id());
         }
         const std::string skey = prefix + ".weight_scale";
         const auto& raw_s1 = w.get(skey);
         Array s1 = raw_s1;
-        if (!s1.flags().row_contiguous || !s1.is_available()) {
-            s1 = mx::contiguous(s1);
-            eval_batch.push_back(s1);
-            w.tensors.insert_or_assign(skey, s1);
+        if (kind == StorageKind::Mxfp4) {
+            if (!s1.flags().row_contiguous || !s1.is_available()) {
+                s1 = mx::contiguous(s1);
+                eval_batch.push_back(s1);
+                w.tensors.insert_or_assign(skey, s1);
+            }
+            Array ok = mx::all(mx::not_equal(s1, Array(uint8_t(0xFFu), mx::uint8)));
+            eval_batch.push_back(ok);
+            scale_checks.emplace_back(prefix, kind, s1.id(), std::move(ok));
+        } else {
+            const auto& wt = w.get(prefix + ".weight");
+            const int n = wt.shape(0);
+            const int k_blocks = wt.shape(1) / 8;
+            const auto uit = w.unswizzled_nvfp4_scales.find(prefix);
+            const bool already_unswizzled =
+                (uit != w.unswizzled_nvfp4_scales.end() && uit->second == raw_s1.id());
+            if (!already_unswizzled) {
+                s1 = from_blocked_nvfp4_scale(raw_s1, n, k_blocks);
+                eval_batch.push_back(s1);
+                w.tensors.insert_or_assign(skey, s1);
+                w.unswizzled_nvfp4_scales.insert_or_assign(prefix, s1.id());
+            } else if (!s1.flags().row_contiguous || !s1.is_available()) {
+                s1 = mx::contiguous(s1);
+                eval_batch.push_back(s1);
+                w.tensors.insert_or_assign(skey, s1);
+                w.unswizzled_nvfp4_scales.insert_or_assign(prefix, s1.id());
+            }
+            Array ok = mx::all(mx::less_equal(s1, Array(uint8_t(0x7Eu), mx::uint8)));
+            eval_batch.push_back(ok);
+            scale_checks.emplace_back(prefix, kind, s1.id(), std::move(ok));
+
+            const std::string s2key = prefix + ".weight_scale_2";
+            const auto& raw_s2 = w.get(s2key);
+            if (raw_s2.dtype() != mx::float32 ||
+                (raw_s2.ndim() != 0 && !(raw_s2.ndim() == 1 && raw_s2.shape(0) == 1))) {
+                throw std::runtime_error("NVFP4 weight_scale_2 must be a float32 scalar for " + prefix);
+            }
+            Array s2 = raw_s2;
+            if (!s2.is_available()) {
+                eval_batch.push_back(s2);
+            }
+            scale2_checks.emplace_back(prefix, std::move(s2));
         }
-        Array ok = mx::all(mx::not_equal(s1, Array(uint8_t(0xFFu), mx::uint8)));
-        eval_batch.push_back(ok);
-        checks.emplace_back(prefix, std::move(ok));
-        w.validated_fp4_scales.insert_or_assign(prefix, s1.id());
     }
 
     if (!eval_batch.empty()) {
         mx::eval(eval_batch);
     }
-    for (const auto& [prefix, ok] : checks) {
+    for (const auto& [prefix, kind, s1_id, ok] : scale_checks) {
+        (void)s1_id;
         if (!ok.item<bool>()) {
-            w.validated_fp4_scales.erase(prefix);
-            throw std::runtime_error("MXFP4 E8M0 weight_scale must be finite and positive (not 0xFF) for " + prefix);
+            if (kind == StorageKind::Mxfp4) {
+                throw std::runtime_error("MXFP4 E8M0 weight_scale must be finite and positive (not 0xFF) for " + prefix);
+            }
+            throw std::runtime_error("NVFP4 E4M3 weight_scale must be in 0x00..0x7E (non-negative finite) for " + prefix);
         }
     }
+    std::vector<std::tuple<std::string, uintptr_t, float>> pending_s2;
+    pending_s2.reserve(scale2_checks.size());
+    for (const auto& [prefix, s2] : scale2_checks) {
+        const float val = s2.item<float>();
+        if (!std::isfinite(val) || !(val > 0.0f)) {
+            throw std::runtime_error("NVFP4 weight_scale_2 must be finite and strictly positive for " + prefix);
+        }
+        pending_s2.emplace_back(prefix, s2.id(), val);
+    }
+    for (const auto& [prefix, kind, s1_id, ok] : scale_checks) {
+        (void)kind;
+        (void)ok;
+        w.validated_fp4_scales.insert_or_assign(prefix, s1_id);
+    }
+    for (const auto& [prefix, s2_id, val] : pending_s2) {
+        w.validated_nvfp4_scale2.insert_or_assign(prefix, std::make_pair(s2_id, val));
+    }
     return static_cast<int>(layers.size());
+}
+
+Array swap_nvfp4_nibbles(const Array& packed_u8) {
+    if (packed_u8.dtype() != mx::uint8) {
+        throw std::runtime_error("swap_nvfp4_nibbles requires uint8 input");
+    }
+    const size_t total = packed_u8.size();
+    if (total == 0) {
+        return mx::zeros(packed_u8.shape(), mx::uint8);
+    }
+    if (total > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error("swap_nvfp4_nibbles element count exceeds INT32_MAX");
+    }
+    const Array xc = packed_u8.flags().row_contiguous ? packed_u8 : mx::contiguous(packed_u8);
+    if (mx::default_device() != mx::Device::gpu) {
+        mx::eval(xc);
+        const uint8_t* src = xc.data<uint8_t>();
+        std::vector<uint8_t> dst(total);
+        for (size_t i = 0; i < total; ++i) {
+            const uint8_t b = src[i];
+            dst[i] = static_cast<uint8_t>(((b & 0x0Fu) << 4) | (b >> 4));
+        }
+        return Array(dst.data(), packed_u8.shape(), mx::uint8);
+    }
+    static const auto k_swap = vf::metal_kernel(
+        "vf_swap_nvfp4_nibbles",
+        {"x", "params"},
+        {"out"},
+        swap_nvfp4_nibbles_source,
+        metal3_header,
+        true);
+    const int32_t lo = static_cast<int32_t>(total & 0xFFFFFFFFu);
+    const int32_t hi = static_cast<int32_t>((total >> 32) & 0xFFFFFFFFu);
+    const Array params({lo, hi}, mx::int32);
+    const int tg = total < 256 ? static_cast<int>(total) : 256;
+    const int grid = static_cast<int>(((total + static_cast<size_t>(tg) - 1) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    const Array flat = mx::reshape(xc, {static_cast<int>(total)});
+    const Array out_flat = k_swap(
+        {flat, params},
+        {{static_cast<int>(total)}},
+        {mx::uint8},
+        {grid, 1, 1},
+        {tg, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {})[0];
+    return mx::reshape(out_flat, packed_u8.shape());
+}
+
+Array from_blocked_nvfp4_scale(const Array& blocked_u8, int out_features, int k_blocks) {
+    if (out_features <= 0 || k_blocks <= 0) {
+        throw std::runtime_error("from_blocked_nvfp4_scale requires positive logical dimensions");
+    }
+    const int64_t n_pad64 = ((static_cast<int64_t>(out_features) + 127) / 128) * 128;
+    const int64_t k_pad64 = ((static_cast<int64_t>(k_blocks) + 3) / 4) * 4;
+    if (n_pad64 > std::numeric_limits<int>::max() || k_pad64 > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("from_blocked_nvfp4_scale padded dimensions overflow int");
+    }
+    const int n_pad = static_cast<int>(n_pad64);
+    const int k_pad = static_cast<int>(k_pad64);
+    if (blocked_u8.dtype() != mx::uint8 || blocked_u8.ndim() != 2 ||
+        blocked_u8.shape(0) != n_pad || blocked_u8.shape(1) != k_pad) {
+        throw std::runtime_error("from_blocked_nvfp4_scale expects uint8 [roundup(N,128), roundup(K/16,4)]");
+    }
+    const int n_row_blocks = n_pad / 128;
+    const int n_col_blocks = k_pad / 4;
+    const Array bc = blocked_u8.flags().row_contiguous ? blocked_u8 : mx::contiguous(blocked_u8);
+    Array unblocked = mx::reshape(
+        mx::transpose(mx::reshape(bc, {n_row_blocks, n_col_blocks, 32, 4, 4}), {0, 3, 2, 1, 4}),
+        {n_pad, k_pad});
+    if (n_pad != out_features || k_pad != k_blocks) {
+        unblocked = mx::slice(unblocked, {0, 0}, {out_features, k_blocks});
+    }
+    return mx::contiguous(unblocked);
+}
+
+int finalize_nvfp4_weights(Weights& w) {
+    std::vector<std::string> prefixes;
+    for (const auto& [key, tensor] : w.tensors) {
+        if (key.size() > 7 && key.compare(key.size() - 7, 7, ".weight") == 0 &&
+            tensor.dtype() == mx::uint8) {
+            const std::string prefix = key.substr(0, key.size() - 7);
+            if (classify_layer(w, prefix) == StorageKind::Nvfp4) {
+                prefixes.push_back(prefix);
+            }
+        }
+    }
+    int finalized = 0;
+    for (const auto& prefix : prefixes) {
+        const std::string wkey = prefix + ".weight";
+        auto it = w.tensors.find(wkey);
+        if (it == w.tensors.end()) {
+            continue;
+        }
+        const auto swit = w.swapped_nvfp4_weights.find(prefix);
+        if (swit != w.swapped_nvfp4_weights.end() && swit->second == it->second.id()) {
+            continue;
+        }
+        Array swapped = swap_nvfp4_nibbles(it->second);
+        mx::eval(swapped);
+        const uintptr_t new_id = swapped.id();
+        it->second = std::move(swapped);
+        w.swapped_nvfp4_weights.insert_or_assign(prefix, new_id);
+        ++finalized;
+    }
+    return finalized;
 }
 
 mx::Dtype infer_activation_dtype(const Array& weight) {
@@ -3193,7 +3531,7 @@ Array linear_mxfp4(const Mxfp4QuantActivation& qx, const Weights& w,
     if (kind != StorageKind::Mxfp4) {
         throw std::runtime_error("Expected MXFP4 layer at " + prefix);
     }
-    ensure_fp4_comfy_quant_valid(w, prefix);
+    ensure_fp4_comfy_quant_valid(w, prefix, StorageKind::Mxfp4);
     const auto& w_u8 = w.get(prefix + ".weight");
     const int n = w_u8.shape(0);
     const int k_bytes = w_u8.shape(1);
@@ -3323,6 +3661,9 @@ Array linear_auto_shared(const Array& x, const RotatedQuantActivation* shared_qx
         }
         const auto qx = quantize_mxfp4_block32(x);
         return linear_mxfp4(qx, w, prefix, x.dtype(), loras);
+    }
+    if (kind == StorageKind::Nvfp4) {
+        return linear_nvfp4_high_prec(x, w, prefix, loras);
     }
     Array dense = w.linear(x, prefix);
     if (w.has(prefix + ".bias")) {

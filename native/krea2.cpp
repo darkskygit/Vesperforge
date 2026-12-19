@@ -230,6 +230,7 @@ std::string canonicalize_dit_key(std::string_view raw_key) {
              std::string_view(".bias"),
              std::string_view(".weight_scale"),
              std::string_view(".weight_scale_inv"),
+             std::string_view(".weight_scale_2"),
              std::string_view(".comfy_quant"),
          }) {
         if (ends_with(k, suffix)) {
@@ -264,8 +265,13 @@ std::vector<std::filesystem::path> collect_safetensors(const std::filesystem::pa
     return files;
 }
 
-std::unordered_map<std::string, Array> load_raw_safetensors(const std::filesystem::path& path) {
-    std::unordered_map<std::string, Array> out;
+struct RawSafetensors {
+    std::unordered_map<std::string, Array> tensors;
+    std::vector<std::string> quantization_metadata;
+};
+
+RawSafetensors load_raw_safetensors(const std::filesystem::path& path) {
+    RawSafetensors out;
     for (const auto& shard : collect_safetensors(path)) {
         // Uncached reads keep the weights out of the file cache, and the pinned
         // descriptor keeps streamed blocks on the same file.
@@ -282,12 +288,398 @@ std::unordered_map<std::string, Array> load_raw_safetensors(const std::filesyste
         }
         ::close(fd);
         auto [tensors, metadata] = mx::load_safetensors(reader, mx::Device::cpu);
-        (void)metadata;
         for (auto& [k, v] : tensors) {
-            out.emplace(k, std::move(v));
+            out.tensors.emplace(k, std::move(v));
+        }
+        if (auto it = metadata.find("_quantization_metadata");
+            it != metadata.end() && !it->second.empty()) {
+            out.quantization_metadata.push_back(std::move(it->second));
         }
     }
     return out;
+}
+
+void skip_json_ws(std::string_view sv, size_t& pos) {
+    while (pos < sv.size() &&
+           (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == '\r' || sv[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+bool parse_json_str(std::string_view sv, size_t& pos, std::string& out) {
+    skip_json_ws(sv, pos);
+    if (pos >= sv.size() || sv[pos] != '"') {
+        return false;
+    }
+    ++pos;
+    out.clear();
+    while (pos < sv.size()) {
+        const char c = sv[pos++];
+        if (c == '"') {
+            return true;
+        }
+        if (c == '\\') {
+            if (pos >= sv.size()) {
+                return false;
+            }
+            const char esc = sv[pos++];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: return false;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool parse_json_bool_val(std::string_view sv, size_t& pos, bool& out) {
+    skip_json_ws(sv, pos);
+    if (sv.substr(pos, 4) == "true") {
+        pos += 4;
+        out = true;
+        return true;
+    }
+    if (sv.substr(pos, 5) == "false") {
+        pos += 5;
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_json_int_val(std::string_view sv, size_t& pos, int& out) {
+    skip_json_ws(sv, pos);
+    if (pos >= sv.size()) {
+        return false;
+    }
+    bool neg = false;
+    if (sv[pos] == '-') {
+        neg = true;
+        ++pos;
+    }
+    if (pos >= sv.size() || sv[pos] < '0' || sv[pos] > '9') {
+        return false;
+    }
+    int64_t val = 0;
+    while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
+        val = val * 10 + (sv[pos] - '0');
+        if (val > 1000000) {
+            return false;
+        }
+        ++pos;
+    }
+    out = static_cast<int>(neg ? -val : val);
+    return true;
+}
+
+bool skip_json_value(std::string_view sv, size_t& pos, int depth = 0) {
+    if (depth > 32) {
+        return false;
+    }
+    skip_json_ws(sv, pos);
+    if (pos >= sv.size()) {
+        return false;
+    }
+    const char c = sv[pos];
+    if (c == '"') {
+        std::string dummy;
+        return parse_json_str(sv, pos, dummy);
+    }
+    if (c == '{') {
+        ++pos;
+        skip_json_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == '}') {
+            ++pos;
+            return true;
+        }
+        while (pos < sv.size()) {
+            std::string k;
+            if (!parse_json_str(sv, pos, k)) return false;
+            skip_json_ws(sv, pos);
+            if (pos >= sv.size() || sv[pos] != ':') return false;
+            ++pos;
+            if (!skip_json_value(sv, pos, depth + 1)) return false;
+            skip_json_ws(sv, pos);
+            if (pos < sv.size() && sv[pos] == ',') {
+                ++pos;
+                continue;
+            }
+            if (pos < sv.size() && sv[pos] == '}') {
+                ++pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (c == '[') {
+        ++pos;
+        skip_json_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == ']') {
+            ++pos;
+            return true;
+        }
+        while (pos < sv.size()) {
+            if (!skip_json_value(sv, pos, depth + 1)) return false;
+            skip_json_ws(sv, pos);
+            if (pos < sv.size() && sv[pos] == ',') {
+                ++pos;
+                continue;
+            }
+            if (pos < sv.size() && sv[pos] == ']') {
+                ++pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (sv.substr(pos, 4) == "true") {
+        pos += 4;
+        return true;
+    }
+    if (sv.substr(pos, 5) == "false") {
+        pos += 5;
+        return true;
+    }
+    if (sv.substr(pos, 4) == "null") {
+        pos += 4;
+        return true;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        if (sv[pos] == '-') ++pos;
+        if (pos >= sv.size() || sv[pos] < '0' || sv[pos] > '9') return false;
+        while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') ++pos;
+        if (pos < sv.size() && sv[pos] == '.') {
+            ++pos;
+            if (pos >= sv.size() || sv[pos] < '0' || sv[pos] > '9') return false;
+            while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') ++pos;
+        }
+        if (pos < sv.size() && (sv[pos] == 'e' || sv[pos] == 'E')) {
+            ++pos;
+            if (pos < sv.size() && (sv[pos] == '+' || sv[pos] == '-')) ++pos;
+            if (pos >= sv.size() || sv[pos] < '0' || sv[pos] > '9') return false;
+            while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') ++pos;
+        }
+        return true;
+    }
+    return false;
+}
+
+void validate_quantization_metadata(std::string_view sv, const Weights& dit) {
+    if (sv.empty()) {
+        return;
+    }
+    size_t pos = 0;
+    skip_json_ws(sv, pos);
+    if (pos >= sv.size() || sv[pos] != '{') {
+        throw std::runtime_error("Malformed safetensors _quantization_metadata JSON");
+    }
+    ++pos;
+    skip_json_ws(sv, pos);
+
+    bool first_top = true;
+    while (pos < sv.size()) {
+        skip_json_ws(sv, pos);
+        if (pos < sv.size() && sv[pos] == '}') {
+            ++pos;
+            break;
+        }
+        if (!first_top) {
+            if (pos >= sv.size() || sv[pos] != ',') {
+                throw std::runtime_error("Malformed safetensors _quantization_metadata JSON");
+            }
+            ++pos;
+        }
+        first_top = false;
+
+        std::string top_key;
+        if (!parse_json_str(sv, pos, top_key)) {
+            throw std::runtime_error("Malformed safetensors _quantization_metadata key");
+        }
+        skip_json_ws(sv, pos);
+        if (pos >= sv.size() || sv[pos] != ':') {
+            throw std::runtime_error("Malformed safetensors _quantization_metadata colon");
+        }
+        ++pos;
+
+        if (top_key != "layers") {
+            if (!skip_json_value(sv, pos)) {
+                throw std::runtime_error("Malformed safetensors _quantization_metadata value for " + top_key);
+            }
+            continue;
+        }
+
+        skip_json_ws(sv, pos);
+        if (pos >= sv.size() || sv[pos] != '{') {
+            throw std::runtime_error("Expected object for _quantization_metadata.layers");
+        }
+        ++pos;
+        bool first_layer = true;
+        while (pos < sv.size()) {
+            skip_json_ws(sv, pos);
+            if (pos < sv.size() && sv[pos] == '}') {
+                ++pos;
+                break;
+            }
+            if (!first_layer) {
+                if (pos >= sv.size() || sv[pos] != ',') {
+                    throw std::runtime_error("Malformed _quantization_metadata.layers entry");
+                }
+                ++pos;
+            }
+            first_layer = false;
+
+            std::string layer_name;
+            if (!parse_json_str(sv, pos, layer_name)) {
+                throw std::runtime_error("Malformed _quantization_metadata.layers key");
+            }
+            skip_json_ws(sv, pos);
+            if (pos >= sv.size() || sv[pos] != ':') {
+                throw std::runtime_error("Malformed _quantization_metadata.layers colon for " + layer_name);
+            }
+            ++pos;
+            skip_json_ws(sv, pos);
+            if (pos >= sv.size() || sv[pos] != '{') {
+                throw std::runtime_error("Expected object for _quantization_metadata layer " + layer_name);
+            }
+            ++pos;
+
+            bool seen_format = false;
+            bool seen_gs = false;
+            bool seen_full_prec = false;
+            bool seen_convrot = false;
+            bool seen_convrot_gs = false;
+            bool seen_per_row = false;
+            std::string fmt;
+            int gs = 0;
+            bool full_prec_val = false;
+            bool convrot_val = false;
+            int convrot_gs = 0;
+            bool per_row_val = false;
+            bool first_field = true;
+            while (pos < sv.size()) {
+                skip_json_ws(sv, pos);
+                if (pos < sv.size() && sv[pos] == '}') {
+                    ++pos;
+                    break;
+                }
+                if (!first_field) {
+                    if (pos >= sv.size() || sv[pos] != ',') {
+                        throw std::runtime_error("Malformed _quantization_metadata spec for " + layer_name);
+                    }
+                    ++pos;
+                }
+                first_field = false;
+
+                std::string fkey;
+                if (!parse_json_str(sv, pos, fkey)) {
+                    throw std::runtime_error("Malformed _quantization_metadata field key for " + layer_name);
+                }
+                skip_json_ws(sv, pos);
+                if (pos >= sv.size() || sv[pos] != ':') {
+                    throw std::runtime_error("Malformed _quantization_metadata field colon for " + layer_name);
+                }
+                ++pos;
+
+                if (fkey == "format") {
+                    if (seen_format || !parse_json_str(sv, pos, fmt)) {
+                        throw std::runtime_error("Invalid _quantization_metadata format for " + layer_name);
+                    }
+                    seen_format = true;
+                } else if (fkey == "group_size") {
+                    if (seen_gs || !parse_json_int_val(sv, pos, gs)) {
+                        throw std::runtime_error("Invalid _quantization_metadata group_size for " + layer_name);
+                    }
+                    seen_gs = true;
+                } else if (fkey == "full_precision_matrix_mult") {
+                    if (seen_full_prec || !parse_json_bool_val(sv, pos, full_prec_val)) {
+                        throw std::runtime_error("Invalid _quantization_metadata full_precision_matrix_mult for " + layer_name);
+                    }
+                    seen_full_prec = true;
+                } else if (fkey == "convrot") {
+                    if (seen_convrot || !parse_json_bool_val(sv, pos, convrot_val)) {
+                        throw std::runtime_error("Invalid _quantization_metadata convrot for " + layer_name);
+                    }
+                    seen_convrot = true;
+                } else if (fkey == "per_row") {
+                    if (seen_per_row || !parse_json_bool_val(sv, pos, per_row_val)) {
+                        throw std::runtime_error("Invalid _quantization_metadata per_row for " + layer_name);
+                    }
+                    seen_per_row = true;
+                } else if (fkey == "convrot_groupsize") {
+                    if (seen_convrot_gs || !parse_json_int_val(sv, pos, convrot_gs)) {
+                        throw std::runtime_error("Invalid _quantization_metadata convrot_groupsize for " + layer_name);
+                    }
+                    seen_convrot_gs = true;
+                } else {
+                    throw std::runtime_error("Unsupported _quantization_metadata key '" + fkey + "' for " + layer_name);
+                }
+            }
+
+            if (!seen_format) {
+                throw std::runtime_error("Missing format in _quantization_metadata for " + layer_name);
+            }
+            (void)full_prec_val;
+            std::string_view stripped = strip_known_prefix(layer_name);
+            if (ends_with(stripped, ".weight_packed")) {
+                stripped.remove_suffix(14);
+            } else if (ends_with(stripped, ".weight")) {
+                stripped.remove_suffix(7);
+            }
+            const std::string canon = canonicalize_linear_prefix(stripped);
+            if (canon.empty() || !dit.has(canon + ".weight")) {
+                throw std::runtime_error("Unknown layer '" + layer_name + "' in _quantization_metadata");
+            }
+            if (fmt == "nvfp4") {
+                if ((seen_gs && gs != 16) || seen_convrot || seen_convrot_gs || seen_per_row) {
+                    throw std::runtime_error("Unsupported NVFP4 _quantization_metadata spec for " + layer_name);
+                }
+                if (vf::image_proj::classify_layer(dit, canon) != vf::image_proj::StorageKind::Nvfp4) {
+                    throw std::runtime_error("Layer " + layer_name + " metadata specifies nvfp4 but tensors do not match");
+                }
+            } else if (fmt == "mxfp4") {
+                if ((seen_gs && gs != 32) || seen_full_prec || seen_convrot || seen_convrot_gs || seen_per_row) {
+                    throw std::runtime_error("Unsupported MXFP4 _quantization_metadata spec for " + layer_name);
+                }
+                if (vf::image_proj::classify_layer(dit, canon) != vf::image_proj::StorageKind::Mxfp4) {
+                    throw std::runtime_error("Layer " + layer_name + " metadata specifies mxfp4 but tensors do not match");
+                }
+            } else if (fmt == "float8_e4m3fn" || fmt == "fp8_e4m3fn" ||
+                       fmt == "float8_e4m3fn_rowwise" || fmt == "float8_e4m3fn_blockwise") {
+                if (seen_full_prec || seen_convrot_gs || (seen_convrot && convrot_val) || (seen_gs && gs != 128)) {
+                    throw std::runtime_error("Unsupported FP8 _quantization_metadata spec for " + layer_name);
+                }
+                if (!vf::image_proj::is_fp8_layer(dit, canon)) {
+                    throw std::runtime_error("Layer " + layer_name + " metadata specifies fp8 but tensors do not match");
+                }
+            } else if (fmt == "int8_tensorwise") {
+                if (seen_full_prec || seen_gs || !seen_convrot || !convrot_val ||
+                    (seen_convrot_gs && convrot_gs != 256) || (seen_per_row && !per_row_val)) {
+                    throw std::runtime_error("Unsupported int8_tensorwise _quantization_metadata spec for " + layer_name);
+                }
+                if (!vf::image_proj::is_int8_convrot_layer(dit, canon)) {
+                    throw std::runtime_error("Layer " + layer_name + " metadata specifies int8_tensorwise but tensors do not match");
+                }
+            } else {
+                throw std::runtime_error("Unsupported _quantization_metadata format '" + fmt + "' for " + layer_name);
+            }
+        }
+    }
+
+    skip_json_ws(sv, pos);
+    if (pos != sv.size()) {
+        throw std::runtime_error("Trailing content in safetensors _quantization_metadata JSON");
+    }
 }
 
 std::string read_text_file(const std::filesystem::path& p) {
@@ -850,8 +1242,31 @@ Weights materialize_streamed_block(const Weights& w, const DitLayerStream& strea
             lw.validated_fp4_scales.emplace(key, entry);
         }
     }
+    for (const auto& [key, id] : w.unswizzled_nvfp4_scales) {
+        if (starts_with(key, prefix)) {
+            lw.unswizzled_nvfp4_scales.emplace(key, id);
+        }
+    }
+    for (const auto& [key, entry] : w.validated_nvfp4_scale2) {
+        if (starts_with(key, prefix)) {
+            lw.validated_nvfp4_scale2.emplace(key, entry);
+        }
+    }
+    for (const auto& [key, id] : w.swapped_nvfp4_weights) {
+        if (starts_with(key, prefix)) {
+            lw.swapped_nvfp4_weights.emplace(key, id);
+        }
+    }
     for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
-        lw.tensors.emplace(key, fresh_load(source));
+        Array loaded = fresh_load(source);
+        if (ends_with(key, ".weight")) {
+            const std::string stem = key.substr(0, key.size() - 7);
+            if (lw.has(stem + ".weight_scale_2")) {
+                loaded = vf::image_proj::swap_nvfp4_nibbles(loaded);
+                lw.swapped_nvfp4_weights.insert_or_assign(stem, loaded.id());
+            }
+        }
+        lw.tensors.emplace(key, std::move(loaded));
     }
     return lw;
 }
@@ -1405,6 +1820,9 @@ void normalize_krea2_tensors(const std::unordered_map<std::string, Array>& raw_t
     dit_out.validated_fp8_scales.clear();
     dit_out.validated_fp4_prefixes.clear();
     dit_out.validated_fp4_scales.clear();
+    dit_out.unswizzled_nvfp4_scales.clear();
+    dit_out.validated_nvfp4_scale2.clear();
+    dit_out.swapped_nvfp4_weights.clear();
     for (const auto& [raw_key, tensor] : raw_tensors) {
         std::string mapped = canonicalize_dit_key(raw_key);
         if (mapped.empty()) {
@@ -1412,7 +1830,7 @@ void normalize_krea2_tensors(const std::unordered_map<std::string, Array>& raw_t
         }
         Array val = tensor;
         if (!ends_with(mapped, ".comfy_quant") && !ends_with(mapped, ".weight_scale") &&
-            !ends_with(mapped, ".weight_scale_inv")) {
+            !ends_with(mapped, ".weight_scale_inv") && !ends_with(mapped, ".weight_scale_2")) {
             val = ingest_tensor(std::move(val));
         }
         if (!dit_out.tensors.emplace(std::move(mapped), std::move(val)).second) {
@@ -1427,7 +1845,10 @@ void normalize_krea2_tensors(const std::unordered_map<std::string, Array>& raw_t
 Weights load_krea2_dit_weights(const std::filesystem::path& path, DitConfig& cfg) {
     const auto raw = load_raw_safetensors(path);
     Weights dit;
-    normalize_krea2_tensors(raw, dit, &cfg);
+    normalize_krea2_tensors(raw.tensors, dit, &cfg);
+    for (const auto& qmeta : raw.quantization_metadata) {
+        validate_quantization_metadata(qmeta, dit);
+    }
     validate_dit_config_json(path, cfg);
     return dit;
 }
@@ -1836,6 +2257,9 @@ void unload_text_fusion(Weights& w, LoraBypassMap* loras) {
     std::erase_if(w.validated_fp8_scales, [&](const auto& entry) { return is_text_fusion(entry.first); });
     std::erase_if(w.validated_fp4_prefixes, [&](const auto& entry) { return is_text_fusion(entry.first); });
     std::erase_if(w.validated_fp4_scales, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.unswizzled_nvfp4_scales, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.validated_nvfp4_scale2, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.swapped_nvfp4_weights, [&](const auto& entry) { return is_text_fusion(entry.first); });
     if (loras) {
         std::erase_if(*loras, [&](const auto& entry) { return is_text_fusion(entry.first); });
     }
@@ -1853,6 +2277,9 @@ void unload_timestep_mlp(Weights& w, LoraBypassMap* loras) {
     std::erase_if(w.validated_fp8_scales, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     std::erase_if(w.validated_fp4_prefixes, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     std::erase_if(w.validated_fp4_scales, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.unswizzled_nvfp4_scales, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.validated_nvfp4_scale2, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.swapped_nvfp4_weights, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     if (loras) {
         std::erase_if(*loras, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     }
@@ -2403,6 +2830,7 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
                 if (resident < run->dcfg.num_layers) {
                     run->dit_stream.emplace(split_streamed_layers(*run->dit_weights, run->dcfg, resident));
                 }
+                vf::image_proj::finalize_nvfp4_weights(*run->dit_weights);
                 run->transformer.check();
                 for (const auto& [lora, scale] : run->loras) {
                     lora.check();

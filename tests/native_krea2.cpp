@@ -1982,9 +1982,11 @@ void test_krea2_fused_qk_norm_rope_0_ulp() {
     }
 }
 
-void write_safetensors_with_f8_e4m3(const std::filesystem::path& path,
-                                    const std::unordered_map<std::string, Array>& tensors,
-                                    const std::set<std::string>& f8_keys) {
+void write_safetensors_with_f8_e4m3(
+    const std::filesystem::path& path,
+    const std::unordered_map<std::string, Array>& tensors,
+    const std::set<std::string>& f8_keys,
+    const std::unordered_map<std::string, std::string>& metadata = {}) {
     struct Entry {
         std::string key;
         std::string dtype;
@@ -2021,10 +2023,32 @@ void write_safetensors_with_f8_e4m3(const std::filesystem::path& path,
     std::sort(entries.begin(), entries.end(),
               [](const Entry& a, const Entry& b) { return a.key < b.key; });
 
+    auto json_escape = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (char c : s) {
+            if (c == '"' || c == '\\') out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    };
     std::string header = "{";
+    bool need_comma = false;
+    if (!metadata.empty()) {
+        header += "\"__metadata__\":{";
+        bool first_m = true;
+        for (const auto& [mk, mv] : metadata) {
+            if (!first_m) header += ",";
+            first_m = false;
+            header += "\"" + json_escape(mk) + "\":\"" + json_escape(mv) + "\"";
+        }
+        header += "}";
+        need_comma = true;
+    }
     size_t offset = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
-        if (i > 0) header += ",";
+        if (need_comma || i > 0) header += ",";
+        need_comma = false;
         const auto& e = entries[i];
         header += "\"" + e.key + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
         for (size_t d = 0; d < e.shape.size(); ++d) {
@@ -2369,6 +2393,241 @@ void test_krea2_real_mxfp4_safetensors_e2e_and_lora_bypass() {
     std::filesystem::remove_all(dir);
 }
 
+void test_krea2_real_nvfp4_safetensors_e2e_stream_and_lora_bypass() {
+    auto encode_nvfp4_comfy = [](const Array& w_bf16, float s2,
+                                 Array& w_hi_out, Array& ws_blk_out, Array& w_deq_out) {
+        const Array wf_arr = mx::contiguous(mx::astype(w_bf16, mx::float32));
+        mx::eval(wf_arr);
+        const int n = wf_arr.shape(0);
+        const int k = wf_arr.shape(1);
+        const int k_blocks = k / 16;
+        const int n_pad = ((n + 127) / 128) * 128;
+        const int k_pad = ((k_blocks + 3) / 4) * 4;
+        const int n_cb = k_pad / 4;
+        const float* wf = wf_arr.data<float>();
+
+        std::vector<uint8_t> packed(static_cast<size_t>(n) * static_cast<size_t>(k / 2), 0u);
+        std::vector<uint8_t> blocked(static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad), 0u);
+        std::vector<float> ref(static_cast<size_t>(n) * static_cast<size_t>(k), 0.0f);
+
+        for (int r = 0; r < n; ++r) {
+            const int rb = r / 128;
+            const int g4 = (r % 128) / 32;
+            const int lane32 = r % 32;
+            for (int kb = 0; kb < k_blocks; ++kb) {
+                float amax = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    amax = std::fmax(amax, std::fabs(wf[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j)]));
+                }
+                uint8_t sb = 0u;
+                float s_f32 = 0.0f;
+                if (amax > 0.0f) {
+                    const float target = std::fmin(amax / (6.0f * s2), 448.0f);
+                    sb = vf::metal41::encode_fp8_e4m3fn(target);
+                    if (sb == 0u) sb = 1u;
+                    if (sb > 0x7Eu) sb = 0x7Eu;
+                    s_f32 = vf::metal41::decode_fp8_e4m3fn(sb);
+                }
+                const int cb = kb / 4;
+                const int k4 = kb % 4;
+                const size_t dst = (((static_cast<size_t>(rb) * static_cast<size_t>(n_cb) + static_cast<size_t>(cb)) * 32u +
+                                     static_cast<size_t>(lane32)) * 4u + static_cast<size_t>(g4)) * 4u + static_cast<size_t>(k4);
+                blocked[dst] = sb;
+                const float inv = (s_f32 > 0.0f) ? (1.0f / (s_f32 * s2)) : 0.0f;
+                for (int j = 0; j < 16; j += 2) {
+                    const size_t i0 = static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kb * 16 + j);
+                    const uint8_t n0 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0] * inv) : 0u;
+                    const uint8_t n1 = (s_f32 > 0.0f) ? vf::metal41::encode_fp4_e2m1fn(wf[i0 + 1] * inv) : 0u;
+                    packed[static_cast<size_t>(r) * static_cast<size_t>(k / 2) + static_cast<size_t>(kb * 8 + j / 2)] =
+                        static_cast<uint8_t>(((n0 & 0x0Fu) << 4) | (n1 & 0x0Fu));
+                    ref[i0] = vf::metal41::decode_fp4_e2m1fn(n0) * s_f32 * s2;
+                    ref[i0 + 1] = vf::metal41::decode_fp4_e2m1fn(n1) * s_f32 * s2;
+                }
+            }
+        }
+        w_hi_out = Array(packed.data(), {n, k / 2}, mx::uint8);
+        ws_blk_out = Array(blocked.data(), {n_pad, k_pad}, mx::uint8);
+        w_deq_out = mx::astype(Array(ref.data(), {n, k}, mx::float32), mx::bfloat16);
+    };
+
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 2;
+    auto dense_map = build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 10100);
+    auto nvfp4_map = dense_map;
+    std::set<std::string> f8_keys;
+
+    const std::vector<std::string> targets = {
+        "blocks.0.attn.wq", "blocks.0.attn.wk", "blocks.0.attn.wv", "blocks.0.attn.gate", "blocks.0.attn.wo",
+        "blocks.0.mlp.gate", "blocks.0.mlp.up", "blocks.0.mlp.down",
+        "blocks.1.attn.wq", "blocks.1.attn.gate", "blocks.1.mlp.gate", "blocks.1.mlp.down",
+    };
+    std::string layers_json = "{";
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+        const auto& t = targets[idx];
+        const std::string full_prefix = "model.diffusion_model." + t;
+        const std::string wkey = full_prefix + ".weight";
+        const std::string skey = full_prefix + ".weight_scale";
+        const std::string s2key = full_prefix + ".weight_scale_2";
+        Array w_hi(0), ws_blk(0), w_deq(0.0f);
+        const float s2 = 0.005f;
+        encode_nvfp4_comfy(dense_map.at(wkey), s2, w_hi, ws_blk, w_deq);
+        nvfp4_map.insert_or_assign(wkey, w_hi);
+        nvfp4_map.insert_or_assign(skey, ws_blk);
+        nvfp4_map.insert_or_assign(s2key, Array(s2, mx::float32));
+        f8_keys.insert(skey);
+        dense_map.insert_or_assign(wkey, w_deq);
+        if (idx > 0) layers_json += ",";
+        layers_json += "\"" + t + "\":{\"format\":\"nvfp4\",\"full_precision_matrix_mult\":true}";
+    }
+    layers_json += "}";
+    const std::unordered_map<std::string, std::string> meta = {
+        {"_quantization_metadata", "{\"format_version\":\"1.0\",\"layers\":" + layers_json + "}"},
+    };
+
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_nvfp4_e2e_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto nvfp4_path = dir / "krea2_turbo_nvfp4.safetensors";
+    write_safetensors_with_f8_e4m3(nvfp4_path, nvfp4_map, f8_keys, meta);
+
+    DitConfig loaded_cfg{};
+    Weights w_nvfp4 = load_krea2_dit_weights(nvfp4_path, loaded_cfg);
+    Weights w_dense;
+    DitConfig dense_cfg{};
+    normalize_krea2_tensors(dense_map, w_dense, &dense_cfg);
+
+    check(loaded_cfg.hidden_size == dense_cfg.hidden_size &&
+              vf::image_proj::classify_layer(w_nvfp4, "blocks.0.attn.wq") == vf::image_proj::StorageKind::Nvfp4 &&
+              vf::image_proj::classify_layer(w_nvfp4, "blocks.1.mlp.down") == vf::image_proj::StorageKind::Nvfp4,
+          "krea2_nvfp4_safetensors_loads_metadata_and_infers_logical_hidden_size");
+
+    // Verify lazy loading was preserved so split_streamed_layers can stream block 1.
+    Weights w_stream = load_krea2_dit_weights(nvfp4_path, loaded_cfg);
+    const DitLayerStream stream = split_streamed_layers(w_stream, loaded_cfg, 1);
+    check(stream.resident_layers == 1 && !stream.sources[1].empty(),
+          "krea2_nvfp4_preserves_lazy_load_for_streamed_blocks");
+
+    uint32_t seed = 10200;
+    const Array txt = synth_typed({5, loaded_cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, loaded_cfg);
+
+    const Array out_nvfp4_unfin = dit_forward_step(w_nvfp4, lat, txt, rope, 0.5f, loaded_cfg);
+    vf::image_proj::finalize_nvfp4_weights(w_nvfp4);
+    const Array out_nvfp4 = dit_forward_step(w_nvfp4, lat, txt, rope, 0.5f, loaded_cfg);
+    const auto tm_stream = compute_timestep_mod(w_stream, 0.5f, loaded_cfg);
+    vf::image_proj::finalize_nvfp4_weights(w_stream);
+    const Array out_stream = dit_forward_with_mod(w_stream, lat, txt, rope, tm_stream, loaded_cfg, nullptr, &stream);
+    const Array out_dense = dit_forward_step(w_dense, lat, txt, rope, 0.5f, dense_cfg);
+
+    const float diff = max_abs_diff_f32(out_nvfp4, out_dense);
+    const float ref_mag = mx::max(mx::abs(mx::astype(out_dense, mx::float32))).item<float>();
+    check(bit_equal_f32(out_nvfp4_unfin, out_nvfp4) &&
+              bit_equal_f32(out_nvfp4, out_stream) &&
+              diff <= std::max(0.125f, 2.0e-2f * ref_mag),
+          "krea2_nvfp4_dit_forward_resident_and_streamed_match_dequantized_dense");
+
+    // LoRA targeting an NVFP4 layer must validate against logical K and route through LoraBypassMap.
+    const Array wq_before = mx::copy(w_nvfp4.get("blocks.0.attn.wq.weight"));
+    mx::eval(wq_before);
+    std::unordered_map<std::string, Array> lora_map;
+    lora_map.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight",
+                     synth_typed({4, loaded_cfg.hidden_size}, seed, mx::bfloat16, 0.15f));
+    lora_map.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight",
+                     synth_typed({loaded_cfg.hidden_size, 4}, seed, mx::bfloat16, 0.15f));
+    LoraBypassMap fp4_bypasses;
+    apply_lora_tensors(w_nvfp4, lora_map, 1.0f, &fp4_bypasses);
+    apply_lora_tensors(w_dense, lora_map, 1.0f, nullptr);
+
+    const bool wq_unchanged = mx::array_equal(wq_before, w_nvfp4.get("blocks.0.attn.wq.weight")).item<bool>();
+    const Array out_nvfp4_lora = dit_forward_step(w_nvfp4, lat, txt, rope, 0.5f, loaded_cfg, &fp4_bypasses);
+    const Array out_dense_lora = dit_forward_step(w_dense, lat, txt, rope, 0.5f, dense_cfg);
+    const float lora_diff = max_abs_diff_f32(out_nvfp4_lora, out_dense_lora);
+    const float lora_ref_mag = mx::max(mx::abs(mx::astype(out_dense_lora, mx::float32))).item<float>();
+    const float lora_effect = max_abs_diff_f32(out_nvfp4_lora, out_nvfp4);
+    check(wq_unchanged && fp4_bypasses.contains("blocks.0.attn.wq") &&
+              lora_effect > 0.5f && lora_diff <= std::max(0.125f, 2.0e-2f * lora_ref_mag),
+          "krea2_nvfp4_lora_routes_through_bypass_without_mutating_packed_u8_weight");
+
+    // Fail-closed rejection of invalid _quantization_metadata format, 0x7F/0xFF scales, and bad s2.
+    auto rejects_load = [&](const std::filesystem::path& p) {
+        try {
+            DitConfig bad_cfg{};
+            (void)load_krea2_dit_weights(p, bad_cfg);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    const auto bad_meta_path = dir / "krea2_bad_meta.safetensors";
+    write_safetensors_with_f8_e4m3(
+        bad_meta_path, nvfp4_map, f8_keys,
+        {{"_quantization_metadata", R"({"layers":{"blocks.0.attn.wq":{"format":"mxfp8"}}})"}});
+
+    const auto bad_convrot_meta_path = dir / "krea2_bad_convrot_meta.safetensors";
+    write_safetensors_with_f8_e4m3(
+        bad_convrot_meta_path, nvfp4_map, f8_keys,
+        {{"_quantization_metadata", R"({"layers":{"blocks.0.attn.wq":{"format":"nvfp4","convrot":true}}})"}});
+
+    const auto bad_unknown_layer_path = dir / "krea2_bad_unknown_layer.safetensors";
+    write_safetensors_with_f8_e4m3(
+        bad_unknown_layer_path, nvfp4_map, f8_keys,
+        {{"_quantization_metadata", R"({"layers":{"blocks.99.attn.wq":{"format":"nvfp4"}}})"}});
+
+    const auto ok_fp_false_path = dir / "krea2_ok_fp_false.safetensors";
+    write_safetensors_with_f8_e4m3(
+        ok_fp_false_path, nvfp4_map, f8_keys,
+        {{"_quantization_metadata", R"({"layers":{"blocks.0.attn.wq.weight":{"format":"nvfp4","full_precision_matrix_mult":false}}})"}});
+
+    // Multi-shard checkpoint: shard 1 has invalid _quantization_metadata and must not be dropped.
+    const auto shard_dir = dir / "sharded_bad_meta";
+    std::filesystem::create_directories(shard_dir);
+    std::unordered_map<std::string, Array> shard0_map;
+    std::unordered_map<std::string, Array> shard1_map;
+    std::set<std::string> shard0_f8;
+    std::set<std::string> shard1_f8;
+    for (const auto& [k, v] : nvfp4_map) {
+        if (k.find("blocks.1.") != std::string::npos) {
+            shard1_map.emplace(k, v);
+            if (f8_keys.contains(k)) shard1_f8.insert(k);
+        } else {
+            shard0_map.emplace(k, v);
+            if (f8_keys.contains(k)) shard0_f8.insert(k);
+        }
+    }
+    write_safetensors_with_f8_e4m3(
+        shard_dir / "model-00001-of-00002.safetensors", shard0_map, shard0_f8,
+        {{"_quantization_metadata", R"({"layers":{"blocks.0.attn.wq":{"format":"nvfp4","full_precision_matrix_mult":true}}})"}});
+    write_safetensors_with_f8_e4m3(
+        shard_dir / "model-00002-of-00002.safetensors", shard1_map, shard1_f8,
+        {{"_quantization_metadata", R"({"layers":{"blocks.1.attn.wq":{"format":"nvfp4","convrot":true}}})"}});
+
+    auto bad_s_map = nvfp4_map;
+    bad_s_map.insert_or_assign("model.diffusion_model.blocks.0.attn.wq.weight_scale",
+                               mx::full(nvfp4_map.at("model.diffusion_model.blocks.0.attn.wq.weight_scale").shape(),
+                                        uint8_t(0x7Fu), mx::uint8));
+    const auto bad_s_path = dir / "krea2_bad_scale.safetensors";
+    write_safetensors_with_f8_e4m3(bad_s_path, bad_s_map, f8_keys, meta);
+
+    auto bad_s2_map = nvfp4_map;
+    bad_s2_map.insert_or_assign("model.diffusion_model.blocks.0.attn.wq.weight_scale_2",
+                                Array(-0.5f, mx::float32));
+    const auto bad_s2_path = dir / "krea2_bad_s2.safetensors";
+    write_safetensors_with_f8_e4m3(bad_s2_path, bad_s2_map, f8_keys, meta);
+
+    check(rejects_load(bad_meta_path) &&
+              rejects_load(bad_convrot_meta_path) &&
+              rejects_load(bad_unknown_layer_path) &&
+              rejects_load(shard_dir) &&
+              !rejects_load(ok_fp_false_path) &&
+              rejects_load(bad_s_path) &&
+              rejects_load(bad_s2_path),
+          "krea2_nvfp4_rejects_bad_quant_metadata_shard1_convrot_nan_scale_and_negative_s2");
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -2391,6 +2650,7 @@ int main() {
     test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass();
     test_krea2_resident_budget_and_headroom();
     test_krea2_real_mxfp4_safetensors_e2e_and_lora_bypass();
+    test_krea2_real_nvfp4_safetensors_e2e_stream_and_lora_bypass();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

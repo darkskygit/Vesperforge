@@ -309,12 +309,20 @@ struct Weights {
     // Cached FP8 StorageKind per prefix, keyed to the normalized scale array id so
     // prepare_fp8_weights keeps classify_layer idempotent while failing closed on tamper.
     std::unordered_map<std::string, std::pair<uintptr_t, int>> validated_fp8_scales;
-    // Prefixes whose MXFP4 .comfy_quant metadata was validated by prepare_fp4_weights,
+    // Prefixes whose FP4 .comfy_quant metadata was validated by prepare_fp4_weights,
     // keyed to the validated .comfy_quant array id.
     std::unordered_map<std::string, uintptr_t> validated_fp4_prefixes;
-    // Cached MXFP4 scale validation per prefix, keyed to the validated weight_scale
+    // Cached FP4 scale validation per prefix, keyed to the validated weight_scale
     // array id so hot paths avoid synchronous mx::eval while failing closed on tamper.
     std::unordered_map<std::string, uintptr_t> validated_fp4_scales;
+    // Prefixes whose NVFP4 cuBLAS-blocked weight_scale has already been unswizzled to
+    // logical [N, K/16], keyed to the logical scale array id so prepare_fp4_weights stays idempotent.
+    std::unordered_map<std::string, uintptr_t> unswizzled_nvfp4_scales;
+    // Cached NVFP4 weight_scale_2 scalar validation per prefix, keyed to array id.
+    std::unordered_map<std::string, std::pair<uintptr_t, float>> validated_nvfp4_scale2;
+    // Prefixes whose NVFP4 packed weights have already been nibble-swapped from ComfyUI
+    // hi_first order to MLX lo_first order, keyed to the swapped weight array id.
+    std::unordered_map<std::string, uintptr_t> swapped_nvfp4_weights;
     // Keep the once flags with the weight set when loading moves it into the model. One validates
     // groups of 64 and 128, the other groups of 32, so a plan never validates the other's tensors.
     std::unique_ptr<std::once_flag> nax_verify_once = std::make_unique<std::once_flag>();
