@@ -612,7 +612,7 @@ private:
 public:
     Array linear(const Array& x, const std::string& prefix, bool exact_lanes = false) const {
         if (const auto* tr = trellis_linear(prefix)) {
-            return trellis::project_linear(*tr, x, exact_lanes);
+            return trellis::project_linear(*tr, x);
         }
         if (is_iq4_nl(prefix)) {
             throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");

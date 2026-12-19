@@ -1053,10 +1053,10 @@ inline Array linear_f32_rows(const Array& x_f32, const Array& wt, bool exact_lan
 }
 
 inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
-                                    const std::string& prefix, bool exact_lanes, bool exact_trellis = false) {
+                                    const std::string& prefix, bool exact_lanes) {
     auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     if (const auto* tr = weights.trellis_linear(prefix)) {
-        return trellis::project_linear(*tr, x_f32, exact_lanes || exact_trellis);
+        return trellis::project_linear(*tr, x_f32);
     }
     return linear_f32_rows(x_f32, linear_f32_weight_t(weights, prefix), exact_lanes);
 }
@@ -1096,8 +1096,7 @@ inline void append_owner_projection(const Array& kv_new,
                                     const std::string& attn_prefix,
                                     bool exact_lanes,
                                     const Array& inv_freqs,
-                                    std::vector<Array>* profile_roots = nullptr,
-                                    bool exact_trellis = false) {
+                                    std::vector<Array>* profile_roots = nullptr) {
     const Config& cfg = session.config;
     const int owner_idx = cfg.kv_source_index(layer);
     const int ratio = cfg.compress_ratio(layer);
@@ -1174,7 +1173,7 @@ inline void append_owner_projection(const Array& kv_new,
     if (!latent.has_value()) return;
 
     // 1. Indexer K from unrotated unquantized BF16 latent -> RoPE at g*ratio -> FP4 (gs=32 UE8M0).
-    auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes, false, exact_trellis),
+    auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
                           weights.get(idx_p + ".k_norm.weight"), cfg.norm_eps);
     idx_k = rope::apply_partial_traditional_gpu(idx_k, inv_freqs, first_group_pos, ratio, cfg.rope_head_dim, false);
     auto idx_packed = quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size);
@@ -1398,20 +1397,17 @@ inline void compress_and_append_owner(const Array& x_norm,
                                       const Weights& weights,
                                       const std::string& attn_prefix,
                                       bool exact_lanes,
-                                      const Array& inv_freqs,
-                                      bool exact_trellis = false) {
+                                      const Array& inv_freqs) {
     if (x_norm.shape(0) <= 0) return;
     const std::string comp_p = attn_prefix + ".compressor";
     const int ratio = session.config.compress_ratio(layer);
     if (ratio == 1) {
-        auto kv = decode_linear(weights, x_norm, comp_p + ".wkv", exact_lanes, false, exact_trellis);
-        append_owner_projection(kv, nullptr, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs,
-                                nullptr, exact_trellis);
+        auto kv = decode_linear(weights, x_norm, comp_p + ".wkv", exact_lanes);
+        append_owner_projection(kv, nullptr, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
     } else if (ratio == 2) {
-        auto kv = linear_f32_quant_aware(x_norm, weights, comp_p + ".wkv", exact_lanes, exact_trellis);
-        auto scores = linear_f32_quant_aware(x_norm, weights, comp_p + ".wgate", exact_lanes, exact_trellis);
-        append_owner_projection(kv, &scores, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs,
-                                nullptr, exact_trellis);
+        auto kv = linear_f32_quant_aware(x_norm, weights, comp_p + ".wkv", exact_lanes);
+        auto scores = linear_f32_quant_aware(x_norm, weights, comp_p + ".wgate", exact_lanes);
+        append_owner_projection(kv, &scores, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
     } else {
         throw std::invalid_argument("unsupported compress_ratio");
     }
@@ -6243,8 +6239,7 @@ inline SparseAttnLane attention_prepare_lane_after_swa(const Array& x_norm,
                                                        bool exact_lanes,
                                                        bool skip_owner_compress = false,
                                                        int swa_valid_start = 0,
-                                                       bool shard_prefill = false,
-                                                       bool exact_trellis = false) {
+                                                       bool shard_prefill = false) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
@@ -6254,7 +6249,7 @@ inline SparseAttnLane attention_prepare_lane_after_swa(const Array& x_norm,
     // CSA2 compressed KV and Indexer on GPU.
     const int ratio = cfg.compress_ratio(layer);
     if (ratio > 0 && cfg.is_kv_source(layer) && !skip_owner_compress) {
-        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, exact_lanes, inv_freqs, exact_trellis);
+        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, exact_lanes, inv_freqs);
     }
 
     std::optional<Array> iq;
@@ -6289,8 +6284,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
                                              bool exact_lanes,
                                              bool skip_owner_compress = false,
                                              int swa_valid_start = 0,
-                                             bool shard_prefill = false,
-                                             bool exact_trellis = false) {
+                                             bool shard_prefill = false) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
     swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
@@ -6335,7 +6329,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
     return attention_prepare_lane_after_swa(x_norm, std::move(q), std::move(swa_src), swa_base, can_use_ring,
                                             iq_in, iw_in, start_pos, layer, session, shared, weights, layer_prefix,
                                             inv_freqs, exact_lanes, skip_owner_compress, swa_valid_start,
-                                            shard_prefill, exact_trellis);
+                                            shard_prefill);
 }
 
 // Output inverse RoPE (-angle) on o[..., -rope_head_dim:] before cohort wo_a.
@@ -6375,11 +6369,10 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     bool single_row_mqa8 = false,
                                     bool nax_prefill = false,
                                     bool shard_prefill = false,
-                                    bool inverse_rope = true,
-                                    bool exact_trellis = false) {
+                                    bool inverse_rope = true) {
     const auto lane = attention_prepare_lane(x_norm, q_in, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, inv_freqs, exact_lanes, skip_owner_compress,
-                                             swa_valid_start, shard_prefill, exact_trellis);
+                                             swa_valid_start, shard_prefill);
     return attention_run_lane(lane, session.config, weights.get(layer_prefix + ".attn.attn_sink"),
                               single_row_mqa8, nax_prefill, inverse_rope);
 }
@@ -6736,15 +6729,13 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           bool exact_lanes,
                                           std::optional<Woa8Policy> woa8_policy = std::nullopt,
                                           bool verify_nax = false,
-                                          bool grouped_input = false,
-                                          bool exact_trellis = false,
-                                          bool trellis_nax = false) {
+                                          bool grouped_input = false) {
     const int total_n = o_all.shape(grouped_input ? 1 : 0);
     const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
     const auto project_wo_b = [&](const Array& in) {
-        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax, exact_trellis, trellis_nax);
+        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax);
     };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;

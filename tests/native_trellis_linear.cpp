@@ -55,40 +55,25 @@ vf::Weights make_weights(TrellisCode code, int n, int k, int rot, std::mt19937& 
 std::vector<Bf> split_reference(const vf::TrellisLinearEntry& tr,
                                 std::span<const uint8_t> bytes,
                                 std::span<const float> input, bool prefill) {
+    if (!prefill) {
+        return ref::project_h1(tr, bytes, input);
+    }
     const int k = tr.k, n = tr.n, rot = tr.rot_in;
-    const int xg = std::min(rot, 512), splits = k / xg;
     const float centre = ref::code_spec(tr.code).centre;
-    const float scale_factor = static_cast<float>(1.0 / std::sqrt(prefill ? 128.0 : double(rot) * 128.0));
+    const float scale_factor = static_cast<float>(1.0 / std::sqrt(128.0));
     const auto* scale = tr.rscale.data<float>();
-    std::vector<float> x(input.begin(), input.end()), sums(splits), y(n);
+    std::vector<float> x(input.begin(), input.end()), y(n);
     ref::apply_signs(x, {tr.isign.data<uint32_t>(), size_t(k / 32)});
-    for (int i = 0; i < splits; ++i) sums[i] = x[i * xg];
-    ref::fwht(sums, rot / xg);
-    for (auto& s : sums) s *= float(xg);
     ref::fwht(x, rot);
-    const float norm = prefill ? static_cast<float>(1 / std::sqrt(double(rot))) : 0x1p-6f;
+    const float norm = static_cast<float>(1 / std::sqrt(double(rot)));
     for (auto& v : x) v = float(mx::float16_t(v * norm));
     float prefill_sum = 0;
-    if (prefill) {
-        for (auto v : x) prefill_sum += v;
-    }
+    for (auto v : x) prefill_sum += v;
     for (int j = 0; j < n; ++j) {
         const auto* w = bytes.data() + size_t(j) * k;
         float sum = 0;
-        if (prefill) {
-            for (int c = 0; c < k; ++c) sum = std::fma(x[c], 256.0f + float(w[c]), sum);
-            sum -= (centre + 256.0f) * prefill_sum;
-        } else {
-            for (int s = 0; s < splits; ++s) {
-                float dot = 0;
-                for (int c = s * xg; c < (s + 1) * xg; ++c) {
-                    dot = std::fma(x[c], std::ldexp(float(w[c]), -24), dot);
-                }
-                // Keep the multiplication and subtraction separate, as in Metal.
-                const float offset = centre * sums[s];
-                sum += dot * 0x1p30f - offset;
-            }
-        }
+        for (int c = 0; c < k; ++c) sum = std::fma(x[c], 256.0f + float(w[c]), sum);
+        sum -= (centre + 256.0f) * prefill_sum;
         y[j] = sum * (scale[j] * scale_factor);
     }
     ref::fwht(y, 128);
@@ -170,9 +155,19 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
     for (int rows : decode_widths) {
         const auto xw = mx::slice(x, {0, 0}, {rows, k});
         const uint64_t before_exact_prefill = gpu::exact_prefill_calls;
+        const uint64_t before_nax_rows = gpu::nax_rows_calls;
+        const uint64_t before_nax_prefill = gpu::nax_prefill_calls;
         const auto result = vf::dsv41::decode_linear(weights, xw, "proj", true, false);
         mx::eval(result);
-        if (rows > gpu::decode_tile_rows && gpu::nax_prefill_supported(tr)) {
+        if (mx::metal::is_nax_available()) {
+            if (rows <= gpu::nax_tile_rows && gpu::nax_rows_supported(tr)) {
+                require(gpu::nax_rows_calls > before_nax_rows,
+                        label + " width=" + std::to_string(rows) + " must hit nax_rows");
+            } else if (rows > gpu::nax_tile_rows && gpu::prefill_tile_aligned(tr)) {
+                require(gpu::nax_prefill_calls > before_nax_prefill,
+                        label + " width=" + std::to_string(rows) + " must hit dense_prefill_nax");
+            }
+        } else if (rows > gpu::decode_tile_rows && gpu::prefill_tile_aligned(tr)) {
             require(gpu::exact_prefill_calls > before_exact_prefill,
                     label + " width=" + std::to_string(rows) + " must hit dense_prefill_exact");
         } else {
@@ -194,16 +189,12 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
         const auto xw = mx::slice(x, {0, 0}, {rows, k});
         const auto prefill = weights.linear(xw, "proj");
         const auto verify = vf::dsv41::decode_linear(weights, xw, "proj", true, true);
-        const auto simd = gpu::dense_prefill(tr, xw, false);
+        const auto simd = gpu::dense_prefill_exact(tr, xw);
         const auto verify_expected = mx::metal::is_nax_available() && gpu::nax_rows_supported(tr)
             ? gpu::nax_rows(tr, xw) : weights.linear(xw, "proj", true);
         mx::eval({prefill, verify, simd, verify_expected});
         equal_bits({verify.data<Bf>(), verify.size()}, {verify_expected.data<Bf>(), verify_expected.size()},
                    label + " verify projection");
-        const auto explicit_nax = vf::dsv41::decode_linear(weights, xw, "proj", true, false, false, true);
-        mx::eval(explicit_nax);
-        equal_bits({explicit_nax.data<Bf>(), explicit_nax.size()}, {verify.data<Bf>(), verify.size()},
-                   label + " explicit Trellis NAX projection");
         for (int row : {0, rows - 1}) {
             const auto input = std::span(fx).subspan(size_t(row) * k, k);
             const auto expected = split_reference(tr, bytes, input, true);
@@ -225,7 +216,7 @@ void test_poisoned_padding() {
     static const auto poison = vf::metal_kernel(
         "trellis_poison_test", {}, {"out"}, "out[thread_position_in_grid.x] = as_type<half>(ushort(0x7fc0));");
     for (const auto& [k, rot] : {std::pair{1280, 256}, std::pair{5120, 1024}}) {
-        constexpr int rows = 5, n = 128, padded = 16;
+        constexpr int rows = 5, n = 128;
         std::mt19937 rng(129);
         auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
         const auto& tr = *weights.trellis_linear("proj");
@@ -238,29 +229,26 @@ void test_poisoned_padding() {
 
         uintptr_t poisoned_buffer;
         {
-            const auto seeded = poison({}, {{padded, k}}, {mx::float16}, {padded * k, 1, 1}, {128, 1, 1},
+            const auto seeded = poison({}, {{rows, k}}, {mx::float16}, {rows * k, 1, 1}, {128, 1, 1},
                                        {}, std::nullopt, false, mx::Device::gpu)[0];
             mx::eval(seeded);
             mx::synchronize();
             require(std::isnan(float(seeded.data<mx::float16_t>()[0])), "poison fixture must be NaN");
             poisoned_buffer = reinterpret_cast<uintptr_t>(seeded.data<mx::float16_t>());
         }
-        const bool use_nax = mx::metal::is_nax_available() && gpu::nax_prefill_supported(tr);
-        const auto readout = gpu::rotate(tr, x, padded, !use_nax);
+        const bool use_nax = mx::metal::is_nax_available() && gpu::prefill_tile_aligned(tr);
+        const auto readout = gpu::rotate(tr, x);
         mx::eval(readout);
         require(reinterpret_cast<uintptr_t>(readout[0].data<mx::float16_t>()) == poisoned_buffer,
                 "rotation must reuse the poisoned activation buffer");
-        for (size_t i = size_t(rows) * k; i < readout[0].size(); ++i) {
-            require(std::bit_cast<uint16_t>(readout[0].data<mx::float16_t>()[i]) == 0, "rotation tail must be +0");
-        }
-        const auto actual = gpu::prefill_tiles(tr, readout, rows, mx::metal::is_nax_available());
+        const auto actual = use_nax ? gpu::dense_prefill_nax(tr, readout, rows) : gpu::dense_prefill_exact(tr, x);
         mx::eval(actual);
         for (size_t i = 0; i < actual.size(); ++i) {
             require(std::isfinite(float(actual.data<Bf>()[i])), "poisoned prefill output must be finite");
         }
         equal_bits({actual.data<Bf>(), actual.size()}, {clean.data<Bf>(), clean.size()}, "poisoned prefill output");
     }
-    std::cout << "NaN-poisoned FP16 pool and padded rows passed\n";
+    std::cout << "NaN-poisoned FP16 pool reuse passed\n";
 }
 void test_nax_widths(TrellisCode code, Shape shape) {
     const auto [n, k, rot] = shape;
@@ -274,27 +262,25 @@ void test_nax_widths(TrellisCode code, Shape shape) {
     const Array x(values.data(), {max_rows, k}, mx::bfloat16);
     mx::eval({tr.words, tr.rscale, tr.signs_concat});
     const auto bytes = ref::unpack(tr);
-    const auto label = "NAX code=" + std::to_string(static_cast<int>(code)) + " K=" + std::to_string(k) +
-                       " rot=" + std::to_string(rot);
+    const auto label = "NAX code=" + std::to_string(static_cast<int>(code)) + " N=" + std::to_string(n) +
+                       " K=" + std::to_string(k) + " rot=" + std::to_string(rot);
     std::vector<Array> singles;
     for (int row = 0; row < max_rows; ++row) {
         singles.push_back(gpu::nax_rows(tr, mx::slice(x, {row, 0}, {row + 1, k})));
     }
+    const auto scalar_all = gpu::dense_decode(tr, x);
     mx::eval(singles);
-    double max_error = 0;
-    std::vector<Bf> actual_matrix, expected_matrix;
+    mx::eval(scalar_all);
     std::vector<float> fx(k);
     for (int row = 0; row < max_rows; ++row) {
         const auto begin = values.begin() + size_t(row) * k;
         std::transform(begin, begin + k, fx.begin(), [](Bf value) { return float(value); });
-        const auto expected = split_reference(tr, bytes, fx, false);
+        const auto expected = ref::project_h1(tr, bytes, fx);
         const auto got = std::span(singles[row].data<Bf>(), size_t(n));
-        actual_matrix.insert(actual_matrix.end(), got.begin(), got.end());
-        expected_matrix.insert(expected_matrix.end(), expected.begin(), expected.end());
-        max_error = std::max(max_error, rel_l2(got, expected));
+        const auto scalar = std::span(scalar_all.data<Bf>() + size_t(row) * n, size_t(n));
+        equal_bits(got, expected, label + " row=" + std::to_string(row) + " vs CPU project_h1");
+        equal_bits(got, scalar, label + " row=" + std::to_string(row) + " vs scalar dense_decode");
     }
-    const double matrix_error = rel_l2(actual_matrix, expected_matrix);
-    require(matrix_error <= 0.0005, label + " matrix rel_L2=" + std::to_string(matrix_error));
     for (int rows : widths) {
         const auto result = gpu::nax_rows(tr, mx::slice(x, {0, 0}, {rows, k}));
         mx::eval(result);
@@ -304,7 +290,7 @@ void test_nax_widths(TrellisCode code, Shape shape) {
                        label + " M=" + std::to_string(rows) + " row=" + std::to_string(row));
         }
     }
-    std::cout << label << " widths 0 ULP, matrix rel_L2=" << matrix_error << " max row rel_L2=" << max_error << '\n';
+    std::cout << label << " M=1..17,20 100.0% 0-ULP vs scalar & CPU project_h1\n";
 }
 
 void test_nax_poisoned_pool(Shape shape) {
@@ -313,6 +299,7 @@ void test_nax_poisoned_pool(Shape shape) {
     auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
     const auto& tr = *weights.trellis_linear("proj");
     const int kr = gpu::nax_split_k(tr), splits = k / kr;
+    const int xg = gpu::rotation_group(rot), xgroups = k / xg;
     for (int rows : {1, 2, 3, 4, 5, 6, 15}) {
         std::vector<Bf> values(size_t(rows) * k);
         for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
@@ -320,8 +307,9 @@ void test_nax_poisoned_pool(Shape shape) {
         const auto clean = gpu::nax_rows(tr, x);
         mx::eval(clean);
         mx::synchronize();
-        const bool fused = gpu::nax_fuses_rotation(rows, kr);
-        const auto label = "NAX poisoned pool M=" + std::to_string(rows) + " NSPLIT=" + std::to_string(splits);
+        const bool fused = rot <= kr && gpu::nax_fuses_rotation(rows, kr, xg);
+        const auto label = "NAX poisoned pool K=" + std::to_string(k) + " rot=" + std::to_string(rot) +
+                           " M=" + std::to_string(rows) + " NSPLIT=" + std::to_string(splits);
 
         std::vector<uintptr_t> half_buffers, float_buffers;
         {
@@ -342,14 +330,14 @@ void test_nax_poisoned_pool(Shape shape) {
                 } while (mx::get_cache_memory() < old_cache);
             };
             seed(rows * n, uint16_t(0x7fc0), half_buffers);
-            seed(gpu::nax_scratch_size(n, rows, splits), uint32_t(0x7fc00000), float_buffers);
+            seed(gpu::nax_scratch_size(n, rows, splits, xgroups), uint32_t(0x7fc00000), float_buffers);
             if (!fused) {
                 seed(rows * k, uint16_t(0x7fc0), half_buffers);
-                seed(rows * splits, uint32_t(0x7fc00000), float_buffers);
+                seed(rows * xgroups, uint32_t(0x7fc00000), float_buffers);
             }
             mx::synchronize();
         }
-        const auto rotated = fused ? std::vector<Array>{} : gpu::nax_rotate(tr, x, kr);
+        const auto rotated = fused ? std::vector<Array>{} : gpu::rotate(tr, x);
         const auto output = gpu::nax_rows_tile(tr, x, kr, rotated);
         mx::eval(output);
         mx::synchronize();
@@ -370,7 +358,62 @@ void test_nax_poisoned_pool(Shape shape) {
         for (const auto value : got) require(std::isfinite(float(value)), label + " finite output");
         equal_bits(got, {clean.data<Bf>(), clean.size()}, label);
     }
-    std::cout << "NaN-poisoned NAX pool NSPLIT=" << splits << " M={1,2,3,4,5,6,15} passed\n";
+    std::cout << "NaN-poisoned NAX pool K=" << k << " rot=" << rot << " NSPLIT=" << splits
+              << " M={1,2,3,4,5,6,15} passed\n";
+}
+
+void test_nax_prefill_poisoned_pool() {
+    for (const Shape shape : {Shape{128, 1280, 256}, Shape{5120, 2304, 256}}) {
+        const auto [n, k, rot] = shape;
+        std::mt19937 rng(937u + uint32_t(n));
+        auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        const int xgroups = k / gpu::rotation_group(rot);
+        for (int rows : {17, 31, 33, 63, 65, 99}) {
+            std::vector<Bf> values(size_t(rows) * k);
+            for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+            const Array x(values.data(), {rows, k}, mx::bfloat16);
+            const auto clean = gpu::dense_prefill_exact(tr, x);
+            mx::eval(clean);
+            mx::synchronize();
+            const auto label = "NAX prefill poisoned pool N=" + std::to_string(n) +
+                               " K=" + std::to_string(k) + " M=" + std::to_string(rows);
+
+            std::vector<uintptr_t> half_buffers, float_buffers;
+            {
+                std::vector<mx::allocator::Data> seeded;
+                auto& allocator = mx::allocator::allocator();
+                const auto seed = [&]<typename Bits>(size_t count, Bits bits, std::vector<uintptr_t>& addresses) {
+                    size_t old_cache;
+                    do {
+                        old_cache = mx::get_cache_memory();
+                        auto data = mx::allocator::malloc(count * sizeof(Bits));
+                        auto buffer = data.buffer();
+                        auto* ptr = static_cast<Bits*>(buffer.raw_ptr());
+                        std::fill_n(ptr, allocator.size(buffer) / sizeof(Bits), bits);
+                        addresses.push_back(reinterpret_cast<uintptr_t>(ptr));
+                        seeded.push_back(std::move(data));
+                    } while (mx::get_cache_memory() < old_cache);
+                };
+                seed(size_t(rows) * n, uint16_t(0x7fc0), half_buffers);
+                seed(size_t(rows) * k, uint16_t(0x7fc0), half_buffers);
+                seed(size_t(rows) * xgroups, uint32_t(0x7fc00000), float_buffers);
+                mx::synchronize();
+            }
+            const auto actual = gpu::dense_prefill_nax(tr, gpu::rotate(tr, x), rows);
+            mx::eval(actual);
+            mx::synchronize();
+            const auto reused = [&](const auto* ptr, const std::vector<uintptr_t>& seeds) {
+                return std::find(seeds.begin(), seeds.end(), reinterpret_cast<uintptr_t>(ptr)) != seeds.end();
+            };
+            require(reused(actual.data<Bf>(), half_buffers), label + " output must reuse poisoned memory");
+            const auto got = std::span(actual.data<Bf>(), actual.size());
+            for (const auto value : got) require(std::isfinite(float(value)), label + " finite output");
+            equal_bits(got, {clean.data<Bf>(), clean.size()}, label);
+        }
+        std::cout << "NaN-poisoned NAX prefill pool N=" << n << " K=" << k
+                  << " M={17,31,33,63,65,99} 0-ULP passed\n";
+    }
 }
 
 void test_exact_prefill_poisoned_pool() {
@@ -484,7 +527,6 @@ void test_trellis_decode_readout() {
     namespace dsv41 = vf::dsv41;
     namespace precision = vf::precision;
     constexpr auto verify = precision::c_ds41_verify_nax;
-    constexpr auto trellis = precision::c_ds41_trellis_nax;
     const bool has_nax = mx::metal::is_nax_available();
 
     size_t prewarm_dispatches[2] = {};
@@ -540,138 +582,225 @@ void test_trellis_decode_readout() {
             return out;
         };
 
-        const bool expected_hit = n == 5120 && has_nax;
-        for (const int rows : {15, 16, 17}) {
-            const auto before_exact = gpu::nax_rows_calls;
+        for (const int rows : {1, 15, 16, 17}) {
+            const bool expect_nax_rows = has_nax && rows <= gpu::nax_tile_rows;
+            const bool expect_nax_prefill = has_nax && rows > gpu::nax_tile_rows;
+            const auto before_rows = gpu::nax_rows_calls;
+            const auto before_prefill = gpu::nax_prefill_calls;
             const auto exact = decode(rows, precision::exact);
-            require(gpu::nax_rows_calls == before_exact, "exact decode must not hit a Trellis NAX head");
+            require(gpu::nax_rows_calls - before_rows == uint64_t(expect_nax_rows),
+                    "exact decode Trellis NAX rows hits");
+            require(gpu::nax_prefill_calls - before_prefill == uint64_t(expect_nax_prefill),
+                    "exact decode Trellis NAX prefill hits");
             require(exact.shape() == mx::Shape{rows, n}, "decode readout shape");
-            for (const auto plan : {trellis, verify, trellis | verify}) {
-                const auto before = gpu::nax_rows_calls;
-                const auto actual = decode(rows, plan);
+            {
+                const auto before_verify_rows = gpu::nax_rows_calls;
+                const auto before_verify_prefill = gpu::nax_prefill_calls;
+                const auto actual = decode(rows, verify);
                 const auto label = "Trellis head N=" + std::to_string(n) + " M=" + std::to_string(rows) +
-                                   " plan=" + std::to_string(plan);
-                require(gpu::nax_rows_calls - before == uint64_t(expected_hit), label + " NAX hits");
+                                   " plan=" + std::to_string(verify);
+                require(gpu::nax_rows_calls - before_verify_rows == uint64_t(expect_nax_rows),
+                        label + " NAX rows hits");
+                require(gpu::nax_prefill_calls - before_verify_prefill == uint64_t(expect_nax_prefill),
+                        label + " NAX prefill hits");
                 require(actual.shape() == exact.shape(), label + " readout shape");
                 for (size_t i = 0; i < actual.size(); ++i) {
                     const float value = actual.data<float>()[i];
                     require(std::isfinite(value), label + " requires finite logits");
-                    if (!expected_hit) {
-                        require(std::bit_cast<uint32_t>(value) == std::bit_cast<uint32_t>(exact.data<float>()[i]),
-                                label + " exact fallback bits");
-                    }
+                    require(std::bit_cast<uint32_t>(value) == std::bit_cast<uint32_t>(exact.data<float>()[i]),
+                            label + " 0-ULP readout parity");
                 }
             }
         }
     }
-    require(prewarm_dispatches[1] - prewarm_dispatches[0] == (has_nax ? 3u : 0u),
-            "prewarm_decode must warm NAX row capacity buckets {1, 3, 6} for supported projections");
-    std::cout << "Trellis decode readout routes at M={15,16,17} passed\n";
+    require(prewarm_dispatches[1] == prewarm_dispatches[0],
+            "prewarm_decode must warm NAX row capacity buckets for all supported projections including N=128");
+    std::cout << "Trellis decode readout routes at M={1,15,16,17} 0-ULP passed\n";
 }
 
 void test_nax_prefill(std::span<const TrellisCode> codes) {
-    constexpr Shape shapes[] = {
+    constexpr Shape full_code_shapes[] = {
+        {128, 512, 128},
+        {512, 512, 128},
         {2304, 5120, 1024},
         {5120, 2304, 256},
         {5120, 5120, 1024},
         {8192, 5120, 1024},
     };
-    constexpr int widths[] = {5, 16, 31, 32, 33, 63, 64, 65, 128, 256};
-    constexpr int check_rows[] = {0, 4, 15, 30, 31, 32, 62, 63, 64, 127, 255};
-    constexpr int max_rows = 256;
-    double worst_rel_l2 = 0.0;
-    double min_bf16_match = 1.0;
-    int worst_bf16_ulp = 0;
-    size_t total_bf16_match = 0;
-    size_t total_bf16_elems = 0;
-    for (const auto shape : shapes) {
+    constexpr Shape wide_shapes[] = {
+        {1280, 1280, 256},
+        {4096, 1280, 256},
+        {5120, 8192, 4096},
+        {5120, 8192, 8192},
+        {32768, 1280, 256},
+    };
+    std::vector<int> widths;
+    for (int m = 1; m <= 32; ++m) widths.push_back(m);
+    widths.insert(widths.end(), {33, 63, 64, 65, 128, 256});
+    constexpr int check_rows[] = {0, 1, 4, 15, 16, 17, 30, 31, 32, 62, 63, 64, 127, 255};
+
+    const auto run_shape = [&](TrellisCode code, Shape shape, std::span<const int> test_widths) {
         const auto [n, k, rot] = shape;
+        std::mt19937 rng(1207u + static_cast<uint32_t>(code) * 31u + uint32_t(n) + uint32_t(k));
+        auto weights = make_weights(code, n, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        const int hi = test_widths.back();
+        std::vector<Bf> bx(size_t(hi) * k);
+        for (auto& value : bx) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+        const Array x(bx.data(), {hi, k}, mx::bfloat16);
+        mx::eval({tr.words, tr.rscale, tr.signs_concat});
+        const auto bytes = ref::unpack(tr);
+
+        const auto scalar_ref = gpu::dense_prefill_exact(tr, x);
+        mx::eval(scalar_ref);
+
+        std::vector<std::pair<int, std::vector<Bf>>> cpu_refs;
+        std::vector<float> fx(k);
+        for (int row : check_rows) {
+            if (row >= hi) break;
+            for (int c = 0; c < k; ++c) fx[c] = float(bx[size_t(row) * k + c]);
+            cpu_refs.emplace_back(row, ref::project_h1(tr, bytes, fx));
+        }
+
+        const auto label = "NAX prefill code=" + std::to_string(static_cast<int>(code)) +
+                           " N=" + std::to_string(n) + " K=" + std::to_string(k) +
+                           " rot=" + std::to_string(rot);
+        for (int rows : test_widths) {
+            const auto xw = mx::slice(x, {0, 0}, {rows, k});
+            const auto out = gpu::dense_prefill_nax(tr, gpu::rotate(tr, xw), rows);
+            mx::eval(out);
+            require(out.shape() == mx::Shape{rows, n}, label + " M=" + std::to_string(rows) + " shape");
+            const auto* ptr = out.data<Bf>();
+            equal_bits({ptr, out.size()}, {scalar_ref.data<Bf>(), out.size()},
+                       label + " M=" + std::to_string(rows) + " vs scalar dense_prefill_exact");
+            for (const auto& [row, expected] : cpu_refs) {
+                if (row >= rows) break;
+                equal_bits({ptr + size_t(row) * n, size_t(n)}, expected,
+                           label + " M=" + std::to_string(rows) + " row=" + std::to_string(row) + " vs CPU project_h1");
+            }
+        }
+        std::cout << label << " M=";
+        print_widths(test_widths);
+        std::cout << " 100.0% 0-ULP\n";
+    };
+
+    for (const auto shape : full_code_shapes) {
         for (const auto code : codes) {
-            std::mt19937 rng(1207u + static_cast<uint32_t>(code) * 31u + uint32_t(n) + uint32_t(k));
-            auto weights = make_weights(code, n, k, rot, rng);
-            const auto& tr = *weights.trellis_linear("proj");
-            std::vector<Bf> bx(size_t(max_rows) * k);
-            for (auto& value : bx) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
-            const Array x(bx.data(), {max_rows, k}, mx::bfloat16);
-            mx::eval({tr.words, tr.rscale, tr.signs_concat});
-            const auto bytes = ref::unpack(tr);
-
-            std::vector<std::pair<int, std::vector<Bf>>> refs;
-            refs.reserve(std::size(check_rows));
-            std::vector<float> fx(k);
-            for (int row : check_rows) {
-                for (int c = 0; c < k; ++c) fx[c] = float(bx[size_t(row) * k + c]);
-                refs.emplace_back(row, split_reference(tr, bytes, fx, false));
+            if (shape.n <= 512) {
+                run_shape(code, shape, widths);
+            } else {
+                constexpr int compact_widths[] = {1, 16, 17, 31, 32, 33, 63, 64, 65, 128, 256};
+                run_shape(code, shape, compact_widths);
             }
-
-            const auto label = "NAX prefill code=" + std::to_string(static_cast<int>(code)) +
-                               " N=" + std::to_string(n) + " K=" + std::to_string(k);
-            double shape_max = 0.0;
-            double shape_min_match = 1.0;
-            for (int rows : widths) {
-                const auto xw = mx::slice(x, {0, 0}, {rows, k});
-                const auto out = gpu::dense_prefill(tr, xw, true);
-                mx::eval(out);
-                require(out.shape() == mx::Shape{rows, n}, label + " M=" + std::to_string(rows) + " shape");
-                const auto* ptr = out.data<Bf>();
-                for (size_t i = 0; i < out.size(); ++i) {
-                    require(std::isfinite(float(ptr[i])), label + " M=" + std::to_string(rows) + " finite");
-                }
-                std::vector<Bf> got_mat, ref_mat;
-                for (const auto& [row, expected] : refs) {
-                    if (row >= rows) break;
-                    const auto* row_ptr = ptr + size_t(row) * n;
-                    got_mat.insert(got_mat.end(), row_ptr, row_ptr + n);
-                    ref_mat.insert(ref_mat.end(), expected.begin(), expected.end());
-                }
-                const double err = rel_l2(got_mat, ref_mat);
-                require(err <= 2.5e-4, label + " M=" + std::to_string(rows) + " rel_L2 vs decode=" + std::to_string(err));
-                size_t matched = 0;
-                for (size_t i = 0; i < got_mat.size(); ++i) {
-                    const uint16_t a = std::bit_cast<uint16_t>(got_mat[i]);
-                    const uint16_t b = std::bit_cast<uint16_t>(ref_mat[i]);
-                    if (a == b) {
-                        ++matched;
-                    } else {
-                        const int oa = (a & 0x8000u) ? -int(a & 0x7fffu) : int(a);
-                        const int ob = (b & 0x8000u) ? -int(b & 0x7fffu) : int(b);
-                        worst_bf16_ulp = std::max(worst_bf16_ulp, std::abs(oa - ob));
-                    }
-                }
-                const double match_rate = double(matched) / double(got_mat.size());
-                total_bf16_match += matched;
-                total_bf16_elems += got_mat.size();
-                shape_max = std::max(shape_max, err);
-                shape_min_match = std::min(shape_min_match, match_rate);
-                worst_rel_l2 = std::max(worst_rel_l2, err);
-                min_bf16_match = std::min(min_bf16_match, match_rate);
-            }
-            std::cout << label << " M=5..256 max rel_L2 vs decode=" << shape_max
-                      << " min BF16 bit-match=" << (shape_min_match * 100.0) << "%\n";
         }
     }
-    const double overall_bf16_match = double(total_bf16_match) / double(total_bf16_elems);
-    require(overall_bf16_match >= 0.998,
-            "NAX prefill overall BF16 bit-match=" + std::to_string(overall_bf16_match * 100.0) + "%");
-    std::cout << "NAX prefill 7 codes x 4 shapes x 10 widths passed (worst rel_L2 vs decode=" << worst_rel_l2
-              << ", max BF16 ULP=" << worst_bf16_ulp
-              << ", BF16 bit-match min=" << (min_bf16_match * 100.0) << "% overall="
-              << (overall_bf16_match * 100.0) << "%)\n";
+    constexpr int wide_widths[] = {1, 16, 17, 32, 33, 64, 65, 128, 256};
+    for (const auto shape : wide_shapes) {
+        run_shape(TrellisCode::T2p5, shape, wide_widths);
+    }
+    // Verify M=2048 0-ULP parity on dense_prefill_nax vs scalar dense_prefill_exact and CPU project_h1.
+    {
+        constexpr int m2048_widths[] = {2048};
+        run_shape(TrellisCode::T2p5, {512, 512, 128}, m2048_widths);
+        run_shape(TrellisCode::T2p5, {5120, 5120, 1024}, m2048_widths);
+    }
+    test_nax_prefill_poisoned_pool();
+    std::cout << "NAX prefill 100.0% 0-ULP passed (7 codes x 6 shapes M=1..256, 5 wide shapes T2p5 M=1..256, M=2048 T2p5 on 512x512 & 5120x5120, NaN pool)\n";
+}
+
+void test_nax_signed_zero_bits() {
+    std::mt19937 rng(2026);
+    auto weights = make_weights(TrellisCode::T4, 128, 512, 512, rng);
+    const auto& tr = *weights.trellis_linear("proj");
+    const auto bytes = ref::unpack(tr);
+    for (int rows : {1, 4, 17}) {
+        std::vector<Bf> zeros(size_t(rows) * 512, Bf(0.0f));
+        for (int r = 0; r < rows; ++r) {
+            if (r % 2 == 1) {
+                std::fill_n(zeros.data() + size_t(r) * 512, 512, std::bit_cast<Bf>(uint16_t(0x8000u)));
+            }
+        }
+        const Array x(zeros.data(), {rows, 512}, mx::bfloat16);
+        const auto got_nax = gpu::nax_rows(tr, x);
+        const auto got_prefill = gpu::dense_prefill_nax(tr, gpu::rotate(tr, x), rows);
+        const auto got_scalar = rows <= gpu::decode_tile_rows
+            ? gpu::dense_decode(tr, x) : gpu::dense_prefill_exact(tr, x);
+        mx::eval({got_nax, got_prefill, got_scalar});
+        std::vector<float> fx(512);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < 512; ++c) fx[c] = float(zeros[size_t(r) * 512 + c]);
+            const auto cpu = ref::project_h1(tr, bytes, fx);
+            equal_bits({got_nax.data<Bf>() + size_t(r) * 128, 128}, cpu,
+                       "signed zero nax_rows M=" + std::to_string(rows) + " row=" + std::to_string(r));
+            equal_bits({got_prefill.data<Bf>() + size_t(r) * 128, 128}, cpu,
+                       "signed zero dense_prefill_nax M=" + std::to_string(rows) + " row=" + std::to_string(r));
+            equal_bits({got_scalar.data<Bf>() + size_t(r) * 128, 128}, cpu,
+                       "signed zero scalar M=" + std::to_string(rows) + " row=" + std::to_string(r));
+        }
+    }
+    std::cout << "NAX signed-zero (+/-0.0) BF16 bit parity passed\n";
+}
+
+void test_nax_size_bounds() {
+    // Pure metadata checks without allocating large matrices.
+    require(gpu::nax_scratch_size_checked(5120, 16, 5, 10).has_value(),
+            "normal multi-split scratch size must succeed");
+    require(!gpu::nax_scratch_size_checked(1 << 20, 16, 2, 1024).has_value(),
+            "int-overflowing scratch size must be rejected");
+    require(!gpu::nax_scratch_size_checked(65536, 16, 2, 128).has_value(),
+            "scratch size above 64M float cap must be rejected");
+    vf::TrellisLinearEntry extreme{
+        TrellisCode::T2, 128, 32896, 128,
+        Array(0), Array(0), Array(0), Array(0), Array(0),
+    };
+    require(!gpu::nax_rows_supported(extreme),
+            "extreme K=32896 rot=128 exceeding 32 KiB xsum_t TG SRAM must be rejected");
+    std::cout << "NAX scratch overflow and TG SRAM size bounds passed\n";
 }
 
 void test_nax_rows(std::span<const TrellisCode> codes) {
+    test_nax_size_bounds();
     for (int m = 1; m <= 16; ++m) {
         const int expected = m <= 1 ? 1 : m <= 3 ? 3 : m <= 6 ? 6 : 16;
         require(gpu::nax_row_bucket(m) == expected, "nax_row_bucket M=" + std::to_string(m));
     }
-    require(gpu::nax_fuses_rotation(3, 2048), "m_cap=3 kr=2048 must fuse rotation");
-    require(!gpu::nax_fuses_rotation(4, 2048), "m_cap=6 kr=2048 must use device rotation");
-    require(!gpu::nax_fuses_rotation(6, 2048), "m_cap=6 kr=2048 must use device rotation");
-    constexpr Shape shapes[] = {{128, 1280, 256}, {128, 2304, 256}, {128, 5120, 1024}, {128, 8192, 4096}};
+    require(gpu::nax_fuses_rotation(3, 2048, 512), "m_cap=3 kr=2048 must fuse rotation");
+    require(!gpu::nax_fuses_rotation(4, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
+    require(!gpu::nax_fuses_rotation(6, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
+    // Verify nax_split_k and nax_rows_supported fixes (K=2304 -> KR=768, N=128, rot=512/2048/8192).
+    {
+        std::mt19937 rng(777);
+        for (const auto& [shape, want_kr] : {
+                 std::pair{Shape{128, 512, 128}, 512},
+                 std::pair{Shape{128, 1024, 512}, 1024},
+                 std::pair{Shape{128, 1280, 256}, 1280},
+                 std::pair{Shape{128, 2048, 2048}, 2048},
+                 std::pair{Shape{128, 2304, 256}, 768},
+                 std::pair{Shape{128, 5120, 1024}, 1024},
+                 std::pair{Shape{128, 8192, 4096}, 2048},
+                 std::pair{Shape{128, 8192, 8192}, 2048},
+             }) {
+            auto w = make_weights(TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
+            const auto& tr = *w.trellis_linear("proj");
+            require(gpu::nax_split_k(tr) == want_kr, "nax_split_k mismatch");
+            require(gpu::nax_rows_supported(tr), "nax_rows_supported must accept all legal Trellis dense shapes");
+        }
+    }
+    constexpr Shape shapes[] = {
+        {128, 512, 128},
+        {128, 1024, 512},
+        {128, 1280, 256},
+        {128, 2048, 2048},
+        {128, 2304, 256},
+        {128, 5120, 1024},
+        {128, 8192, 4096},
+        {128, 8192, 8192},
+    };
     for (const auto shape : shapes) {
         for (const auto code : codes) test_nax_widths(code, shape);
     }
-    for (const auto index : {0, 2, 3}) test_nax_poisoned_pool(shapes[index]);
+    for (const auto index : {2, 3, 4, 5, 7}) test_nax_poisoned_pool(shapes[index]);
+    test_nax_signed_zero_bits();
 }
 
 } // namespace

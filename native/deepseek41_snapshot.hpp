@@ -22,7 +22,7 @@ namespace vf::dsv41 {
 inline constexpr int kSnapshotBlockTokens = 256;
 inline constexpr uint32_t kBlockMagic = 0x32344244u;   // "DB42"
 inline constexpr uint32_t kAnchorMagic = 0x32344144u;  // "DA42"
-inline constexpr uint32_t kSnapshotVersion = 1;
+inline constexpr uint32_t kSnapshotVersion = 2;
 
 struct SnapshotIdentity {
     uint64_t weight_digest = 0;

@@ -37,11 +37,6 @@ inline constexpr Plan c_verify_nax_sdpa = 1u << 21;
 inline constexpr Plan c_ds41_prefill = 1u << 22;
 inline constexpr Plan c_verify_nax_qmv_g32 = 1u << 23;
 inline constexpr Plan c_ds41_verify_nax = 1u << 25;
-// Explicit prefill candidate for Trellis GEMM prefill from five rows on DeepSeek-V4.1. Auto does not enable it.
-inline constexpr Plan c_ds41_trellis_prefill = 1u << 26;
-// Explicit Trellis tensor-unit candidate for greedy DeepSeek-V4.1 decode.
-inline constexpr Plan c_ds41_trellis_nax = 1u << 27;
-inline constexpr Plan ds41_decode_nax = c_ds41_verify_nax | c_ds41_trellis_nax;
 // K class: cache shadows. Decode only.
 inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
 // W class: hot weight overlays. Decode only.
@@ -51,17 +46,17 @@ inline constexpr Plan w_hot_hi5 = 1u << 14;
 // Explicit fast knobs. Never enabled by auto.
 inline constexpr Plan fast_moss_newton_skip = 1u << 24;
 
-inline constexpr Plan c_mask = 0x0ef0'00ffu;
+inline constexpr Plan c_mask = 0x02f0'00ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7100'0000u;
 inline constexpr Plan decode_only = k_mask | w_mask | c_qwen_wide_m4 | c_flash_wide_qmv |
-    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | ds41_decode_nax;
-inline constexpr Plan prefill_only = c_bailing_prefill | c_ernie55_prefill | c_ds41_prefill | c_ds41_trellis_prefill;
+    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | c_ds41_verify_nax;
+inline constexpr Plan prefill_only = c_bailing_prefill | c_ernie55_prefill | c_ds41_prefill;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
     c_glm_indexed_nax_long | c_moss_d1c | c_bailing_prefill | c_ernie55_prefill |
     c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
-    c_verify_nax_qmv_g32 | ds41_decode_nax | c_ds41_trellis_prefill |
+    c_verify_nax_qmv_g32 | c_ds41_verify_nax |
     k_qwen_kv_q8 |
     w_hot_hi6 | w_hot_hi5 | w_hot_hi4 |
     fast_moss_newton_skip;
@@ -208,7 +203,7 @@ inline Context reporting_context() {
 // Key fused expert bindings and other plan-derived caches by the knobs that change
 // weights or compute. Exact and every plan without such knobs share one entry.
 inline constexpr Plan cache_key(Plan plan) {
-    return plan & ((c_mask & ~(c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | ds41_decode_nax)) | w_mask);
+    return plan & ((c_mask & ~(c_verify_nax_qmv | c_verify_nax_sdpa | c_verify_nax_qmv_g32 | c_ds41_verify_nax)) | w_mask);
 }
 
 // Plan-keyed cache of derived bindings (fused expert plans). Entries keep stable addresses,

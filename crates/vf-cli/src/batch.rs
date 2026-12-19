@@ -32,7 +32,7 @@ use vesperforge::{
     stream_parser::{EventEmitter, ParseOutcome, ParserConfig, Step, StreamParser, ThinkParser},
     text::{
         DFlash2Stats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession,
-        dsv41_trellis_nax_hits, dsv41_verify_nax_hits,
+        dsv41_verify_nax_hits,
     },
     text_engine::{self, Capture, Retired},
 };
@@ -397,16 +397,13 @@ struct Frontier {
 #[derive(Clone, Copy, Default)]
 struct Dsv41NaxHits {
     verify: u64,
-    trellis: u64,
 }
 
 impl Dsv41NaxHits {
     fn read(plan: Plan) -> Self {
         let verify = plan.contains(Plan::C_DS41_VERIFY_NAX);
-        let trellis = verify || plan.contains(Plan::C_DS41_TRELLIS_NAX);
         Self {
             verify: verify.then(dsv41_verify_nax_hits).unwrap_or(0),
-            trellis: trellis.then(dsv41_trellis_nax_hits).unwrap_or(0),
         }
     }
 
@@ -414,7 +411,6 @@ impl Dsv41NaxHits {
         let after = Self::read(plan);
         Self {
             verify: after.verify.wrapping_sub(self.verify),
-            trellis: after.trellis.wrapping_sub(self.trellis),
         }
     }
 }
@@ -427,7 +423,6 @@ struct Guard {
     /// A decode step used a lossy plan since the saved frontier.
     decoded_lossy: bool,
     exercised_dsv41_verify_nax: bool,
-    exercised_dsv41_trellis_nax: bool,
     /// The trigger that rewound this lane to an exact rerun (one attempt per request).
     rewound_for: Option<Trigger>,
     /// The rerun hit the detector that rewound it.
@@ -442,22 +437,17 @@ impl Guard {
     fn record_decode_plan(&mut self, plan: Plan, rows: usize, hits: Dsv41NaxHits) -> bool {
         // Wide verification also uses stock projections without a hit counter.
         let verify = plan.contains(Plan::C_DS41_VERIFY_NAX)
-            && (hits.verify > 0 || hits.trellis > 0 || rows >= Plan::DSV41_VERIFY_NAX_MIN_ROWS);
-        let trellis = plan.contains(Plan::C_DS41_TRELLIS_NAX) && hits.trellis > 0;
-        let other_lossy = !plan.without(Plan::C_DS41_VERIFY_NAX | Plan::C_DS41_TRELLIS_NAX).is_exact();
-        let lossy_step = other_lossy || verify || trellis;
+            && (hits.verify > 0 || rows >= Plan::DSV41_VERIFY_NAX_MIN_ROWS);
+        let other_lossy = !plan.without(Plan::C_DS41_VERIFY_NAX).is_exact();
+        let lossy_step = other_lossy || verify;
         self.decoded_lossy |= lossy_step;
         self.exercised_dsv41_verify_nax |= verify;
-        self.exercised_dsv41_trellis_nax |= trellis;
         lossy_step
     }
 
     fn committed_plan(&self, mut plan: Plan) -> Plan {
         if !self.exercised_dsv41_verify_nax {
             plan = plan.without(Plan::C_DS41_VERIFY_NAX);
-        }
-        if !self.exercised_dsv41_trellis_nax {
-            plan = plan.without(Plan::C_DS41_TRELLIS_NAX);
         }
         plan
     }
@@ -1279,7 +1269,6 @@ fn admit<'model>(
             frontier: None,
             decoded_lossy: false,
             exercised_dsv41_verify_nax: false,
-            exercised_dsv41_trellis_nax: false,
             rewound_for: None,
             rerun_triggered: false,
             repetition_seen: false,
@@ -2045,7 +2034,6 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
         lane.guard.rewound_for = Some(trigger);
         lane.guard.decoded_lossy = false;
         lane.guard.exercised_dsv41_verify_nax = false;
-        lane.guard.exercised_dsv41_trellis_nax = false;
         lane.guard.repetition_seen = false;
         // Nothing was streamed since the frontier (a sent event seals it): replay the kept
         // tokens through fresh grammar and parser state.
@@ -5889,58 +5877,40 @@ fn dsv41_verify_nax_hidden_reasoning_saves_frontier_without_reporting_an_unused_
 
 #[cfg(test)]
 #[test]
-fn dsv41_guard_reports_trellis_nax_only_after_a_hit() {
-    for plan in [
-        Plan::C_DS41_TRELLIS_NAX,
-        Plan::C_DS41_VERIFY_NAX,
-        Plan::C_DS41_TRELLIS_NAX | Plan::C_DS41_VERIFY_NAX,
-    ] {
-        let mut guard = Guard {
-            contract: None,
-            visible_stream: VisibleStream::new(false),
-            frontier: None,
-            decoded_lossy: false,
-            exercised_dsv41_verify_nax: false,
-            exercised_dsv41_trellis_nax: false,
-            rewound_for: None,
-            rerun_triggered: false,
-            repetition_seen: false,
-            triggers: Vec::new(),
-            fallback_recommended: false,
-            fallback_suppressed: false,
-        };
-        assert!(!guard.record_decode_plan(plan, 1, Dsv41NaxHits::default()));
-        assert!(!guard.decoded_lossy);
-        assert_eq!(guard.committed_plan(plan), Plan::EXACT);
-        if plan == Plan::C_DS41_TRELLIS_NAX {
-            assert!(!guard.record_decode_plan(plan, 16, Dsv41NaxHits { verify: 1, trellis: 0 }));
-            assert_eq!(guard.committed_plan(plan), Plan::EXACT);
-        }
+fn dsv41_guard_reports_verify_nax_only_after_a_hit() {
+    let plan = Plan::C_DS41_VERIFY_NAX;
+    let mut guard = Guard {
+        contract: None,
+        visible_stream: VisibleStream::new(false),
+        frontier: None,
+        decoded_lossy: false,
+        exercised_dsv41_verify_nax: false,
+        rewound_for: None,
+        rerun_triggered: false,
+        repetition_seen: false,
+        triggers: Vec::new(),
+        fallback_recommended: false,
+        fallback_suppressed: false,
+    };
+    assert!(!guard.record_decode_plan(plan, 1, Dsv41NaxHits::default()));
+    assert!(!guard.decoded_lossy);
+    assert_eq!(guard.committed_plan(plan), Plan::EXACT);
 
-        assert!(guard.record_decode_plan(plan, 1, Dsv41NaxHits { verify: 0, trellis: 1 }));
-        assert!(guard.decoded_lossy);
-        assert_eq!(guard.committed_plan(plan), plan);
-    }
+    assert!(guard.record_decode_plan(plan, 1, Dsv41NaxHits { verify: 1 }));
+    assert!(guard.decoded_lossy);
+    assert_eq!(guard.committed_plan(plan), plan);
 }
 
 #[cfg(test)]
 #[test]
 fn dsv41_copy_nonfinite_rewinds_to_the_exact_frontier() {
-    check_dsv41_copy_nonfinite_rewind(Plan::C_DS41_VERIFY_NAX, Dsv41NaxHits { verify: 1, trellis: 0 });
+    check_dsv41_copy_nonfinite_rewind(Plan::C_DS41_VERIFY_NAX, Dsv41NaxHits { verify: 1 });
 }
 
 #[cfg(test)]
 #[test]
 fn dsv41_copy_nonfinite_rewinds_after_shrinking_without_nax_hits() {
     check_dsv41_copy_nonfinite_rewind(Plan::C_DS41_VERIFY_NAX, Dsv41NaxHits::default());
-}
-
-#[cfg(test)]
-#[test]
-fn dsv41_trellis_nax_nonfinite_rewinds_one_row_to_the_exact_frontier() {
-    for plan in [Plan::C_DS41_TRELLIS_NAX, Plan::C_DS41_VERIFY_NAX] {
-        check_dsv41_copy_nonfinite_rewind(plan, Dsv41NaxHits { verify: 0, trellis: 1 });
-    }
 }
 
 #[cfg(test)]
@@ -5972,7 +5942,7 @@ fn check_dsv41_copy_nonfinite_rewind(plan: Plan, hits: Dsv41NaxHits) {
     lane.core.restart(&chat, &[]).unwrap();
     let mut slots: [Option<Lane<'_>>; 2] = [Some(lane), None];
     assert!(run.accept(&mut slots, 0, 3, None, Duration::ZERO).unwrap());
-    if hits.verify == 0 && hits.trellis == 0 {
+    if hits.verify == 0 {
         let guard = &mut slots[0].as_mut().unwrap().guard;
         assert!(guard.record_decode_plan(Plan::C_DS41_VERIFY_NAX, 16, Dsv41NaxHits::default()));
         assert!(guard.decoded_lossy);
@@ -5983,7 +5953,6 @@ fn check_dsv41_copy_nonfinite_rewind(plan: Plan, hits: Dsv41NaxHits) {
     assert_eq!(lane.guard.rewound_for, Some(Trigger::NonFinite));
     assert!(!lane.guard.decoded_lossy);
     assert!(!lane.guard.exercised_dsv41_verify_nax);
-    assert!(!lane.guard.exercised_dsv41_trellis_nax);
     assert_eq!(lane.session.plan(), Plan::EXACT);
     assert_eq!(lane.generation.ids, [3]);
     assert_eq!(lane.session.consumed(), 3);

@@ -298,6 +298,100 @@ void test_experts() {
     }
     throw std::runtime_error("accepted shared input signs for the down bank");
 }
+void test_h1_dot_sensitivity() {
+    #pragma clang fp reassociate(off) contract(off)
+    std::array<float, 16> a = {};
+    std::array<uint8_t, 16> b = {};
+    b.fill(1u);
+    // 1024.0 has ULP 2^-13. Two stride-8 half-ULP terms (2^-14 each) round away
+    // individually in ascending FMA, but sum to 1 full ULP under H1 stride-8 pairing.
+    a[0] = 1024.0f;
+    a[8] = 0x1p-14f;
+    a[9] = 0x1p-14f;
+    float fma_dot = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        fma_dot = std::fma(a[i], float(b[i]), fma_dot);
+    }
+    const float h1 = ref::h1_dot(a, b);
+    require(std::bit_cast<uint32_t>(fma_dot) == std::bit_cast<uint32_t>(1024.0f),
+            "ascending FMA rounds away two half-ULP stride-8 terms");
+    require(std::bit_cast<uint32_t>(h1) == std::bit_cast<uint32_t>(1024.0f + 0x1p-13f),
+            "H1 stride-8 pairing preserves the combined 1-ULP contribution");
+    require(std::bit_cast<uint32_t>(h1) != std::bit_cast<uint32_t>(fma_dot),
+            "H1 and ascending FMA must differ on non-associative stride-8 input");
+}
+
+void test_project_h1_matches_project() {
+    for (const auto& format : vectors) {
+        for (const auto& [k, rot] : {std::pair{1280, 256}, {2304, 256}, {5120, 1024}}) {
+            vf::Weights weights;
+            add_projection(weights, "proj", format, 128, k, rot);
+            const char* names[] = {"proj"};
+            const uint32_t widths[] = {static_cast<uint32_t>(format.code)};
+            weights.register_trellis_codes(names, widths);
+            weights.finalize_trellis();
+            const auto& p = *weights.trellis_linear("proj");
+            std::vector<float> input(k);
+            uint32_t seed = 0x51a7c309u ^ static_cast<uint32_t>(format.code) ^ uint32_t(k);
+            for (auto& v : input) {
+                v = float(int(next_word(seed) % 2047u) - 1023) / 16384.0f;
+            }
+            const auto serial = ref::project(p, input);
+            const auto h1 = ref::project_h1(p, input);
+            require(serial.size() == h1.size(), "project_h1 output size");
+            double signal = 0.0, error = 0.0;
+            for (size_t i = 0; i < serial.size(); ++i) {
+                const double expected = float(serial[i]);
+                const double delta = float(h1[i]) - expected;
+                signal += expected * expected;
+                error += delta * delta;
+            }
+            const double rel_l2 = std::sqrt(error / signal);
+            require(rel_l2 <= 5e-4, "project_h1 vs project rel_L2 <= 5e-4");
+        }
+    }
+
+    // Fixed sparse-integer input vector: exact H1 projection must match explicit signed Hadamard matrix.
+    {
+        vf::Weights weights;
+        add_projection(weights, "fixed", vectors[4], 128, 256, 256);
+        const char* names[] = {"fixed"};
+        const uint32_t widths[] = {static_cast<uint32_t>(vectors[4].code)};
+        weights.register_trellis_codes(names, widths);
+        weights.finalize_trellis();
+        const auto& p = *weights.trellis_linear("fixed");
+        const auto unpacked = ref::unpack(p);
+        std::vector<float> input(256, 0.0f);
+        input[0] = 8.0f;
+        input[5] = -1.0f;
+        input[31] = 2.0f;
+        const auto out_words = ref::project_h1(p, input);
+        const auto out_unpacked = ref::project_h1(p, unpacked, input);
+        const auto serial = ref::project(p, input);
+        require(out_words.size() == 128 && out_unpacked.size() == 128, "fixed project_h1 output size");
+        for (size_t i = 0; i < 128; ++i) {
+            require(std::bit_cast<uint16_t>(out_words[i]) == std::bit_cast<uint16_t>(out_unpacked[i]),
+                    "project_h1 packed vs unpacked bit match");
+            require(std::bit_cast<uint16_t>(out_words[i]) == std::bit_cast<uint16_t>(serial[i]),
+                    "fixed integral input project_h1 vs serial bit match");
+        }
+        bool threw_neg = false;
+        try {
+            (void)ref::project_h1(p, unpacked, input, -1);
+        } catch (const std::out_of_range&) {
+            threw_neg = true;
+        }
+        require(threw_neg, "project_h1 unpacked must reject negative expert index");
+        bool threw_oob = false;
+        try {
+            (void)ref::project_h1(p, unpacked, input, 1);
+        } catch (const std::out_of_range&) {
+            threw_oob = true;
+        }
+        require(threw_oob, "project_h1 unpacked must reject out-of-range expert index");
+    }
+}
+
 void test_trellis_rejects_strided_weights() {
     vf::Weights weights;
     add_projection(weights, "proj", vectors[0], 128, 128, 128);
@@ -323,6 +417,8 @@ int main() {
         mx::set_default_device(mx::Device::cpu);
         test_tiles();
         test_projections();
+        test_h1_dot_sensitivity();
+        test_project_h1_matches_project();
         test_decode_centre_uses_unrounded_input();
         test_decode_dot_scales_before_half_rounding();
         test_experts();

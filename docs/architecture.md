@@ -199,15 +199,17 @@ draft, `auto` and `fast` use `Plan::C_DS41_PREFILL` by default. Compatible spars
 attention uses Metal 4 NAX for prefill chunks of at least 16 rows on NAX GPUs.
 Shorter chunks and `--precision exact` use exact kernels. Deferred Cone chunks replay
 with the prefill route that created them. Decode and DSpark keep their exact
-attention paths under these defaults. Trellis projections use row-exact prefill by
-default. The explicit `C_DS41_TRELLIS_PREFILL` candidate enables Trellis GEMM from
-five rows and is independent of the sparse attention candidate. The explicit greedy
-decode candidate `C_DS41_TRELLIS_NAX` uses the Metal tensor unit for eligible Trellis
-projections from one row. It uses the same 16-row tile for decode and verification
-and splits wider inputs into 16-row slices. The route requires an input rotation
-of 128 to 4,096 elements and at least 40 threadgroups for a single K split or
-80 threadgroups when multiple splits must merge. `C_DS41_VERIFY_NAX` uses the same Trellis
-route. Both candidates keep row-exact Trellis decode outside the eligible shapes.
+attention paths under these defaults. Trellis dense projections and routed MoE banks
+use the same pairwise per-segment reduction order on scalar and NAX kernels by default
+with no candidate flag, across all legal input rotations (`128` to `8,192`) without a
+threadgroup floor. On NAX GPUs, dense Trellis runs `half x uchar -> float` tensor-unit
+row kernels (`nax_rows`) up to 16 rows when alignment and threadgroup SRAM bounds pass
+(`nax_rows_supported`) and `dense_prefill_nax` above 16 rows when tile-aligned
+(`N % 128 == 0`, `K % 64 == 0`), falling back to scalar kernels otherwise. Routed MoE
+runs `decode_union` for narrow batches and `trellis_moe_prefill_nax_fused` for prefill
+above 32 rows (or from 5 rows on small expert banks where `rows * topk >= 4 * experts`).
+GPUs without NAX run scalar `dense_decode` / `dense_prefill_exact` and
+`decode_union` / `trellis_moe_prefill_exact` with bit-identical reduction order.
 The explicit
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never

@@ -36,8 +36,7 @@ use vesperforge::{
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
     text::{DualStats, MTP_VERIFY_ROWS, SavepointId, TextModel, TextSession,
-        dsv41_nax_sparse_prefill_calls, dsv41_trellis_nax_hits, dsv41_trellis_prefill_hits,
-        dsv41_verify_nax_hits, nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
+        dsv41_nax_sparse_prefill_calls, dsv41_verify_nax_hits, nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
         nax_verify_sdpa_calls_by_width},
 };
 
@@ -1753,10 +1752,7 @@ mod fast_gate {
     const REPLAY_ROUNDS: usize = 20;
     const REPLAY_TOKEN_BUDGET: usize = 4096;
     const PROGRESS_INTERVAL: usize = 25;
-    const ALLOWED_PLANS: Plan = Plan::C_DS41_VERIFY_NAX
-        .union(Plan::C_DS41_TRELLIS_PREFILL)
-        .union(Plan::C_DS41_TRELLIS_NAX)
-        .union(Plan::C_DS41_PREFILL);
+    const ALLOWED_PLANS: Plan = Plan::C_DS41_VERIFY_NAX.union(Plan::C_DS41_PREFILL);
 
     fn parse_candidate_plan(raw: &str) -> Result<Plan> {
         let Some(plan) = precision::parse_candidate_plan_override(Some(raw))? else {
@@ -1774,33 +1770,12 @@ mod fast_gate {
         Ok(plan)
     }
 
-    const fn min_width_for_plan(plan: Plan) -> usize {
-        if plan.contains(Plan::C_DS41_VERIFY_NAX) {
-            DEEPSEEK_WIDE_ROWS
+    const fn candidate_decode_hits(plan: Plan, verify_hits: u64) -> Option<u64> {
+        if plan.contains(Plan::C_DS41_VERIFY_NAX) && verify_hits > 0 {
+            Some(verify_hits)
         } else {
-            1
+            None
         }
-    }
-
-    const fn candidate_decode_hits(
-        plan: Plan,
-        verify_hits: u64,
-        trellis_hits: u64,
-    ) -> Option<u64> {
-        let mut hits = 0;
-        if plan.contains(Plan::C_DS41_VERIFY_NAX) {
-            if verify_hits == 0 {
-                return None;
-            }
-            hits += verify_hits;
-        }
-        if plan.contains(Plan::C_DS41_TRELLIS_NAX) {
-            if trellis_hits == 0 {
-                return None;
-            }
-            hits += trellis_hits;
-        }
-        if hits > 0 { Some(hits) } else { None }
     }
 
     #[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -2051,7 +2026,6 @@ mod fast_gate {
             let matrix = &self.matrix;
             let scope = &matrix.scope;
             let plan = parse_candidate_plan(&scope.candidate_plan)?;
-            let min_width = min_width_for_plan(plan);
             if !matrix.eligible
                 || scope.schema_version != 1
                 || scope.model_id.trim().is_empty()
@@ -2060,7 +2034,7 @@ mod fast_gate {
                     .commit
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                || !(min_width..=DEEPSEEK_MAX_WIDE_ROWS).contains(&scope.exact_width)
+                || !(DEEPSEEK_WIDE_ROWS..=DEEPSEEK_MAX_WIDE_ROWS).contains(&scope.exact_width)
                 || scope.sampling_seeds.len() < 2
                 || scope.sampling_seeds.len() % 2 != 0
                 || scope.sampling_seeds.iter().collect::<BTreeSet<_>>().len()
@@ -2496,23 +2470,16 @@ mod fast_gate {
         }
     }
 
-    fn check_prefill_leaks(plan: Plan, trellis_prefill_hits: u64, sparse_prefill_hits: u64) -> Result<()> {
-        if !plan.contains(Plan::C_DS41_TRELLIS_PREFILL) && trellis_prefill_hits != 0 {
-            return Err("prefill unexpectedly launched trellis NAX".into());
-        }
+    fn check_prefill_leaks(plan: Plan, sparse_prefill_hits: u64) -> Result<()> {
         if !plan.contains(Plan::C_DS41_PREFILL) && sparse_prefill_hits != 0 {
             return Err("prefill unexpectedly launched sparse NAX".into());
         }
         Ok(())
     }
 
-    fn check_decode_leaks(plan: Plan, verify_hits: u64, trellis_hits: u64) -> Result<()> {
+    fn check_decode_leaks(plan: Plan, verify_hits: u64) -> Result<()> {
         if !plan.contains(Plan::C_DS41_VERIFY_NAX) && verify_hits != 0 {
             return Err("decode unexpectedly launched verify NAX".into());
-        }
-        if !plan.intersects(Plan::C_DS41_VERIFY_NAX | Plan::C_DS41_TRELLIS_NAX) && trellis_hits != 0
-        {
-            return Err("decode unexpectedly launched trellis NAX".into());
         }
         Ok(())
     }
@@ -2524,20 +2491,15 @@ mod fast_gate {
     ) -> Result<(TextSession<'a>, Vec<f32>, bool)> {
         let plan = arm.plan()?;
         let mut session = arm.gate.session(context, plan)?;
-        let prior_trellis_prefill = dsv41_trellis_prefill_hits();
         let prior_sparse_prefill = dsv41_nax_sparse_prefill_calls();
         let logits = session.prefill(prompt)?.logits;
-        let trellis_prefill_hits = dsv41_trellis_prefill_hits().wrapping_sub(prior_trellis_prefill);
         let sparse_prefill_hits =
             dsv41_nax_sparse_prefill_calls().wrapping_sub(prior_sparse_prefill);
-        check_prefill_leaks(plan, trellis_prefill_hits, sparse_prefill_hits)?;
+        check_prefill_leaks(plan, sparse_prefill_hits)?;
         let prefill_ok = if arm.candidate_plan.is_some() {
-            (!arm.plan.contains(Plan::C_DS41_TRELLIS_PREFILL)
-                || prompt.len() < 5
-                || trellis_prefill_hits > 0)
-                && (!arm.plan.contains(Plan::C_DS41_PREFILL)
-                    || prompt.len() < 16
-                    || sparse_prefill_hits > 0)
+            !arm.plan.contains(Plan::C_DS41_PREFILL)
+                || prompt.len() < 16
+                || sparse_prefill_hits > 0
         } else {
             true
         };
@@ -2572,12 +2534,10 @@ mod fast_gate {
                     .checked_add(budget)
                     .ok_or("neighbor context budget overflows")?;
                 let mut session = gate.session(context, prefill_plan)?;
-                let prior_trellis_prefill = dsv41_trellis_prefill_hits();
                 let prior_sparse_prefill = dsv41_nax_sparse_prefill_calls();
                 session.prefill(&lane.prompt)?;
                 check_prefill_leaks(
                     prefill_plan,
-                    dsv41_trellis_prefill_hits().wrapping_sub(prior_trellis_prefill),
                     dsv41_nax_sparse_prefill_calls().wrapping_sub(prior_sparse_prefill),
                 )?;
                 let mark = session.savepoint()?;
@@ -2715,7 +2675,6 @@ mod fast_gate {
                 .collect();
             let width = lanes.len();
             let prior_verify = dsv41_verify_nax_hits();
-            let prior_trellis = dsv41_trellis_nax_hits();
             let token = if sampling.is_greedy_unconstrained() {
                 self.arm.gate.batch_decode(&mut lanes, None, capture)?[0]
             } else {
@@ -2736,9 +2695,8 @@ mod fast_gate {
                 Plan::EXACT
             };
             let verify_hits = dsv41_verify_nax_hits().wrapping_sub(prior_verify);
-            let trellis_hits = dsv41_trellis_nax_hits().wrapping_sub(prior_trellis);
-            check_decode_leaks(active_plan, verify_hits, trellis_hits)?;
-            let hits = candidate_decode_hits(self.arm.plan, verify_hits, trellis_hits).unwrap_or(0);
+            check_decode_leaks(active_plan, verify_hits)?;
+            let hits = candidate_decode_hits(self.arm.plan, verify_hits).unwrap_or(0);
             self.tick += 1;
             Ok(DecodeTick { token, width, hits })
         }
@@ -2914,12 +2872,10 @@ mod fast_gate {
         for pair in work.targets.windows(2) {
             let (token, target) = (pair[0], pair[1]);
             let prior_verify = dsv41_verify_nax_hits();
-            let prior_trellis = dsv41_trellis_nax_hits();
             let exact_out = exact.decode_capture(token, 0)?;
             check_decode_leaks(
                 Plan::EXACT,
                 dsv41_verify_nax_hits().wrapping_sub(prior_verify),
-                dsv41_trellis_nax_hits().wrapping_sub(prior_trellis),
             )?;
             reference(&exact_out.logits, target)?;
             let tick = candidate.decode(token, Some(1), &greedy)?;
@@ -3113,31 +3069,14 @@ mod fast_gate {
                     break StopReason::MaxOutputTokens;
                 }
                 if evidence.perturbation.is_some() {
-                    if self.pool.sessions.is_empty() {
-                        let prior_verify = dsv41_verify_nax_hits();
-                        let prior_trellis = dsv41_trellis_nax_hits();
-                        let mut logits = self.victim.decode(token)?.logits;
-                        check_decode_leaks(
-                            Plan::EXACT,
-                            dsv41_verify_nax_hits().wrapping_sub(prior_verify),
-                            dsv41_trellis_nax_hits().wrapping_sub(prior_trellis),
-                        )?;
-                        evidence.width = evidence.width.max(1);
-                        if sampling.is_greedy_unconstrained() {
-                            coverage.observe(0);
-                        }
-                        self.tick += 1;
-                        token = draw(&mut logits, sampling, self.victim.consumed(), evidence)?;
-                    } else {
-                        // Advance the full W-wide exact batch and capture lane 0 logits in one pass.
-                        let next = self.decode(token, Some(0), &SamplingSpec::default())?;
-                        let mut logits = self.victim.take_captured_logits(0)?;
-                        evidence.width = evidence.width.max(next.width);
-                        if sampling.is_greedy_unconstrained() {
-                            coverage.observe(next.hits);
-                        }
-                        token = draw(&mut logits, sampling, self.victim.consumed(), evidence)?;
+                    // Advance the full W-wide exact batch and capture lane 0 logits in one pass.
+                    let next = self.decode(token, Some(0), &SamplingSpec::default())?;
+                    let mut logits = self.victim.take_captured_logits(0)?;
+                    evidence.width = evidence.width.max(next.width);
+                    if sampling.is_greedy_unconstrained() {
+                        coverage.observe(next.hits);
                     }
+                    token = draw(&mut logits, sampling, self.victim.consumed(), evidence)?;
                 } else {
                     let next = self.decode(token, None, sampling)?;
                     evidence.width = evidence.width.max(next.width);
@@ -5124,34 +5063,24 @@ mod fast_gate {
         }
 
         #[test]
-        fn candidate_plan_and_width_matrix_validates_trellis_and_verify_plans() {
-            let trellis_both = Plan::C_DS41_TRELLIS_PREFILL | Plan::C_DS41_TRELLIS_NAX;
-            let all_three = Plan::C_DS41_VERIFY_NAX | trellis_both;
-            assert_eq!(trellis_both.bits(), 0x0c00_0000);
-            assert_eq!(all_three.bits(), 0x0e00_0000);
+        fn candidate_plan_and_width_matrix_validates_verify_plans() {
+            let both = Plan::C_DS41_VERIFY_NAX | Plan::C_DS41_PREFILL;
+            assert_eq!(both.bits(), 0x0240_0000);
 
             let cases: &[(&str, usize, Option<Plan>)] = &[
-                ("0x0c000000", 1, Some(trellis_both)),
-                ("0xc000000", 2, Some(trellis_both)),
-                ("0x0c000000", 16, Some(trellis_both)),
-                ("0x0c000000", 32, Some(trellis_both)),
-                ("0x0c000000", 33, None),
-                ("C_DS41_TRELLIS_NAX", 1, Some(Plan::C_DS41_TRELLIS_NAX)),
                 // Prefill-only plans without a decode acceleration bit are refused.
-                ("C_DS41_TRELLIS_PREFILL", 1, None),
                 ("C_DS41_PREFILL", 1, None),
-                ("0x0c400000", 1, Some(trellis_both | Plan::C_DS41_PREFILL)),
+                ("C_DS41_PREFILL", 16, None),
                 ("C_DS41_VERIFY_NAX", 1, None),
                 ("C_DS41_VERIFY_NAX", 2, None),
                 ("C_DS41_VERIFY_NAX", 15, None),
                 ("C_DS41_VERIFY_NAX", 16, Some(Plan::C_DS41_VERIFY_NAX)),
                 ("C_DS41_VERIFY_NAX", 32, Some(Plan::C_DS41_VERIFY_NAX)),
-                ("0x0e000000", 1, None),
-                ("0x0e000000", 2, None),
-                ("0x0e000000", 15, None),
-                ("0x0e000000", 16, Some(all_three)),
-                ("0x0e000000", 32, Some(all_three)),
-                ("0x0e400000", 16, Some(all_three | Plan::C_DS41_PREFILL)),
+                ("C_DS41_VERIFY_NAX", 33, None),
+                ("0x02400000", 1, None),
+                ("0x02400000", 15, None),
+                ("0x02400000", 16, Some(both)),
+                ("0x02400000", 32, Some(both)),
                 ("EXACT", 16, None),
                 ("0x0", 16, None),
                 ("C_VERIFY_NAX_QMV", 16, None),
@@ -5172,43 +5101,19 @@ mod fast_gate {
                 }
             }
 
-            // Per-bit decode coverage rejects partial hits.
-            assert_eq!(candidate_decode_hits(Plan::C_DS41_VERIFY_NAX, 3, 0), Some(3));
-            assert_eq!(candidate_decode_hits(Plan::C_DS41_VERIFY_NAX, 0, 5), None);
-            assert_eq!(candidate_decode_hits(Plan::C_DS41_TRELLIS_NAX, 0, 5), Some(5));
-            assert_eq!(candidate_decode_hits(Plan::C_DS41_TRELLIS_NAX, 3, 0), None);
-            assert_eq!(candidate_decode_hits(trellis_both, 0, 5), Some(5));
-            assert_eq!(candidate_decode_hits(trellis_both, 3, 0), None);
-            assert_eq!(candidate_decode_hits(all_three, 3, 0), None);
-            assert_eq!(candidate_decode_hits(all_three, 0, 5), None);
-            assert_eq!(candidate_decode_hits(all_three, 3, 5), Some(8));
+            // Decode coverage requires verify NAX hits.
+            assert_eq!(candidate_decode_hits(Plan::C_DS41_VERIFY_NAX, 3), Some(3));
+            assert_eq!(candidate_decode_hits(Plan::C_DS41_VERIFY_NAX, 0), None);
+            assert_eq!(candidate_decode_hits(both, 3), Some(3));
+            assert_eq!(candidate_decode_hits(both, 0), None);
 
-            // Per-bit leak checks reject unrequested NAX launches while allowing VERIFY_NAX -> trellis decode.
-            assert!(check_decode_leaks(Plan::EXACT, 0, 0).is_ok());
-            assert!(check_decode_leaks(Plan::EXACT, 1, 0).is_err());
-            assert!(check_decode_leaks(Plan::EXACT, 0, 1).is_err());
-            assert!(check_decode_leaks(Plan::C_DS41_VERIFY_NAX, 1, 1).is_ok());
-            assert!(check_decode_leaks(Plan::C_DS41_TRELLIS_NAX, 0, 1).is_ok());
-            assert!(check_decode_leaks(Plan::C_DS41_TRELLIS_NAX, 1, 1).is_err());
-            assert!(check_prefill_leaks(Plan::EXACT, 0, 0).is_ok());
-            assert!(check_prefill_leaks(Plan::EXACT, 1, 0).is_err());
-            assert!(check_prefill_leaks(Plan::EXACT, 0, 1).is_err());
-            assert!(check_prefill_leaks(Plan::C_DS41_TRELLIS_PREFILL, 1, 0).is_ok());
-            assert!(check_prefill_leaks(Plan::C_DS41_TRELLIS_PREFILL, 1, 1).is_err());
-            assert!(check_prefill_leaks(Plan::C_DS41_PREFILL, 0, 1).is_ok());
-            assert!(check_prefill_leaks(Plan::C_DS41_PREFILL, 1, 1).is_err());
-
-            // One frozen suite with 15 neighbors validates across W=1, 2, 4, 16.
-            let wide = envelope_with("0x0c000000", 16);
-            let frozen_suite = wide["suite_json"].as_str().unwrap().to_owned();
-            let frozen_sha = digest(frozen_suite.as_bytes());
-            for width in [1usize, 2, 4, 16] {
-                let mut reused = envelope_with("0x0c000000", width);
-                reused["suite_json"] = json!(frozen_suite);
-                reused["matrix"]["scope"]["suite_sha256"] = json!(frozen_sha);
-                let request: Request = serde_json::from_value(reused).unwrap();
-                assert!(request.validate().is_ok(), "frozen suite reuse failed at W={width}");
-            }
+            // Leak checks reject unrequested verify or sparse NAX launches.
+            assert!(check_decode_leaks(Plan::EXACT, 0).is_ok());
+            assert!(check_decode_leaks(Plan::EXACT, 1).is_err());
+            assert!(check_decode_leaks(Plan::C_DS41_VERIFY_NAX, 1).is_ok());
+            assert!(check_prefill_leaks(Plan::EXACT, 0).is_ok());
+            assert!(check_prefill_leaks(Plan::EXACT, 1).is_err());
+            assert!(check_prefill_leaks(Plan::C_DS41_PREFILL, 1).is_ok());
 
             // case_filter accepts valid subsets and rejects empty, duplicate or unknown entries.
             let mut filtered = envelope_with("C_DS41_VERIFY_NAX", 16);
@@ -5233,139 +5138,6 @@ mod fast_gate {
                     .validate()
                     .is_err());
             }
-        }
-
-        #[test]
-        fn singleton_width_one_comparison_and_generation_run_without_neighbors() {
-            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
-            let chat = chat::Chat::load(&primary.0).unwrap();
-            let plan = Plan::C_DS41_TRELLIS_PREFILL | Plan::C_DS41_TRELLIS_NAX;
-            let gate = load(primary.0.clone(), 1, plan).unwrap();
-            let exact = Arm {
-                gate: &gate,
-                quant: "q6",
-                candidate_plan: None,
-                plan: Plan::EXACT,
-                one_ulp: false,
-            };
-            let one_ulp = Arm {
-                one_ulp: true,
-                ..exact
-            };
-            let candidate = Arm {
-                candidate_plan: Some("0xc000000"),
-                plan,
-                ..exact
-            };
-            let fixture: Comparison = serde_json::from_value(json!({
-                "prompt_ids": (16..52).collect::<Vec<_>>(),
-                "reference_ids": [60, 61, 62],
-                "expected_answer": "token24",
-                "context_tokens": 256,
-                "max_output_tokens": 4,
-                "temperature": 0.8,
-            }))
-            .unwrap();
-            let work = ComparisonWork::new(&fixture, &chat, 0).unwrap();
-            let mut lazy = LazyNeighborPool::new(&gate, &[], 4);
-            let exact_pool = lazy.get_or_init(exact.plan().unwrap()).unwrap();
-            assert_eq!(exact_pool.prefills, 0);
-            assert!(exact_pool.sessions.is_empty());
-
-            let exact_row = comparison_observation(
-                &exact,
-                &work,
-                &chat,
-                exact_pool,
-                &[7, 8],
-                exact.evidence(0).unwrap(),
-                Totals { kl: 0.0, nll: 1.0 },
-                None,
-            )
-            .unwrap();
-            assert_eq!(exact_row["observed_W"], 1);
-            assert_eq!(exact_row["applied_plan"], "EXACT");
-            let exact_speed = exact_row["speed"].as_f64().unwrap();
-            let ulp_row = comparison_observation(
-                &one_ulp,
-                &work,
-                &chat,
-                exact_pool,
-                &[7, 8],
-                one_ulp.evidence(0).unwrap(),
-                Totals { kl: 1e-9, nll: 1.0 },
-                Some(exact_speed),
-            )
-            .unwrap();
-            assert_eq!(ulp_row["observed_W"], 1);
-            assert_eq!(ulp_row["speed"], exact_speed);
-            assert_eq!(ulp_row["max_perturbation_ulp"], 1);
-
-            let cand_pool = lazy.get_or_init(candidate.plan().unwrap()).unwrap();
-            let (speed, width, timing) = timed_decode(&candidate, &work, cand_pool).unwrap();
-            assert!(speed.is_finite() && speed > 0.0);
-            assert_eq!(width, 1);
-            // Fixture::new() has affine weights only, so Trellis NAX hits must stay zero and report fallback.
-            assert_eq!(timing.hits, 0);
-            assert!(timing.fallback);
-            let cand_row = comparison_observation(
-                &candidate,
-                &work,
-                &chat,
-                cand_pool,
-                &[7, 8],
-                candidate.evidence(0).unwrap(),
-                Totals { kl: 0.0, nll: 1.0 },
-                None,
-            )
-            .unwrap();
-            assert_eq!(cand_row["observed_W"], 1);
-            assert_eq!(cand_row["coverage_hits"], 0);
-            assert_eq!(cand_row["applied_plan"], Value::Null);
-            assert_eq!(cand_row["stock_fallback"], true);
-        }
-
-        #[test]
-        fn combined_trellis_plan_refuses_affine_only_checkpoint_without_trellis_hits() {
-            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
-            let lower = super::super::deepseek_fixture::Fixture::with_affine_dense(64);
-            let mut input = envelope_with("0xe000000", 16);
-            let mut suite: Value =
-                serde_json::from_str(input["suite_json"].as_str().unwrap()).unwrap();
-            let plan = Plan::C_DS41_VERIFY_NAX
-                | Plan::C_DS41_TRELLIS_PREFILL
-                | Plan::C_DS41_TRELLIS_NAX;
-            let fingerprint = |path: &Path| {
-                let gate = load(path.to_owned(), 16, plan).unwrap();
-                hex_sha256(&gate.model().unwrap().source_weight_fingerprint().unwrap())
-            };
-            suite["source_weight_fingerprints"] = json!({
-                "q6": fingerprint(&primary.0),
-                "q4": fingerprint(&lower.0),
-            });
-            let suite = suite.to_string();
-            input["matrix"]["scope"]["suite_sha256"] = json!(digest(suite.as_bytes()));
-            input["suite_json"] = json!(suite);
-            for arm in ARMS {
-                input["matrix"]["arms"][arm]["argv"][2] = json!(if arm == "lower_quant" {
-                    &lower.0
-                } else {
-                    &primary.0
-                });
-            }
-            let mut output = Vec::new();
-            let err = run_with_io(
-                ["--fast-gate-v1".into()],
-                input.to_string().as_bytes(),
-                &mut output,
-            )
-            .unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("candidate prefill did not exercise requested NAX plan"),
-                "unexpected error: {err}"
-            );
-            assert!(output.is_empty());
         }
     }
 }

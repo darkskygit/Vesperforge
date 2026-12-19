@@ -428,8 +428,7 @@ inline void inject_dspark_context_kv(const Weights& weights,
                                      Session& session,
                                      const std::vector<Array>& taps,
                                      int start_pos,
-                                     bool exact_lanes,
-                                     bool exact_trellis = false) {
+                                     bool exact_lanes) {
     if (!cfg.has_dspark() || taps.empty()) {
         return;
     }
@@ -459,13 +458,13 @@ inline void inject_dspark_context_kv(const Weights& weights,
     Array captured = (sliced.size() == 1) ? sliced[0] : mx::concatenate(sliced, -1);
 
     const std::string p0 = dspark_key(prefix, "mtp.0");
-    auto main_proj = decode_linear(weights, captured, p0 + ".main_proj", exact_lanes, false, exact_trellis);
+    auto main_proj = decode_linear(weights, captured, p0 + ".main_proj", exact_lanes);
     auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
 
     const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
         const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
-        auto kv = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes, false, exact_trellis),
+        auto kv = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
                            weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
         kv = rope::apply_partial_traditional_gpu(kv, inv_freqs, pos_base, 1, cfg.rope_head_dim, false);
         kv = quant::act_quant_bf16_gpu(kv, cfg.swa_main_group_size);

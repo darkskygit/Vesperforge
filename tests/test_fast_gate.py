@@ -375,20 +375,8 @@ class FastGateTests(unittest.TestCase):
             self.assertIn("--out must differ from --records", error.getvalue())
             self.assertEqual(records.read_bytes(), data)
 
-    def test_singleton_eligibility_separates_trellis_and_wide_verify_plans(self):
-        for plan in ("C_DS41_TRELLIS_NAX", "0x0c000000", "0x0c400000"):
-            with self.subTest(singleton_plan=plan):
-                scope, rows, suite = fixture(width=1, plan=plan)
-                matrix = gate.plan_matrix(scope, gate.parse_suite(suite)[1])
-                self.assertTrue(matrix["eligible"])
-                self.assertEqual(set(matrix["arms"]), set(gate.ARMS))
-                self.assertTrue(all(cell["neighbor_lanes"] == 0 for cell in matrix["cells"]))
-                verdict = gate.evaluate(scope, rows, suite)
-                self.assertEqual(verdict["verdict"], "CERTIFIED", verdict["issues"])
-                self.assertEqual(verdict["exact_W"], 1)
-                self.assertEqual(verdict["candidate_plan"], gate.candidate_plan(plan))
-
-        for plan in ("C_DS41_TRELLIS_PREFILL", "C_DS41_PREFILL", "0x04400000"):
+    def test_deepseek_eligibility_enforces_decode_and_wide_verify_width(self):
+        for plan in ("C_DS41_PREFILL", "0x00400000"):
             for width in (1, 16):
                 with self.subTest(prefill_only=plan, width=width):
                     scope, rows, suite = fixture(width=width, plan=plan)
@@ -398,7 +386,7 @@ class FastGateTests(unittest.TestCase):
                     self.assertEqual(verdict["verdict"], "NOT_CERTIFIED")
                     self.assertIn("prefill-only DeepSeek plan", verdict["issues"][0])
 
-        for plan in ("C_DS41_VERIFY_NAX", "0x02000000", "0x0e000000"):
+        for plan in ("C_DS41_VERIFY_NAX", "0x02000000", "0x02400000"):
             for bad_width in (1, 2, 15):
                 with self.subTest(wide_plan=plan, bad_width=bad_width):
                     scope_bad, rows_bad, suite = fixture(width=bad_width, plan=plan)

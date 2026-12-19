@@ -53,10 +53,9 @@ inline Array narrow_verify_nax_project(const Weights& weights, const Array& x,
 }
 
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
-                           bool exact_lanes, bool verify_nax = false, bool exact_trellis = false,
-                           bool trellis_nax = false) {
+                           bool exact_lanes, bool verify_nax = false) {
     if (const auto* tr = weights.trellis_linear(key)) {
-        return trellis::project_linear(*tr, x, exact_lanes || exact_trellis, trellis_nax || verify_nax);
+        return trellis::project_linear(*tr, x);
     }
     if (verify_nax && mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
         if (x.shape(0) >= kVerifyNaxMinRows) {

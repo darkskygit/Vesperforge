@@ -9065,6 +9065,341 @@ void test_decode_kernel_prewarm() {
                 stats.affine_shapes, stats.shared_shapes, stats.dispatches, prewarm_ms);
 }
 
+void test_snapshot_rejects_v1_payloads() {
+    require_true(kSnapshotVersion == 2u, "DeepSeek snapshot version must be 2");
+    auto cfg = Config::mini_4();
+    cfg.engram_layers.clear();
+    auto model = build_mini_model(cfg, 8001u);
+
+    std::vector<int32_t> prompt(260);
+    for (int i = 0; i < 260; ++i) prompt[static_cast<size_t>(i)] = (i * 13 + 3) % cfg.vocab_size;
+    Session orig(cfg);
+    std::vector<Session*> sv{&orig};
+    std::vector<Array> out;
+    forward_prefill_cohort(model, sv, {{prompt, {}, true, false, false}}, nullptr,
+                           vf::precision::exact, false, out);
+
+    const SnapshotIdentity id_v2{8001u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const auto blocks = export_blocks(orig, id_v2);
+    const auto anchor = export_anchor(orig, id_v2);
+    require_true(blocks.size() == 1 && !anchor.empty(), "260-token snapshot must produce one DB42 block and one DA42 anchor");
+
+    {
+        Session ok(cfg);
+        import_snapshot(ok, blocks, anchor, id_v2);
+        require_true(ok.cursor == orig.cursor, "v2 snapshot import must restore cursor");
+    }
+
+    auto patch_v1 = [](std::vector<uint8_t> raw) {
+        require_true(raw.size() >= 32, "snapshot payload too short");
+        const uint32_t v1 = 1u;
+        std::memcpy(raw.data() + 4, &v1, sizeof(v1));
+        std::memcpy(raw.data() + 28, &v1, sizeof(v1));
+        return raw;
+    };
+    const std::vector<std::vector<uint8_t>> blocks_v1{patch_v1(blocks[0])};
+    const auto anchor_v1 = patch_v1(anchor);
+    const SnapshotIdentity id_v1{8001u, config_digest(cfg), vf::precision::exact, 1u};
+
+    auto assert_rejected = [&](const std::vector<std::vector<uint8_t>>& b,
+                               const std::vector<uint8_t>& a,
+                               const SnapshotIdentity& id,
+                               const char* label) {
+        Session s(cfg);
+        std::string err;
+        try {
+            import_snapshot(s, b, a, id);
+        } catch (const std::invalid_argument& e) {
+            err = e.what();
+        }
+        require_true(err.find("unsupported") != std::string::npos && err.find("version") != std::string::npos,
+                     std::string(label) + " (got: " + err + ")");
+    };
+    assert_rejected(blocks_v1, anchor, id_v2, "DB42 v1 payload must be rejected against v2 identity");
+    assert_rejected(blocks, anchor_v1, id_v2, "DA42 v1 payload must be rejected against v2 identity");
+    assert_rejected(blocks_v1, anchor_v1, id_v1, "DB42/DA42 v1 payload must be rejected even with v1 identity");
+    std::puts("[snapshot v2] DB42 and DA42 reject legacy format_version == 1 payloads");
+}
+
+void test_trellis_full_model_end_to_end_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.hidden_size = 128;
+    cfg.q_lora_rank = 128;
+    cfg.num_heads = 4;
+    cfg.head_dim = 128;
+    cfg.rope_head_dim = 64;
+    cfg.o_lora_rank = 64;
+    cfg.o_groups = 1;
+    cfg.moe_inter_dim = 128;
+    cfg.moe_experts = 4;
+    cfg.moe_topk = 2;
+    cfg.shared_experts = 1;
+    cfg.vocab_size = 128;
+    cfg.window_size = 16;
+    cfg.swa_ring_size = 32;
+    cfg.prefill_chunk_rows = 2048;
+    cfg.engram_layers.clear();
+    cfg.dspark_num_stages = 1;
+    cfg.dspark_noise_token_id = cfg.vocab_size - 1;
+    cfg.dspark_target_layer_ids = {2, 3};
+    cfg.dspark_block_size = 4;
+    cfg.dspark_ring_size = 32;
+    cfg.dspark_n_routed_experts = cfg.moe_experts;
+    cfg.dspark_num_experts_per_tok = cfg.moe_topk;
+    cfg.dspark_markov_rank = 16;
+
+    auto model = build_mini_model(cfg, 8101u);
+
+    // Attach 1-stage DSpark weights reusing layer 0 layout.
+    const auto source = model.layer_key(0) + ".";
+    const auto stage = model.key("mtp.0");
+    std::vector<std::pair<std::string, Array>> stage_weights;
+    for (const auto& [key, tensor] : model.weights.tensors) {
+        if (key.starts_with(source)) {
+            stage_weights.emplace_back(stage + "." + key.substr(source.size()), tensor);
+        }
+    }
+    for (auto& [key, tensor] : stage_weights) insert_tensor(model.weights, key, std::move(tensor));
+    insert_tensor(model.weights, stage + ".main_proj.weight",
+                  synth_array({cfg.hidden_size, 2 * cfg.hidden_size}, mx::bfloat16, 8102u, 0.08f));
+    insert_tensor(model.weights, stage + ".main_norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+    insert_tensor(model.weights, stage + ".norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+    insert_tensor(model.weights, stage + ".markov_head.embed.weight",
+                  synth_array({cfg.vocab_size, cfg.dspark_markov_rank}, mx::bfloat16, 8103u, 0.12f));
+    insert_tensor(model.weights, stage + ".markov_head.head.weight",
+                  synth_array({cfg.vocab_size, cfg.dspark_markov_rank}, mx::bfloat16, 8104u, 0.12f));
+    insert_tensor(model.weights, stage + ".confidence_head.proj.weight",
+                  synth_array({1, cfg.hidden_size + cfg.dspark_markov_rank}, mx::bfloat16, 8105u, 0.2f));
+
+    // Convert dense projections, shared experts, routed MoE banks and head to Trellis weights.
+    uint32_t rng_state = 8106u;
+    auto rng = [&]() -> uint32_t {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 17;
+        rng_state ^= rng_state << 5;
+        return rng_state;
+    };
+    std::vector<std::string> trellis_keys;
+    std::vector<uint32_t> trellis_widths;
+    auto add_trellis = [&](const std::string& key, vf::TrellisCode code, int n, int k, int experts, bool shared) {
+        const int width = static_cast<int>(code);
+        const size_t e = static_cast<size_t>(std::max(1, experts));
+        std::vector<uint32_t> words(e * static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
+        for (auto& w : words) w = rng();
+        std::vector<float> rscale(e * static_cast<size_t>(n));
+        for (auto& s : rscale) s = 0.015f + 0.005f * static_cast<float>(rng() % 7);
+        std::vector<uint32_t> isign(static_cast<size_t>(shared ? 1 : std::max(1, experts)) * static_cast<size_t>(k / 32));
+        for (auto& s : isign) s = rng();
+        std::vector<uint32_t> osign(e * static_cast<size_t>(n / 32));
+        for (auto& s : osign) s = rng();
+        const int word_cols = (k * width) / 256;
+        model.weights.tensors.erase(key + ".weight");
+        insert_tensor(model.weights, key + ".tq_words",
+                      Array(words.data(), experts ? mx::Shape{experts, n, word_cols}
+                                                  : mx::Shape{n, word_cols}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_rscale",
+                      Array(rscale.data(), experts ? mx::Shape{experts, n} : mx::Shape{n}, mx::float32));
+        insert_tensor(model.weights, key + ".tq_isign",
+                      Array(isign.data(), experts && !shared ? mx::Shape{experts, k / 128, 4}
+                                                             : mx::Shape{k / 128, 4}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_osign",
+                      Array(osign.data(), experts ? mx::Shape{experts, n / 128, 4}
+                                                  : mx::Shape{n / 128, 4}, mx::uint32));
+        trellis_keys.push_back(key);
+        trellis_widths.push_back(static_cast<uint32_t>(width));
+    };
+
+    add_trellis(model.key("head"), vf::TrellisCode::T2p5, cfg.vocab_size, cfg.hidden_size, 0, false);
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const auto lp = model.layer_key(l);
+        const auto ap = lp + ".attn";
+        add_trellis(ap + ".wq_a", vf::TrellisCode::T3, cfg.q_lora_rank, cfg.hidden_size, 0, false);
+        add_trellis(ap + ".wq_b", vf::TrellisCode::T3, cfg.num_heads * cfg.head_dim, cfg.q_lora_rank, 0, false);
+        add_trellis(ap + ".wkv", vf::TrellisCode::T3, cfg.head_dim, cfg.hidden_size, 0, false);
+        const auto sp = lp + ".ffn.shared_experts";
+        add_trellis(sp + ".w1", vf::TrellisCode::T2p5, cfg.moe_inter_dim, cfg.hidden_size, 0, false);
+        add_trellis(sp + ".w3", vf::TrellisCode::T2p5, cfg.moe_inter_dim, cfg.hidden_size, 0, false);
+        add_trellis(sp + ".w2", vf::TrellisCode::T2p5, cfg.hidden_size, cfg.moe_inter_dim, 0, false);
+        const auto ep = lp + ".ffn.experts";
+        model.weights.tensors.erase(ep + ".w1.weight");
+        model.weights.tensors.erase(ep + ".w3.weight");
+        model.weights.tensors.erase(ep + ".w2.weight");
+        add_trellis(ep + ".gate_up_proj", vf::TrellisCode::T3, cfg.moe_inter_dim * 2, cfg.hidden_size,
+                    cfg.moe_experts, true);
+        add_trellis(ep + ".down_proj", vf::TrellisCode::T2p5, cfg.hidden_size, cfg.moe_inter_dim,
+                    cfg.moe_experts, false);
+    }
+    std::vector<const char*> key_ptrs;
+    key_ptrs.reserve(trellis_keys.size());
+    for (const auto& k : trellis_keys) key_ptrs.push_back(k.c_str());
+    model.weights.register_trellis_codes(key_ptrs, trellis_widths);
+    model.weights.finalize_trellis();
+
+    const auto prewarm_stats = prewarm_decode(model);
+    require_true(prewarm_stats.dispatches > 0, "Trellis model prewarm_decode must dispatch kernels");
+
+    // 1. Prefill at M = {1, 4, 64, 2048}: finite and 0-ULP deterministic.
+    for (const int m : {1, 4, 64, 2048}) {
+        std::vector<int32_t> tokens(static_cast<size_t>(m));
+        for (int i = 0; i < m; ++i) tokens[static_cast<size_t>(i)] = (i * 19 + 5) % cfg.vocab_size;
+        const int cap = std::max(64, m + 32);
+        Session s_a(cfg, cap), s_b(cfg, cap);
+        std::vector<Session*> va{&s_a}, vb{&s_b};
+        std::vector<Array> la, lb;
+        const auto before_nax_prefill = vf::trellis::nax_prefill_calls;
+        const auto before_moe_nax = vf::trellis_moe::nax_launches;
+        forward_prefill_cohort(model, va, {{tokens, {}, true, false, true}}, nullptr, vf::precision::exact, false, la);
+        forward_prefill_cohort(model, vb, {{tokens, {}, true, false, true}}, nullptr, vf::precision::exact, false, lb);
+        mx::eval({la[0], lb[0]});
+        require_true(compare_exact_f32(la[0], lb[0], "trellis prefill M=" + std::to_string(m)).equal,
+                     "Trellis prefill must be 0-ULP deterministic");
+        if (m == 2048 && mx::metal::is_nax_available()) {
+            require_true(vf::trellis::nax_prefill_calls > before_nax_prefill,
+                         "M=2048 Trellis prefill on NAX GPU must hit dense_prefill_nax");
+            require_true(vf::trellis_moe::nax_launches > before_moe_nax,
+                         "M=2048 Trellis prefill on NAX GPU must hit trellis_moe_prefill_nax_fused");
+        }
+    }
+
+    // 2. W = 1..32 batched decode 0-ULP parity against W = 1 serial decode.
+    const std::vector<int32_t> base_prompt{1, 3, 5, 7, 11, 13, 17, 19};
+    const SnapshotIdentity id_e2e{8106u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    Session base(cfg, 64);
+    {
+        std::vector<Session*> vb{&base};
+        std::vector<Array> unused;
+        forward_prefill_cohort(model, vb, {{base_prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, unused);
+    }
+    const auto base_blocks = export_blocks(base, id_e2e);
+    const auto base_anchor = export_anchor(base, id_e2e);
+
+    std::vector<Array> serial_logits(32, Array(0.0f));
+    for (int i = 0; i < 32; ++i) {
+        Session s(cfg, 64);
+        import_snapshot(s, base_blocks, base_anchor, id_e2e);
+        std::vector<Session*> sv{&s};
+        const int32_t tok = (23 + i) % cfg.vocab_size;
+        forward_decode_batch(model, sv, {tok}, nullptr, nullptr, vf::precision::exact, serial_logits[static_cast<size_t>(i)]);
+        mx::eval(serial_logits[static_cast<size_t>(i)]);
+    }
+    for (const int w : {1, 2, 4, 9, 16, 17, 32}) {
+        std::vector<Session> lanes;
+        lanes.reserve(static_cast<size_t>(w));
+        std::vector<Session*> ptrs;
+        ptrs.reserve(static_cast<size_t>(w));
+        std::vector<int32_t> toks(static_cast<size_t>(w));
+        for (int i = 0; i < w; ++i) {
+            lanes.emplace_back(cfg, 64);
+            import_snapshot(lanes.back(), base_blocks, base_anchor, id_e2e);
+            ptrs.push_back(&lanes.back());
+            toks[static_cast<size_t>(i)] = (23 + i) % cfg.vocab_size;
+        }
+        Array batch_out(0.0f);
+        forward_decode_batch(model, ptrs, toks, nullptr, nullptr, vf::precision::exact, batch_out);
+        mx::eval(batch_out);
+        for (int i = 0; i < w; ++i) {
+            auto row = mx::slice(batch_out, {i, 0}, {i + 1, cfg.vocab_size});
+            require_true(compare_exact_f32(row, serial_logits[static_cast<size_t>(i)],
+                                           "trellis decode W=" + std::to_string(w) + " lane=" + std::to_string(i)).equal,
+                         "Trellis batched decode must match W=1 at 0-ULP");
+        }
+    }
+
+    // 3. Copy / DSpark verify 0-ULP parity against serial decode.
+    {
+        Session s_verify(cfg, 64), s_serial(cfg, 64);
+        import_snapshot(s_verify, base_blocks, base_anchor, id_e2e);
+        import_snapshot(s_serial, base_blocks, base_anchor, id_e2e);
+        const uint32_t anchor_tok = 29;
+        const auto proposal = forward_dspark_propose(model, s_verify, anchor_tok, 3, 0.0f, true);
+        std::vector<int32_t> vtoks{static_cast<int32_t>(anchor_tok)};
+        for (uint32_t d : proposal.draft_tokens) vtoks.push_back(static_cast<int32_t>(d));
+        while (vtoks.size() < 4) vtoks.push_back(static_cast<int32_t>((anchor_tok + vtoks.size()) % cfg.vocab_size));
+
+        const auto res = forward_verify_step(model, s_verify, vtoks, nullptr, nullptr,
+                                             vf::precision::exact, static_cast<int>(vtoks.size()), {}, nullptr, true);
+        require_true(res.kept_inputs >= 1 && res.emitted.size() == static_cast<size_t>(res.kept_inputs),
+                     "Trellis verify step must emit at least one token");
+
+        std::vector<uint32_t> serial_emitted;
+        for (int step = 0; step < res.kept_inputs; ++step) {
+            std::vector<Session*> sv{&s_serial};
+            Array lg(0.0f);
+            forward_decode_batch(model, sv, {vtoks[static_cast<size_t>(step)]}, nullptr, nullptr,
+                                 vf::precision::exact, lg, true);
+            auto rd = vf::verify_readout(lg);
+            mx::eval(rd);
+            require_true(rd.data<uint32_t>()[0] == 1u, "serial decode readout must be finite");
+            serial_emitted.push_back(rd.data<uint32_t>()[1]);
+        }
+        require_true(res.emitted == serial_emitted, "Trellis verify emitted tokens must match serial decode");
+        require_true(export_blocks(s_verify, id_e2e) == export_blocks(s_serial, id_e2e) &&
+                     export_anchor(s_verify, id_e2e) == export_anchor(s_serial, id_e2e),
+                     "trellis verify vs serial session state must match bit-for-bit");
+        const int32_t next_tok = static_cast<int32_t>(res.emitted.back());
+        Array lv(0.0f), ls(0.0f);
+        std::vector<Session*> pv{&s_verify}, ps{&s_serial};
+        forward_decode_batch(model, pv, {next_tok}, nullptr, nullptr, vf::precision::exact, lv, true);
+        forward_decode_batch(model, ps, {next_tok}, nullptr, nullptr, vf::precision::exact, ls, true);
+        mx::eval({lv, ls});
+        require_true(compare_exact_f32(lv, ls, "trellis verify continuation").equal,
+                     "Trellis verify continuation logits must match serial at 0-ULP");
+    }
+
+    // 4. SessionTransaction rollback 0-ULP parity.
+    {
+        Session s_tx(cfg, 64), s_ref(cfg, 64);
+        import_snapshot(s_tx, base_blocks, base_anchor, id_e2e);
+        import_snapshot(s_ref, base_blocks, base_anchor, id_e2e);
+        const uint64_t mark = s_tx.save_turn_mark();
+        {
+            std::vector<Session*> pt{&s_tx};
+            Array discarded(0.0f);
+            forward_decode_batch(model, pt, {31}, nullptr, nullptr, vf::precision::exact, discarded, true);
+            mx::eval(discarded);
+        }
+        s_tx.rollback_turn(mark);
+        s_tx.commit_turn(mark);
+        require_true(export_blocks(s_tx, id_e2e) == export_blocks(s_ref, id_e2e) &&
+                     export_anchor(s_tx, id_e2e) == export_anchor(s_ref, id_e2e),
+                     "trellis turn rollback state must match reference bit-for-bit");
+        Array lt(0.0f), lr(0.0f);
+        std::vector<Session*> pt{&s_tx}, pr{&s_ref};
+        forward_decode_batch(model, pt, {37}, nullptr, nullptr, vf::precision::exact, lt, true);
+        forward_decode_batch(model, pr, {37}, nullptr, nullptr, vf::precision::exact, lr, true);
+        mx::eval({lt, lr});
+        require_true(compare_exact_f32(lt, lr, "trellis post-rollback decode").equal,
+                     "Trellis post-rollback decode must match reference at 0-ULP");
+    }
+
+    // 5. DB42/DA42 snapshot export, restore and continuation 0-ULP parity.
+    {
+        std::vector<int32_t> long_prompt(261);
+        for (int i = 0; i < 261; ++i) long_prompt[static_cast<size_t>(i)] = (i * 29 + 7) % cfg.vocab_size;
+        Session s_orig(cfg, 320), s_restored(cfg, 320);
+        std::vector<Session*> po{&s_orig};
+        std::vector<Array> pl;
+        forward_prefill_cohort(model, po, {{long_prompt, {}, true, false, true}}, nullptr,
+                               vf::precision::exact, false, pl);
+        const auto blocks = export_blocks(s_orig, id_e2e);
+        const auto anchor = export_anchor(s_orig, id_e2e);
+        require_true(blocks.size() == 1 && !anchor.empty(), "Trellis snapshot must export DB42 + DA42");
+        import_snapshot(s_restored, blocks, anchor, id_e2e);
+        for (int step = 0; step < 3; ++step) {
+            const int32_t tok = (41 + step * 7) % cfg.vocab_size;
+            Array lo(0.0f), lr(0.0f);
+            std::vector<Session*> p1{&s_orig}, p2{&s_restored};
+            forward_decode_batch(model, p1, {tok}, nullptr, nullptr, vf::precision::exact, lo, true);
+            forward_decode_batch(model, p2, {tok}, nullptr, nullptr, vf::precision::exact, lr, true);
+            mx::eval({lo, lr});
+            require_true(compare_exact_f32(lo, lr, "trellis snapshot resume step " + std::to_string(step)).equal,
+                         "Trellis snapshot resume must match live session at 0-ULP");
+        }
+    }
+    std::puts("[trellis e2e] M={1,4,64,2048} prefill, W=1..32 decode, verify, rollback, DB42/DA42 resume 0-ULP passed");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -9131,6 +9466,11 @@ int main(int argc, char** argv) {
             test_bos_sink_guard_fingerprint_and_routing();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--trellis-e2e") {
+            test_snapshot_rejects_v1_payloads();
+            test_trellis_full_model_end_to_end_zero_ulp();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         test_hc_post_vector_zero_ulp();
         test_hc_pre_norm_zero_ulp();
@@ -9180,6 +9520,8 @@ int main(int argc, char** argv) {
         test_verify_nax_wide_decode_and_rollback();
         test_prefill_chunk_rows_scaling_and_ragged_cohort();
         test_decode_kernel_prewarm();
+        test_snapshot_rejects_v1_payloads();
+        test_trellis_full_model_end_to_end_zero_ulp();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);

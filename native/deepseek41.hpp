@@ -185,7 +185,7 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
                                               HessianTap* tap = nullptr);
 
 // Logits of the last layer's output: its learned pre_mix, the final norm and the head (FP32).
-Array forward_readout(const Model& model, const Array& h, const Array& pre_mix, bool exact_trellis = false);
+Array forward_readout(const Model& model, const Array& h, const Array& pre_mix);
 
 // Token embedding lookup without norm (BF16 [tokens.size(), hidden_size]).
 Array embed_tokens(const Model& model, std::span<const int32_t> tokens);
@@ -214,7 +214,7 @@ void forward_prefill_cohort(const Model& model,
 
 // Decode one token per session across W >= 1 active sessions sharing weights.
 // Preserves 0-ULP parity against W = 1 when plan is exact. Greedy decode can opt into
-// C_DS41_TRELLIS_NAX or C_DS41_VERIFY_NAX for eligible Trellis projections.
+// C_DS41_VERIFY_NAX for eligible affine and sparse attention routes.
 void forward_decode_batch(const Model& model,
                           std::vector<Session*>& sessions,
                           const std::vector<int32_t>& tokens,

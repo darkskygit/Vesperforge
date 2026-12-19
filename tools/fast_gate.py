@@ -37,8 +37,6 @@ DEEPSEEK_MAX_WIDE_ROWS = 32
 DS41_PLAN_NAMES = (
     "C_DS41_PREFILL",
     "C_DS41_VERIFY_NAX",
-    "C_DS41_TRELLIS_PREFILL",
-    "C_DS41_TRELLIS_NAX",
 )
 
 
@@ -51,7 +49,7 @@ def _load_plan_catalog():
 PLAN_CATALOG = _load_plan_catalog()
 DS41_PLAN_BITS = {name: PLAN_CATALOG[name] for name in DS41_PLAN_NAMES}
 DS41_ALL_MASK = sum(DS41_PLAN_BITS.values())
-DS41_DECODE_MASK = DS41_PLAN_BITS["C_DS41_VERIFY_NAX"] | DS41_PLAN_BITS["C_DS41_TRELLIS_NAX"]
+DS41_DECODE_MASK = DS41_PLAN_BITS["C_DS41_VERIFY_NAX"]
 
 RECEIPT_HELP = """
 Use the scope from plan-matrix. Pass the frozen JSON manifest to both

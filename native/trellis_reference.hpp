@@ -6,6 +6,7 @@
 #include "text_weights.hpp"
 
 #include <array>
+#include <bit>
 
 namespace vf::trellis_reference {
 
@@ -139,6 +140,7 @@ inline std::vector<uint8_t> unpack(TrellisCode code, int n, int k, std::span<con
 }
 
 inline void fwht(std::span<float> values, size_t block) {
+    #pragma clang fp reassociate(off) contract(off)
     for (size_t start = 0; start < values.size(); start += block) {
         for (size_t half = 1; half < block; half *= 2) {
             for (size_t i = start; i < start + block; i += 2 * half) {
@@ -155,10 +157,28 @@ inline void fwht(std::span<float> values, size_t block) {
 
 inline void apply_signs(std::span<float> values, std::span<const uint32_t> signs) {
     for (size_t i = 0; i < values.size(); ++i) {
-        if ((signs[i / 32] >> (i % 32)) & 1) {
-            values[i] = -values[i];
+        const uint32_t bit = ((signs[i / 32] >> (i % 32)) & 1u) << 31;
+        values[i] = std::bit_cast<float>(std::bit_cast<uint32_t>(values[i]) ^ bit);
+    }
+}
+
+inline float h1_dot(std::span<const float> a, std::span<const uint8_t> b) {
+    #pragma clang fp reassociate(off) contract(off)
+    if (a.size() != b.size() || a.size() % 16 != 0) {
+        throw std::invalid_argument("invalid h1_dot size");
+    }
+    float acc = 0.0f;
+    const size_t k = a.size();
+    for (size_t k0 = 0; k0 < k; k0 += 16) {
+        for (int g = 0; g < 4; ++g) {
+            const float s0 = a[k0 + 2 * g] * float(b[k0 + 2 * g])
+                           + a[k0 + 2 * g + 1] * float(b[k0 + 2 * g + 1]);
+            const float s1 = a[k0 + 8 + 2 * g] * float(b[k0 + 8 + 2 * g])
+                           + a[k0 + 8 + 2 * g + 1] * float(b[k0 + 8 + 2 * g + 1]);
+            acc = acc + (s0 + s1);
         }
     }
+    return acc;
 }
 
 // Project one input row with the decode convention. The disk scales absorb the weight
@@ -201,6 +221,64 @@ inline std::vector<mx::bfloat16_t> project(
     return {y.begin(), y.end()};
 }
 
+inline std::vector<mx::bfloat16_t> project_h1_unpacked(
+    TrellisCode code, int n, int k, int rot_in, std::span<const uint8_t> unpacked,
+    std::span<const float> rscale, std::span<const uint32_t> isign,
+    std::span<const uint32_t> osign, std::span<const float> input) {
+    #pragma clang fp reassociate(off) contract(off)
+    if (n <= 0 || n % 128 != 0 || k <= 0 || rot_in < 128 || rot_in > 8192 ||
+        (rot_in & (rot_in - 1)) != 0 || k % rot_in != 0 || unpacked.size() != size_t(n) * k ||
+        input.size() != size_t(k) || rscale.size() != size_t(n) ||
+        isign.size() != size_t(k / 32) || osign.size() != size_t(n / 32)) {
+        throw std::invalid_argument("invalid trellis projection size");
+    }
+    const int xg = std::min(rot_in, 512);
+    const int splits = k / xg;
+    const float centre = code_spec(code).centre;
+    const auto normalizer = static_cast<float>(1.0 / std::sqrt(double(rot_in) * 128.0));
+    std::vector<float> x(input.begin(), input.end());
+    apply_signs(x, isign);
+    std::vector<float> sums(splits);
+    for (int s = 0; s < splits; ++s) {
+        sums[s] = x[size_t(s) * xg];
+    }
+    fwht(sums, rot_in / xg);
+    for (auto& s : sums) {
+        s *= float(xg);
+    }
+    fwht(x, rot_in);
+    for (auto& v : x) {
+        v = static_cast<float>(mx::float16_t(v / 64.0f));
+    }
+    std::vector<float> y(n);
+    const std::span<const float> x_span(x);
+    for (int row = 0; row < n; ++row) {
+        const auto w_row = unpacked.subspan(size_t(row) * k, size_t(k));
+        float total = 0.0f;
+        for (int s = 0; s < splits; ++s) {
+            const float dot = h1_dot(x_span.subspan(size_t(s) * xg, size_t(xg)),
+                                     w_row.subspan(size_t(s) * xg, size_t(xg)));
+            const float scaled_dot = dot * 64.0f;
+            const float offset = centre * sums[s];
+            const float partial = scaled_dot - offset;
+            total = total + partial;
+        }
+        const float scale = rscale[row] * normalizer;
+        y[row] = total * scale;
+    }
+    fwht(y, 128);
+    apply_signs(y, osign);
+    return {y.begin(), y.end()};
+}
+
+inline std::vector<mx::bfloat16_t> project_h1(
+    TrellisCode code, int n, int k, int rot_in, std::span<const uint32_t> words,
+    std::span<const float> rscale, std::span<const uint32_t> isign,
+    std::span<const uint32_t> osign, std::span<const float> input) {
+    const auto q = unpack(code, n, k, words);
+    return project_h1_unpacked(code, n, k, rot_in, q, rscale, isign, osign, input);
+}
+
 inline std::span<const uint32_t> expert_words(const TrellisLinearEntry& entry, int expert) {
     const int experts = entry.words.ndim() == 3 ? entry.words.shape(0) : 1;
     if (expert < 0 || expert >= experts) {
@@ -225,6 +303,35 @@ inline std::vector<mx::bfloat16_t> project(
                    {entry.isign.data<uint32_t>() + size_t(sign_expert) * (entry.k / 32), size_t(entry.k / 32)},
                    {entry.osign.data<uint32_t>() + size_t(expert) * (entry.n / 32), size_t(entry.n / 32)},
                    input);
+}
+
+inline std::vector<mx::bfloat16_t> project_h1(
+    const TrellisLinearEntry& entry, std::span<const uint8_t> unpacked,
+    std::span<const float> input, int expert = 0) {
+    const int experts = entry.words.ndim() == 3 ? entry.words.shape(0) : 1;
+    if (expert < 0 || expert >= experts) {
+        throw std::out_of_range("invalid trellis expert index");
+    }
+    mx::eval({entry.rscale, entry.isign, entry.osign});
+    const int sign_expert = entry.isign.ndim() == 3 ? expert : 0;
+    return project_h1_unpacked(
+        entry.code, entry.n, entry.k, entry.rot_in, unpacked,
+        {entry.rscale.data<float>() + size_t(expert) * entry.n, size_t(entry.n)},
+        {entry.isign.data<uint32_t>() + size_t(sign_expert) * (entry.k / 32), size_t(entry.k / 32)},
+        {entry.osign.data<uint32_t>() + size_t(expert) * (entry.n / 32), size_t(entry.n / 32)},
+        input);
+}
+
+inline std::vector<mx::bfloat16_t> project_h1(
+    const TrellisLinearEntry& entry, std::span<const float> input, int expert = 0) {
+    mx::eval({entry.words, entry.rscale, entry.isign, entry.osign});
+    const auto words = expert_words(entry, expert);
+    const int sign_expert = entry.isign.ndim() == 3 ? expert : 0;
+    return project_h1(entry.code, entry.n, entry.k, entry.rot_in, words,
+                      {entry.rscale.data<float>() + size_t(expert) * entry.n, size_t(entry.n)},
+                      {entry.isign.data<uint32_t>() + size_t(sign_expert) * (entry.k / 32), size_t(entry.k / 32)},
+                      {entry.osign.data<uint32_t>() + size_t(expert) * (entry.n / 32), size_t(entry.n / 32)},
+                      input);
 }
 
 } // namespace vf::trellis_reference

@@ -328,9 +328,7 @@ inline Array apply_engram(const Array& h,
                           const std::string& layer_prefix,
                           const Config& cfg,
                           bool exact_lanes = false,
-                          bool use_verify_nax = false,
-                          bool exact_trellis = false,
-                          bool trellis_nax = false) {
+                          bool use_verify_nax = false) {
     Array emb_bf16 = [&] {
         if (input.embeddings_bf16) return *input.embeddings_bf16;
         if (input.affine_weights) {
@@ -346,8 +344,7 @@ inline Array apply_engram(const Array& h,
         emb_bf16 = mx::astype(emb_bf16, mx::bfloat16);
     }
     const std::string p = layer_prefix + ".engram";
-    auto kv = decode_linear(weights, emb_bf16, p + ".wkv", exact_lanes && !use_verify_nax,
-                             false, exact_trellis, trellis_nax);
+    auto kv = decode_linear(weights, emb_bf16, p + ".wkv", exact_lanes && !use_verify_nax);
     return detail::engram_merge(h, kv, weights.get(p + ".q_weight"), weights.get(p + ".k_weight"),
                                 input.token_mask, cfg.hc_mult, cfg.hidden_size, cfg.norm_eps);
 }

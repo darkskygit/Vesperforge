@@ -1372,8 +1372,7 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
 }
 
 inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
-    const auto allowed = prefill ? precision::c_ds41_prefill | precision::c_ds41_trellis_prefill
-                                 : precision::ds41_decode_nax;
+    const auto allowed = prefill ? precision::c_ds41_prefill : precision::c_ds41_verify_nax;
     return (plan & ~allowed) == precision::exact;
 }
 
@@ -1412,7 +1411,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     std::vector<dsv41::Session*> sessions{&session};
     Array scores(0.0f);
     if (decoding) {
-        const auto decode_plan = sampled_readout ? (plan & ~precision::ds41_decode_nax) : plan;
+        const auto decode_plan = sampled_readout ? (plan & ~precision::c_ds41_verify_nax) : plan;
         const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled()
             && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
@@ -2949,7 +2948,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     const auto engram = deepseek_engram(model, inputs);
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
-    const auto decode_plan = sample ? (plan & ~precision::ds41_decode_nax) : plan;
+    const auto decode_plan = sample ? (plan & ~precision::c_ds41_verify_nax) : plan;
     const bool maintain_dspark = !any_multimodal && deepseek_dspark_enabled()
         && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
@@ -8273,23 +8272,6 @@ extern "C" void vf_dsv41_reset_verify_nax_hits() noexcept {
     vf::dsv41::nax_sparse_split_calls() = 0;
 }
 
-extern "C" uint64_t vf_dsv41_trellis_nax_hits() noexcept {
-    return vf::trellis::nax_rows_calls;
-}
-
-extern "C" void vf_dsv41_reset_trellis_nax_hits() noexcept {
-    vf::trellis::nax_rows_calls = 0;
-}
-
-extern "C" uint64_t vf_dsv41_trellis_prefill_hits() noexcept {
-    return vf::trellis::nax_prefill_calls + vf::trellis_moe::nax_launches;
-}
-
-extern "C" void vf_dsv41_reset_trellis_prefill_hits() noexcept {
-    vf::trellis::nax_prefill_calls = 0;
-    vf::trellis_moe::nax_launches = 0;
-}
-
 extern "C" void vf_dsv41_indexer_shard_stats(uint64_t* out) noexcept {
     if (!out) return;
     for (int i = 0; i < 2; ++i) {
@@ -8348,7 +8330,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
                         sampled->params.presence_penalty != 0.0f)) {
             throw std::invalid_argument("DeepSeek copy step does not support presence_penalty");
         }
-        const auto target_plan = sampled ? (effective_plan & ~vf::precision::ds41_decode_nax) : effective_plan;
+        const auto target_plan = sampled ? (effective_plan & ~vf::precision::c_ds41_verify_nax) : effective_plan;
         const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k().value_or(state.deepseek_copy_window.drafts());
         const int cap_left = ds.context_limit - ds.cursor;

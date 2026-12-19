@@ -1238,10 +1238,9 @@ void r9_deepseek() {
 }
 
 void check_trellis_load_layout() {
-    constexpr auto trellis_plan = vf::precision::c_ds41_trellis_prefill;
     constexpr auto sparse_plan = vf::precision::c_ds41_prefill;
-    CHECK(vf::deepseek_plan_supported(trellis_plan | sparse_plan, true), "DeepSeek accepts both prefill candidates");
-    CHECK(!vf::deepseek_plan_supported(trellis_plan), "DeepSeek rejects the Trellis prefill bit in decode");
+    CHECK(vf::deepseek_plan_supported(sparse_plan, true), "DeepSeek accepts the sparse prefill candidate");
+    CHECK(!vf::deepseek_plan_supported(sparse_plan), "DeepSeek rejects the sparse prefill bit in decode");
     vf::Model model(false, false);
     auto& ds = model.deepseek.emplace();
     ds.config = vf::dsv41::Config::mini_4();
@@ -1331,19 +1330,18 @@ void check_trellis_load_layout() {
     add_bank(bank);
     verify("");
 
-    constexpr auto nax = vf::precision::c_ds41_trellis_nax;
     constexpr auto verify_nax = vf::precision::c_ds41_verify_nax;
-    CHECK(!vf::deepseek_plan_supported(nax, true), "DeepSeek prefill rejects the Trellis decode candidate");
-    CHECK(vf::precision::cache_key(nax | verify_nax) == vf::precision::exact,
-          "Trellis NAX verification must share exact rollback bindings");
+    CHECK(!vf::deepseek_plan_supported(verify_nax, true), "DeepSeek prefill rejects the verify decode candidate");
+    CHECK(vf::precision::cache_key(verify_nax) == vf::precision::exact,
+          "Verify NAX must share exact rollback bindings");
     vf::Session session(model, 16);
-    for (const auto plan : {nax, nax | verify_nax}) {
+    {
         char error[256]{};
         const auto rc = vf_text_decode_p(&session, nullptr, nullptr, 0, nullptr, 0, nullptr, 0, nullptr,
-                                         plan, nullptr, error, sizeof(error));
+                                         verify_nax, nullptr, error, sizeof(error));
         // The call must reach DeepSeek's input check after passing precision validation.
         CHECK(rc != 0 && std::string_view(error) == "invalid DeepSeek forward length",
-              "DeepSeek decode FFI must accept the Trellis NAX plan before checking inputs: %s", error);
+              "DeepSeek decode FFI must accept the verify NAX plan before checking inputs: %s", error);
     }
 
     const auto reject_special_projection = [&](const std::string& name, int outputs, int inputs, bool dspark = false) {

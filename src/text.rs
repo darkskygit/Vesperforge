@@ -186,7 +186,7 @@ const DEEPSEEK_PREFILL_CHUNK_MIN: usize = 1024;
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
 /// from different prefill arithmetic or chunk geometry.
 /// DeepSeek snapshot identity version covering prefill arithmetic, chunk geometry, and DB42/DA42 format.
-const DEEPSEEK_PREFILL_VERSION: u8 = 4;
+const DEEPSEEK_PREFILL_VERSION: u8 = 5;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
 
@@ -8694,26 +8694,6 @@ pub fn reset_dsv41_verify_nax_hits() {
     unsafe { vf_dsv41_reset_verify_nax_hits() }
 }
 
-/// Read the current thread's DeepSeek dense Trellis NAX projection count.
-pub fn dsv41_trellis_nax_hits() -> u64 {
-    unsafe { vf_dsv41_trellis_nax_hits() }
-}
-
-/// Reset the current thread's DeepSeek dense Trellis NAX projection count.
-pub fn reset_dsv41_trellis_nax_hits() {
-    unsafe { vf_dsv41_reset_trellis_nax_hits() }
-}
-
-/// Read the current thread's DeepSeek Trellis NAX prefill launch count.
-pub fn dsv41_trellis_prefill_hits() -> u64 {
-    unsafe { vf_dsv41_trellis_prefill_hits() }
-}
-
-/// Reset the current thread's DeepSeek Trellis NAX prefill launch count.
-pub fn reset_dsv41_trellis_prefill_hits() {
-    unsafe { vf_dsv41_reset_trellis_prefill_hits() }
-}
-
 /// Calls and rows for unmasked then masked sharded DeepSeek Indexer selection.
 pub fn dsv41_indexer_shard_stats() -> [u64; 4] {
     let mut counts = [0; 4];
@@ -8738,10 +8718,6 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 unsafe extern "C" {
     fn vf_dsv41_verify_nax_hits() -> u64;
     fn vf_dsv41_reset_verify_nax_hits();
-    fn vf_dsv41_trellis_nax_hits() -> u64;
-    fn vf_dsv41_reset_trellis_nax_hits();
-    fn vf_dsv41_trellis_prefill_hits() -> u64;
-    fn vf_dsv41_reset_trellis_prefill_hits();
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;
@@ -11072,23 +11048,40 @@ mod tests {
         assert_eq!(layout.prefill_boundaries(10_000), [4096, 8192]);
         assert_eq!(layout.snapshot_point(10_000), Some(8192));
         // Only DeepSeek identities carry a prefill version. State that an earlier version stored
-        // without the version byte never matches a canonical or ragged key.
+        // without the version byte or under v1..=v4 never matches a v5 canonical or ragged key.
         let deepseek = TextLayout { kind: ModelKind::DeepSeek41, ..layout };
-        let legacy = [
-            canonical.clone(),
-            [&canonical[..], &[1]].concat(),
-            [&canonical[..], &[2]].concat(),
-        ];
+        let mut legacy = vec![canonical.clone()];
+        for old_v in 1u8..DEEPSEEK_PREFILL_VERSION {
+            legacy.push([&canonical[..], &[old_v]].concat());
+            legacy.push([&canonical[..], &[old_v, 1]].concat());
+        }
         let weights = [7; 32];
+        let block_tokens = [42u32; SNAPSHOT_BLOCK];
+        let block_key = |plan: &[u8]| {
+            crate::context_store::KeyDomain {
+                weights,
+                precision_plan: plan,
+                dialect: b"default",
+            }
+            .attention(None, SNAPSHOT_BLOCK as u64, &block_tokens, &[])
+            .unwrap()
+            .key
+        };
+        assert_eq!(
+            block_key(&layout.snapshot_identity(Plan::EXACT, true, false)),
+            block_key(&canonical),
+        );
         for ragged in [false, true] {
             let identity = deepseek.snapshot_identity(Plan::EXACT, true, ragged);
             assert_eq!(identity[..canonical.len()], canonical);
             assert_eq!(identity[canonical.len()], DEEPSEEK_PREFILL_VERSION);
             let domain = deepseek.session_cache_domain(weights, Plan::EXACT, true, ragged);
+            let key = block_key(&identity);
             for old in &legacy {
                 assert_ne!(domain, crate::session_cache::Domain::with_effective_weights(
                     weights, layout.effective_weights, old.clone(),
                 ));
+                assert_ne!(key, block_key(old));
             }
         }
         // Explicit VESPERFORGE_QSA_NATIVE overrides isolate diagnostic A/B snapshots without

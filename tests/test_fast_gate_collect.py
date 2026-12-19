@@ -88,28 +88,13 @@ class FastGateCollectTests(unittest.TestCase):
         self.assertTrue(all(cell["neighbor_lanes"] == 31 and cell["replay_rounds"] == 20
                             for cell in matrix["cells"]))
 
-    def test_dry_run_accepts_singleton_trellis_plans_and_rejects_wide_plans_at_width_one(self):
-        for plan, normalized in (
-            ("0x0c000000", "0xc000000"),
-            ("C_DS41_TRELLIS_NAX", "C_DS41_TRELLIS_NAX"),
-        ):
-            with self.subTest(singleton_plan=plan):
-                run = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "1")
-                self.assertEqual(run.returncode, 0, run.stderr)
-                matrix = json.loads(run.stdout)["matrix"]
-                self.assertTrue(matrix["eligible"])
-                self.assertEqual(matrix["scope"]["exact_W"], 1)
-                self.assertEqual(matrix["scope"]["candidate_plan"], normalized)
-                self.assertTrue(all(cell["neighbor_lanes"] == 0 for cell in matrix["cells"]))
-                self.assertEqual(matrix["arms"]["candidate"]["argv"][-2:], ["--streams", "1"])
-                self.assertEqual(matrix["arms"]["candidate"]["environment"],
-                                 {collector.CANDIDATE_ENV: normalized})
-        for plan in ("C_DS41_TRELLIS_PREFILL", "C_DS41_PREFILL"):
+    def test_dry_run_enforces_deepseek_decode_and_wide_verify_plans(self):
+        for plan in ("C_DS41_PREFILL", "0x00400000"):
             with self.subTest(prefill_only=plan):
                 run = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "1")
                 self.assertEqual(run.returncode, 2)
                 self.assertIn("prefill-only DeepSeek plan", run.stderr)
-        for plan in ("C_DS41_VERIFY_NAX", "0x0e000000"):
+        for plan in ("C_DS41_VERIFY_NAX", "0x02400000"):
             with self.subTest(wide_plan=plan):
                 run = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "1")
                 self.assertEqual(run.returncode, 2)

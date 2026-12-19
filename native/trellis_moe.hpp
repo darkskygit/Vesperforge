@@ -35,53 +35,46 @@ struct Routes {
 
 inline std::vector<Array> rotate(const TrellisLinearEntry& tr, const Array& x,
                                  const Routes& routes, bool dn, bool ordered_x,
-                                 int sign_stride, float limit, bool pad = true,
-                                 bool decode_convention = false) {
+                                 int sign_stride, float limit) {
     static const auto kernel = vf::metal_kernel(
-        "trellis_moe_rotate", {"x", "signs", "rows", "norm", "experts", "order", "limit"},
+        "trellis_moe_rotate", {"x", "signs", "rows", "experts", "order", "limit"},
         {"xh", "xsum"}, trellis::rotate_source,
         std::string(moe_header) + trellis::signs_header + activation_header);
     const int rows = routes.experts.shape(0);
-    const bool prefill_sum = ordered_x && !decode_convention;
-    // Keep a zero row even when every route fits in a full matrix tile.
-    const int padded = (ordered_x && pad) ? (rows / trellis::prefill_rows + 1) * trellis::prefill_rows : rows;
     return kernel(
-        {x, tr.isign, Array(rows), Array(static_cast<float>(1 / std::sqrt(double(tr.rot_in)))),
-         routes.experts, routes.order, Array(limit)},
-        {{padded, tr.k}, {padded, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
-        {trellis::threads * (tr.k / tr.rot_in), padded, 1}, {trellis::threads, 1, 1},
+        {x, tr.isign, Array(rows), routes.experts, routes.order, Array(limit)},
+        {{rows, tr.k}, {rows, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
+        {trellis::threads * (tr.k / tr.rot_in), rows, 1}, {trellis::threads, 1, 1},
         {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"ORDERED_X", ordered_x},
-         {"PREFILL_SUM", prefill_sum}, {"DN", dn}, {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
+         {"DN", dn}, {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
         std::nullopt, false, mx::Device::gpu);
 }
 
 inline std::vector<Array> rotate_shared_prefill(const TrellisLinearEntry& tr, const Array& x) {
     static const auto kernel = vf::metal_kernel(
-        "trellis_moe_rotate_shared", {"x", "signs", "rows", "norm"}, {"xh", "xsum"},
+        "trellis_moe_rotate_shared", {"x", "signs", "rows"}, {"xh", "xsum"},
         trellis::rotate_source, trellis::signs_header);
     const int rows = x.shape(0);
     return kernel(
-        {x, tr.isign, Array(rows), Array(static_cast<float>(1 / std::sqrt(double(tr.rot_in))))},
+        {x, tr.isign, Array(rows)},
         {{rows, tr.k}, {rows, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
         {trellis::threads * (tr.k / tr.rot_in), rows, 1}, {trellis::threads, 1, 1},
-        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"PREFILL_SUM", false}},
+        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}},
         std::nullopt, false, mx::Device::gpu);
 }
 
-inline Array finish(const TrellisLinearEntry& tr, const Array& partial, const Array& sums,
-                    const Routes& routes, float centre, bool dn, bool prefill) {
+inline Array finish(const TrellisLinearEntry& tr, const Array& partial,
+                    const Routes& routes, bool dn) {
     static const auto kernel = vf::metal_kernel(
-        "trellis_moe_finish", {"partial", "xsum", "scale", "signs", "centre", "rs_scale",
-                               "experts", "order", "route_w"},
+        "trellis_moe_finish", {"partial", "scale", "signs", "rs_scale", "experts", "route_w"},
         {"y"}, trellis::finish_source, std::string(moe_header) + trellis::signs_header);
     const int rows = routes.experts.shape(0);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
     return kernel(
-        {partial, sums, tr.rscale, tr.osign, Array(centre), Array(trellis::rscale_normalizer(tr.rot_in, prefill)),
-         routes.experts, routes.order, routes.weights},
+        {partial, tr.rscale, tr.osign, Array(trellis::rscale_normalizer(tr.rot_in)),
+         routes.experts, routes.weights},
         {{rows, tr.n}}, {output_type}, {tr.n, rows, 1}, {trellis::threads, 1, 1},
-        {{"Y", output_type}, {"N", tr.n}, {"S", partial.shape(1)}, {"XGROUPS", sums.shape(1)},
-         {"PREFILL", prefill}, {"DN", dn}},
+        {{"Y", output_type}, {"N", tr.n}, {"S", partial.shape(1)}, {"DN", dn}},
         std::nullopt, false, mx::Device::gpu)[0];
 }
 
@@ -100,35 +93,11 @@ inline Array decode(const TrellisLinearEntry& tr, const Array& x, const Routes& 
         {{rows, splits, tr.n}}, {mx::float32}, {tr.n, rows, splits}, {trellis::threads, 1, 1},
         {{"K", tr.k}, {"N", tr.n}, {"XG", xg}, {"MT", 1}, {"W", static_cast<int>(tr.code)},
          {"STEP", spec.step}, {"FINE", spec.fine}}, std::nullopt, false, mx::Device::gpu)[0];
-    return finish(tr, partial, rotated[1], routes, spec.centre, dn, false);
+    return finish(tr, partial, routes, dn);
 }
 
 inline thread_local uint64_t nax_launches = 0;
 inline thread_local uint64_t exact_prefill_calls = 0;
-
-inline Array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<Array>& rotated,
-                           const Routes& routes, const glm_prefill_moe::Tiles& tiles, bool dn, bool nax) {
-    static const auto simd_kernel = vf::metal_kernel(
-        "trellis_moe_prefill_simd", {"w", "xh", "rows", "tiles", "count"}, {"partial"},
-        trellis::gemm_source, std::string("#include <metal_simdgroup_matrix>\n") + moe_header + trellis::codes_header);
-    const auto& kernel = [&]() -> const auto& {
-        if (!nax) return simd_kernel;
-        static const auto nax_kernel = vf::metal_kernel(
-            "trellis_moe_prefill_nax", {"w", "xh", "rows", "tiles", "count"}, {"partial"}, trellis::gemm_source,
-            std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
-                        "#define VF_TRELLIS_NAX\n") + moe_header + trellis::codes_header);
-        return nax_kernel;
-    }();
-    const int rows = routes.experts.shape(0);
-    const auto spec = trellis::parameters(tr.code);
-    const auto partial = kernel(
-        {tr.words, rotated[0], Array(rows), tiles.tiles, tiles.count}, {{rows, 1, tr.n}}, {mx::float32},
-        {trellis::threads * (tr.n / 64), tiles.max_tiles, 1}, {trellis::threads, 1, 1},
-        {{"N", tr.n}, {"K", tr.k}, {"S", 1}, {"W", static_cast<int>(tr.code)},
-         {"STEP", spec.step}, {"FINE", spec.fine}}, std::nullopt, false, mx::Device::gpu)[0];
-    if (nax) ++nax_launches;
-    return finish(tr, partial, rotated[1], routes, spec.centre, dn, true);
-}
 
 inline constexpr auto decode_union_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
@@ -324,16 +293,21 @@ inline constexpr auto decode_union_source = R"metal(
                     for (int kc = 0; kc < 4; ++kc) {
                         const int col_sw = n_local ^ kc;
                         #pragma unroll
-                        for (int kq = 0; kq < 4; ++kq) {
-                            const float4 bv = float4(as_type<half4>(ushort4(stage.b[sg][kc][kq][col_sw])));
-                            const int k_off = k_blk + kc * 16 + kq * 4;
+                        for (int pair = 0; pair < 2; ++pair) {
+                            const float4 b0 = float4(stage.b[sg][kc][pair][col_sw]);
+                            const float4 b1 = float4(stage.b[sg][kc][pair + 2][col_sw]);
+                            const int k_lo = k_blk + kc * 16 + pair * 4;
+                            const int k_hi = k_lo + 8;
                             #pragma unroll
                             for (uint h = 0u; h < H; ++h) {
-                                const half4 xv = *(const threadgroup half4*)(xh_blk[h] + k_off);
-                                acc[h] = fma(float(xv[0]), bv[0], acc[h]);
-                                acc[h] = fma(float(xv[1]), bv[1], acc[h]);
-                                acc[h] = fma(float(xv[2]), bv[2], acc[h]);
-                                acc[h] = fma(float(xv[3]), bv[3], acc[h]);
+                                const half4 x0 = *(const threadgroup half4*)(xh_blk[h] + k_lo);
+                                const half4 x1 = *(const threadgroup half4*)(xh_blk[h] + k_hi);
+                                const float s0_0 = float(x0[0]) * b0[0] + float(x0[1]) * b0[1];
+                                const float s1_0 = float(x1[0]) * b1[0] + float(x1[1]) * b1[1];
+                                acc[h] = acc[h] + (s0_0 + s1_0);
+                                const float s0_1 = float(x0[2]) * b0[2] + float(x0[3]) * b0[3];
+                                const float s1_1 = float(x1[2]) * b1[2] + float(x1[3]) * b1[3];
+                                acc[h] = acc[h] + (s0_1 + s1_1);
                             }
                         }
                     }
@@ -342,7 +316,7 @@ inline constexpr auto decode_union_source = R"metal(
                 #pragma unroll
                 for (uint h = 0u; h < H; ++h) {
                     const float offset = centre * xsum_blk[h][g];
-                    total[h] += acc[h] * (64.0f * 16777216.0f) - offset;
+                    total[h] += (acc[h] * 64.0f) - offset;
                 }
             }
         }
@@ -430,17 +404,22 @@ inline constexpr auto decode_union_source = R"metal(
                         for (int kc = 0; kc < 4; ++kc) {
                             const int col_sw = n_local ^ kc;
                             #pragma unroll
-                            for (int kq = 0; kq < 4; ++kq) {
-                                const float4 bv = float4(as_type<half4>(ushort4(stage.b[sg][kc][kq][col_sw])));
-                                const int k_off = k_blk + kc * 16 + kq * 4;
+                            for (int pair = 0; pair < 2; ++pair) {
+                                const float4 b0 = float4(stage.b[sg][kc][pair][col_sw]);
+                                const float4 b1 = float4(stage.b[sg][kc][pair + 2][col_sw]);
+                                const int k_lo = k_blk + kc * 16 + pair * 4;
+                                const int k_hi = k_lo + 8;
                                 #pragma unroll
                                 for (uint h = 0u; h < uint(H_TILE); ++h) {
                                     if (h < n_hits) {
-                                        const half4 xv = *(const threadgroup half4*)(xh_blk[h] + k_off);
-                                        acc[h] = fma(float(xv[0]), bv[0], acc[h]);
-                                        acc[h] = fma(float(xv[1]), bv[1], acc[h]);
-                                        acc[h] = fma(float(xv[2]), bv[2], acc[h]);
-                                        acc[h] = fma(float(xv[3]), bv[3], acc[h]);
+                                        const half4 x0 = *(const threadgroup half4*)(xh_blk[h] + k_lo);
+                                        const half4 x1 = *(const threadgroup half4*)(xh_blk[h] + k_hi);
+                                        const float s0_0 = float(x0[0]) * b0[0] + float(x0[1]) * b0[1];
+                                        const float s1_0 = float(x1[0]) * b1[0] + float(x1[1]) * b1[1];
+                                        acc[h] = acc[h] + (s0_0 + s1_0);
+                                        const float s0_1 = float(x0[2]) * b0[2] + float(x0[3]) * b0[3];
+                                        const float s1_1 = float(x1[2]) * b1[2] + float(x1[3]) * b1[3];
+                                        acc[h] = acc[h] + (s0_1 + s1_1);
                                     }
                                 }
                             }
@@ -451,7 +430,7 @@ inline constexpr auto decode_union_source = R"metal(
                     for (uint h = 0u; h < uint(H_TILE); ++h) {
                         if (h < n_hits) {
                             const float offset = centre * xsum_blk[h][g];
-                            total[h] += acc[h] * (64.0f * 16777216.0f) - offset;
+                            total[h] += (acc[h] * 64.0f) - offset;
                         }
                     }
                 }
@@ -516,7 +495,7 @@ inline Array decode_union(const TrellisLinearEntry& tr, const Array& x,
     const int total_routes = routes.experts.shape(0);
     const int xg = trellis::rotation_group(tr.rot_in);
     const auto spec = trellis::parameters(tr.code);
-    const float rs_scale = trellis::rscale_normalizer(tr.rot_in, false);
+    const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
     return kernel(
         {tr.words, x, tr.isign, tr.rscale, tr.osign, routes.weights, Array(limit), table, route_hits},
@@ -630,7 +609,9 @@ inline constexpr auto prefill_nax_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     constexpr int BN = 128;
     constexpr int BK = 64;
-    constexpr int PAD_K = BK + 8;
+    constexpr int PAD_K_A = BK + 8;
+    constexpr int PAD_K_B = BK + 16;
+    constexpr int S = K / XG;
     constexpr int SM = BM / 2;
     constexpr int SN = 32;
     constexpr float centre = as_type<float>(uint(CENTRE_BITS));
@@ -652,8 +633,8 @@ inline constexpr auto prefill_nax_source = R"metal(
 
     union alignas(16) PrefillSmem {
         struct {
-            half a[BM * PAD_K];
-            half b[BN * PAD_K];
+            half a[BM * PAD_K_A];
+            uchar b[BN * PAD_K_B];
         } ab;
         float c[32 * BN];
     };
@@ -662,72 +643,88 @@ inline constexpr auto prefill_nax_source = R"metal(
     threadgroup uint row_orig[BM];
     threadgroup uint row_xidx[BM];
 
-    if (tid < BM) {
-        float s = 0.0f;
-        uint orig = 0u;
-        uint xrow = 0u;
-        if (tid < len) {
-            const int slot = tile_begin + tid;
-            if constexpr (SHARED_X || DN) {
+    if constexpr (SHARED_X || DN) {
+        if (tid < BM) {
+            uint orig = 0u;
+            uint xrow = 0u;
+            if (tid < len) {
+                const int slot = tile_begin + tid;
                 orig = order[slot];
+                if constexpr (SHARED_X) xrow = orig / uint(TOPK);
             }
-            xrow = SHARED_X ? (orig / uint(TOPK)) : uint(slot);
-            for (int g = 0; g < XGROUPS; ++g) {
-                s += xsum[size_t(xrow) * XGROUPS + g];
-            }
+            row_orig[tid] = orig;
+            if constexpr (SHARED_X) row_xidx[tid] = xrow;
         }
-        row_xsum[tid] = s;
-        if constexpr (SHARED_X || DN) row_orig[tid] = orig;
-        if constexpr (SHARED_X) row_xidx[tid] = xrow;
-    }
-    if constexpr (SHARED_X) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (SHARED_X) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     using Extents = metal::dextents<int32_t, 2>;
     using Strides = metal::array<int32_t, 2>;
-    using Input = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
     using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
-    Input ta(smem.ab.a, Extents(PAD_K, BM), Strides{1, PAD_K});
-    Input tb(smem.ab.b, Extents(PAD_K, BN), Strides{1, PAD_K});
+    InputA ta(smem.ab.a, Extents(PAD_K_A, BM), Strides{1, PAD_K_A});
+    InputB tb(smem.ab.b, Extents(PAD_K_B, BN), Strides{1, PAD_K_B});
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         SM, SN, 32, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
     using SliceA = decltype(ta.template slice<32, SM>(0, 0));
     using SliceB = decltype(tb.template slice<32, SN>(0, 0));
+    auto total = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
     auto acc = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
 
     const device uint* bank = w + size_t(expert) * (size_t(N / 16) * (K / 16) * W);
     const int a_tid = tid - 128;
     const int k_vec = a_tid & 7;
     const int m_base = a_tid >> 3;
 
-    for (int k = 0; k < K; k += BK) {
-        if (tid < 128) {
-            trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K>(bank, col, k, tid, smem.ab.b);
-        } else {
-            #pragma unroll
-            for (int mr = m_base; mr < BM; mr += 16) {
-                uint4 val = uint4(0u);
-                if (mr < len) {
-                    const uint xrow = SHARED_X ? row_xidx[mr] : uint(tile_begin + mr);
-                    val = trellis_load_half8_bits(xh + size_t(xrow) * K + k + k_vec * 8);
-                }
-                *(threadgroup uint4*)(smem.ab.a + mr * PAD_K + k_vec * 8) = val;
+    for (int split = 0; split < S; ++split) {
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+        if (tid < BM) {
+            float xs = 0.0f;
+            if (tid < len) {
+                const uint xrow = SHARED_X ? row_xidx[tid] : uint(tile_begin + tid);
+                xs = xsum[size_t(xrow) * S + split];
             }
+            row_xsum[tid] = xs;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int first = split * XG;
+        for (int k = first; k < first + XG; k += BK) {
+            if (tid < 128) {
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B>(bank, col, k, tid, smem.ab.b);
+            } else {
+                #pragma unroll
+                for (int mr = m_base; mr < BM; mr += 16) {
+                    uint4 val = uint4(0u);
+                    if (mr < len) {
+                        const uint xrow = SHARED_X ? row_xidx[mr] : uint(tile_begin + mr);
+                        val = trellis_load_half8_bits(xh + size_t(xrow) * K + k + k_vec * 8);
+                    }
+                    *(threadgroup uint4*)(smem.ab.a + mr * PAD_K_A + k_vec * 8) = val;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        auto a0 = ta.template slice<32, SM>(0, sg_m * SM);
-        auto b0 = tb.template slice<32, SN>(0, sg_n * SN);
-        op.run(a0, b0, acc);
-        auto a1 = ta.template slice<32, SM>(32, sg_m * SM);
-        auto b1 = tb.template slice<32, SN>(32, sg_n * SN);
-        op.run(a1, b1, acc);
+            auto a0 = ta.template slice<32, SM>(0, sg_m * SM);
+            auto b0 = tb.template slice<32, SN>(0, sg_n * SN);
+            op.run(a0, b0, acc);
+            auto a1 = ta.template slice<32, SM>(32, sg_m * SM);
+            auto b1 = tb.template slice<32, SN>(32, sg_n * SN);
+            op.run(a1, b1, acc);
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            const int m_loc = sg_m * SM + int(acc.get_multidimensional_index(i)[1]);
+            const float partial_s = (acc[i] * 64.0f) - (centre * row_xsum[m_loc]);
+            total[i] = total[i] + partial_s;
+        }
+        if (split + 1 < S) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const device float* expert_rs = rs + size_t(expert) * N;
@@ -737,9 +734,8 @@ inline constexpr auto prefill_nax_source = R"metal(
     auto emit_row = [&](int smem_r, int tile_r) {
         if (tile_r >= len) return;
         float zz[4];
-        trellis_prefill_fwht128_row(
-            smem.c + smem_r * BN, centre * row_xsum[tile_r],
-            expert_rs, rs_scale, expert_osign, col, lane, zz);
+        trellis_exact_fwht128_row(
+            smem.c + smem_r * BN, expert_rs, rs_scale, expert_osign, col, lane, zz);
         if constexpr (DN) {
             const uint orig = row_orig[tile_r];
             const float rw = route_w[orig];
@@ -758,7 +754,7 @@ inline constexpr auto prefill_nax_source = R"metal(
         #pragma unroll
         for (int phase = 0; phase < 2; ++phase) {
             if (sg_m == phase) {
-                acc.store(out.template slice<SN, SM>(sg_n * SN, 0));
+                total.store(out.template slice<SN, SM>(sg_n * SN, 0));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
@@ -770,7 +766,7 @@ inline constexpr auto prefill_nax_source = R"metal(
         }
     } else {
         Output out(smem.c, Extents(BN, BM), Strides{1, BN});
-        acc.store(out.template slice<SN, SM>(sg_n * SN, sg_m * SM));
+        total.store(out.template slice<SN, SM>(sg_n * SN, sg_m * SM));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -785,7 +781,8 @@ inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<A
                                bool shared_x, bool dn) {
     static const std::string header = std::string(
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
-        trellis::codes_header + trellis::nax_rows_header + trellis::nax_prefill_header;
+        trellis::signs_header + trellis::codes_header + trellis::nax_rows_header +
+        trellis::exact_prefill_header + trellis::nax_prefill_header;
     static const auto kernel = vf::metal_kernel(
         "trellis_moe_prefill_nax_fused",
         {"w", "xh", "xsum", "rs", "osign", "tiles", "count", "order", "route_w"},
@@ -794,18 +791,18 @@ inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<A
     const int bm = tiles.plan.bm;
     constexpr int bn = 128;
     const int n_tiles = tr.n / bn;
+    const int xg = trellis::rotation_group(tr.rot_in);
     const auto spec = trellis::parameters(tr.code);
-    const float rs_scale = trellis::rscale_normalizer(tr.rot_in, false);
+    const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
     auto out = kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign,
          tiles.tiles, tiles.count, routes.order, routes.weights},
         {{total_routes, tr.n}}, {output_type},
         {trellis::nax_threads * n_tiles, tiles.max_tiles, 1}, {trellis::nax_threads, 1, 1},
-        {{"Y", output_type}, {"N", tr.n}, {"K", tr.k}, {"BM", bm},
+        {{"Y", output_type}, {"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", xg},
          {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
-         {"XGROUPS", rotated[1].shape(1)}, {"TOPK", routes.topk},
-         {"SHARED_X", shared_x}, {"DN", dn},
+         {"TOPK", routes.topk}, {"SHARED_X", shared_x}, {"DN", dn},
          {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
          {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
         std::nullopt, false, mx::Device::gpu)[0];
@@ -813,8 +810,8 @@ inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<A
     return out;
 }
 
-inline Array trellis_moe_prefill(const TrellisExpertBank& bank, const Array& x,
-                                 const Array& ids, const Array& weights, float limit, bool nax) {
+inline Array trellis_moe_prefill_nax(const TrellisExpertBank& bank, const Array& x,
+                                     const Array& ids, const Array& weights, float limit) {
     auto x_in = mx::contiguous(x);
     auto flat_ids = mx::contiguous(mx::reshape(ids, {-1}));
     auto flat_weights = mx::contiguous(mx::reshape(weights, {-1}));
@@ -822,33 +819,15 @@ inline Array trellis_moe_prefill(const TrellisExpertBank& bank, const Array& x,
     const int total_routes = flat_ids.shape(0);
     auto [sorted_experts, order] = sort_routes(flat_ids, bank.num_experts);
     const Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_weights), topk};
-
-    const bool use_nax_gu = nax && trellis::nax_prefill_supported(bank.gu);
-    const bool use_nax_dn = nax && trellis::nax_prefill_supported(bank.dn);
     const int nax_bm = total_routes <= 256 ? 32 : 64;
-    std::optional<glm_prefill_moe::Tiles> nax_tiles;
-    std::optional<glm_prefill_moe::Tiles> legacy_tiles;
-    if (use_nax_gu || use_nax_dn) {
-        nax_tiles = glm_prefill_moe::scan_tiles(
-            routes.experts, bank.num_experts, {0, nax_bm, 64, 0, 0}, mx::Device::gpu);
-    }
-    if (!use_nax_gu || !use_nax_dn) {
-        legacy_tiles = glm_prefill_moe::scan_tiles(
-            routes.experts, bank.num_experts, {0, trellis::prefill_rows, 64, 0, 0}, mx::Device::gpu);
-    }
-
-    const bool shared_x = use_nax_gu && bank.shared_gu_isign;
-    const auto xh = shared_x
+    const auto tiles = glm_prefill_moe::scan_tiles(
+        routes.experts, bank.num_experts, {0, nax_bm, 64, 0, 0}, mx::Device::gpu);
+    const auto xh = bank.shared_gu_isign
         ? rotate_shared_prefill(bank.gu, x_in)
-        : rotate(bank.gu, x_in, routes, false, true,
-                 bank.shared_gu_isign ? 0 : bank.hidden / 32, limit, !use_nax_gu, use_nax_gu);
-    const auto gu = use_nax_gu
-        ? prefill_tiles_nax(bank.gu, xh, routes, *nax_tiles, shared_x, false)
-        : prefill_tiles(bank.gu, xh, routes, *legacy_tiles, false, nax);
-    const auto activated = rotate(bank.dn, gu, routes, true, true, bank.inter / 32, limit, !use_nax_dn, use_nax_dn);
-    return use_nax_dn
-        ? prefill_tiles_nax(bank.dn, activated, routes, *nax_tiles, false, true)
-        : prefill_tiles(bank.dn, activated, routes, *legacy_tiles, true, nax);
+        : rotate(bank.gu, x_in, routes, false, true, bank.hidden / 32, limit);
+    const auto gu = prefill_tiles_nax(bank.gu, xh, routes, tiles, bank.shared_gu_isign, false);
+    const auto activated = rotate(bank.dn, gu, routes, true, true, bank.inter / 32, limit);
+    return prefill_tiles_nax(bank.dn, activated, routes, tiles, false, true);
 }
 
 inline constexpr auto prefill_exact_source = R"metal(
@@ -958,8 +937,8 @@ inline constexpr auto prefill_exact_source = R"metal(
                 if (r < m_act) {
                     const uint xrow = SHARED_X ? row_xidx[m_off + r] : uint(tile_begin + m_off + r);
                     const float offset = centre * xsum[size_t(xrow) * S + split];
-                    total[r][0] += acc[r][0] * (64.0f * 16777216.0f) - offset;
-                    total[r][1] += acc[r][1] * (64.0f * 16777216.0f) - offset;
+                    total[r][0] += (acc[r][0] * 64.0f) - offset;
+                    total[r][1] += (acc[r][1] * 64.0f) - offset;
                 }
             }
         }
@@ -1027,7 +1006,7 @@ inline Array prefill_tiles_exact(const TrellisLinearEntry& tr, const std::vector
     const int n_tiles = tr.n / bn;
     const int xg = trellis::rotation_group(tr.rot_in);
     const auto spec = trellis::parameters(tr.code);
-    const float rs_scale = trellis::rscale_normalizer(tr.rot_in, false);
+    const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
     auto out = kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign,
@@ -1056,28 +1035,33 @@ inline Array trellis_moe_prefill_exact(const TrellisExpertBank& bank, const Arra
         routes.experts, bank.num_experts, {0, 32, 64, 0, 0}, mx::Device::gpu);
     const auto xh = bank.shared_gu_isign
         ? rotate_shared_prefill(bank.gu, x_in)
-        : rotate(bank.gu, x_in, routes, false, true, bank.hidden / 32, limit, false, true);
+        : rotate(bank.gu, x_in, routes, false, true, bank.hidden / 32, limit);
     const auto gu = prefill_tiles_exact(bank.gu, xh, routes, tiles, bank.shared_gu_isign, false);
-    const auto activated = rotate(bank.dn, gu, routes, true, true, bank.inter / 32, limit, false, true);
+    const auto activated = rotate(bank.dn, gu, routes, true, true, bank.inter / 32, limit);
     return prefill_tiles_exact(bank.dn, activated, routes, tiles, false, true);
 }
 
 inline Array forward_routed(const TrellisExpertBank& bank, const Array& x, const Array& ids,
-                            const Array& weights, float limit, bool exact_lanes, bool verify_nax = false) {
-    (void)verify_nax;
+                            const Array& weights, float limit) {
     const int rows = x.shape(0), topk = ids.shape(1);
     if (rows == 0) return mx::zeros({0, topk, bank.hidden}, mx::bfloat16);
-    if (rows >= 5 && !exact_lanes) {
-        auto out = trellis_moe_prefill(bank, x, ids, weights, limit, mx::metal::is_nax_available());
+    const bool tile_aligned =
+        trellis::prefill_tile_aligned(bank.gu) &&
+        trellis::prefill_tile_aligned(bank.dn);
+    const bool can_prefill_nax =
+        mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_nax_available() &&
+        tile_aligned;
+    const bool small_bank_prefill = rows >= 5 && rows * topk >= bank.num_experts * 4;
+    if (can_prefill_nax && (rows > decode_rows || small_bank_prefill)) {
+        auto out = trellis_moe_prefill_nax(bank, x, ids, weights, limit);
         return mx::reshape(out, {rows, topk, bank.hidden});
     }
     if (rows <= decode_rows) {
         auto out = trellis_moe_decode_union(bank, x, ids, weights, limit);
         return mx::reshape(out, {rows, topk, bank.hidden});
     }
-    if (mx::default_device() == mx::Device::gpu &&
-        trellis::nax_prefill_supported(bank.gu) &&
-        trellis::nax_prefill_supported(bank.dn)) {
+    if (mx::default_device() == mx::Device::gpu && tile_aligned) {
         auto out = trellis_moe_prefill_exact(bank, x, ids, weights, limit);
         return mx::reshape(out, {rows, topk, bank.hidden});
     }
