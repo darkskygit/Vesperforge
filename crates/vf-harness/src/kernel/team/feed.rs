@@ -336,6 +336,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 selected_ids: Vec::new(),
                 deliveries: Vec::new(),
                 kind: Some("handoff".to_owned()),
+                blobs: Vec::new(),
             }))
         })?;
         for entry in handoffs {
@@ -553,6 +554,7 @@ fn posts(
                 selected_ids: Vec::new(),
                 deliveries: Vec::new(),
                 kind: None,
+                blobs: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -570,6 +572,7 @@ fn posts(
         post.multiple = details.multiple;
         post.allow_custom = details.allow_custom;
         post.selected_ids = details.selected_ids;
+        post.blobs = crate::kernel::blob::message_refs(conn, post.message)?;
         let only = post.from_team.map(|_| team);
         post.deliveries = deliveries
             .query_map(params![post.message, only], |row| {

@@ -11,11 +11,11 @@
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use vf_harness_proto::events::{Envelope, ServerEvent};
+use vf_harness_proto::events::{ContentPart, Envelope, ServerEvent};
 use vf_harness_proto::tree::{NodeKind, SessionAddr};
 
 use super::super::driver::{ChainNode, RunStart, append_chain};
-use super::super::{KernelError, db, tree};
+use super::super::{KernelError, blob, db, tree};
 use crate::builtin::team::{PostDetails, SendArgs, TEAM_TOOLS};
 use crate::ext::ToolOutput;
 
@@ -375,7 +375,8 @@ pub(in crate::kernel) struct PersonPost {
 /// Commits the post of a person to `targets` of `team` under the key `(scope, op)`. A target is
 /// `lead`, `everyone`, which takes in the lead, or the session of one member. The recipients
 /// are fixed now, and a recipient that left or was archived refuses the post. A key used before
-/// returns its first receipt, and conflicts when the post differs.
+/// returns its first receipt, and conflicts when the post differs. `attachments` holds the
+/// blobs that ride with the post, as `blob::attachments` returns them.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::kernel) fn person_post_in_tx(
     tx: &Transaction<'_>,
@@ -384,12 +385,13 @@ pub(in crate::kernel) fn person_post_in_tx(
     op: &str,
     targets: &[String],
     body: &str,
+    attachments: &[ContentPart],
     reply_to: Option<i64>,
     needs_reply: bool,
     selected_ids: &[String],
     envs: &mut Vec<Envelope>,
 ) -> Result<PersonPost, KernelError> {
-    if body.trim().is_empty() {
+    if body.trim().is_empty() && attachments.is_empty() && selected_ids.is_empty() {
         return Err(KernelError::Invalid("the post is empty".to_owned()));
     }
     if targets.is_empty() {
@@ -460,6 +462,7 @@ pub(in crate::kernel) fn person_post_in_tx(
                 args.needs_reply,
             )
             || post_details(tx, message)? != args.details
+            || blob::message_parts(tx, message)? != attachments
         {
             return Err(KernelError::Conflict(format!(
                 "op {op} was used with a different post"
@@ -490,6 +493,7 @@ pub(in crate::kernel) fn person_post_in_tx(
         }
     }
     let message = commit_post(tx, team, Author::Person { scope, op }, &args, &frozen, envs)?;
+    blob::bind_message(tx, message, attachments)?;
     Ok(PersonPost {
         message,
         receipt: receipt_value(tx, message)?,
@@ -837,6 +841,8 @@ pub(in crate::kernel) struct Waiting {
     sender_name: Option<String>,
     system: bool,
     details: PostDetails,
+    /// The blobs a person attached, in slot order.
+    attachments: Vec<ContentPart>,
 }
 
 /// The posts that wait for `session`, in post order.
@@ -864,12 +870,16 @@ pub(in crate::kernel) fn waiting_posts(
                 sender_name: row.get(5)?,
                 system: row.get(6)?,
                 details: PostDetails::default(),
+                attachments: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for post in &mut posts {
         if post.reply_to.is_some() {
             post.details = post_details(tx, post.message)?;
+        }
+        if post.sender.is_none() {
+            post.attachments = blob::message_parts(tx, post.message)?;
         }
     }
     Ok(posts)
@@ -894,7 +904,14 @@ pub(in crate::kernel) fn adopt_in_tx(
         refuse_in_tx(tx, team, start.session_id, addr, ARCHIVED, envs)?;
         return Ok(Vec::new());
     }
-    let (ids, fenced) = append_chain(tx, addr, start, post_nodes(&posts), &[], envs)?;
+    let (ids, fenced) = append_chain(
+        tx,
+        addr,
+        start,
+        post_nodes(&posts),
+        &post_attachments(&posts),
+        envs,
+    )?;
     if fenced || ids.len() != posts.len() {
         return Err(KernelError::Stale(
             "the run lost its branch while adopting posts".into(),
@@ -1219,6 +1236,11 @@ pub(in crate::kernel) fn post_nodes(posts: &[Waiting]) -> Vec<ChainNode> {
     posts.iter().map(node).collect()
 }
 
+/// The blobs each node of `post_nodes` binds, in the same order.
+pub(in crate::kernel) fn post_attachments(posts: &[Waiting]) -> Vec<Vec<ContentPart>> {
+    posts.iter().map(|post| post.attachments.clone()).collect()
+}
+
 fn node(post: &Waiting) -> ChainNode {
     let Some(sender) = &post.sender else {
         let meta = json!({
@@ -1239,7 +1261,12 @@ fn node(post: &Waiting) -> ChainNode {
         } else {
             post.body.clone()
         };
-        return (NodeKind::User, None, None, None, body, Some(meta));
+        // The user node keeps its full content, as a prompt with attachments does.
+        let content: Vec<_> = std::iter::once(ContentPart::Text { text: body.clone() })
+            .chain(post.attachments.iter().cloned())
+            .collect();
+        let meta = super::super::content_meta(&content, Some(meta));
+        return (NodeKind::User, None, None, None, body, meta);
     };
     let name = post
         .sender_name

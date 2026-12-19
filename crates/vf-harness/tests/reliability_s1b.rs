@@ -261,6 +261,7 @@ async fn shutdown_ends_each_open_sse_body_on_its_next_poll() {
             brief: "Check the fixtures".into(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap()

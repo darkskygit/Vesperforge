@@ -381,6 +381,7 @@ async fn team_lead_can_inspect_and_worker_is_hidden_and_refused() {
             brief: "inspect sessions".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

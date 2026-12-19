@@ -436,6 +436,7 @@ async fn permission_modes_and_team_read_only_enforcement() {
                 brief: "check memory".to_owned(),
                 selection: None,
                 session_uid: None,
+                attachments: Vec::new(),
             })
             .await
             .unwrap();

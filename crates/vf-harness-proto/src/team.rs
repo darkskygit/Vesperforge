@@ -144,6 +144,9 @@ pub struct TeamPostView {
     /// Optional entry kind (e.g. `"handoff"`), kept out of the main feed and shown in sidebar Activity.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Blobs a person attached to the post, in slot order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<crate::tree::BlobRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

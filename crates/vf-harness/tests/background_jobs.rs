@@ -1152,6 +1152,7 @@ async fn job_tools_refused_in_read_only_team_sessions() {
             brief: "try background job".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

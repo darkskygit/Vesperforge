@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use vf_harness_proto::events::{Envelope, StopTarget, TeamPreset};
+use vf_harness_proto::events::{ContentPart, Envelope, StopTarget, TeamPreset};
 use vf_harness_proto::models::ModelSelection;
 use vf_harness_proto::team::{TeamDiffStats, TeamFeedEntry};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use super::mail;
-use crate::kernel::{Ack, KernelError, LIVE, SessionKernel, db, lock};
+use crate::kernel::{Ack, KernelError, LIVE, SessionKernel, blob, db, lock};
 
 /// Key scope of the brief that starts a team. The op of `CreateTeam` names the team through it.
 const CREATE_SCOPE: &str = "create";
@@ -53,14 +53,17 @@ fn team_of_brief(
 
 impl SessionKernel {
     /// Starts a team in `workspace`. One commit writes the lead session and its `main` branch,
-    /// the team with `preset`, the lead's member row and the person's first post to the lead.
-    /// The lead's first turn starts after the commit. Full access needs a host that opens it.
+    /// the team with `preset`, the lead's member row and the person's first post to the lead
+    /// with its `attachments`. The lead's first turn starts after the commit. Full access needs
+    /// a host that opens it.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::kernel) fn create_team(
         &self,
         op: &OpId,
         workspace: &str,
         preset: TeamPreset,
         brief: &str,
+        attachments: &[ContentPart],
         selection: Option<&ModelSelection>,
         session_uid: Option<&str>,
     ) -> Result<Ack, KernelError> {
@@ -83,6 +86,7 @@ impl SessionKernel {
         let args_json = json!({ "selection": selection, "session_uid": session_uid }).to_string();
         let (ack, envs, lead, promoted) = self.write(|tx| {
             let mut envs = Vec::new();
+            let attachments = blob::attachments(tx, attachments)?;
             if let Some((message, body)) = mail::person_post_of(tx, CREATE_SCOPE, &op.0)? {
                 let (team, lead, uid, root, stored) = team_of_brief(tx, message)?;
                 let started_args: Option<String> = tx.query_row(
@@ -94,6 +98,7 @@ impl SessionKernel {
                 );
                 if !same_args || (body.as_str(), root.as_str(), stored.as_str())
                     != (brief, workspace, preset.as_str())
+                    || blob::message_parts(tx, message)? != attachments
                 {
                     return Err(KernelError::Conflict(format!(
                         "op {} started a different team",
@@ -166,6 +171,7 @@ impl SessionKernel {
                 &op.0,
                 &["lead".to_owned()],
                 brief,
+                &attachments,
                 None,
                 false,
                 &[],
@@ -187,8 +193,8 @@ impl SessionKernel {
         Ok(ack)
     }
 
-    /// Commits a person's post to members of `team` and wakes the members it reached. A busy
-    /// member takes it at its next step.
+    /// Commits a person's post with its `attachments` to members of `team` and wakes the
+    /// members it reached. A busy member takes it at its next step.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::kernel) fn post(
         &self,
@@ -196,6 +202,7 @@ impl SessionKernel {
         team: i64,
         targets: &[String],
         body: &str,
+        attachments: &[ContentPart],
         reply_to: Option<i64>,
         needs_reply: bool,
         selected_ids: &[String],
@@ -203,6 +210,7 @@ impl SessionKernel {
         let (ack, envs, lead) = self.write(|tx| {
             let lead = super::feed::lead_id(tx, team)?;
             let mut envs = Vec::new();
+            let attachments = blob::attachments(tx, attachments)?;
             let post = mail::person_post_in_tx(
                 tx,
                 team,
@@ -210,6 +218,7 @@ impl SessionKernel {
                 &op.0,
                 targets,
                 body,
+                &attachments,
                 reply_to,
                 needs_reply,
                 selected_ids,

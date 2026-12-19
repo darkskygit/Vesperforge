@@ -199,6 +199,7 @@ async fn team_lead_model_catalog_injection_and_heterogeneous_start_member() {
                 effort: Effort::Auto,
             }),
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

@@ -109,6 +109,7 @@ async fn create(kernel: &SessionKernel, op_id: &str, workspace: &str, brief: &st
             brief: brief.to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap()
@@ -269,6 +270,7 @@ async fn create_team_through_symlink_reuses_the_opened_session() {
         brief: "plan the release".to_owned(),
         selection: None,
         session_uid: Some(launchpad.session.clone()),
+        attachments: Vec::new(),
     };
     let ack = kernel.dispatch(start(&link)).await.unwrap();
     let (_, lead) = team_of(&ack);
@@ -322,6 +324,7 @@ async fn stop_snapshot_skips_new_turn() {
             reply_to: None,
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -435,6 +438,7 @@ async fn stop_snapshot_skips_new_turn() {
             brief: "a different plan".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -567,6 +571,7 @@ async fn team_feed_from_commands_hides_private_output() {
             reply_to: Some(report),
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -580,6 +585,7 @@ async fn team_feed_from_commands_hides_private_output() {
             reply_to: Some(report),
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -724,6 +730,7 @@ async fn copy_path_starts_in_ask() {
             brief: "plan the release".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -809,6 +816,7 @@ async fn copy_path_starts_in_ask() {
             brief: "another plan".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -1415,6 +1423,7 @@ async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
             effort: Effort::High,
         }),
         session_uid: Some(launchpad.session.clone()),
+        attachments: Vec::new(),
     };
     let ack = kernel.dispatch(start.clone()).await.unwrap();
     let (team, lead) = team_of(&ack);
@@ -1555,6 +1564,7 @@ async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
         reply_to: Some(question),
         needs_reply: false,
         selected_ids: vec![selected.to_owned()],
+        attachments: Vec::new(),
     };
     assert!(kernel.dispatch(reply("invalid", "unknown")).await.is_err());
     let mut lead_events = kernel.subscribe(&launchpad, Cursor::After(0)).unwrap();
@@ -1864,6 +1874,7 @@ async fn team_fixture_records_recipients_delivery_and_applied_retirement() {
         kernel.dispatch(KernelCommand::Post {
             op: op(id), team, targets: targets.into_iter().map(ToOwned::to_owned).collect(),
             body: body.to_owned(), reply_to: None, needs_reply: false, selected_ids: Vec::new(),
+            attachments: Vec::new(),
         }).await.unwrap();
     }
     let view = snapshot(&kernel, team);
@@ -1972,6 +1983,7 @@ async fn team_wave_survives_member_wait_and_reply_then_restarts_after_idle() {
     kernel.dispatch(KernelCommand::Post {
         op: op("next-task"), team, targets: vec![lead.clone()], body: "Begin another task".into(),
         reply_to: None, needs_reply: false, selected_ids: vec![],
+        attachments: Vec::new(),
     }).await.unwrap();
     let next = snapshot_when(&kernel, team, |view| run_of(view, &lead).is_some()).await;
     let next_run = run_of(&next, &lead).unwrap().0;

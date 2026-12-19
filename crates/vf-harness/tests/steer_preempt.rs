@@ -597,6 +597,7 @@ async fn team_human_post_preempts_lead_stream_but_worker_reply_does_not() {
             brief: "start team".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -631,6 +632,7 @@ async fn team_human_post_preempts_lead_stream_but_worker_reply_does_not() {
             reply_to: None,
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

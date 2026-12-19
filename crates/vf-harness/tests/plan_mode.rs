@@ -652,6 +652,7 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
             brief: format!("call ask_user {}", ask_args()),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -1592,6 +1593,7 @@ async fn an_older_session_table_keeps_every_column_and_pins_kept_modes_to_ask() 
             brief: "hello".into(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -1690,6 +1692,7 @@ async fn team_result(kernel: &SessionKernel, workspace: &Path, preset: TeamPrese
             brief,
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -1812,6 +1815,7 @@ async fn search_runs_without_approval_in_plan_and_read_only_members() {
                 brief: format!("call start_member {member_args}"),
                 selection: None,
                 session_uid: None,
+                attachments: Vec::new(),
             })
             .await
             .unwrap();

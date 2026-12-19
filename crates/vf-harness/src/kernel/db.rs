@@ -493,6 +493,24 @@ BEGIN SELECT RAISE(ABORT, 'a committed post is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS message_kept BEFORE DELETE ON message
 BEGIN SELECT RAISE(ABORT, 'a committed post is never deleted'); END;
 
+-- The blobs a person attached to a post, as `node_blob` binds them to a node. A row keeps its
+-- blob alive and serves its MIME type before any recipient adopts the post, and like the post it
+-- never changes.
+CREATE TABLE IF NOT EXISTS message_blob (
+    message_id      INTEGER NOT NULL REFERENCES message(id),
+    slot            TEXT NOT NULL,
+    recipe_hash     BLOB NOT NULL,
+    content_hash    BLOB NOT NULL,
+    mime            TEXT NOT NULL,
+    byte_len        INTEGER NOT NULL,
+    PRIMARY KEY (message_id, slot)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_message_blob_content ON message_blob(content_hash);
+CREATE TRIGGER IF NOT EXISTS message_blob_sent BEFORE UPDATE ON message_blob
+BEGIN SELECT RAISE(ABORT, 'a committed attachment is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS message_blob_kept BEFORE DELETE ON message_blob
+BEGIN SELECT RAISE(ABORT, 'a committed attachment is never deleted'); END;
+
 CREATE TABLE IF NOT EXISTS team_question (
     message_id      INTEGER PRIMARY KEY REFERENCES message(id),
     details_json    TEXT NOT NULL

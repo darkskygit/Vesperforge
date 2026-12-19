@@ -15,7 +15,8 @@ use assetpack::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use vf_harness_proto::tree::ToolAttachment;
+use vf_harness_proto::events::ContentPart;
+use vf_harness_proto::tree::{BlobRef, ToolAttachment};
 
 use super::{KernelError, db};
 
@@ -184,6 +185,7 @@ pub(crate) fn get(conn: &Connection, hex: &str) -> Result<Option<(Vec<u8>, Strin
 pub(super) fn mime(conn: &Connection, content_hash: &Hash32, recipe_hash: &Hash32) -> Result<String, KernelError> {
     let mime: Option<String> = conn.query_row(
         "SELECT mime FROM node_blob WHERE content_hash = ?1
+         UNION ALL SELECT mime FROM message_blob WHERE content_hash = ?1
          UNION ALL SELECT mime FROM upload_pin WHERE recipe_hash = ?2
          UNION ALL SELECT mime FROM blob_pin WHERE content_hash = ?1 LIMIT 1",
         params![content_hash.as_bytes().as_slice(), recipe_hash.as_bytes().as_slice()],
@@ -258,6 +260,7 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
         {
             let mut stmt = tx.prepare(
                 "SELECT recipe_hash FROM node_blob
+                 UNION SELECT recipe_hash FROM message_blob
                  UNION SELECT before_recipe FROM exec WHERE before_recipe IS NOT NULL
                  UNION SELECT after_recipe FROM exec WHERE after_recipe IS NOT NULL
                  UNION SELECT receipt_recipe FROM exec WHERE receipt_recipe IS NOT NULL
@@ -339,4 +342,134 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
         }
         Ok(report)
     })
+}
+
+/// One blob of a message content as a binding row writes it: its slot, recipe hash, content hash,
+/// MIME type and length. The i-th blob takes the slot `attachment:{i}` and text parts take none.
+pub(super) struct Binding {
+    pub slot: String,
+    pub recipe_hash: Hash32,
+    pub content_hash: Hash32,
+    pub mime: String,
+    pub byte_len: i64,
+}
+
+/// The binding rows of the blobs in `content`. Fails on a blob this database does not hold.
+pub(super) fn bindings(
+    conn: &Connection,
+    content: &[ContentPart],
+) -> Result<Vec<Binding>, KernelError> {
+    let mut rows = Vec::new();
+    for part in content {
+        let ContentPart::Blob { hash, mime } = part else {
+            continue;
+        };
+        let content_hash = parse_hash(hash)?;
+        let facts = facts(conn, &content_hash)?
+            .ok_or_else(|| KernelError::Invalid(format!("unknown blob {hash}")))?;
+        rows.push(Binding {
+            slot: format!("attachment:{}", rows.len()),
+            recipe_hash: facts.recipe_hash,
+            content_hash,
+            mime: mime.clone(),
+            byte_len: i64::try_from(facts.byte_len).unwrap_or(i64::MAX),
+        });
+    }
+    Ok(rows)
+}
+
+/// The blobs a person attaches to a post, each named by its lowercase content hash. A part that
+/// is not a blob or names a blob this database does not hold makes the post invalid.
+pub(super) fn attachments(
+    conn: &Connection,
+    parts: &[ContentPart],
+) -> Result<Vec<ContentPart>, KernelError> {
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let ContentPart::Blob { hash, mime } = part else {
+            return Err(KernelError::Invalid(
+                "a post attachment must be a blob".to_owned(),
+            ));
+        };
+        // The archive check refuses such a type, so a post never stores one.
+        if mime.is_empty() || mime.chars().any(char::is_control) {
+            return Err(KernelError::Invalid(
+                "attachment mime is invalid".to_owned(),
+            ));
+        }
+        let hash = parse_hash(hash)?.to_hex();
+        out.push(ContentPart::Blob {
+            hash,
+            mime: mime.clone(),
+        });
+    }
+    bindings(conn, &out)?;
+    Ok(out)
+}
+
+/// Binds the blobs of `content` to the post `message`. The binding keeps them alive and serves
+/// their MIME type until a recipient adopts the post into its own path, and after.
+pub(super) fn bind_message(
+    conn: &Connection,
+    message: i64,
+    content: &[ContentPart],
+) -> Result<(), KernelError> {
+    for row in bindings(conn, content)? {
+        conn.execute(
+            "INSERT INTO message_blob (message_id, slot, recipe_hash, content_hash, mime, byte_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                message,
+                row.slot,
+                row.recipe_hash.as_bytes().as_slice(),
+                row.content_hash.as_bytes().as_slice(),
+                row.mime,
+                row.byte_len
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The blobs bound to the post `message` in slot order.
+pub(super) fn message_refs(conn: &Connection, message: i64) -> Result<Vec<BlobRef>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT b.slot, lower(hex(b.recipe_hash)), lower(hex(b.content_hash)), b.mime, b.byte_len,
+                s.width, s.height
+         FROM message_blob b LEFT JOIN blob_image_size s ON s.content_hash = b.content_hash
+         WHERE b.message_id = ?1 ORDER BY length(b.slot), b.slot",
+    )?;
+    let rows = stmt.query_map([message], |row| {
+        let size = |index| -> rusqlite::Result<Option<u32>> {
+            Ok(row
+                .get::<_, Option<i64>>(index)?
+                .and_then(|value| u32::try_from(value).ok()))
+        };
+        Ok(BlobRef {
+            slot: row.get(0)?,
+            recipe_hash: row.get(1)?,
+            content_hash: row.get(2)?,
+            mime: row.get(3)?,
+            byte_len: row.get::<_, i64>(4)?.max(0) as u64,
+            audience: None,
+            image_size: size(5)?
+                .zip(size(6)?)
+                .map(|(width, height)| [width, height]),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The blobs bound to the post `message` as the content parts a person sent.
+pub(super) fn message_parts(
+    conn: &Connection,
+    message: i64,
+) -> Result<Vec<ContentPart>, KernelError> {
+    Ok(message_refs(conn, message)?
+        .into_iter()
+        .map(|blob| ContentPart::Blob {
+            hash: blob.content_hash,
+            mime: blob.mime,
+        })
+        .collect())
 }

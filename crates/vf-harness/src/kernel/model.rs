@@ -788,10 +788,19 @@ impl SessionKernel {
         let mut replayable = HashSet::new();
         let selected = identity.as_ref().map(|target| target.model.clone())
             .or_else(|| self.model_selection(&path).ok().flatten().map(|selection| selection.model));
-        let image_model = selected.is_some_and(|model| self.model_options().iter().any(|option| {
-            option.id == model && option.status.reads_images() == Some(true)
-        }));
-        let tool_images = if image_model { tool_images(conn, &path)? } else { HashMap::new() };
+        // `None` means the backend did not say, so only an explicit text model drops images.
+        let reads_images = selected.and_then(|model| {
+            self.model_options()
+                .iter()
+                .find(|option| option.id == model)?
+                .status
+                .reads_images()
+        });
+        let tool_images = if reads_images == Some(true) {
+            tool_images(conn, &path)?
+        } else {
+            HashMap::new()
+        };
         if let Some(target) = identity.filter(|target| {
             !target.provider.is_empty() && !target.protocol.is_empty() && !target.model.is_empty()
         }) {
@@ -837,7 +846,8 @@ impl SessionKernel {
             }
         }
         let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
-        for image in live_images(&path) {
+        // A text model of a team still gets a post sent to everyone, without its images.
+        for image in live_images(&path).filter(|_| reads_images != Some(false)) {
             if !images.contains_key(&image.content_hash) {
                 let (bytes, _) = super::blob::get(conn, &image.content_hash)?.ok_or_else(|| {
                     KernelError::Blob(format!("blob {} is missing", image.content_hash))
@@ -1292,10 +1302,9 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let live = index >= live_start && node.kind == NodeKind::User;
-                let images = node
-                    .blobs
-                    .iter()
-                    .filter(|b| live && is_image(b))
+                let wanted = node.blobs.iter().filter(|b| live && is_image(b));
+                let images: Vec<_> = wanted
+                    .clone()
                     .filter_map(|b| {
                         Some(ImagePart {
                             mime: b.mime.clone(),
@@ -1303,8 +1312,22 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         })
                     })
                     .collect();
+                // The projector loads every live image unless the model reads text only, so a
+                // missing image tells that model what it does not see.
+                let text = match wanted.count() - images.len() {
+                    0 => node.body.clone(),
+                    omitted => {
+                        let noun = if omitted == 1 { "image" } else { "images" };
+                        let note = format!("[{omitted} {noun} omitted: model reads text only]");
+                        if node.body.is_empty() {
+                            note
+                        } else {
+                            format!("{}\n{note}", node.body)
+                        }
+                    }
+                };
                 out.push(Message::User {
-                    text: node.body.clone(),
+                    text,
                     steered,
                     images,
                 });

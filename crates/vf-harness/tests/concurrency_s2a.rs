@@ -157,6 +157,7 @@ async fn twelve_concurrent_member_streams_never_block_tokio_workers() {
             reply_to: None,
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

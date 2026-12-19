@@ -1149,6 +1149,7 @@ impl ClientIntent {
                     brief: brief.clone(),
                     selection: selection.clone(),
                     session_uid: session_uid.clone(),
+                    attachments: Vec::new(),
                 };
                 return Ok(json!({
                     "kind": "create_team",
@@ -1172,6 +1173,7 @@ impl ClientIntent {
                     reply_to: *reply_to,
                     needs_reply: *needs_reply,
                     selected_ids: selected_ids.clone(),
+                    attachments: Vec::new(),
                 };
                 return Ok(json!({
                     "kind": "team_post",

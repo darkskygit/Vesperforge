@@ -559,6 +559,9 @@ pub enum KernelCommand {
         selection: Option<crate::models::ModelSelection>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_uid: Option<String>,
+        /// Blobs that ride with the brief. Each part is a `ContentPart::Blob`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentPart>,
     },
     /// A person's post from the chat of `team`. A target is `lead`, `everyone`, the session of one
     /// member or the lead session of another team. The recipients are fixed when the post commits,
@@ -574,6 +577,9 @@ pub enum KernelCommand {
         needs_reply: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         selected_ids: Vec<String>,
+        /// Blobs that ride with the post. Each part is a `ContentPart::Blob`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentPart>,
     },
     /// Stops the runs a person saw in the snapshot of `team`. A target whose run ended or that a
     /// newer turn replaced is skipped.
@@ -1137,6 +1143,7 @@ mod tests {
                 brief: "plan the release".to_owned(),
                 selection: None,
                 session_uid: None,
+                attachments: Vec::new(),
             },
             KernelCommand::Post {
                 op: op(),
@@ -1146,6 +1153,10 @@ mod tests {
                 reply_to: Some(4),
                 needs_reply: false,
                 selected_ids: Vec::new(),
+                attachments: vec![ContentPart::Blob {
+                    hash: "ab".repeat(32),
+                    mime: "image/png".to_owned(),
+                }],
             },
             KernelCommand::StopMembers {
                 team: 1,

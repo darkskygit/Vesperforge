@@ -447,6 +447,7 @@ async fn solo_approvals_and_team_presets_gate_stdio_tools() {
                 brief: "echo".into(),
                 selection: None,
                 session_uid: None,
+                attachments: Vec::new(),
             })
             .await
             .unwrap()

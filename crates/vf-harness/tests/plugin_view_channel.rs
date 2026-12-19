@@ -569,6 +569,7 @@ async fn assert_team_device_denied(fx: &Fixture, offered: &Mutex<Vec<String>>, p
     let team = fx.kernel.dispatch(KernelCommand::CreateTeam {
         op: OpId("device-team".into()), workspace: fx.kernel.session_workspace(&fx.addr.session).unwrap().display().to_string(),
         preset, brief: json!({"entity_id":"light.office"}).to_string(), selection: None, session_uid: None,
+        attachments: Vec::new(),
     }).await.unwrap().result.unwrap();
     let team_addr = SessionAddr { session: team["lead"].as_str().unwrap().into(), branch: "main".into() };
     next_done(&mut fx.kernel.subscribe(&team_addr, Cursor::After(0)).unwrap()).await;
@@ -2225,6 +2226,7 @@ async fn global_plugins_open_without_sessions_and_keep_one_service_scope() {
     let team = kernel.dispatch(KernelCommand::CreateTeam {
         op: OpId("bridge-team".into()), workspace: workspace.display().to_string(),
         preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite, brief: "Hello".into(), selection: None, session_uid: None,
+        attachments: Vec::new(),
     }).await.unwrap().result.unwrap();
     let team_addr = SessionAddr { session: team["lead"].as_str().unwrap().into(), branch: "main".into() };
     assert_eq!(kernel.dispatch(run(&team_addr, "team", 1, None)).await.unwrap_err().code(), "team_session");

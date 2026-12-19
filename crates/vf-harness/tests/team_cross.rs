@@ -101,6 +101,7 @@ async fn create(kernel: &SessionKernel, workspace: &str, brief: &str) -> (i64, S
             brief: brief.to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -316,6 +317,7 @@ async fn fanout_freezes_targets_and_limits_wakes() {
             reply_to: None,
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

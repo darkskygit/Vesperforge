@@ -1035,6 +1035,7 @@ argv = ["/usr/bin/printf", "<%s>", { param = "text" }]
         op: f.op(), workspace: workspace.to_string_lossy().into_owned(),
         preset: vf_harness_proto::events::TeamPreset::ReadOnly,
         brief: "Summarize the notes".into(), selection: None, session_uid: Some(f.addr.session.clone()),
+        attachments: Vec::new(),
     };
     f.kernel.dispatch(make).await.unwrap();
     loop {

@@ -806,6 +806,7 @@ async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
             brief: "team brief".to_owned(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

@@ -713,26 +713,18 @@ fn bind_blobs(
     node_id: i64,
     content: &[ContentPart],
 ) -> Result<(), KernelError> {
-    let mut slot = 0;
-    for part in content {
-        let ContentPart::Blob { hash, mime } = part else {
-            continue;
-        };
-        let content_hash = blob::parse_hash(hash)?;
-        let facts = blob::facts(tx, &content_hash)?
-            .ok_or_else(|| KernelError::Invalid(format!("unknown blob {hash}")))?;
+    for row in blob::bindings(tx, content)? {
         tx.execute(
             "INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 node_id,
-                format!("attachment:{slot}"),
-                facts.recipe_hash.as_bytes().as_slice(),
-                content_hash.as_bytes().as_slice(),
-                mime,
-                i64::try_from(facts.byte_len).unwrap_or(i64::MAX)
+                row.slot,
+                row.recipe_hash.as_bytes().as_slice(),
+                row.content_hash.as_bytes().as_slice(),
+                row.mime,
+                row.byte_len
             ],
         )?;
-        slot += 1;
     }
     Ok(())
 }
@@ -1802,11 +1794,13 @@ impl SessionKernel {
                 brief,
                 selection,
                 session_uid,
+                attachments,
             } => self.create_team(
                 &op,
                 &workspace,
                 preset,
                 &brief,
+                &attachments,
                 selection.as_ref(),
                 session_uid.as_deref(),
             ),
@@ -1818,11 +1812,13 @@ impl SessionKernel {
                 reply_to,
                 needs_reply,
                 selected_ids,
+                attachments,
             } => self.post(
                 &op,
                 team,
                 &targets,
                 &body,
+                &attachments,
                 reply_to,
                 needs_reply,
                 &selected_ids,

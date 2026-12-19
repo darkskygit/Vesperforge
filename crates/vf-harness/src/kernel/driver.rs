@@ -3346,8 +3346,10 @@ impl SessionKernel {
             }
             let b = tree::branch(tx, s.id, &addr)?;
             let inputs = team::mail::post_nodes(&posts);
-            let (start, ids, _) =
-                self.open_turn_in_tx(tx, &s, &addr, &b, inputs, &[], None, None, self.capabilities, true, &mut envs)?;
+            let attachments = team::mail::post_attachments(&posts);
+            let (start, ids, _) = self.open_turn_in_tx(
+                tx, &s, &addr, &b, inputs, &attachments, None, None, self.capabilities, true, &mut envs,
+            )?;
             team::mail::adopted_in_tx(tx, team_id, s.id, &addr, &posts, &ids, &mut envs)?;
             Ok((Some(start), envs))
         })?;

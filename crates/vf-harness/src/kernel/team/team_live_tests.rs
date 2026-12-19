@@ -718,6 +718,7 @@ async fn member_diff_checks_clean_patch_and_filters_by_path_component() {
             reply_to: None,
             needs_reply: false,
             selected_ids: Vec::new(),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

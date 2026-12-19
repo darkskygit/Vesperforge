@@ -103,11 +103,12 @@ An in-place parse retry or streaming human steer preemption can raise an active 
 | `session_kv` | Session-scoped mutable plugin KV | Keyed by `(session_id, plugin_id, state_key)` shared by all branches of the session. The owner `core` keeps context limits that wait for a running branch, keyed `context:<branch>`. The owner `core.memory` stores the write-once `snapshot` frozen before a session's first model step so mid-session memory edits never invalidate the prompt KV cache. The owner `team.models` stores the write-once `snapshot` of the team model catalog and wired memory budget injected into the lead's `user_prefix` on its first turn. |
 | `node_blob` | Content-addressed blob bindings | Links `(node_id, slot)` to `assetpack` `recipe_hash`, raw SHA3-256 `content_hash`, `mime`, and `byte_len` |
 | `blob_image_size` | Display size of a stored image | Keyed by content hash with `width` and `height` in pixels after the EXIF orientation. It is written with the content and dropped with it by garbage collection. Content stored before the table has no row until it is stored again |
-| `upload_pin` | Short-lived upload GC leases | Protects uploaded blobs (`expires_ms`) before attachment to a committed node |
+| `upload_pin` | Short-lived upload GC leases | Protects uploaded blobs (`expires_ms`) before attachment to a committed node or post |
 | `change_log` | Ordered event cursor and idempotency | Deduplicates client commands via `UNIQUE (session_id, op_id)` and backs SSE cursor replay |
 | `team` | One team and its run limits | `lead_session_id` names the only lead. A deferred key makes the lead a member of the same team. `seq` orders team events |
 | `member` | Identity of one member session | Its key is the session. The team, starter and source call never change and the row is never deleted. Only `status` and `wait_for` change. A session without a row is a fine-grained session |
 | `message` | One committed post | `UNIQUE (sender_scope, op)` makes a retry return the first post. A post never changes |
+| `message_blob` | Blobs a person attached to a post | Links `(message_id, slot)` like `node_blob` links a node. Garbage collection keeps its blobs and `GET /blob/{hash}` reads their MIME type, so a post that waits for a busy or idle recipient keeps its attachments. A row never changes |
 | `delivery` | One post for one member recipient | The adopted node belongs to the recipient session. A post to a person has no delivery |
 | `writer_protocol` | Write protocol of the open write transaction | `write_tx` inserts it at the start and deletes it before commit |
 
@@ -211,15 +212,18 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
 
 - Content hashing and FastCDC chunk compression for uploads run before the SQLite write. Asset
   recipes and their references use the same database.
-- Garbage collection gathers live recipes from node attachments, tool receipts, file write and
-  rollback images, persistent plugin pins, live variants and unexpired upload pins in one transaction.
+- Garbage collection gathers live recipes from node attachments, post attachments
+  (`message_blob`), tool receipts, file write and rollback images, persistent plugin pins, live
+  variants and unexpired upload pins in one transaction.
 - Tree nodes and SSE events carry blob handles. `GET /blob/{hash}` uses private immutable caching,
   `nosniff` and a sandboxing content security policy. PNG, JPEG, WebP and GIF can render inline.
   Other types are served as attachments. With `?max_edge=512`, a stored variant takes priority.
   A miss returns the original bytes with `X-Vf-Blob-Variant: original`. The host does not rescale
   images. Blob metadata is limited to 16 KiB and follows the content hash.
 - The projector reads live image bytes from the blob store and the model adapter serializes them
-  for the configured protocol. Compaction can replace a covered prefix in the model projection
+  for the configured protocol. A model whose status says it reads text only gets no image bytes,
+  and its user message ends with a note such as `[1 image omitted: model reads text only]`.
+  Compaction can replace a covered prefix in the model projection
   while preserving its attachments in the session tree. A tool can return `attachments` alongside
   its text. `user_only` is the default and sends zero image bytes to the model. `model_only` stays
   out of user snapshots. When the selected model reports image input support, the model receives up
@@ -890,16 +894,23 @@ covers both routes, and revoking a browser session closes its stream.
 read-only. Permissions include the host's full-access capability and whether a project guard
 runs under a wider boundary than the read-only team preset.
 
-**Team commands.** `CreateTeam {op, workspace, preset, brief, selection?, session_uid?}` commits
-the lead, its `main` branch, the team, the model configuration and the person's first post in
-one transaction. An eligible empty in-place session can become the lead. Otherwise the kernel
+**Team commands.** `CreateTeam {op, workspace, preset, brief, selection?, session_uid?, attachments?}`
+commits the lead, its `main` branch, the team, the model configuration and the person's first
+post in one transaction. An eligible empty in-place session can become the lead. Otherwise the kernel
 opens a new session. The first turn starts after commit, and replaying the op returns the same
 team. `POST /v1/teams` accepts the same fields. The lead starts a member or a batch with
 `start_member`. Each member has a unique name, a brief and an optional role, model override
 and isolated workspace. Members inherit the lead's model and effort by default. All team
 sessions use one `main` branch.
 
-`Post {op, team, targets, body, reply_to?, needs_reply?, selected_ids?}` sends a text post.
+`Post {op, team, targets, body, reply_to?, needs_reply?, selected_ids?, attachments?}` sends a
+post. `attachments` of `CreateTeam` and `Post` holds only `ContentPart::Blob` parts of uploaded
+blobs, and any other part or an unknown blob fails as invalid. A post needs text, an attachment
+or a selected answer. The kernel binds the blobs to the post in `message_blob`, and a replay of
+the op with other blobs conflicts. `TeamPostView.blobs` lists them in snapshots and team events.
+A person's post becomes a user node of each recipient with the same blobs in `node_blob`, so a
+model that reads images gets them. A model whose status says it reads text only gets the text
+with a note on the images it does not see, so a post to `everyone` reaches a text member too.
 A member can address the lead, the roster, a case-insensitive member name or a session UID.
 The lead can send a question to the person with named options, multiple choice and a custom
 answer policy. A reply to a question reaches its author, and each question reports whether it

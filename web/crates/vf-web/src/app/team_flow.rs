@@ -264,6 +264,7 @@ impl VfWebApp {
             created_ms: now,
             deliveries: Vec::new(),
             kind: None,
+            blobs: Vec::new(),
         };
         team.pending_posts.push((op_id.clone(), optimistic));
         Some(ClientIntent::TeamPost {

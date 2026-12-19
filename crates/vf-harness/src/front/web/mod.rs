@@ -1877,6 +1877,8 @@ struct CreateTeamBody {
     brief: String,
     selection: Option<vf_harness_proto::models::ModelSelection>,
     session_uid: Option<String>,
+    #[serde(default)]
+    attachments: Vec<vf_harness_proto::events::ContentPart>,
 }
 
 async fn create_team(State(state): State<AppState>, Json(body): Json<CreateTeamBody>) -> Response {
@@ -1889,6 +1891,7 @@ async fn create_team(State(state): State<AppState>, Json(body): Json<CreateTeamB
             brief: body.brief,
             selection: body.selection,
             session_uid: body.session_uid,
+            attachments: body.attachments,
         }),
     )
     .await

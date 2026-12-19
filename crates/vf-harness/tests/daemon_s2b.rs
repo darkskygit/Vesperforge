@@ -976,6 +976,7 @@ async fn dead_peer_recovers_on_passive_stream_and_next_request_without_false_kil
             brief: "team fixture".into(),
             selection: None,
             session_uid: None,
+            attachments: Vec::new(),
         })
         .await
         .unwrap()
