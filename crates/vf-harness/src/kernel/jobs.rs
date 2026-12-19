@@ -1934,11 +1934,22 @@ pub(super) struct BackendOutcome<'a> {
     pub output: ToolOutput,
     pub attachments: Vec<ToolAttachment>,
     pub active: Option<ActiveTaskGuard<'a>>,
+    pub task: Option<super::plugin_receipts::TaskReceiptSummary>,
 }
 
 impl BackendOutcome<'_> {
-    fn error(message: &str) -> Self {
-        Self { output: ToolOutput::error(message), attachments: Vec::new(), active: None }
+    fn error(message: &str, total: usize) -> Self {
+        Self {
+            output: ToolOutput::error(message),
+            attachments: Vec::new(),
+            active: None,
+            task: Some(super::plugin_receipts::TaskReceiptSummary {
+                total: total.max(1) as u32,
+                done: 0,
+                cancelled: false,
+                error: Some(message.to_owned()),
+            }),
+        }
     }
 }
 
@@ -2051,11 +2062,14 @@ impl SessionKernel {
         spec: BackendTaskSpec, global: bool, cancel: watch::Receiver<bool>,
     ) -> Result<BackendOutcome<'_>, KernelError> {
         let _tracked = self.inner.backend_work.token();
+        let requested = match &spec {
+            BackendTaskSpec::VfImage { items, .. } => items.len(),
+        };
         let Some(backend) = self.inner.model.image_backend() else {
-            return Ok(BackendOutcome::error("local image service is unavailable"));
+            return Ok(BackendOutcome::error("local image service is unavailable", requested));
         };
         if !spec.valid() {
-            return Ok(BackendOutcome::error("invalid image task"));
+            return Ok(BackendOutcome::error("invalid image task", requested));
         }
         let BackendTaskSpec::VfImage { idempotency_key, mut items, summary_header, .. } = spec;
         let workspace = (!global).then(|| start.workspace.clone());
@@ -2075,7 +2089,7 @@ impl SessionKernel {
                 item.request["seed"] = json!(u64::from_be_bytes(seed[..8].try_into().expect("seed bytes")) & MAX_IMAGE_SEED);
             }
             if item.provenance.to_string().len() > 12 * 1024 {
-                return Ok(BackendOutcome::error("image provenance exceeds 12 KiB"));
+                return Ok(BackendOutcome::error("image provenance exceeds 12 KiB", count));
             }
         }
         let task = BackendTask {
@@ -2177,6 +2191,13 @@ impl SessionKernel {
         // A task with results stays listed until its receipt replaces it in one view patch.
         let active = (!task.batch.outputs.is_empty()).then_some(active);
         publish(&view);
+        let total = task.batch.items.len() as u32;
+        let done = task.batch.outputs.len() as u32;
+        let cancelled = matches!(&result, Err(error) if error == IMAGE_CANCELLED);
+        let error = match &result {
+            Err(error) if !cancelled => Some(error.clone()),
+            _ => None,
+        };
         let mut lines: Vec<String> = task.batch.summary_header.into_iter().collect();
         let mut attachments = Vec::new();
         for (receipt, attachment) in task.batch.outputs {
@@ -2189,7 +2210,8 @@ impl SessionKernel {
         } else {
             ToolOutput::ok(lines.join("\n"))
         };
-        Ok(BackendOutcome { output, attachments, active })
+        let task = Some(super::plugin_receipts::TaskReceiptSummary { total, done, cancelled, error });
+        Ok(BackendOutcome { output, attachments, active, task })
     }
 
     async fn drive_image_item(
@@ -2393,9 +2415,9 @@ impl SessionKernel {
         }
         let (call, addr, plugin) = (task.call, task.addr.clone(), task.plugin.clone());
         let (_, cancel) = watch::channel(false);
-        let BackendOutcome { output, attachments, active } = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
+        let BackendOutcome { output, attachments, active, task } = self.drive_backend_task(backend.as_ref(), task, cancel).await?;
         let envs = self.write(|tx| {
-            self.settle_detached_backend_task_in_tx(tx, &addr, call, &output, &attachments)
+            self.settle_detached_backend_task_in_tx(tx, &addr, call, &output, &attachments, task.as_ref())
         })?;
         self.emit(envs);
         if !attachments.is_empty() { self.patch_media_receipt(&plugin, call, active); }
@@ -2410,6 +2432,7 @@ impl SessionKernel {
         call: i64,
         out: &ToolOutput,
         attachments: &[ToolAttachment],
+        task: Option<&super::plugin_receipts::TaskReceiptSummary>,
     ) -> Result<Vec<Envelope>, KernelError> {
         let Some((run, plugin)) = tx.query_row(
             "DELETE FROM backend_task WHERE call_node_id = ?1 AND owner = ?2
@@ -2428,9 +2451,17 @@ impl SessionKernel {
             return Ok(Vec::new());
         }
         // Both commit paths check attachments the same way, so a restart keeps the images a run would keep.
-        let failure = super::blob::check_tools(tx, attachments).err().map(|err| ToolOutput::error(err.to_string()));
-        let out = failure.as_ref().unwrap_or(out);
+        let failure = super::blob::check_tools(tx, attachments).err().map(|err| err.to_string());
+        let failed_out = failure.as_deref().map(ToolOutput::error);
+        let out = failed_out.as_ref().unwrap_or(out);
         let attachments = if failure.is_some() { &[][..] } else { attachments };
+        let failed_task = failure.map(|err| super::plugin_receipts::TaskReceiptSummary {
+            total: task.map_or(1, |summary| summary.total),
+            done: 0,
+            cancelled: false,
+            error: Some(err),
+        });
+        let task = failed_task.as_ref().or(task);
         let original = tree::node(tx, &addr.session, call)?;
         let tool = super::model::meta_str(&original, "tool");
         let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };
@@ -2441,7 +2472,7 @@ impl SessionKernel {
             call_id: original.call_id.as_deref(), body: &out.content, meta: Some(meta),
         })?;
         super::blob::bind_tools(tx, result, attachments)?;
-        super::plugin_receipts::index(tx, call, &plugin, &tool, session, &addr.branch, status.as_str(), result)?;
+        super::plugin_receipts::index(tx, call, &plugin, &tool, session, &addr.branch, status.as_str(), result, task)?;
         tx.execute("UPDATE exec SET state=?2 WHERE call_node_id=?1", params![call, status.as_str()])?;
         let mut envs = vec![tree::log(tx, session, None, addr, Some(run), tree::node_event(addr, tree::node(tx, &addr.session, result)?))?];
         if tree::cas_head(tx, session, &addr.branch, branch.head, result)? {

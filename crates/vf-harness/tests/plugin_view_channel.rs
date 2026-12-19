@@ -1099,8 +1099,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(group[1]["meta"]["provenance"]["cell_label"], "No hat");
     assert_eq!(group[0]["meta"]["result"]["seed"], group[1]["meta"]["result"]["seed"]);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"item","path":"character=mira"}})).await;
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"edit_attached_adapter","file":"fixture.safetensors",
-        "field":"scale","value":0.7})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"edit_attached_adapter","target":"item","id":"character=mira",
+        "file":"fixture.safetensors","field":"scale","value":0.7})).await;
     let library = studio_view(&kernel, &addr, |state|
         state["live_state"]["detail"]["adapter_rows"][0]["scale"] == 0.7
     ).await;

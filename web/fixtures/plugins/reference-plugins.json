@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "77790c4b0cb8d1b2dae1f845ac4b8777ae265f45c458e47070efce18081ea405",
+      "content_hash": "b5a22cb58c0d846e6562dde46aebb2fb05200284b3f9514fb552dba63aeda98b",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -45,7 +45,7 @@
           "tools": [
             {
               "class": "read",
-              "description": "Read recipes, slots, items, adapters, models, changes or the workbench. Preview a deletion before confirming it.",
+              "description": "Read assets, models, changes, workbench or delete preview.",
               "name": "studio.read",
               "parameters": {
                 "additionalProperties": false,
@@ -56,11 +56,10 @@
                     "type": "integer"
                   },
                   "path": {
-                    "description": "An ID, a slug path or a display path like Character / Mira / Outfit.",
+                    "description": "ID, slug path or display path like Character / Mira / Outfit.",
                     "type": "string"
                   },
                   "query": {
-                    "description": "Filter by name or words.",
                     "type": "string"
                   },
                   "section": {
@@ -82,13 +81,13 @@
             },
             {
               "class": "write",
-              "description": "Save an asset, keep images, or undo a prior change.",
+              "description": "Save an asset, keep images or undo. Updates merge lists by id. Remove with studio.delete.",
               "name": "studio.save",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
                   "adapter": {
-                    "description": "Adapter fields: file, label, default_scale, default_sets, prompt_sets, acknowledge_sha256 or relink_to.",
+                    "description": "file, label, default_scale, default_sets, prompt_sets, acknowledge_sha256, relink_to. default_sets replaces the defaults.",
                     "type": "object"
                   },
                   "change_id": {
@@ -101,21 +100,22 @@
                     "type": "array"
                   },
                   "item": {
-                    "description": "Item fields: label, positive, negative, loras, slots and index. Child slots accept existing mounts or inline definitions.",
+                    "description": "label, positive, negative, loras, slots, index",
                     "type": "object"
                   },
                   "keep": {
                     "type": "boolean"
                   },
                   "path": {
+                    "description": "ID, slug path or display path like Character / Mira / Outfit.",
                     "type": "string"
                   },
                   "recipe": {
-                    "description": "Recipe fields: name, model, prefix, slots, defaults, suffix_positive and params.",
+                    "description": "name, model, prefix, slots, defaults, suffix_positive, params",
                     "type": "object"
                   },
                   "slot": {
-                    "description": "Slot fields: label, shared, selection, allow_none, none_label, model_families, default, items or move_item { item, index }.",
+                    "description": "label, shared, selection, allow_none, none_label, model_families, default, items, move_item",
                     "type": "object"
                   },
                   "target": {
@@ -139,7 +139,7 @@
             {
               "class": "write",
               "confirm": true,
-              "description": "Delete an asset with confirmation. A mounted slot must be unmounted first.",
+              "description": "Delete an asset or unmount a slot.",
               "name": "studio.delete",
               "parameters": {
                 "additionalProperties": false,
@@ -167,132 +167,44 @@
             },
             {
               "class": "read",
-              "description": "Resolve the image settings and estimate memory without submitting any jobs.",
+              "description": "Plan settings and memory without running jobs. Same inputs as studio.generate.",
               "name": "studio.plan",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
                   "adapters": {
+                    "description": "{file, enabled, scale, use_sets}",
                     "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "enabled": {
-                          "type": "boolean"
-                        },
-                        "file": {
-                          "type": "string"
-                        },
-                        "scale": {
-                          "type": [
-                            "number",
-                            "null"
-                          ]
-                        },
-                        "use_sets": {
-                          "items": {
-                            "type": "string"
-                          },
-                          "type": [
-                            "array",
-                            "null"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "file"
-                      ],
                       "type": "object"
                     },
                     "type": "array"
                   },
                   "from_workbench": {
-                    "description": "Use the active workbench draft.",
                     "type": "boolean"
                   },
                   "negative_prompt": {
-                    "description": "Negative text for this run.",
                     "type": "string"
                   },
                   "params": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "aspect": {
-                        "type": "string"
-                      },
-                      "cfg": {
-                        "type": [
-                          "number",
-                          "null"
-                        ]
-                      },
-                      "count": {
-                        "maximum": 16,
-                        "minimum": 1,
-                        "type": "integer"
-                      },
-                      "height": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      },
-                      "model": {
-                        "type": "string"
-                      },
-                      "sampler": {
-                        "type": [
-                          "string",
-                          "null"
-                        ]
-                      },
-                      "seed": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      },
-                      "steps": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      },
-                      "upscale": {
-                        "type": [
-                          "string",
-                          "null"
-                        ]
-                      },
-                      "width": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      }
-                    },
+                    "description": "model, aspect, width, height, steps, cfg, sampler, upscale, seed, count",
                     "type": "object"
                   },
                   "picks": {
-                    "description": "Slot path or name to item, none, or an array for a multi-select slot.",
                     "type": "object"
                   },
                   "prompt": {
-                    "description": "Positive text for this run.",
                     "type": "string"
                   },
                   "recipe": {
-                    "description": "Recipe ID or name. Omit for zero-config generation.",
                     "type": "string"
                   },
                   "replay_of": {
-                    "description": "Image number or hash. Reuse frozen settings and seed.",
                     "type": "string"
                   },
                   "vary": {
                     "additionalProperties": false,
                     "properties": {
                       "target": {
-                        "description": "Active slot path, adapter:<file>, cfg, steps, sampler, model or seed.",
                         "type": "string"
                       },
                       "values": {
@@ -308,7 +220,6 @@
                     "type": "object"
                   },
                   "vary_of": {
-                    "description": "Image number or hash. Reuse frozen settings with new seeds.",
                     "type": "string"
                   }
                 },
@@ -318,132 +229,47 @@
             {
               "class": "write",
               "costly": true,
-              "description": "Generate from a recipe, a prompt, a Compare sweep or frozen image settings.",
+              "description": "Generate from a recipe, prompt, sweep or prior image.",
               "name": "studio.generate",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
                   "adapters": {
+                    "description": "{file, enabled, scale, use_sets}",
                     "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "enabled": {
-                          "type": "boolean"
-                        },
-                        "file": {
-                          "type": "string"
-                        },
-                        "scale": {
-                          "type": [
-                            "number",
-                            "null"
-                          ]
-                        },
-                        "use_sets": {
-                          "items": {
-                            "type": "string"
-                          },
-                          "type": [
-                            "array",
-                            "null"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "file"
-                      ],
                       "type": "object"
                     },
                     "type": "array"
                   },
                   "from_workbench": {
-                    "description": "Use the active workbench draft.",
                     "type": "boolean"
                   },
                   "negative_prompt": {
-                    "description": "Negative text for this run.",
                     "type": "string"
                   },
                   "params": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "aspect": {
-                        "type": "string"
-                      },
-                      "cfg": {
-                        "type": [
-                          "number",
-                          "null"
-                        ]
-                      },
-                      "count": {
-                        "maximum": 16,
-                        "minimum": 1,
-                        "type": "integer"
-                      },
-                      "height": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      },
-                      "model": {
-                        "type": "string"
-                      },
-                      "sampler": {
-                        "type": [
-                          "string",
-                          "null"
-                        ]
-                      },
-                      "seed": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      },
-                      "steps": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      },
-                      "upscale": {
-                        "type": [
-                          "string",
-                          "null"
-                        ]
-                      },
-                      "width": {
-                        "type": [
-                          "integer",
-                          "null"
-                        ]
-                      }
-                    },
+                    "description": "model, aspect, width, height, steps, cfg, sampler, upscale, seed, count",
                     "type": "object"
                   },
                   "picks": {
-                    "description": "Slot path or name to item, none, or an array for a multi-select slot.",
+                    "description": "Slot to item, none or array for multi-select.",
                     "type": "object"
                   },
                   "prompt": {
-                    "description": "Positive text for this run.",
                     "type": "string"
                   },
                   "recipe": {
-                    "description": "Recipe ID or name. Omit for zero-config generation.",
                     "type": "string"
                   },
                   "replay_of": {
-                    "description": "Image number or hash. Reuse frozen settings and seed.",
+                    "description": "Image #12 or hash. Same seed.",
                     "type": "string"
                   },
                   "vary": {
                     "additionalProperties": false,
                     "properties": {
                       "target": {
-                        "description": "Active slot path, adapter:<file>, cfg, steps, sampler, model or seed.",
+                        "description": "Slot path, adapter:<file>, cfg, steps, sampler, model or seed.",
                         "type": "string"
                       },
                       "values": {
@@ -459,7 +285,7 @@
                     "type": "object"
                   },
                   "vary_of": {
-                    "description": "Image number or hash. Reuse frozen settings with new seeds.",
+                    "description": "Image #12 or hash. New seeds.",
                     "type": "string"
                   }
                 },
@@ -469,7 +295,7 @@
             {
               "class": "write",
               "costly": true,
-              "description": "Upscale a prior image by number or blob hash.",
+              "description": "Upscale by image number (#12) or hash.",
               "name": "studio.upscale",
               "parameters": {
                 "additionalProperties": false,
@@ -497,7 +323,7 @@
             {
               "class": "write",
               "confirm": true,
-              "description": "Delete selected images with confirmation. Kept images are protected.",
+              "description": "Delete unkept images by image number.",
               "name": "studio.delete_images",
               "parameters": {
                 "additionalProperties": false,
@@ -668,7 +494,7 @@
                             "target": {
                               "id": "image",
                               "kind": "page",
-                              "param": "{$item.blob_hash}"
+                              "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
                             }
                           },
                           "image": "{$item.blob_hash}",
@@ -2105,7 +1931,7 @@
                         "kind": "input",
                         "multiline": false,
                         "on_submit": {
-                          "args": "object(\"op\", \"edit_detail\", \"field\", \"label\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"edit_detail\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"field\", \"label\", \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2256,7 +2082,7 @@
                         "kind": "input",
                         "multiline": true,
                         "on_submit": {
-                          "args": "object(\"op\", \"edit_prefix\", \"field\", \"positive\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"edit_prefix\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"field\", \"positive\", \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2272,7 +2098,7 @@
                         "kind": "input",
                         "multiline": true,
                         "on_submit": {
-                          "args": "object(\"op\", \"edit_prefix\", \"field\", \"negative\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"edit_prefix\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"field\", \"negative\", \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2388,7 +2214,7 @@
                           },
                           {
                             "action": {
-                              "args": "object(\"op\", \"move_mount\", \"path\", $item.key, \"value\", -1)",
+                              "args": "object(\"op\", \"move_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", -1)",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2400,7 +2226,7 @@
                           },
                           {
                             "action": {
-                              "args": "object(\"op\", \"move_mount\", \"path\", $item.key, \"value\", 1)",
+                              "args": "object(\"op\", \"move_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", 1)",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2459,7 +2285,7 @@
                             "kind": "input",
                             "multiline": false,
                             "on_submit": {
-                              "args": "object(\"op\", \"edit_mount\", \"path\", $item.key, \"value\", object(\"label\", $local.value))",
+                              "args": "object(\"op\", \"edit_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", object(\"label\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2482,7 +2308,7 @@
                             "kind": "choice",
                             "multiple": true,
                             "on_change": {
-                              "args": "object(\"op\", \"edit_mount\", \"path\", $item.key, \"value\", object(\"default\", $local.value))",
+                              "args": "object(\"op\", \"edit_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", object(\"default\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2504,7 +2330,7 @@
                           "control": {
                             "kind": "toggle",
                             "on_change": {
-                              "args": "object(\"op\", \"edit_mount\", \"path\", $item.key, \"value\", object(\"pinned\", $local.value))",
+                              "args": "object(\"op\", \"edit_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", object(\"pinned\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2525,7 +2351,7 @@
                           "control": {
                             "kind": "toggle",
                             "on_change": {
-                              "args": "object(\"op\", \"edit_mount\", \"path\", $item.key, \"value\", object(\"allow_none\", $local.value))",
+                              "args": "object(\"op\", \"edit_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", object(\"allow_none\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2547,7 +2373,7 @@
                             "kind": "input",
                             "multiline": false,
                             "on_submit": {
-                              "args": "object(\"op\", \"edit_mount\", \"path\", $item.key, \"value\", object(\"none_label\", $local.value))",
+                              "args": "object(\"op\", \"edit_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", object(\"none_label\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2569,7 +2395,7 @@
                           "control": {
                             "kind": "toggle",
                             "on_change": {
-                              "args": "object(\"op\", \"edit_mount\", \"path\", $item.key, \"value\", object(\"after_prompt\", $local.value))",
+                              "args": "object(\"op\", \"edit_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.key, \"value\", object(\"after_prompt\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2601,7 +2427,7 @@
                         "kind": "input",
                         "multiline": false,
                         "on_submit": {
-                          "args": "object(\"op\", \"new_slot\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"new_slot\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2629,7 +2455,7 @@
                               "max": null,
                               "min": null,
                               "on_change": {
-                                "args": "object(\"op\", \"edit_attached_adapter\", \"file\", $item.file, \"field\", \"scale\", \"value\", $local.value)",
+                                "args": "object(\"op\", \"edit_attached_adapter\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"file\", $item.file, \"field\", \"scale\", \"value\", $local.value)",
                                 "kind": "invoke",
                                 "tool": "studio.workbench"
                               },
@@ -2640,7 +2466,7 @@
                             },
                             {
                               "action": {
-                                "args": "object(\"op\", \"detach_adapter\", \"file\", $item.file)",
+                                "args": "object(\"op\", \"detach_adapter\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"file\", $item.file)",
                                 "kind": "invoke",
                                 "tool": "studio.workbench"
                               },
@@ -2664,7 +2490,7 @@
                             "kind": "choice",
                             "multiple": false,
                             "on_change": {
-                              "args": "object(\"op\", \"edit_attached_adapter\", \"file\", $item.file, \"field\", \"words_mode\", \"value\", $local.value)",
+                              "args": "object(\"op\", \"edit_attached_adapter\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"file\", $item.file, \"field\", \"words_mode\", \"value\", $local.value)",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2693,7 +2519,7 @@
                             "kind": "choice",
                             "multiple": true,
                             "on_change": {
-                              "args": "object(\"op\", \"edit_attached_adapter\", \"file\", $item.file, \"field\", \"sets\", \"value\", $local.value)",
+                              "args": "object(\"op\", \"edit_attached_adapter\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"file\", $item.file, \"field\", \"sets\", \"value\", $local.value)",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2711,7 +2537,7 @@
                         "kind": "choice",
                         "multiple": false,
                         "on_change": {
-                          "args": "object(\"op\", \"attach_adapter\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"attach_adapter\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2728,7 +2554,7 @@
                         "kind": "choice",
                         "multiple": false,
                         "on_change": {
-                          "args": "object(\"op\", \"add_mount\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"add_mount\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2882,7 +2708,7 @@
                         "actions": [
                           {
                             "action": {
-                              "args": "object(\"op\", \"preview_set\", \"path\", $item.id)",
+                              "args": "object(\"op\", \"preview_set\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.id)",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2910,7 +2736,7 @@
                             "kind": "input",
                             "multiline": true,
                             "on_submit": {
-                              "args": "object(\"op\", \"edit_group\", \"path\", $item.id, \"value\", object(\"positive\", $local.value))",
+                              "args": "object(\"op\", \"edit_group\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.id, \"value\", object(\"positive\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2933,7 +2759,7 @@
                             "kind": "input",
                             "multiline": true,
                             "on_submit": {
-                              "args": "object(\"op\", \"edit_group\", \"path\", $item.id, \"value\", object(\"negative\", $local.value))",
+                              "args": "object(\"op\", \"edit_group\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"path\", $item.id, \"value\", object(\"negative\", $local.value))",
                               "kind": "invoke",
                               "tool": "studio.workbench"
                             },
@@ -2950,7 +2776,7 @@
                         "kind": "choice",
                         "multiple": true,
                         "on_change": {
-                          "args": "object(\"op\", \"set_group_defaults\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"set_group_defaults\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -2966,7 +2792,7 @@
                         "kind": "input",
                         "multiline": false,
                         "on_submit": {
-                          "args": "object(\"op\", \"new_group\", \"value\", $local.value)",
+                          "args": "object(\"op\", \"new_group\", \"target\", $doc.detail.target, \"id\", $doc.detail.path, \"value\", $local.value)",
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
@@ -3936,6 +3762,7 @@
             "data": {
               "gallery": "state.gallery",
               "media": "receipts.media",
+              "receipts": "receipts",
               "selection": "state.gallery_selection",
               "workbench": "state.workbench"
             },
@@ -4055,12 +3882,107 @@
                       "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
                     }
                   ],
-                  "children": [],
+                  "children": [
+                    {
+                      "actions": [
+                        {
+                          "action": {
+                            "key": "show_all_failures",
+                            "kind": "set_local",
+                            "value": "!$local.show_all_failures"
+                          },
+                          "kind": "button",
+                          "label": "{$local.show_all_failures == true ? \"Hide\" : \"Show\"}",
+                          "primary": false,
+                          "variant": "ghost"
+                        }
+                      ],
+                      "detail": null,
+                      "kind": "notice",
+                      "text": "{len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`))))} runs failed",
+                      "tone": "error",
+                      "when": "$doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) > 2"
+                    },
+                    {
+                      "key": "$item.call_node_id",
+                      "kind": "list",
+                      "layout": "rows",
+                      "source": "$doc.receipts == null ? null : (len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) <= 2 || $local.show_all_failures == true ? filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`))) : null)",
+                      "templates": [
+                        {
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "$item.summary.args",
+                                "kind": "run",
+                                "summary": "Retry generation",
+                                "tool": "studio.generate"
+                              },
+                              "kind": "button",
+                              "label": "Retry",
+                              "primary": false,
+                              "variant": "ghost",
+                              "when": "$item.tool_name == \"studio.generate\" && $item.summary.args != null && $item.summary.args.from_workbench != true"
+                            },
+                            {
+                              "action": {
+                                "args": "$item.summary.args",
+                                "kind": "run",
+                                "summary": "Retry upscale",
+                                "tool": "studio.upscale"
+                              },
+                              "kind": "button",
+                              "label": "Retry",
+                              "primary": false,
+                              "variant": "ghost",
+                              "when": "$item.tool_name == \"studio.upscale\" && $item.summary.args != null"
+                            },
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.call_node_id)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "kind": "button",
+                              "label": "Dismiss",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "detail": null,
+                          "kind": "notice",
+                          "text": "{$item.summary.task.error != null && $item.summary.task.error != \"\" ? $item.summary.task.error : ($item.tool_name == \"studio.upscale\" ? \"Upscale failed\" : \"Generation failed\")}",
+                          "tone": "error",
+                          "when": "$item.summary.task.done == 0"
+                        },
+                        {
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.call_node_id)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "kind": "button",
+                              "label": "Dismiss",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "detail": null,
+                          "kind": "notice",
+                          "text": "{$item.summary.task.done} of {$item.summary.task.total} finished.{$item.summary.task.error != null && $item.summary.task.error != \"\" ? ` ${$item.summary.task.error}` : \"\"}",
+                          "tone": "warning",
+                          "when": "$item.summary.task.done > 0 && $item.summary.task.done < $item.summary.task.total"
+                        }
+                      ]
+                    }
+                  ],
                   "collapsible": false,
                   "kind": "section",
-                  "summary": "{$doc.selection.protected ? \"Kept images cannot be deleted. Unkeep them first.\" : \"\"}",
-                  "title": "{len($doc.selection.ordinals)} selected",
-                  "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
+                  "summary": "{$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 && $doc.selection.protected ? \"Kept images cannot be deleted. Unkeep them first.\" : \"\"}",
+                  "title": "{$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 ? `${len($doc.selection.ordinals)} selected` : \"\"}",
+                  "when": "($doc.selection.ordinals != null && len($doc.selection.ordinals) > 0) || ($doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) > 0)"
                 },
                 {
                   "actions": [],
@@ -4079,7 +4001,7 @@
                           "target": {
                             "id": "image",
                             "kind": "page",
-                            "param": "{$item.blob_hash}"
+                            "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
                           }
                         },
                         "actions": [
@@ -4142,7 +4064,7 @@
                           "target": {
                             "id": "image",
                             "kind": "page",
-                            "param": "{$item.blob_hash}"
+                            "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
                           }
                         },
                         "actions": [
@@ -4208,18 +4130,18 @@
             },
             "id": "image",
             "kind": "spec",
-            "param": "hash",
+            "param": "ref",
             "spec": {
               "footer": {
                 "detail": null,
                 "issue_action": null,
                 "primary": {
                   "action": {
-                    "args": "object(\"op\", \"use_settings\", \"image\", $doc.hash)",
+                    "args": "object(\"op\", \"use_settings\", \"image\", $doc.ref)",
                     "kind": "invoke",
                     "tool": "studio.workbench"
                   },
-                  "disabled": "!($doc.image.blob_hash == $doc.hash ? $doc.image.settings_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`)))",
+                  "disabled": "!(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? $doc.image.settings_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`)))",
                   "kind": "button",
                   "label": "Use settings",
                   "primary": true
@@ -4227,12 +4149,12 @@
                 "secondary": [
                   {
                     "action": {
-                      "args": "object(\"vary_of\", $doc.hash)",
+                      "args": "object(\"vary_of\", $doc.ref)",
                       "kind": "run",
                       "summary": "Vary image",
                       "tool": "studio.generate"
                     },
-                    "disabled": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.derivation == \"upscale\"",
+                    "disabled": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.derivation == \"upscale\"",
                     "kind": "button",
                     "label": "Vary",
                     "primary": false,
@@ -4240,7 +4162,7 @@
                   },
                   {
                     "action": {
-                      "args": "object(\"image\", $doc.hash)",
+                      "args": "object(\"image\", $doc.ref)",
                       "kind": "run",
                       "summary": "Upscale image",
                       "tool": "studio.upscale"
@@ -4251,7 +4173,7 @@
                     "variant": "ghost"
                   }
                 ],
-                "summary": "{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\" && !($doc.image.blob_hash == $doc.hash ? ($doc.image.parent_available == true && $doc.image.settings_available == true) : (contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`) && contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`))) ? \"Original image unavailable\" : \"\"}"
+                "summary": "{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.derivation == \"upscale\" && !(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? ($doc.image.parent_available == true && $doc.image.settings_available == true) : (contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`) && contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`))) ? \"Original image unavailable\" : \"\"}"
               },
               "sections": [
                 {
@@ -4260,7 +4182,7 @@
                     {
                       "aspect": "8:5",
                       "kind": "image",
-                      "src": "{$doc.hash}"
+                      "src": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).blob_hash != null ? ($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).blob_hash : ((($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref) && $doc.image.blob_hash != null ? $doc.image.blob_hash : $doc.ref)}"
                     }
                   ],
                   "collapsible": false,
@@ -4274,13 +4196,13 @@
                   "actions": [
                     {
                       "action": {
-                        "args": "object(\"op\", \"keep_image\", \"image\", $doc.hash, \"value\", !($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).pinned)",
+                        "args": "object(\"op\", \"keep_image\", \"image\", $doc.ref, \"value\", !($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).pinned)",
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
                       "icon": "star",
                       "kind": "button",
-                      "label": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).pinned ? \"Unkeep\" : \"Keep\"}",
+                      "label": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).pinned ? \"Unkeep\" : \"Keep\"}",
                       "primary": false,
                       "variant": "ghost"
                     },
@@ -4289,7 +4211,7 @@
                         "kind": "open",
                         "target": {
                           "compare": true,
-                          "hashes": "take(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null).attachments, 4)",
+                          "hashes": "take(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null).attachments, 4)",
                           "index": "0",
                           "kind": "viewer"
                         }
@@ -4298,7 +4220,7 @@
                       "label": "Compare",
                       "primary": false,
                       "variant": "ghost",
-                      "when": "($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null && len(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null).attachments) >= 2"
+                      "when": "($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null && len(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null).attachments) >= 2"
                     }
                   ],
                   "children": [
@@ -4306,24 +4228,24 @@
                       "action": {
                         "kind": "open",
                         "target": {
-                          "branch": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).branch_id}",
-                          "id": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id}",
+                          "branch": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).branch_id}",
+                          "id": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).call_node_id}",
                           "kind": "node",
-                          "session": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).session_uid}"
+                          "session": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).session_uid}"
                         }
                       },
                       "badge": null,
                       "indent": null,
                       "kind": "caption",
                       "label": "Conversation",
-                      "value": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title != null && (($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title != \"\" ? (($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).summary.session_title : \"New session\"}",
-                      "when": "(($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, $item.blob_hash == $doc.hash)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0].receipt : null)).call_node_id != null"
+                      "value": "{(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).summary.session_title != null && (($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).summary.session_title != \"\" ? (($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).summary.session_title : \"New session\"}",
+                      "when": "(($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) != null ? ($doc.media != null ? filter($doc.media, len(filter($item.attachments, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)) > 0)[0] : null) : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0].receipt : null)).call_node_id != null"
                     },
                     {
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": {
@@ -4331,15 +4253,15 @@
                             "target": {
                               "id": "image",
                               "kind": "page",
-                              "param": "{$item.meta.provenance.parent_blob_hash}"
+                              "param": "{$item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal}` : $item.meta.provenance.parent_blob_hash}"
                             }
                           },
                           "badge": "{($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×",
                           "indent": null,
                           "kind": "caption",
                           "label": "Original",
-                          "value": "{$doc.image.blob_hash == $doc.hash && $doc.image.parent_label != null ? $doc.image.parent_label : ($item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal}` : \"View original\")}",
-                          "when": "$item.meta.provenance.derivation == \"upscale\" && ($doc.image.blob_hash == $doc.hash ? $doc.image.parent_available == true : contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${$item.meta.provenance.parent_blob_hash}\"`))"
+                          "value": "{($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref && $doc.image.parent_label != null ? $doc.image.parent_label : ($item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal}` : \"View original\")}",
+                          "when": "$item.meta.provenance.derivation == \"upscale\" && (($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? $doc.image.parent_available == true : contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${$item.meta.provenance.parent_blob_hash}\"`))"
                         },
                         {
                           "action": null,
@@ -4347,8 +4269,8 @@
                           "indent": null,
                           "kind": "caption",
                           "label": "Original",
-                          "value": "{$doc.image.blob_hash == $doc.hash && $doc.image.parent_label != null ? $doc.image.parent_label : ($item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal} unavailable` : \"Unavailable\")}",
-                          "when": "$item.meta.provenance.derivation == \"upscale\" && !($doc.image.blob_hash == $doc.hash ? $doc.image.parent_available == true : contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${$item.meta.provenance.parent_blob_hash}\"`))"
+                          "value": "{($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref && $doc.image.parent_label != null ? $doc.image.parent_label : ($item.meta.provenance.parent_ordinal != null ? `#${$item.meta.provenance.parent_ordinal} unavailable` : \"Unavailable\")}",
+                          "when": "$item.meta.provenance.derivation == \"upscale\" && !(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? $doc.image.parent_available == true : contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${$item.meta.provenance.parent_blob_hash}\"`))"
                         }
                       ]
                     }
@@ -4356,8 +4278,8 @@
                   "collapsible": false,
                   "emphasis": "title",
                   "kind": "section",
-                  "summary": "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\" ? ` / ${(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.upscale_scale != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.upscale_scale : (concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.frozen_request.scale != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.frozen_request.scale : 2))}×` : \"\"}",
-                  "title": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.recipe_name != null ? ($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.recipe_name : \"Image\"}"
+                  "summary": "#{($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.ordinal}{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.derivation == \"upscale\" ? ` / ${(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.upscale_scale != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.upscale_scale : (concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.frozen_request.scale != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.frozen_request.scale : 2))}×` : \"\"}",
+                  "title": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.recipe_name != null ? ($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.recipe_name : \"Image\"}"
                 },
                 {
                   "actions": [],
@@ -4365,7 +4287,7 @@
                     {
                       "aspect": "8:5",
                       "kind": "image",
-                      "src": "{$doc.hash}"
+                      "src": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).blob_hash != null ? ($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).blob_hash : ((($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref) && $doc.image.blob_hash != null ? $doc.image.blob_hash : $doc.ref)}"
                     }
                   ],
                   "collapsible": false,
@@ -4377,7 +4299,7 @@
                   "actions": [
                     {
                       "action": {
-                        "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"image\", \"path\", $doc.hash))",
+                        "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"image\", \"path\", $doc.ref))",
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
@@ -4392,7 +4314,7 @@
                       "key": "$item.path",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "$doc.image.blob_hash == $doc.hash ? null : (filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.picks",
+                      "source": "($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? null : (filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.picks",
                       "templates": [
                         {
                           "action": null,
@@ -4426,7 +4348,7 @@
                     {
                       "kind": "list",
                       "layout": "rows",
-                      "source": "$doc.image.blob_hash == $doc.hash || (filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.picks == null ? null : flat_map(filter((filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.picks, $item.selection_label == null && $item.items != null && len($item.items) >= 2), $item.items)",
+                      "source": "(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref) || (filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.picks == null ? null : flat_map(filter((filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.picks, $item.selection_label == null && $item.items != null && len($item.items) >= 2), $item.items)",
                       "template": {
                         "action": null,
                         "image": null,
@@ -4441,7 +4363,7 @@
                       "key": "$item.key",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "$doc.image.blob_hash == $doc.hash ? $doc.image.rows : null",
+                      "source": "($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? $doc.image.rows : null",
                       "templates": [
                         {
                           "actions": [],
@@ -4468,7 +4390,7 @@
                       "kind": "notice",
                       "text": "{$doc.image.replay_note}",
                       "tone": "warning",
-                      "when": "$doc.image.blob_hash == $doc.hash && $doc.image.replay_note != \"\""
+                      "when": "(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref) && $doc.image.replay_note != \"\""
                     }
                   ],
                   "collapsible": false,
@@ -4482,7 +4404,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4499,7 +4421,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4516,7 +4438,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4533,7 +4455,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4550,7 +4472,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4567,7 +4489,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4584,7 +4506,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "action": null,
@@ -4600,7 +4522,7 @@
                     {
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null)) != null ? flat_map(($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null)), ($item.meta.provenance.frozen_request.loras != null && $item.meta.provenance.adapters != null ? $item.meta.provenance.adapters : ($item.meta.result.loras != null ? $item.meta.result.loras : $item.meta.provenance.frozen_request.loras))) : null",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null)) != null ? flat_map(($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null)), ($item.meta.provenance.frozen_request.loras != null && $item.meta.provenance.adapters != null ? $item.meta.provenance.adapters : ($item.meta.result.loras != null ? $item.meta.result.loras : $item.meta.provenance.frozen_request.loras))) : null",
                       "templates": [
                         {
                           "action": null,
@@ -4617,7 +4539,7 @@
                   "collapsible": false,
                   "kind": "section",
                   "title": "Frozen settings",
-                  "when": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.provenance.frozen_request != null"
+                  "when": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.provenance.frozen_request != null"
                 },
                 {
                   "actions": [],
@@ -4626,7 +4548,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "kind": "text",
@@ -4640,7 +4562,7 @@
                       "key": "$item.meta.ordinal",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash), 1) : ($doc.older.images != null ? take(filter($doc.older.images, $item.blob_hash == $doc.hash), 1) : null))",
+                      "source": "($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? take(filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : ($doc.older.images != null ? take(filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref), 1) : null))",
                       "templates": [
                         {
                           "kind": "text",
@@ -4661,7 +4583,7 @@
                     {
                       "control": {
                         "action": {
-                          "args": "object(\"replay_of\", $doc.hash)",
+                          "args": "object(\"replay_of\", $doc.ref)",
                           "kind": "run",
                           "summary": "Replay image",
                           "tool": "studio.generate"
@@ -4673,7 +4595,7 @@
                       },
                       "kind": "field",
                       "label": "",
-                      "when": "$doc.image.blob_hash == $doc.hash ? $doc.image.replay_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`))"
+                      "when": "($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? $doc.image.replay_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`))"
                     },
                     {
                       "control": {
@@ -4689,13 +4611,13 @@
                       },
                       "kind": "field",
                       "label": "",
-                      "when": "($doc.image.blob_hash == $doc.hash ? $doc.image.settings_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash) : null, $doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash) : null)[0].meta.provenance.parent_blob_hash}\"`)))"
+                      "when": "(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? $doc.image.settings_available == true : (!(concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.derivation == \"upscale\") || contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`)))"
                     },
                     {
                       "kind": "input",
                       "multiline": false,
                       "on_submit": {
-                        "args": "object(\"op\", \"save_as_recipe\", \"image\", $doc.hash, \"value\", $local.value)",
+                        "args": "object(\"op\", \"save_as_recipe\", \"image\", $doc.ref, \"value\", $local.value)",
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
@@ -4710,7 +4632,7 @@
                 }
               ]
             },
-            "title": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal != null ? `#${($doc.media != null && filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] != null ? filter(flat_map($doc.media, $item.attachments), $item.blob_hash == $doc.hash)[0] : ($doc.older.images != null ? filter($doc.older.images, $item.blob_hash == $doc.hash)[0] : null)).meta.ordinal}` : \"\"}"
+            "title": "{($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.ordinal != null ? `#${($doc.media != null && filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : ($doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref)[0] : null)).meta.ordinal}` : \"\"}"
           }
         ]
       },
@@ -5252,7 +5174,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -5286,6 +5213,7 @@
                   ],
                   "height": 1152,
                   "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_ordinal": 1,
                   "origin_request": {
                     "loras": [
                       {
@@ -5539,7 +5467,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.upscale"
         },
@@ -5588,6 +5521,7 @@
                   "height": 1152,
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -5824,7 +5758,12 @@
             },
             "result_node_id": 2002,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -6110,7 +6049,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -7424,7 +7368,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -7458,6 +7407,7 @@
                   ],
                   "height": 1152,
                   "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_ordinal": 1,
                   "origin_request": {
                     "loras": [
                       {
@@ -7711,7 +7661,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.upscale"
         },
@@ -7760,6 +7715,7 @@
                   "height": 1152,
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -7996,7 +7952,12 @@
             },
             "result_node_id": 2002,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -8282,7 +8243,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -8320,6 +8286,7 @@
                   ],
                   "height": 1152,
                   "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_ordinal": 1,
                   "origin_request": {
                     "loras": [
                       {
@@ -8611,6 +8578,7 @@
                   "height": 1152,
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -9675,7 +9643,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -9709,6 +9682,7 @@
                   ],
                   "height": 1152,
                   "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_ordinal": 1,
                   "origin_request": {
                     "loras": [
                       {
@@ -9962,7 +9936,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.upscale"
         },
@@ -10011,6 +9990,7 @@
                   "height": 1152,
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -10247,7 +10227,12 @@
             },
             "result_node_id": 2002,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -10533,7 +10518,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -12320,7 +12310,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -12354,6 +12349,7 @@
                   ],
                   "height": 1152,
                   "origin_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "origin_ordinal": 1,
                   "origin_request": {
                     "loras": [
                       {
@@ -12607,7 +12603,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.upscale"
         },
@@ -12656,6 +12657,7 @@
                   "height": 1152,
                   "param_overrides": {},
                   "parent_blob_hash": "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+                  "parent_ordinal": 1,
                   "picks": [
                     {
                       "depth": 0,
@@ -12892,7 +12894,12 @@
             },
             "result_node_id": 2002,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -13178,7 +13185,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -14042,6 +14054,7 @@
           "parent_available": false,
           "parent_hash": null,
           "parent_label": null,
+          "parent_ref": null,
           "pinned": true,
           "provenance": {
             "adapter_overrides": {},
@@ -14284,6 +14297,7 @@
             "call_node_id": 100,
             "session_uid": "studio-fixture"
           },
+          "ref": "#1",
           "replay_available": true,
           "replay_note": "",
           "result": {
@@ -22287,7 +22301,12 @@
             },
             "result_node_id": 2013,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -22553,7 +22572,12 @@
             },
             "result_node_id": 2009,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -22979,7 +23003,12 @@
             },
             "result_node_id": 2005,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -23099,7 +23128,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -23219,7 +23253,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -23441,7 +23480,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -25221,7 +25265,12 @@
             },
             "result_node_id": 2005,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -25341,7 +25390,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -25461,7 +25515,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -25683,7 +25742,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -25893,7 +25957,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -26013,7 +26082,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -26235,7 +26309,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -26347,6 +26426,7 @@
           "parent_available": false,
           "parent_hash": null,
           "parent_label": null,
+          "parent_ref": null,
           "pinned": false,
           "provenance": {
             "adapter_overrides": {},
@@ -26423,6 +26503,7 @@
             "call_node_id": 100,
             "session_uid": "studio-fixture"
           },
+          "ref": "#5",
           "replay_available": true,
           "replay_note": "",
           "result": {
@@ -27867,7 +27948,12 @@
             },
             "result_node_id": 2018,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -27990,7 +28076,12 @@
             },
             "result_node_id": 2017,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -28256,7 +28347,12 @@
             },
             "result_node_id": 2013,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -28522,7 +28618,12 @@
             },
             "result_node_id": 2009,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -28948,7 +29049,12 @@
             },
             "result_node_id": 2005,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -29068,7 +29174,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -29188,7 +29299,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -29410,7 +29526,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -29534,7 +29655,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -29756,7 +29882,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -31221,7 +31352,12 @@
             },
             "result_node_id": 2017,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -31487,7 +31623,12 @@
             },
             "result_node_id": 2013,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -31753,7 +31894,12 @@
             },
             "result_node_id": 2009,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -32179,7 +32325,12 @@
             },
             "result_node_id": 2005,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 4,
+              "total": 4
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -32299,7 +32450,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -32419,7 +32575,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -32641,7 +32802,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -32765,7 +32931,12 @@
             },
             "result_node_id": 2004,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -32885,7 +33056,12 @@
             },
             "result_node_id": 2003,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         },
@@ -33107,7 +33283,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -33333,7 +33514,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 2,
+              "total": 2
+            }
           },
           "tool_name": "studio.generate"
         }
@@ -35877,7 +36063,12 @@
             },
             "result_node_id": 2001,
             "session_archived": false,
-            "session_title": "Studio session"
+            "session_title": "Studio session",
+            "task": {
+              "cancelled": false,
+              "done": 1,
+              "total": 1
+            }
           },
           "tool_name": "studio.generate"
         }

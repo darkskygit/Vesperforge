@@ -217,6 +217,9 @@ impl Tool for ImageTool {
         _: Option<&'a StateSnapshot>,
     ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
         Box::pin(async move {
+            if args["prompt"].as_str() == Some("invalid") {
+                return (ToolOutput::error("invalid prompt"), StatePatch::default(), ToolExtras::default());
+            }
             let item = |label: Option<&str>, prompt: &str, provenance| vf_harness_proto::jobs::VfImageItem {
                 label: label.map(Into::into), request: json!({"prompt": prompt}), input_blob: None, provenance,
             };
@@ -778,7 +781,60 @@ async fn a_failed_batch_keeps_its_finished_images_on_live_and_recovered_commits(
         assert_eq!(receipt.attachments.len(), 1);
         assert_eq!(receipt.attachments[0].blob_hash, result.blobs[0].content_hash);
         assert_eq!(receipt.attachments[0].meta.as_ref().unwrap()["ordinal"], 1);
+        assert_eq!(receipt.summary["task"], json!({
+            "total": 2,
+            "done": 1,
+            "cancelled": false,
+            "error": "Image generation stopped because the image service restarted.",
+        }), "{recovered}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn backend_task_receipts_record_generic_task_summary_for_all_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = stub();
+    let kernel = start(dir.path(), server);
+
+    // 1. Successful batch records done == total and omits error.
+    let ok_addr = new_session(&kernel, &dir.path().join("ok")).await;
+    run_to_done(&kernel, &ok_addr, "completed").await;
+    let ok = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
+    assert_eq!(ok.summary["task"], json!({"total": 1, "done": 1, "cancelled": false}));
+
+    // 2. Partial failure batch records done < total with error.
+    let partial_addr = new_session(&kernel, &dir.path().join("partial")).await;
+    run_to_done(&kernel, &partial_addr, "partial").await;
+    let partial = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
+    assert_eq!(partial.summary["task"], json!({
+        "total": 2, "done": 1, "cancelled": false,
+        "error": "Image generation stopped because the image service restarted.",
+    }));
+
+    // 3. Zero-output failure records done == 0 with error.
+    let zero_addr = new_session(&kernel, &dir.path().join("zero")).await;
+    run_to_done(&kernel, &zero_addr, "restarted").await;
+    let zero = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
+    assert_eq!(zero.summary["task"], json!({
+        "total": 1, "done": 0, "cancelled": false,
+        "error": "Image generation stopped because the image service restarted.",
+    }));
+
+    // 4. User-cancelled batch records cancelled == true and omits error.
+    let cancel_addr = new_session(&kernel, &dir.path().join("cancel")).await;
+    let mut events = begin(&kernel, &cancel_addr, "cancel").await;
+    wait_for(&mut events, |event| matches!(event, ServerEvent::RunProgress { stage: RunProgressStage::WaitingJob { .. }, .. })).await;
+    kernel.dispatch(KernelCommand::Cancel { addr: cancel_addr.clone() }).await.unwrap();
+    wait_for(&mut events, |event| matches!(event, ServerEvent::RunState { phase: RunPhase::Aborted, .. })).await;
+    let cancelled = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
+    assert_eq!(cancelled.summary["task"], json!({"total": 1, "done": 0, "cancelled": true}));
+
+    // 5. Validation error without a backend_task omits summary.task.
+    let invalid_addr = new_session(&kernel, &dir.path().join("invalid")).await;
+    run_to_done(&kernel, &invalid_addr, "invalid").await;
+    let invalid = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
+    assert_eq!(invalid.status, "failed");
+    assert!(invalid.summary.get("task").is_none(), "{:?}", invalid.summary);
 }
 
 /// An 11 KiB provenance with a 6 KiB result stores its image. A refused result spends no ordinal.

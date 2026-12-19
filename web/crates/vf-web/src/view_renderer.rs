@@ -186,6 +186,18 @@ fn is_tile_list(node: &ViewNode) -> bool {
     matches!(node, ViewNode::List { layout, .. } if layout.is_tiles())
 }
 
+fn is_notice_only(node: &ViewNode) -> bool {
+    match node {
+        ViewNode::Notice { .. } => true,
+        ViewNode::List { layout, template, templates, .. } if !layout.is_tiles() => {
+            (template.is_some() || !templates.is_empty())
+                && template.as_deref().is_none_or(|t| matches!(t, ViewNode::Notice { .. }))
+                && templates.iter().all(|t| matches!(t, ViewNode::Notice { .. }))
+        }
+        _ => false,
+    }
+}
+
 fn section_has_tiles(section: &ViewNode) -> bool {
     matches!(section, ViewNode::Section { children, .. }
         if children.iter().any(is_tile_list))
@@ -718,6 +730,7 @@ impl Draw<'_, '_> {
             let children = if let ViewNode::Section { children, .. } = node { children.as_slice() }
                 else { std::slice::from_ref(node) };
             for child in children.iter().filter(|child| self.visible(child, None)) {
+                if is_notice_only(child) { continue; }
                 if !is_tile_list(child) && !matches!(child, ViewNode::Image { .. }) { return false; }
                 content = true;
             }
@@ -3502,5 +3515,123 @@ mod tests {
         assert!(is_view_hit("ring0:retry_plugin"));
         assert!(is_view_hit("ring0:retry_plugin:studio"));
         assert!(!is_view_hit("ring0:menu"));
+    }
+
+    #[test]
+    fn canvas_page_keeps_bg0_and_padding_with_visible_notices() {
+        let tile_view: PluginView = serde_json::from_value(json!({
+            "id": "gallery",
+            "title": "Gallery",
+            "data": {
+                "show_notice": "state.show_notice",
+                "failures": "state.failures",
+                "tiles": "state.tiles"
+            },
+            "spec": {
+                "sections": [
+                    {
+                        "kind": "section",
+                        "when": "$doc.show_notice",
+                        "children": [
+                            { "kind": "notice", "tone": "warning", "text": "One job failed" },
+                            {
+                                "kind": "list",
+                                "source": "$doc.failures",
+                                "key": "$item.id",
+                                "templates": [
+                                    { "kind": "notice", "tone": "error", "text": "{$item.msg}" }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "kind": "section",
+                        "children": [
+                            {
+                                "kind": "list",
+                                "source": "$doc.tiles",
+                                "key": "$item.id",
+                                "layout": "tiles",
+                                "template": {
+                                    "kind": "item",
+                                    "title": "{$item.title}",
+                                    "aspect": "1:1"
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        })).unwrap();
+        let notice_only_view: PluginView = serde_json::from_value(json!({
+            "id": "alerts",
+            "title": "Alerts",
+            "data": {
+                "failures": "state.failures"
+            },
+            "spec": {
+                "sections": [
+                    {
+                        "kind": "section",
+                        "children": [
+                            { "kind": "notice", "tone": "error", "text": "Only a notice" },
+                            {
+                                "kind": "list",
+                                "source": "$doc.failures",
+                                "key": "$item.id",
+                                "templates": [
+                                    { "kind": "notice", "tone": "error", "text": "{$item.msg}" }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        })).unwrap();
+
+        let render_view = |view: &PluginView, show_notice: bool| {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.state.plugin_view_data.insert("studio".into(), json!({
+                "live_state": {
+                    "show_notice": show_notice,
+                    "failures": [{ "id": "f1", "msg": "Out of memory" }],
+                    "tiles": [{ "id": "t1", "title": "#1" }]
+                }
+            }));
+            let pal = Palette2026::for_mode(app.mode);
+            let measure = CachedTextMeasurer::new();
+            let body = Rect::new(0.0, 0.0, 640.0, 480.0);
+            let mut scene = SceneBuilder::new(640.0, 480.0, 2.0);
+            let mut plates = ui::surface::Plates::default();
+            let mut frame = PageFrame::default();
+            let page = Page {
+                global: true, invokes_available: true, compose_new_session: false,
+                state: &app.state, interaction: &app.page_interaction, plugin: "studio", view,
+                param: None, offline: false, offline_since_ms: None, local_ms: 0, service: None, stage: true,
+                anchor: None, busy_action: None, run_action: None, obscured: false, coarse: false, now_ms: 0,
+            };
+            page.render(&mut scene, &pal, &measure, body, 0.0, &mut plates, &mut frame);
+            (scene.finish(), pal)
+        };
+        let has_canvas_bg = |frame: &SceneFrame, pal: &Palette2026| frame.commands.iter().any(|cmd| {
+            matches!(cmd, DrawCommand::FillRect { rect, color, .. }
+                if rect.x == 0.0 && rect.y == 0.0 && rect.w == 640.0 && rect.h == 480.0 && *color == pal.bg0.to_css())
+        });
+        let text_x = |frame: &SceneFrame, needle: &str| frame.commands.iter().find_map(|cmd| {
+            matches!(cmd, DrawCommand::Text { text, .. } if text == needle).then(|| match cmd {
+                DrawCommand::Text { x, .. } => *x,
+                _ => unreachable!(),
+            })
+        });
+
+        let (plain, pal) = render_view(&tile_view, false);
+        let (with_notice, _) = render_view(&tile_view, true);
+        assert!(has_canvas_bg(&plain, &pal), "plain tile canvas should paint bg0");
+        assert!(has_canvas_bg(&with_notice, &pal), "tile canvas with visible notices must keep bg0");
+        assert_eq!(text_x(&plain, "#1"), Some(24.0), "plain tile canvas uses 24px left padding");
+        assert_eq!(text_x(&with_notice, "#1"), text_x(&plain, "#1"), "visible notices must not shift tile x");
+
+        let (notice_only, _) = render_view(&notice_only_view, true);
+        assert!(!has_canvas_bg(&notice_only, &pal), "notice-only page without tiles or images must not be a canvas");
     }
 }

@@ -11,6 +11,15 @@ use vf_harness_proto::tree::{PluginReceipt, ReceiptAttachment, ReceiptQuery, Too
 use super::jobs::ActiveTaskGuard;
 use super::{KernelError, SessionKernel, db};
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct TaskReceiptSummary {
+    pub total: u32,
+    pub done: u32,
+    pub cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 pub(super) fn index(
     conn: &Connection,
     call: i64,
@@ -20,12 +29,17 @@ pub(super) fn index(
     branch: &str,
     status: &str,
     result: i64,
+    task: Option<&TaskReceiptSummary>,
 ) -> Result<(), KernelError> {
+    let summary = match task {
+        Some(task) => json!({ "result_node_id": result, "task": task }),
+        None => json!({ "result_node_id": result }),
+    };
     conn.execute(
-        "INSERT INTO plugin_receipt_index VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, json_object('result_node_id', ?8))
+        "INSERT INTO plugin_receipt_index VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(call_node_id) DO UPDATE SET status=excluded.status, created_ms=excluded.created_ms,
              summary_json=excluded.summary_json",
-        params![call, plugin, tool, session, branch, status, db::now_ms(), result],
+        params![call, plugin, tool, session, branch, status, db::now_ms(), summary.to_string()],
     )?;
     Ok(())
 }

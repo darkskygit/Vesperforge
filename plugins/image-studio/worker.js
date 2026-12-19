@@ -720,14 +720,15 @@ const {
       if (!Array.isArray(vary.values) || vary.values.length < 2 || vary.values.length > MAX_IMAGES) fail("Compare needs 2 to 16 values")
       if (new Set(vary.values.map(value => JSON.stringify(value))).size !== vary.values.length) fail("Compare values must be distinct")
       const target = varyTarget(resolved, vary.target)
-      const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? randomSeed(random)
+      const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? (preview ? undefined : randomSeed(random))
       cells = vary.values.map(value => {
         const variant = variedDraft(draft, target, value, shared)
         const cell = resolveGeneration(data, catalog, recipe, variant.draft)
         return { resolved: cell, item: makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare") }
       })
       issues.splice(0, issues.length, ...cells.flatMap(cell => cell.resolved.issues))
-      summary = `${target.label} × ${cells.length}${shared == null ? "" : ` (seed ${shared})`}\n${summary}`
+      const seedNote = target.key === "seed" ? "" : shared == null ? " (seed random)" : ` (seed ${shared})`
+      summary = `${target.label} × ${cells.length}${seedNote}\n${summary}`
     } else {
       const images = count(resolved.params.count)
       cells = Array.from({ length: images }, (_, index) => {
@@ -765,8 +766,11 @@ const {
     const modelId = frozen.model ?? image.provenance?.frozen_request?.model
     const model = catalog.models.find(model => model.id === modelId)
     const issues = []
+    if (modelId && !model) {
+      issues.push(issue(`Model '${modelId}' is unavailable`, "/model", "error"))
+    }
     const digest = model?.image_capabilities?.weights_digest
-    if (result.weights_digest && digest !== result.weights_digest) {
+    if (model && result.weights_digest && digest !== result.weights_digest) {
       issues.push(issue(`Weights for '${modelId}' have changed since ${image.label}`, "/model", "error"))
     }
     for (const lora of result.loras ?? []) {
@@ -893,20 +897,50 @@ const {
       reset_defaults: !same(newDefault, slot.default) ? slot.default : undefined,
     })
   }
-  function inlineMount(mutation, definition, owner) {
+  function inlineMount(mutation, definition, owner, currentSlots = []) {
     if (definition.slot_id) return mountFrom(definition)
-    const id = freshId(definition.id ? idOf(definition.id) : slug(`${owner.item_id}-${definition.label}`),
-      id => owns(mutation.data.slots, id))
+    const candidateId = definition.id ? idOf(definition.id) : slug(`${owner.item_id}-${definition.label}`)
+    const existingMount = (currentSlots ?? []).find(mount => {
+      const slot = mutation.data.slots[mount.slot_id]?.value
+      return slot && !slot.shared && same(slot.owner, owner)
+        && (slot.id === candidateId || (definition.label && slot.label === definition.label))
+    })
+    if (existingMount) {
+      const existing = mutation.data.slots[existingMount.slot_id].value
+      writeSlot(mutation, existing.id, { ...definition, shared: false }, existing, owner)
+      return mountFrom({ ...existingMount, ...assignFields({}, definition, ["mount_id", "pinned", "after_prompt"]), slot_id: existing.id })
+    }
+    const id = freshId(candidateId, id => owns(mutation.data.slots, id))
     writeSlot(mutation, id, { ...definition, shared: false }, null, owner)
     return mountFrom({ slot_id: id, ...assignFields({}, definition, ["mount_id", "pinned", "after_prompt"]) })
   }
-  function normalizeItem(mutation, slotId, current, input, fallbackId = null) {
+  function mergeObject(current, patch) {
+    const merged = { ...(current ?? {}) }
+    for (const [key, value] of Object.entries(patch ?? {})) {
+      if (value === null) delete merged[key]
+      else merged[key] = value
+    }
+    return merged
+  }
+  function mergeMounts(existing, incoming, build) {
+    const merged = [...(existing ?? [])]
+    for (const definition of incoming) {
+      const next = build(definition)
+      const key = mountId(next)
+      const index = merged.findIndex(mount => mountId(mount) === key)
+      if (index >= 0) merged[index] = next
+      else merged.push(next)
+    }
+    return merged
+  }
+  function normalizeItem(mutation, slotId, current, input, fallbackId = null, options = {}) {
     const label = text(input.label ?? current?.label ?? fallbackId, "Item name")
     const id = current?.id ?? idOf(input.id ?? fallbackId ?? slug(label))
     const item = { ...normalizedPayload(current ?? {}, input), id, label }
     if (owns(input, "slots")) {
       if (!Array.isArray(input.slots)) fail("Child slots must be a list")
-      item.slots = input.slots.map(definition => inlineMount(mutation, definition, { slot_id: slotId, item_id: id }))
+      const build = definition => inlineMount(mutation, definition, { slot_id: slotId, item_id: id }, current?.slots)
+      item.slots = current && !options.replaceSlots ? mergeMounts(current.slots, input.slots, build) : input.slots.map(build)
     }
     return item
   }
@@ -919,10 +953,19 @@ const {
     if (slot.shared) slot.owner = null
     if (owns(input, "items")) {
       if (!Array.isArray(input.items)) fail("Slot items must be a list")
-      slot.items = input.items.map(definition => {
-        const previous = current?.items.find(item => item.id === (definition.id ?? slug(definition.label)))
-        return normalizeItem(mutation, id, previous, definition)
-      })
+      if (current) {
+        const merged = [...current.items]
+        for (const definition of input.items) {
+          const key = definition.id ?? slug(definition.label)
+          const index = merged.findIndex(item => item.id === key)
+          const next = normalizeItem(mutation, id, index >= 0 ? merged[index] : null, definition)
+          if (index >= 0) merged[index] = next
+          else merged.push(next)
+        }
+        slot.items = merged
+      } else {
+        slot.items = input.items.map(definition => normalizeItem(mutation, id, null, definition))
+      }
     }
     if (input.move_item) {
       const previous = selection({ ...slot, selection: "single" }, {}, input.move_item.item, slot.label)[0]
@@ -963,7 +1006,7 @@ const {
       index, owner.item, index)
     return data.slots[mount.slot_id]
   }
-  function saveItem(mutation, args) {
+  function saveItem(mutation, args, options = {}) {
     const data = mutation.data
     const input = args.item ?? {}
     const path = text(args.path, "Item path")
@@ -979,7 +1022,7 @@ const {
     const previous = target?.item
     const index = previous ? slot.items.indexOf(previous) : slot.items.length
     const id = previous?.id ?? freshId(input.id ? idOf(input.id) : slug(name), id => slot.items.some(item => item.id === id))
-    const value = normalizeItem(mutation, slot.id, previous, { label: previous?.label ?? name, ...input }, id)
+    const value = normalizeItem(mutation, slot.id, previous, { label: previous?.label ?? name, ...input }, id, options)
     itemEdit(mutation, slot, value, input.index == null ? index :
       integer(input.index, 0, slot.items.length - Number(Boolean(previous)), "Item position"), previous, index)
     for (const child of previous?.slots ?? []) {
@@ -988,17 +1031,39 @@ const {
     const displayPath = target?.path ?? `${slot.label} / ${value.label}`
     return { path: displayPath, lines: [`${previous ? "~" : "+"} ${displayPath}`] }
   }
-  function saveRecipe(mutation, args) {
+  function saveRecipe(mutation, args, options = {}) {
     const input = args.recipe ?? {}
     const row = findOrCreate(mutation.data, args.path, "recipes", input.name)
     const current = row.doc?.value
     const recipe = assignFields(current ? { ...current } : {
       schema: 1, id: row.id, name: input.name, model: null, prefix: {}, slots: [], defaults: {},
       suffix_positive: "", params: {},
-    }, input, ["name", "model", "prefix", "slots", "defaults", "suffix_positive", "params"])
+    }, input, ["name", "model", "suffix_positive"])
     recipe.name = text(recipe.name, "Recipe name")
-    recipe.prefix = normalizedPayload({}, recipe.prefix ?? {})
-    recipe.slots = recipe.slots.map(mountFrom)
+    if (owns(input, "prefix")) {
+      const mergedPrefix = current ? mergeObject(current.prefix, input.prefix) : mergeObject({}, input.prefix)
+      recipe.prefix = normalizedPayload({}, mergedPrefix)
+    } else {
+      recipe.prefix = normalizedPayload({}, recipe.prefix ?? {})
+    }
+    if (owns(input, "params")) {
+      recipe.params = current ? mergeObject(current.params, input.params) : mergeObject({}, input.params)
+    }
+    if (owns(input, "defaults")) {
+      recipe.defaults = current ? mergeObject(current.defaults, input.defaults) : mergeObject({}, input.defaults)
+    }
+    if (owns(input, "slots")) {
+      if (!Array.isArray(input.slots)) fail("Slots must be a list")
+      recipe.slots = current && !options.replaceSlots
+        ? mergeMounts(current.slots, input.slots, definition => {
+          const key = mountId(definition)
+          const existing = current.slots.find(mount => mountId(mount) === key)
+          return mountFrom({ ...existing, ...definition })
+        })
+        : input.slots.map(mountFrom)
+    } else {
+      recipe.slots = recipe.slots.map(mountFrom)
+    }
     mutation.set("recipes", recipe.id, recipe)
     return { path: recipe.name, lines: [`${current ? "~" : "+"} ${recipe.name}`] }
   }
@@ -1052,7 +1117,27 @@ const {
     const initial = profileFor(mutation.data, catalog, file).entry
     const adapter = assignFields(current ? { ...current } : {
       ...initial, schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
-    }, input, ["label", "default_scale", "default_sets", "prompt_sets"])
+    }, input, ["label", "default_scale"])
+    if (owns(input, "prompt_sets")) {
+      if (!Array.isArray(input.prompt_sets)) fail("Word groups must be lists")
+      if (current) {
+        const merged = [...current.prompt_sets]
+        for (const group of input.prompt_sets) {
+          const gid = idOf(group.id ?? slug(group.label))
+          const next = { ...group, id: gid }
+          const index = merged.findIndex(existing => existing.id === gid)
+          if (index >= 0) merged[index] = { ...merged[index], ...next }
+          else merged.push(next)
+        }
+        adapter.prompt_sets = merged
+      } else {
+        adapter.prompt_sets = input.prompt_sets.map(group => ({ ...group, id: idOf(group.id ?? slug(group.label)) }))
+      }
+    }
+    if (owns(input, "default_sets")) {
+      if (!Array.isArray(input.default_sets)) fail("Word groups must be lists")
+      adapter.default_sets = [...input.default_sets]
+    }
     if (!Array.isArray(adapter.prompt_sets) || !Array.isArray(adapter.default_sets)) fail("Word groups must be lists")
     if (adapter.default_scale != null && !Number.isFinite(adapter.default_scale)) fail("Default scale must be a number")
     const groups = new Set(adapter.prompt_sets.map(group => idOf(group.id)))
@@ -1482,6 +1567,7 @@ function* imageCatalog(optional = false) {
   }
 }
 function* lookupImageOptional(image) {
+  if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`)
   if (typeof image !== "string") fail("Enter an image number or blob hash")
   const ordinal = /^#([1-9]\d*)$/.exec(image)
   if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
@@ -1498,15 +1584,18 @@ function* lookupImage(image) {
 // An upscale names its direct parent and the first generated image up its chain. A deleted link resolves to null.
 function* resolveUpscaleLineage(image) {
   const parentOf = function* (child) {
-    const hash = child.provenance?.parent_blob_hash
-    return hash ? yield* lookupImageOptional(hash) : null
+    const ref = child.provenance?.parent_ordinal != null
+      ? `#${child.provenance.parent_ordinal}` : child.provenance?.parent_blob_hash
+    return ref ? yield* lookupImageOptional(ref) : null
   }
   const parent = yield* parentOf(image)
-  const seen = new Set([image.blob_hash])
+  const identity = row => row.ordinal != null ? `#${row.ordinal}` : row.blob_hash
+  const seen = new Set([identity(image)])
   let origin = parent
   while (origin?.provenance?.derivation === "upscale") {
-    if (seen.size > 8 || seen.has(origin.blob_hash)) return { parent, origin: null }
-    seen.add(origin.blob_hash)
+    const key = identity(origin)
+    if (seen.size > 8 || seen.has(key)) return { parent, origin: null }
+    seen.add(key)
     origin = yield* parentOf(origin)
   }
   return { parent, origin }
@@ -1532,6 +1621,19 @@ function* imageCount() {
 let olderGallery = null
 let galleryFilters = { kept: false, recipe: "", model: "" }
 const gallerySelection = new Map()
+const galleryDismissed = new Set()
+
+function dismissedIdsFrom(data) {
+  const ids = data?.workbench?.gallery_dismissed?.value?.ids
+  return Array.isArray(ids) ? ids.filter(id => Number.isSafeInteger(id) && id >= 1) : []
+}
+function syncDismissed(data) {
+  galleryDismissed.clear()
+  for (const id of dismissedIdsFrom(data)) galleryDismissed.add(id)
+}
+function withDismissed(state) {
+  return galleryDismissed.size ? { ...state, dismissed_keys: `|${[...galleryDismissed].join("|")}|` } : state
+}
 
 function* publishGallerySelection() {
   const images = [...gallerySelection.values()]
@@ -1605,13 +1707,31 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
     state.live_count = liveCount
     state.total_count = liveCount + state.images.length
   }
+  state = withDismissed(state)
   yield rpc("state.publish", { entity_id: "gallery", state })
   olderGallery = state
   const count = state.images.length
   return { content: count ? `Loaded ${count} images` : "No images found" }
 }
 
-function* editGallery(args) {
+function* editGallery(args, caller = "ui") {
+  if (args.op === "gallery_dismiss") {
+    const id = integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Receipt id")
+    yield* withCasRetry(function* (data) {
+      const ids = dismissedIdsFrom(data).filter(existing => existing !== id)
+      ids.push(id)
+      const trimmed = ids.slice(-64)
+      const mutation = new Mutation(data)
+      mutation.set("workbench", "gallery_dismissed", { schema: 1, ids: trimmed })
+      yield* commit(mutation, { lines: ["Dismissed"] }, caller, false)
+      syncDismissed(data)
+      const state = withDismissed(olderGallery ?? galleryFilters)
+      if (olderGallery) olderGallery = state
+      yield rpc("state.publish", { entity_id: "gallery", state })
+      return { content: "Dismissed" }
+    })
+    return { content: "Dismissed" }
+  }
   if (args.op === "gallery_more") {
     if (!args.value) fail("The gallery cursor is unavailable")
     const count = args.count == null ? null : integer(args.count, 0, 1024, "Recent image count")
@@ -1624,7 +1744,7 @@ function* editGallery(args) {
     let reply
     if (filters.kept || filters.recipe || filters.model) reply = yield* galleryPage(null, filters)
     else {
-      yield rpc("state.publish", { entity_id: "gallery", state: filters })
+      yield rpc("state.publish", { entity_id: "gallery", state: withDismissed(filters) })
       olderGallery = null
       reply = { content: "Showing all images" }
     }
@@ -1661,8 +1781,9 @@ function* deleteImages(args) {
     selectors.push({ ordinal })
     hashes.add(image.blob_hash)
   }
+  const deletedOrdinals = new Set(ordinals)
   yield rpc("receipts.delete_attachments", { selectors })
-  if (shownImage.some(hash => hashes.has(hash))) {
+  if (shownImage.some(row => row.ordinal != null ? deletedOrdinals.has(row.ordinal) : hashes.has(row.blob_hash))) {
     shownImage = []
     yield rpc("state.publish", { entity_id: "image", state: {} })
   }
@@ -1676,32 +1797,56 @@ function* deleteImages(args) {
   return { content: `Deleted ${ordinals.length} ${ordinals.length === 1 ? "image" : "images"}` }
 }
 
+const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "from_workbench"]
 function* historicalItems(args, catalog, preview) {
   const replay = Boolean(args.replay_of)
+  const mode = replay ? "replay_of" : "vary_of"
+  const conflicts = HISTORICAL_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
+  if (conflicts.length) {
+    fail(`${mode} keeps the image's settings, so it cannot take ${conflicts.join(", ")}. Leave ${conflicts.length === 1 ? "it" : "them"} out, or generate without ${mode}.`)
+  }
+  if (args.params != null) {
+    const disallowed = Object.keys(args.params).filter(key =>
+      args.params[key] != null && (replay || (key !== "count" && key !== "upscale")))
+    if (disallowed.length) {
+      fail(`${mode} keeps the image's settings, so it cannot override ${disallowed.join(", ")}. Leave ${disallowed.length === 1 ? "it" : "them"} out, or generate without ${mode}.`)
+    }
+  }
   const image = yield* lookupImage(args.replay_of ?? args.vary_of)
   const request = frozenRequest(image)
   const upscale = request.operation === "upscale"
   if (!replay && upscale) fail("Vary a generated image")
   if (replay && !upscale) seed(request.seed)
   const input = upscale ? image.provenance?.parent_blob_hash : undefined
-  const parent = upscale && input ? yield* lookupImageOptional(input) : null
+  const parentRef = upscale
+    ? (image.provenance?.parent_ordinal != null ? `#${image.provenance.parent_ordinal}` : input) : null
+  const parent = parentRef ? yield* lookupImageOptional(parentRef) : null
   if (upscale && !parent) fail("Original image is unavailable")
   const images = replay ? 1 : count(args.params?.count ?? 4)
   const cells = Array.from({ length: images }, () => {
     const copy = replay ? { ...request } : { ...request, seed: preview ? undefined : randomSeed() }
+    if (!replay && args.params && owns(args.params, "upscale")) {
+      if (args.params.upscale) copy.post_processors = [{ type: "upscale", weights: args.params.upscale }]
+      else delete copy.post_processors
+    }
     // A replayed upscale is another upscale of the same parent, so it keeps that lineage.
     return { item: {
       request: copy, input_blob: input,
       provenance: upscale ? { ...image.provenance, frozen_request: copy, derivation: "upscale",
         parent_ordinal: image.provenance?.parent_ordinal ?? parent.ordinal ?? null }
         : { ...image.provenance, frozen_request: copy, parent_blob_hash: image.blob_hash,
+          parent_ordinal: image.ordinal ?? null,
           derivation: replay ? "replay" : "vary", cell_label: image.provenance?.cell_label ?? null },
     } }
   })
-  const issues = replay ? replayBlockers(image, catalog) : []
+  const issues = replayBlockers(image, catalog)
   return { cells, issues, summary: `${replay ? "Replay" : "Vary"} ${image.label}\n${choiceTree({
     name: image.provenance?.recipe_name,
   }, image.provenance?.picks ?? [])}` }
+}
+function planKey(item) {
+  const { operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors } = item.request
+  return JSON.stringify([operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors, item.input_blob])
 }
 function* planItems(generation) {
   const reports = []
@@ -1709,8 +1854,7 @@ function* planItems(generation) {
   const issues = [...generation.issues]
   if (!issues.some(row => row.severity === "error")) {
     for (const { item } of generation.cells) {
-      const { seed, ...request } = item.request
-      const key = JSON.stringify([request, item.input_blob])
+      const key = planKey(item)
       if (!seen.has(key)) {
         const args = { request: item.request, input_blob: item.input_blob }
         const report = yield rpc("vf.image.plan", args)
@@ -1748,6 +1892,12 @@ function* generateOrPlan(data, catalog, args, planOnly) {
   const report = yield* planItems(generation)
   if (planOnly) {
     const lines = [report.valid ? "Ready" : "Blocked", ...report.issues.map(note => note.message), generation.summary]
+    if (!generation.summary.includes("(seed ") && generation.cells.some(cell => cell.item.request.operation !== "upscale")) {
+      const seeds = generation.cells.map(cell => cell.item.request.seed)
+      if (seeds.every(value => value == null)) lines.push("Seed: random")
+      else if (seeds.every(value => value === seeds[0])) lines.push(`Seed: ${seeds[0]}`)
+      else if (seeds.every(value => value != null)) lines.push(`Seed: ${seeds.join(", ")}`)
+    }
     if (report.peak_bytes) lines.push(`Peak memory ${report.peak_bytes} bytes`)
     for (const { resolved, item } of generation.cells) {
       if (item.label) lines.push(item.label)
@@ -1793,6 +1943,7 @@ function* upscaleImage(args) {
   const item = { request, input_blob: image.blob_hash, provenance: {
     ...source, frozen_request: request, parent_blob_hash: image.blob_hash, parent_ordinal: image.ordinal ?? null,
     origin_blob_hash: source.derivation === "upscale" ? source.origin_blob_hash ?? null : image.blob_hash,
+    origin_ordinal: source.derivation === "upscale" ? source.origin_ordinal ?? null : image.ordinal ?? null,
     derivation: "upscale", origin_request: source.origin_request ?? (generated ? frozenRequest(image) : null),
   } }
   const report = yield* planItems({ cells: [{ item }], issues: [] })
@@ -2028,9 +2179,16 @@ function* refreshViews() {
     undo_available: !row.payload.undo_unavailable && !undone.has(row.id), undone: undone.has(row.id),
   }))
   yield rpc("state.publish", { entity_id: "changes", state: changes })
-  if (!autoSelect && selectedDetail) {
-    try { yield* detail(data, selectedDetail, catalog) } catch {
-      selectedDetail = null
+  syncDismissed(data)
+  if (galleryDismissed.size > 0) {
+    const state = withDismissed(olderGallery ?? galleryFilters)
+    if (olderGallery) olderGallery = state
+    yield rpc("state.publish", { entity_id: "gallery", state })
+  }
+  if (!autoSelect && shownDetail) {
+    try { yield* detail(data, shownDetail, catalog) } catch (error) {
+      if (!isMissingAsset(error)) throw error
+      shownDetail = null
       autoSelect = !selectedChange
     }
   }
@@ -2042,7 +2200,7 @@ function* selectDefault(data, changes, catalog) {
   const active = data.workbench.active?.value?.recipe_id
   const recipe = active != null && data.recipes[active] ? active : documents(data, "recipes")[0]?.id
   if (recipe != null) return yield* detail(data, { target: "recipe", path: recipe, auto: true }, catalog)
-  selectedDetail = null
+  shownDetail = null
   selectedChange = changes.length > 0
   yield rpc("state.publish", { entity_id: "detail", state: {} })
   yield rpc("state.publish", { entity_id: "change", state: selectedChange ? { recent: true, auto: true } : {} })
@@ -2065,14 +2223,14 @@ function* keepImages(args) {
   return { content: images.map(image => `${image.label} ${args.keep ? "kept" : "unkept"}`).join("\n") }
 }
 
-function* saveTool(data, args, caller) {
+function* saveTool(data, args, caller, options = {}) {
   if (args.target === "keep") return yield* keepImages(args)
   if (args.target === "undo") return yield* undoChange(data, args.change_id, caller)
   const mutation = new Mutation(data)
   let change
   switch (args.target) {
-    case "recipe": change = saveRecipe(mutation, args); break
-    case "item": change = saveItem(mutation, args); break
+    case "recipe": change = saveRecipe(mutation, args, options); break
+    case "item": change = saveItem(mutation, args, options); break
     case "slot": {
       const input = args.slot ?? {}
       const row = findOrCreate(data, args.path, "slots", input.label)
@@ -2205,10 +2363,14 @@ function imageRows(data, image) {
   }
   return rows
 }
-let selectedDetail = null
+// Read-only view tracking for Library detail redraws. Write paths never read this.
+let shownDetail = null
 let shownImage = []
 let selectedChange = false
 let autoSelect = true
+function isMissingAsset(error) {
+  return typeof error?.message === "string" && /^(Unknown |Missing |Slot '|Adapter '|Image ')/.test(error.message)
+}
 function* detail(data, args, catalog) {
   const { target, path } = args
   let value
@@ -2221,10 +2383,12 @@ function* detail(data, args, catalog) {
     const { parent, origin } = upscale ? yield* resolveUpscaleLineage(image) : { parent: null, origin: image }
     const missing = upscale && !parent
     const notes = [...(missing ? ["Original image is unavailable"] : []), ...blockers.map(row => row.message)]
-    shownImage = [image, parent, origin].filter(Boolean).map(row => row.blob_hash)
+    shownImage = [image, parent, origin].filter(Boolean).map(row => ({ ordinal: row.ordinal ?? null, blob_hash: row.blob_hash }))
     value = { ...image, rows: imageRows(data, image), replay_note: notes.join("\n"),
+      ref: image.ordinal != null ? `#${image.ordinal}` : image.blob_hash,
       replay_available: !notes.length && Boolean(provenance.frozen_request || image.result?.effective?.prompt),
       settings_available: Boolean(origin), parent_available: Boolean(parent), parent_hash: parent?.blob_hash ?? null,
+      parent_ref: parent?.ordinal != null ? `#${parent.ordinal}` : parent?.blob_hash ?? null,
       parent_label: parent?.label ?? (!upscale ? null
         : provenance.parent_ordinal ? `#${provenance.parent_ordinal} unavailable` : "Unavailable"),
       upscale_scale: upscale ? provenance.upscale_scale ?? provenance.frozen_request?.scale ?? 2 : null,
@@ -2293,7 +2457,7 @@ function* detail(data, args, catalog) {
     }
   }
   if (target !== "image") {
-    selectedDetail = args
+    shownDetail = { target, path, auto: Boolean(args.auto) }
     autoSelect = Boolean(args.auto)
     value.auto = autoSelect
     if (selectedChange) {
@@ -2309,17 +2473,15 @@ function* editWorkbench(data, args, caller) {
   if (args.op === "open_change") {
     const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
     const content = changeText(payload)
-    if (selectedDetail) {
-      selectedDetail = null
-      yield rpc("state.publish", { entity_id: "detail", state: {} })
-    }
+    shownDetail = null
+    yield rpc("state.publish", { entity_id: "detail", state: {} })
     selectedChange = true
     autoSelect = false
     yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, content } })
     return { content: payload.path }
   }
   if (args.op === "show_changes" || args.op === "show_files") {
-    selectedDetail = null
+    shownDetail = null
     selectedChange = true
     autoSelect = false
     yield rpc("state.publish", { entity_id: "detail", state: {} })
@@ -2494,22 +2656,26 @@ function* editWorkbench(data, args, caller) {
 }
 
 function* editLibrary(data, args, caller) {
-  const applied = function* (target, path, value) {
-    return yield* saveTool(data, { target, path, [target]: value }, caller)
+  const applied = function* (target, path, value, options = {}) {
+    return yield* saveTool(data, { target, path, [target]: value }, caller, options)
   }
   if (args.op === "new_item") {
     const row = assetPath(data, args.path, "slot", activeRecipe(data))
     const label = text(typeof args.value === "string" ? args.value : args.value?.label, "Item name")
     const value = typeof args.value === "object" ? args.value : {}
-    return yield* applied("item", `${row.path} / ${label}`, { ...value, label })
+    return yield* saveTool(data, { target: "item", path: `${row.path} / ${label}`, item: { ...value, label } }, caller)
   }
-  if (args.op === "move_item") return yield* applied("item", args.path, { index: args.value })
-  if (args.op === "edit_prefix" && args.target === "recipe") {
-    const row = assetPath(data, args.id, "recipe")
+  if (args.op === "move_item") {
+    return yield* saveTool(data, { target: "item", path: args.path, item: { index: args.value } }, caller)
+  }
+  if (args.op === "edit_prefix" && args.target === "recipe" && !args.field) {
+    const row = assetPath(data, args.id ?? args.path, "recipe")
     return yield* applied("recipe", row.id, { prefix: { ...row.doc.value.prefix, ...args.value } })
   }
-  if (!selectedDetail) fail("Select a Library asset first")
-  const { target, path } = selectedDetail
+  const target = args.target
+  const subItemOp = ["move_mount", "edit_mount", "preview_set", "edit_group"].includes(args.op)
+  const path = subItemOp ? args.id : (args.id ?? args.path)
+  if (!target || !path) fail("Specify target and path for Library edits")
   if (args.op === "edit_detail") {
     if (args.field !== "label") fail("Choose an editable field")
     return yield* applied(target, path, { [target === "recipe" ? "name" : "label"]: args.value })
@@ -2529,7 +2695,9 @@ function* editLibrary(data, args, caller) {
       yield rpc("state.publish", { entity_id: "delete_preview", state: row })
       return { content: row.content }
     }
-    if (args.op === "set_group_defaults") return yield* applied("adapter", path, { file: adapter.file, default_sets: args.value })
+    if (args.op === "set_group_defaults") {
+      return yield* applied("adapter", path, { file: adapter.file, default_sets: args.value })
+    }
     if (args.op === "new_group") {
       const label = text(args.value, "Word group name")
       const id = freshId(slug(label), id => groups.some(group => group.id === id))
@@ -2548,7 +2716,7 @@ function* editLibrary(data, args, caller) {
   }
   if (args.op === "new_slot" && target === "item") {
     const label = text(args.value, "Slot name")
-    return yield* applied(target, path, { slots: [...(asset.slots ?? []), { label, items: [] }] })
+    return yield* applied(target, path, { slots: [{ label, items: [] }] })
   }
   if (["attach_adapter", "edit_attached_adapter", "detach_adapter"].includes(args.op)) {
     if (target !== "item" && target !== "recipe") fail("Select a recipe or item first")
@@ -2582,39 +2750,62 @@ function* editLibrary(data, args, caller) {
     if (!slot?.shared) fail("Choose a shared slot")
     const mountIdValue = freshId(slot.id, id => mounts.some(mount => mountId(mount) === id))
     mounts.push({ slot_id: slot.id, mount_id: mountIdValue })
-  } else {
-    const index = mounts.findIndex(mount => mountId(mount) === args.path)
-    if (index < 0) fail("Choose a mounted slot")
-    const mount = mounts[index]
-    if (args.op === "move_mount") {
-      const to = Math.max(0, Math.min(mounts.length - 1, index + args.value))
-      mounts.splice(index, 1)
-      mounts.splice(to, 0, mount)
-    } else mounts[index] = mountFrom({ ...mount, ...args.value })
+    return yield* applied(target, path, { slots: [{ slot_id: slot.id, mount_id: mountIdValue }] })
   }
-  return yield* applied(target, path, { slots: mounts })
+  const index = mounts.findIndex(mount => mountId(mount) === args.path)
+  if (index < 0) fail("Choose a mounted slot")
+  const mount = mounts[index]
+  if (args.op === "move_mount") {
+    const to = Math.max(0, Math.min(mounts.length - 1, index + args.value))
+    mounts.splice(index, 1)
+    mounts.splice(to, 0, mount)
+    return yield* applied(target, path, { slots: mounts }, { replaceSlots: true })
+  }
+  mounts[index] = mountFrom({ ...mount, ...args.value })
+  return yield* applied(target, path, { slots: [mounts[index]] })
+}
+
+function isRevisionConflict(error) {
+  return typeof error?.message === "string" && error.message.includes("revision changed")
+}
+function* withCasRetry(run) {
+  for (let attempt = 0; ; attempt++) {
+    const data = yield* assets()
+    try {
+      return yield* run(data)
+    } catch (error) {
+      if (isRevisionConflict(error)) {
+        if (attempt < 2) continue
+        fail("Another edit just saved. Try again.")
+      }
+      throw error
+    }
+  }
 }
 
 function* toolCall(name, args, caller) {
   if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
   if (name === "studio.upscale") return yield* upscaleImage(args)
   if (name === "studio.delete_images") return yield* deleteImages(args)
-  if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args)
+  if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
   if (name === "studio.save" && args.target === "keep") return yield* keepImages(args)
-  const data = yield* assets()
   switch (name) {
-    case "studio.read": return yield* readTool(data, args)
-    case "studio.save": return yield* saveTool(data, args, caller)
-    case "studio.delete": {
-      const mutation = new Mutation(data)
-      const change = deleteAsset(mutation, args)
-      const result = yield* commit(mutation, change, caller)
-      yield rpc("state.publish", { entity_id: "delete_preview", state: {} })
-      return result
-    }
+    case "studio.read": return yield* readTool(yield* assets(), args)
+    case "studio.save":
+      if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
+      return yield* withCasRetry(data => saveTool(data, args, caller))
+    case "studio.delete":
+      return yield* withCasRetry(function* (data) {
+        const mutation = new Mutation(data)
+        const change = deleteAsset(mutation, args)
+        const result = yield* commit(mutation, change, caller)
+        yield rpc("state.publish", { entity_id: "delete_preview", state: {} })
+        return result
+      })
     case "studio.plan":
-    case "studio.generate": return yield* generateOrPlan(data, yield* imageCatalog(), args, name === "studio.plan")
-    case "studio.workbench": return yield* editWorkbench(data, args, caller)
+    case "studio.generate": return yield* generateOrPlan(yield* assets(), yield* imageCatalog(), args, name === "studio.plan")
+    case "studio.workbench":
+      return yield* withCasRetry(data => editWorkbench(data, args, caller))
     default: fail(`Unknown Image Studio tool '${name}'`)
   }
 }

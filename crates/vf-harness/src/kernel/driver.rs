@@ -97,7 +97,13 @@ enum Denial {
 enum Outcome {
     /// A tool output and how long the tool ran, when it ran.
     Ran(ToolOutput, Option<u64>),
-    Plugin(ToolOutput, u64, String, Vec<vf_harness_proto::tree::ToolAttachment>),
+    Plugin(
+        ToolOutput,
+        u64,
+        String,
+        Vec<vf_harness_proto::tree::ToolAttachment>,
+        Option<super::plugin_receipts::TaskReceiptSummary>,
+    ),
     Commit(KernelCall, ExecClass, String, Vec<Option<Result<team::PreparedCopy, String>>>),
 }
 
@@ -2251,6 +2257,7 @@ async fn run_tool(
         (out, patch)
     };
     let mut active = None;
+    let mut task_summary = None;
     if let Some(spec) = extra.backend_task.take() {
         if class == ExecClass::Plugin {
             let global = origin == Origin::UserGlobal && declaration.is_some();
@@ -2260,6 +2267,7 @@ async fn run_tool(
             out = finished.output;
             extra.attachments.extend(finished.attachments);
             active = finished.active;
+            task_summary = finished.task;
         } else {
             out = ToolOutput::error("backend tasks require a write tool");
         }
@@ -2292,7 +2300,7 @@ async fn run_tool(
     if declaration.is_some() && out.sandbox.is_none() || class == ExecClass::Plugin && origin != Origin::Core {
         return kernel.commit_tool_output(
             &addr, &start, call_node, &call,
-            Outcome::Plugin(out, elapsed_ms(started), tool_id.to_owned(), extra.attachments),
+            Outcome::Plugin(out, elapsed_ms(started), tool_id.to_owned(), extra.attachments, task_summary),
             None, json!({}), false, effects, active,
         ).await;
     }
@@ -4068,7 +4076,7 @@ impl SessionKernel {
             }
         };
         let media_plugin = match &outcome {
-            Outcome::Plugin(_, _, plugin, attachments) if !attachments.is_empty() => Some(plugin.clone()),
+            Outcome::Plugin(_, _, plugin, attachments, _) if !attachments.is_empty() => Some(plugin.clone()),
             _ => None,
         };
         let (kernel, branch, run, request) = (self.clone(), addr.clone(), start.clone(), call.clone());
@@ -4085,7 +4093,7 @@ impl SessionKernel {
             let committed;
             let mut ran_ms = None;
             let out = match outcome {
-                Outcome::Plugin(out, ms, _, _) => {
+                Outcome::Plugin(out, ms, _, _, _) => {
                     ran_ms = Some(*ms);
                     out
                 }
@@ -4122,15 +4130,22 @@ impl SessionKernel {
                     &committed
                 }
             };
-            let (plugin, attachments) = match outcome {
-                Outcome::Plugin(_, _, plugin, attachments) => (Some(plugin.as_str()), attachments.as_slice()),
-                _ => (None, &[][..]),
+            let (plugin, attachments, task_summary) = match outcome {
+                Outcome::Plugin(_, _, plugin, attachments, task) => (Some(plugin.as_str()), attachments.as_slice(), task.as_ref()),
+                _ => (None, &[][..], None),
             };
             let attachment_error = super::blob::check_tools(tx, attachments).err();
             let failure = attachment_error.as_ref().map(|err| ToolOutput::error(err.to_string()));
             let out = failure.as_ref().unwrap_or(out);
             // A tool error keeps the attachments it finished. Only a failed attachment check drops them.
             let attachments = if failure.is_some() { &[] } else { attachments };
+            let failed_task = attachment_error.as_ref().map(|err| super::plugin_receipts::TaskReceiptSummary {
+                total: task_summary.map_or(1, |summary| summary.total),
+                done: 0,
+                cancelled: false,
+                error: Some(err.to_string()),
+            });
+            let task_summary = failed_task.as_ref().or(task_summary);
             let state = if denial.is_some() {
                 ExecStatus::Denied
             } else if out.is_error {
@@ -4213,7 +4228,7 @@ impl SessionKernel {
             let (ids, fenced) = append_attached_chain(tx, addr, start, vec![node], &[], attachments, &mut envs)?;
             if ids.is_empty() {
                 if plugin.is_some() {
-                    envs.extend(kernel.settle_detached_backend_task_in_tx(tx, addr, call_node, out, attachments)?);
+                    envs.extend(kernel.settle_detached_backend_task_in_tx(tx, addr, call_node, out, attachments, task_summary)?);
                 }
                 return Ok((true, envs, false));
             }
@@ -4248,7 +4263,7 @@ impl SessionKernel {
                 )?;
             }
             if let Some(plugin) = plugin {
-                super::plugin_receipts::index(tx, call_node, plugin, &call.name, start.session_id, &addr.branch, state.as_str(), ids[0])?;
+                super::plugin_receipts::index(tx, call_node, plugin, &call.name, start.session_id, &addr.branch, state.as_str(), ids[0], task_summary)?;
                 tx.execute("DELETE FROM backend_task WHERE call_node_id=?1", [call_node])?;
             }
             envs.extend(subtask::approval(tx,start,addr,tool_event(addr,start,call_node,&call.name,state))?);

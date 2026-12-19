@@ -632,7 +632,9 @@ the plugin's image ordinal, the service result and provenance. The tool result l
 numbers and seeds below an optional summary header. Provenance holds up to 12 KiB and the
 service result up to 16 KiB. The host checks both before it stores the image, so a refused image
 takes no ordinal. A task that fails or stops after some items keeps their images on its failed
-result. A recovered task commits the same result as a live one.
+result. A recovered task commits the same result as a live one. Every committed `backend_task`
+receipt records `summary.task = {total, done, cancelled, error?}` (`error` is set only on
+non-cancelled failures), while regular plugin tool calls omit `summary.task`.
 
 The same capability allows `vf.image.catalog` for image and upscale models and their adapters,
 `vf.image.plan` for request planning, and `blobs.pin` for the plugin's own attachments.

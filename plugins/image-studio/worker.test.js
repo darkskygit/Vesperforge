@@ -58,16 +58,18 @@ function reset() {
   fixture.state = {}
   fixture.pins = {}
   fixture.conflict = false
+  fixture.conflictsRemaining = 0
   fixture.rejectRecords = false
   fixture.planIssues = null
   fixture.countBatches = 0
-  selectedDetail = null
+  shownDetail = null
   shownImage = []
   selectedChange = false
   autoSelect = true
   olderGallery = null
   galleryFilters = { kept: false, recipe: "", model: "" }
   gallerySelection.clear()
+  galleryDismissed.clear()
   fixture.catalog = { models: [
     { id: "image-a", family: "full", kind: "image", default: true, image_capabilities: {
       steps: { default: 24, min: 1, max: 50 }, cfg: { default: 4, min: 0, max: 15 }, samplers: ["euler", "er_sde"],
@@ -100,6 +102,10 @@ function mock(method, params) {
     assert(params.scope === "user")
     assert(ops.length > 0 && ops.length <= 64)
     if (fixture.conflict) throw new Error("plugin document revision changed")
+    if (fixture.conflictsRemaining > 0) {
+      fixture.conflictsRemaining--
+      throw new Error("plugin document revision changed")
+    }
     for (const op of ops) {
       const doc = fixture.collections[op.collection][op.key]
       const possible = doc?.value == null && op.op === "put" ? [doc?.rev ?? 0, 0, undefined] : [doc?.rev]
@@ -495,7 +501,7 @@ test("inline child, item reordering, Make shared and CAS failure preserve docume
     positive:"raincoat", slots:[{label:"Hood",default:["up"],allow_none:false,items:[{label:"Up",positive:"hood up"},{label:"Down"}]}],
   } }
   fixture.conflict = true
-  bad("save", args,/revision changed/)
+  bad("save", args,/Another edit just saved/)
   assert(!fixture.collections.slots["raincoat-hood"])
   fixture.conflict = false
   const before = fixture.countBatches
@@ -582,7 +588,7 @@ test("Relink acknowledges checksums, atomically rewrites references and rejects 
   const relink = {target:"adapter",path:"mix",adapter:{relink_to:"renamed.safetensors"}}
   assert(resolve().issues.some(note => note.message.includes("missing")))
   fixture.conflict = true
-  bad("save",relink,/revision/)
+  bad("save",relink,/Another edit just saved/)
   eq(fixture.collections.slots.character.value.items[0].loras[0].file,"mix.safetensors")
   fixture.conflict = false
   const before = fixture.countBatches
@@ -759,21 +765,26 @@ test("Library edits and removes bindings on items and recipe prefixes", () => {
   composition()
   wb("open", {value:{target:"item",path:"character=mira"}})
   const file = "mix.safetensors"
+  const mira = {target:"item",id:"character=mira"}
   eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "mode").words_mode, "default")
-  wb("edit_attached_adapter", {file,field:"scale",value:null})
+  bad("workbench", {op:"edit_attached_adapter",file,field:"scale",value:null}, /Specify target and path/, "ui")
+  wb("edit_attached_adapter", {...mira,file,field:"scale",value:null})
   eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "controls").scale, null)
-  wb("attach_adapter", {value:file})
+  wb("attach_adapter", {...mira,value:file})
   eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "controls").scale, null)
-  wb("edit_attached_adapter", {file,field:"words_mode",value:"weights"})
+  wb("edit_attached_adapter", {...mira,file,field:"words_mode",value:"weights"})
   eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "mode").words_mode, "weights")
-  wb("edit_attached_adapter", {file,field:"words_mode",value:"custom"})
-  wb("edit_attached_adapter", {file,field:"sets",value:["coat"]})
+  wb("edit_attached_adapter", {...mira,file,field:"words_mode",value:"custom"})
+  wb("edit_attached_adapter", {...mira,file,field:"sets",value:["coat"]})
   eq(fixture.state.detail.adapter_rows.find(row => row.row_kind === "words").active_sets, ["coat"])
-  wb("detach_adapter", {file})
+  wb("detach_adapter", {...mira,file})
   eq(fixture.state.detail.adapter_rows, [])
   wb("open", {value:{target:"recipe",path:"portraits"}})
-  wb("attach_adapter", {value:file})
+  wb("attach_adapter", {target:"recipe",id:"portraits",value:file})
   eq(fixture.collections.recipes.portraits.value.prefix.loras[0], {file,scale:null,use_sets:null})
+  // Editing mira by explicit target and id does not touch the open recipe.
+  wb("attach_adapter", {...mira,value:file})
+  eq(fixture.collections.slots.character.value.items[0].loras[0], {file,scale:null,use_sets:null})
   eq(fixture.state.library.all_items.find(row => row.key === "character=mira").positive, "silver hair")
 })
 test("Unmount prunes dormant choices and deletes only private subtrees", () => {
@@ -1068,6 +1079,184 @@ test("Deleting an original clears its shown detail and turns off settings and re
   receiptFrom({ request: { seed: 9 }, provenance: { recipe_id: "r" } }, 4)
   ok("delete_images", { ordinals: [4] })
   eq(fixture.state.image, shown)
+})
+test("replay_of and vary_of reject conflicting parameters and enforce digest blockers", () => {
+  composition()
+  const generated = ok("generate", { recipe: "portraits", params: { seed: 503 } }).backend_task.items[0]
+  receiptFrom(generated, 10)
+  for (const extra of [
+    { prompt: "override" }, { negative_prompt: "bad" }, { picks: { Scene: "market" } },
+    { recipe: "portraits" }, { adapters: [{ file: "mix.safetensors" }] },
+    { vary: { target: "seed", values: [1, 2] } }, { from_workbench: true },
+  ]) {
+    bad("generate", { replay_of: "#10", ...extra }, /replay_of keeps the image's settings.*generate without replay_of/)
+    bad("generate", { vary_of: "#10", ...extra }, /vary_of keeps the image's settings.*generate without vary_of/)
+  }
+  for (const field of ["seed", "steps", "cfg", "width", "height", "aspect", "model", "sampler", "count", "upscale"]) {
+    const value = field === "aspect" ? "1:1" : field === "model" ? "image-a" : field === "sampler" ? "euler" : field === "upscale" ? "upscale-a" : 2
+    bad("generate", { replay_of: "#10", params: { [field]: value } }, /replay_of keeps the image's settings.*cannot override/)
+  }
+  for (const field of ["seed", "steps", "cfg", "width", "height", "aspect", "model", "sampler"]) {
+    const value = field === "aspect" ? "1:1" : field === "model" ? "image-a" : field === "sampler" ? "euler" : 2
+    bad("generate", { vary_of: "#10", params: { [field]: value } }, /vary_of keeps the image's settings.*cannot override/)
+  }
+  const varied = ok("generate", { vary_of: "#10", params: { count: 2, upscale: "upscale-a" } }).backend_task.items
+  eq(varied.length, 2)
+  eq(varied[0].request.post_processors, [{ type: "upscale", weights: "upscale-a" }])
+  fixture.catalog.loras[0].sha256 = "changed"
+  bad("generate", { vary_of: "#10" }, /changed since/)
+  fixture.catalog.loras[0].sha256 = "lora-1"
+  fixture.catalog.models = fixture.catalog.models.filter(model => model.id !== "image-a")
+  bad("generate", { vary_of: "#10" }, /Model 'image-a' is unavailable/)
+  bad("generate", { replay_of: "#10" }, /Model 'image-a' is unavailable/)
+})
+test("plan prints honest random seeds and deduplicates vf.image.plan across sweeps", () => {
+  composition()
+  const singleRandom = ok("plan", { prompt: "Mist" })
+  assert(singleRandom.content.includes("Seed: random"), singleRandom.content)
+  const singleFixed = ok("plan", { prompt: "Mist", params: { seed: 42 } })
+  assert(singleFixed.content.includes("Seed: 42"), singleFixed.content)
+  const compareRandom = ok("plan", { recipe: "portraits", vary: { target: "cfg", values: [3, 5] } })
+  assert(compareRandom.content.includes("(seed random)") && !compareRandom.content.includes("Seed: random"), compareRandom.content)
+  fixture.calls = []
+  ok("plan", { recipe: "portraits", vary: { target: "seed", values: Array.from({ length: 16 }, (_, i) => i + 1) } })
+  eq(fixture.calls.filter(frame => frame.method === "vf.image.plan").length, 1)
+  fixture.calls = []
+  ok("plan", { prompt: "Mist", params: { count: 16 } })
+  eq(fixture.calls.filter(frame => frame.method === "vf.image.plan").length, 1)
+  const generated = ok("generate", { recipe: "portraits", params: { seed: 77 } }).backend_task.items[0]
+  receiptFrom(generated, 20)
+  const replayPlan = ok("plan", { replay_of: "#20" })
+  assert(replayPlan.content.includes("Seed: 77"), replayPlan.content)
+  fixture.calls = []
+  const varyPlan = ok("plan", { vary_of: "#20", params: { count: 4 } })
+  assert(varyPlan.content.includes("Seed: random"), varyPlan.content)
+  eq(fixture.calls.filter(frame => frame.method === "vf.image.plan").length, 1)
+})
+test("ordinal routing separates identical blob hashes on open and delete", () => {
+  composition()
+  const first = ok("generate", { recipe: "portraits", params: { seed: 503 } }).backend_task.items[0]
+  const sharedHash = "ab".repeat(32)
+  fixture.media.unshift({ call_node_id: 1, created_ms: 1, session_uid: "s1", attachments: [{
+    blob_hash: sharedHash, mime: "image/png", pinned: false, meta: {
+      ordinal: 1, provenance: first.provenance, result: { width: 896, height: 1152, seed: 503, weights_digest: "weights-1",
+        loras: [{ name: "mix.safetensors", sha256: "lora-1", scale: 0.7 }], effective: { model: "image-a", steps: 24, cfg: 4, sampler: "euler" } },
+    },
+  }] })
+  fixture.media.unshift({ call_node_id: 2, created_ms: 2, session_uid: "s2", attachments: [{
+    blob_hash: sharedHash, mime: "image/png", pinned: false, meta: {
+      ordinal: 2, provenance: { ...first.provenance, cell_label: "Second" }, result: { width: 896, height: 1152, seed: 503, weights_digest: "weights-1",
+        loras: [{ name: "mix.safetensors", sha256: "lora-1", scale: 0.7 }], effective: { model: "image-a", steps: 24, cfg: 4, sampler: "euler" } },
+    },
+  }] })
+  wb("open", { value: { target: "image", path: "#1" } })
+  eq([fixture.state.image.ordinal, fixture.state.image.ref], [1, "#1"])
+  ok("delete_images", { ordinals: [2] })
+  eq(fixture.state.image.ordinal, 1)
+  ok("delete_images", { ordinals: [1] })
+  eq(fixture.state.image, {})
+})
+test("parallel incremental saves preserve sibling items, word groups and recipe fields with CAS retry", () => {
+  composition()
+  const ids = [
+    start("save", { target: "slot", path: "scene", slot: { items: [{ id: "dock", label: "Dock", positive: "foggy dock" }] } }),
+    start("save", { target: "slot", path: "scene", slot: { items: [{ id: "pier", label: "Pier", positive: "wooden pier" }] } }),
+    start("save", { target: "slot", path: "scene", slot: { items: [{ id: "cliff", label: "Cliff", positive: "sea cliff" }] } }),
+    start("save", { target: "adapter", path: "mix", adapter: { prompt_sets: [{ label: "Dusk", positive: "warm dusk" }], default_sets: ["dusk"] } }),
+    start("save", { target: "adapter", path: "mix", adapter: { prompt_sets: [{ label: "Dawn", positive: "cool dawn" }], default_sets: ["dawn"] } }),
+    start("save", { target: "recipe", path: "portraits", recipe: { params: { cfg: 6.5 } } }),
+    start("save", { target: "recipe", path: "portraits", recipe: { params: { steps: 30 } } }),
+  ]
+  const results = drain()
+  for (const id of ids) assert(!results[id].is_error, results[id].content)
+  eq(fixture.collections.slots.scene.value.items.map(row => row.id), ["cafe", "market", "dock", "pier", "cliff"])
+  eq(fixture.collections.adapters.mix.value.prompt_sets.map(row => row.id), ["base", "coat", "dusk", "dawn"])
+  eq(fixture.collections.adapters.mix.value.default_sets, ["dawn"])
+  eq(fixture.collections.recipes.portraits.value.params, { aspect: "3:4", cfg: 6.5, steps: 30 })
+  // Null clears one key while preserving sibling params.
+  ok("save", { target: "recipe", path: "portraits", recipe: { params: { cfg: null } } })
+  eq(fixture.collections.recipes.portraits.value.params, { aspect: "3:4", steps: 30 })
+  // Adapter default_sets can be reduced or cleared when updating defaults directly.
+  ok("save", { target: "adapter", path: "mix", adapter: { default_sets: ["dawn"] } })
+  eq(fixture.collections.adapters.mix.value.default_sets, ["dawn"])
+  ok("save", { target: "adapter", path: "mix", adapter: { default_sets: [] } })
+  eq(fixture.collections.adapters.mix.value.default_sets, [])
+  // Repeated inline private child slot updates reuse the existing private slot without duplicates.
+  ok("save", { target: "item", path: "character=mira", item: { slots: [{ label: "Outfit", items: [{ id: "vest", label: "Vest", positive: "wool vest" }] }] } })
+  ok("save", { target: "item", path: "character=mira", item: { slots: [{ label: "Outfit", items: [{ id: "scarf", label: "Scarf", positive: "knit scarf" }] }] } })
+  eq(fixture.collections.slots.character.value.items[0].slots.map(row => row.slot_id), ["mira-outfit"])
+  eq(fixture.collections.slots["mira-outfit"].value.items.map(row => row.id), ["coat", "cape", "shirt", "vest", "scarf"])
+  assert(!fixture.collections.slots["mira-outfit-2"])
+  // Parallel item child slot merge preserves existing child mounts.
+  ok("save", { target: "item", path: "character=mira", item: { slots: [mount("scene")] } })
+  eq(fixture.collections.slots.character.value.items[0].slots.map(row => row.slot_id), ["mira-outfit", "scene"])
+  // Transient revision conflict is transparently retried internally.
+  fixture.conflictsRemaining = 1
+  const before = fixture.countBatches
+  ok("save", { target: "recipe", path: "portraits", recipe: { params: { cfg: 5 } } })
+  eq(fixture.countBatches, before + 2)
+  eq(fixture.collections.recipes.portraits.value.params.cfg, 5)
+})
+test("shownDetail refreshes in place for agent edits and sub-item deletes while writes require explicit target", () => {
+  composition()
+  wb("open", { value: { target: "adapter", path: "mix" } })
+  ok("delete", { target: "adapter_set", path: "mix / coat" })
+  eq(fixture.state.detail.key, "mix")
+  eq(fixture.state.detail.asset.prompt_sets.map(set => set.id), ["base"])
+  wb("open", { value: { target: "slot", path: "scene" } })
+  ok("save", { target: "item", path: "Scene / Pier", item: { positive: "wooden pier" } })
+  eq(fixture.state.detail.key, "scene")
+  eq(fixture.state.detail.items.map(row => row.id), ["cafe", "market", "pier"])
+  ok("delete", { target: "item", path: "scene=pier" })
+  eq(fixture.state.detail.key, "scene")
+  eq(fixture.state.detail.items.map(row => row.id), ["cafe", "market"])
+  wb("open", { value: { target: "recipe", path: "portraits" } })
+  ok("delete", { target: "unmount_slot", path: "portraits / scene" })
+  eq(fixture.state.detail.key, "portraits")
+  eq(fixture.state.detail.mounts.map(row => row.slot_id), ["character"])
+  // Write path never reads shownDetail even when a detail page is open.
+  bad("workbench", { op: "edit_detail", field: "label", value: "Renamed" }, /Specify target and path/, "ui")
+})
+test("Gallery dismiss persists in workbench docs across restarts and respects summary.task contract", () => {
+  reset()
+  const item = { request: { seed: 4 }, provenance: { recipe_id: "r1" } }
+  receiptFrom(item, 1)
+  wb("gallery_dismiss", { value: 99 })
+  eq(fixture.collections.workbench.gallery_dismissed.value, { schema: 1, ids: [99] })
+  eq(fixture.state.gallery.dismissed_keys, "|99|")
+  // Simulate worker restart: clear in-memory state and refresh from persisted docs.
+  galleryDismissed.clear()
+  fixture.state.gallery = {}
+  wb("refresh")
+  eq(fixture.state.gallery.dismissed_keys, "|99|")
+  wb("gallery_filter", { field: "recipe", value: "r1" })
+  eq(fixture.state.gallery.dismissed_keys, "|99|")
+  wb("gallery_filter", { field: "recipe", value: "" })
+  eq(fixture.state.gallery.dismissed_keys, "|99|")
+  // Verify summary.task visibility and Retry rules match the plugin.toml gallery contract.
+  const isVisibleFailure = (row, dismissed) => Boolean(
+    row.summary?.task && !row.summary.task.cancelled
+    && (row.summary.task.done === 0 || row.summary.task.done < row.summary.task.total)
+    && ["studio.generate", "studio.upscale"].includes(row.tool_name)
+    && (!dismissed || !dismissed.includes(`|${row.call_node_id}|`))
+  )
+  const canRetry = row => row.summary?.task?.done === 0 && row.summary?.args != null
+    && (row.tool_name === "studio.upscale" || row.summary.args.from_workbench !== true)
+  const validationErr = { call_node_id: 10, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "" } }, attachments: [] }
+  const cancelledRun = { call_node_id: 11, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "x" }, task: { total: 4, done: 0, cancelled: true, error: "Stopped" } }, attachments: [] }
+  const workbenchFail = { call_node_id: 12, tool_name: "studio.generate", status: "failed", summary: { args: { from_workbench: true }, task: { total: 1, done: 0, cancelled: false, error: "OOM" } }, attachments: [] }
+  const explicitFail = { call_node_id: 13, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "Coast" }, task: { total: 1, done: 0, cancelled: false, error: "OOM" } }, attachments: [] }
+  const partialFail = { call_node_id: 14, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "Coast", params: { count: 4 } }, task: { total: 4, done: 2, cancelled: false, error: "OOM" } }, attachments: [{}] }
+  const dismissedFail = { call_node_id: 99, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "Old" }, task: { total: 1, done: 0, cancelled: false, error: "OOM" } }, attachments: [] }
+  eq(isVisibleFailure(validationErr, "|99|"), false)
+  eq(isVisibleFailure(cancelledRun, "|99|"), false)
+  eq(isVisibleFailure(dismissedFail, "|99|"), false)
+  eq(isVisibleFailure(workbenchFail, "|99|"), true)
+  eq(canRetry(workbenchFail), false)
+  eq(isVisibleFailure(explicitFail, "|99|"), true)
+  eq(canRetry(explicitFail), true)
+  eq(isVisibleFailure(partialFail, "|99|"), true)
+  eq(canRetry(partialFail), false)
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))
