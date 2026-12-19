@@ -1299,8 +1299,7 @@ int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activ
     if (working_set == 0) {
         return cfg.num_layers;
     }
-    // Reserve 12% of the Metal working set for allocator cache and runtime overhead.
-    const size_t budget = (working_set / 100u) * 88u;
+    const size_t budget = krea2_resident_budget_bytes(working_set);
     return dit_resident_layers(w, cfg, activation_bytes, budget);
 }
 
@@ -1846,6 +1845,42 @@ void unload_timestep_mlp(Weights& w, LoraBypassMap* loras) {
     }
     vf::sync_current_thread_streams();
     mx::clear_cache();
+}
+
+size_t krea2_resident_budget_bytes(size_t working_set) {
+    if (working_set == 0) {
+        return 0;
+    }
+    constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr size_t kWs10 = 10ULL * kGiB;
+    constexpr size_t kWs12 = 12ULL * kGiB;
+    constexpr size_t kWs16 = 16ULL * kGiB;
+    constexpr size_t kWs21 = 21ULL * kGiB;
+
+    // 75% up to 10 GiB (7.80 GiB at 10.67 GiB, 8.40 GiB at 12 GiB, 12.0 GiB at 16 GiB),
+    // then ramp monotonically to 88% by 21 GiB so 32 GB+ hosts stay unchanged.
+    constexpr size_t kBudget10 = (kWs10 / 100u) * 75u;
+    constexpr size_t kBudget12 = (kWs12 / 10u) * 7u;
+    constexpr size_t kBudget16 = (kWs16 / 4u) * 3u;
+    constexpr size_t kBudget21 = (kWs21 / 100u) * 88u;
+
+    if (working_set <= kWs10) {
+        return (working_set / 100u) * 75u;
+    }
+    if (working_set <= kWs12) {
+        return kBudget10 + ((working_set - kWs10) * (kBudget12 - kBudget10)) / (kWs12 - kWs10);
+    }
+    if (working_set <= kWs16) {
+        return kBudget12 + ((working_set - kWs12) * (kBudget16 - kBudget12)) / (kWs16 - kWs12);
+    }
+    if (working_set < kWs21) {
+        const size_t dx = working_set - kWs16;
+        const size_t span = kWs21 - kWs16;
+        const size_t dy = kBudget21 - kBudget16;
+        return kBudget16 + static_cast<size_t>(
+            (static_cast<double>(dx) * static_cast<double>(dy)) / static_cast<double>(span));
+    }
+    return (working_set / 100u) * 88u;
 }
 
 size_t dit_activation_bytes(int seq_rows, const DitConfig& cfg) {

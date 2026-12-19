@@ -178,6 +178,11 @@ struct DitLayerStream {
 // Live activation bytes of one DiT block over seq_rows joint tokens.
 size_t dit_activation_bytes(int seq_rows, const DitConfig& cfg);
 
+// Computes the DiT resident-plus-stream byte budget from the Metal working set,
+// reserving extra OS and allocator headroom on low-memory (<= 16 GiB) working sets
+// and ramping monotonically to 88% on 32 GB+ hosts.
+size_t krea2_resident_budget_bytes(size_t working_set);
+
 // Returns how many leading DiT blocks stay resident so that the weights, two streamed
 // blocks and activation_bytes fit in budget_bytes. Returns num_layers when every block
 // fits. Only block weights that are still unevaluated loads can stream.

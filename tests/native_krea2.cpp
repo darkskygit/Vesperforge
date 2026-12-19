@@ -2193,6 +2193,100 @@ void test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass() {
     std::filesystem::remove_all(dir);
 }
 
+void test_krea2_resident_budget_and_headroom() {
+    constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    check(krea2_resident_budget_bytes(0) == 0, "krea2_resident_budget_zero");
+
+    struct Case {
+        const char* name;
+        size_t working_set;
+        size_t min_budget;
+        size_t max_budget;
+        size_t min_headroom;
+        bool exact_88_pct;
+    };
+    const std::array<Case, 11> cases = {{
+        {"ws_8g", 8ULL * kGiB, 5ULL * kGiB, 7ULL * kGiB, 2ULL * kGiB, false},
+        {"ws_10g", 10ULL * kGiB, 7ULL * kGiB, 8ULL * kGiB, (25ULL * kGiB) / 10ULL, false},
+        {"ws_10_67g_16g_host_low", (32ULL * kGiB) / 3ULL, (77ULL * kGiB) / 10ULL, (80ULL * kGiB) / 10ULL,
+         (28ULL * kGiB) / 10ULL, false},
+        {"ws_12g_16g_host_high", 12ULL * kGiB, (82ULL * kGiB) / 10ULL, (85ULL * kGiB) / 10ULL,
+         (35ULL * kGiB) / 10ULL, false},
+        {"ws_16g_24g_host_low", 16ULL * kGiB, 11ULL * kGiB, 13ULL * kGiB, 4ULL * kGiB, false},
+        {"ws_18g_24g_host_high", 18ULL * kGiB, 13ULL * kGiB, 15ULL * kGiB, 3ULL * kGiB, false},
+        {"ws_21_33g_32g_host_low", (64ULL * kGiB) / 3ULL, 18ULL * kGiB, 19ULL * kGiB, 2ULL * kGiB, true},
+        {"ws_24g_32g_host_high", 24ULL * kGiB, 21ULL * kGiB, 22ULL * kGiB, 2ULL * kGiB, true},
+        {"ws_32g", 32ULL * kGiB, 28ULL * kGiB, 29ULL * kGiB, 3ULL * kGiB, true},
+        {"ws_48g_64g_host", 48ULL * kGiB, 42ULL * kGiB, 43ULL * kGiB, 5ULL * kGiB, true},
+        {"ws_64g", 64ULL * kGiB, 56ULL * kGiB, 57ULL * kGiB, 7ULL * kGiB, true},
+    }};
+
+    size_t prev_budget = 0;
+    for (const auto& tc : cases) {
+        const size_t budget = krea2_resident_budget_bytes(tc.working_set);
+        const size_t base88 = (tc.working_set / 100u) * 88u;
+        const size_t headroom = tc.working_set - budget;
+        const bool ok = budget > prev_budget &&
+                        budget <= base88 &&
+                        budget >= tc.min_budget &&
+                        budget <= tc.max_budget &&
+                        headroom >= tc.min_headroom &&
+                        (tc.exact_88_pct ? budget == base88 : budget < base88);
+        check(ok, (std::string("krea2_resident_budget_") + tc.name).c_str());
+        prev_budget = budget;
+    }
+
+    // Scaled 28-layer check mirroring 16 GB host (10.67-12.0 GiB working set) vs ~11.34 GiB DiT:
+    // low-memory headroom brings 512x512 from 23 layers down to 16-18 and drops further at 2048x2048.
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 28;
+    cfg.hidden_size = 256;
+    cfg.num_heads = 2;
+    cfg.num_kv_heads = 1;
+    cfg.head_dim = 128;
+    cfg.ffn_size = 256;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("vf_krea2_budget_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::create_directories(dir);
+    const auto dit_path = dir / "dit_28l.safetensors";
+    mx::save_safetensors(
+        dit_path.string(),
+        build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 9900));
+
+    DitConfig loaded_cfg = cfg;
+    Weights w = load_krea2_dit_weights(dit_path, loaded_cfg);
+    unload_text_fusion(w);
+    unload_timestep_mlp(w);
+
+    size_t total = 0;
+    for (const auto& [_, value] : w.tensors) {
+        total += value.nbytes();
+    }
+    constexpr double kRealDitBytes = 11.34 * static_cast<double>(kGiB);
+    auto scale_bytes = [&](size_t real_bytes) -> size_t {
+        return static_cast<size_t>(
+            (static_cast<double>(real_bytes) / kRealDitBytes) * static_cast<double>(total));
+    };
+    const size_t act_512 = scale_bytes(300ULL * 1024ULL * 1024ULL);
+    const size_t act_2048 = scale_bytes(4500ULL * 1024ULL * 1024ULL);
+
+    const int old_12g_512 = dit_resident_layers(w, loaded_cfg, act_512, scale_bytes(((12ULL * kGiB) / 100u) * 88u));
+    const int new_10_67g_512 =
+        dit_resident_layers(w, loaded_cfg, act_512, scale_bytes(krea2_resident_budget_bytes((32ULL * kGiB) / 3ULL)));
+    const int new_12g_512 =
+        dit_resident_layers(w, loaded_cfg, act_512, scale_bytes(krea2_resident_budget_bytes(12ULL * kGiB)));
+    const int new_12g_2048 =
+        dit_resident_layers(w, loaded_cfg, act_2048, scale_bytes(krea2_resident_budget_bytes(12ULL * kGiB)));
+
+    check(old_12g_512 >= 22 &&
+              new_10_67g_512 >= 16 && new_10_67g_512 <= 18 &&
+              new_12g_512 >= 16 && new_12g_512 <= 18 &&
+              new_12g_2048 < new_12g_512 && new_12g_2048 <= 16,
+          "krea2_16g_budget_selects_16_to_18_layers_and_drops_for_2048");
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -2213,6 +2307,7 @@ int main() {
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
     test_vf_krea2_run_stepped_parity_and_cancel();
     test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass();
+    test_krea2_resident_budget_and_headroom();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();
