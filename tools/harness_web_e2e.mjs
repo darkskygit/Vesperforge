@@ -1175,6 +1175,58 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     ]);
   })()`);
 
+  async function assertFloatPlate2xBorders() {
+    const plate = await until("settled float plate", async () => {
+      if (replay) await evaluate("globalThis.advanceFixtureClock(64)");
+      return evaluate(`(() => {
+        const panel = document.querySelector(".vf-float-active");
+        if (!panel || Number(getComputedStyle(panel).opacity) < 0.99) return null;
+        return { dpr: devicePixelRatio, vw: innerWidth, vh: innerHeight };
+      })()`);
+    });
+    const switched = plate.dpr < 2;
+    try {
+      if (switched) {
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: plate.vw, height: plate.vh, deviceScaleFactor: 2, mobile: false,
+        });
+        await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+      }
+      const plate2x = await evaluate(`(() => {
+        const panel = document.querySelector(".vf-float-active");
+        const { x, y, width, height } = panel.getBoundingClientRect();
+        return { x, y, width, height, dpr: devicePixelRatio };
+      })()`);
+      assert(plate2x.dpr >= 2, `Expected 2x devicePixelRatio for float plate border check, got ${plate2x.dpr}`);
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      const png = Buffer.from(shot.data, "base64");
+      const d = plate2x.dpr;
+      const x0 = Math.round(plate2x.x * d), y0 = Math.round(plate2x.y * d);
+      const x1 = Math.round((plate2x.x + plate2x.width) * d), y1 = Math.round((plate2x.y + plate2x.height) * d);
+      const mx = Math.floor((x0 + x1) / 2), my = Math.floor((y0 + y1) / 2);
+      const phys = (px, py) => ({ x: px / d, y: py / d });
+      const [
+        top0, top1, bot0, bot1, left0, left1, right0, right1, interior,
+      ] = (await composedPixels(png, [
+        phys(mx, y0), phys(mx, y0 + 1),
+        phys(mx, y1 - 1), phys(mx, y1 - 2),
+        phys(x0, my), phys(x0 + 1, my),
+        phys(x1 - 1, my), phys(x1 - 2, my),
+        phys(mx, y0 + 4),
+      ])).map(([rgb]) => luma(rgb));
+      for (const [edge, b0, b1] of [["top", top0, top1], ["bottom", bot0, bot1], ["left", left0, left1], ["right", right0, right1]]) {
+        assert(Math.abs(b0 - interior) > 3, `2x float plate ${edge} border missing (${b0.toFixed(1)} vs ${interior.toFixed(1)})`);
+        assert(Math.abs(b1 - interior) < 1, `2x float plate ${edge} border thicker than 1px (${b1.toFixed(1)} vs ${interior.toFixed(1)})`);
+      }
+      console.log(`PASS 2x float plate 1px border on all 4 edges (dpr ${d}, fill ${interior.toFixed(1)})`);
+    } finally {
+      if (switched) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+        await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+      }
+    }
+  }
+
   // A panel must cast a visible shadow.
   async function assertPanelShadow() {
     const key = { key: "k", code: "KeyK", windowsVirtualKeyCode: 75,
@@ -1191,6 +1243,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
         return { x: x + width / 2, y: bottom + 8 };
       })()`);
     });
+    await assertFloatPlate2xBorders();
     const sample = async () => {
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
       return luma((await composedPixels(Buffer.from(shot.data, "base64"), [point]))[0][0]);
@@ -1522,6 +1575,7 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
     const eph = document.getElementById("vf-ephemeral-input");
     return Boolean(eph && !eph.classList.contains("vf-anchor-parked"));
   })()`));
+  await assertFloatPlate2xBorders();
   await cdp.send("Input.insertText", { text: "session" });
   await pressKey(cdp, "Escape", 27);
   await until("Cmd+K closed and ephemeral input parked", () => evaluate(`(() => {

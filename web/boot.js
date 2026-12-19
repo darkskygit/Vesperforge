@@ -854,10 +854,10 @@ function syncPlates(frame) {
     Object.assign(plate.style, {
       width: `${w}px`,
       height: `${h}px`,
-      borderRadius: `${spec.radius}px`,
       backgroundColor: spec.fill,
       boxShadow: `var(--vf-shadow-${spec.shadow_tier}) ${spec.shadow_color}`,
     });
+    plate.style.setProperty("--vf-plate-radius", `${spec.radius}px`);
     plate.style.setProperty("--vf-border-top", spec.border_top);
     plate.style.setProperty("--vf-border-bottom", spec.border_bottom);
     plate.style.setProperty("--vf-plate-opacity", spec.opacity);

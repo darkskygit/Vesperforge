@@ -76,9 +76,11 @@
       --vf-shadow-menu: 0 2px 8px;
       --vf-shadow-panel: 0 6px 20px;
       --vf-plate-opacity: 0;
+      --vf-plate-radius: 0px;
       --vf-plate-translation: translate3d(-9999px, 0, 0);
       --vf-border-top: transparent;
       --vf-border-bottom: transparent;
+      border-radius: var(--vf-plate-radius);
       left: 0;
       top: 0;
       visibility: hidden;
@@ -103,7 +105,19 @@
       mask-composite: exclude;
     }
     @media (min-resolution: 2dppx) {
-      .vf-float-plate::before { --vf-border-width: 0.5px; padding: 0.5px; }
+      .vf-float-plate::before {
+        box-sizing: border-box;
+        inset: auto;
+        left: 0;
+        top: 0;
+        width: 200%;
+        height: 200%;
+        border-radius: calc(var(--vf-plate-radius) * 2);
+        --vf-border-width: 1px;
+        padding: 1px;
+        transform: scale(0.5);
+        transform-origin: 0 0;
+      }
     }
     #vf-layer-overlay {
       z-index: 7;
