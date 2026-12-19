@@ -236,7 +236,8 @@ void test_poisoned_padding() {
             require(std::isnan(float(seeded.data<mx::float16_t>()[0])), "poison fixture must be NaN");
             poisoned_buffer = reinterpret_cast<uintptr_t>(seeded.data<mx::float16_t>());
         }
-        const auto readout = gpu::rotate(tr, x, padded, true);
+        const bool use_nax = mx::metal::is_nax_available() && gpu::nax_prefill_supported(tr);
+        const auto readout = gpu::rotate(tr, x, padded, !use_nax);
         mx::eval(readout);
         require(reinterpret_cast<uintptr_t>(readout[0].data<mx::float16_t>()) == poisoned_buffer,
                 "rotation must reuse the poisoned activation buffer");
@@ -459,6 +460,10 @@ void test_nax_prefill(std::span<const TrellisCode> codes) {
     constexpr int check_rows[] = {0, 4, 15, 30, 31, 32, 62, 63, 64, 127, 255};
     constexpr int max_rows = 256;
     double worst_rel_l2 = 0.0;
+    double min_bf16_match = 1.0;
+    int worst_bf16_ulp = 0;
+    size_t total_bf16_match = 0;
+    size_t total_bf16_elems = 0;
     for (const auto shape : shapes) {
         const auto [n, k, rot] = shape;
         for (const auto code : codes) {
@@ -476,12 +481,13 @@ void test_nax_prefill(std::span<const TrellisCode> codes) {
             std::vector<float> fx(k);
             for (int row : check_rows) {
                 for (int c = 0; c < k; ++c) fx[c] = float(bx[size_t(row) * k + c]);
-                refs.emplace_back(row, split_reference(tr, bytes, fx, true));
+                refs.emplace_back(row, split_reference(tr, bytes, fx, false));
             }
 
             const auto label = "NAX prefill code=" + std::to_string(static_cast<int>(code)) +
                                " N=" + std::to_string(n) + " K=" + std::to_string(k);
             double shape_max = 0.0;
+            double shape_min_match = 1.0;
             for (int rows : widths) {
                 const auto xw = mx::slice(x, {0, 0}, {rows, k});
                 const auto out = gpu::dense_prefill(tr, xw, true);
@@ -499,14 +505,38 @@ void test_nax_prefill(std::span<const TrellisCode> codes) {
                     ref_mat.insert(ref_mat.end(), expected.begin(), expected.end());
                 }
                 const double err = rel_l2(got_mat, ref_mat);
-                require(err <= 5e-4, label + " M=" + std::to_string(rows) + " rel_L2=" + std::to_string(err));
+                require(err <= 2.5e-4, label + " M=" + std::to_string(rows) + " rel_L2 vs decode=" + std::to_string(err));
+                size_t matched = 0;
+                for (size_t i = 0; i < got_mat.size(); ++i) {
+                    const uint16_t a = std::bit_cast<uint16_t>(got_mat[i]);
+                    const uint16_t b = std::bit_cast<uint16_t>(ref_mat[i]);
+                    if (a == b) {
+                        ++matched;
+                    } else {
+                        const int oa = (a & 0x8000u) ? -int(a & 0x7fffu) : int(a);
+                        const int ob = (b & 0x8000u) ? -int(b & 0x7fffu) : int(b);
+                        worst_bf16_ulp = std::max(worst_bf16_ulp, std::abs(oa - ob));
+                    }
+                }
+                const double match_rate = double(matched) / double(got_mat.size());
+                total_bf16_match += matched;
+                total_bf16_elems += got_mat.size();
                 shape_max = std::max(shape_max, err);
+                shape_min_match = std::min(shape_min_match, match_rate);
                 worst_rel_l2 = std::max(worst_rel_l2, err);
+                min_bf16_match = std::min(min_bf16_match, match_rate);
             }
-            std::cout << label << " M=5..256 max rel_L2=" << shape_max << '\n';
+            std::cout << label << " M=5..256 max rel_L2 vs decode=" << shape_max
+                      << " min BF16 bit-match=" << (shape_min_match * 100.0) << "%\n";
         }
     }
-    std::cout << "NAX prefill 7 codes x 4 shapes x 10 widths passed (worst rel_L2=" << worst_rel_l2 << ")\n";
+    const double overall_bf16_match = double(total_bf16_match) / double(total_bf16_elems);
+    require(overall_bf16_match >= 0.998,
+            "NAX prefill overall BF16 bit-match=" + std::to_string(overall_bf16_match * 100.0) + "%");
+    std::cout << "NAX prefill 7 codes x 4 shapes x 10 widths passed (worst rel_L2 vs decode=" << worst_rel_l2
+              << ", max BF16 ULP=" << worst_bf16_ulp
+              << ", BF16 bit-match min=" << (min_bf16_match * 100.0) << "% overall="
+              << (overall_bf16_match * 100.0) << "%)\n";
 }
 
 void test_nax_rows(std::span<const TrellisCode> codes) {

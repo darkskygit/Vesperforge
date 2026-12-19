@@ -535,6 +535,9 @@ void check_prefill_nax() {
     std::mt19937 rng(2402);
     double worst_l2_decode = 0.0;
     double worst_l2_simd = 0.0;
+    double min_bf16_match = 1.0;
+    size_t total_bf16_match = 0;
+    size_t total_bf16_elems = 0;
     for (int ci = 0; ci < 7; ++ci) {
         const TrellisCode gu_code = all_codes[ci];
         const TrellisCode dn_code = all_codes[(ci + 2) % 7];
@@ -563,15 +566,23 @@ void check_prefill_nax() {
                 const auto ref_out = gpu::trellis_moe_decode(bank, x, ix, rw, limit);
                 mx::eval({got, simd_out, ref_out});
                 require(gpu::nax_launches - before == 2u, "prefill_nax must launch twice");
+                const auto* got_ptr = got.data<Bf>();
+                const auto* ref_ptr = ref_out.data<Bf>();
+                size_t matched = 0;
                 for (size_t i = 0; i < got.size(); ++i) {
-                    require(std::isfinite(float(got.data<Bf>()[i])),
+                    require(std::isfinite(float(got_ptr[i])),
                             "non-finite prefill_nax output");
+                    if (std::bit_cast<uint16_t>(got_ptr[i]) == std::bit_cast<uint16_t>(ref_ptr[i])) ++matched;
                 }
+                const double match_rate = double(matched) / double(got.size());
+                total_bf16_match += matched;
+                total_bf16_elems += got.size();
+                min_bf16_match = std::min(min_bf16_match, match_rate);
                 const double err_simd = rel_l2(got, simd_out);
                 const double err_decode = rel_l2(got, ref_out);
                 worst_l2_simd = std::max(worst_l2_simd, err_simd);
                 worst_l2_decode = std::max(worst_l2_decode, err_decode);
-                require(err_simd <= 1e-3 && err_decode < 0.01,
+                require(err_decode <= 5e-4 && err_simd < 0.01,
                         "prefill_nax rel_L2 simd=" + std::to_string(err_simd) +
                         " decode=" + std::to_string(err_decode) + " code=" +
                         std::to_string(static_cast<int>(gu_code)) + "/" +
@@ -602,8 +613,13 @@ void check_prefill_nax() {
             }
         }
     }
-    std::cout << "PASS prefill_nax all 7 codes, shared_gu_isign={0,1}, M={5,16,33,64,128,256}, uniform/skewed, worst rel_L2 vs SIMD="
-              << worst_l2_simd << ", vs decode=" << worst_l2_decode << '\n';
+    const double overall_bf16_match = double(total_bf16_match) / double(total_bf16_elems);
+    require(overall_bf16_match >= 0.995,
+            "prefill_nax overall BF16 bit-match=" + std::to_string(overall_bf16_match * 100.0) + "%");
+    std::cout << "PASS prefill_nax all 7 codes, shared_gu_isign={0,1}, M={5,16,33,64,128,256}, uniform/skewed, worst rel_L2 vs decode="
+              << worst_l2_decode << ", vs SIMD=" << worst_l2_simd
+              << ", BF16 bit-match min=" << (min_bf16_match * 100.0) << "% overall="
+              << (overall_bf16_match * 100.0) << "%\n";
 }
 
 } // namespace

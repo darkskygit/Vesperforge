@@ -34,22 +34,24 @@ struct Routes {
 };
 
 inline std::vector<Array> rotate(const TrellisLinearEntry& tr, const Array& x,
-                                 const Routes& routes, bool dn, bool prefill,
-                                 int sign_stride, float limit, bool pad = true) {
+                                 const Routes& routes, bool dn, bool ordered_x,
+                                 int sign_stride, float limit, bool pad = true,
+                                 bool decode_convention = false) {
     static const auto kernel = vf::metal_kernel(
         "trellis_moe_rotate", {"x", "signs", "rows", "norm", "experts", "order", "limit"},
         {"xh", "xsum"}, trellis::rotate_source,
         std::string(moe_header) + trellis::signs_header + activation_header);
     const int rows = routes.experts.shape(0);
+    const bool prefill_sum = ordered_x && !decode_convention;
     // Keep a zero row even when every route fits in a full matrix tile.
-    const int padded = (prefill && pad) ? (rows / trellis::prefill_rows + 1) * trellis::prefill_rows : rows;
+    const int padded = (ordered_x && pad) ? (rows / trellis::prefill_rows + 1) * trellis::prefill_rows : rows;
     return kernel(
         {x, tr.isign, Array(rows), Array(static_cast<float>(1 / std::sqrt(double(tr.rot_in)))),
          routes.experts, routes.order, Array(limit)},
         {{padded, tr.k}, {padded, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
         {trellis::threads * (tr.k / tr.rot_in), padded, 1}, {trellis::threads, 1, 1},
-        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"PREFILL", prefill}, {"DN", dn},
-         {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
+        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"ORDERED_X", ordered_x},
+         {"PREFILL_SUM", prefill_sum}, {"DN", dn}, {"TOPK", routes.topk}, {"SIGN_STRIDE", sign_stride}},
         std::nullopt, false, mx::Device::gpu);
 }
 
@@ -62,7 +64,7 @@ inline std::vector<Array> rotate_shared_prefill(const TrellisLinearEntry& tr, co
         {x, tr.isign, Array(rows), Array(static_cast<float>(1 / std::sqrt(double(tr.rot_in))))},
         {{rows, tr.k}, {rows, tr.k / trellis::rotation_group(tr.rot_in)}}, {mx::float16, mx::float32},
         {trellis::threads * (tr.k / tr.rot_in), rows, 1}, {trellis::threads, 1, 1},
-        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"PREFILL", true}},
+        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"PREFILL_SUM", false}},
         std::nullopt, false, mx::Device::gpu);
 }
 
@@ -582,7 +584,7 @@ inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<A
     constexpr int bn = 128;
     const int n_tiles = tr.n / bn;
     const auto spec = trellis::parameters(tr.code);
-    const float rs_scale = trellis::rscale_normalizer(tr.rot_in, true);
+    const float rs_scale = trellis::rscale_normalizer(tr.rot_in, false);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
     auto out = kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign,
@@ -628,11 +630,11 @@ inline Array trellis_moe_prefill(const TrellisExpertBank& bank, const Array& x,
     const auto xh = shared_x
         ? rotate_shared_prefill(bank.gu, x_in)
         : rotate(bank.gu, x_in, routes, false, true,
-                 bank.shared_gu_isign ? 0 : bank.hidden / 32, limit, !use_nax_gu);
+                 bank.shared_gu_isign ? 0 : bank.hidden / 32, limit, !use_nax_gu, use_nax_gu);
     const auto gu = use_nax_gu
         ? prefill_tiles_nax(bank.gu, xh, routes, *nax_tiles, shared_x, false)
         : prefill_tiles(bank.gu, xh, routes, *legacy_tiles, false, nax);
-    const auto activated = rotate(bank.dn, gu, routes, true, true, bank.inter / 32, limit, !use_nax_dn);
+    const auto activated = rotate(bank.dn, gu, routes, true, true, bank.inter / 32, limit, !use_nax_dn, use_nax_dn);
     return use_nax_dn
         ? prefill_tiles_nax(bank.dn, activated, routes, *nax_tiles, false, true)
         : prefill_tiles(bank.dn, activated, routes, *legacy_tiles, true, nax);

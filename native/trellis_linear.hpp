@@ -79,7 +79,7 @@ inline constexpr auto rotate_source = R"metal(
     }
 
     #ifdef VF_TRELLIS_MOE
-    const int source = DN ? m : (PREFILL ? int(order[m]) : m) / TOPK;
+    const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
     const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
     const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
     auto read = [&](int i) {
@@ -93,7 +93,7 @@ inline constexpr auto rotate_source = R"metal(
     #endif
     threadgroup float values[ROT];
     for (int i = tid; i < ROT; i += 128) values[i] = with_sign(read(i), mask, first + i);
-    if constexpr (!PREFILL) {
+    if constexpr (!PREFILL_SUM) {
         // Summing a split of the FWHT before rounding keeps only the first
         // column of its inner transform. Apply the remaining butterflies to it.
         if (tid < GROUPS) {
@@ -121,7 +121,7 @@ inline constexpr auto rotate_source = R"metal(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if constexpr (PREFILL) {
+    if constexpr (PREFILL_SUM) {
         const int lane = int(thread_index_in_simdgroup);
         for (int g = int(simdgroup_index_in_threadgroup); g < GROUPS; g += 4) {
             float sum = 0.0f;
@@ -439,14 +439,14 @@ inline CodeParameters parameters(TrellisCode code) {
 }
 
 inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x,
-                                 int padded_rows, bool prefill) {
+                                 int padded_rows, bool prefill_sum) {
     static const auto kernel = vf::metal_kernel(
         "trellis_rotate", {"x", "signs", "rows", "norm"}, {"xh", "xsum"}, rotate_source, signs_header);
     return kernel(
         {x, tr.signs_concat, array(x.shape(0)), array(static_cast<float>(1 / std::sqrt(double(tr.rot_in))))},
         {{padded_rows, tr.k}, {padded_rows, tr.k / rotation_group(tr.rot_in)}},
         {mx::float16, mx::float32}, {threads * (tr.k / tr.rot_in), padded_rows, 1}, {threads, 1, 1},
-        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"PREFILL", prefill}},
+        {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}, {"PREFILL_SUM", prefill_sum}},
         std::nullopt, false, mx::Device::gpu);
 }
 
@@ -971,10 +971,10 @@ inline void trellis_prefill_fwht128_row(const threadgroup float* smem_row, float
     const int rb = 4 * int(lane);
     const int col_n = col + rb;
     const float4 v = *(const threadgroup float4*)(smem_row + rb);
-    zz[0] = (v.x - offset) * (float(rs[col_n]) * rs_scale);
-    zz[1] = (v.y - offset) * (float(rs[col_n + 1]) * rs_scale);
-    zz[2] = (v.z - offset) * (float(rs[col_n + 2]) * rs_scale);
-    zz[3] = (v.w - offset) * (float(rs[col_n + 3]) * rs_scale);
+    zz[0] = (v.x * 64.0f - offset) * (float(rs[col_n]) * rs_scale);
+    zz[1] = (v.y * 64.0f - offset) * (float(rs[col_n + 1]) * rs_scale);
+    zz[2] = (v.z * 64.0f - offset) * (float(rs[col_n + 2]) * rs_scale);
+    zz[3] = (v.w * 64.0f - offset) * (float(rs[col_n + 3]) * rs_scale);
     fwht128_simd(zz, lane);
     const uint sbo = (osign[col_n >> 5] >> (col_n & 31)) & 15u;
     #pragma unroll
@@ -1128,7 +1128,7 @@ inline array dense_prefill_nax(const TrellisLinearEntry& tr, const std::vector<a
     const int m_tiles = (rows + bm - 1) / bm;
     const int n_tiles = tr.n / bn;
     const auto spec = parameters(tr.code);
-    const float rs_scale = rscale_normalizer(tr.rot_in, true);
+    const float rs_scale = rscale_normalizer(tr.rot_in, false);
     return kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
         {{rows, tr.n}}, {mx::bfloat16}, {nax_threads * n_tiles, m_tiles, 1}, {nax_threads, 1, 1},
@@ -1169,10 +1169,11 @@ inline array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<array
 
 inline array dense_prefill(const TrellisLinearEntry& tr, const array& x, bool nax) {
     const int rows = x.shape(0);
-    const int padded = (nax && nax_prefill_supported(tr))
+    const bool use_nax = nax && nax_prefill_supported(tr);
+    const int padded = use_nax
         ? rows
         : (rows + prefill_rows - 1) / prefill_rows * prefill_rows;
-    return prefill_tiles(tr, rotate(tr, x, padded, true), rows, nax);
+    return prefill_tiles(tr, rotate(tr, x, padded, !use_nax), rows, nax);
 }
 
 inline bool nax_rows_supported(const TrellisLinearEntry& tr) {
