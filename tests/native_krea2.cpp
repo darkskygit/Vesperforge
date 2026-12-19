@@ -2287,6 +2287,88 @@ void test_krea2_resident_budget_and_headroom() {
     std::filesystem::remove_all(dir);
 }
 
+void test_krea2_real_mxfp4_safetensors_e2e_and_lora_bypass() {
+    DitConfig cfg = make_synth_dit_cfg();
+    cfg.num_layers = 2;
+    auto dense_map = build_krea2_single_file(cfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, false, 9800);
+    auto mxfp4_map = dense_map;
+    std::set<std::string> f8_keys;
+
+    // Quantize block 0 and block 1 projections to MXFP4 (G=32, U8 packed + U8 E8M0 weight_scale).
+    const std::vector<std::string> targets = {
+        "blocks.0.attn.wq", "blocks.0.attn.wk", "blocks.0.attn.wv", "blocks.0.attn.wo",
+        "blocks.0.mlp.gate", "blocks.0.mlp.up", "blocks.0.mlp.down",
+        "blocks.1.attn.wq", "blocks.1.mlp.gate", "blocks.1.mlp.down",
+    };
+    for (const auto& t : targets) {
+        const std::string full_prefix = "model.diffusion_model." + t;
+        const std::string wkey = full_prefix + ".weight";
+        const Array w_bf16 = dense_map.at(wkey);
+        const int n = w_bf16.shape(0);
+        const int k = w_bf16.shape(1);
+        const auto q = vf::image_proj::quantize_mxfp4_block32(w_bf16);
+        mxfp4_map.insert_or_assign(wkey, q.x_q);
+        mxfp4_map.insert_or_assign(full_prefix + ".weight_scale", q.x_scale);
+        const Array w_f32 = vf::image_proj::decode_fp4_e2m1fn_array(q.x_q);
+        const Array s_f32 = vf::image_proj::decode_e8m0_array(q.x_scale);
+        const Array w_deq = mx::reshape(mx::reshape(w_f32, {n, k / 32, 32}) * mx::expand_dims(s_f32, -1), {n, k});
+        dense_map.insert_or_assign(wkey, mx::astype(w_deq, mx::bfloat16));
+    }
+
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_mxfp4_e2e_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto mxfp4_path = dir / "krea2_turbo_mxfp4.safetensors";
+    write_safetensors_with_f8_e4m3(mxfp4_path, mxfp4_map, f8_keys);
+
+    DitConfig loaded_cfg{};
+    Weights w_mxfp4 = load_krea2_dit_weights(mxfp4_path, loaded_cfg);
+    Weights w_dense;
+    DitConfig dense_cfg{};
+    normalize_krea2_tensors(dense_map, w_dense, &dense_cfg);
+
+    check(loaded_cfg.hidden_size == dense_cfg.hidden_size &&
+              vf::image_proj::classify_layer(w_mxfp4, "blocks.0.attn.wq") == vf::image_proj::StorageKind::Mxfp4 &&
+              vf::image_proj::classify_layer(w_mxfp4, "blocks.1.attn.wq") == vf::image_proj::StorageKind::Mxfp4,
+          "krea2_mxfp4_safetensors_loads_and_infers_logical_hidden_size");
+
+    uint32_t seed = 9900;
+    const Array txt = synth_typed({5, loaded_cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, loaded_cfg);
+
+    const Array out_mxfp4 = dit_forward_step(w_mxfp4, lat, txt, rope, 0.5f, loaded_cfg);
+    const Array out_dense = dit_forward_step(w_dense, lat, txt, rope, 0.5f, dense_cfg);
+    const float diff = max_abs_diff_f32(out_mxfp4, out_dense);
+    const float ref_mag = mx::max(mx::abs(mx::astype(out_dense, mx::float32))).item<float>();
+    check(diff <= std::max(0.125f, 2.0e-2f * ref_mag), "krea2_mxfp4_dit_forward_matches_dequantized_dense");
+
+    // LoRA targeting an MXFP4 layer must validate against logical K and route through LoraBypassMap.
+    const Array wq_before = mx::copy(w_mxfp4.get("blocks.0.attn.wq.weight"));
+    mx::eval(wq_before);
+    std::unordered_map<std::string, Array> lora_map;
+    lora_map.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight",
+                     synth_typed({4, loaded_cfg.hidden_size}, seed, mx::bfloat16, 0.15f));
+    lora_map.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight",
+                     synth_typed({loaded_cfg.hidden_size, 4}, seed, mx::bfloat16, 0.15f));
+    LoraBypassMap fp4_bypasses;
+    apply_lora_tensors(w_mxfp4, lora_map, 1.0f, &fp4_bypasses);
+    apply_lora_tensors(w_dense, lora_map, 1.0f, nullptr);
+
+    const bool wq_unchanged = mx::array_equal(wq_before, w_mxfp4.get("blocks.0.attn.wq.weight")).item<bool>();
+    const Array out_mxfp4_lora = dit_forward_step(w_mxfp4, lat, txt, rope, 0.5f, loaded_cfg, &fp4_bypasses);
+    const Array out_dense_lora = dit_forward_step(w_dense, lat, txt, rope, 0.5f, dense_cfg);
+    const float lora_diff = max_abs_diff_f32(out_mxfp4_lora, out_dense_lora);
+    const float lora_ref_mag = mx::max(mx::abs(mx::astype(out_dense_lora, mx::float32))).item<float>();
+    const float lora_effect = max_abs_diff_f32(out_mxfp4_lora, out_mxfp4);
+    check(wq_unchanged && fp4_bypasses.contains("blocks.0.attn.wq") &&
+              lora_effect > 0.5f && lora_diff <= std::max(0.125f, 2.0e-2f * lora_ref_mag),
+          "krea2_mxfp4_lora_routes_through_bypass_without_mutating_packed_u8_weight");
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -2308,6 +2390,7 @@ int main() {
     test_vf_krea2_run_stepped_parity_and_cancel();
     test_krea2_real_f8_e4m3_safetensors_e2e_and_lora_bypass();
     test_krea2_resident_budget_and_headroom();
+    test_krea2_real_mxfp4_safetensors_e2e_and_lora_bypass();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

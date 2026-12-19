@@ -821,6 +821,174 @@ int main() {
         }
     }
 
+    // M6: Production Metal 4.1 MXFP4 (G=32) W4A4 kernel guards, 0x7F-poisoned 128B aligned &
+    // +3B unaligned views, and FP64 reference parity (or clean non-Apple11 rejection).
+    {
+        auto throws_invalid = [](auto&& fn) {
+            try {
+                (void)fn();
+                return false;
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+        };
+        Array a_ok = mx::zeros({64, 128}, mx::uint8);
+        Array b_ok = mx::zeros({64, 128}, mx::uint8);
+        Array xs_ok = mx::full({64, 8}, uint8_t(127), mx::uint8);
+        Array ws_ok = mx::full({64, 8}, uint8_t(127), mx::uint8);
+        Array a_bad_k = mx::zeros({64, 64}, mx::uint8); // K=128 not divisible by 256
+        Array b_bad_k = mx::zeros({64, 64}, mx::uint8);
+        Array xs_bad_k = mx::full({64, 4}, uint8_t(127), mx::uint8);
+        Array ws_bad_k = mx::full({64, 4}, uint8_t(127), mx::uint8);
+        Array a_small = mx::zeros({63, 128}, mx::uint8);
+        Array xs_small = mx::full({63, 8}, uint8_t(127), mx::uint8);
+        Array xs_f32 = mx::ones({64, 8}, mx::float32);
+
+        check(throws_invalid([&] {
+                  return vf::metal41::matmul_mxfp4_block32(
+                      a_bad_k, xs_bad_k, b_bad_k, ws_bad_k, std::nullopt, mx::float32);
+              }) &&
+                  throws_invalid([&] {
+                      return vf::metal41::matmul_mxfp4_block32(
+                          a_small, xs_small, b_ok, ws_ok, std::nullopt, mx::float32);
+                  }) &&
+                  throws_invalid([&] {
+                      return vf::metal41::matmul_mxfp4_block32(
+                          a_ok, xs_f32, b_ok, ws_ok, std::nullopt, mx::float32);
+                  }),
+              "M6 matmul_mxfp4_block32 rejects unaligned K, M<64, and non-uint8 scale");
+
+        // Verify 0 KB TG-SRAM contract in generated Metal 4.1 MXFP4 source and E8M0 edge decodes.
+        {
+            const vf::metal41::Mxfp4Block32Config src_cfg{64, 64, 32, 1, true, mx::bfloat16};
+            const std::string src = vf::metal41::mxfp4_block32_kernel_source(src_cfg);
+            const bool zero_tg = (src.find("threadgroup ") == std::string::npos);
+            const bool e8m0_edges =
+                (vf::metal41::decode_e8m0(0x00u) == std::ldexp(1.0f, -127)) &&
+                (vf::metal41::decode_e8m0(0x01u) == std::ldexp(1.0f, -126)) &&
+                (vf::metal41::decode_e8m0(0xFEu) == std::ldexp(1.0f, 127)) &&
+                std::isnan(vf::metal41::decode_e8m0(0xFFu));
+            check(zero_tg && e8m0_edges,
+                  "M6 mxfp4_block32_kernel_source uses 0 KB TG-SRAM and E8M0 edges 0x00/0x01/0xFE/0xFF");
+        }
+
+        if (a11_avail) {
+            // Verify E8M0 0x00, 0x01, 0xFE finite handling and 0xFF NaN propagation on Apple11.
+            {
+                Array a_e = mx::full({64, 128}, uint8_t(0x22u), mx::uint8);
+                Array b_e = mx::full({64, 128}, uint8_t(0x22u), mx::uint8);
+                std::vector<uint8_t> xs_e(size_t(64) * 8, 127u);
+                std::vector<uint8_t> ws_e(size_t(64) * 8, 127u);
+                // Row 0 uses 0x00 (2^-127) with col 0 using 0xFE (2^127) -> product scale 1.0.
+                for (int kb = 0; kb < 8; ++kb) {
+                    xs_e[size_t(0) * 8 + kb] = 0x00u;
+                    xs_e[size_t(1) * 8 + kb] = 0x01u;
+                    ws_e[size_t(0) * 8 + kb] = 0xFEu;
+                }
+                // Row 2 has one 0xFF NaN scale block.
+                xs_e[size_t(2) * 8 + 3] = 0xFFu;
+                Array xs_ea(xs_e.data(), {64, 8}, mx::uint8);
+                Array ws_ea(ws_e.data(), {64, 8}, mx::uint8);
+                Array out_e = vf::metal41::matmul_mxfp4_block32(a_e, xs_ea, b_e, ws_ea, std::nullopt, mx::float32);
+                mx::eval(out_e);
+                const float* ep = out_e.data<float>();
+                const bool r0_ok = std::isfinite(ep[0]) && std::fabs(ep[0] - 256.0f) <= 1e-3f;
+                const bool r1_ok = std::isfinite(ep[64]) && std::fabs(ep[64] - 512.0f) <= 1e-3f;
+                const bool r2_nan = std::isnan(ep[2 * 64]) && std::isnan(ep[2 * 64 + 63]);
+                const bool r3_ok = std::isfinite(ep[3 * 64 + 1]);
+                check(r0_ok && r1_ok && r2_nan && r3_ok,
+                      "M6 Apple11 matmul_mxfp4_block32 handles E8M0 0x00/0x01/0xFE and propagates 0xFF NaN");
+            }
+            constexpr int fm = 67, fn = 71, fk = 256, fk_bytes = fk / 2, fkb = fk / 32;
+            std::mt19937 rng(0x5A170404u);
+            std::vector<uint8_t> ah(size_t(fm) * fk_bytes);
+            std::vector<uint8_t> bh(size_t(fn) * fk_bytes);
+            std::vector<uint8_t> xsh(size_t(fm) * fkb);
+            std::vector<uint8_t> wsh(size_t(fn) * fkb);
+            std::vector<float> biash(fn);
+            for (auto& v : ah) v = static_cast<uint8_t>(rng() & 0xFFu);
+            for (auto& v : bh) v = static_cast<uint8_t>(rng() & 0xFFu);
+            for (auto& v : xsh) v = static_cast<uint8_t>(124u + (rng() % 7u));
+            for (auto& v : wsh) v = static_cast<uint8_t>(124u + (rng() % 7u));
+            for (int c = 0; c < fn; ++c) biash[c] = -0.5f + 0.015f * float(c % 59);
+
+            std::vector<float> ref(size_t(fm) * fn, 0.0f);
+            for (int r = 0; r < fm; ++r) {
+                for (int c = 0; c < fn; ++c) {
+                    double acc = 0.0;
+                    for (int kb = 0; kb < fkb; ++kb) {
+                        double blk = 0.0;
+                        for (int j = 0; j < 16; ++j) {
+                            const uint8_t ab = ah[size_t(r) * fk_bytes + kb * 16 + j];
+                            const uint8_t bb = bh[size_t(c) * fk_bytes + kb * 16 + j];
+                            blk += double(vf::metal41::decode_fp4_e2m1fn(ab & 0x0Fu)) *
+                                   double(vf::metal41::decode_fp4_e2m1fn(bb & 0x0Fu));
+                            blk += double(vf::metal41::decode_fp4_e2m1fn((ab >> 4) & 0x0Fu)) *
+                                   double(vf::metal41::decode_fp4_e2m1fn((bb >> 4) & 0x0Fu));
+                        }
+                        acc += blk * double(vf::metal41::decode_e8m0(xsh[size_t(r) * fkb + kb])) *
+                               double(vf::metal41::decode_e8m0(wsh[size_t(c) * fkb + kb]));
+                    }
+                    ref[size_t(r) * fn + c] = float(acc + double(biash[c]));
+                }
+            }
+
+            const Array xs_arr(xsh.data(), {fm, fkb}, mx::uint8);
+            const Array ws_arr(wsh.data(), {fn, fkb}, mx::uint8);
+            const Array bias_arr(biash.data(), {fn}, mx::float32);
+            mx::eval(xs_arr, ws_arr, bias_arr);
+
+            for (const int byte_off : {128, 3}) {
+                {
+                    Array pf = mx::full({fm, fn}, std::numeric_limits<float>::quiet_NaN(), mx::float32);
+                    Array pu = mx::full({fm, fk_bytes}, uint8_t(0x7F), mx::uint8);
+                    mx::eval(pf, pu);
+                    mx::synchronize();
+                }
+                std::vector<uint8_t> a_big(size_t(byte_off) + ah.size() + 256, 0x7Fu);
+                std::vector<uint8_t> b_big(size_t(byte_off) + bh.size() + 256, 0x7Fu);
+                std::memcpy(a_big.data() + byte_off, ah.data(), ah.size());
+                std::memcpy(b_big.data() + byte_off, bh.data(), bh.size());
+                Array a_buf(a_big.data(), {int(a_big.size())}, mx::uint8);
+                Array b_buf(b_big.data(), {int(b_big.size())}, mx::uint8);
+                mx::eval(a_buf, b_buf);
+                Array a_view = mx::reshape(mx::slice(a_buf, {byte_off}, {byte_off + int(ah.size())}), {fm, fk_bytes});
+                Array b_view = mx::reshape(mx::slice(b_buf, {byte_off}, {byte_off + int(bh.size())}), {fn, fk_bytes});
+
+                const Array out1 = vf::metal41::matmul_mxfp4_block32(
+                    a_view, xs_arr, b_view, ws_arr, bias_arr, mx::float32);
+                const Array out2 = vf::metal41::matmul_mxfp4_block32(
+                    a_view, xs_arr, b_view, ws_arr, bias_arr, mx::float32);
+                mx::eval(out1, out2);
+
+                bool tight = true;
+                const float* gp = out1.data<float>();
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    if (!std::isfinite(gp[i])) {
+                        tight = false;
+                        break;
+                    }
+                    const double tol = std::max(1e-5 * std::fabs(double(ref[i])), 1e-4);
+                    if (std::fabs(double(gp[i]) - double(ref[i])) > tol) {
+                        tight = false;
+                        break;
+                    }
+                }
+                const std::string tag = byte_off == 128 ? "aligned128" : "unaligned3";
+                check(bit_equal(out1, out2) && tight,
+                      "M6 Apple11 matmul_mxfp4_block32 0x7F-poisoned " + tag + " 0-ULP deterministic and tight");
+            }
+        } else {
+            bool threw = false;
+            try {
+                (void)vf::metal41::matmul_mxfp4_block32(a_ok, xs_ok, b_ok, ws_ok, std::nullopt, mx::bfloat16);
+            } catch (const std::runtime_error& e) {
+                threw = std::string_view(e.what()).find("Apple11") != std::string_view::npos;
+            }
+            check(threw, "M6 non-Apple11 rejects metal41 MXFP4 kernel cleanly");
+        }
+    }
+
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

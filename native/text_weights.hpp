@@ -309,6 +309,12 @@ struct Weights {
     // Cached FP8 StorageKind per prefix, keyed to the normalized scale array id so
     // prepare_fp8_weights keeps classify_layer idempotent while failing closed on tamper.
     std::unordered_map<std::string, std::pair<uintptr_t, int>> validated_fp8_scales;
+    // Prefixes whose MXFP4 .comfy_quant metadata was validated by prepare_fp4_weights,
+    // keyed to the validated .comfy_quant array id.
+    std::unordered_map<std::string, uintptr_t> validated_fp4_prefixes;
+    // Cached MXFP4 scale validation per prefix, keyed to the validated weight_scale
+    // array id so hot paths avoid synchronous mx::eval while failing closed on tamper.
+    std::unordered_map<std::string, uintptr_t> validated_fp4_scales;
     // Keep the once flags with the weight set when loading moves it into the model. One validates
     // groups of 64 and 128, the other groups of 32, so a plan never validates the other's tensors.
     std::unique_ptr<std::once_flag> nax_verify_once = std::make_unique<std::once_flag>();

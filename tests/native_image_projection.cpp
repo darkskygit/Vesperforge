@@ -1584,6 +1584,265 @@ void test_fp8_quantize_decode_and_projection_nan_poison() {
     }
 }
 
+void test_fp4_mxfp4_parity_and_validation() {
+    uint32_t seed = 8200;
+
+    // 1. quantize_mxfp4_block32 GPU vs CPU exact parity (including all-zero block,
+    // tiny normal block amax = 2^-124 for GPU FTZ immunity, and all 7 +/- RNE midpoints)
+    // plus NaN/Inf propagation.
+    {
+        std::vector<float> xv(size_t(4) * 256, 0.0f);
+        // Row 0, block 0: all-zero 32-element block (must encode exp=0 and all-zero nibbles, never 0x77).
+        // Row 0, block 1: tiny normal block with amax = 2^-124 (bf16=0x0180 -> 3*2^-126, and 4*2^-126 = 2^-124).
+        xv[32 + 0] = std::ldexp(1.0f, -124);
+        xv[32 + 1] = -std::ldexp(3.0f, -126);
+        xv[32 + 2] = std::ldexp(1.0f, -125);
+        // Row 0, block 2: exact scale=1.0 (amax=6.0) with all 7 positive & 7 negative RNE midpoints.
+        const float mids[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+        xv[64 + 0] = 6.0f;
+        xv[64 + 1] = -6.0f;
+        for (int i = 0; i < 7; ++i) {
+            xv[64 + 2 + i] = mids[i];
+            xv[64 + 9 + i] = -mids[i];
+        }
+        // Remaining rows: deterministic random values across dynamic range.
+        const Array rfill = mx::random::normal({3, 256}, mx::float32, 0.0f, 3.5f, mx::random::key(seed++));
+        mx::eval(rfill);
+        std::memcpy(xv.data() + 256, rfill.data<float>(), size_t(3) * 256 * sizeof(float));
+
+        const Array x(xv.data(), {4, 256}, mx::float32);
+        const auto q_gpu = quantize_mxfp4_block32(x);
+        mx::eval(q_gpu.x_q, q_gpu.x_scale);
+        mx::set_default_device(mx::Device::cpu);
+        const auto q_cpu = quantize_mxfp4_block32(x);
+        mx::eval(q_cpu.x_q, q_cpu.x_scale);
+        mx::set_default_device(mx::Device::gpu);
+
+        const uint8_t* qp = q_gpu.x_q.data<uint8_t>();
+        const uint8_t* sp = q_gpu.x_scale.data<uint8_t>();
+        bool zero_blk_ok = (sp[0] == 0u);
+        for (int b = 0; b < 16; ++b) {
+            if (qp[b] != 0u) zero_blk_ok = false;
+        }
+        // Tiny normal block amax = 2^-124 = 4 * 2^-126 -> exp_u8 = 1 (scale = 2^-126), element 0 = 4.0 -> nibble 6.
+        const bool tiny_blk_ok = (sp[1] == 1u) && ((qp[16] & 0x0Fu) == 6u);
+        // RNE midpoints at scale=1.0 (exp_u8 = 127): 0.25->0, 0.75->2, 1.25->2, 1.75->4, 2.5->4, 3.5->6, 5.0->6.
+        const uint8_t expected_mid_mag[7] = {0u, 2u, 2u, 4u, 4u, 6u, 6u};
+        bool mids_ok = (sp[2] == 127u);
+        for (int i = 0; i < 7; ++i) {
+            const int pos_idx = 64 + 2 + i;
+            const int neg_idx = 64 + 9 + i;
+            const uint8_t pos_nib = (qp[pos_idx / 2] >> ((pos_idx & 1) * 4)) & 0x0Fu;
+            const uint8_t neg_nib = (qp[neg_idx / 2] >> ((neg_idx & 1) * 4)) & 0x0Fu;
+            if (pos_nib != expected_mid_mag[i] || neg_nib != (0x08u | expected_mid_mag[i])) {
+                mids_ok = false;
+            }
+        }
+        check(mx::array_equal(q_gpu.x_q, q_cpu.x_q).item<bool>() &&
+                  mx::array_equal(q_gpu.x_scale, q_cpu.x_scale).item<bool>() &&
+                  zero_blk_ok && tiny_blk_ok && mids_ok,
+              "mxfp4_quantize_block32_gpu_matches_cpu_0_ulp_with_zero_tiny_and_rne_midpoints");
+
+        std::vector<float> xnf(size_t(4) * 256, 0.5f);
+        xnf[size_t(1) * 256 + 37] = std::numeric_limits<float>::quiet_NaN();
+        xnf[size_t(2) * 256 + 100] = std::numeric_limits<float>::infinity();
+        const Array x_nf(xnf.data(), {4, 256}, mx::float32);
+        const auto q_nf = quantize_mxfp4_block32(x_nf);
+        mx::eval(q_nf.x_scale);
+        const uint8_t* snf = q_nf.x_scale.data<uint8_t>();
+        const bool nan_blk = (snf[1 * 8 + 1] == 0xFFu) && (snf[1 * 8 + 0] != 0xFFu);
+        const bool inf_blk = (snf[2 * 8 + 3] == 0xFFu) && (snf[2 * 8 + 0] != 0xFFu);
+        const bool ok_row = (snf[0] != 0xFFu) && (snf[3 * 8] != 0xFFu);
+        check(nan_blk && inf_blk && ok_row, "mxfp4_quantize_block32_propagates_nan_inf_to_e8m0_0xff");
+    }
+
+    // 2. MXFP4 (G=32) matrix sweep (W4A4 linear_mxfp4 vs VESPERFORGE_FP4_REF=1),
+    // high-precision compressed MLX mxfp4 fallback vs decoded reference, unaligned K fallback,
+    // NaN propagation, and LoRA bypass.
+    {
+        auto make_mxfp4_layer = [&](Weights& w, const std::string& p, int N, int K, bool with_bias) {
+            const Array wf = mx::random::normal({N, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++));
+            const auto qw = quantize_mxfp4_block32(wf);
+            w.tensors.emplace(p + ".weight", qw.x_q);
+            w.tensors.emplace(p + ".weight_scale", qw.x_scale);
+            w.tensors.emplace(p + ".comfy_quant", make_comfy_quant_u8(R"({"format": "mxfp4", "group_size": 32})"));
+            if (with_bias) {
+                w.tensors.emplace(p + ".bias", mx::random::normal({N}, mx::float32, 0.0f, 0.25f, mx::random::key(seed++)));
+            }
+        };
+
+        bool mxfp4_ok = true;
+        for (const int K : {256, 512}) {
+            for (const int N : {64, 127, 128}) {
+                Weights w;
+                make_mxfp4_layer(w, "mx", N, K, N == 127);
+                prepare_fp4_weights(w);
+                for (const int M : {63, 64, 65, 129}) {
+                    for (const mx::Dtype dt : {mx::float32, mx::bfloat16}) {
+                        const Array x = mx::astype(
+                            mx::random::normal({M, K}, mx::float32, 0.0f, 0.6f, mx::random::key(seed++)), dt);
+                        const auto qx = quantize_mxfp4_block32(x);
+                        const Array y1 = linear_mxfp4(qx, w, "mx", dt);
+                        const Array y2 = linear_mxfp4(qx, w, "mx", dt);
+                        Array y_ref(0.0f);
+                        {
+                            ScopedEnvVar ref_env("VESPERFORGE_FP4_REF", "1");
+                            y_ref = linear_mxfp4(qx, w, "mx", dt);
+                        }
+                        if (!bit_equal_f32(y1, y2)) {
+                            mxfp4_ok = false;
+                            break;
+                        }
+                        const float diff = max_abs_diff_f32(y1, y_ref);
+                        const float mag = mx::max(mx::abs(mx::astype(y_ref, mx::float32))).item<float>();
+                        const float tol = (dt == mx::bfloat16) ? std::max(0.125f, 2e-2f * mag)
+                                                               : std::max(1e-4f, 1e-4f * mag);
+                        if (!(diff <= tol)) {
+                            std::printf("  [mxfp4 fail] M=%d N=%d K=%d diff=%g tol=%g\n", M, N, K, diff, tol);
+                            mxfp4_ok = false;
+                            break;
+                        }
+                    }
+                    if (!mxfp4_ok) break;
+                }
+                if (!mxfp4_ok) break;
+            }
+            if (!mxfp4_ok) break;
+        }
+        check(mxfp4_ok, "mxfp4_matrix_sweep_deterministic_and_matches_ref");
+
+        // High-precision MLX mxfp4 fallback (linear_auto on small/unaligned shapes) directly
+        // compared against exact decoded FP32 weight matmul.
+        {
+            bool high_prec_ok = true;
+            for (const int K : {64, 96, 256}) {
+                for (const int N : {64, 129}) {
+                    Weights w;
+                    make_mxfp4_layer(w, "mxhp", N, K, N == 129);
+                    prepare_fp4_weights(w);
+                    const Array w_f32 = decode_fp4_e2m1fn_array(w.get("mxhp.weight"));
+                    const Array s_f32 = decode_e8m0_array(w.get("mxhp.weight_scale"));
+                    const Array w_deq = mx::reshape(
+                        mx::reshape(w_f32, {N, K / 32, 32}) * mx::expand_dims(s_f32, -1), {N, K});
+                    for (const int M : {1, 33}) {
+                        for (const mx::Dtype dt : {mx::float32, mx::bfloat16, mx::float16}) {
+                            const Array x = mx::astype(
+                                mx::random::normal({M, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++)), dt);
+                            const Array y = linear_auto(x, w, "mxhp");
+                            Array y_ref = mx::matmul(mx::astype(x, mx::float32), mx::transpose(w_deq));
+                            if (w.has("mxhp.bias")) {
+                                y_ref = y_ref + w.get("mxhp.bias");
+                            }
+                            const float diff = max_abs_diff_f32(y, y_ref);
+                            const float mag = mx::max(mx::abs(y_ref)).item<float>();
+                            const float tol = (dt == mx::float32)
+                                ? std::max(1e-3f, 2e-3f * mag)
+                                : std::max(0.125f, 3e-2f * mag);
+                            if (!(diff <= tol)) {
+                                std::printf("  [mxfp4 high_prec fail] M=%d N=%d K=%d diff=%g tol=%g\n",
+                                            M, N, K, diff, tol);
+                                high_prec_ok = false;
+                                break;
+                            }
+                        }
+                        if (!high_prec_ok) break;
+                    }
+                    if (!high_prec_ok) break;
+                }
+                if (!high_prec_ok) break;
+            }
+            check(high_prec_ok, "mxfp4_high_prec_fallback_matches_decoded_fp32_reference");
+        }
+
+        // Unaligned K=96 MXFP4 fallback + high-precision LoRA bypass + NaN propagation.
+        {
+            const int M = 65, N = 67, K = 96;
+            Weights w;
+            make_mxfp4_layer(w, "mxu", N, K, true);
+            prepare_fp4_weights(w);
+            const Array x = mx::random::normal({M, K}, mx::float32, 0.0f, 0.5f, mx::random::key(seed++));
+            const Array down = mx::random::normal({4, K}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+            const Array up = mx::random::normal({N, 4}, mx::float32, 0.0f, 0.05f, mx::random::key(seed++));
+            const std::vector<LoraBypass> loras{LoraBypass(down, up, 0.75f)};
+            const Array delta = Array(0.75f, mx::float32) * mx::matmul(mx::matmul(x, mx::transpose(down)), mx::transpose(up));
+            const Array base = linear_auto(x, w, "mxu");
+            const Array with_lora = linear_auto(x, w, "mxu", loras);
+            check(max_abs_diff_f32(with_lora, base + delta) <= 1e-4f,
+                  "mxfp4_unaligned_k96_fallback_and_lora_bypass");
+
+            constexpr int Mn = 65, Nn = 64, Kn = 256;
+            std::vector<float> xnv(size_t(Mn) * Kn, 0.25f);
+            xnv[size_t(3) * Kn + 17] = std::numeric_limits<float>::quiet_NaN();
+            const Array x_nan(xnv.data(), {Mn, Kn}, mx::float32);
+            Weights wn;
+            wn.tensors.emplace("mx.weight", mx::full({Nn, Kn / 2}, uint8_t(0x22), mx::uint8));
+            wn.tensors.emplace("mx.weight_scale", mx::full({Nn, Kn / 32}, uint8_t(127), mx::uint8));
+            prepare_fp4_weights(wn);
+
+            auto row3_nan_only = [&](const Array& y) {
+                const Array yc = mx::contiguous(mx::astype(y, mx::float32));
+                mx::eval(yc);
+                const float* yp = yc.data<float>();
+                for (int r = 0; r < Mn; ++r) {
+                    for (int c = 0; c < Nn; ++c) {
+                        const float v = yp[size_t(r) * Nn + c];
+                        if (r == 3) {
+                            if (!std::isnan(v)) return false;
+                        } else if (!std::isfinite(v)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+            check(row3_nan_only(linear_auto(x_nan, wn, "mx")) &&
+                      row3_nan_only(linear_mxfp4(quantize_mxfp4_block32(x_nan), wn, "mx", mx::float32)),
+                  "mxfp4_propagates_nan_fail_closed");
+        }
+    }
+
+    // 3. Fail-closed validation of malformed MXFP4 scales, NVFP4 weights, and bad .comfy_quant.
+    {
+        auto rejects = [](auto fn) {
+            try {
+                (void)fn();
+                return false;
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        };
+        Weights w_mx_nan;
+        w_mx_nan.tensors.emplace("m.weight", mx::zeros({64, 128}, mx::uint8));
+        w_mx_nan.tensors.emplace("m.weight_scale", mx::full({64, 8}, uint8_t(0xFF), mx::uint8));
+
+        Weights w_nvfp4_s2;
+        w_nvfp4_s2.tensors.emplace("n.weight", mx::zeros({64, 128}, mx::uint8));
+        w_nvfp4_s2.tensors.emplace("n.weight_scale", mx::full({64, 16}, uint8_t(0x38), mx::uint8));
+        w_nvfp4_s2.tensors.emplace("n.weight_scale_2", Array(1.0f, mx::float32));
+
+        Weights w_nvfp4_no_s2;
+        w_nvfp4_no_s2.tensors.emplace("n.weight", mx::zeros({64, 128}, mx::uint8));
+        w_nvfp4_no_s2.tensors.emplace("n.weight_scale", mx::full({64, 16}, uint8_t(0x38), mx::uint8));
+
+        Weights w_bad_cq_fmt;
+        w_bad_cq_fmt.tensors.emplace("c.weight", mx::zeros({64, 128}, mx::uint8));
+        w_bad_cq_fmt.tensors.emplace("c.weight_scale", mx::full({64, 8}, uint8_t(127), mx::uint8));
+        w_bad_cq_fmt.tensors.emplace("c.comfy_quant", make_comfy_quant_u8(R"({"format": "nvfp4"})"));
+
+        Weights w_bad_cq_key;
+        w_bad_cq_key.tensors.emplace("k.weight", mx::zeros({64, 128}, mx::uint8));
+        w_bad_cq_key.tensors.emplace("k.weight_scale", mx::full({64, 8}, uint8_t(127), mx::uint8));
+        w_bad_cq_key.tensors.emplace("k.comfy_quant", make_comfy_quant_u8(R"({"format": "mxfp4", "per_row": true})"));
+
+        check(rejects([&] { return prepare_fp4_weights(w_mx_nan); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_nvfp4_s2); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_nvfp4_no_s2); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_cq_fmt); }) &&
+                  rejects([&] { return prepare_fp4_weights(w_bad_cq_key); }),
+              "mxfp4_prepare_rejects_nan_scale_nvfp4_and_invalid_comfy_quant");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1599,6 +1858,7 @@ int main() {
     test_fail_closed_validation();
     test_w8a8_small_apple11_tile_boundaries_0_ulp();
     test_fp8_quantize_decode_and_projection_nan_poison();
+    test_fp4_mxfp4_parity_and_validation();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

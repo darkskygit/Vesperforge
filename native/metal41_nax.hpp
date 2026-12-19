@@ -205,6 +205,77 @@ inline float decode_fp4_e2m1fn(uint8_t nibble) noexcept {
     return (nibble & 0x08u) ? -mag : mag;
 }
 
+// Encode float32 to OCP FP4 E2M1FN 4-bit nibble with round-to-nearest-even (RNE).
+inline uint8_t encode_fp4_e2m1fn(float x) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const uint8_t sign = static_cast<uint8_t>((bits >> 28) & 0x08u);
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits > 0x7F800000u) {
+        return 0u;
+    }
+    float ax = 0.0f;
+    std::memcpy(&ax, &abs_bits, sizeof(ax));
+    uint8_t mag = 0u;
+    if (!(ax > 0.25f)) {
+        mag = 0u;
+    } else if (ax < 0.75f) {
+        mag = 1u;
+    } else if (ax <= 1.25f) {
+        mag = 2u;
+    } else if (ax < 1.75f) {
+        mag = 3u;
+    } else if (ax <= 2.5f) {
+        mag = 4u;
+    } else if (ax < 3.5f) {
+        mag = 5u;
+    } else if (ax <= 5.0f) {
+        mag = 6u;
+    } else {
+        mag = 7u;
+    }
+    return static_cast<uint8_t>(sign | mag);
+}
+
+// Decode OCP E8M0 unsigned exponent byte to float32 (0xFF -> NaN, 0..254 -> 2^(e - 127)).
+inline float decode_e8m0(uint8_t bits) noexcept {
+    if (bits == 0xFFu) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const uint32_t fbits = (bits == 0u) ? 0x00400000u : (static_cast<uint32_t>(bits) << 23);
+    float out = 0.0f;
+    std::memcpy(&out, &fbits, sizeof(out));
+    return out;
+}
+
+// Encode a non-negative finite block amax into OCP E8M0 exponent so amax / scale <= 6.0.
+// Prescales amax < 1.0 by 16x before dividing by 6.0 so tiny normal values never flush
+// to zero under GPU FTZ.
+inline uint8_t encode_e8m0_from_amax(float amax) noexcept {
+    if (!std::isfinite(amax)) {
+        return 0xFFu;
+    }
+    if (!(amax > 0.0f)) {
+        return 0u;
+    }
+    const bool small = amax < 1.0f;
+    const float req = (small ? (amax * 16.0f) : amax) / 6.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &req, sizeof(bits));
+    const uint32_t be = (bits >> 23) & 0xFFu;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (be == 0u) {
+        return 0u;
+    }
+    int exp = static_cast<int>(be) + (mant != 0u ? 1 : 0) - (small ? 4 : 0);
+    if (exp < 0) {
+        exp = 0;
+    } else if (exp > 254) {
+        exp = 254;
+    }
+    return static_cast<uint8_t>(exp);
+}
+
 enum class MatmulDtype : int {
     Int8 = 0,
     Fp8 = 1,
@@ -1396,6 +1467,306 @@ inline mlx::core::array matmul_fp8_block128(
     return mlx::core::array(
         {m, n}, out_dtype,
         std::make_shared<Metal41Fp8Block128Primitive>(stream, cfg, m, n, k),
+        {ac, xs, bc, ws, bias_c});
+}
+
+// Production Apple11 Metal 4.1 NAX W4A4 MXFP4 (G=32) kernel.
+// Uses 0 KB threadgroup memory (`tensor_inline`), requires 128-byte aligned base
+// offsets and `K % 256 == 0` row stride (`K / 2` packed bytes divisible by 128),
+// and dual-accumulator 64x64x32 tiles (`mode::multiply`) to stay within 64 VGPRs/thread.
+
+struct Mxfp4Block32Config {
+    int bm = 64;
+    int bn = 64;
+    int bk = 32;
+    int swizzle_log = 1;
+    bool has_bias = false;
+    mlx::core::Dtype out_dtype = mlx::core::bfloat16;
+};
+
+struct Mxfp4MatmulParams {
+    int M;
+    int N;
+    int K;
+    int tiles_m;
+    int tiles_n;
+    int swizzle_log;
+    int k_blocks;
+};
+
+inline std::string mxfp4_block32_kernel_name(const Mxfp4Block32Config& cfg) {
+    return std::string("vf_m41_mxfp4_g32_") + fp8_out_dtype_tag(cfg.out_dtype) +
+           "_bm" + std::to_string(cfg.bm) + "_bn" + std::to_string(cfg.bn) +
+           "_bk" + std::to_string(cfg.bk) + "_swz" + std::to_string(cfg.swizzle_log) +
+           (cfg.has_bias ? "_bias" : "_nobias");
+}
+
+inline std::string mxfp4_block32_kernel_source(const Mxfp4Block32Config& cfg) {
+    const std::string name = mxfp4_block32_kernel_name(cfg);
+    const std::string out_t = fp8_out_metal_type(cfg.out_dtype);
+
+    std::string src;
+    src += "#include <metal_stdlib>\n";
+    src += "#include <metal_tensor>\n";
+    src += "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
+    src += "using namespace metal;\n";
+    src += "inline float vf_fma_e8m0_pair(float dot, uint ex, uint ew, float acc) {\n";
+    src += "    if (ex == 0xFFu || ew == 0xFFu) return NAN;\n";
+    src += "    if (dot == 0.0f) return acc;\n";
+    src += "    const int biased = int(ex) + int(ew) - 127;\n";
+    src += "    if (biased >= 1 && biased <= 254) {\n";
+    src += "        return metal::fma(dot, as_type<float>(uint(biased) << 23), acc);\n";
+    src += "    }\n";
+    src += "    if (biased > 254) {\n";
+    src += "        if (biased > 270) return acc + (dot > 0.0f ? INFINITY : -INFINITY);\n";
+    src += "        const float pre = dot * as_type<float>(uint(biased - 127) << 23);\n";
+    src += "        return metal::fma(pre, as_type<float>(254u << 23), acc);\n";
+    src += "    }\n";
+    src += "    if (biased <= -16) return acc;\n";
+    src += "    const float pre = dot * as_type<float>(uint(biased + 16) << 23);\n";
+    src += "    return metal::fma(pre, as_type<float>(111u << 23), acc);\n";
+    src += "}\n";
+    src += "struct Mxfp4MatmulParams { int M; int N; int K; int tiles_m; int tiles_n; int swizzle_log; int k_blocks; };\n";
+    src += "kernel void " + name + "(\n";
+    src += "    const device uint8_t* a [[buffer(0)]],\n";
+    src += "    const device uint8_t* x_scale [[buffer(1)]],\n";
+    src += "    const device uint8_t* b [[buffer(2)]],\n";
+    src += "    const device uint8_t* w_scale [[buffer(3)]],\n";
+    src += "    const device float* bias [[buffer(4)]],\n";
+    src += "    device " + out_t + "* out [[buffer(5)]],\n";
+    src += "    constant Mxfp4MatmulParams& p [[buffer(6)]],\n";
+    src += "    uint2 tgid [[threadgroup_position_in_grid]]) {\n";
+    src += "    #pragma clang fp contract(off)\n";
+    src += "    constexpr int BM = " + std::to_string(cfg.bm) + ";\n";
+    src += "    constexpr int BN = " + std::to_string(cfg.bn) + ";\n";
+    src += "    constexpr int BK = " + std::to_string(cfg.bk) + ";\n";
+    if (cfg.swizzle_log > 0) {
+        src += "    const int gx = int(tgid.x);\n";
+        src += "    const int gy = int(tgid.y);\n";
+        src += "    const int tile_m = (gy << p.swizzle_log) + (gx & ((1 << p.swizzle_log) - 1));\n";
+        src += "    const int tile_n = gx >> p.swizzle_log;\n";
+    } else {
+        src += "    const int tile_m = int(tgid.y);\n";
+        src += "    const int tile_n = int(tgid.x);\n";
+    }
+    src += "    if (tile_m >= p.tiles_m || tile_n >= p.tiles_n) return;\n";
+    src += "    const int orig_m0 = tile_m * BM;\n";
+    src += "    const int orig_n0 = tile_n * BN;\n";
+    src += "    const int m0 = (orig_m0 + BM <= p.M) ? orig_m0 : (p.M - BM);\n";
+    src += "    const int n0 = (orig_n0 + BN <= p.N) ? orig_n0 : (p.N - BN);\n";
+    src += "    const bool interior = (m0 == orig_m0) && (n0 == orig_n0);\n";
+    src += "    using extents_t = metal::dextents<int32_t, 2>;\n";
+    src += "    using strides_t = metal::array<int32_t, 2>;\n";
+    src += "    using fp4_tensor_t = metal::tensor<device metal::metal_fp4_e2m1_format, extents_t, metal::tensor_inline>;\n";
+    src += "    using out_tensor_t = metal::tensor<device " + out_t + ", extents_t, metal::tensor_inline>;\n";
+    src += "    fp4_tensor_t tA((device uint8_t*)a, extents_t(p.K, p.M), strides_t{1, p.K});\n";
+    src += "    fp4_tensor_t tB((device uint8_t*)b, extents_t(p.K, p.N), strides_t{1, p.K});\n";
+    src += "    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(\n";
+    src += "        BM, BN, BK, false, true, false,\n";
+    src += "        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);\n";
+    src += "    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;\n";
+    src += "    auto a_slice = [&](int k0) { return tA.template slice<BK, BM>(k0, m0); };\n";
+    src += "    auto b_slice = [&](int k0) { return tB.template slice<BK, BN>(k0, n0); };\n";
+    src += "    using a_t = decltype(a_slice(0));\n";
+    src += "    using b_t = decltype(b_slice(0));\n";
+    src += "    auto acc = op.template get_destination_cooperative_tensor<a_t, b_t, float>();\n";
+    src += "    auto cT_blk = op.template get_destination_cooperative_tensor<a_t, b_t, float>();\n";
+    src += "    #pragma clang loop unroll(full)\n";
+    src += "    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n";
+    src += "        acc[i] = 0.0f;\n";
+    src += "    }\n";
+    src += "    for (int kb = 0; kb < p.k_blocks; ++kb) {\n";
+    src += "        const int k0 = kb * BK;\n";
+    src += "        auto a_tile = a_slice(k0);\n";
+    src += "        auto b_tile = b_slice(k0);\n";
+    src += "        op.run(a_tile, b_tile, cT_blk);\n";
+    src += "        #pragma clang loop unroll(full)\n";
+    src += "        for (uint16_t i = 0; i < cT_blk.get_capacity(); ++i) {\n";
+    src += "            if (cT_blk.is_valid_element(i)) {\n";
+    src += "                const auto idx = cT_blk.get_multidimensional_index(i);\n";
+    src += "                const int gm = m0 + int(idx[1]);\n";
+    src += "                const int gn = n0 + int(idx[0]);\n";
+    src += "                const uint ex = uint(x_scale[int64_t(gm) * p.k_blocks + kb]);\n";
+    src += "                const uint ew = uint(w_scale[int64_t(gn) * p.k_blocks + kb]);\n";
+    src += "                acc[i] = vf_fma_e8m0_pair(cT_blk[i], ex, ew, acc[i]);\n";
+    src += "            }\n";
+    src += "        }\n";
+    src += "    }\n";
+    src += "    if (interior) {\n";
+    src += "        auto dT = op.template get_destination_cooperative_tensor<a_t, b_t, " + out_t + ">();\n";
+    src += "        #pragma clang loop unroll(full)\n";
+    src += "        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n";
+    src += "            if (acc.is_valid_element(i)) {\n";
+    src += "                float v = acc[i];\n";
+    if (cfg.has_bias) {
+        src += "                const auto idx = acc.get_multidimensional_index(i);\n";
+        src += "                v += bias[n0 + int(idx[0])];\n";
+    }
+    src += "                dT[i] = " + out_t + "(v);\n";
+    src += "            }\n";
+    src += "        }\n";
+    src += "        out_tensor_t tD(out, extents_t(p.N, p.M), strides_t{1, p.N});\n";
+    src += "        auto d_tile = tD.template slice<BN, BM>(n0, m0);\n";
+    src += "        dT.store(d_tile);\n";
+    src += "    } else {\n";
+    src += "        #pragma clang loop unroll(full)\n";
+    src += "        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {\n";
+    src += "            if (acc.is_valid_element(i)) {\n";
+    src += "                const auto idx = acc.get_multidimensional_index(i);\n";
+    src += "                const int gm = m0 + int(idx[1]);\n";
+    src += "                const int gn = n0 + int(idx[0]);\n";
+    src += "                if (gm >= orig_m0 && gn >= orig_n0 && gm < p.M && gn < p.N) {\n";
+    src += "                    float v = acc[i];\n";
+    if (cfg.has_bias) {
+        src += "                    v += bias[gn];\n";
+    }
+    src += "                    out[int64_t(gm) * p.N + gn] = " + out_t + "(v);\n";
+    src += "                }\n";
+    src += "            }\n";
+    src += "        }\n";
+    src += "    }\n";
+    src += "}\n";
+    return src;
+}
+
+class Metal41Mxfp4Block32Primitive : public mlx::core::Primitive {
+public:
+    Metal41Mxfp4Block32Primitive(mlx::core::Stream stream, Mxfp4Block32Config cfg, int m, int n, int k)
+        : mlx::core::Primitive(stream), cfg_(cfg), m_(m), n_(n), k_(k) {}
+
+    void eval_cpu(
+        const std::vector<mlx::core::array>&, std::vector<mlx::core::array>&) override {
+        throw std::runtime_error("Metal41Mxfp4Block32Primitive has no CPU path.");
+    }
+
+    void eval_gpu(
+        const std::vector<mlx::core::array>& inputs, std::vector<mlx::core::array>& outputs) override {
+        auto& s = stream();
+        auto& d = mlx::core::metal::device(s.device);
+        std::vector<mlx::core::array> temps;
+        const mlx::core::array a_in = ensure_aligned_128_gpu(inputs[0], s, d, temps);
+        const mlx::core::array b_in = ensure_aligned_128_gpu(inputs[2], s, d, temps);
+        auto& out = outputs[0];
+        out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+        const int tiles_m = (m_ + cfg_.bm - 1) / cfg_.bm;
+        const int tiles_n = (n_ + cfg_.bn - 1) / cfg_.bn;
+        const int swz = cfg_.swizzle_log;
+        const int grid_y = swz > 0 ? ((tiles_m + (1 << swz) - 1) >> swz) : tiles_m;
+        const int grid_x = swz > 0 ? (tiles_n << swz) : tiles_n;
+        const Mxfp4MatmulParams params{m_, n_, k_, tiles_m, tiles_n, swz, k_ / 32};
+
+        const std::string kname = mxfp4_block32_kernel_name(cfg_);
+        auto* kernel = get_metal41_kernel(
+            d, "vf_metal41_" + kname, kname, [&] { return mxfp4_block32_kernel_source(cfg_); });
+        constexpr size_t req_threads = 128;
+        if (kernel->maxTotalThreadsPerThreadgroup() < req_threads) {
+            throw std::runtime_error("Metal 4.1 MXFP4 kernel threadgroup limit is below launch size.");
+        }
+        auto& encoder = mlx::core::metal::get_command_encoder(s);
+        for (const auto& t : temps) {
+            encoder.add_temporary(t);
+        }
+        encoder.set_compute_pipeline_state(kernel);
+        encoder.set_input_array(a_in, 0);
+        encoder.set_input_array(inputs[1], 1);
+        encoder.set_input_array(b_in, 2);
+        encoder.set_input_array(inputs[3], 3);
+        encoder.set_input_array(inputs[4], 4);
+        encoder.set_output_array(out, 5);
+        encoder.set_bytes(params, 6);
+        encoder.dispatch_threadgroups(
+            MTL::Size(grid_x, grid_y, 1), MTL::Size(req_threads, 1, 1));
+    }
+
+    DEFINE_NAME(Metal41NAXMxfp4Block32)
+
+    std::vector<mlx::core::Shape> output_shapes(const std::vector<mlx::core::array>&) override {
+        return {{m_, n_}};
+    }
+
+    bool is_equivalent(const mlx::core::Primitive& other) const override {
+        const auto& rhs = static_cast<const Metal41Mxfp4Block32Primitive&>(other);
+        return cfg_.bm == rhs.cfg_.bm && cfg_.bn == rhs.cfg_.bn && cfg_.bk == rhs.cfg_.bk &&
+               cfg_.swizzle_log == rhs.cfg_.swizzle_log && cfg_.has_bias == rhs.cfg_.has_bias &&
+               cfg_.out_dtype == rhs.cfg_.out_dtype && m_ == rhs.m_ && n_ == rhs.n_ && k_ == rhs.k_;
+    }
+
+private:
+    Mxfp4Block32Config cfg_;
+    int m_;
+    int n_;
+    int k_;
+};
+
+inline mlx::core::array matmul_mxfp4_block32(
+    const mlx::core::array& a_u8, const mlx::core::array& x_scale,
+    const mlx::core::array& b_u8, const mlx::core::array& w_scale,
+    const std::optional<mlx::core::array>& bias, mlx::core::Dtype out_dtype,
+    int swizzle_log = -1, mlx::core::StreamOrDevice s = {}) {
+    (void)fp8_out_dtype_tag(out_dtype);
+    if (swizzle_log != -1 && (swizzle_log < 0 || swizzle_log > 4)) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 swizzle_log must be -1 or in [0, 4].");
+    }
+    auto stream = mlx::core::to_stream(s);
+    if (stream.device != mlx::core::Device::gpu) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 requires a GPU stream.");
+    }
+    if (a_u8.ndim() != 2 || b_u8.ndim() != 2 || a_u8.dtype() != mlx::core::uint8 || b_u8.dtype() != mlx::core::uint8) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 requires 2D packed uint8 A[M, K/2] and B[N, K/2].");
+    }
+    const int m = a_u8.shape(0);
+    const int k_bytes = a_u8.shape(1);
+    const int n = b_u8.shape(0);
+    if (k_bytes != b_u8.shape(1) || m < 64 || n < 64 || k_bytes <= 0 || (k_bytes % 128) != 0) {
+        throw std::invalid_argument(
+            "metal41::matmul_mxfp4_block32 requires M >= 64, N >= 64, and K > 0 divisible by 256.");
+    }
+    if (k_bytes > std::numeric_limits<int32_t>::max() / 2) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 K exceeds INT32_MAX.");
+    }
+    const int k = k_bytes * 2;
+    if (int64_t(m) * k > std::numeric_limits<int32_t>::max() ||
+        int64_t(n) * k > std::numeric_limits<int32_t>::max() ||
+        int64_t(m) * n > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 matrix element count exceeds INT32_MAX.");
+    }
+    const int k_blocks = k / 32;
+    if (x_scale.ndim() != 2 || x_scale.shape(0) != m || x_scale.shape(1) != k_blocks ||
+        x_scale.dtype() != mlx::core::uint8) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 requires uint8 E8M0 x_scale[M, K/32].");
+    }
+    if (w_scale.ndim() != 2 || w_scale.shape(0) != n || w_scale.shape(1) != k_blocks ||
+        w_scale.dtype() != mlx::core::uint8) {
+        throw std::invalid_argument("metal41::matmul_mxfp4_block32 requires uint8 E8M0 w_scale[N, K/32].");
+    }
+    if (bias.has_value()) {
+        if (bias->ndim() != 1 || bias->shape(0) != n ||
+            (bias->dtype() != mlx::core::float32 && bias->dtype() != mlx::core::bfloat16 &&
+             bias->dtype() != mlx::core::float16)) {
+            throw std::invalid_argument("metal41::matmul_mxfp4_block32 bias must be 1D float[N].");
+        }
+    }
+    if (!apple11_nax_available()) {
+        throw std::runtime_error("Apple11 Metal 4.1 NAX is not available on this device.");
+    }
+
+    auto ac = mlx::core::contiguous(a_u8, false, stream);
+    auto bc = mlx::core::contiguous(b_u8, false, stream);
+    auto xs = mlx::core::contiguous(x_scale, false, stream);
+    auto ws = mlx::core::contiguous(w_scale, false, stream);
+    mlx::core::array bias_c = bias.has_value()
+        ? mlx::core::contiguous(
+              bias->dtype() == mlx::core::float32 ? *bias : mlx::core::astype(*bias, mlx::core::float32, stream),
+              false, stream)
+        : mlx::core::zeros({1}, mlx::core::float32, stream);
+
+    const int tiles_m = (m + 63) / 64;
+    const int eff_swz = swizzle_log >= 0 ? swizzle_log : (tiles_m >= 2 ? 1 : 0);
+    const Mxfp4Block32Config cfg{64, 64, 32, eff_swz, bias.has_value(), out_dtype};
+    return mlx::core::array(
+        {m, n}, out_dtype,
+        std::make_shared<Metal41Mxfp4Block32Primitive>(stream, cfg, m, n, k),
         {ac, xs, bc, ws, bias_c});
 }
 

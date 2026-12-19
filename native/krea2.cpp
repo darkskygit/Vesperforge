@@ -226,6 +226,7 @@ std::string canonicalize_dit_key(std::string_view raw_key) {
 
     for (std::string_view suffix : {
              std::string_view(".weight"),
+             std::string_view(".weight_packed"),
              std::string_view(".bias"),
              std::string_view(".weight_scale"),
              std::string_view(".weight_scale_inv"),
@@ -234,7 +235,9 @@ std::string canonicalize_dit_key(std::string_view raw_key) {
         if (ends_with(k, suffix)) {
             std::string stem = canonicalize_linear_prefix(k.substr(0, k.size() - suffix.size()));
             if (!stem.empty()) {
-                return stem + std::string(suffix);
+                const std::string_view canon_suffix =
+                    (suffix == ".weight_packed") ? std::string_view(".weight") : suffix;
+                return stem + std::string(canon_suffix);
             }
         }
     }
@@ -436,16 +439,17 @@ void validate_dit_shapes_and_quant(Weights& w, DitConfig& cfg) {
         throw std::runtime_error("Krea 2 DiT weights require txtfusion layerwise and refiner blocks");
     }
 
+    vf::image_proj::prepare_convrot_weights(w);
+    vf::image_proj::prepare_fp8_weights(w);
+    vf::image_proj::prepare_fp4_weights(w);
+
     const auto& wq = w.get("blocks.0.attn.wq.weight");
     const auto& wk = w.get("blocks.0.attn.wk.weight");
     const auto& qnorm = w.get("blocks.0.attn.qnorm.scale");
     const auto& mlp_gate = w.get("blocks.0.mlp.gate.weight");
-    const auto& first = w.get("first.weight");
     const auto& last = w.get("last.linear.weight");
-    const auto& txtmlp1 = w.get("txtmlp.1.weight");
-    const auto& tmlp0 = w.get("tmlp.0.weight");
 
-    cfg.hidden_size = wq.shape(1);
+    cfg.hidden_size = vf::image_proj::logical_in_features(w, "blocks.0.attn.wq");
     cfg.head_dim = qnorm.shape(0);
     if (cfg.head_dim <= 0 || wq.shape(0) % cfg.head_dim != 0 || wk.shape(0) % cfg.head_dim != 0) {
         throw std::runtime_error("Krea 2 DiT Q/K projection shape incompatible with qnorm head_dim");
@@ -453,20 +457,20 @@ void validate_dit_shapes_and_quant(Weights& w, DitConfig& cfg) {
     cfg.num_heads = wq.shape(0) / cfg.head_dim;
     cfg.num_kv_heads = wk.shape(0) / cfg.head_dim;
     cfg.ffn_size = mlp_gate.shape(0);
-    cfg.text_hidden_size = txtmlp1.shape(1);
-    cfg.timestep_embed_dim = tmlp0.shape(1);
+    cfg.text_hidden_size = vf::image_proj::logical_in_features(w, "txtmlp.1");
+    cfg.timestep_embed_dim = vf::image_proj::logical_in_features(w, "tmlp.0");
 
+    const int first_in = vf::image_proj::logical_in_features(w, "first");
     const int patch_area = cfg.patch_h * cfg.patch_w;
-    if (first.shape(1) <= 0 || first.shape(1) % patch_area != 0 || last.shape(0) != first.shape(1)) {
+    if (first_in <= 0 || first_in % patch_area != 0 || last.shape(0) != first_in) {
         throw std::runtime_error("Krea 2 DiT first/last patch channel dimensions are invalid");
     }
-    cfg.latent_channels = first.shape(1) / patch_area;
+    cfg.latent_channels = first_in / patch_area;
 
     const auto& tf_wq = w.get("txtfusion.layerwise_blocks.0.attn.wq.weight");
     const auto& tf_wk = w.get("txtfusion.layerwise_blocks.0.attn.wk.weight");
     const auto& tf_qnorm = w.get("txtfusion.layerwise_blocks.0.attn.qnorm.scale");
     const auto& tf_gate = w.get("txtfusion.layerwise_blocks.0.mlp.gate.weight");
-    const auto& tf_proj = w.get("txtfusion.projector.weight");
 
     cfg.text_fusion_head_dim = tf_qnorm.shape(0);
     if (cfg.text_fusion_head_dim <= 0 || tf_wq.shape(0) % cfg.text_fusion_head_dim != 0 ||
@@ -476,7 +480,7 @@ void validate_dit_shapes_and_quant(Weights& w, DitConfig& cfg) {
     cfg.text_fusion_num_heads = tf_wq.shape(0) / cfg.text_fusion_head_dim;
     cfg.text_fusion_num_kv_heads = tf_wk.shape(0) / cfg.text_fusion_head_dim;
     cfg.text_fusion_ffn_size = tf_gate.shape(0);
-    cfg.num_taps = tf_proj.shape(1);
+    cfg.num_taps = vf::image_proj::logical_in_features(w, "txtfusion.projector");
 
     if (cfg.head_dim != cfg.rope_axes_dim[0] + cfg.rope_axes_dim[1] + cfg.rope_axes_dim[2]) {
         const int half = cfg.head_dim / 2;
@@ -486,8 +490,6 @@ void validate_dit_shapes_and_quant(Weights& w, DitConfig& cfg) {
         cfg.rope_axes_dim = {a0, a1, rem - a1};
     }
 
-    vf::image_proj::prepare_convrot_weights(w);
-    vf::image_proj::prepare_fp8_weights(w);
     for (const auto& [name, tensor] : w.tensors) {
         if (!ends_with(name, ".weight")) {
             continue;
@@ -680,7 +682,9 @@ Array linear_typed_shared(const Array& x,
                           const std::string& prefix,
                           const LoraBypassMap* loras) {
     const auto bypass = find_loras(loras, prefix);
-    if (vf::image_proj::is_int8_convrot_layer(w, prefix) || vf::image_proj::is_fp8_layer(w, prefix)) {
+    if (vf::image_proj::is_int8_convrot_layer(w, prefix) ||
+        vf::image_proj::is_fp8_layer(w, prefix) ||
+        vf::image_proj::is_fp4_layer(w, prefix)) {
         return vf::image_proj::linear_auto_shared(x, shared_qx, w, prefix, bypass);
     }
     const auto& wt = w.get(prefix + ".weight");
@@ -834,6 +838,16 @@ Weights materialize_streamed_block(const Weights& w, const DitLayerStream& strea
     for (const auto& [key, entry] : w.validated_fp8_scales) {
         if (starts_with(key, prefix)) {
             lw.validated_fp8_scales.emplace(key, entry);
+        }
+    }
+    for (const auto& [key, id] : w.validated_fp4_prefixes) {
+        if (starts_with(key, prefix)) {
+            lw.validated_fp4_prefixes.emplace(key, id);
+        }
+    }
+    for (const auto& [key, entry] : w.validated_fp4_scales) {
+        if (starts_with(key, prefix)) {
+            lw.validated_fp4_scales.emplace(key, entry);
         }
     }
     for (const auto& [key, source] : stream.sources[static_cast<size_t>(layer)]) {
@@ -1306,7 +1320,9 @@ int resolve_resident_layers(const Weights& w, const DitConfig& cfg, size_t activ
 int count_quantized_dit_layers(const Weights& w, int num_layers) {
     int count = 0;
     auto is_quant = [&](const std::string& p) {
-        return vf::image_proj::is_int8_convrot_layer(w, p) || vf::image_proj::is_fp8_layer(w, p);
+        return vf::image_proj::is_int8_convrot_layer(w, p) ||
+               vf::image_proj::is_fp8_layer(w, p) ||
+               vf::image_proj::is_fp4_layer(w, p);
     };
     for (int i = 0; i < num_layers; ++i) {
         const std::string b = "blocks." + std::to_string(i);
@@ -1387,6 +1403,8 @@ void normalize_krea2_tensors(const std::unordered_map<std::string, Array>& raw_t
     dit_out.validated_convrot_prefixes.clear();
     dit_out.validated_fp8_prefixes.clear();
     dit_out.validated_fp8_scales.clear();
+    dit_out.validated_fp4_prefixes.clear();
+    dit_out.validated_fp4_scales.clear();
     for (const auto& [raw_key, tensor] : raw_tensors) {
         std::string mapped = canonicalize_dit_key(raw_key);
         if (mapped.empty()) {
@@ -1494,9 +1512,10 @@ void apply_lora_tensors(Weights& weights,
         if (entry.down.has_value()) {
             const Array down = *entry.down;
             const Array up = *entry.up;
+            const int base_in = vf::image_proj::logical_in_features(weights, prefix);
             if (down.ndim() != 2 || up.ndim() != 2 || down.shape(0) <= 0 ||
                 down.shape(0) != up.shape(1) || up.shape(0) != base.shape(0) ||
-                down.shape(1) != base.shape(1)) {
+                down.shape(1) != base_in) {
                 throw std::runtime_error("Krea 2 LoRA shape mismatch for " + prefix);
             }
             const int rank = down.shape(0);
@@ -1504,7 +1523,8 @@ void apply_lora_tensors(Weights& weights,
             const float coeff = scale * (alpha / static_cast<float>(rank));
 
             if (vf::image_proj::is_int8_convrot_layer(weights, prefix) ||
-                vf::image_proj::is_fp8_layer(weights, prefix)) {
+                vf::image_proj::is_fp8_layer(weights, prefix) ||
+                vf::image_proj::is_fp4_layer(weights, prefix)) {
                 if (!bypass_out) {
                     throw std::runtime_error("Krea 2 quantized LoRA requires LoraBypassMap: " + prefix);
                 }
@@ -1807,28 +1827,17 @@ Array run_text_fusion_and_txt_in(const Weights& w,
 }
 
 void unload_text_fusion(Weights& w, LoraBypassMap* loras) {
-    for (auto it = w.tensors.begin(); it != w.tensors.end();) {
-        if (starts_with(it->first, "txtfusion.") || starts_with(it->first, "txtmlp.")) {
-            it = w.tensors.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = w.validated_convrot_prefixes.begin(); it != w.validated_convrot_prefixes.end();) {
-        if (starts_with(it->first, "txtfusion.") || starts_with(it->first, "txtmlp.")) {
-            it = w.validated_convrot_prefixes.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const auto is_text_fusion = [](const std::string& key) {
+        return starts_with(key, "txtfusion.") || starts_with(key, "txtmlp.");
+    };
+    std::erase_if(w.tensors, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.validated_convrot_prefixes, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.validated_fp8_prefixes, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.validated_fp8_scales, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.validated_fp4_prefixes, [&](const auto& entry) { return is_text_fusion(entry.first); });
+    std::erase_if(w.validated_fp4_scales, [&](const auto& entry) { return is_text_fusion(entry.first); });
     if (loras) {
-        for (auto it = loras->begin(); it != loras->end();) {
-            if (starts_with(it->first, "txtfusion.") || starts_with(it->first, "txtmlp.")) {
-                it = loras->erase(it);
-            } else {
-                ++it;
-            }
-        }
+        std::erase_if(*loras, [&](const auto& entry) { return is_text_fusion(entry.first); });
     }
     vf::sync_current_thread_streams();
     mx::clear_cache();
@@ -1840,6 +1849,10 @@ void unload_timestep_mlp(Weights& w, LoraBypassMap* loras) {
     };
     std::erase_if(w.tensors, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     std::erase_if(w.validated_convrot_prefixes, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.validated_fp8_prefixes, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.validated_fp8_scales, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.validated_fp4_prefixes, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
+    std::erase_if(w.validated_fp4_scales, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     if (loras) {
         std::erase_if(*loras, [&](const auto& entry) { return is_timestep_mlp(entry.first); });
     }

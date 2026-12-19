@@ -21,6 +21,7 @@ enum class StorageKind : int {
     Fp8Scaled = 2,
     Fp8PerRow = 3,
     Fp8Block128 = 4,
+    Mxfp4 = 5,
 };
 
 struct ConvRotSpec {
@@ -42,6 +43,14 @@ struct Fp8QuantActivation {
     bool block128 = false;
 
     Fp8QuantActivation() : x_q(0), x_scale(0.0f), x_orig(0.0f) {}
+};
+
+struct Mxfp4QuantActivation {
+    Array x_q;      // uint8 [..., K/2] packed OCP FP4 E2M1FN (low nibble even, high nibble odd)
+    Array x_scale;  // uint8 [..., K/32] OCP E8M0 per-32 block scales
+    Array x_orig;   // original unquantized input for FP16/BF16 LoRA bypass
+
+    Mxfp4QuantActivation() : x_q(0), x_scale(0), x_orig(0.0f) {}
 };
 
 struct LoraBypass {
@@ -67,11 +76,18 @@ Array normalize_weight_scale(const Array& raw_scale, int out_features, const std
 bool is_int8_convrot_layer(const Weights& w, const std::string& prefix);
 
 // Classifies the weight storage kind at `prefix` (Dense, Int8ConvRot, Fp8Scaled,
-// Fp8PerRow, or Fp8Block128). Throws std::runtime_error on malformed FP8 metadata.
+// Fp8PerRow, Fp8Block128, or Mxfp4). Throws std::runtime_error on malformed metadata.
 StorageKind classify_layer(const Weights& w, const std::string& prefix);
 
 // Returns true when `w` contains a supported scaled FP8 E4M3FN layer at `prefix`.
 bool is_fp8_layer(const Weights& w, const std::string& prefix);
+
+// Returns true when `w` contains a supported MXFP4 (G=32) layer at `prefix`.
+bool is_fp4_layer(const Weights& w, const std::string& prefix);
+
+// Returns the logical input feature width K for the weight at `prefix`
+// (2 * shape(1) for packed FP4 layers, shape(1) otherwise).
+int logical_in_features(const Weights& w, const std::string& prefix);
 
 // Batch-evaluates and validates all int8_convrot metadata in `w` and normalizes
 // `.weight_scale` tensors in place to contiguous 1D float32 [out_features].
@@ -84,6 +100,11 @@ int prepare_convrot_weights(Weights& w);
 // float32. Rejects MXFP8/NVFP4/unknown FP8 specs fail-closed.
 // Returns the number of FP8 layers prepared.
 int prepare_fp8_weights(Weights& w);
+
+// Batch-evaluates and validates all MXFP4 (G=32) layers in `w`, caching scale
+// and `.comfy_quant` validity so hot paths avoid synchronous mx::eval.
+// Returns the number of MXFP4 layers prepared.
+int prepare_fp4_weights(Weights& w);
 
 // Infers the float activation dtype from a weight tensor, defaulting to
 // bfloat16 when the tensor is stored as int8 or uint8 (FP8).
@@ -135,6 +156,17 @@ Fp8QuantActivation quantize_fp8_block128(const Array& x);
 // Decodes an OCP FP8 E4M3FN uint8 array to float32.
 Array decode_fp8_e4m3fn_array(const Array& x_u8);
 
+// Decodes a packed OCP FP4 E2M1FN uint8 array [..., K/2] to float32 [..., K].
+Array decode_fp4_e2m1fn_array(const Array& x_u8);
+
+// Decodes an OCP E8M0 uint8 exponent array to float32 (0xFF -> NaN).
+Array decode_e8m0_array(const Array& e_u8);
+
+// Dynamically quantizes activation `x` per row and per 32-element K block to
+// packed OCP FP4 E2M1FN (`uint8 [..., K/2]`) and OCP E8M0 scales (`uint8 [..., K/32]`)
+// with 0 KB TG-SRAM. Propagates NaN/Inf to E8M0 scale = 0xFF.
+Mxfp4QuantActivation quantize_mxfp4_block32(const Array& x);
+
 // Projects a quantized FP8 activation against an Fp8Scaled, Fp8PerRow, or
 // Fp8Block128 layer at `prefix` (plus optional bias and high-precision LoRA
 // bypasses), returning `out_dtype`. Uses Apple11 Metal 4.1 NAX tensor_inline
@@ -143,6 +175,14 @@ Array decode_fp8_e4m3fn_array(const Array& x_u8);
 Array linear_fp8(const Fp8QuantActivation& qx, const Weights& w,
                  const std::string& prefix, mx::Dtype out_dtype,
                  std::span<const LoraBypass> loras = {});
+
+// Projects a quantized MXFP4 activation against an Mxfp4 (G=32) layer at `prefix`
+// (plus optional bias and high-precision LoRA bypasses), returning `out_dtype`.
+// Uses Apple11 Metal 4.1 NAX tensor_inline when available and aligned, and falls
+// back to exact decoded FP32 reference otherwise or when `VESPERFORGE_FP4_REF=1`.
+Array linear_mxfp4(const Mxfp4QuantActivation& qx, const Weights& w,
+                   const std::string& prefix, mx::Dtype out_dtype,
+                   std::span<const LoraBypass> loras = {});
 
 // Projects a pre-rotated activation against an int8_convrot layer at `prefix`
 // (plus optional bias and unrotated LoRA bypass list), returning `out_dtype`.
