@@ -618,3 +618,75 @@ async fn dynamic_catalog_excludes_non_chat_models_and_persists_length_from_the_p
     kernel.shutdown().await;
     upstream.abort();
 }
+
+struct ReasoningOnlyModel {
+    finish_reason: FinishReason,
+}
+
+impl Model for ReasoningOnlyModel {
+    fn family(&self) -> &str {
+        "fixture"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: ModelRequest,
+        sink: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        let finish_reason = self.finish_reason;
+        Box::pin(async move {
+            sink(Delta::Reasoning("long plan thought".to_owned()));
+            Ok(ModelTurn {
+                reasoning: "long plan thought".to_owned(),
+                finish_reason,
+                ..ModelTurn::default()
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasoning_only_finish_emits_empty_assistant_with_finish_reason() {
+    for finish_reason in [
+        FinishReason::Stop,
+        FinishReason::Length,
+        FinishReason::ContentFilter,
+        FinishReason::Unknown,
+    ] {
+        let fixture = Fixture::new();
+        let kernel = fixture.start(Arc::new(ReasoningOnlyModel { finish_reason }));
+        let addr = fixture.open(&kernel).await;
+        let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+        let run = kernel.dispatch(prompt(&addr)).await.unwrap().run.unwrap();
+        let mut committed = Vec::new();
+        loop {
+            let env = events.next().await.expect("run event stream closed");
+            match env.ev {
+                ServerEvent::NodeCommitted { node, .. } => committed.push(node),
+                ServerEvent::RunState { run_id, phase, .. }
+                    if run_id == run && phase != RunPhase::Running =>
+                {
+                    assert_eq!(phase, RunPhase::Done, "{:?}", kernel.snapshot(&addr).unwrap().run);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let reasoning = committed
+            .iter()
+            .find(|node| node.kind == NodeKind::Reasoning)
+            .expect("reasoning node must be committed");
+        let assistant = committed
+            .iter()
+            .find(|node| node.kind == NodeKind::Assistant)
+            .expect("assistant node must be committed for reasoning-only finish");
+        assert_eq!(reasoning.body, "long plan thought");
+        assert_eq!(assistant.body, "");
+        assert_eq!(assistant.gen_id, reasoning.gen_id);
+        assert_eq!(
+            assistant.meta.as_ref().unwrap()["finish_reason"],
+            json!(finish_reason)
+        );
+        kernel.shutdown().await;
+    }
+}

@@ -3236,9 +3236,7 @@ impl SessionKernel {
             let gen_id = Some(tx.last_insert_rowid());
             let mut nodes = Vec::new();
             let has_reasoning = !turn.reasoning.is_empty() || turn.opaque.is_some();
-            let emit_assistant = !turn.text.is_empty()
-                || (turn.tool_calls.is_empty()
-                    && (!has_reasoning || turn.finish_reason == super::model::FinishReason::Length));
+            let emit_assistant = !turn.text.is_empty() || turn.tool_calls.is_empty();
             let mut pending_reply_meta = reply_meta;
             if has_reasoning {
                 let mut meta = serde_json::Map::new();

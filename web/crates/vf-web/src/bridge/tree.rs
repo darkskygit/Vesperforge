@@ -155,7 +155,9 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
             turn = Some(node.id);
         }
         if let Some(turn) = turn
-            && (standalone || matches!(node.kind, NodeKind::User | NodeKind::Assistant | NodeKind::ToolCall))
+            && (standalone
+                || matches!(node.kind, NodeKind::User | NodeKind::ToolCall)
+                || node.kind == NodeKind::Assistant && !node.body.trim().is_empty())
         {
             rows.push(Row {
                 id: node.id, turn, tip: node.id, kind: node.kind,

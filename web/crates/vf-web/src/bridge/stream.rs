@@ -74,6 +74,8 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
 
     let mut turns: Vec<StreamTurn> = Vec::new();
     let mut current: Option<StreamTurn> = None;
+    let mut empty_finish: Option<(String, bool, i64)> = None;
+    let mut turn_ready_plan = false;
     let mut timing = TurnTiming::default();
     let mut last_plan: Option<PlanSnapshot> = None;
 
@@ -82,9 +84,16 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
             NodeKind::User | NodeKind::Inject if node.kind == NodeKind::User
                 || node.meta.as_ref().is_some_and(|meta| meta.get("message").is_some() && meta.get("from").is_some()) =>
             {
-                if let Some(prev) = current.take() {
+                let steered = node.kind == NodeKind::User
+                    && node.meta.as_ref().is_some_and(|meta| meta.get("steered") == Some(&serde_json::Value::Bool(true)));
+                if let Some(mut prev) = current.take() {
+                    if !steered && let Some((finish_reason, had_reasoning, created_ms)) = empty_finish.take() {
+                        push_empty_reply_notice(&mut prev, &finish_reason, had_reasoning, created_ms);
+                    }
                     turns.push(prev);
                 }
+                empty_finish = None;
+                turn_ready_plan = false;
                 let hide_prompt = node.kind == NodeKind::Inject || plan_implement(node);
                 let (sib_idx, sibs) = super::tree::siblings(state, node.id)
                     .map_or((1, 1), |(pos, siblings)| (pos + 1, siblings.len()));
@@ -135,6 +144,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 });
             }
             NodeKind::Reasoning => {
+                empty_finish = None;
                 if let Some(turn) = current.as_mut() {
                     let duration = node
                         .meta
@@ -146,6 +156,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 }
             }
             NodeKind::ToolCall => {
+                empty_finish = None;
                 if let Some(turn) = current.as_mut() {
                     let tool_name = node
                         .meta
@@ -197,51 +208,55 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 }
             }
             NodeKind::ToolResult => {
+                empty_finish = None;
                 if let Some(turn) = current.as_mut() {
                     if let Some(meta) = node.meta.as_ref()
                         && meta.get("tool").and_then(serde_json::Value::as_str) == Some("update_plan")
                         && meta.get("is_error").and_then(serde_json::Value::as_bool) != Some(true)
                         && let Some(plan_val) = meta.get("plan")
                         && let Ok(plan) = serde_json::from_value::<PlanSnapshot>(plan_val.clone())
-                        && (!plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some())
                     {
-                        last_plan = Some(plan.clone());
-                        let is_pending = pending_plan_node == Some(node.id);
-                        let new_block = if is_pending {
-                            TurnBlock::Card(StreamCard::PlanCard(PlanCardData {
-                                node_id: node.id,
-                                title: plan.title,
-                                summary: plan.summary,
-                                items: plan.items,
-                                armed: true,
-                                focused: false,
-                                implement_tooltip: None,
-                                collapse_t: 1.0,
-                            }))
-                        } else {
-                            let existing_proxy = turn.blocks.iter().find_map(|b| match b {
-                                TurnBlock::Card(StreamCard::PlanRow(r)) => r.proxy_turn_node,
-                                _ => None,
-                            });
-                            TurnBlock::Card(StreamCard::PlanRow(PlanRowData {
-                                node_id: node.id,
-                                title: plan.title,
-                                summary: plan.summary,
-                                items: plan.items,
-                                dimmed: plan.ready_to_implement && existing_proxy.is_none(),
-                                is_live: false,
-                                proxy_turn_node: existing_proxy,
-                            }))
-                        };
-                        if let Some(slot) = turn.blocks.iter_mut().find(|b| {
-                            matches!(
-                                b,
-                                TurnBlock::Card(StreamCard::PlanRow(_) | StreamCard::PlanCard(_))
-                            )
-                        }) {
-                            *slot = new_block;
-                        } else {
-                            turn.blocks.push(new_block);
+                        let has_plan = !plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some();
+                        turn_ready_plan = plan.ready_to_implement && has_plan;
+                        if has_plan {
+                            last_plan = Some(plan.clone());
+                            let is_pending = pending_plan_node == Some(node.id);
+                            let new_block = if is_pending {
+                                TurnBlock::Card(StreamCard::PlanCard(PlanCardData {
+                                    node_id: node.id,
+                                    title: plan.title,
+                                    summary: plan.summary,
+                                    items: plan.items,
+                                    armed: true,
+                                    focused: false,
+                                    implement_tooltip: None,
+                                    collapse_t: 1.0,
+                                }))
+                            } else {
+                                let existing_proxy = turn.blocks.iter().find_map(|b| match b {
+                                    TurnBlock::Card(StreamCard::PlanRow(r)) => r.proxy_turn_node,
+                                    _ => None,
+                                });
+                                TurnBlock::Card(StreamCard::PlanRow(PlanRowData {
+                                    node_id: node.id,
+                                    title: plan.title,
+                                    summary: plan.summary,
+                                    items: plan.items,
+                                    dimmed: plan.ready_to_implement && existing_proxy.is_none(),
+                                    is_live: false,
+                                    proxy_turn_node: existing_proxy,
+                                }))
+                            };
+                            if let Some(slot) = turn.blocks.iter_mut().find(|b| {
+                                matches!(
+                                    b,
+                                    TurnBlock::Card(StreamCard::PlanRow(_) | StreamCard::PlanCard(_))
+                                )
+                            }) {
+                                *slot = new_block;
+                            } else {
+                                turn.blocks.push(new_block);
+                            }
                         }
                     }
                     note_end(turn, node.created_ms);
@@ -252,6 +267,23 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     timing.note(turn.node_id, node.meta.as_ref());
                     let before = turn.blocks.len();
                     push_prose(&mut turn.blocks, &node.body);
+                    if !node.body.trim().is_empty() {
+                        empty_finish = None;
+                    } else if let Some(finish_reason) = node
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("finish_reason"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if turn_ready_plan && finish_reason == "stop" {
+                            empty_finish = None;
+                        } else {
+                            let had_reasoning =
+                                matches!(turn.blocks.last(), Some(TurnBlock::Thought { .. }));
+                            empty_finish =
+                                Some((finish_reason.to_owned(), had_reasoning, node.created_ms));
+                        }
+                    }
                     if turn.blocks.len() > before || !node.body.trim().is_empty() {
                         note_end(turn, node.created_ms);
                     }
@@ -268,11 +300,19 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     NodeKind::Reasoning | NodeKind::ToolCall | NodeKind::ToolResult | NodeKind::SkippedToolResult | NodeKind::Assistant))
                     || node.kind == NodeKind::Compaction && next_turn.is_none() && is_running;
                 if let Some(turn) = current.as_mut().filter(|_| in_turn) {
+                    empty_finish = None;
                     turn.blocks.push(block);
                     note_end(turn, node.created_ms);
                     continue;
                 }
-                turns.extend(current.take());
+                if let Some(mut prev) = current.take() {
+                    if let Some((finish_reason, had_reasoning, created_ms)) = empty_finish.take() {
+                        push_empty_reply_notice(&mut prev, &finish_reason, had_reasoning, created_ms);
+                    }
+                    turns.push(prev);
+                }
+                empty_finish = None;
+                turn_ready_plan = false;
                 turns.push(StreamTurn {
                     node_id: node.id, is_fork: false, is_live: false, is_error: false, is_approval: false,
                     hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(),
@@ -280,11 +320,17 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     show_caret: false, caret_alpha: 0.0, receipt: None,
                 });
             }
+            NodeKind::Inject | NodeKind::System => {
+                empty_finish = None;
+            }
             // Config / PluginStatePatch noise is suppressed from the main timeline per `r2-carbon.md` §3.4.
             _ => {}
         }
     }
 
+    let suppress_empty_finish = active_run.is_some_and(|r| {
+        matches!(r.phase, RunPhase::Running | RunPhase::Parked) && !state.run_is_summary(active_bid)
+    });
     if let Some(mut last) = current.take() {
         if !is_running && let Some((_, message)) = state.run_failures.get(active_bid) {
             let (code, reason) = split_error_code(message);
@@ -294,6 +340,10 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 code,
                 has_image: !last.attachments.is_empty(),
             }));
+        } else if !suppress_empty_finish
+            && let Some((finish_reason, had_reasoning, created_ms)) = empty_finish.take()
+        {
+            push_empty_reply_notice(&mut last, &finish_reason, had_reasoning, created_ms);
         }
         if is_running && let Some(run) = active_run {
             last.is_live = true;
@@ -800,6 +850,35 @@ fn split_error_code(message: &str) -> (String, String) {
     (String::new(), rest.to_owned())
 }
 
+fn empty_reply_notice(finish_reason: &str, had_reasoning: bool) -> (String, String) {
+    let reason = match finish_reason {
+        "length" if had_reasoning => {
+            "The model hit the output limit during reasoning and produced no reply."
+        }
+        "length" => "The model hit the output limit and produced no reply.",
+        "content_filter" => "The model stopped due to a content filter and produced no reply.",
+        _ if had_reasoning => "The model ended after reasoning without a reply or tool call.",
+        _ => "The model ended without a reply or tool call.",
+    };
+    (finish_reason.to_owned(), reason.to_owned())
+}
+
+fn push_empty_reply_notice(
+    turn: &mut StreamTurn,
+    finish_reason: &str,
+    had_reasoning: bool,
+    created_ms: i64,
+) {
+    let (code, reason) = empty_reply_notice(finish_reason, had_reasoning);
+    turn.is_error = true;
+    turn.blocks.push(TurnBlock::Card(StreamCard::ErrorRecovery {
+        reason,
+        code,
+        has_image: !turn.attachments.is_empty(),
+    }));
+    note_end(turn, created_ms);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +948,302 @@ mod tests {
         assert_eq!(one.as_ref().map(|r| (r.prefill_tok_s, r.decode_tok_s)), None, "{one:?}");
 
         assert_eq!(timing.receipt(5, None, None, None), None, "a turn without figures has no line");
+    }
+
+    #[test]
+    fn empty_assistant_with_finish_reason_renders_recovery_card_only_on_empty_terminal_step() {
+        use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
+        use vf_harness_proto::tree::{Branch, Node, SessionMeta};
+
+        let make_node = |id: i64, parent_id: Option<i64>, kind: NodeKind, body: &str, meta: Option<serde_json::Value>| Node {
+            id,
+            session_uid: "s1".to_owned(),
+            parent_id,
+            gen_id: Some(1),
+            kind,
+            call_node_id: None,
+            call_id: None,
+            body: body.to_owned(),
+            body_bytes: None,
+            body_truncated: false,
+            meta,
+            blobs: Vec::new(),
+            created_ms: id * 1000,
+        };
+        let state_with = |nodes: Vec<Node>, phase: RunPhase| {
+            let mut state = ClientState::new(false);
+            state.session = Some(SessionMeta {
+                uid: "s1".to_owned(),
+                workspace_root: "/repo".to_owned(),
+                title: "Sample".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 1,
+                archived: false,
+            });
+            state.branches.insert(
+                "main".to_owned(),
+                Branch {
+                    session_uid: "s1".to_owned(),
+                    id: "main".to_owned(),
+                    name: "main".to_owned(),
+                    head_node_id: None,
+                    rev: 0,
+                    updated_ms: 1,
+                },
+            );
+            for node in nodes {
+                state.apply_server_event(ServerEventEnvelope {
+                    seq: state.last_seq + 1,
+                    event: ServerEvent::NodeCommitted {
+                        session_uid: "s1".to_owned(),
+                        branch_id: "main".to_owned(),
+                        node,
+                    },
+                });
+            }
+            state.apply_server_event(ServerEventEnvelope {
+                seq: state.last_seq + 1,
+                event: ServerEvent::RunState {
+                    session_uid: "s1".to_owned(),
+                    branch_id: "main".to_owned(),
+                    run_id: 1,
+                    epoch: 1,
+                    phase,
+                    resume_turn_key: None,
+                },
+            });
+            state
+        };
+
+        for (finish_reason, with_reasoning, expected_reason) in [
+            ("stop", true, "The model ended after reasoning without a reply or tool call."),
+            ("length", true, "The model hit the output limit during reasoning and produced no reply."),
+            ("content_filter", true, "The model stopped due to a content filter and produced no reply."),
+            ("unknown", true, "The model ended after reasoning without a reply or tool call."),
+            ("stop", false, "The model ended without a reply or tool call."),
+            ("length", false, "The model hit the output limit and produced no reply."),
+        ] {
+            let mut nodes = vec![make_node(1, None, NodeKind::User, "Plan this", None)];
+            let mut parent = Some(1);
+            if with_reasoning {
+                nodes.push(make_node(2, parent, NodeKind::Reasoning, "long thought", None));
+                parent = Some(2);
+            }
+            nodes.push(make_node(
+                3,
+                parent,
+                NodeKind::Assistant,
+                "",
+                Some(serde_json::json!({"finish_reason": finish_reason})),
+            ));
+            let turns = build_stream_turns(&state_with(nodes, RunPhase::Done), 0);
+            assert_eq!(turns.len(), 1);
+            assert!(turns[0].is_error, "finish_reason={finish_reason}");
+            assert!(matches!(
+                turns[0].blocks.last(),
+                Some(TurnBlock::Card(StreamCard::ErrorRecovery { reason, code, .. }))
+                    if reason == expected_reason && code == finish_reason
+            ), "unexpected blocks for {finish_reason}: {:?}", turns[0].blocks);
+        }
+
+        // Active non-summary runs suppress the card until settled, while reload and background summary still show it.
+        for phase in [RunPhase::Running, RunPhase::Parked] {
+            let phase_nodes = vec![
+                make_node(1, None, NodeKind::User, "Plan this", None),
+                make_node(2, Some(1), NodeKind::Reasoning, "thinking", None),
+                make_node(3, Some(2), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            ];
+            let phase_turns = build_stream_turns(&state_with(phase_nodes, phase), 0);
+            assert!(!phase_turns[0].is_error, "phase={phase:?}");
+            assert!(
+                !phase_turns[0].blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. }))),
+                "unexpected error card for phase={phase:?}"
+            );
+        }
+
+        let mut reloaded_state = state_with(
+            vec![
+                make_node(1, None, NodeKind::User, "Plan this", None),
+                make_node(2, Some(1), NodeKind::Reasoning, "thinking", None),
+                make_node(3, Some(2), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            ],
+            RunPhase::Done,
+        );
+        reloaded_state.active_runs.clear();
+        let reloaded_turns = build_stream_turns(&reloaded_state, 0);
+        assert!(reloaded_turns[0].is_error);
+
+        let mut summary_state = state_with(
+            vec![
+                make_node(1, None, NodeKind::User, "Plan this", None),
+                make_node(2, Some(1), NodeKind::Reasoning, "thinking", None),
+                make_node(3, Some(2), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            ],
+            RunPhase::Running,
+        );
+        summary_state.remember_run_turn_key(1, crate::state::BRANCH_SUMMARY_TURN_KEY.to_owned());
+        let summary_turns = build_stream_turns(&summary_state, 0);
+        assert!(summary_turns[0].is_error);
+
+        // Ready-to-implement plan followed by silent stop is normal, while length and content_filter still warn.
+        let plan_meta = serde_json::json!({
+            "tool": "update_plan",
+            "plan": {
+                "title": "Plan",
+                "summary": "Ready",
+                "items": [{"id": "1", "title": "Step 1", "status": "pending"}],
+                "branch_id": "main",
+                "ready_to_implement": true,
+                "updated_node_id": 2
+            }
+        });
+        for (finish_reason, expect_error) in [("stop", false), ("length", true), ("content_filter", true)] {
+            let plan_nodes = vec![
+                make_node(1, None, NodeKind::User, "Make a plan", None),
+                make_node(2, Some(1), NodeKind::ToolResult, "ok", Some(plan_meta.clone())),
+                make_node(3, Some(2), NodeKind::Reasoning, "done", None),
+                make_node(4, Some(3), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": finish_reason}))),
+            ];
+            let plan_turns = build_stream_turns(&state_with(plan_nodes, RunPhase::Done), 0);
+            assert_eq!(plan_turns[0].is_error, expect_error, "plan finish_reason={finish_reason}");
+            assert_eq!(
+                plan_turns[0].blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. }))),
+                expect_error,
+                "plan finish_reason={finish_reason}"
+            );
+        }
+
+        // In-turn compaction and non-turn-start Inject/System clear pending empty_finish.
+        let in_turn_compaction_nodes = vec![
+            make_node(1, None, NodeKind::User, "Continue", None),
+            make_node(2, Some(1), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            make_node(3, Some(2), NodeKind::Compaction, "summary", Some(serde_json::json!({"before": 100, "after": 20}))),
+            make_node(4, Some(3), NodeKind::Reasoning, "after compaction", None),
+        ];
+        let in_turn_compaction = build_stream_turns(&state_with(in_turn_compaction_nodes, RunPhase::Done), 0);
+        assert!(!in_turn_compaction[0].is_error);
+
+        for kind in [NodeKind::Inject, NodeKind::System] {
+            let trailing_nodes = vec![
+                make_node(1, None, NodeKind::User, "Continue", None),
+                make_node(2, Some(1), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+                make_node(3, Some(2), kind, "system note", None),
+            ];
+            let trailing_turns = build_stream_turns(&state_with(trailing_nodes, RunPhase::Done), 0);
+            assert!(!trailing_turns[0].is_error, "kind={kind:?}");
+        }
+
+        // Cross-User and standalone Compaction flush empty_finish onto the previous turn, while steered User does not.
+        let cross_user_nodes = vec![
+            make_node(1, None, NodeKind::User, "First", None),
+            make_node(2, Some(1), NodeKind::Reasoning, "thought", None),
+            make_node(3, Some(2), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            make_node(4, Some(3), NodeKind::User, "Second", None),
+            make_node(5, Some(4), NodeKind::Assistant, "Answered", Some(serde_json::json!({"finish_reason": "stop"}))),
+        ];
+        let cross_user = build_stream_turns(&state_with(cross_user_nodes, RunPhase::Done), 0);
+        assert_eq!(cross_user.len(), 2);
+        assert!(cross_user[0].is_error);
+        assert!(!cross_user[1].is_error);
+
+        let steered_user_nodes = vec![
+            make_node(1, None, NodeKind::User, "First", None),
+            make_node(2, Some(1), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            make_node(3, Some(2), NodeKind::User, "Steer", Some(serde_json::json!({"steered": true}))),
+            make_node(4, Some(3), NodeKind::Assistant, "Answered", Some(serde_json::json!({"finish_reason": "stop"}))),
+        ];
+        let steered_user = build_stream_turns(&state_with(steered_user_nodes, RunPhase::Done), 0);
+        assert_eq!(steered_user.len(), 2);
+        assert!(!steered_user[0].is_error);
+        assert!(!steered_user[1].is_error);
+
+        // Title/summary-only ready plans without items allow silent stop while length still warns.
+        let summary_only_plan_meta = serde_json::json!({
+            "tool": "update_plan",
+            "plan": {
+                "title": "Plan",
+                "summary": "Ready without items",
+                "items": [],
+                "branch_id": "main",
+                "ready_to_implement": true,
+                "updated_node_id": 2
+            }
+        });
+        for (finish_reason, expect_error) in [("stop", false), ("length", true)] {
+            let summary_plan_nodes = vec![
+                make_node(1, None, NodeKind::User, "Make a plan", None),
+                make_node(2, Some(1), NodeKind::ToolResult, "ok", Some(summary_only_plan_meta.clone())),
+                make_node(3, Some(2), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": finish_reason}))),
+            ];
+            let summary_plan_turns = build_stream_turns(&state_with(summary_plan_nodes, RunPhase::Done), 0);
+            assert_eq!(summary_plan_turns[0].is_error, expect_error, "summary-only plan finish_reason={finish_reason}");
+        }
+
+        // Empty plans with ready_to_implement true or false do not swallow an empty stop.
+        for ready in [false, true] {
+            let cleared_plan_meta = serde_json::json!({
+                "tool": "update_plan",
+                "plan": {
+                    "items": [],
+                    "branch_id": "main",
+                    "ready_to_implement": ready,
+                    "updated_node_id": 3
+                }
+            });
+            let cleared_plan_nodes = vec![
+                make_node(1, None, NodeKind::User, "Make a plan", None),
+                make_node(2, Some(1), NodeKind::ToolResult, "ok", Some(plan_meta.clone())),
+                make_node(3, Some(2), NodeKind::ToolResult, "cleared", Some(cleared_plan_meta)),
+                make_node(4, Some(3), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            ];
+            let cleared_plan_turns = build_stream_turns(&state_with(cleared_plan_nodes, RunPhase::Done), 0);
+            assert!(cleared_plan_turns[0].is_error, "empty plan ready={ready}");
+        }
+
+        let standalone_compaction_nodes = vec![
+            make_node(1, None, NodeKind::User, "First", None),
+            make_node(2, Some(1), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "length"}))),
+            make_node(3, Some(2), NodeKind::Compaction, "handoff", Some(serde_json::json!({"before": 100, "after": 20}))),
+        ];
+        let standalone_compaction = build_stream_turns(&state_with(standalone_compaction_nodes, RunPhase::Done), 0);
+        assert_eq!(standalone_compaction.len(), 2);
+        assert!(standalone_compaction[0].is_error);
+
+        // run_failures takes precedence over empty_finish without duplicating ErrorRecovery cards.
+        let mut failed_state = state_with(
+            vec![
+                make_node(1, None, NodeKind::User, "First", None),
+                make_node(2, Some(1), NodeKind::Assistant, "", Some(serde_json::json!({"finish_reason": "stop"}))),
+            ],
+            RunPhase::Failed,
+        );
+        failed_state.run_failures.insert("main".to_owned(), (1, "model: HTTP 500: upstream error".to_owned()));
+        let failed_turns = build_stream_turns(&failed_state, 0);
+        let cards: Vec<_> = failed_turns[0].blocks.iter().filter(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. }))).collect();
+        assert_eq!(cards.len(), 1);
+        assert!(matches!(
+            cards[0],
+            TurnBlock::Card(StreamCard::ErrorRecovery { code, reason, .. })
+                if code == "HTTP 500" && reason == "upstream error"
+        ));
+
+        // Normal non-empty reply with finish_reason="length" renders prose without an error card.
+        let partial_nodes = vec![
+            make_node(1, None, NodeKind::User, "Plan this", None),
+            make_node(2, Some(1), NodeKind::Assistant, "Partial answer", Some(serde_json::json!({"finish_reason": "length"}))),
+        ];
+        let partial_turns = build_stream_turns(&state_with(partial_nodes, RunPhase::Done), 0);
+        assert!(!partial_turns[0].is_error);
+        assert!(matches!(partial_turns[0].blocks.as_slice(), [TurnBlock::Prose(text)] if text == "Partial answer"));
+
+        // Whitespace-only assistant followed by a tool call must not render an error card.
+        let tool_nodes = vec![
+            make_node(1, None, NodeKind::User, "Plan this", None),
+            make_node(2, Some(1), NodeKind::Assistant, "   ", Some(serde_json::json!({"finish_reason": "tool_calls"}))),
+            make_node(3, Some(2), NodeKind::ToolCall, "{}", Some(serde_json::json!({"tool": "read"}))),
+        ];
+        let tool_turns = build_stream_turns(&state_with(tool_nodes, RunPhase::Done), 0);
+        assert!(!tool_turns[0].is_error);
+        assert!(!tool_turns[0].blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. }))));
     }
 }
