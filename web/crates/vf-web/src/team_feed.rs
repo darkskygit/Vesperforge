@@ -288,6 +288,7 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
                     hide_prompt: published.is_none(),
                     prompt: published.map_or_else(String::new, |post| post.body.clone()),
                     wake: None,
+                    session_message: None,
                     attachments: Vec::new(),
                     sibling_idx: 1,
                     sibling_total: 1,

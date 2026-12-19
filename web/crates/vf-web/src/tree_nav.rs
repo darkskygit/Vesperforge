@@ -296,6 +296,7 @@ pub(crate) fn render(
         } else {
             let s = NODE_ICON_SIZE;
             scene.icon(if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) { IconId::Handoff }
+                else if row.kind == NodeKind::Inject { IconId::External }
                 else if row.kind == NodeKind::ToolCall { IconId::Terminal } else { IconId::Chat },
                 Rect::new(nx - s * 0.5, cy - s * 0.5, s, s), color, ICON_STROKE);
         }
@@ -367,7 +368,7 @@ pub(crate) fn render(
         }
         scene.push_clip(Rect::new(tx, r.y, width, r.h));
         let tm = TypeRole::Ui.metrics();
-        let ink = if indices.is_empty() && row.active && (row.kind == NodeKind::User || row.steps == 0 && !row.inner
+        let ink = if indices.is_empty() && row.active && (matches!(row.kind, NodeKind::User | NodeKind::Inject) || row.steps == 0 && !row.inner
             && matches!(row.kind, NodeKind::Summary | NodeKind::Compaction)) { pal.fg1 } else { pal.fg2 };
         match_label(
             scene, &measurer, Rect::new(tx, cy - tm.line_height * 0.5, width, tm.line_height), &title, tm,

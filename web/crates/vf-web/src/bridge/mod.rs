@@ -33,6 +33,20 @@ pub(crate) fn exec_command_str(exec: &ExecOverlay) -> Option<String> {
     if let Some(cmd) = exec.ui_details.get("command").or_else(|| exec.ui_details.get("cmd")).and_then(Value::as_str) {
         return Some(cmd.to_owned());
     }
+    let args = exec.record.final_args.as_ref().filter(|v| !v.is_null()).unwrap_or(&exec.ui_details);
+    if exec.tool_name == "session_send" {
+        let target = args.get("session").and_then(Value::as_str).unwrap_or("");
+        let preview = args.get("message").and_then(Value::as_str).map(first_line).unwrap_or_default();
+        return Some(if preview.is_empty() {
+            format!("session_send -> {target}")
+        } else {
+            format!("session_send -> {target}: {preview}")
+        });
+    }
+    if exec.tool_name == "session_archive" {
+        let target = args.get("session").and_then(Value::as_str).unwrap_or("");
+        return Some(format!("session_archive -> {target}"));
+    }
     matches!(exec.tool_name.as_str(), "bash" | "shell" | "run_command").then(|| exec.tool_name.clone())
 }
 
@@ -180,4 +194,70 @@ pub(super) fn first_line(text: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ClientState;
+    use vf_harness_proto::tree::{ExecClass, ExecRecord, ExecStatus};
+
+    fn overlay(tool: &str, args: Value) -> ExecOverlay {
+        let mut state = ClientState::default();
+        state.execs.insert(
+            1,
+            ExecOverlay {
+                record: ExecRecord {
+                    call_node_id: 1,
+                    run_id: 1,
+                    class: ExecClass::Plugin,
+                    status: ExecStatus::Done,
+                    final_args: Some(args),
+                    file_path: None,
+                    before_recipe: None,
+                    after_recipe: None,
+                    receipt_recipe: None,
+                },
+                tool_name: tool.to_owned(),
+                duration_ms: None,
+                elapsed_s: None,
+                ui_details: Value::Null,
+                raw_output: String::new(),
+                is_error: false,
+                needs_approval: false,
+                denial_reason: None,
+                sandbox_blocked: None,
+                sandbox_failure: None,
+                sandbox_details: None,
+                sandbox_decision: Default::default(),
+                had_approval: false,
+                interrupted: false,
+                adopted_from_branch: None,
+                pending_approval: None,
+                approval_reason: None,
+                approval_source: None,
+                session_rule: None,
+                approved_by_rule: None,
+                policy_blocked: None,
+            },
+        );
+        state.execs.remove(&1).unwrap()
+    }
+
+    #[test]
+    fn exec_command_str_formats_session_write_tools() {
+        let send = overlay(
+            "session_send",
+            serde_json::json!({"session": "s-123", "message": "First line\nSecond line"}),
+        );
+        assert_eq!(
+            exec_command_str(&send).as_deref(),
+            Some("session_send -> s-123: First line")
+        );
+        let archive = overlay("session_archive", serde_json::json!({"session": "s-123"}));
+        assert_eq!(
+            exec_command_str(&archive).as_deref(),
+            Some("session_archive -> s-123")
+        );
+    }
 }

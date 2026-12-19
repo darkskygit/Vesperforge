@@ -40,7 +40,9 @@ use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
 use crate::kernel::memory::{MEMORY_TOOLS, MEMORY_WRITE};
 use crate::builtin::job_tools::{JOB_LIST, JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
-use crate::builtin::session::{SESSION_LIST, SESSION_READ, SESSION_TOOLS, SET_TITLE};
+use crate::builtin::session::{
+    SESSION_ARCHIVE, SESSION_LIST, SESSION_READ, SESSION_SEND, SESSION_TOOLS, SET_TITLE,
+};
 use crate::builtin::team::{
     MEMBER_DIFF, MemberDiffArgs, RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire,
 };
@@ -543,7 +545,7 @@ async fn wait_approval_interrupt(
         if *rx.borrow_and_update() {
             return Ok(ApprovalInterrupt::Cancelled);
         }
-        if kernel.has_queued_steer(run_id)? {
+        if kernel.has_human_queued_steer(run_id)? {
             return Ok(ApprovalInterrupt::Steered);
         }
         if rx.changed().await.is_err() {
@@ -1414,6 +1416,12 @@ impl SessionKernel {
         }
         let mut tools = snap.tools();
         retain_session_tools(conn, session_id, &mut tools, &snap)?;
+        if !self.capabilities.background_jobs {
+            tools.retain(|tool| tool.name != SESSION_SEND);
+        }
+        if addr.branch != "main" {
+            tools.retain(|tool| !matches!(tool.name.as_str(), SESSION_SEND | SESSION_ARCHIVE));
+        }
         Ok(PromptSnapshot { rev: snap.rev, tools, sections: snap.sections() })
     }
 
@@ -1500,12 +1508,7 @@ impl SessionKernel {
             if !self.owns_run(addr, start)? {
                 return Ok(Some(End::Fenced));
             }
-            let queued: bool =
-                self.with_db(|conn| {
-                    Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM steer_queue WHERE run_id=?1 AND status='queued')",
-                [start.run_id], |r|r.get(0))?)
-                })?;
+            let queued = self.has_any_queued_steer(start.run_id)?;
             if queued {
                 self.unpark(addr, start)?;
                 return Ok(None);
@@ -1599,6 +1602,9 @@ async fn run_tool(
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
     let retires = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == RETIRE_MEMBER;
     let inspects = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == MEMBER_DIFF;
+    let session_write = origin == Origin::Core
+        && tool_id == SESSION_TOOLS
+        && matches!(call.name.as_str(), SESSION_SEND | SESSION_ARCHIVE);
     // Plan mode denies a call that has side effects by policy below, whoever makes it.
     let refused = match call.name.as_str() {
         _ if plan && class != ExecClass::Read => None,
@@ -1631,6 +1637,37 @@ async fn run_tool(
         {
             Some("only a single-agent session or a team lead can inspect other sessions")
         }
+        SESSION_SEND | SESSION_ARCHIVE
+            if origin == Origin::Core
+                && tool_id == SESSION_TOOLS
+                && (!principal.is_root() || addr.branch != "main") =>
+        {
+            Some("only a root session on the main branch can send to or archive another session")
+        }
+        SESSION_SEND | SESSION_ARCHIVE
+            if origin == Origin::Core
+                && tool_id == SESSION_TOOLS
+                && kernel.is_member(start.session_id)?
+                && !kernel.with_db(|conn| team::leads(conn, start.session_id))? =>
+        {
+            Some("only a single-agent session or a team lead can send to or archive another session")
+        }
+        SESSION_SEND | SESSION_ARCHIVE
+            if origin == Origin::Core
+                && tool_id == SESSION_TOOLS
+                && team
+                    .as_ref()
+                    .is_some_and(|t| t.preset.access == SandboxMode::ReadOnly) =>
+        {
+            Some("a read-only team cannot send to or archive another session")
+        }
+        SESSION_SEND
+            if origin == Origin::Core
+                && tool_id == SESSION_TOOLS
+                && (!kernel.capabilities.background_jobs || !capabilities.background_jobs) =>
+        {
+            Some("session_send requires a persistent host with background runs")
+        }
         _ => None,
     };
     if let Some(reason) = refused {
@@ -1647,6 +1684,7 @@ async fn run_tool(
     // boundary confines a command to reads, so it does not take the write lease either.
     let turn = (writers::writes(class)
         && !retires
+        && !session_write
         && !plan
         && team
             .as_ref()
@@ -2137,7 +2175,7 @@ async fn run_tool(
             call.name.clone(),
             args.clone(),
         );
-        let out = tokio::task::spawn_blocking(move || k.run_session_tool(&a, &s, &t, &v))
+        let out = tokio::task::spawn_blocking(move || k.run_session_tool(&a, &s, call_node, &t, &v))
             .await
             .map_err(|err| KernelError::HostActionFailed(format!("session tool failed: {err}")))??;
         (out, StatePatch::default())
@@ -2991,7 +3029,10 @@ impl SessionKernel {
         self.read_async(move |conn| {
             let tx = conn.transaction()?;
             let conn = &tx;
-            let prompt = kernel.prompt_snapshot_in(conn, &addr, start.session_id, &start.inherited_guards)?;
+            let mut prompt = kernel.prompt_snapshot_in(conn, &addr, start.session_id, &start.inherited_guards)?;
+            if !start.capabilities.background_jobs {
+                prompt.tools.retain(|tool| tool.name != SESSION_SEND);
+            }
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row(
                 "SELECT tail_node_id FROM run WHERE id = ?1",
@@ -3025,9 +3066,24 @@ impl SessionKernel {
         }).await
     }
 
-    /// Moves queued steer entries into the run as `User(steered = true)` nodes. Runs only at a
-    /// step boundary: after a tool batch committed and before the next model call.
-    fn has_queued_steer(&self, run_id: i64) -> Result<bool, KernelError> {
+    /// Whether a human steer waits on `run_id`. Cross-session deliveries carry `meta.from_session`
+    /// and never preempt streaming or auto-deny pending approvals.
+    fn has_human_queued_steer(&self, run_id: i64) -> Result<bool, KernelError> {
+        self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM steer_queue
+                     WHERE run_id = ?1 AND status = 'queued'
+                       AND json_extract(payload_json, '$.meta.from_session') IS NULL
+                 )",
+                [run_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// Whether any queued entry (human steer or cross-session delivery) waits on `run_id`.
+    fn has_any_queued_steer(&self, run_id: i64) -> Result<bool, KernelError> {
         self.with_db(|conn| {
             Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM steer_queue WHERE run_id = ?1 AND status = 'queued')",
@@ -3040,7 +3096,11 @@ impl SessionKernel {
     fn has_pending_human_inbound(&self, run_id: i64, session_id: i64) -> Result<bool, KernelError> {
         self.with_db(|conn| {
             Ok(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM steer_queue WHERE run_id = ?1 AND status = 'queued')
+                "SELECT EXISTS(
+                     SELECT 1 FROM steer_queue
+                     WHERE run_id = ?1 AND status = 'queued'
+                       AND json_extract(payload_json, '$.meta.from_session') IS NULL
+                 )
                      OR EXISTS(
                          SELECT 1 FROM delivery d
                          JOIN message m ON m.id = d.message_id
@@ -3180,16 +3240,42 @@ impl SessionKernel {
             let mut nodes = Vec::new();
             let mut attachments = Vec::new();
             for (_, op_id, payload) in &queued {
-                let content: Vec<ContentPart> = serde_json::from_str(payload).map_err(|e| KernelError::Invalid(e.to_string()))?;
-                nodes.push((
-                    NodeKind::User,
-                    None,
-                    None,
-                    None,
-                    super::content_text(&content),
-                    super::content_meta(&content, Some(json!({ "steered": true, "op_id": op_id }))),
-                ));
-                attachments.push(content);
+                let raw: Value = serde_json::from_str(payload)
+                    .map_err(|e| KernelError::Invalid(e.to_string()))?;
+                if let Some(obj) = raw.as_object()
+                    && let Some(meta_val) = obj.get("meta")
+                    && meta_val.get("from_session").is_some()
+                {
+                    let content: Vec<ContentPart> = serde_json::from_value(
+                        obj.get("content").cloned().unwrap_or(Value::Array(Vec::new())),
+                    )
+                    .map_err(|e| KernelError::Invalid(e.to_string()))?;
+                    let mut meta = meta_val.clone();
+                    if let Some(map) = meta.as_object_mut() {
+                        map.insert("op_id".to_owned(), json!(op_id));
+                    }
+                    nodes.push((
+                        NodeKind::Inject,
+                        None,
+                        None,
+                        None,
+                        super::content_text(&content),
+                        super::content_meta(&content, Some(meta)),
+                    ));
+                    attachments.push(content);
+                } else {
+                    let content: Vec<ContentPart> = serde_json::from_value(raw)
+                        .map_err(|e| KernelError::Invalid(e.to_string()))?;
+                    nodes.push((
+                        NodeKind::User,
+                        None,
+                        None,
+                        None,
+                        super::content_text(&content),
+                        super::content_meta(&content, Some(json!({ "steered": true, "op_id": op_id }))),
+                    ));
+                    attachments.push(content);
+                }
             }
             let (ids, _) = append_chain(tx, &addr, &start, nodes, &attachments, &mut envs)?;
             for ((seq, _, _), id) in queued.iter().zip(&ids) {
@@ -3677,6 +3763,14 @@ impl SessionKernel {
                         .map(|grant| grant.view(&binding.workspace)),
                 }
             });
+            let session_reason = if origin == Origin::Core
+                && plugin_id == SESSION_TOOLS
+                && matches!(call.name.as_str(), SESSION_SEND | SESSION_ARCHIVE)
+            {
+                self.session_approval_reason(tx, start.session_id, args)?
+            } else {
+                None
+            };
             let mut envs = subtask::approval(tx,start,addr,
                 ServerEvent::ApprovalRequested {
                     session_uid: addr.session.clone(),
@@ -3686,7 +3780,9 @@ impl SessionKernel {
                     tool: call.name.clone(),
                     args: actuation.map_or(args, |(_, _, original)| original).clone(),
                     principal: principal.label(),
-                    reason: actuation.and_then(|(reason, _, _)| reason.clone()),
+                    reason: actuation
+                        .and_then(|(reason, _, _)| reason.clone())
+                        .or(session_reason),
                     session_rule,
                     scope_tags: if call.name == JOB_START {
                         vec!["background".to_owned()]
@@ -4220,12 +4316,15 @@ pub(super) fn retain_session_tools(
     let member = team::member_for(conn, session)?.is_some();
     let leads = team::leads(conn, session)?;
     let names = super::sessions::names_itself(conn, session)?;
-    let mcp = !member || team::run_policy(conn, session)? == Some(RunPolicy::HOST);
+    let team_policy = team::run_policy(conn, session)?;
+    let mcp = !member || team_policy == Some(RunPolicy::HOST);
+    let readonly_team = team_policy.is_some_and(|preset| preset.access == SandboxMode::ReadOnly);
     tools.retain(|tool| match tool.name.as_str() {
         SEND | WAIT_FOR => member,
         START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF => leads,
         SET_TITLE => names,
         SESSION_LIST | SESSION_READ => !member || leads,
+        SESSION_SEND | SESSION_ARCHIVE => !member || (leads && !readonly_team),
         MEMORY_WRITE => !member && !leads,
         _ => (tool.class != ExecClass::Mcp || mcp)
             && !snap.tool_with_origin(&tool.name).and_then(|(id, _, _)| snap.plugin_tool(id, &tool.name))

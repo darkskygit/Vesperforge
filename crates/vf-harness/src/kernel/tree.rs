@@ -769,10 +769,60 @@ const PROMPT_PREVIEW_CHARS: usize = 120;
 const REPLY_PREVIEW_CHARS: usize = 160;
 use vf_harness_proto::limits::MAX_DIFF_PAYLOAD_BYTES as MAX_DIFF_BYTES;
 
-/// Whether a node opens a new user turn (excluding mid-run steering and job wakeups).
+/// Whether a node is a single-agent `session_send` `NodeKind::Inject` (excluding team mail).
+pub(crate) fn is_solo_session_send(kind: NodeKind, meta: Option<&Value>) -> bool {
+    kind == NodeKind::Inject
+        && meta.is_some_and(|m| {
+            m.get("from_session").is_some_and(Value::is_string)
+                && !m.get("message").is_some_and(|v| !v.is_string())
+        })
+}
+
+/// Formats a single-line XML-free preview for a solo `session_send` `NodeKind::Inject` node.
+pub(crate) fn session_send_preview(meta: Option<&Value>) -> String {
+    let title = meta
+        .and_then(|m| m.get("from_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("another session");
+    let first = meta
+        .and_then(|m| m.get("message"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("");
+    let raw = if first.is_empty() {
+        format!("From {title}")
+    } else {
+        format!("From {title}  {first}")
+    };
+    preview_line(&raw, PROMPT_PREVIEW_CHARS)
+}
+
+/// Formats an XML-free detail prompt for a solo `session_send` `NodeKind::Inject` node.
+pub(crate) fn session_send_detail(meta: Option<&Value>) -> String {
+    let title = meta
+        .and_then(|m| m.get("from_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("another session");
+    let plain = meta
+        .and_then(|m| m.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if plain.is_empty() {
+        format!("From {title}")
+    } else {
+        format!("From {title}\n{plain}")
+    }
+}
+
+/// Whether a node opens a new turn (excluding mid-run steering, job wakeups and team mail).
 pub(crate) fn is_turn_start(kind: NodeKind, meta: Option<&Value>) -> bool {
-    kind == NodeKind::User
-        && !meta.is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some())
+    (kind == NodeKind::User
+        && !meta.is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some()))
+        || is_solo_session_send(kind, meta)
 }
 
 fn is_turn_boundary(chain: &[Node], idx: usize) -> bool {
@@ -1319,7 +1369,7 @@ pub(crate) fn session_tree(
 
     let mut stmt = conn.prepare_cached(
         "SELECT id, parent_id, gen_id, kind,
-                CASE WHEN kind IN ('user', 'assistant', 'summary', 'compaction') THEN substr(body, 1, 512) ELSE '' END,
+                CASE WHEN kind IN ('user', 'assistant', 'summary', 'compaction', 'inject') THEN substr(body, 1, 512) ELSE '' END,
                 meta_json, created_ms
          FROM node WHERE session_id = ?1 ORDER BY id ASC",
     )?;
@@ -1412,7 +1462,11 @@ pub(crate) fn session_tree(
                 Some(p_idx) => (Some(groups[p_idx].turn_node_id), groups[p_idx].depth + 1),
                 None => (None, 0),
             };
-            let mut prompt_preview = preview_line(&n.body_head, PROMPT_PREVIEW_CHARS);
+            let mut prompt_preview = if is_solo_session_send(n.kind, n.meta.as_ref()) {
+                session_send_preview(n.meta.as_ref())
+            } else {
+                preview_line(&n.body_head, PROMPT_PREVIEW_CHARS)
+            };
             if standalone && prompt_preview.is_empty() {
                 prompt_preview = if n.kind == NodeKind::Summary { "[Branch summary]" } else { "[Handoff summary]" }.to_owned();
             }
@@ -2001,6 +2055,8 @@ fn load_turn_slice(
              WHERE n.session_id = ?2
                AND NOT (n.kind = 'user' AND COALESCE(json_extract(n.meta_json, '$.steered'), 0) != 1
                         AND json_extract(n.meta_json, '$.job_wake') IS NULL)
+               AND NOT (n.kind = 'inject' AND json_type(n.meta_json, '$.from_session') = 'text'
+                        AND COALESCE(json_type(n.meta_json, '$.message'), 'text') = 'text')
                AND n.kind != 'summary'
          )
          SELECT {NODE_COLUMNS} FROM node n JOIN down ON n.id = down.id ORDER BY n.id"
@@ -2337,7 +2393,11 @@ pub(crate) fn turn_detail(
         turn_node_id,
         tip_node_id: resolved_tip,
         branch_id: resolved_branch_id,
-        prompt: turn_node.body.clone(),
+        prompt: if is_solo_session_send(turn_node.kind, turn_node.meta.as_ref()) {
+            session_send_detail(turn_node.meta.as_ref())
+        } else {
+            turn_node.body.clone()
+        },
         created_ms: turn_node.created_ms,
         bookmark_label: labels.get(&turn_node_id).cloned(),
         summary,

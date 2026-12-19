@@ -21,6 +21,8 @@ use crate::ext::ToolOutput;
 
 /// Scope of the idempotency key of a post that a model sends. The key is its call node.
 const CALL_SCOPE: &str = "call";
+/// Scope of the idempotency key of a cross-session post sent by `session_send`.
+pub(in crate::kernel) const SESSION_SEND_SCOPE: &str = "session_send";
 
 /// One member a post goes to, its team and the reason it was refused.
 struct Recipient {
@@ -102,7 +104,15 @@ pub(in crate::kernel) fn post_in_tx(
         return receipt(tx, id, &args.to);
     }
 
-    let recipients = match recipients(tx, team, sender, &args.to, false)? {
+    let recipients = match recipients(
+        tx,
+        team,
+        sender,
+        &args.to,
+        false,
+        args.reply_to,
+        args.needs_reply,
+    )? {
         Ok(recipients) => recipients,
         Err(reason) => return Ok(ToolOutput::error(reason)),
     };
@@ -365,6 +375,78 @@ fn commit_post(
     Ok(message)
 }
 
+/// Commits a cross-session `session_send` message to the lead of `target_team` with the caller's
+/// `call_node` as `source_node`. Returns `Ok(Ok(message_id))` when delivered or `Ok(Err(reason))`
+/// when refused by external inbox policy, archive state or exhausted wakes.
+pub(in crate::kernel) fn session_send_in_tx(
+    tx: &Transaction<'_>,
+    target_team: i64,
+    lead_id: i64,
+    lead_uid: &str,
+    caller_uid: &str,
+    caller_team: Option<i64>,
+    call_node: i64,
+    body: &str,
+    envs: &mut Vec<Envelope>,
+) -> Result<Result<i64, String>, KernelError> {
+    let (open, archived): (bool, bool) = tx.query_row(
+        "SELECT t.receive_external, s.archived
+         FROM team t JOIN session s ON s.id = t.lead_session_id
+         WHERE t.id = ?1",
+        [target_team],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !open {
+        return Ok(Err(NO_EXTERNAL.to_owned()));
+    }
+    if archived {
+        return Ok(Err(ARCHIVED.to_owned()));
+    }
+    if super::budget::wakes_used(tx, target_team)? {
+        return Ok(Err(WAKES_USED.to_owned()));
+    }
+    let op = call_node.to_string();
+    let existing: Option<(i64, String, String)> = tx
+        .query_row(
+            "SELECT id, body, target FROM message WHERE sender_scope = ?1 AND op = ?2",
+            params![SESSION_SEND_SCOPE, op],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((id, prev_body, prev_target)) = existing {
+        if prev_body != body || prev_target != lead_uid {
+            return Ok(Err("this call already sent a different message".to_owned()));
+        }
+        return Ok(Ok(id));
+    }
+    tx.execute(
+        "INSERT INTO message (sender_scope, op, body, target, reply_to, needs_reply, source_node, created_ms)
+         VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, ?6)",
+        params![SESSION_SEND_SCOPE, op, body, lead_uid, call_node, db::now_ms()],
+    )?;
+    let message = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO delivery (message_id, recipient, status, reason) VALUES (?1, ?2, 'delivered', NULL)",
+        params![message, lead_id],
+    )?;
+    let seq = next_seq(tx, target_team)?;
+    let addr = SessionAddr {
+        session: lead_uid.to_owned(),
+        branch: "main".to_owned(),
+    };
+    let mut value = json!({
+        "seq": seq,
+        "message": message,
+        "status": "delivered",
+        "from": caller_uid,
+    });
+    if let Some(from_team) = caller_team {
+        value["from_team"] = json!(from_team);
+    }
+    envs.push(mail_event(tx, lead_id, &addr, message, value)?);
+    Ok(Ok(message))
+}
+
 /// The receipt of a person's post, and whether an earlier command with its key made it.
 pub(in crate::kernel) struct PersonPost {
     pub message: i64,
@@ -481,7 +563,7 @@ pub(in crate::kernel) fn person_post_in_tx(
                 "a person posts to members of the team".to_owned(),
             ));
         }
-        match recipients(tx, team, 0, target, true)? {
+        match recipients(tx, team, 0, target, true, None, false)? {
             Ok(found) => {
                 for recipient in found {
                     if !frozen.iter().any(|seen| seen.session == recipient.session) {
@@ -671,15 +753,18 @@ fn canonical_target(tx: &Transaction<'_>, team: i64, target: &str) -> Result<Str
 ///
 /// A target outside the team must be the lead of another team. All teams of one harness database
 /// belong to one host and one person, so each can reach the others unless it turned that off.
-/// The lead refuses a post when its team takes no posts from other teams, when it is archived,
-/// and, for a post of a model, when its team used its wakes. A person's post never counts against
-/// wakes.
+/// For a model post, authority tier and same-workspace boundaries run first and fail closed before
+/// hop, `reply_to` and wake checks. The lead refuses a post when its team takes no posts from other
+/// teams, when it is archived, and, for a post of a model, when its team used its wakes. A person's
+/// post never counts against wakes.
 fn recipients(
     tx: &Transaction<'_>,
     team: i64,
     sender: i64,
     to: &str,
     from_person: bool,
+    reply_to: Option<i64>,
+    needs_reply: bool,
 ) -> Result<Result<Vec<Recipient>, String>, KernelError> {
     let row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Recipient> {
         let exited = row.get::<_, String>(2)? != "active";
@@ -747,6 +832,65 @@ fn recipients(
                 .optional()?;
             match lead {
                 Some((session, other, open, archived)) => {
+                    if !from_person {
+                        let own_lead_id: i64 = tx.query_row(
+                            "SELECT lead_session_id FROM team WHERE id = ?1",
+                            [team],
+                            |row| row.get(0),
+                        )?;
+                        if let Some(reason) =
+                            super::super::session_tools::check_cross_team_send_escalation(
+                                tx,
+                                own_lead_id,
+                                session,
+                            )?
+                        {
+                            return Ok(Err(reason.to_owned()));
+                        }
+                        let hop = super::super::session_tools::caller_send_hop_for_session(
+                            tx, sender,
+                        )?
+                        .max(super::super::session_tools::caller_send_hop_for_session(
+                            tx,
+                            own_lead_id,
+                        )?);
+                        let answering_needs_reply = if let Some(reply_id) = reply_to
+                            && !needs_reply
+                        {
+                            tx.query_row(
+                                "SELECT EXISTS(
+                                     SELECT 1 FROM message m
+                                     JOIN node n ON n.id = m.source_node
+                                     JOIN member src ON src.session_id = n.session_id
+                                     JOIN delivery d ON d.message_id = m.id
+                                     WHERE m.id = ?1
+                                       AND m.needs_reply = 1
+                                       AND src.team_id = ?2
+                                       AND d.recipient IN (?3, ?4)
+                                       AND d.status <> 'refused'
+                                       AND NOT EXISTS (
+                                           SELECT 1 FROM message r
+                                           JOIN node rn ON rn.id = r.source_node
+                                           JOIN member rm ON rm.session_id = rn.session_id
+                                           WHERE r.reply_to = m.id
+                                             AND rm.team_id = ?5
+                                       )
+                                 )",
+                                params![reply_id, other, sender, own_lead_id, team],
+                                |row| row.get::<_, bool>(0),
+                            )?
+                        } else {
+                            false
+                        };
+                        if !answering_needs_reply
+                            && hop >= super::super::session_tools::MAX_SESSION_SEND_HOPS
+                        {
+                            return Ok(Err(format!(
+                                "cross-session send depth limit ({}) reached",
+                                super::super::session_tools::MAX_SESSION_SEND_HOPS
+                            )));
+                        }
+                    }
                     let refused = if !open {
                         Some(NO_EXTERNAL)
                     } else if archived {
@@ -840,6 +984,8 @@ pub(in crate::kernel) struct Waiting {
     sender: Option<String>,
     sender_name: Option<String>,
     system: bool,
+    from_session_send: bool,
+    cross_team: bool,
     details: PostDetails,
     /// The blobs a person attached, in slot order.
     attachments: Vec<ContentPart>,
@@ -850,9 +996,13 @@ pub(in crate::kernel) fn waiting_posts(
     tx: &Transaction<'_>,
     session: i64,
 ) -> Result<Vec<Waiting>, KernelError> {
+    let recipient_team = super::member_for(tx, session)?;
     let mut stmt = tx.prepare_cached(
         "SELECT m.id, m.body, m.reply_to, m.needs_reply, s.uid,
-                CASE WHEN sender.started_by IS NULL THEN 'lead' ELSE s.title END, m.sender_scope = 'system'
+                CASE WHEN sender.session_id IS NOT NULL AND sender.started_by IS NULL THEN 'lead' ELSE s.title END,
+                m.sender_scope = 'system',
+                m.sender_scope = 'session_send',
+                sender.team_id
          FROM delivery d
          JOIN message m ON m.id = d.message_id
          LEFT JOIN node n ON n.id = m.source_node LEFT JOIN session s ON s.id = n.session_id
@@ -861,6 +1011,8 @@ pub(in crate::kernel) fn waiting_posts(
     )?;
     let mut posts = stmt
         .query_map([session], |row| {
+            let sender_team: Option<i64> = row.get(8)?;
+            let cross_team = sender_team.is_some() && sender_team != recipient_team;
             Ok(Waiting {
                 message: row.get(0)?,
                 body: row.get(1)?,
@@ -869,6 +1021,8 @@ pub(in crate::kernel) fn waiting_posts(
                 sender: row.get(4)?,
                 sender_name: row.get(5)?,
                 system: row.get(6)?,
+                from_session_send: row.get(7)?,
+                cross_team,
                 details: PostDetails::default(),
                 attachments: Vec::new(),
             })
@@ -1268,11 +1422,22 @@ fn node(post: &Waiting) -> ChainNode {
         let meta = super::super::content_meta(&content, Some(meta));
         return (NodeKind::User, None, None, None, body, meta);
     };
-    let name = post
+    let clean_name = post
         .sender_name
         .as_deref()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(sender);
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|name| {
+            !name.is_empty()
+                && !name.eq_ignore_ascii_case("user")
+                && !name.eq_ignore_ascii_case("system")
+        });
+    let name = clean_name.as_deref().unwrap_or(sender);
     let mut header = format!("Message #{} from {name} ({sender})", post.message);
     if let Some(reply_to) = post.reply_to {
         header.push_str(&format!(", in reply to #{reply_to}"));
@@ -1280,12 +1445,18 @@ fn node(post: &Waiting) -> ChainNode {
     if post.needs_reply {
         header.push_str(", needs a reply");
     }
-    let meta = json!({
+    let mut meta = json!({
         "message": post.message,
         "from": sender,
         "reply_to": post.reply_to,
         "needs_reply": post.needs_reply,
     });
+    if post.from_session_send {
+        meta["from_session"] = json!(sender);
+        meta["hop"] = json!(1);
+    } else if post.cross_team {
+        meta["hop"] = json!(1);
+    }
     let body = format!("{header}:\n{}", post.body);
     (NodeKind::Inject, None, None, None, body, Some(meta))
 }

@@ -251,7 +251,18 @@ impl VfWebApp {
             }
             "turn:toggle_step" => {
                 let Ok(node) = payload.parse::<i64>() else { return Vec::new() };
-                self.stream_turns().iter().flat_map(|turn| &turn.blocks).find_map(|block| match block {
+                let turns = self.stream_turns();
+                if let Some(msg) = turns.iter().find(|t| t.node_id == node).and_then(|t| t.session_message.as_ref()) {
+                    let mut items = Vec::new();
+                    if !msg.message.trim().is_empty() {
+                        items.push(Item::new("Copy message", 0, Command::Copy(msg.message.clone())));
+                    }
+                    if self.can_rewind_from_menu() {
+                        items.push(Item::new("Rewind to here…", 1, Command::Action("turn:rewind", payload)));
+                    }
+                    return items;
+                }
+                turns.iter().flat_map(|turn| &turn.blocks).find_map(|block| match block {
                     crate::stream::TurnBlock::Tool(step) if step.node_id == node => {
                         let mut items = Vec::new();
                         if !step.summary.trim().is_empty() {

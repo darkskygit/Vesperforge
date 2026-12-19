@@ -118,7 +118,12 @@ impl TurnInspector {
 }
 
 pub(crate) fn is_turn_start(node: &Node) -> bool {
-    node.kind == NodeKind::User && !node.meta.as_ref().is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some())
+    (node.kind == NodeKind::User
+        && !node
+            .meta
+            .as_ref()
+            .is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some()))
+        || super::stream::session_message_meta(node).is_some()
 }
 
 pub(crate) fn turn_nodes(state: &ClientState, turn: i64) -> Vec<&Node> {
@@ -214,11 +219,21 @@ pub(crate) fn preview(state: &ClientState, nodes: &[&Node], live: bool) -> Optio
             tool_calls: Vec::new(),
         });
     }
+    let prompt_text = if let Some(msg) = super::stream::session_message_meta(prompt) {
+        let label = crate::stream::session_message_source_label(&msg.from_title);
+        if msg.message.is_empty() {
+            label
+        } else {
+            format!("{label}\n{}", msg.message)
+        }
+    } else {
+        prompt.body.clone()
+    };
     Some(TurnDetailView {
         turn_node_id: prompt.id,
         tip_node_id: tip,
         branch_id: state.active_branch_id().map(str::to_owned),
-        prompt: prompt.body.clone(),
+        prompt: prompt_text,
         created_ms: prompt.created_ms,
         bookmark_label: None,
         summary: state.turn_summaries.get(&prompt.id).cloned().unwrap_or(TurnSummary {

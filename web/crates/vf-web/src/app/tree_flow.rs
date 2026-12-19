@@ -98,7 +98,7 @@ impl VfWebApp {
         let Some(panel) = &mut self.tree_nav.open else { return };
         // The latest prompt on the line is the most common rewind target.
         let row = rows.iter().find(|r| Some(r.id) == panel.selected)
-            .or_else(|| rows.iter().rev().find(|r| r.active && r.kind == NodeKind::User))
+            .or_else(|| rows.iter().rev().find(|r| r.active && matches!(r.kind, NodeKind::User | NodeKind::Inject)))
             .or_else(|| rows.iter().find(|r| r.current))
             .or_else(|| rows.first());
         let Some(row) = row else {
@@ -121,7 +121,7 @@ impl VfWebApp {
             return;
         }
         let rev = self.state.active_branch().map(|b| b.rev);
-        if row.current && row.kind != NodeKind::User {
+        if row.current && !matches!(row.kind, NodeKind::User | NodeKind::Inject) {
             panel.preview = None;
             self.tree_nav.previewing = None;
         } else if panel.preview_rev == rev && panel.preview.as_ref().is_some_and(|p| p.target_node_id == row.id) {

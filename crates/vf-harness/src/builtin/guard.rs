@@ -6,6 +6,7 @@ use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::ExecClass;
 
 use super::job_tools::{JOB_START, JOB_STOP, JOB_WAIT};
+use super::session::{SESSION_ARCHIVE, SESSION_SEND};
 use crate::ext::{GuardInput, Origin, ToolDecision, ToolGuard, Verdict};
 use crate::kernel::memory::MEMORY_WRITE;
 
@@ -63,6 +64,13 @@ impl ToolGuard for CoreGuard {
                 ToolDecision::Deny
             }
             (ExecClass::FsWrite, Some(preset), _) if preset.access == SandboxMode::ReadOnly => {
+                ToolDecision::Deny
+            }
+            (ExecClass::Plugin, Some(preset), _)
+                if preset.access == SandboxMode::ReadOnly
+                    && input.origin == Origin::Core
+                    && matches!(input.tool, SESSION_SEND | SESSION_ARCHIVE) =>
+            {
                 ToolDecision::Deny
             }
             (ExecClass::Mcp, Some(preset), _) if preset != crate::sandbox::RunPolicy::HOST => {
@@ -445,6 +453,18 @@ impl SessionApprovals {
             .iter()
             .map(|grant| grant.view(&self.binding.workspace))
             .collect()
+    }
+
+    /// Whether this session holds a remembered command, MCP, actuation or outside-workspace grant.
+    pub fn has_elevated_grant(&self, canonical_workspace: &Path) -> bool {
+        self.grants.iter().any(|grant| match grant {
+            SessionGrant::Command(_) | SessionGrant::McpTool(_) | SessionGrant::Actuate { .. } => {
+                true
+            }
+            SessionGrant::Dir(path) | SessionGrant::File(path) => {
+                !path.starts_with(canonical_workspace)
+            }
+        })
     }
 
     /// Takes the grant `id` out of force and keeps it for `restore`.

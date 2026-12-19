@@ -70,6 +70,40 @@ pub fn thumb_layout(atts: &[StreamAttachment], max_w: f32, narrow: bool) -> Vec<
     out
 }
 
+/// Provenance and plain text of a cross-session message delivered to a single-agent session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionMessageMeta {
+    pub from_session: String,
+    pub from_title: String,
+    pub message: String,
+}
+
+/// Formats the `From ...` source label for a cross-session message.
+pub fn session_message_source_label(from_title: &str) -> String {
+    let clean = from_title.trim();
+    if clean.is_empty() {
+        "From another session".to_owned()
+    } else {
+        format!("From {clean}")
+    }
+}
+
+/// Formats a single-line title and preview for sticky bars, tree rows and markdown export.
+pub fn session_message_one_line(msg: &SessionMessageMeta) -> String {
+    let label = session_message_source_label(&msg.from_title);
+    let preview = msg
+        .message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if preview.is_empty() {
+        label
+    } else {
+        format!("{label}  {preview}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamTurn {
     pub node_id: i64,
@@ -81,6 +115,7 @@ pub struct StreamTurn {
     pub hide_prompt: bool,
     pub prompt: String,
     pub wake: Option<vf_harness_proto::jobs::JobWakeMeta>,
+    pub session_message: Option<SessionMessageMeta>,
     pub attachments: Vec<StreamAttachment>,
     pub sibling_idx: usize,
     pub sibling_total: usize,
@@ -937,6 +972,15 @@ impl ThoughtScroll {
         }
     }
 
+    fn at_top(max_scroll: f32) -> Self {
+        Self {
+            offset_px: 0.0,
+            stick_bottom: false,
+            max_scroll,
+            last_scroll_ms: None,
+        }
+    }
+
     fn scrollbar_alpha(&self, now_ms: u64, reduced_motion: bool) -> f32 {
         let Some(at) = self.last_scroll_ms else {
             return 0.0;
@@ -1340,7 +1384,7 @@ pub fn render_work_stream(
         let top = turn_top - start_y;
         let first_piece = fold.piece_tops.len();
         turn_tops.push((turn.node_id, top));
-        let node_offset = if turn.wake.is_some() {
+        let node_offset = if turn.wake.is_some() || turn.session_message.is_some() {
             crate::tokens::pointer_size(28.0, fold.coarse_pointer) * 0.5
         } else if turn.hide_prompt { 16.0 } else { 22.0 };
         let spine = |top, bottom, first_card_top| TurnSpineInfo {
@@ -1355,10 +1399,12 @@ pub fn render_work_stream(
             && !fold.anims.keys().any(|anim| match *anim {
                 FoldKey::Work(id, _) => id == turn.node_id,
                 FoldKey::Step(id) | FoldKey::LiveTail(id) | FoldKey::Exposed(id) => {
-                    turn.blocks.iter().any(|b| step_id(b) == Some(id))
+                    (turn.session_message.is_some() && id == turn.node_id)
+                        || turn.blocks.iter().any(|b| step_id(b) == Some(id))
                 }
                 _ => false,
             })
+            && !(turn.session_message.is_some() && fold.steps.contains(&turn.node_id))
             && !turn.blocks.iter().any(|b| match b {
                 TurnBlock::Thought { node_id, .. } => fold.steps.contains(node_id),
                 TurnBlock::Tool(step) => fold.live_tool_tails.contains_key(&step.node_id),
@@ -1378,6 +1424,7 @@ pub fn render_work_stream(
             });
         let cached = layout_key.and_then(|key| fold.turn_layouts.get(&turn.node_id)
             .filter(|entry| entry.key == key && entry.turn == *turn));
+        let was_cached = cached.is_some();
         let outside = cached.is_some_and(|entry| y + entry.height < stage.y - overscan || y > stage.bottom() + overscan)
             && !anchor.is_some_and(|(piece, _)| piece.0 == turn.node_id);
         let keep_selection = selected_turns.is_some_and(|(lo, hi)| (lo..=hi).contains(&turn.node_id));
@@ -1411,6 +1458,11 @@ pub fn render_work_stream(
                 render_wake_row(scene, pal, measurer, turn.node_id, wake, axis_x, turn_top,
                     axis_w, hovered_turn == Some(turn.node_id), fold.coarse_pointer,
                     fold.prompt_menu, read_only)
+            } else if let Some(msg) = &turn.session_message {
+                render_session_message_row(
+                    scene, pal, measurer, turn, msg, axis_x, turn_top, axis_w,
+                    hovered_turn == Some(turn.node_id), fold, stage, now_ms, read_only,
+                )
             } else { render_prompt_block(
                 scene,
                 pal,
@@ -1451,7 +1503,6 @@ pub fn render_work_stream(
             prev = Some(next);
             g
         };
-        let was_cached = cached.is_some();
         for (p_idx, piece) in layout_turn(turn).into_iter().enumerate() {
             let shift = anchor_piece!((turn.node_id, p_idx as i64));
             turn_top -= shift;
@@ -2061,6 +2112,200 @@ fn render_wake_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_session_message_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    turn: &StreamTurn,
+    msg: &SessionMessageMeta,
+    x: f32,
+    y: f32,
+    w: f32,
+    hovered: bool,
+    fold: &mut StreamFold,
+    stage: Rect,
+    now_ms: u64,
+    read_only: bool,
+) -> f32 {
+    let node_id = turn.node_id;
+    let coarse = fold.coarse_pointer;
+    let row_h = crate::tokens::pointer_size(28.0, coarse);
+    let opened = fold.steps.contains(&node_id);
+    let mut line = StepRow::new(x + STEP_ROW_BLEED, y, w - STEP_ROW_BLEED * 2.0, row_h);
+    let row = line.row;
+    let cy = line.cy;
+    scene.push_hit(HitRegion {
+        id: format!("turn:hover:{node_id}"),
+        rect: row,
+        cursor: CursorKind::Default,
+        action: "turn:hover".to_owned(),
+        payload: node_id.to_string(),
+    });
+    hit_styled(scene, row, "turn:toggle_step", node_id.to_string(), HitHoverStyle::Solid { radius: 6.0 });
+    line.chevron(scene, pal, Some(opened));
+    line.icon(scene, IconId::External, 16.0, pal.fg3);
+    let actions = (hovered || fold.prompt_menu) && !read_only;
+    if actions {
+        let keys_w = if coarse { 88.0 } else { 50.0 };
+        line.right = row.right() - keys_w - WAKE_KEY_GAP;
+    }
+    let content_w = line.room();
+    let ui_tm = TypeRole::Ui.metrics();
+    let full_label = session_message_source_label(&msg.from_title);
+    let preview_src = msg.message.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if opened || preview_src.is_empty() {
+        let label = truncate_end(measurer, &full_label, ui_tm.size, false, FontWeight::Regular, content_w);
+        line.text(scene, measurer, &label, pal.fg2, ui_tm, FontWeight::Regular, content_w, 0.0);
+    } else {
+        let min_label_w = measurer.measure_width("From 12345678", ui_tm.size, false, FontWeight::Regular);
+        let max_label_w = (content_w * 0.48).max(min_label_w).min(content_w);
+        let label = truncate_end(measurer, &full_label, ui_tm.size, false, FontWeight::Regular, max_label_w);
+        let label_w = measurer.measure_width(&label, ui_tm.size, false, FontWeight::Regular);
+        line.text(scene, measurer, &label, pal.fg2, ui_tm, FontWeight::Regular, label_w, STEP_GAP);
+        let prev_room = (content_w - label_w - STEP_GAP).max(0.0);
+        if prev_room > 16.0 {
+            let preview = truncate_end(measurer, preview_src, ui_tm.size, false, FontWeight::Regular, prev_room);
+            line.text(scene, measurer, &preview, pal.fg3, ui_tm, FontWeight::Regular, prev_room, 0.0);
+        }
+    }
+    if actions {
+        for (idx, (icon, action, label)) in [
+            (IconId::Undo, "turn:rewind", "Rewind"),
+            (IconId::Branch, "nav:show", "Show in tree"),
+        ].into_iter().enumerate() {
+            let target = Rect::new(row.right() - 88.0 + 44.0 * idx as f32, cy - 22.0, 44.0, 44.0);
+            let rect = if coarse { target.inset(10.0, 10.0) }
+                else { Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0) };
+            icon_button(scene, pal, rect, ButtonKind::Ghost.style().compact(), icon,
+                ButtonHit { target: Some(if coarse { target } else { rect }), ..ButtonHit::new(action, node_id.to_string()) }, (label, None));
+        }
+    }
+    let mut bottom = row.bottom();
+    let shown = fold.revealed(FoldKey::Step(node_id), opened, now_ms);
+    if shown > 0.0 {
+        let mut body_text = msg.message.clone();
+        for att in &turn.attachments {
+            let name = att.name.trim();
+            if !name.is_empty() {
+                if !body_text.is_empty() {
+                    body_text.push('\n');
+                }
+                body_text.push_str(name);
+            }
+        }
+        let key_size = if coarse { 44.0 } else { 20.0 };
+        let line_h = ui_tm.line_height;
+        let max_lines = ((stage.h * 0.40) / line_h).floor().clamp(4.0, 12.0) as usize;
+        let text_w = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W).max(120.0);
+        let (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha) = if !body_text.is_empty() {
+            let cache = fold.thought_wraps.entry(node_id).or_default();
+            cache.update(&body_text, text_w, ui_tm, measurer);
+            let total_lines = cache.lines.len();
+            let visible_lines = total_lines.min(max_lines);
+            let view_h = visible_lines as f32 * line_h;
+            let total_h = total_lines as f32 * line_h;
+            let max_scroll = (total_h - view_h).max(0.0);
+            let scroll = fold
+                .thought_scrolls
+                .entry(node_id)
+                .or_insert_with(|| ThoughtScroll::at_top(max_scroll));
+            scroll.max_scroll = max_scroll;
+            scroll.offset_px = scroll.offset_px.clamp(0.0, max_scroll);
+            let offset_px = scroll.offset_px;
+            let scrollbar_alpha = if coarse || max_scroll <= 0.5 {
+                0.0
+            } else {
+                scroll.scrollbar_alpha(now_ms, fold.reduced_motion)
+            };
+            (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha)
+        } else {
+            (0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+        let cache = fold.thought_wraps.get(&node_id);
+        let top = bottom;
+        bottom = reveal_body(scene, stage, top, shown, opened, |scene| {
+            let mut cur_y = top;
+            if let Some(cache) = cache
+                && !body_text.is_empty()
+                && total_lines > 0
+            {
+                let r = Rect::new(x + w - key_size, cur_y, key_size, key_size);
+                scene.icon(IconId::Maximize, Rect::new(r.x + (key_size - 14.0) / 2.0, r.y + (key_size - 14.0) / 2.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
+                crate::ui::hit_with_tooltip(scene, r, "turn:details", format!("{node_id}:{node_id}"), "Open in details", Some("i"));
+                let view_rect = Rect::new(x + STEP_CHEVRON_SLOT, cur_y, text_w, view_h);
+                scene.push_clip(view_rect);
+                let first = (offset_px / line_h).floor().max(0.0) as usize;
+                let last = ((offset_px + view_h) / line_h).ceil().max(0.0).min(total_lines as f32) as usize;
+                let start = scene.selectable_len();
+                for i in first..last {
+                    let line_str = body_text.get(cache.lines[i].clone()).unwrap_or("");
+                    let ly = view_rect.y + i as f32 * line_h - offset_px;
+                    let line_start = scene.selectable_len();
+                    let line_w = cache.widths.get(i).copied().unwrap_or(0.0);
+                    let fixed = FixedWidthMeasurer(line_w);
+                    scene.selectable_text(
+                        Rect::new(view_rect.x, ly, 0.0, line_h),
+                        line_str,
+                        pal.fg2,
+                        &fixed,
+                        ui_tm,
+                        FontWeight::Regular,
+                        false,
+                        None,
+                    );
+                    if let Some(br) = cache.breaks.get(i) {
+                        scene.selectable_break(line_start, br.clone());
+                    }
+                }
+                scene.selectable_break(start, SpanBreak::Block);
+                let fade_h = 16.0_f32.min(view_h);
+                if offset_px > 0.5 && fade_h > 0.0 {
+                    scene.gradient_fill(
+                        Rect::new(view_rect.x, view_rect.y, view_rect.w, fade_h),
+                        pal.bg1,
+                        pal.bg1.faded(0.0),
+                    );
+                }
+                if !coarse && offset_px + view_h < total_h - 0.5 && fade_h > 0.0 {
+                    scene.gradient_fill(
+                        Rect::new(view_rect.x, view_rect.bottom() - fade_h, view_rect.w, fade_h),
+                        pal.bg1.faded(0.0),
+                        pal.bg1,
+                    );
+                }
+                if scrollbar_alpha > 0.01 && max_scroll > 0.5 {
+                    crate::ui::surface::vertical_scrollbar(
+                        scene,
+                        view_rect,
+                        offset_px,
+                        max_scroll,
+                        total_h,
+                        pal.line2.faded(scrollbar_alpha),
+                    );
+                }
+                scene.pop_clip();
+                if coarse {
+                    hit(scene, view_rect, "turn:details", format!("{node_id}:{node_id}"));
+                } else if max_scroll > 0.5 {
+                    let hit_id = format!("thought:scroll:{node_id}");
+                    scene.set_hit_hover(&hit_id, vf_gpui::scene::HitHoverStyle::None);
+                    scene.push_hit(HitRegion {
+                        id: hit_id,
+                        rect: view_rect,
+                        cursor: CursorKind::Text,
+                        action: "thought:scroll".to_owned(),
+                        payload: node_id.to_string(),
+                    });
+                }
+                cur_y = view_rect.bottom().max(r.bottom()) + 6.0;
+            }
+            cur_y
+        }).0;
+    }
+    bottom
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_sticky_prompt_bar(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -2098,27 +2343,51 @@ fn render_sticky_prompt_bar(
         && plan_prog
             .as_ref()
             .is_some_and(|(_, _, _, total)| *total > 0);
-    let title_src = if turn.hide_prompt {
-        plan_prog
-            .as_ref()
-            .map_or(turn.prompt.as_str(), |(_, title, _, _)| title.as_str())
-    } else {
-        turn.prompt.as_str()
-    };
     let right_reserve = if show_plan_right { 92.0 } else { 80.0 };
-    let clipped = truncate_end(measurer, title_src, ui_tm.size, false, FontWeight::Medium, (axis_w - right_reserve).max(80.0));
-    scene.text(
-        axis_x,
-        cy - ui_tm.line_height * 0.5,
-        clipped,
-        pal.fg1,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some((axis_w - right_reserve).max(80.0)),
-    );
+    let text_room = (axis_w - right_reserve).max(80.0);
+    if let Some(msg) = &turn.session_message {
+        let mut line = StepRow::new(axis_x, bar.y, text_room, bar.h);
+        line.icon(scene, IconId::External, 16.0, pal.fg3);
+        let rem = line.room();
+        let full_label = session_message_source_label(&msg.from_title);
+        let preview_src = msg.message.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        if preview_src.is_empty() {
+            let label = truncate_end(measurer, &full_label, ui_tm.size, false, FontWeight::Regular, rem);
+            line.text(scene, measurer, &label, pal.fg2, ui_tm, FontWeight::Regular, rem, 0.0);
+        } else {
+            let min_label_w = measurer.measure_width("From 12345678", ui_tm.size, false, FontWeight::Regular);
+            let max_label_w = (rem * 0.48).max(min_label_w).min(rem);
+            let label = truncate_end(measurer, &full_label, ui_tm.size, false, FontWeight::Regular, max_label_w);
+            let label_w = measurer.measure_width(&label, ui_tm.size, false, FontWeight::Regular);
+            line.text(scene, measurer, &label, pal.fg2, ui_tm, FontWeight::Regular, label_w, STEP_GAP);
+            let prev_room = line.room();
+            if prev_room > 16.0 {
+                let preview = truncate_end(measurer, preview_src, ui_tm.size, false, FontWeight::Regular, prev_room);
+                line.text(scene, measurer, &preview, pal.fg3, ui_tm, FontWeight::Regular, prev_room, 0.0);
+            }
+        }
+    } else {
+        let title_src = if turn.hide_prompt {
+            plan_prog
+                .as_ref()
+                .map_or(turn.prompt.as_str(), |(_, title, _, _)| title.as_str())
+        } else {
+            turn.prompt.as_str()
+        };
+        let clipped = truncate_end(measurer, title_src, ui_tm.size, false, FontWeight::Medium, text_room);
+        scene.text(
+            axis_x,
+            cy - ui_tm.line_height * 0.5,
+            clipped,
+            pal.fg1,
+            ui_tm.size,
+            ui_tm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(text_room),
+        );
+    }
     // The bar spans the stage edge to edge, so its hover is square.
     hit_styled(scene, bar, "turn:scroll_to", turn.node_id.to_string(), HitHoverStyle::Neutral { radius: 0.0 });
     if show_plan_right
@@ -3326,6 +3595,7 @@ fn render_work_row(
     row.bottom()
 }
 
+
 fn render_tool_images(
     scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer,
     block: &ToolImageBlock, axis: Rect, narrow: bool,
@@ -3510,6 +3780,7 @@ fn render_tool_row(
     }
     row.bottom()
 }
+
 
 /// Output well of an open step: the first lines, or for a command the last lines.
 #[allow(clippy::too_many_arguments)]
@@ -4538,6 +4809,7 @@ mod tests {
             is_approval: spec.iter().any(|b| matches!(b, B::Approval)),
             hide_prompt: false,
             wake: None,
+            session_message: None,
             prompt: "p".to_owned(),
             attachments: Vec::new(),
             sibling_idx: 1,

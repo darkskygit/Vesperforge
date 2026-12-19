@@ -118,7 +118,11 @@ impl Row {
     }
 
     pub fn placement(&self) -> TreeNavigatePlacement {
-        if self.kind == NodeKind::User { TreeNavigatePlacement::Before } else { TreeNavigatePlacement::After }
+        if matches!(self.kind, NodeKind::User | NodeKind::Inject) {
+            TreeNavigatePlacement::Before
+        } else {
+            TreeNavigatePlacement::After
+        }
     }
 }
 
@@ -157,11 +161,18 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
         if let Some(turn) = turn
             && (standalone
                 || matches!(node.kind, NodeKind::User | NodeKind::ToolCall)
+                || node.kind == NodeKind::Inject
+                    && super::stream::session_message_meta(node).is_some()
                 || node.kind == NodeKind::Assistant && !node.body.trim().is_empty())
         {
+            let text = if let Some(msg) = super::stream::session_message_meta(node) {
+                crate::stream::session_message_one_line(&msg)
+            } else {
+                row_preview(node.kind, &super::first_line(&node.body))
+            };
             rows.push(Row {
                 id: node.id, turn, tip: node.id, kind: node.kind,
-                text: row_preview(node.kind, &super::first_line(&node.body)),
+                text,
                 label: None, branch: None, active: true,
                 current: false, depth: 0, fork: false, line: None, hidden: 0,
                 time: node.created_ms, inner: false, steps: 0,
@@ -169,7 +180,7 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
         }
     }
     if let Some(row) = rows.last_mut() {
-        row.current = row.kind != NodeKind::User || head == Some(row.id);
+        row.current = !matches!(row.kind, NodeKind::User | NodeKind::Inject) || head == Some(row.id);
     }
     rows
 }
@@ -180,7 +191,7 @@ pub(crate) fn rows(tree: &TreeNavigator, state: &ClientState) -> Vec<Row> {
         let mut rows = path_rows(state);
         if panel.filter == 0 && panel.query.trim().is_empty() {
             let replies: BTreeSet<_> = rows.windows(2).filter_map(|pair| (pair[1].kind == NodeKind::Compaction).then_some(pair[0].id)).collect();
-            rows.retain(|r| matches!(r.kind, NodeKind::User | NodeKind::Summary | NodeKind::Compaction)
+            rows.retain(|r| matches!(r.kind, NodeKind::User | NodeKind::Inject | NodeKind::Summary | NodeKind::Compaction)
                 || r.current || r.kind == NodeKind::Assistant && replies.contains(&r.id));
         }
         rows.retain(|r| matches_filter(r, panel));

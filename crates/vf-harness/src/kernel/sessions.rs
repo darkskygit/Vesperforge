@@ -848,6 +848,34 @@ impl SessionKernel {
         uid: &str,
         update: SessionUpdate,
     ) -> Result<SessionSummary, KernelError> {
+        self.update_session_checked(uid, update, None)
+    }
+
+    pub(super) fn archive_session_for_caller(
+        &self,
+        uid: &str,
+        expected_meta_rev: u64,
+        caller_id: i64,
+    ) -> Result<SessionSummary, KernelError> {
+        self.update_session_checked(
+            uid,
+            SessionUpdate {
+                expected_meta_rev,
+                title: None,
+                archived: Some(true),
+                cwd: None,
+                force: false,
+            },
+            Some(caller_id),
+        )
+    }
+
+    fn update_session_checked(
+        &self,
+        uid: &str,
+        update: SessionUpdate,
+        caller_id: Option<i64>,
+    ) -> Result<SessionSummary, KernelError> {
         if update.title.is_none() && update.archived.is_none() && update.cwd.is_none() {
             return Err(KernelError::Invalid(
                 "set a title, the archive flag or a workspace directory".into(),
@@ -964,6 +992,25 @@ impl SessionKernel {
             check_metadata_revision(tx, session.id, update.expected_meta_rev)?;
             if update.archived == Some(true) {
                 check_archive_idle(tx, session.id, team_id)?;
+                if let Some(caller_id) = caller_id {
+                    if let Some(reason) =
+                        self.check_non_escalation(tx, caller_id, &session, uid)?
+                    {
+                        return Err(KernelError::Conflict(reason.to_owned()));
+                    }
+                    if team_id.is_none() {
+                        let has_jobs: bool = tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM background_job WHERE session_id = ?1 AND status = 'running')",
+                            [session.id],
+                            |row| row.get(0),
+                        )?;
+                        if has_jobs {
+                            return Err(KernelError::Conflict(
+                                "cannot archive session with running background jobs".to_owned(),
+                            ));
+                        }
+                    }
+                }
             }
             let mut envs = Vec::new();
             let mut members = Vec::new();
@@ -1191,18 +1238,17 @@ impl SessionKernel {
     }
 
     /// The approval mode that decides the calls of a session, as `approval_mode`, and the mode
-    /// it had before it entered plan mode.
-    pub(crate) fn approval_modes(
+    /// it had before it entered plan mode, read on an existing database connection.
+    pub(super) fn approval_modes_in(
         &self,
+        conn: &Connection,
         session: i64,
     ) -> Result<(Option<PermissionMode>, Option<PermissionMode>), KernelError> {
-        let (mode, before): (Option<String>, Option<String>) = self.with_db(|conn| {
-            Ok(conn.query_row(
-                "SELECT permission_mode, pre_plan_mode FROM session WHERE id = ?1",
-                [session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?)
-        })?;
+        let (mode, before): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT permission_mode, pre_plan_mode FROM session WHERE id = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let honest = |mode: Option<PermissionMode>| mode.map(|mode| self.honest_mode(mode));
         Ok((
             honest(
@@ -1212,6 +1258,15 @@ impl SessionKernel {
             ),
             honest(before.as_deref().and_then(PermissionMode::parse)),
         ))
+    }
+
+    /// The approval mode that decides the calls of a session, as `approval_mode`, and the mode
+    /// it had before it entered plan mode.
+    pub(crate) fn approval_modes(
+        &self,
+        session: i64,
+    ) -> Result<(Option<PermissionMode>, Option<PermissionMode>), KernelError> {
+        self.with_db(|conn| self.approval_modes_in(conn, session))
     }
 
     /// Switches the approval mode of a session. It governs every tool call the kernel decides
@@ -1352,7 +1407,7 @@ fn remove_worktree_in_tx(
 }
 
 impl SessionKernel {
-    fn worktree_dir(&self, uid: &str) -> Result<PathBuf, KernelError> {
+    pub(super) fn worktree_dir(&self, uid: &str) -> Result<PathBuf, KernelError> {
         uuid::Uuid::parse_str(uid)
             .map_err(|_| KernelError::Invalid("a worktree is named by a session uid".into()))?;
         Ok(self.data_dir()?.join(WORKTREES).join(uid))

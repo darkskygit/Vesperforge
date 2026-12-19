@@ -148,6 +148,8 @@ fn contributions(guard: Arc<guard::CoreGuard>, memory: bool) -> Vec<Contribution
     for tool in [
         Arc::new(session::SessionList::new()) as Arc<dyn crate::ext::Tool>,
         Arc::new(session::SessionRead::new()),
+        Arc::new(session::SessionSend::new()),
+        Arc::new(session::SessionArchive::new()),
     ] {
         out.push(Contribution {
             origin: Origin::Core,

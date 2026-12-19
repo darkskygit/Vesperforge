@@ -14,6 +14,12 @@ pub(crate) const SET_TITLE: &str = "set_title";
 pub(crate) const SESSION_LIST: &str = "session_list";
 /// Name of the tool that reads recent turns or team posts from another session.
 pub(crate) const SESSION_READ: &str = "session_read";
+/// Name of the tool that sends a message to another session or team lead.
+pub(crate) const SESSION_SEND: &str = "session_send";
+/// Name of the tool that archives an idle session or team.
+pub(crate) const SESSION_ARCHIVE: &str = "session_archive";
+/// Maximum byte length of a `session_send` message (32 KiB).
+pub(crate) const MAX_SESSION_SEND_BYTES: usize = 32 * 1024;
 
 /// `set_title(title)`: the name the session shows in the list.
 pub(crate) struct SetTitle(ToolSpec);
@@ -248,7 +254,9 @@ impl SessionRead {
     pub(crate) fn new() -> Self {
         Self(ToolSpec {
             name: SESSION_READ.to_owned(),
-            description: "Read recent turns or team posts from another chat session by its session uid.".to_owned(),
+            description:
+                "Read recent turns or team posts from another chat session by its session uid."
+                    .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -280,5 +288,146 @@ impl Tool for SessionRead {
 
     fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async { ToolOutput::error("session_read is handled by the kernel") })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionSendArgs {
+    pub session: String,
+    pub message: String,
+}
+
+impl SessionSendArgs {
+    pub(crate) fn parse(args: &Value) -> Result<Self, String> {
+        let Some(fields) = args.as_object() else {
+            return Err("session_send expects an object".to_owned());
+        };
+        for key in fields.keys() {
+            if !matches!(key.as_str(), "session" | "message") {
+                return Err(format!("unknown session_send field `{key}`"));
+            }
+        }
+        let session = fields
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`session` must be a non-empty string".to_owned())?
+            .to_owned();
+        let message = fields
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "`message` must be a non-empty string".to_owned())?
+            .to_owned();
+        if message.len() > MAX_SESSION_SEND_BYTES {
+            return Err(format!(
+                "`message` exceeds the {} byte limit",
+                MAX_SESSION_SEND_BYTES
+            ));
+        }
+        Ok(Self { session, message })
+    }
+}
+
+pub(crate) struct SessionSend(ToolSpec);
+
+impl SessionSend {
+    pub(crate) fn new() -> Self {
+        Self(ToolSpec {
+            name: SESSION_SEND.to_owned(),
+            description: "Send a message to another chat session or team lead by its session uid."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "message": { "type": "string" }
+                },
+                "required": ["session", "message"],
+                "additionalProperties": false
+            }),
+            class: ExecClass::Plugin,
+        })
+    }
+}
+
+impl Tool for SessionSend {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn freeze_args(&self, args: Value) -> Result<Value, String> {
+        let parsed = SessionSendArgs::parse(&args)?;
+        Ok(json!({
+            "session": parsed.session,
+            "message": parsed.message,
+        }))
+    }
+
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::error("session_send is handled by the kernel") })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionArchiveArgs {
+    pub session: String,
+}
+
+impl SessionArchiveArgs {
+    pub(crate) fn parse(args: &Value) -> Result<Self, String> {
+        let Some(fields) = args.as_object() else {
+            return Err("session_archive expects an object".to_owned());
+        };
+        for key in fields.keys() {
+            if key != "session" {
+                return Err(format!("unknown session_archive field `{key}`"));
+            }
+        }
+        let session = fields
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`session` must be a non-empty string".to_owned())?
+            .to_owned();
+        Ok(Self { session })
+    }
+}
+
+pub(crate) struct SessionArchive(ToolSpec);
+
+impl SessionArchive {
+    pub(crate) fn new() -> Self {
+        Self(ToolSpec {
+            name: SESSION_ARCHIVE.to_owned(),
+            description: "Archive an idle single-agent session or team by its session uid."
+                .to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" }
+                },
+                "required": ["session"],
+                "additionalProperties": false
+            }),
+            class: ExecClass::Plugin,
+        })
+    }
+}
+
+impl Tool for SessionArchive {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn freeze_args(&self, args: Value) -> Result<Value, String> {
+        let parsed = SessionArchiveArgs::parse(&args)?;
+        Ok(json!({ "session": parsed.session }))
+    }
+
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::error("session_archive is handled by the kernel") })
     }
 }

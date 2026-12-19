@@ -894,6 +894,15 @@ impl SessionKernel {
         Self::start_configured(cfg, plugin_host, None)
     }
 
+    /// Opens the kernel with a host-owned plugin policy, trust store and permission mode.
+    pub fn start_with_plugin_host_and_mode(
+        cfg: KernelConfig,
+        plugin_host: Arc<crate::ext::reload::PluginHost>,
+        permission_mode: Option<PermissionMode>,
+    ) -> Result<Self, KernelError> {
+        Self::start_configured(cfg, plugin_host, permission_mode)
+    }
+
     fn start_configured(
         cfg: KernelConfig,
         plugin_host: Arc<crate::ext::reload::PluginHost>,
@@ -1012,7 +1021,7 @@ impl SessionKernel {
         Ok(kernel)
     }
 
-    pub(crate) fn with_host_capabilities(mut self, capabilities: HostCapabilities) -> Self {
+    pub fn with_host_capabilities(mut self, capabilities: HostCapabilities) -> Self {
         self.capabilities = capabilities;
         self
     }
@@ -3398,12 +3407,23 @@ impl SessionKernel {
             let first_abandoned_prompt = abandoned_nodes
                 .iter()
                 .find(|n| tree::is_turn_start(n.kind, n.meta.as_ref()))
-                .map(|n| n.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>())
+                .map(|n| {
+                    if tree::is_solo_session_send(n.kind, n.meta.as_ref()) {
+                        tree::session_send_preview(n.meta.as_ref())
+                    } else {
+                        n.body
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(120)
+                            .collect::<String>()
+                    }
+                })
                 .filter(|s| !s.is_empty());
-            let (prefill_prompt, prefill_blobs) = if tree::is_turn_start(
-                target_node.kind,
-                target_node.meta.as_ref(),
-            ) && (req.placement == TreeNavigatePlacement::Before || !on_active_path)
+            let (prefill_prompt, prefill_blobs) = if target_node.kind == NodeKind::User
+                && tree::is_turn_start(target_node.kind, target_node.meta.as_ref())
+                && (req.placement == TreeNavigatePlacement::Before || !on_active_path)
             {
                 (Some(target_node.body.clone()), target_node.blobs.clone())
             } else {

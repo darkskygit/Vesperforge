@@ -9,7 +9,8 @@ use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
 use crate::plan_row::PlanRowData;
 use crate::state::ClientState;
 use crate::stream::{
-    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn, ThoughtText, ToolImageBlock, ToolStatus, ToolStep, TurnBlock,
+    ChangedFile, CommandJob, SessionMessageMeta, StreamAttachment, StreamCard, StreamTurn,
+    ThoughtText, ToolImageBlock, ToolStatus, ToolStep, TurnBlock, session_message_one_line,
 };
 
 use super::changes::edit_counts;
@@ -18,6 +19,39 @@ use super::{build_approval_preview, exec_changed_path, exec_command_str, show_st
 /// The `Implement` turn's prompt node, which the stream draws as the plan row instead.
 fn plan_implement(node: &vf_harness_proto::tree::Node) -> bool {
     node.meta.as_ref().and_then(|m| m.get("plan_action")).and_then(serde_json::Value::as_str) == Some("implement")
+}
+
+/// Extracts plain text for a solo cross-session `NodeKind::Inject`, stripping any XML envelope.
+/// Resolves display metadata for a solo `session_send` `NodeKind::Inject` node.
+pub(crate) fn session_message_meta(
+    node: &vf_harness_proto::tree::Node,
+) -> Option<SessionMessageMeta> {
+    if node.kind != NodeKind::Inject {
+        return None;
+    }
+    let meta = node.meta.as_ref()?;
+    let from_session = meta.get("from_session")?.as_str()?;
+    // Team mail Inject nodes carry an integer message id in `meta.message`.
+    if meta.get("message").is_some_and(|v| !v.is_string()) {
+        return None;
+    }
+    let from_title = meta
+        .get("from_title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    let message = meta
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(SessionMessageMeta {
+        from_session: from_session.to_owned(),
+        from_title,
+        message,
+    })
 }
 
 /// A prompt the person typed: no background job wake and no `Implement` turn.
@@ -93,7 +127,10 @@ pub fn build_stream_turns_with_open(
     for (idx, node) in nodes.iter().enumerate() {
         match node.kind {
             NodeKind::User | NodeKind::Inject if node.kind == NodeKind::User
-                || node.meta.as_ref().is_some_and(|meta| meta.get("message").is_some() && meta.get("from").is_some()) =>
+                || node.meta.as_ref().is_some_and(|meta| {
+                    (meta.get("message").is_some() && meta.get("from").is_some())
+                        || meta.get("from_session").is_some()
+                }) =>
             {
                 let steered = node.kind == NodeKind::User
                     && node.meta.as_ref().is_some_and(|meta| meta.get("steered") == Some(&serde_json::Value::Bool(true)));
@@ -105,7 +142,13 @@ pub fn build_stream_turns_with_open(
                 }
                 empty_finish = None;
                 turn_ready_plan = false;
-                let hide_prompt = node.kind == NodeKind::Inject || plan_implement(node);
+                let session_message = session_message_meta(node);
+                let hide_prompt =
+                    (node.kind == NodeKind::Inject && session_message.is_none()) || plan_implement(node);
+                let prompt = match &session_message {
+                    Some(msg) => session_message_one_line(msg),
+                    None => node.body.clone(),
+                };
                 let (sib_idx, sibs) = super::tree::siblings(state, node.id)
                     .map_or((1, 1), |(pos, siblings)| (pos + 1, siblings.len()));
                 let attachments = prompt_attachments(node);
@@ -142,7 +185,8 @@ pub fn build_stream_turns_with_open(
                     wake: node.meta.as_ref().and_then(|m| m.get("job_wake")).and_then(|wake| {
                         serde_json::from_value(wake.clone()).ok()
                     }),
-                    prompt: node.body.clone(),
+                    session_message,
+                    prompt,
                     attachments,
                     sibling_idx: sib_idx,
                     sibling_total: sibs,
@@ -327,7 +371,7 @@ pub fn build_stream_turns_with_open(
                 turn_ready_plan = false;
                 turns.push(StreamTurn {
                     node_id: node.id, is_fork: false, is_live: false, is_error: false, is_approval: false,
-                    hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(),
+                    hide_prompt: true, wake: None, session_message: None, prompt: String::new(), attachments: Vec::new(),
                     sibling_idx: 1, sibling_total: 1, blocks: vec![block], start_ms: 0, ends_ms: Vec::new(),
                     show_caret: false, caret_alpha: 0.0, receipt: None, allow_exposed: false,
                 });
@@ -389,7 +433,7 @@ pub fn build_stream_turns_with_open(
         let handoff = Some(failed.map_or(crate::stream::HandoffRow::Writing, |reason| crate::stream::HandoffRow::Failed(reason.to_owned())));
         turns.push(StreamTurn {
             node_id: crate::stream::HANDOFF_ROW, is_fork: false, is_live: failed.is_none(), is_error: false, is_approval: false,
-            hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(), sibling_idx: 1, sibling_total: 1,
+            hide_prompt: true, wake: None, session_message: None, prompt: String::new(), attachments: Vec::new(), sibling_idx: 1, sibling_total: 1,
             blocks: vec![TurnBlock::Summary { node_id: crate::stream::HANDOFF_ROW, text: String::new(), tokens: None, handoff }],
             start_ms: 0, ends_ms: Vec::new(), show_caret: false, caret_alpha: 0.0, receipt: None, allow_exposed: false,
         });
@@ -796,7 +840,9 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         .or_else(|| exec.sandbox_failure.clone())
         .unwrap_or_else(|| exec.raw_output.clone());
     let args = exec.record.final_args.as_ref().or(meta_args);
-    let summary = if exec.tool_name == "bash" && let Some(cmd) = exec_command_str(exec) {
+    let summary = if matches!(exec.tool_name.as_str(), "bash" | "session_send" | "session_archive")
+        && let Some(cmd) = exec_command_str(exec)
+    {
         cmd
     } else if exec.tool_name == "job_wait" {
         crate::proc_popover::wait_target(state, args)
@@ -1301,5 +1347,80 @@ mod tests {
         let tool_turns = build_stream_turns(&state_with(tool_nodes, RunPhase::Done), 0);
         assert!(!tool_turns[0].is_error);
         assert!(!tool_turns[0].blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. }))));
+    }
+
+    #[test]
+    fn solo_session_send_inject_projects_clean_source_line_without_xml_envelope() {
+        let mut state = ClientState::default();
+        state.session = Some(vf_harness_proto::tree::SessionMeta {
+            uid: "s-target".to_owned(),
+            workspace_root: "/tmp/ws".to_owned(),
+            title: "Target".to_owned(),
+            active_branch: "main".to_owned(),
+            archived: false,
+            created_ms: 0,
+        });
+        state.branches.insert(
+            "main".to_owned(),
+            vf_harness_proto::tree::Branch {
+                id: "main".to_owned(),
+                session_uid: "s-target".to_owned(),
+                name: "main".to_owned(),
+                head_node_id: Some(2),
+                rev: 1,
+                updated_ms: 0,
+            },
+        );
+        state.nodes.insert(
+            1,
+            vf_harness_proto::tree::Node {
+                id: 1,
+                session_uid: "s-target".to_owned(),
+                parent_id: None,
+                gen_id: None,
+                kind: NodeKind::Inject,
+                call_node_id: None,
+                call_id: None,
+                body: "<session-message from=\"s-alpha\" title=\"Alpha\" hop=\"1\">\nCheck deploy logs\nLine 2\n</session-message>".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
+                meta: Some(serde_json::json!({
+                    "from_session": "s-alpha",
+                    "from_title": "Alpha",
+                    "hop": 1,
+                    "message": "Check deploy logs\nLine 2",
+                })),
+                blobs: Vec::new(),
+                created_ms: 10,
+            },
+        );
+        state.nodes.insert(
+            2,
+            vf_harness_proto::tree::Node {
+                id: 2,
+                session_uid: "s-target".to_owned(),
+                parent_id: Some(1),
+                gen_id: None,
+                kind: NodeKind::Assistant,
+                call_node_id: None,
+                call_id: None,
+                body: "Logs are clean.".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
+                meta: None,
+                blobs: Vec::new(),
+                created_ms: 20,
+            },
+        );
+        let turns = build_stream_turns(&state, 0);
+        assert_eq!(turns.len(), 1);
+        assert!(!turns[0].hide_prompt);
+        let msg = turns[0].session_message.as_ref().expect("session_message meta");
+        assert_eq!(msg.from_title, "Alpha");
+        assert_eq!(msg.message, "Check deploy logs\nLine 2");
+        assert_eq!(turns[0].prompt, "From Alpha  Check deploy logs");
+        assert!(!turns[0].prompt.contains("<session-message"));
+        assert!(!crate::stream::turn_markdown(&turns[0]).contains("<session-message"));
+        assert!(matches!(turns[0].blocks.as_slice(), [TurnBlock::Prose(p)] if p == "Logs are clean."));
     }
 }

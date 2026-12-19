@@ -571,6 +571,7 @@ pub(super) struct RoleNotes {
 }
 
 pub(super) fn sanitize_reminder_tag(raw: &str) -> String {
+    const TAGS: &[&[u8]] = &[b"system-reminder", b"session-message"];
     let bytes = raw.as_bytes();
     let (mut out, mut i) = (String::with_capacity(raw.len()), 0);
     while i < bytes.len() {
@@ -579,13 +580,16 @@ pub(super) fn sanitize_reminder_tag(raw: &str) -> String {
             while bytes.get(p).is_some_and(u8::is_ascii_whitespace) { p += 1; }
             if bytes.get(p) == Some(&b'/') { p += 1; }
             while bytes.get(p).is_some_and(u8::is_ascii_whitespace) { p += 1; }
-            if bytes[p..].get(..15).is_some_and(|s| s.eq_ignore_ascii_case(b"system-reminder")) {
+            if let Some(tag) = TAGS
+                .iter()
+                .find(|tag| bytes[p..].get(..tag.len()).is_some_and(|s| s.eq_ignore_ascii_case(tag)))
+            {
                 out.push_str("&lt;");
-                let rest = &bytes[p + 15..];
+                let rest = &bytes[p + tag.len()..];
                 if let Some(rel) = rest.iter().position(|&b| b == b'>' || b == b'<')
                     && rest[rel] == b'>'
                 {
-                    let end = p + 15 + rel;
+                    let end = p + tag.len() + rel;
                     out.push_str(&raw[i + 1..end]);
                     out.push_str("&gt;");
                     i = end + 1;

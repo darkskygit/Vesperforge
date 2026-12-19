@@ -11093,3 +11093,82 @@ fn btw_during_an_approval_asks_aside_and_leaves_deny_and_steer_alone() {
     assert!(!app.composer.deny_and_steer_focused);
     assert!(!all.iter().any(|i| matches!(i, ClientIntent::ResolveApproval { .. } | ClientIntent::Submit { .. })), "{all:?}");
 }
+
+#[test]
+fn solo_session_send_opens_own_turn_detail_and_tree_before_placement() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap: PathSnapshot = serde_json::from_value(json!({
+        "addr": { "session": "s-target", "branch": "main" },
+        "title": "Release Verification",
+        "head": 4,
+        "rev": 4,
+        "last_seq": 4,
+        "branches": [{
+            "session_uid": "s-target",
+            "id": "main",
+            "name": "main",
+            "head_node_id": 4,
+            "rev": 4,
+            "updated_ms": 40
+        }],
+        "nodes": [
+            {
+                "id": 1,
+                "session_uid": "s-target",
+                "parent_id": null,
+                "kind": "user",
+                "body": "First human prompt",
+                "created_ms": 10
+            },
+            {
+                "id": 2,
+                "session_uid": "s-target",
+                "parent_id": 1,
+                "kind": "assistant",
+                "body": "Human reply",
+                "created_ms": 20
+            },
+            {
+                "id": 3,
+                "session_uid": "s-target",
+                "parent_id": 2,
+                "kind": "inject",
+                "body": "<session-message from=\"s-triage\" title=\"Release Triage\">\nCheck deploy logs\nLine 2\n</session-message>",
+                "meta": {
+                    "from_session": "s-triage",
+                    "from_title": "Release Triage",
+                    "message": "Check deploy logs\nLine 2",
+                    "hop": 1
+                },
+                "created_ms": 30
+            },
+            {
+                "id": 4,
+                "session_uid": "s-target",
+                "parent_id": 3,
+                "kind": "assistant",
+                "body": "Checked logs.",
+                "created_ms": 40
+            }
+        ]
+    }))
+    .unwrap();
+    app.load_path_snapshot(snap);
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("turn:details", "3:3", &mut intents);
+    assert_eq!(app.turn_detail_target(), Some((3, false)));
+    let nodes = crate::bridge::turn_detail::turn_nodes(&app.state, 3);
+    let preview = crate::bridge::turn_detail::preview(&app.state, &nodes, false)
+        .expect("turn detail preview for solo session_send inject");
+    assert_eq!(preview.turn_node_id, 3);
+    assert_eq!(preview.prompt, "From Release Triage\nCheck deploy logs\nLine 2");
+    assert!(!preview.prompt.contains("<session-message"));
+
+    let mut tree_intents = Vec::new();
+    app.handle_hit_action("nav:show", "3", &mut tree_intents);
+    let rows = crate::bridge::tree::rows(&app.tree_nav, &app.state);
+    let inject_row = rows.iter().find(|r| r.id == 3).expect("inject row in /tree");
+    assert_eq!(inject_row.placement(), vf_harness_proto::tree::TreeNavigatePlacement::Before);
+    assert_eq!(inject_row.text, "From Release Triage  Check deploy logs");
+}
