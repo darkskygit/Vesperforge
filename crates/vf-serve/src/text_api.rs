@@ -56,6 +56,7 @@ pub(crate) struct Create {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
+    presence_penalty: Option<f32>,
     seed: Option<u64>,
     n: Option<u64>,
     stop: Option<StopInput>,
@@ -920,6 +921,7 @@ fn resolve_sampling(
     raw_temp: Option<f32>,
     raw_top_p: Option<f32>,
     raw_top_k: Option<u32>,
+    raw_presence_penalty: Option<f32>,
     raw_seed: Option<u64>,
     defaults: GenerationDefaults,
 ) -> Result<SamplingSpec> {
@@ -927,6 +929,9 @@ fn resolve_sampling(
         || raw_top_p.is_some_and(|p| !(0.0..=1.0).contains(&p))
     {
         return Err(invalid("temperature or top_p is outside its valid range"));
+    }
+    if raw_presence_penalty.is_some_and(|p| !p.is_finite() || !(-2.0..=2.0).contains(&p)) {
+        return Err(invalid("presence_penalty must be a finite number in [-2, 2]"));
     }
     let (mut temperature, mut top_p, mut top_k) =
         if raw_temp == Some(0.0) || raw_top_p == Some(0.0) {
@@ -956,6 +961,13 @@ fn resolve_sampling(
         top_p = 1.0;
         top_k = None;
     }
+    let presence_penalty = raw_presence_penalty
+        .or(defaults.presence_penalty)
+        .unwrap_or(0.0);
+    if !presence_penalty.is_finite() || !(-2.0..=2.0).contains(&presence_penalty) {
+        return Err(invalid("presence_penalty must be a finite number in [-2, 2]"));
+    }
+    let presence_penalty = if presence_penalty == 0.0 { 0.0 } else { presence_penalty };
     let seed = raw_seed.unwrap_or_else(|| {
         if temperature > 0.0 {
             crate::random_seed()
@@ -967,6 +979,7 @@ fn resolve_sampling(
         temperature,
         top_p,
         top_k,
+        presence_penalty,
         seed,
         ..SamplingSpec::default()
     })
@@ -1027,6 +1040,7 @@ async fn resolve(
         request.temperature,
         request.top_p,
         request.top_k,
+        request.presence_penalty,
         request.seed,
         app.text.generation_defaults(&model.id),
     )?;
@@ -1195,12 +1209,14 @@ pub(crate) async fn start(
             request.temperature,
             request.top_p,
             request.top_k,
+            request.presence_penalty,
             request.seed,
             app.text.generation_defaults(&model_id),
         )?;
         core_request.sampling.temperature = refreshed.temperature;
         core_request.sampling.top_p = refreshed.top_p;
         core_request.sampling.top_k = refreshed.top_k;
+        core_request.sampling.presence_penalty = refreshed.presence_penalty;
         core_request.sampling.seed = refreshed.seed;
         effective_sampling = core_request.sampling.clone();
         let backend = app.text.clone();
@@ -1885,6 +1901,7 @@ pub(crate) struct Chat {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
+    presence_penalty: Option<f32>,
     seed: Option<u64>,
     n: Option<u64>,
     stop: Option<StopInput>,
@@ -2139,6 +2156,7 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
         temperature: chat.temperature,
         top_p: chat.top_p,
         top_k: chat.top_k,
+        presence_penalty: chat.presence_penalty,
         seed: chat.seed,
         n: chat.n,
         stop: chat.stop,

@@ -36,7 +36,7 @@
 
 namespace vf::sampling {
 
-// Mirrors `SampleParams` in src/sampling.rs (32 bytes, little endian words).
+// Mirrors `SampleParams` in src/sampling.rs (40 bytes, little endian words).
 struct Params {
     uint64_t seed;
     uint64_t abs_pos;
@@ -44,10 +44,13 @@ struct Params {
     uint32_t top_p_q20;
     uint32_t top_k;
     uint32_t flags;
+    float presence_penalty = 0.0f;
+    uint32_t padding = 0;
 };
-static_assert(sizeof(Params) == 32, "sampling params layout");
+static_assert(sizeof(Params) == 40, "sampling params layout");
 
 constexpr uint32_t flag_mask = 1;
+constexpr uint32_t flag_seen = 2;
 constexpr uint32_t top_p_one = 1u << 20;
 constexpr float mass_one = 16777216.0f;
 
@@ -82,6 +85,14 @@ inline bool allowed(std::span<const uint32_t> mask, size_t id) {
     return mask.empty() || ((id >> 5) < mask.size() && ((mask[id >> 5] >> (id & 31)) & 1u));
 }
 
+inline bool is_seen(std::span<const uint32_t> seen, size_t id) {
+    return !seen.empty() && (id >> 5) < seen.size() && ((seen[id >> 5] >> (id & 31)) & 1u);
+}
+
+inline float adjusted_logit(float raw, std::span<const uint32_t> seen, float presence_penalty, size_t id) {
+    return is_seen(seen, id) ? (raw - presence_penalty) : raw;
+}
+
 inline uint64_t fixed_mass(float z, float z_max, float temperature) {
     return static_cast<uint64_t>(std::exp((z - z_max) / temperature) * mass_one + 0.5f);
 }
@@ -105,8 +116,18 @@ inline uint32_t bisect(uint32_t lo, uint32_t hi, Pred&& pred) {
 
 // Host FP32 reference. Returns nullopt for a non-finite allowed logit or an empty set.
 inline std::optional<uint32_t> reference_sample(std::span<const float> logits, const Params& p,
-                                                std::span<const uint32_t> mask_words) {
+                                                std::span<const uint32_t> mask_words,
+                                                std::span<const uint32_t> seen_words = {}) {
     const auto mask = (p.flags & flag_mask) ? mask_words : std::span<const uint32_t>{};
+    const size_t words = (logits.size() + 31) / 32;
+    if ((p.flags & flag_seen) && seen_words.size() != words) {
+        return std::nullopt;
+    }
+    const auto seen = ((p.flags & flag_seen) && p.presence_penalty != 0.0f) ? seen_words
+                                                                             : std::span<const uint32_t>{};
+    if (!seen.empty() && !std::isfinite(p.presence_penalty)) {
+        return std::nullopt;
+    }
     std::optional<size_t> best;
     float z_max = 0.0f;
     uint64_t count = 0;
@@ -114,7 +135,11 @@ inline std::optional<uint32_t> reference_sample(std::span<const float> logits, c
         if (!allowed(mask, i)) {
             continue;
         }
-        const float z = logits[i];
+        const float raw = logits[i];
+        if (!std::isfinite(raw)) {
+            return std::nullopt;
+        }
+        const float z = adjusted_logit(raw, seen, p.presence_penalty, i);
         if (!std::isfinite(z)) {
             return std::nullopt;
         }
@@ -134,8 +159,12 @@ inline std::optional<uint32_t> reference_sample(std::span<const float> logits, c
     const uint32_t top = order_key(z_max);
     auto for_candidates = [&](uint32_t threshold, auto&& visit) {
         for (size_t i = 0; i < logits.size(); ++i) {
-            if (allowed(mask, i) && order_key(logits[i]) >= threshold) {
-                visit(i, logits[i]);
+            if (!allowed(mask, i)) {
+                continue;
+            }
+            const float z = adjusted_logit(logits[i], seen, p.presence_penalty, i);
+            if (order_key(z) >= threshold) {
+                visit(i, z);
             }
         }
     };
@@ -178,6 +207,16 @@ constant constexpr uint VF_SAMPLE_TPG = 256;
 inline uint vf_sample_key(float v) {
     const uint b = as_type<uint>(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+#pragma clang fp reassociate(off) contract(off)
+template <typename SeenPtr>
+inline float vf_sample_logit(float raw, bool has_seen, SeenPtr seen, size_t sbase, uint col,
+                             float presence_penalty) {
+    if (has_seen && ((seen[sbase + (col >> 5)] >> (col & 31u)) & 1u) != 0) {
+        return raw - presence_penalty;
+    }
+    return raw;
 }
 
 inline uint vf_sample_philox0(uint c0, uint c1, uint c2, uint c3, uint k0, uint k1) {
@@ -250,18 +289,24 @@ inline void vf_sample_argmax(threadgroup float* fv, threadgroup uint* iv, float 
 
 inline const char* kernel_source() {
     return R"metal(
+    #pragma clang fp reassociate(off) contract(off)
     const uint lane = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
     const size_t base = size_t(lane) * size_t(V);
     const size_t mbase = size_t(lane) * size_t(W);
-    const uint seed_lo = params[lane * 8 + 0];
-    const uint seed_hi = params[lane * 8 + 1];
-    const uint pos_lo = params[lane * 8 + 2];
-    const uint pos_hi = params[lane * 8 + 3];
-    const float temp = as_type<float>(params[lane * 8 + 4]);
-    const uint p20 = params[lane * 8 + 5];
-    const uint top_k = params[lane * 8 + 6];
-    const bool has_mask = (params[lane * 8 + 7] & 1u) != 0;
+    const size_t sbase = size_t(lane) * size_t(SW);
+    const uint seed_lo = params[lane * 10 + 0];
+    const uint seed_hi = params[lane * 10 + 1];
+    const uint pos_lo = params[lane * 10 + 2];
+    const uint pos_hi = params[lane * 10 + 3];
+    const float temp = as_type<float>(params[lane * 10 + 4]);
+    const uint p20 = params[lane * 10 + 5];
+    const uint top_k = params[lane * 10 + 6];
+    const uint flags = params[lane * 10 + 7];
+    const float presence_penalty = as_type<float>(params[lane * 10 + 8]);
+    const bool has_mask = (flags & 1u) != 0;
+    const bool penalty_nonzero = (as_type<uint>(presence_penalty) & 0x7fffffffu) != 0u;
+    const bool has_seen = (flags & 2u) != 0 && penalty_nonzero;
 
     threadgroup float tf[VF_SAMPLE_TPG];
     threadgroup uint tu[VF_SAMPLE_TPG];
@@ -270,12 +315,17 @@ inline const char* kernel_source() {
     float m = 0.0f;
     uint best = 0xffffffffu;
     uint n = 0;
-    uint bad = 0;
+    uint bad = (has_seen && (as_type<uint>(presence_penalty) & 0x7f800000u) == 0x7f800000u) ? 1u : 0u;
     for (uint col = tid; col < uint(V); col += VF_SAMPLE_TPG) {
         if (has_mask && ((mask[mbase + (col >> 5)] >> (col & 31u)) & 1u) == 0) {
             continue;
         }
-        const float z = float(inp[base + col]);
+        const float raw = float(inp[base + col]);
+        if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+            bad = 1;
+            continue;
+        }
+        const float z = vf_sample_logit(raw, has_seen, seen, sbase, col, presence_penalty);
         if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
             bad = 1;
             continue;
@@ -321,7 +371,8 @@ inline const char* kernel_source() {
         if (has_mask && ((mask[mbase + (col >> 5)] >> (col & 31u)) & 1u) == 0) {
             continue;
         }
-        if (metal::precise::divide(float(inp[base + col]) - zmax, temp) >= -20.5f) {
+        const float z = vf_sample_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
+        if (metal::precise::divide(z - zmax, temp) >= -20.5f) {
             cand[base + atomic_fetch_add_explicit(&cand_count, 1u, memory_order_relaxed)] = col;
         }
     }
@@ -339,7 +390,9 @@ inline const char* kernel_source() {
             const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
             uint c = 0;
             for (uint i = tid; i < nc; i += VF_SAMPLE_TPG) {
-                c += uint(vf_sample_key(float(inp[base + cand[base + i]])) >= mid);
+                const uint col = cand[base + i];
+                const float z = vf_sample_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
+                c += uint(vf_sample_key(z) >= mid);
             }
             if (vf_sample_sum_u(tu, c, tid) >= top_k) {
                 lo = mid;
@@ -352,7 +405,8 @@ inline const char* kernel_source() {
     if (p20 < 1048576u) {
         ulong own = 0;
         for (uint i = tid; i < nc; i += VF_SAMPLE_TPG) {
-            const float z = float(inp[base + cand[base + i]]);
+            const uint col = cand[base + i];
+            const float z = vf_sample_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
             if (vf_sample_key(z) >= thr) {
                 own += ulong(uint(metal::precise::exp(metal::precise::divide(z - zmax, temp)) * 16777216.0f + 0.5f));
             }
@@ -364,7 +418,8 @@ inline const char* kernel_source() {
             const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
             ulong mass = 0;
             for (uint i = tid; i < nc; i += VF_SAMPLE_TPG) {
-                const float z = float(inp[base + cand[base + i]]);
+                const uint col = cand[base + i];
+                const float z = vf_sample_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
                 if (vf_sample_key(z) >= mid) {
                     mass += ulong(uint(metal::precise::exp(metal::precise::divide(z - zmax, temp)) * 16777216.0f + 0.5f));
                 }
@@ -382,7 +437,7 @@ inline const char* kernel_source() {
     uint bi = 0xffffffffu;
     for (uint i = tid; i < nc; i += VF_SAMPLE_TPG) {
         const uint col = cand[base + i];
-        const float z = float(inp[base + col]);
+        const float z = vf_sample_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
         if (vf_sample_key(z) < thr) {
             continue;
         }
@@ -404,11 +459,13 @@ inline const char* kernel_source() {
 }
 } // namespace detail
 
-// Device readout of `scores` ([lanes, V] or [V]) with one Params per lane and, when any lane
-// sets flag_mask, `mask_words` of lanes * ceil(V / 32) words. Returns [lanes, 2] uint32
-// {ok, token}. Off the GPU the host reference runs on an FP32 copy.
+// Device readout of `scores` ([lanes, V] or [V]) with one Params per lane, optional
+// `mask_words` of lanes * ceil(V / 32) words when any lane sets flag_mask, and optional
+// `seen_words` of lanes * ceil(V / 32) words when any lane sets flag_seen. Returns [lanes, 2]
+// uint32 {ok, token}. Off the GPU the host reference runs on an FP32 copy.
 inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span<const Params> params,
-                                       std::span<const uint32_t> mask_words) {
+                                       std::span<const uint32_t> mask_words,
+                                       std::span<const uint32_t> seen_words = {}) {
     namespace mx = mlx::core;
     const int vocab = scores.shape(-1);
     const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
@@ -421,6 +478,11 @@ inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span
     if (any_mask && mask_words.size() != static_cast<size_t>(lanes) * words) {
         throw std::invalid_argument("sampling mask has the wrong number of words");
     }
+    const bool any_seen = std::any_of(params.begin(), params.end(),
+                                      [](const Params& p) { return (p.flags & flag_seen) != 0; });
+    if (any_seen && seen_words.size() != static_cast<size_t>(lanes) * words) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
     const bool device = mx::default_device() == mx::Device::gpu &&
         (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 || scores.dtype() == mx::float16);
     if (!device) {
@@ -431,29 +493,34 @@ inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span
         for (int lane = 0; lane < lanes; ++lane) {
             const auto lane_mask = any_mask ? mask_words.subspan(static_cast<size_t>(lane) * words, words)
                                             : std::span<const uint32_t>{};
+            const auto lane_seen = any_seen ? seen_words.subspan(static_cast<size_t>(lane) * words, words)
+                                            : std::span<const uint32_t>{};
             const auto token = reference_sample({rows + static_cast<size_t>(lane) * vocab, static_cast<size_t>(vocab)},
-                                                params[lane], lane_mask);
+                                                params[lane], lane_mask, lane_seen);
             result[2 * lane] = token ? 1u : 0u;
             result[2 * lane + 1] = token.value_or(0u);
         }
         return mx::array(result.data(), {lanes, 2}, mx::uint32);
     }
     static const auto kernel = vf::metal_kernel(
-        "vf_sampling_readout", {"inp", "mask", "params"}, {"out", "cand"}, detail::kernel_source(),
+        "vf_sampling_readout", {"inp", "mask", "seen", "params"}, {"out", "cand"}, detail::kernel_source(),
         detail::kernel_header());
     auto flat = mx::reshape(scores, {lanes, vocab});
     if (!flat.flags().row_contiguous) {
         flat = mx::contiguous(flat);
     }
-    std::vector<uint32_t> param_words(8 * lanes);
-    std::memcpy(param_words.data(), params.data(), 32 * static_cast<size_t>(lanes));
+    std::vector<uint32_t> param_words(10 * lanes);
+    std::memcpy(param_words.data(), params.data(), sizeof(Params) * static_cast<size_t>(lanes));
     const int mask_width = any_mask ? words : 1;
+    const int seen_width = any_seen ? words : 1;
     auto mask = any_mask ? mx::array(mask_words.data(), {lanes, words}, mx::uint32)
                          : mx::zeros({lanes, 1}, mx::uint32);
+    auto seen = any_seen ? mx::array(seen_words.data(), {lanes, words}, mx::uint32)
+                         : mx::zeros({lanes, 1}, mx::uint32);
     // `cand` is per-lane scratch for the candidate list (never read back).
-    return kernel({flat, mask, mx::array(param_words.data(), {lanes, 8}, mx::uint32)}, {{lanes, 2}, {lanes, vocab}},
+    return kernel({flat, mask, seen, mx::array(param_words.data(), {lanes, 10}, mx::uint32)}, {{lanes, 2}, {lanes, vocab}},
                   {mx::uint32, mx::uint32}, {detail::threads, lanes, 1}, {detail::threads, 1, 1},
-                  {{"V", vocab}, {"W", mask_width}}, std::nullopt, false, {})[0];
+                  {{"V", vocab}, {"W", mask_width}, {"SW", seen_width}}, std::nullopt, false, {})[0];
 }
 
 // One-lane readout in place of `read_text_scores`: draws the token on the device, fills a
@@ -461,13 +528,14 @@ inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span
 // non-empty. `eval` materializes the readout together with the caller's pending roots.
 template <class Eval>
 inline uint32_t read_sampled(const mlx::core::array& scores, const Params& params,
-                             std::span<const uint32_t> mask_words, std::span<float> logits, Eval&& eval) {
+                             std::span<const uint32_t> mask_words, std::span<const uint32_t> seen_words,
+                             std::span<float> logits, Eval&& eval) {
     namespace mx = mlx::core;
     const auto& context = precision::current();
     if (context.scores) {
         *context.scores = scores;
     }
-    auto readout = sample_readout(scores, {&params, 1}, mask_words);
+    auto readout = sample_readout(scores, {&params, 1}, mask_words, seen_words);
     std::optional<mx::array> host;
     if (!logits.empty()) {
         host = mx::astype(scores, mx::float32);

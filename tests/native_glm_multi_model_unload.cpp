@@ -334,8 +334,11 @@ void test_20_round_safe_unload_barrier() {
             }
             vf::sampling::Params sp{};
             sp.temperature = 1.0f;
+            sp.presence_penalty = 0.5f;
             const std::array<uint32_t, 64> mask_words{};
-            vf_text_sampled_readout(&sp, mask_words.data(), mask_words.size());
+            const std::array<uint32_t, 64> seen_words{};
+            vf_text_sampled_readout(
+                &sp, mask_words.data(), mask_words.size(), seen_words.data(), seen_words.size());
 
             vf_text_session_free(session_handle);
             vf_text_model_free(model_handle);
@@ -357,8 +360,9 @@ void test_20_round_safe_unload_barrier() {
         check(!vf::glm_kda_decode::last_status().probed &&
                   vf::glm_kda_decode::last_generation() == 0,
               "round glm_kda_decode TLS state cleared");
-        check(vf::sampled_readout == nullptr && vf::sampled_readout_mask.capacity() == 0,
-              "round sampled_readout mask_copy cleared");
+        check(vf::sampled_readout == nullptr && vf::sampled_readout_mask.capacity() == 0 &&
+                  vf::sampled_readout_seen.capacity() == 0,
+              "round sampled_readout mask/seen buffers cleared");
     }
 
     // Verify glm_kda_decode::probe_cache() isolates by generation and ~Model() erases its entries.

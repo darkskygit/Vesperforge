@@ -1243,16 +1243,18 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
 struct SampledReadout {
     sampling::Params params;
     std::span<const uint32_t> mask;
+    std::span<const uint32_t> seen;
 };
 thread_local const SampledReadout* sampled_readout = nullptr;
 thread_local SampledReadout sampled_readout_storage{};
 thread_local std::vector<uint32_t> sampled_readout_mask;
+thread_local std::vector<uint32_t> sampled_readout_seen;
 
 template <class Eval>
 uint32_t read_scores(const Array& scores, std::span<float> logits, Eval&& eval) {
     if (sampled_readout) {
-        return sampling::read_sampled(scores, sampled_readout->params, sampled_readout->mask, logits,
-                                      std::forward<Eval>(eval));
+        return sampling::read_sampled(scores, sampled_readout->params, sampled_readout->mask,
+                                      sampled_readout->seen, logits, std::forward<Eval>(eval));
     }
     return read_text_scores(scores, logits, std::forward<Eval>(eval));
 }
@@ -2160,6 +2162,8 @@ struct BatchSampling {
     const sampling::Params* params;
     const uint32_t* const* masks;
     const size_t* mask_words;
+    const uint32_t* const* seen;
+    const size_t* seen_words;
     uint8_t* ok;
 };
 
@@ -2177,16 +2181,24 @@ void read_batch_scores(const Array& scores, std::span<uint32_t> next,
     if (sample) {
         const size_t words = (static_cast<size_t>(vocab) + 31) / 32;
         std::vector<uint32_t> masks;
+        std::vector<uint32_t> seen;
         for (size_t i = 0; i < next.size(); ++i) {
             if (sample->params[i].flags & sampling::flag_mask) {
-                if (!sample->masks[i] || sample->mask_words[i] != words) {
+                if (!sample->masks || !sample->mask_words || !sample->masks[i] || sample->mask_words[i] != words) {
                     throw std::invalid_argument("invalid batch sampling mask length");
                 }
                 masks.resize(next.size() * words);
                 std::copy_n(sample->masks[i], words, masks.data() + i * words);
             }
+            if (sample->params[i].flags & sampling::flag_seen) {
+                if (!sample->seen || !sample->seen_words || !sample->seen[i] || sample->seen_words[i] != words) {
+                    throw std::invalid_argument("invalid batch sampling seen bitmap length");
+                }
+                seen.resize(next.size() * words);
+                std::copy_n(sample->seen[i], words, seen.data() + i * words);
+            }
         }
-        auto result = sampling::sample_readout(scores, {sample->params, next.size()}, masks);
+        auto result = sampling::sample_readout(scores, {sample->params, next.size()}, masks, seen);
         eval(result);
         const auto* rows = result.data<uint32_t>();
         for (size_t i = 0; i < next.size(); ++i) {
@@ -3562,7 +3574,8 @@ bool flash_mtp_check() {
 }
 
 void validate_dflash2_sampling(const sampling::Params& sample) {
-    if (sample.flags != 0 || !std::isfinite(sample.temperature) || sample.temperature < 0.0f) {
+    if (sample.flags != 0 || !std::isfinite(sample.temperature) || sample.temperature < 0.0f ||
+        !std::isfinite(sample.presence_penalty) || sample.presence_penalty != 0.0f) {
         throw std::invalid_argument("invalid or constrained DFlash2 sampling");
     }
 }
@@ -3570,7 +3583,7 @@ void validate_dflash2_sampling(const sampling::Params& sample) {
 uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
                           const sampling::Params& sample, size_t vocab, bool rollback_nonfinite = false) {
     const int32_t pos3[] = {position, position, position};
-    const SampledReadout readout{sample, {}};
+    const SampledReadout readout{sample, {}, {}};
     struct RestoreReadout {
         const SampledReadout* previous;
         ~RestoreReadout() { sampled_readout = previous; }
@@ -4328,7 +4341,7 @@ static_assert(offsetof(DFlash2BatchLane, tok0) == 8);
 static_assert(offsetof(DFlash2BatchLane, position) == 12);
 static_assert(offsetof(DFlash2BatchLane, remaining_budget) == 16);
 static_assert(offsetof(DFlash2BatchLane, sample) == 24);
-static_assert(sizeof(DFlash2BatchLane) == 56 && alignof(DFlash2BatchLane) == 8);
+static_assert(sizeof(DFlash2BatchLane) == 64 && alignof(DFlash2BatchLane) == 8);
 
 struct DFlash2BatchStep {
     uint32_t tokens[flash_mtp::max_verify_rows];
@@ -7730,15 +7743,21 @@ extern "C" int vf_text_decode_p(void* session, const uint32_t* ids, const int32_
 // when params->flags has the mask bit). A null `params` restores the greedy readout. The
 // decode path itself is unchanged, so a sampled lane runs the same trunk as a greedy one.
 extern "C" void vf_text_sampled_readout(const vf::sampling::Params* params, const uint32_t* mask,
-                                        size_t words) noexcept {
+                                        size_t words, const uint32_t* seen, size_t seen_words) noexcept {
     if (!params) {
         vf::sampled_readout = nullptr;
         vf::sampled_readout_storage = {};
         std::vector<uint32_t>().swap(vf::sampled_readout_mask);
+        std::vector<uint32_t>().swap(vf::sampled_readout_seen);
         return;
     }
     vf::sampled_readout_mask.assign(mask, mask + (mask ? words : 0));
-    vf::sampled_readout_storage = {*params, {vf::sampled_readout_mask.data(), vf::sampled_readout_mask.size()}};
+    vf::sampled_readout_seen.assign(seen, seen + (seen ? seen_words : 0));
+    vf::sampled_readout_storage = {
+        *params,
+        {vf::sampled_readout_mask.data(), vf::sampled_readout_mask.size()},
+        {vf::sampled_readout_seen.data(), vf::sampled_readout_seen.size()},
+    };
     vf::sampled_readout = &vf::sampled_readout_storage;
 }
 
@@ -7776,6 +7795,7 @@ extern "C" void vf_device_purge_tls_caches() noexcept {
     vf::sampled_readout = nullptr;
     vf::sampled_readout_storage = {};
     std::vector<uint32_t>().swap(vf::sampled_readout_mask);
+    std::vector<uint32_t>().swap(vf::sampled_readout_seen);
 }
 
 // Terminal tokens of the request running on `session` (see Session::stop_ids).
@@ -7786,8 +7806,8 @@ extern "C" void vf_text_session_set_stops(void* session, const uint32_t* ids, si
 
 // Host FP32 row through the device readout (tests and host-logit callers).
 extern "C" int vf_sample_scores_f32(const float* scores, size_t vocab, const vf::sampling::Params* params,
-                                    const uint32_t* mask, size_t words, uint32_t* token, char* error,
-                                    size_t capacity) noexcept {
+                                    const uint32_t* mask, size_t words, const uint32_t* seen, size_t seen_words,
+                                    uint32_t* token, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         namespace mx = vf::mx;
         if (!scores || !params || !token || vocab == 0 || vocab > size_t{std::numeric_limits<int>::max()}) {
@@ -7795,7 +7815,8 @@ extern "C" int vf_sample_scores_f32(const float* scores, size_t vocab, const vf:
         }
         vf::set_default_device(mx::Device::gpu);
         const mx::array row(scores, {1, static_cast<int>(vocab)}, mx::float32);
-        auto readout = vf::sampling::sample_readout(row, {params, 1}, {mask, mask ? words : 0});
+        auto readout = vf::sampling::sample_readout(
+            row, {params, 1}, {mask, mask ? words : 0}, {seen, seen ? seen_words : 0});
         mx::eval(readout);
         const auto* out = readout.data<uint32_t>();
         if (!out[0]) {
@@ -7846,17 +7867,18 @@ extern "C" int vf_text_decode_batch_p(const vf::DecodeLane* lanes, size_t count,
 
 extern "C" int vf_text_decode_sampled_batch(const vf::DecodeLane* lanes, size_t count,
                                            const vf::sampling::Params* params, const uint32_t* const* masks,
-                                           const size_t* mask_words, uint32_t* next, uint8_t* ok,
+                                           const size_t* mask_words, const uint32_t* const* seen,
+                                           const size_t* seen_words, uint32_t* next, uint8_t* ok,
                                            uint32_t schedule, uint32_t async_interval, uint32_t plan,
                                            char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         const auto* model = vf::lane_model(lanes, count);
         if (!model || count < 2 || count > (model->deepseek ? vf::dsv41::MAX_DECODE_LANES : 4) ||
-            !params || !masks || !mask_words || !next || !ok) {
+            !params || !masks || !mask_words || !seen || !seen_words || !next || !ok) {
             throw std::invalid_argument("invalid batch sampling lane buffers");
         }
         vf::precision::Scope scope(vf::call_context(model, plan, vf::precision::Phase::decode, nullptr, count));
-        const vf::BatchSampling sample{params, masks, mask_words, ok};
+        const vf::BatchSampling sample{params, masks, mask_words, seen, seen_words, ok};
         if (model->glm) {
             vf::decode_glm_lanes({lanes, count}, {next, count}, {}, schedule, async_interval, true, &sample);
         } else if (model->dense_27b || model->deepseek || model->bailing || model->inkling2 || model->ernie55) {
@@ -8321,6 +8343,11 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
 
         const auto* sampled = vf::sampled_readout;
+        if (sampled && ((sampled->params.flags & vf::sampling::flag_seen) != 0 ||
+                        !std::isfinite(sampled->params.presence_penalty) ||
+                        sampled->params.presence_penalty != 0.0f)) {
+            throw std::invalid_argument("DeepSeek copy step does not support presence_penalty");
+        }
         const auto target_plan = sampled ? (effective_plan & ~vf::precision::ds41_decode_nax) : effective_plan;
         const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k().value_or(state.deepseek_copy_window.drafts());

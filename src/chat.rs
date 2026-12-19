@@ -515,6 +515,7 @@ pub struct GenerationDefaults {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
+    pub presence_penalty: Option<f32>,
 }
 
 fn parse_generation_defaults(generation_config: &Value) -> GenerationDefaults {
@@ -523,6 +524,7 @@ fn parse_generation_defaults(generation_config: &Value) -> GenerationDefaults {
             temperature: Some(0.0),
             top_p: Some(1.0),
             top_k: None,
+            presence_penalty: None,
         };
     }
     let temperature = generation_config["temperature"]
@@ -541,10 +543,18 @@ fn parse_generation_defaults(generation_config: &Value) -> GenerationDefaults {
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
         .filter(|&value| value > 0);
+    let presence_penalty = generation_config["presence_penalty"]
+        .as_f64()
+        .filter(|value| value.is_finite() && (-2.0..=2.0).contains(value))
+        .map(|value| {
+            let value = value as f32;
+            if value == 0.0 { 0.0 } else { value }
+        });
     GenerationDefaults {
         temperature,
         top_p,
         top_k,
+        presence_penalty,
     }
 }
 
@@ -2366,20 +2376,22 @@ mod tests {
         let cases = [
             (
                 "qwen4",
-                json!({"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}),
+                json!({"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}),
                 GenerationDefaults {
                     temperature: Some(1.0),
                     top_p: Some(0.95),
                     top_k: Some(20),
+                    presence_penalty: Some(1.5),
                 },
             ),
             (
                 "do_sample_false",
-                json!({"do_sample": false, "temperature": 0.9, "top_p": 0.8, "top_k": 40}),
+                json!({"do_sample": false, "temperature": 0.9, "top_p": 0.8, "top_k": 40, "presence_penalty": 1.5}),
                 GenerationDefaults {
                     temperature: Some(0.0),
                     top_p: Some(1.0),
                     top_k: None,
+                    presence_penalty: None,
                 },
             ),
             (
@@ -2392,7 +2404,8 @@ mod tests {
                 json!({
                     "temperature": 2.5,
                     "top_p": 0.0,
-                    "top_k": 0
+                    "top_k": 0,
+                    "presence_penalty": 2.1
                 }),
                 GenerationDefaults::default(),
             ),
@@ -2401,7 +2414,8 @@ mod tests {
                 json!({
                     "temperature": -0.1,
                     "top_p": 1.2,
-                    "top_k": 4_294_967_296u64
+                    "top_k": 4_294_967_296u64,
+                    "presence_penalty": -2.1
                 }),
                 GenerationDefaults::default(),
             ),
@@ -2410,12 +2424,14 @@ mod tests {
                 json!({
                     "temperature": 0.0,
                     "top_p": 1.0,
-                    "top_k": u32::MAX
+                    "top_k": u32::MAX,
+                    "presence_penalty": -2.0
                 }),
                 GenerationDefaults {
                     temperature: Some(0.0),
                     top_p: Some(1.0),
                     top_k: Some(u32::MAX),
+                    presence_penalty: Some(-2.0),
                 },
             ),
         ];
@@ -2440,7 +2456,7 @@ mod tests {
 
             fs::write(
                 dir.join("generation_config.json"),
-                r#"{"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}"#,
+                r#"{"do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}"#,
             )?;
             let qwen4 = Chat::load_with_raw(&dir, true)?;
             assert_eq!(
@@ -2449,6 +2465,7 @@ mod tests {
                     temperature: Some(1.0),
                     top_p: Some(0.95),
                     top_k: Some(20),
+                    presence_penalty: Some(1.5),
                 }
             );
 
@@ -2463,6 +2480,7 @@ mod tests {
                     temperature: Some(0.0),
                     top_p: Some(1.0),
                     top_k: None,
+                    presence_penalty: None,
                 }
             );
             Ok(())

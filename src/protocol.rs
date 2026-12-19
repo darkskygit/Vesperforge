@@ -63,6 +63,8 @@ pub struct SamplingSpec {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: Option<u32>,
+    #[serde(default)]
+    pub presence_penalty: f32,
     pub seed: u64,
     /// Unbounded 64-bit token limit; bounded only by each checkpoint's `max_position_embeddings`.
     pub max_output_tokens: Option<u64>,
@@ -77,6 +79,7 @@ impl Default for SamplingSpec {
             temperature: 0.0,
             top_p: 1.0,
             top_k: None,
+            presence_penalty: 0.0,
             seed: 42,
             max_output_tokens: None,
             ignore_eos: false,
@@ -91,12 +94,19 @@ impl SamplingSpec {
     pub fn supports_dflash2(&self) -> bool {
         self.temperature.is_finite()
             && self.temperature >= 0.0
+            && self.presence_penalty == 0.0
             && matches!(self.contract, OutputContract::Unconstrained)
     }
 
     pub fn is_greedy_unconstrained(&self) -> bool {
         self.temperature <= 0.0
+            && self.presence_penalty == 0.0
             && matches!(self.contract, OutputContract::Unconstrained)
+    }
+
+    /// True when decode must use the sampling readout rather than plain greedy argmax.
+    pub fn uses_sampled_readout(&self, has_mask: bool) -> bool {
+        self.temperature > 0.0 || self.presence_penalty != 0.0 || has_mask
     }
 }
 

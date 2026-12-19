@@ -58,6 +58,8 @@ Options:
       --temperature N    Sampling temperature >= 0 (default: 0, greedy)
       --top-p N          Nucleus sampling probability in [0, 1] (0 selects greedy, default: 1)
       --top-k N          Top-k candidate cut (0 disables, default: 0)
+      --presence-penalty N
+                         Additive presence penalty in [-2, 2] on output tokens (default: 0)
       --seed N|random    Sampling seed (default: random OS seed when temperature > 0)
       --stop STR         Stop sequence (non-empty UTF-8, repeatable up to 4 times)
       --raw              Encode the prompt without applying a chat template
@@ -118,6 +120,7 @@ struct Options {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
+    presence_penalty: Option<f32>,
     seed: Option<SeedArg>,
     stops: Vec<String>,
     raw: bool,
@@ -406,7 +409,7 @@ impl Decoder {
             self.queue.extend(&step.committed()[1..]);
             return Ok(step.tokens[0]);
         }
-        if self.sampling.temperature > 0.0 {
+        if self.sampling.uses_sampled_readout(false) {
             if let Some(step) = session.copy_step_sampled(last, remaining, &self.sampling)? {
                 self.queue.extend(&step.committed()[1..]);
                 return Ok(step.tokens[0]);
@@ -537,6 +540,7 @@ fn parse_args_with_env(
     let mut temperature = None;
     let mut top_p = None;
     let mut top_k = None;
+    let mut presence_penalty = None;
     let mut seed = None;
     let mut stops = Vec::new();
     let mut raw = false;
@@ -628,6 +632,14 @@ fn parse_args_with_env(
                     .filter(|&k| k <= u32::MAX as usize)
                     .ok_or("--top-k requires a non-negative 32-bit integer")?;
                 top_k = (parsed > 0).then_some(parsed as u32);
+            }
+            "--presence-penalty" => {
+                let parsed = text()?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|p| p.is_finite() && (-2.0..=2.0).contains(p))
+                    .ok_or("--presence-penalty requires a finite number in [-2, 2]")?;
+                presence_penalty = Some(parsed);
             }
             "--seed" => {
                 let raw_seed = text()?;
@@ -782,7 +794,8 @@ fn parse_args_with_env(
         }
         if prompt.is_some() || prompt_file.is_some() || system.is_some() || !images.is_empty()
             || thinking || dry_run
-            || temperature.is_some() || top_p.is_some() || top_k.is_some() || seed.is_some()
+            || temperature.is_some() || top_p.is_some() || top_k.is_some()
+            || presence_penalty.is_some() || seed.is_some()
             || !stops.is_empty() || raw || hide_thinking
         {
             return Err("Batch mode accepts text prompt settings in the JSONL requests".into());
@@ -843,12 +856,13 @@ fn parse_args_with_env(
             None => MtpMode::from_env(env::var_os("VESPERFORGE_MTP"))?,
         }
     };
-    let sampling_active = temperature.is_some_and(|t| t > 0.0) && top_p != Some(0.0);
+    let sampling_active = (temperature.is_some_and(|t| t > 0.0) && top_p != Some(0.0))
+        || presence_penalty.is_some_and(|p| p != 0.0);
     if sampling_active && mtp_file.is_some() {
-        return Err("--mtp-file requires greedy decoding (temperature 0)".into());
+        return Err("--mtp-file requires greedy decoding (temperature 0, presence-penalty 0)".into());
     }
     if sampling_active && mtp == MtpMode::Probe {
-        return Err("--mtp-probe requires greedy decoding (temperature 0)".into());
+        return Err("--mtp-probe requires greedy decoding (temperature 0, presence-penalty 0)".into());
     }
     if mtp != MtpMode::Off && !images.is_empty() {
         return Err("--mtp requires a text-only prompt".into());
@@ -873,6 +887,7 @@ fn parse_args_with_env(
         temperature,
         top_p,
         top_k,
+        presence_penalty,
         seed,
         stops,
         raw,
@@ -1475,7 +1490,7 @@ fn sample_multimodal_first_token(
         return Ok(out.token_id);
     }
     let params = SampleParams::new(sampling, prompt_len as u64);
-    reference_sample(&out.logits, &params, None)
+    reference_sample(&out.logits, &params, None, None)
         .map_err(|err| format!("sample multimodal first token: {err}").into())
 }
 
@@ -1561,6 +1576,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let requested_temp = options.temperature.unwrap_or(0.0);
     let top_p = options.top_p.unwrap_or(1.0);
     let effective_temp = if top_p == 0.0 { 0.0 } else { requested_temp };
+    let presence_penalty = options.presence_penalty.unwrap_or(0.0);
     let sampling_active = effective_temp > 0.0;
     let (seed, random_seed_generated) = if sampling_active {
         match options.seed {
@@ -1580,6 +1596,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         temperature: effective_temp,
         top_p: if sampling_active { top_p } else { 1.0 },
         top_k: options.top_k,
+        presence_penalty,
         seed,
         ..SamplingSpec::default()
     };
@@ -1587,19 +1604,20 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if (checkpoint.inkling2 || checkpoint.ernie55 || checkpoint.deepseek41) && options.mtp == MtpMode::Probe {
         return Err("DSpark does not support --mtp-probe".into());
     }
-    let effective_mtp_override = if sampling_active {
+    let non_greedy = sampling.uses_sampled_readout(false);
+    let effective_mtp_override = if non_greedy {
         Some(false)
     } else {
         options.mtp_override
     };
-    let effective_no_mtp = options.no_mtp || sampling_active;
-    if sampling_active
+    let effective_no_mtp = options.no_mtp || non_greedy;
+    if non_greedy
         && !options.quiet
         && (options.mtp_override == Some(true)
             || (options.mtp_override.is_none()
                 && (checkpoint.deepseek41 || checkpoint.inkling2 || checkpoint.ernie55)))
     {
-        eprintln!("vesperforge: note: disabled greedy speculative drafting for temperature > 0");
+        eprintln!("vesperforge: note: disabled greedy speculative drafting for sampled decoding");
     }
     if random_seed_generated && !options.quiet {
         eprintln!("vesperforge: using random seed {seed}");
@@ -1731,7 +1749,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let loaded_dflash2 = draft_setup
         .map(|(manifest, quant, target_spec)| model.load_dflash2(manifest, quant, &target_spec))
         .transpose()?;
-    let mtp = if sampling_active
+    let mtp = if non_greedy
         || checkpoint.inkling2
         || checkpoint.ernie55
         || checkpoint.deepseek41
@@ -1785,7 +1803,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     )?;
     let explicit_candidate = options.precision != PrecisionMode::Exact
         && precision::candidate_plan_override()?.is_some();
-    let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), sampling_active,
+    let plan = normalize_prompt_plan(plan, model.kind(), loaded_dflash2.is_some(), non_greedy,
         explicit_candidate, || model.has_qwen27_dflash2_nax_qmv(), || model.has_nax_sdpa())?;
     session.set_precision_mode(options.precision);
     session.set_scheduled_plan(plan)?;
@@ -2538,6 +2556,63 @@ mod batch_cli_tests {
             true,
         )
         .is_err());
+        let Command::Run(pen) = parse_args_with_tty(
+            ["-p", "hi", "--presence-penalty", "1.5"].into_iter().map(OsString::from),
+            true,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(pen.presence_penalty, Some(1.5));
+        // Penalized greedy (--temperature 0 --presence-penalty 1.5 --mtp, or --top-p 0) disables
+        // MTP/DFlash2 and strips lossy NAX decode plans while keeping temperature 0.
+        for argv in [
+            vec!["-p", "hi", "--temperature", "0", "--presence-penalty", "1.5", "--mtp"],
+            vec!["-p", "hi", "--temperature", "0.8", "--top-p", "0", "--presence-penalty", "1.5", "--mtp"],
+        ] {
+            let Command::Run(opts) = parse_args_with_tty(argv.into_iter().map(OsString::from), true).unwrap() else {
+                panic!("expected Run");
+            };
+            let top_p = opts.top_p.unwrap_or(1.0);
+            let effective_temp = if top_p == 0.0 { 0.0 } else { opts.temperature.unwrap_or(0.0) };
+            let spec = SamplingSpec {
+                temperature: effective_temp,
+                presence_penalty: opts.presence_penalty.unwrap_or(0.0),
+                ..SamplingSpec::default()
+            };
+            assert_eq!(spec.temperature, 0.0);
+            assert!(spec.uses_sampled_readout(false));
+            assert!(!spec.is_greedy_unconstrained());
+            assert!(!spec.supports_dflash2());
+            let plan = normalize_prompt_plan(
+                Plan::C_VERIFY_NAX_SDPA,
+                precision::ModelKind::Qwen27,
+                false,
+                spec.uses_sampled_readout(false),
+                false,
+                || false,
+                || true,
+            )
+            .unwrap();
+            assert_eq!(plan, Plan::EXACT);
+        }
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--temperature", "0", "--presence-penalty", "1.5", "--mtp-probe"]
+                .into_iter()
+                .map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--presence-penalty=2.5"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
+        assert!(parse_args_with_tty(
+            ["-p", "hi", "--presence-penalty=-2.5"].into_iter().map(OsString::from),
+            true,
+        )
+        .is_err());
         assert!(parse_args_with_tty(
             [
                 "-p", "hi", "--stop", "1", "--stop", "2", "--stop", "3", "--stop", "4", "--stop", "5",
@@ -2625,11 +2700,11 @@ mod batch_cli_tests {
         }, 5);
         let p_greedy = vesperforge::sampling::SampleParams::new(&greedy, 5);
         assert_eq!(
-            vesperforge::sampling::reference_sample(&logits, &p_zero, None).unwrap(),
+            vesperforge::sampling::reference_sample(&logits, &p_zero, None, None).unwrap(),
             1
         );
         assert_eq!(
-            vesperforge::sampling::reference_sample(&logits, &p_greedy, None).unwrap(),
+            vesperforge::sampling::reference_sample(&logits, &p_greedy, None, None).unwrap(),
             1
         );
 
@@ -2651,8 +2726,8 @@ mod batch_cli_tests {
             ..SamplingSpec::default()
         }, 0);
         assert_eq!(
-            vesperforge::sampling::reference_sample(&logits, &s1, None).unwrap(),
-            vesperforge::sampling::reference_sample(&logits, &s2, None).unwrap(),
+            vesperforge::sampling::reference_sample(&logits, &s1, None, None).unwrap(),
+            vesperforge::sampling::reference_sample(&logits, &s2, None, None).unwrap(),
         );
     }
 
@@ -2817,7 +2892,7 @@ fn multimodal_first_token_samples_when_active_and_uses_greedy_token_otherwise() 
         sample_multimodal_first_token(&out, &spec, false, 19).unwrap(),
         2
     );
-    let expected = reference_sample(&out.logits, &SampleParams::new(&spec, 19), None).unwrap();
+    let expected = reference_sample(&out.logits, &SampleParams::new(&spec, 19), None, None).unwrap();
     assert_eq!(
         sample_multimodal_first_token(&out, &spec, true, 19).unwrap(),
         expected

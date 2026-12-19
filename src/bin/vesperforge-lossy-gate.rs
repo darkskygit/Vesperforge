@@ -3074,6 +3074,7 @@ mod fast_gate {
             logits,
             &SampleParams::new(sampling, pos as u64),
             None,
+            None,
         )?)
     }
 

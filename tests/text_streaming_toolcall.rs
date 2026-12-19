@@ -512,18 +512,18 @@ fn device_readout_matches_the_fp32_reference() {
                     params.flags |= FLAG_MASK;
                 }
                 let mask = masked.then_some(mask.as_slice());
-                let want = sampling::reference_sample(&logits, &params, mask).unwrap();
-                let got = sampling::device_sample(&logits, &params, mask).unwrap();
+                let want = sampling::reference_sample(&logits, &params, mask, None).unwrap();
+                let got = sampling::device_sample(&logits, &params, mask, None).unwrap();
                 assert_eq!(got, want, "vocab {vocab} case {case} pos {abs_pos}");
                 // Stateless: the same (seed, abs_pos) draws the same token again.
-                assert_eq!(sampling::device_sample(&logits, &params, mask).unwrap(), want);
+                assert_eq!(sampling::device_sample(&logits, &params, mask, None).unwrap(), want);
                 rows += 1;
             }
         }
     }
     let mut empty = SampleParams::new(&SamplingSpec { temperature: 1.0, ..SamplingSpec::default() }, 0);
     empty.flags = FLAG_MASK;
-    assert!(sampling::device_sample(&[1.0; 64], &empty, Some(&[0, 0])).is_err());
+    assert!(sampling::device_sample(&[1.0; 64], &empty, Some(&[0, 0]), None).is_err());
     println!("device sampling readout: {rows} rows equal to the FP32 reference (top_p one = {TOP_P_ONE})");
 }
 
@@ -560,9 +560,9 @@ fn constrained_runs(grammar: Arc<Grammar>, stop: u32, runs: u64, device: bool) -
             params.flags |= FLAG_MASK;
             let mask = constraint.mask();
             let token = if device {
-                sampling::device_sample(&logits, &params, Some(&mask.words)).unwrap()
+                sampling::device_sample(&logits, &params, Some(&mask.words), None).unwrap()
             } else {
-                sampling::reference_sample(&logits, &params, Some(&mask.words)).unwrap()
+                sampling::reference_sample(&logits, &params, Some(&mask.words), None).unwrap()
             };
             assert!(mask.allows(token));
             if token == stop {

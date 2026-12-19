@@ -40,6 +40,8 @@ struct Case {
     uint32_t top_k;
     float top_p;
     int mask;  // 0 none, 1 dense random, 2 sparse random, 3 single token
+    float presence_penalty;
+    int seen;  // 0 none, 1 sparse random (includes top tokens), 2 dense random
 };
 
 std::vector<uint32_t> make_mask(int kind, int vocab, std::mt19937_64& rng, uint32_t& single) {
@@ -63,11 +65,16 @@ int run_readout() {
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(size_t{64} << 20);
     const std::vector<Case> cases{
-        {0.0f, 0, 1.0f, 0}, {0.0f, 0, 1.0f, 1}, {1.0f, 0, 1.0f, 0}, {0.7f, 0, 1.0f, 0},
-        {0.7f, 40, 1.0f, 0}, {1.0f, 0, 0.9f, 0}, {0.6f, 20, 0.95f, 0}, {1.6f, 0, 0.5f, 1},
-        {1.0f, 1, 1.0f, 0}, {0.8f, 0, 1.0f, 1}, {1.2f, 50, 0.8f, 2}, {1.0f, 0, 1.0f, 3},
-        {0.9f, 0, 1e-6f, 0}, {1.0f, 5000, 1.0f, 0}, {0.3f, 3000, 0.9f, 1}, {0.25f, 0, 0.97f, 0},
-        {0.25f, 7, 1.0f, 0}, {4.0f, 100000, 0.99f, 0},
+        {0.0f, 0, 1.0f, 0, 0.0f, 0}, {0.0f, 0, 1.0f, 1, 0.0f, 0}, {1.0f, 0, 1.0f, 0, 0.0f, 0},
+        {0.7f, 0, 1.0f, 0, 0.0f, 0}, {0.7f, 40, 1.0f, 0, 0.0f, 0}, {1.0f, 0, 0.9f, 0, 0.0f, 0},
+        {0.6f, 20, 0.95f, 0, 0.0f, 0}, {1.6f, 0, 0.5f, 1, 0.0f, 0}, {1.0f, 1, 1.0f, 0, 0.0f, 0},
+        {0.8f, 0, 1.0f, 1, 0.0f, 0}, {1.2f, 50, 0.8f, 2, 0.0f, 0}, {1.0f, 0, 1.0f, 3, 0.0f, 0},
+        {0.9f, 0, 1e-6f, 0, 0.0f, 0}, {1.0f, 5000, 1.0f, 0, 0.0f, 0}, {0.3f, 3000, 0.9f, 1, 0.0f, 0},
+        {0.25f, 0, 0.97f, 0, 0.0f, 0}, {0.25f, 7, 1.0f, 0, 0.0f, 0}, {4.0f, 100000, 0.99f, 0, 0.0f, 0},
+        // presence_penalty coverage: temp=0 penalized greedy, positive/negative penalty, mask + top-k/top-p.
+        {0.0f, 0, 1.0f, 0, 1.5f, 1}, {0.0f, 0, 1.0f, 1, -1.5f, 1}, {0.7f, 40, 1.0f, 0, 1.25f, 1},
+        {1.0f, 0, 0.9f, 0, -1.0f, 2}, {1.6f, 0, 0.5f, 1, 2.0f, 1}, {0.8f, 0, 1.0f, 1, 0.75f, 2},
+        {1.2f, 50, 0.8f, 2, -2.0f, 1}, {0.3f, 3000, 0.9f, 1, 1.5f, 1},
     };
     const std::vector<uint64_t> positions{0, 1, 4097, 262143, 1048575, 1048577, uint64_t{1} << 40,
                                           ~uint64_t{0} - 3};
@@ -91,13 +98,24 @@ int run_readout() {
                 }
                 uint32_t single = 0;
                 const auto mask = make_mask(kase.mask, vocab, rng, single);
+                uint32_t seen_unused = 0;
+                auto seen = make_mask(kase.seen, vocab, rng, seen_unused);
+                if (kase.seen) {
+                    const size_t top_id = static_cast<size_t>(
+                        std::max_element(row.begin(), row.end()) - row.begin());
+                    seen[top_id >> 5] |= 1u << (top_id & 31);
+                }
                 for (const auto pos : positions) {
+                    const uint32_t flags = (kase.mask ? sampling::flag_mask : 0u) |
+                                           (kase.seen ? sampling::flag_seen : 0u);
                     sampling::Params p{0x5eed0000ull + c, pos, kase.temperature, q20(kase.top_p), kase.top_k,
-                                       kase.mask ? sampling::flag_mask : 0u};
-                    const auto want = sampling::reference_sample(
-                        row, p, kase.mask ? std::span<const uint32_t>(mask) : std::span<const uint32_t>{});
-                    auto out = sampling::sample_readout(scores, {&p, 1},
-                        kase.mask ? std::span<const uint32_t>(mask) : std::span<const uint32_t>{});
+                                       flags, kase.presence_penalty, 0u};
+                    const auto mask_span = kase.mask ? std::span<const uint32_t>(mask)
+                                                     : std::span<const uint32_t>{};
+                    const auto seen_span = kase.seen ? std::span<const uint32_t>(seen)
+                                                     : std::span<const uint32_t>{};
+                    const auto want = sampling::reference_sample(row, p, mask_span, seen_span);
+                    auto out = sampling::sample_readout(scores, {&p, 1}, mask_span, seen_span);
                     mx::eval(out);
                     const auto* words = out.data<uint32_t>();
                     ++device_rows;
@@ -124,6 +142,7 @@ int run_readout() {
         for (auto& v : rows) v = normal(rng);
         std::vector<sampling::Params> params;
         std::vector<uint32_t> masks;
+        std::vector<uint32_t> seens;
         for (int lane = 0; lane < lanes; ++lane) {
             uint32_t single = 0;
             const auto m = make_mask(lane == 2 ? 1 : 0, vocab, rng, single);
@@ -131,28 +150,48 @@ int run_readout() {
             if (lane != 2) {
                 std::fill(masks.end() - m.size(), masks.end(), 0u);
             }
+            const bool use_seen = lane == 0 || lane == 2;
+            uint32_t seen_unused = 0;
+            auto s = make_mask(use_seen ? 1 : 0, vocab, rng, seen_unused);
+            if (!use_seen) {
+                std::fill(s.begin(), s.end(), 0u);
+            } else {
+                const auto lane_row = std::span(rows).subspan(static_cast<size_t>(lane) * vocab, vocab);
+                const size_t top_id = static_cast<size_t>(
+                    std::max_element(lane_row.begin(), lane_row.end()) - lane_row.begin());
+                s[top_id >> 5] |= 1u << (top_id & 31);
+            }
+            seens.insert(seens.end(), s.begin(), s.end());
+            const uint32_t flags = (lane == 2 ? sampling::flag_mask : 0u) |
+                                   (use_seen ? sampling::flag_seen : 0u);
+            const float penalty = lane == 0 ? 1.75f : (lane == 2 ? -1.25f : 0.0f);
             params.push_back({uint64_t(lane) * 77, uint64_t(1000 + lane), lane == 0 ? 0.0f : 0.9f,
-                              q20(lane == 3 ? 0.7f : 1.0f), lane == 1 ? 30u : 0u,
-                              lane == 2 ? sampling::flag_mask : 0u});
+                              q20(lane == 3 ? 0.7f : 1.0f), lane == 1 ? 30u : 0u, flags, penalty, 0u});
         }
         const size_t words = (vocab + 31) / 32;
         const std::array<const uint32_t*, lanes> lane_masks{nullptr, nullptr, masks.data() + 2 * words, masks.data() + 3 * words};
         const std::array<size_t, lanes> lengths{0, 0, words, words};
+        const std::array<const uint32_t*, lanes> lane_seens{seens.data(), nullptr, seens.data() + 2 * words, nullptr};
+        const std::array<size_t, lanes> seen_lengths{words, 0, words, 0};
         std::array<uint32_t, lanes> expected{};
         for (int lane = 0; lane < lanes; ++lane) {
             const auto mask = lane == 2 ? std::span<const uint32_t>(lane_masks[lane], words)
                                         : std::span<const uint32_t>{};
+            const auto seen = (lane == 0 || lane == 2) ? std::span<const uint32_t>(lane_seens[lane], words)
+                                                       : std::span<const uint32_t>{};
             const auto row = std::span(rows).subspan(static_cast<size_t>(lane) * vocab, vocab);
             auto scores = mx::array(row.data(), {1, vocab}, mx::float32);
-            const auto want = sampling::reference_sample(row, params[lane], mask);
-            expected[lane] = sampling::read_sampled(scores, params[lane], mask, {}, [](const auto&... out) { mx::eval(out...); });
+            const auto want = sampling::reference_sample(row, params[lane], mask, seen);
+            expected[lane] = sampling::read_sampled(
+                scores, params[lane], mask, seen, {}, [](const auto&... out) { mx::eval(out...); });
             ++device_rows;
             CHECK(want == expected[lane], "vocab %d lane %d: singleton differs from reference", vocab, lane);
         }
         for (int width : {2, 3, 4}) {
             std::array<uint32_t, lanes> tokens{};
             std::array<uint8_t, lanes> good{};
-            const vf::BatchSampling sample{params.data(), lane_masks.data(), lengths.data(), good.data()};
+            const vf::BatchSampling sample{
+                params.data(), lane_masks.data(), lengths.data(), lane_seens.data(), seen_lengths.data(), good.data()};
             auto read = [&] {
                 const auto scores = mx::array(rows.data(), {width, vocab}, mx::float32);
                 int evals = 0;
@@ -185,7 +224,7 @@ int run_readout() {
     {
         std::vector<float> row(4096, 0.5f);
         row[17] = std::numeric_limits<float>::quiet_NaN();
-        sampling::Params p{1, 2, 1.0f, sampling::top_p_one, 0, 0};
+        sampling::Params p{1, 2, 1.0f, sampling::top_p_one, 0, 0, 0.0f, 0};
         row.resize(8192, 0.5f);
         const std::array params{p, p};
         auto out = sampling::sample_readout(mx::array(row.data(), {2, 4096}, mx::float32), params, {});
@@ -217,7 +256,7 @@ int run_readout() {
         uint32_t single = 0;
         const auto mask = make_mask(1, vocab, rng, single);
         for (const bool masked : {false, true}) {
-            sampling::Params p{9, 0, 0.8f, q20(0.95f), 0, masked ? sampling::flag_mask : 0u};
+            sampling::Params p{9, 0, 0.8f, q20(0.95f), 0, masked ? sampling::flag_mask : 0u, 0.0f, 0u};
             double total = 0;
             const int reps = 40;
             for (int rep = 0; rep < reps + 5; ++rep) {

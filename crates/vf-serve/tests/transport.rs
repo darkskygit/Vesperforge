@@ -1601,6 +1601,39 @@ async fn text_wire_rejects_unsupported_choices_and_schema_references() {
 }
 
 #[tokio::test]
+async fn presence_penalty_forwards_valid_values_and_rejects_out_of_range() {
+    let h = Harness::start(false, 1000).await;
+    for penalty in [-2.0f32, 0.0, 0.75, 2.0] {
+        h.value("/v1/responses", json!({"model":"fixture","input":"test","presence_penalty":penalty})).await;
+        let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+        assert_eq!(sampling.presence_penalty, penalty);
+
+        h.value("/v1/chat/completions", json!({
+            "model":"fixture",
+            "messages":[{"role":"user","content":"test"}],
+            "presence_penalty":penalty
+        })).await;
+        let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+        assert_eq!(sampling.presence_penalty, penalty);
+    }
+    for bad in [-2.01f64, 2.01, 100.0] {
+        let resp = h.post("/v1/responses")
+            .json(&json!({"model":"fixture","input":"test","presence_penalty":bad}))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "responses should reject {bad}");
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains("presence_penalty"));
+
+        let chat = h.post("/v1/chat/completions")
+            .json(&json!({"model":"fixture","messages":[{"role":"user","content":"test"}],"presence_penalty":bad}))
+            .send().await.unwrap();
+        assert_eq!(chat.status(), StatusCode::BAD_REQUEST, "chat should reject {bad}");
+        let body: Value = chat.json().await.unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains("presence_penalty"));
+    }
+}
+
+#[tokio::test]
 async fn stored_responses_support_retrieval_deletion_and_private_turn_isolation() {
     let h = Harness::start(true, 1000).await;
     let path = "/v1/responses";
@@ -1872,6 +1905,7 @@ async fn sampling_inherits_model_defaults_and_honors_explicit_overrides() {
         temperature: Some(1.0),
         top_p: Some(0.95),
         top_k: Some(20),
+        presence_penalty: Some(1.5),
     };
 
     // Omitted sampling inherits model defaults and enters the nonzero random seed path.
@@ -1880,6 +1914,7 @@ async fn sampling_inherits_model_defaults_and_honors_explicit_overrides() {
     assert_eq!(inherited_sampling.temperature, 1.0);
     assert_eq!(inherited_sampling.top_p, 0.95);
     assert_eq!(inherited_sampling.top_k, Some(20));
+    assert_eq!(inherited_sampling.presence_penalty, 1.5);
     assert_ne!(inherited_sampling.seed, 0);
     assert!(inherited_sampling.seed <= (1u64 << 53) - 1);
     assert_eq!(inherited["temperature"].as_f64().unwrap() as f32, 1.0);
@@ -1928,6 +1963,11 @@ async fn sampling_inherits_model_defaults_and_honors_explicit_overrides() {
     assert_ne!(sampling.seed, 0);
     assert_eq!(no_top_k["temperature"].as_f64().unwrap() as f32, 1.0);
     assert!((no_top_k["top_p"].as_f64().unwrap() as f32 - 0.95).abs() < 1e-6);
+
+    // Explicit presence_penalty: 0 overrides checkpoint default presence_penalty.
+    h.value("/v1/responses", json!({"model": "fixture", "input": "no-pen", "presence_penalty": 0})).await;
+    let no_pen_sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert_eq!(no_pen_sampling.presence_penalty, 0.0);
 
     // Chat Completions inherits model defaults and honors explicit greedy override too.
     h.value(

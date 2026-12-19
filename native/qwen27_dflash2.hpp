@@ -447,7 +447,8 @@ private:
                 lane.caches.size() != layers_.size() || lane.tok0 >= vocab ||
                 lane.draft.draft_tokens.size() < static_cast<size_t>(rows - 1) ||
                 !std::isfinite(lane.sample.temperature) || lane.sample.temperature < 0.0f ||
-                (lane.sample.flags & sampling::flag_mask) != 0) {
+                !std::isfinite(lane.sample.presence_penalty) || lane.sample.presence_penalty != 0.0f ||
+                (lane.sample.flags & (sampling::flag_mask | sampling::flag_seen)) != 0) {
                 throw std::invalid_argument("invalid Qwen27 DFlash2 lane");
             }
             for (int r = 0; r + 1 < rows; ++r) {

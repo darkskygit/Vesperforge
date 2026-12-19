@@ -36,7 +36,7 @@ use crate::{
     session_cache::{PagedFaultContext, PinnedSource, fault_snapshot_cells, drop_snapshot_context},
     precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
-    sampling::{FLAG_MASK, SampleParams},
+    sampling::{FLAG_MASK, FLAG_SEEN, SampleParams},
     vision::ImageEmbedding,
 };
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
@@ -295,7 +295,7 @@ fn resolve_sampled_decode_batch_plan(
     guard_nax: impl Fn(usize) -> bool,
 ) -> Result<Plan, TextError> {
     for (plan, &(spec, mask)) in plans.iter_mut().zip(sampling) {
-        if !(spec.temperature <= 0.0 && mask.is_none()) {
+        if spec.uses_sampled_readout(mask.is_some()) {
             *plan = plan.for_sampled_decode();
         }
     }
@@ -4316,14 +4316,37 @@ impl TextModel {
         let mut params = Vec::new();
         let mut masks = Vec::new();
         let mut mask_words = Vec::new();
+        let mut seen = Vec::new();
+        let mut seen_words = Vec::new();
         if let Some(sampling) = sampling {
+            // Validate all sampling inputs (including mask lengths) before mutating any session state.
+            let expected_words = self.vocab_size.div_ceil(32);
             for ((session, _), &(spec, mask)) in lanes.iter().zip(sampling) {
-                params.push(session.sampling_params(spec, session.consumed as u64 + 1, mask)?);
-                masks.push(mask.map_or(std::ptr::null(), <[u32]>::as_ptr));
-                mask_words.push(mask.map_or(0, <[u32]>::len));
+                let expected_seen = (spec.presence_penalty != 0.0).then_some(expected_words);
+                session.validate_sampling_inputs(spec, session.consumed as u64 + 1, mask, expected_seen)?;
             }
         }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
+        let mut prev_seen: Vec<Option<Vec<u32>>> = Vec::new();
+        if let Some(sampling) = sampling {
+            prev_seen.reserve(lanes.len());
+            for ((session, token), &(spec, _)) in lanes.iter_mut().zip(sampling) {
+                if spec.presence_penalty != 0.0 {
+                    prev_seen.push(Some(session.seen_output_words.clone()));
+                    session.record_seen_output_token(*token);
+                } else {
+                    prev_seen.push(None);
+                }
+            }
+            for ((session, _), &(spec, mask)) in lanes.iter().zip(sampling) {
+                let lane_seen = session.seen_output_slice(spec);
+                params.push(session.sampling_params(spec, session.consumed as u64 + 1, mask, lane_seen)?);
+                masks.push(mask.map_or(std::ptr::null(), <[u32]>::as_ptr));
+                mask_words.push(mask.map_or(0, <[u32]>::len));
+                seen.push(lane_seen.map_or(std::ptr::null(), <[u32]>::as_ptr));
+                seen_words.push(lane_seen.map_or(0, <[u32]>::len));
+            }
+        }
         let mut output = vec![0; lanes.len()];
         for (session, _) in lanes.iter_mut() {
             session.ready = false;
@@ -4331,10 +4354,11 @@ impl TextModel {
         let margins = margins.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr);
         let health = health.map_or(std::ptr::null_mut(), <[VfHealth]>::as_mut_ptr);
         let _engram = self.deepseek_engram.as_deref().map(DeepSeekEngram::begin_decode);
-        native_call(|err, cap| unsafe {
+        let call_result = native_call(|err, cap| unsafe {
             if sampling.is_some() {
                 vf_text_decode_sampled_batch(
                     inputs.as_ptr(), inputs.len(), params.as_ptr(), masks.as_ptr(), mask_words.as_ptr(),
+                    seen.as_ptr(), seen_words.as_ptr(),
                     output.as_mut_ptr(), ok.as_mut_ptr(), glm_schedule.unwrap_or_default(),
                     crate::glm53::decode_async_interval(), plan.bits(), err, cap,
                 )
@@ -4348,12 +4372,22 @@ impl TextModel {
                 decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
                        health, err, cap)
             }
-        })?;
-        for ((session, _), ok) in lanes.iter_mut().zip(ok.iter().copied()) {
-            if ok != 0 {
+        });
+        if let Err(err) = call_result {
+            for ((session, _), prev) in lanes.iter_mut().zip(prev_seen) {
+                if let Some(prev) = prev {
+                    session.seen_output_words = prev;
+                }
+            }
+            return Err(err);
+        }
+        for (idx, ((session, _), ok_flag)) in lanes.iter_mut().zip(ok.iter().copied()).enumerate() {
+            if ok_flag != 0 {
                 session.consumed += 1;
                 session.next_position += 1;
                 session.ready = true;
+            } else if let Some(Some(prev)) = prev_seen.get_mut(idx).map(Option::take) {
+                session.seen_output_words = prev;
             }
         }
         Ok((output, ok))
@@ -4731,6 +4765,7 @@ impl TextModel {
             guard_nax_width: false,
             precision_mode: PrecisionMode::Auto,
             savepoints: Vec::new(),
+            seen_output_words: Vec::new(),
             mtp: false,
             glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
             device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
@@ -4758,6 +4793,7 @@ impl TextModel {
             guard_nax_width: false,
             precision_mode: PrecisionMode::Auto,
             savepoints: Vec::new(),
+            seen_output_words: Vec::new(),
             mtp: false,
             glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
             device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
@@ -4992,6 +5028,7 @@ pub struct TextSession<'a> {
     guard_nax_width: bool,
     precision_mode: PrecisionMode,
     savepoints: Vec<Savepoint>,
+    seen_output_words: Vec<u32>,
     mtp: bool,
 }
 
@@ -5022,11 +5059,12 @@ type SnapshotFault = unsafe extern "C" fn(
 pub struct SavepointId(u64);
 
 /// Rust-side half of a savepoint. The native half keeps the cache marks.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Savepoint {
     id: SavepointId,
     consumed: usize,
     next_position: i32,
+    seen_output_words: Vec<u32>,
 }
 
 /// Session transactions nest at most two levels: the prompt frontier and one step.
@@ -5519,7 +5557,12 @@ impl TextSession<'_> {
             vf_text_session_savepoint(self.native.as_ptr(), single_step, &mut id, err, cap)
         })?;
         let id = SavepointId(id);
-        self.savepoints.push(Savepoint { id, consumed: self.consumed, next_position: self.next_position });
+        self.savepoints.push(Savepoint {
+            id,
+            consumed: self.consumed,
+            next_position: self.next_position,
+            seen_output_words: self.seen_output_words.clone(),
+        });
         Ok(id)
     }
 
@@ -5533,10 +5576,11 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe {
             vf_text_session_rollback(self.native.as_ptr(), id.0, err, cap)
         })?;
-        let mark = self.savepoints[index];
+        let mark = self.savepoints[index].clone();
         self.savepoints.truncate(index + 1);
         self.consumed = mark.consumed;
         self.next_position = mark.next_position;
+        self.seen_output_words = mark.seen_output_words;
         self.pending_prefill = None;
         self.ready = true;
         Ok(())
@@ -6253,6 +6297,7 @@ impl TextSession<'_> {
         self.ready = false;
         self.pending_prefill = None;
         self.savepoints.clear();
+        self.seen_output_words.clear();
         native_call(|err, cap| unsafe { vf_text_session_reset(self.native.as_ptr(), err, cap) })?;
         self.consumed = 0;
         self.prior_kv_limit = self.prior_kv_limit.map(|_| self.context_len);
@@ -6266,6 +6311,7 @@ impl TextSession<'_> {
     fn complete_prefill(&mut self, consumed: usize, next_position: i32) {
         self.consumed = consumed;
         self.next_position = next_position;
+        self.seen_output_words.clear();
         self.ready = true;
     }
 
@@ -6396,28 +6442,64 @@ impl TextSession<'_> {
         Ok(next_token)
     }
 
+    fn record_seen_output_token(&mut self, token_id: u32) {
+        let id = token_id as usize;
+        if id >= self.model.vocab_size {
+            return;
+        }
+        let words = self.model.vocab_size.div_ceil(32);
+        if self.seen_output_words.len() != words {
+            self.seen_output_words.resize(words, 0);
+        }
+        self.seen_output_words[id >> 5] |= 1u32 << (id & 31);
+    }
+
+    fn seen_output_slice(&self, spec: &SamplingSpec) -> Option<&[u32]> {
+        (spec.presence_penalty != 0.0 && !self.seen_output_words.is_empty())
+            .then_some(self.seen_output_words.as_slice())
+    }
+
     /// Decode `token_id` and draw the next token with the stateless sampling readout:
     /// `Philox4x32-10(seed, abs_pos, vocab_idx)` Gumbel-max over the `mask`-allowed tokens
-    /// after temperature, top-k and top-p, reduced on the device (8 bytes return). `abs_pos`
-    /// is the drawn token's absolute index (`consumed() + 1`), so a rollback, a replay or a
+    /// after presence penalty, temperature, top-k and top-p, reduced on the device (8 bytes return).
+    /// `abs_pos` is the drawn token's absolute index (`consumed() + 1`), so a rollback, a replay or a
     /// continuation draws the same token. `mask` holds `ceil(vocab_size / 32)` words. A greedy
-    /// spec without a mask takes the plain greedy path.
+    /// spec without a mask or presence penalty takes the plain greedy path.
     pub fn decode_sampled(
         &mut self, token_id: u32, spec: &SamplingSpec, mask: Option<&[u32]>, health: Option<&mut VfHealth>,
     ) -> Result<u32, TextError> {
-        if spec.temperature <= 0.0 && mask.is_none() {
+        if !spec.uses_sampled_readout(mask.is_some()) {
             return self.decode_greedy_observed(token_id, health);
         }
+        if !self.ready {
+            return Err(TextError::other("prefill is required before decode".into()));
+        }
+        self.check_ids(&[token_id], self.consumed)?;
+        self.probe_kv_growth(self.consumed, self.consumed + 1)?;
         let abs_pos = self.consumed as u64 + 1;
-        self.with_sampling(spec, abs_pos, mask, |session| {
+        let expected_seen = (spec.presence_penalty != 0.0).then_some(self.model.vocab_size.div_ceil(32));
+        self.validate_sampling_inputs(spec, abs_pos, mask, expected_seen)?;
+        let prev_seen = if spec.presence_penalty != 0.0 {
+            let prev = self.seen_output_words.clone();
+            self.record_seen_output_token(token_id);
+            Some(prev)
+        } else {
+            None
+        };
+        let use_seen = spec.presence_penalty != 0.0 && !self.seen_output_words.is_empty();
+        let result = self.with_sampling(spec, abs_pos, mask, use_seen, |session| {
             let mut next_token = 0;
             session.decode_with_readout(token_id, Readout::Token(&mut next_token), health, true)?;
             Ok(next_token)
-        })
+        });
+        if result.is_err() && let Some(prev) = prev_seen {
+            self.seen_output_words = prev;
+        }
+        result
     }
 
     /// [`Self::prefill_step_greedy`] with the seed drawn like [`Self::decode_sampled`]
-    /// (`abs_pos` = prompt length).
+    /// (`abs_pos` = prompt length). Prompt tokens are never subject to `presence_penalty`.
     pub fn prefill_step_sampled(
         &mut self, spec: &SamplingSpec, mask: Option<&[u32]>,
     ) -> Result<Option<u32>, TextError> {
@@ -6427,37 +6509,59 @@ impl TextSession<'_> {
         let abs_pos = self.pending_prefill.as_ref()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?
             .tokens.len() as u64;
-        self.with_sampling(spec, abs_pos, mask, |session| session.prefill_step_readout(None))
+        self.with_sampling(spec, abs_pos, mask, false, |session| session.prefill_step_readout(None))
     }
 
-    fn sampling_params(
-        &self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>,
+    fn validate_sampling_inputs(
+        &self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>, seen_len: Option<usize>,
     ) -> Result<SampleParams, TextError> {
         let mut params = SampleParams::new(spec, abs_pos);
+        let words = self.model.vocab_size.div_ceil(32);
         if let Some(mask) = mask {
-            let words = self.model.vocab_size.div_ceil(32);
             if mask.len() != words {
                 return Err(TextError::other(format!("sampling mask has {} words, expected {words}", mask.len())));
             }
             params.flags |= FLAG_MASK;
         }
+        if let Some(len) = seen_len {
+            if len != words {
+                return Err(TextError::other(format!("sampling seen bitmap has {len} words, expected {words}")));
+            }
+            params.flags |= FLAG_SEEN;
+        }
         Ok(params)
+    }
+
+    fn sampling_params(
+        &self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>, seen: Option<&[u32]>,
+    ) -> Result<SampleParams, TextError> {
+        self.validate_sampling_inputs(spec, abs_pos, mask, seen.map(<[u32]>::len))
     }
 
     /// Run `step` with this thread's single-lane readouts routed through the sampling readout.
     fn with_sampling<T>(
-        &mut self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>,
+        &mut self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>, use_seen: bool,
         step: impl FnOnce(&mut Self) -> Result<T, TextError>,
     ) -> Result<T, TextError> {
-        let params = self.sampling_params(spec, abs_pos, mask)?;
+        let seen = use_seen.then_some(self.seen_output_words.as_slice());
+        let params = self.sampling_params(spec, abs_pos, mask, seen)?;
         struct Scope;
         impl Drop for Scope {
             fn drop(&mut self) {
-                unsafe { vf_text_sampled_readout(std::ptr::null(), std::ptr::null(), 0) };
+                unsafe {
+                    vf_text_sampled_readout(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                    )
+                };
             }
         }
         let (mask_ptr, words) = mask.map_or((std::ptr::null(), 0), |m| (m.as_ptr(), m.len()));
-        unsafe { vf_text_sampled_readout(&params, mask_ptr, words) };
+        let (seen_ptr, seen_words) = seen.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        unsafe { vf_text_sampled_readout(&params, mask_ptr, words, seen_ptr, seen_words) };
         let _scope = Scope;
         step(self)
     }
@@ -6840,7 +6944,7 @@ impl TextSession<'_> {
         {
             return Ok(None);
         }
-        self.with_sampling(spec, self.consumed as u64 + 1, None, |session| {
+        self.with_sampling(spec, self.consumed as u64 + 1, None, false, |session| {
             session.copy_step_wide(token, max_emit).map(Some)
         })
     }
@@ -8727,7 +8831,13 @@ unsafe extern "C" {
     fn vf_text_session_dflash2_stats(handle: *const c_void, out: *mut u64);
     fn vf_text_session_dflash2_active(handle: *const c_void) -> bool;
     fn vf_text_session_dflash2_has_draft(handle: *const c_void, position: i32) -> bool;
-    fn vf_text_sampled_readout(params: *const SampleParams, mask: *const u32, words: usize);
+    fn vf_text_sampled_readout(
+        params: *const SampleParams,
+        mask: *const u32,
+        words: usize,
+        seen: *const u32,
+        seen_words: usize,
+    );
     fn vf_text_session_set_stops(session: *mut c_void, ids: *const u32, count: usize);
     fn vf_text_mtp_request(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_mtp_enable(session: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
@@ -8903,7 +9013,9 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_text_decode_sampled_batch(
         lanes: *const NativeDecodeLane, count: usize, params: *const SampleParams,
-        masks: *const *const u32, mask_words: *const usize, next: *mut u32, ok: *mut u8,
+        masks: *const *const u32, mask_words: *const usize,
+        seen: *const *const u32, seen_words: *const usize,
+        next: *mut u32, ok: *mut u8,
         schedule: u32, async_interval: u32, plan: u32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_flash_decode_batch_p(
@@ -9237,15 +9349,151 @@ mod tests {
     fn qwen27_dflash2_sampling_ffi_layout() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(size_of::<SampleParams>(), 32);
+        assert_eq!(size_of::<SampleParams>(), 40);
         assert_eq!(align_of::<SampleParams>(), 8);
         assert_eq!(offset_of!(SampleParams, abs_pos), 8);
         assert_eq!(offset_of!(SampleParams, flags), 28);
+        assert_eq!(offset_of!(SampleParams, presence_penalty), 32);
+        assert_eq!(offset_of!(SampleParams, padding), 36);
         assert_eq!(offset_of!(NativeDFlash2BatchLane, tok0), 8);
         assert_eq!(offset_of!(NativeDFlash2BatchLane, position), 12);
         assert_eq!(offset_of!(NativeDFlash2BatchLane, remaining_budget), 16);
         assert_eq!(offset_of!(NativeDFlash2BatchLane, sample), 24);
-        assert_eq!(size_of::<NativeDFlash2BatchLane>(), 56);
+        assert_eq!(size_of::<NativeDFlash2BatchLane>(), 64);
+    }
+
+    #[test]
+    fn presence_penalty_ignores_prompt_penalizes_outputs_and_matches_batch() {
+        use crate::sampling::reference_sample;
+
+        let fixture = bailing_fixture::session_fixture("presence-penalty", false, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        let prompt = [1u32, 3, 7, 1, 3];
+        let words = model.vocab_size().div_ceil(32);
+
+        // 1. Prefill first token is unaffected by presence_penalty (prompt tokens are never penalized).
+        for temp in [0.0f32, 0.8] {
+            let base_spec = SamplingSpec { temperature: temp, seed: 11, ..SamplingSpec::default() };
+            let pen_spec = SamplingSpec { presence_penalty: 2.0, ..base_spec.clone() };
+            let mut s_base = model.session(64).unwrap();
+            let mut s_pen = model.session(64).unwrap();
+            s_base.start_text_prefill(prompt.to_vec()).unwrap();
+            s_pen.start_text_prefill(prompt.to_vec()).unwrap();
+            let tok_base = loop {
+                if let Some(tok) = s_base.prefill_step_sampled(&base_spec, None).unwrap() {
+                    break tok;
+                }
+            };
+            let tok_pen = loop {
+                if let Some(tok) = s_pen.prefill_step_sampled(&pen_spec, None).unwrap() {
+                    break tok;
+                }
+            };
+            assert_eq!(tok_pen, tok_base, "prefill first token must not penalize prompt tokens (temp={temp})");
+            assert!(s_pen.seen_output_words.is_empty(), "prefill must leave seen_output_words empty");
+        }
+
+        // 2. Decode penalizes committed output tokens only and matches reference_sample bit-for-bit.
+        for (temp, penalty) in [(0.0f32, 2.0f32), (0.8f32, 1.5f32), (0.8f32, -1.25f32)] {
+            let spec = SamplingSpec {
+                temperature: temp,
+                top_p: 0.95,
+                seed: 29,
+                presence_penalty: penalty,
+                ..SamplingSpec::default()
+            };
+            let mut sampled = model.session(64).unwrap();
+            let mut oracle = model.session(64).unwrap();
+            sampled.start_text_prefill(prompt.to_vec()).unwrap();
+            let mut tok = loop {
+                if let Some(t) = sampled.prefill_step_sampled(&spec, None).unwrap() {
+                    break t;
+                }
+            };
+            let oracle_out = oracle.prefill(&prompt).unwrap();
+            let first_ref = reference_sample(
+                &oracle_out.logits,
+                &SampleParams::new(&spec, prompt.len() as u64),
+                None,
+                None,
+            ).unwrap();
+            assert_eq!(tok, first_ref);
+
+            let mut seen = vec![0u32; words];
+            for _step in 0..4 {
+                seen[(tok as usize) >> 5] |= 1u32 << (tok & 31);
+                let abs_pos = oracle.consumed() as u64 + 1;
+                let mut raw_out = oracle.output();
+                oracle.decode_with_readout(tok, Readout::Logits(&mut raw_out), None, false).unwrap();
+                let mut params = SampleParams::new(&spec, abs_pos);
+                params.flags |= FLAG_SEEN;
+                let want = reference_sample(&raw_out.logits, &params, None, Some(&seen)).unwrap();
+                let got = sampled.decode_sampled(tok, &spec, None, None).unwrap();
+                assert_eq!(got, want, "temp={temp} penalty={penalty} abs_pos={abs_pos}");
+                tok = got;
+            }
+        }
+
+        // 3. Multi-lane decode_sampled_batch matches single-stream decode_sampled bit-for-bit.
+        let spec_a = SamplingSpec { temperature: 0.0, presence_penalty: 1.75, ..SamplingSpec::default() };
+        let spec_b = SamplingSpec { temperature: 0.8, seed: 19, presence_penalty: -1.25, ..SamplingSpec::default() };
+        let mut batch_a = model.session(64).unwrap();
+        let mut batch_b = model.session(64).unwrap();
+        let mut single_a = model.session(64).unwrap();
+        let mut single_b = model.session(64).unwrap();
+        let mut tok_a = batch_a.prefill(&[1, 3, 7]).unwrap().token_id;
+        assert_eq!(single_a.prefill(&[1, 3, 7]).unwrap().token_id, tok_a);
+        let mut tok_b = batch_b.prefill(&[2, 5, 4, 6]).unwrap().token_id;
+        assert_eq!(single_b.prefill(&[2, 5, 4, 6]).unwrap().token_id, tok_b);
+        for _step in 0..4 {
+            let want_a = single_a.decode_sampled(tok_a, &spec_a, None, None).unwrap();
+            let want_b = single_b.decode_sampled(tok_b, &spec_b, None, None).unwrap();
+            let got = model.decode_sampled_batch(
+                &mut [(&mut batch_a, tok_a), (&mut batch_b, tok_b)],
+                &[(&spec_a, None), (&spec_b, None)],
+            ).unwrap().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(got, vec![want_a, want_b]);
+            tok_a = got[0];
+            tok_b = got[1];
+        }
+
+        // 4. Failed calls (bad mask length) must not pollute seen_output_words before retry.
+        let bad_mask = vec![u32::MAX; words + 1];
+        let spec_retry = SamplingSpec { temperature: 0.0, presence_penalty: 1.5, ..SamplingSpec::default() };
+        let mut single_retry = model.session(64).unwrap();
+        let mut single_clean = model.session(64).unwrap();
+        let seed_r = single_retry.prefill(&[1, 3, 7]).unwrap().token_id;
+        assert_eq!(single_clean.prefill(&[1, 3, 7]).unwrap().token_id, seed_r);
+        let bogus_tok = (seed_r + 1) % model.vocab_size() as u32;
+        assert!(single_retry.decode_sampled(bogus_tok, &spec_retry, Some(&bad_mask), None).is_err());
+        assert!(single_retry.seen_output_words.is_empty(), "failed single decode must not mutate seen_output_words");
+        let got_retry = single_retry.decode_sampled(seed_r, &spec_retry, None, None).unwrap();
+        let got_clean = single_clean.decode_sampled(seed_r, &spec_retry, None, None).unwrap();
+        assert_eq!(got_retry, got_clean);
+
+        let mut ba = model.session(64).unwrap();
+        let mut bb = model.session(64).unwrap();
+        let mut ca = model.session(64).unwrap();
+        let mut cb = model.session(64).unwrap();
+        let sa = ba.prefill(&[1, 3, 7]).unwrap().token_id;
+        let sb = bb.prefill(&[2, 5, 4]).unwrap().token_id;
+        assert_eq!(ca.prefill(&[1, 3, 7]).unwrap().token_id, sa);
+        assert_eq!(cb.prefill(&[2, 5, 4]).unwrap().token_id, sb);
+        assert!(model.decode_sampled_batch(
+            &mut [(&mut ba, bogus_tok), (&mut bb, bogus_tok)],
+            &[(&spec_retry, None), (&spec_retry, Some(&bad_mask))],
+        ).is_err());
+        assert!(ba.seen_output_words.is_empty() && bb.seen_output_words.is_empty(),
+            "failed batch decode must not mutate any lane's seen_output_words");
+        let got_batch = model.decode_sampled_batch(
+            &mut [(&mut ba, sa), (&mut bb, sb)],
+            &[(&spec_retry, None), (&spec_retry, None)],
+        ).unwrap().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        let got_clean_batch = model.decode_sampled_batch(
+            &mut [(&mut ca, sa), (&mut cb, sb)],
+            &[(&spec_retry, None), (&spec_retry, None)],
+        ).unwrap().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(got_batch, got_clean_batch);
     }
 
     #[test]
@@ -12584,6 +12832,7 @@ mod tests {
                 guard_nax_width: false,
                 precision_mode: PrecisionMode::Exact,
                 savepoints: Vec::new(),
+                seen_output_words: Vec::new(),
                 mtp: true,
             })
         };

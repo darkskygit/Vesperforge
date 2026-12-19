@@ -18,11 +18,13 @@ checkpoint weights digest matches. Keep the returned response ID to continue a
 stored turn. Requests default to `store: true`, `parallel_tool_calls: true`, and
 `tool_choice: "auto"`, with `max_output_tokens` bounded by
 `max_position_embeddings`. When a request omits `temperature` (valid `0..=2`),
-`top_p` (valid `[0, 1]`) or `top_k`, the server inherits those values from the
+`top_p` (valid `[0, 1]`), `top_k` or `presence_penalty` (valid `[-2, 2]`,
+subtracted from logits of committed output tokens of the current turn without
+penalizing prompt tokens), the server inherits those values from the
 checkpoint's `generation_config.json` (falling back to `temperature: 0.0`,
-`top_p: 1.0` and no `top_k` when absent, or greedy `0.0 / 1.0 / None` when
-`do_sample` is `false`). Invalid or out-of-range values in
-`generation_config.json`, including `top_p: 0`, are ignored. Passing
+`top_p: 1.0`, no `top_k` and `presence_penalty: 0.0` when absent, or greedy
+`0.0 / 1.0 / None / 0.0` when `do_sample` is `false`). Invalid or out-of-range
+values in `generation_config.json`, including `top_p: 0`, are ignored. Passing
 `temperature: 0` or `top_p: 0` in the request forces greedy decoding
 (`temperature: 0.0`, `top_p: 1.0`, `top_k: None`), and passing `top_k: 0`
 disables a checkpoint default `top_k`. When the effective

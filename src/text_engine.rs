@@ -149,7 +149,7 @@ pub struct Readout {
 
 impl Readout {
     fn greedy(&self) -> bool {
-        self.spec.temperature <= 0.0 && self.mask.is_none()
+        !self.spec.uses_sampled_readout(self.mask.is_some())
     }
 
     fn mask_words(&self) -> Option<&[u32]> {

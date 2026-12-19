@@ -67,7 +67,7 @@ pub fn order_key(value: f32) -> u32 {
     if bits & 0x8000_0000 != 0 { !bits } else { bits | 0x8000_0000 }
 }
 
-/// One lane's sampling parameters, shared with `vf::sampling::Params` (32 bytes).
+/// One lane's sampling parameters, shared with `vf::sampling::Params` (40 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampleParams {
@@ -80,11 +80,16 @@ pub struct SampleParams {
     pub top_p_q20: u32,
     /// `0` disables the cut.
     pub top_k: u32,
-    /// Bit 0: a mask is attached.
+    /// Bit 0: a mask is attached. Bit 1: a seen-output bitmap is attached.
     pub flags: u32,
+    /// Additive penalty subtracted from logits of committed output tokens present in `seen`.
+    pub presence_penalty: f32,
+    /// Explicit zero padding to keep the C ABI struct 40 bytes.
+    pub padding: u32,
 }
 
 pub const FLAG_MASK: u32 = 1;
+pub const FLAG_SEEN: u32 = 1 << 1;
 
 impl SampleParams {
     pub fn new(spec: &SamplingSpec, abs_pos: u64) -> Self {
@@ -95,6 +100,8 @@ impl SampleParams {
             top_p_q20: quantize_top_p(spec.top_p),
             top_k: spec.top_k.unwrap_or(0),
             flags: 0,
+            presence_penalty: spec.presence_penalty,
+            padding: 0,
         }
     }
 
@@ -126,6 +133,14 @@ fn allowed(mask: Option<&[u32]>, id: usize) -> bool {
     mask.is_none_or(|words| words.get(id >> 5).is_some_and(|w| (w >> (id & 31)) & 1 != 0))
 }
 
+fn is_seen(seen: Option<&[u32]>, id: usize) -> bool {
+    seen.is_some_and(|words| words.get(id >> 5).is_some_and(|w| (w >> (id & 31)) & 1 != 0))
+}
+
+fn adjusted_logit(raw: f32, seen: Option<&[u32]>, presence_penalty: f32, id: usize) -> f32 {
+    if is_seen(seen, id) { raw - presence_penalty } else { raw }
+}
+
 /// Fixed-point mass `round(exp((z - z_max) / T) * 2^24)`.
 pub fn fixed_mass(z: f32, z_max: f32, temperature: f32) -> u64 {
     (((z - z_max) / temperature).exp() * MASS_ONE + 0.5) as u64
@@ -146,16 +161,45 @@ fn bisect(mut lo: u32, mut hi: u32, mut pred: impl FnMut(u32) -> bool) -> u32 {
 }
 
 /// Host FP32 reference of the device readout. `mask` holds `ceil(V / 32)` words (bit
-/// `i & 31` of word `i >> 5` allows token `i`). Non-finite allowed logits and an empty
-/// candidate set are errors.
-pub fn reference_sample(logits: &[f32], params: &SampleParams, mask: Option<&[u32]>) -> Result<u32, SampleError> {
+/// `i & 31` of word `i >> 5` allows token `i`). `seen` holds `ceil(V / 32)` words for
+/// committed output tokens subject to `presence_penalty`. Non-finite allowed logits and an
+/// empty candidate set are errors.
+pub fn reference_sample(
+    logits: &[f32],
+    params: &SampleParams,
+    mask: Option<&[u32]>,
+    seen: Option<&[u32]>,
+) -> Result<u32, SampleError> {
     let mask = if params.flags & FLAG_MASK != 0 { mask } else { None };
+    let words = logits.len().div_ceil(32);
+    let seen = if params.flags & FLAG_SEEN != 0 {
+        let Some(seen_words) = seen else {
+            return Err(SampleError("FLAG_SEEN requires a seen bitmap".into()));
+        };
+        if seen_words.len() != words {
+            return Err(SampleError(format!(
+                "seen bitmap has {} words, expected {words}",
+                seen_words.len()
+            )));
+        }
+        (params.presence_penalty != 0.0).then_some(seen_words)
+    } else {
+        None
+    };
+    if seen.is_some() && !params.presence_penalty.is_finite() {
+        return Err(SampleError("non-finite presence_penalty".into()));
+    }
+    let penalty = params.presence_penalty;
     let mut best: Option<(usize, f32)> = None;
     let mut count = 0u64;
-    for (i, &z) in logits.iter().enumerate() {
+    for (i, &raw) in logits.iter().enumerate() {
         if !allowed(mask, i) {
             continue;
         }
+        if !raw.is_finite() {
+            return Err(SampleError("non-finite logit".into()));
+        }
+        let z = adjusted_logit(raw, seen, penalty, i);
         if !z.is_finite() {
             return Err(SampleError("non-finite logit".into()));
         }
@@ -172,7 +216,13 @@ pub fn reference_sample(logits: &[f32], params: &SampleParams, mask: Option<&[u3
     }
     let t = params.temperature;
     let candidates = |threshold: u32| {
-        logits.iter().enumerate().filter(move |&(i, &z)| allowed(mask, i) && order_key(z) >= threshold)
+        logits.iter().enumerate().filter_map(move |(i, &raw)| {
+            if !allowed(mask, i) {
+                return None;
+            }
+            let z = adjusted_logit(raw, seen, penalty, i);
+            (order_key(z) >= threshold).then_some((i, z))
+        })
     };
     let top = order_key(z_max);
     let mut threshold = 0;
@@ -181,12 +231,12 @@ pub fn reference_sample(logits: &[f32], params: &SampleParams, mask: Option<&[u3
         threshold = bisect(0, top, |key| candidates(key).count() as u64 >= k);
     }
     if params.top_p_q20 < TOP_P_ONE {
-        let mass = |key: u32| -> u64 { candidates(key).map(|(_, &z)| fixed_mass(z, z_max, t)).sum() };
+        let mass = |key: u32| -> u64 { candidates(key).map(|(_, z)| fixed_mass(z, z_max, t)).sum() };
         let total = u128::from(mass(threshold)) * u128::from(params.top_p_q20);
         threshold = bisect(threshold, top, |key| u128::from(mass(key)) * u128::from(TOP_P_ONE) >= total);
     }
     let mut pick: Option<(usize, f32)> = None;
-    for (i, &z) in candidates(threshold) {
+    for (i, z) in candidates(threshold) {
         let score = gumbel_score(z, z_max, t, uniform(params.seed, params.abs_pos, i as u32));
         if pick.is_none_or(|(_, s)| score > s) {
             pick = Some((i, score));
@@ -202,6 +252,8 @@ unsafe extern "C" {
         params: *const SampleParams,
         mask: *const u32,
         words: usize,
+        seen: *const u32,
+        seen_words: usize,
         token: *mut u32,
         error: *mut c_char,
         capacity: usize,
@@ -209,12 +261,30 @@ unsafe extern "C" {
 }
 
 /// Run the device readout on a host FP32 row (tests and host-logit callers).
-pub fn device_sample(scores: &[f32], params: &SampleParams, mask: Option<&[u32]>) -> Result<u32, SampleError> {
+pub fn device_sample(
+    scores: &[f32],
+    params: &SampleParams,
+    mask: Option<&[u32]>,
+    seen: Option<&[u32]>,
+) -> Result<u32, SampleError> {
     let words = scores.len().div_ceil(32);
     if let Some(mask) = mask
         && mask.len() != words
     {
         return Err(SampleError(format!("mask has {} words, expected {words}", mask.len())));
+    }
+    if params.flags & FLAG_SEEN != 0 {
+        match seen {
+            None => return Err(SampleError("FLAG_SEEN requires a seen bitmap".into())),
+            Some(s) if s.len() != words => {
+                return Err(SampleError(format!("seen bitmap has {} words, expected {words}", s.len())));
+            }
+            Some(_) => {}
+        }
+    } else if let Some(seen) = seen
+        && seen.len() != words
+    {
+        return Err(SampleError(format!("seen bitmap has {} words, expected {words}", seen.len())));
     }
     let mut params = *params;
     if mask.is_none() {
@@ -229,6 +299,8 @@ pub fn device_sample(scores: &[f32], params: &SampleParams, mask: Option<&[u32]>
             &params,
             mask.map_or(std::ptr::null(), <[u32]>::as_ptr),
             mask.map_or(0, <[u32]>::len),
+            seen.map_or(std::ptr::null(), <[u32]>::as_ptr),
+            seen.map_or(0, <[u32]>::len),
             &mut token,
             error.as_mut_ptr(),
             error.len(),
@@ -315,13 +387,72 @@ mod tests {
     }
 
     #[test]
+    fn sample_params_abi_layout() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<SampleParams>(), 40);
+        assert_eq!(align_of::<SampleParams>(), 8);
+        assert_eq!(offset_of!(SampleParams, seed), 0);
+        assert_eq!(offset_of!(SampleParams, abs_pos), 8);
+        assert_eq!(offset_of!(SampleParams, temperature), 16);
+        assert_eq!(offset_of!(SampleParams, top_p_q20), 20);
+        assert_eq!(offset_of!(SampleParams, top_k), 24);
+        assert_eq!(offset_of!(SampleParams, flags), 28);
+        assert_eq!(offset_of!(SampleParams, presence_penalty), 32);
+        assert_eq!(offset_of!(SampleParams, padding), 36);
+    }
+
+    #[test]
     fn greedy_and_mask() {
         let logits = [0.5, 3.0, 3.0, -1.0];
-        let mut p = SampleParams { seed: 1, abs_pos: 9, temperature: 0.0, top_p_q20: TOP_P_ONE, top_k: 0, flags: 0 };
-        assert_eq!(reference_sample(&logits, &p, None), Ok(1));
+        let mut p = SampleParams {
+            seed: 1,
+            abs_pos: 9,
+            temperature: 0.0,
+            top_p_q20: TOP_P_ONE,
+            top_k: 0,
+            flags: 0,
+            presence_penalty: 0.0,
+            padding: 0,
+        };
+        assert_eq!(reference_sample(&logits, &p, None, None), Ok(1));
         p.flags = FLAG_MASK;
-        assert_eq!(reference_sample(&logits, &p, Some(&[0b1001])), Ok(0));
-        assert!(reference_sample(&logits, &p, Some(&[0])).is_err());
+        assert_eq!(reference_sample(&logits, &p, Some(&[0b1001]), None), Ok(0));
+        assert!(reference_sample(&logits, &p, Some(&[0]), None).is_err());
+    }
+
+    #[test]
+    fn presence_penalty_adjusts_greedy_and_sampled_logits() {
+        let logits = [0.5, 3.0, 2.2, -1.0];
+        let mut p = SampleParams::new(
+            &SamplingSpec { presence_penalty: 1.5, ..SamplingSpec::default() },
+            4,
+        );
+        // Without FLAG_SEEN, token 1 still wins.
+        assert_eq!(reference_sample(&logits, &p, None, None), Ok(1));
+        // FLAG_SEEN without a bitmap or with wrong length is rejected on both host and device.
+        p.flags = FLAG_SEEN;
+        assert!(reference_sample(&logits, &p, None, None).is_err());
+        assert!(reference_sample(&logits, &p, None, Some(&[0, 0])).is_err());
+        assert!(device_sample(&logits, &p, None, None).is_err());
+        assert!(device_sample(&logits, &p, None, Some(&[0, 0])).is_err());
+        // With token 1 marked seen, logit 1 drops from 3.0 to 1.5 so token 2 (2.2) wins.
+        assert_eq!(reference_sample(&logits, &p, None, Some(&[0b0010])), Ok(2));
+        // Negative penalty boosts seen token 0 (0.5 - (-3.0) = 3.5 > 3.0).
+        p.presence_penalty = -3.0;
+        assert_eq!(reference_sample(&logits, &p, None, Some(&[0b0001])), Ok(0));
+        // Device parity with positive/negative penalty and mask.
+        p.presence_penalty = 1.5;
+        p.flags = FLAG_MASK | FLAG_SEEN;
+        let mask = [0b1111u32];
+        let seen = [0b0010u32];
+        assert_eq!(device_sample(&logits, &p, Some(&mask), Some(&seen)), Ok(2));
+        let mut sampled = SampleParams::new(
+            &SamplingSpec { temperature: 0.8, top_p: 0.9, top_k: Some(3), presence_penalty: 1.25, seed: 17, ..SamplingSpec::default() },
+            11,
+        );
+        sampled.flags = FLAG_MASK | FLAG_SEEN;
+        let want = reference_sample(&logits, &sampled, Some(&mask), Some(&seen)).unwrap();
+        assert_eq!(device_sample(&logits, &sampled, Some(&mask), Some(&seen)), Ok(want));
     }
 
     #[test]
@@ -329,17 +460,36 @@ mod tests {
         let logits: Vec<f32> = (0..1000).map(|i| ((i * 37) % 101) as f32 * 0.05).collect();
         let greedy = reference_sample(
             &logits,
-            &SampleParams { seed: 0, abs_pos: 0, temperature: 0.0, top_p_q20: TOP_P_ONE, top_k: 0, flags: 0 },
+            &SampleParams {
+                seed: 0,
+                abs_pos: 0,
+                temperature: 0.0,
+                top_p_q20: TOP_P_ONE,
+                top_k: 0,
+                flags: 0,
+                presence_penalty: 0.0,
+                padding: 0,
+            },
+            None,
             None,
         )
         .unwrap();
         for pos in 0..200u64 {
-            let p = SampleParams { seed: 7, abs_pos: pos, temperature: 1.3, top_p_q20: TOP_P_ONE, top_k: 1, flags: 0 };
+            let p = SampleParams {
+                seed: 7,
+                abs_pos: pos,
+                temperature: 1.3,
+                top_p_q20: TOP_P_ONE,
+                top_k: 1,
+                flags: 0,
+                presence_penalty: 0.0,
+                padding: 0,
+            };
             // Ties at the top logit stay in the set; all of them carry the top value.
-            let pick = reference_sample(&logits, &p, None).unwrap();
+            let pick = reference_sample(&logits, &p, None, None).unwrap();
             assert_eq!(logits[pick as usize], logits[greedy as usize]);
             let p = SampleParams { top_k: 3, top_p_q20: quantize_top_p(0.5), ..p };
-            let pick = reference_sample(&logits, &p, None).unwrap() as usize;
+            let pick = reference_sample(&logits, &p, None, None).unwrap() as usize;
             let mut sorted = logits.clone();
             sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
             assert!(logits[pick] >= sorted[2]);
@@ -353,8 +503,17 @@ mod tests {
         let n = 20_000u64;
         let ones = (0..n)
             .filter(|&pos| {
-                let p = SampleParams { seed: 99, abs_pos: pos, temperature: 1.0, top_p_q20: TOP_P_ONE, top_k: 0, flags: 0 };
-                reference_sample(&logits, &p, None).unwrap() == 1
+                let p = SampleParams {
+                    seed: 99,
+                    abs_pos: pos,
+                    temperature: 1.0,
+                    top_p_q20: TOP_P_ONE,
+                    top_k: 0,
+                    flags: 0,
+                    presence_penalty: 0.0,
+                    padding: 0,
+                };
+                reference_sample(&logits, &p, None, None).unwrap() == 1
             })
             .count() as f64;
         let rate = ones / n as f64;

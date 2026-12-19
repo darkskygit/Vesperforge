@@ -139,6 +139,8 @@ struct SamplingInput {
     #[serde(default)]
     top_k: Option<u32>,
     #[serde(default)]
+    presence_penalty: f32,
+    #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     stop_token_ids: Vec<u32>,
@@ -178,9 +180,13 @@ impl Request {
             && !(s.temperature.is_finite()
                 && s.temperature >= 0.0
                 && s.top_p.is_finite()
-                && (0.0..=1.0).contains(&s.top_p))
+                && (0.0..=1.0).contains(&s.top_p)
+                && s.presence_penalty.is_finite()
+                && (-2.0..=2.0).contains(&s.presence_penalty))
         {
-            return Some("sampling requires finite temperature >= 0 and top_p in [0, 1]".into());
+            return Some(
+                "sampling requires finite temperature >= 0, top_p in [0, 1], and presence_penalty in [-2, 2]".into(),
+            );
         }
         if self.max_tokens == Some(0) {
             return Some("max_tokens must be positive".into());
@@ -892,6 +898,7 @@ fn resolve_batch_sampling(
         temperature,
         top_p,
         top_k: sampling.and_then(|s| s.top_k).filter(|&k| k > 0),
+        presence_penalty: sampling.map_or(0.0, |s| s.presence_penalty),
         seed,
         max_output_tokens: Some(limit as u64),
         ignore_eos,
@@ -5695,15 +5702,20 @@ mod tests {
     fn requests_take_sampling_tools_and_contracts() {
         let request: Request = serde_json::from_str(
             r#"{"id":"a","prompt":"hi","stream":true,
-                "sampling":{"temperature":0.7,"top_p":0.9,"top_k":40,"seed":7,"stop_token_ids":[9]},
+                "sampling":{"temperature":0.7,"top_p":0.9,"top_k":40,"presence_penalty":1.25,"seed":7,"stop_token_ids":[9]},
                 "output":{"type":"json_object"},
                 "tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{}}}],
                 "parallel_tool_calls":false,"strict_tools":true}"#,
         ).unwrap();
         assert!(request.valid() && request.stream && request.strict_tools);
+        assert_eq!(request.sampling.as_ref().unwrap().presence_penalty, 1.25);
         assert_eq!(request.output, Some(OutputContract::JsonObject));
         let bad: Request = serde_json::from_str(r#"{"id":"b","prompt":"hi","sampling":{"temperature":-1}}"#).unwrap();
         assert!(!bad.valid());
+        let bad_penalty: Request = serde_json::from_str(r#"{"id":"bp","prompt":"hi","sampling":{"presence_penalty":2.1}}"#).unwrap();
+        assert!(!bad_penalty.valid());
+        let bad_neg_penalty: Request = serde_json::from_str(r#"{"id":"bnp","prompt":"hi","sampling":{"presence_penalty":-2.1}}"#).unwrap();
+        assert!(!bad_neg_penalty.valid());
         let ids_with_tools: Request = serde_json::from_str(
             r#"{"id":"c","prompt_ids":[1],"tools":[{"type":"function","name":"f"}]}"#,
         ).unwrap();

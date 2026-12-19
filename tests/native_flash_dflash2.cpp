@@ -1608,17 +1608,17 @@ void test_dflash2_c_ffi_smoke(void* model_handle) {
         vf::Session subject(shared_model, 256);
         vf::Session reference(shared_model, 256);
         CHECK(vf_text_session_dflash2_enable(&subject, err, sizeof(err)) == 0, "%s", err);
-        vf::sampling::Params sample{71, prompt_len, 0.85f, 891290, 48, 0};
+        vf::sampling::Params sample{71, prompt_len, 0.85f, 891290, 48, 0, 0.0f, 0};
         auto plain = [&](vf::Session& state, std::span<const uint32_t> tokens,
                          const int32_t* model_pos, bool decode) {
             uint32_t token = 0;
-            vf_text_sampled_readout(&sample, nullptr, 0);
+            vf_text_sampled_readout(&sample, nullptr, 0, nullptr, 0);
             const int rc = decode
                 ? vf_text_decode_p(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
                                    vf::vocabulary, &token, vf::precision::exact, nullptr, err, sizeof(err))
                 : vf_text_forward_p(&state, tokens.data(), model_pos, tokens.size(), nullptr, 0, nullptr,
                                     vf::vocabulary, &token, vf::precision::exact, 0, nullptr, err, sizeof(err));
-            vf_text_sampled_readout(nullptr, nullptr, 0);
+            vf_text_sampled_readout(nullptr, nullptr, 0, nullptr, 0);
             CHECK(rc == 0, "sampled reference: %s", err);
             return token;
         };
