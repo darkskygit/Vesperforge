@@ -33,7 +33,9 @@ advertise the `upscale` operation.
 `GET /vf/v1/loras` lists all regular `.safetensors` files in each configured
 adapter directory, sorted by name. Use `?model=<id>` to filter the list. Each
 entry reports the model, relative name, byte size, SHA-256 checksum and any
-trigger words from file metadata.
+trigger words from file metadata. `complete` is `false` when the server could
+not read part of an adapter directory, such as a directory it cannot open or a
+file it cannot read. The list still holds every adapter it could read.
 
 `POST /vf/v1/image-jobs/plan` accepts the same JSON as job submission. It
 reports `valid`, the `effective` settings, and `estimated_memory` with

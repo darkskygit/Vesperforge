@@ -1,6 +1,9 @@
 use std::{
     fs::{self, File},
-    os::{fd::AsRawFd, unix::fs::symlink},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{PermissionsExt, symlink},
+    },
     path::Path,
     sync::{
         Arc, Barrier, Mutex,
@@ -242,6 +245,7 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
     assert!(text.get("image_capabilities").is_none());
 
     let list = get(&client, &base, "/vf/v1/loras").await;
+    assert_eq!(list["complete"], true, "links and folders are skipped, not failures");
     let data = list["data"].as_array().unwrap();
     assert_eq!(data.len(), 2);
     assert_eq!(
@@ -349,7 +353,7 @@ async fn lora_catalog_lists_every_adapter_in_name_order() {
             text_encoder: root.clone(),
             vae: root.clone(),
             tokenizer,
-            lora_dir: Some(adapters),
+            lora_dir: Some(adapters.clone()),
             lane_wired_bytes: GIB,
             lane_peak_bytes: 2 * GIB,
         }),
@@ -361,6 +365,7 @@ async fn lora_catalog_lists_every_adapter_in_name_order() {
     let client = Client::new();
 
     let list = get(&client, &base, "/vf/v1/loras").await;
+    assert_eq!(list["complete"], true);
     let data = list["data"].as_array().unwrap();
     assert_eq!(data.len(), 260);
     assert_eq!(
@@ -370,6 +375,16 @@ async fn lora_catalog_lists_every_adapter_in_name_order() {
         names.iter().map(String::as_str).collect::<Vec<_>>()
     );
     assert_eq!(get(&client, &base, "/vf/v1/loras").await, list);
+
+    let locked = adapters.join(&names[0]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(File::open(&locked).is_err(), "file modes must restrict this test user");
+    let partial = get(&client, &base, "/vf/v1/loras").await;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(partial["complete"], false);
+    let rows = partial["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 259, "one unreadable adapter leaves the rest listed");
+    assert!(rows.iter().all(|row| row["name"] != names[0].as_str()));
     stop(app, server).await;
 }
 

@@ -2377,9 +2377,13 @@ impl VfWebApp {
                     }
                 }
             },
-            ViewAction::Compose { text } => {
+            ViewAction::Compose { text, attachments } => {
+                let attachments = attachments.map(|source| {
+                    let entries = eval_expr(&source, &ctx, &EvalBudget::default()).unwrap_or_default();
+                    self.view_attachments(&act.plugin_id, &entries)
+                });
                 if let Some(text) = view_text(&text, &ctx) {
-                    self.compose_from_view(text, new_session, intents);
+                    self.compose_from_view(text, attachments, new_session, intents);
                 }
             }
         }

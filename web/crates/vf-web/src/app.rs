@@ -58,6 +58,7 @@ mod turn_detail;
 mod composer_flow;
 mod draft_flow;
 mod global_pages;
+pub(crate) use global_pages::PendingCompose;
 mod keys;
 pub(crate) mod plugin_pages;
 pub(crate) use plugin_runs::PluginRunRequest;
@@ -1720,7 +1721,7 @@ impl VfWebApp {
                 let session = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
                 let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
                 self.composer.set_draft_text(&session, &branch, "Compare the retry traces".into());
-                self.compose_from_view("Generate a studio portrait by a tall window".into(), false, &mut Vec::new());
+                self.compose_from_view("Generate a studio portrait by a tall window".into(), None, false, &mut Vec::new());
             }
         }
     }
@@ -1832,6 +1833,20 @@ impl VfWebApp {
 
     pub fn take_frame_intents(&mut self) -> Vec<ClientIntent> {
         std::mem::take(&mut self.frame_intents)
+    }
+
+    /// Fences the stream after a failed connection or address load. `now_ms` is the host's clock.
+    /// A draft held for a page action is dropped, since its conversation did not load.
+    pub fn fail_connection(&mut self, status: crate::state::ConnectionStatus, now_ms: u64) {
+        if matches!(self.state.connection, crate::state::ConnectionStatus::Connected) || self.plugin_offline_since_ms.is_none() {
+            self.plugin_offline_since_ms = Some(now_ms);
+        }
+        self.snap_surface_motion();
+        self.fail_turn_detail_request();
+        self.discard_pending_tree_write();
+        self.close_tree();
+        self.global.pending_compose = None;
+        self.state.fence_stream(status);
     }
 
     pub fn snap_surface_motion(&mut self) {
@@ -2039,6 +2054,7 @@ impl VfWebApp {
         }
         self.state.stream_fenced = false;
         self.state.connection = crate::state::ConnectionStatus::Connected;
+        self.settle_pending_compose();
     }
 
     fn stream_reset_for_team(&mut self) {
@@ -2547,6 +2563,7 @@ impl VfWebApp {
         if self.needs_model_poll() && self.model_poll_at.is_none() {
             self.model_poll_at = Some(self.now_ms.saturating_add(MODEL_POLL_INTERVAL_MS));
         }
+        self.settle_pending_compose();
     }
 
     /// Whether `session_uid` and `branch_id` are the branch on screen.
@@ -5429,6 +5446,9 @@ impl VfWebApp {
                 }
             }
             UiEvent::SessionCreateFailed { message } => {
+                if self.global.pending_compose.as_ref().is_some_and(|pending| pending.target.is_none()) {
+                    self.global.pending_compose = None;
+                }
                 if matches!(
                     self.pending_fork_edit.as_ref().map(|p| &p.kind),
                     Some(PendingForkEditKind::NewSession { .. })

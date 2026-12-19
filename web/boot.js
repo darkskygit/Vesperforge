@@ -2170,9 +2170,9 @@ function clickDownload(href, fileName) {
 
 async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeSid = client ? client.active_session_uid() : "";
-  if (Object.hasOwn(HTTP_INTENT_SPECS, intent.kind)) {
-    return requestHttp(HTTP_INTENT_SPECS[intent.kind], intent, intentGeneration, activeSid);
-  }
+  // A page run that reuses a conversation loads it without creating one.
+  if (intent.kind === "open_plugin_run_session" && intent.session_uid) return openPluginRunSession.settle(intent, { ok: true, data: { session: intent.session_uid } }, intentGeneration);
+  if (Object.hasOwn(HTTP_INTENT_SPECS, intent.kind)) return requestHttp(HTTP_INTENT_SPECS[intent.kind], intent, intentGeneration, activeSid);
   const activeBid = client ? client.active_branch_id() : "main";
 
   switch (intent.kind) {

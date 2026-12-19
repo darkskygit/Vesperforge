@@ -983,9 +983,9 @@ pub(crate) async fn loras(
     State(app): State<Arc<App>>, Query(query): Query<LoraQuery>,
 ) -> Result<Json<Value>> {
     let backend = app.images.clone();
-    let data = tokio::task::spawn_blocking(move || backend.loras(query.model.as_deref()))
+    let listing = tokio::task::spawn_blocking(move || backend.loras(query.model.as_deref()))
         .await.map_err(|_| Fault::internal())?;
-    Ok(Json(json!({"object": "list", "data": data})))
+    Ok(Json(json!({"object": "list", "data": listing.data, "complete": listing.complete})))
 }
 
 pub(crate) async fn create(State(app): State<Arc<App>>, req: Request) -> Result<Response> {

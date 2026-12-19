@@ -23,7 +23,7 @@ mod intents;
 mod intents_ext;
 
 use fetch::{
-    active_session_uid, branch_path, extract_error_message, session_path, to_json_bytes,
+    AfterLoad, active_session_uid, branch_path, extract_error_message, session_path, to_json_bytes,
     url_encode, wall_now_ms,
 };
 
@@ -721,7 +721,7 @@ impl LiveTransport {
         self.address_loading
     }
     pub fn open_branch(&mut self, app: &mut VfWebApp, sid: &str, bid: &str) {
-        self.load_branch_snapshot(app, sid, bid, None, false);
+        self.load_branch_snapshot(app, sid, bid, AfterLoad::Nothing);
     }
     pub fn open_team(&mut self, app: &mut VfWebApp, team_id: i64) {
         self.load_team_snapshot(app, team_id, false);
@@ -794,7 +794,7 @@ impl LiveTransport {
     fn reload_current_or_boot(&mut self, app: &mut VfWebApp) {
         match self.connection_target.clone() {
             Some(ConnectionTarget::Branch { session, branch }) => {
-                self.load_branch_snapshot(app, &session, &branch, None, false);
+                self.load_branch_snapshot(app, &session, &branch, AfterLoad::Nothing);
                 let g = self.address_generation;
                 self.fetch_model_catalog(g, None);
                 self.fetch_global_settings(g);
@@ -866,7 +866,7 @@ impl LiveTransport {
                 }
                 self.address_generation = self.address_generation.saturating_add(1);
                 let g = self.address_generation;
-                self.open_new_session(g, cwd, worktree, None, false, None);
+                self.open_new_session(g, cwd, worktree, AfterLoad::Nothing);
                 self.fetch_model_catalog(g, None);
                 self.fetch_global_settings(g);
                 self.fetch_session_list(g, false);
@@ -896,8 +896,7 @@ impl LiveTransport {
                             .and_then(|v| v.get("branch"))
                             .and_then(Value::as_str)
                             .unwrap_or("main"),
-                        None,
-                        false,
+                        AfterLoad::Nothing,
                     );
                 } else {
                     this.show_connection_error(

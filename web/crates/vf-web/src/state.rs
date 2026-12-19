@@ -531,7 +531,13 @@ pub enum ClientIntent {
     SetGlobalPluginEnabled { plugin_id: String, enabled: bool },
     ReloadGlobalPlugin { plugin_id: String },
     ComposeNewSession { cwd: String, text: String, submit: bool },
-    OpenPluginRunSession { cwd: String, op: String },
+    /// Opens the conversation a page runs its tool in. `session_uid` names one to reuse, else the host creates one.
+    OpenPluginRunSession {
+        cwd: String,
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_uid: Option<String>,
+    },
     RunPluginTool {
         session_uid: String,
         branch_id: String,

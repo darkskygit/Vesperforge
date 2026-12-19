@@ -20,7 +20,8 @@ pub(crate) struct PluginRunRequest {
 }
 
 pub(super) enum PageRun {
-    Opening(PluginRunRequest),
+    /// The page waits for its run conversation. `reused` is set when that conversation already exists.
+    Opening { request: PluginRunRequest, reused: bool },
     Active { request: PluginRunRequest, addr: SessionAddr, id: Option<i64>, stop: bool, opened: bool },
 }
 
@@ -59,7 +60,7 @@ impl VfWebApp {
 
     pub(crate) fn page_run_action(&self, instance: &str) -> Option<(&str, crate::view_renderer::PageRunPhase)> {
         use crate::view_renderer::PageRunPhase;
-        if let Some(PageRun::Opening(run)) = self.page_runs.get(instance) {
+        if let Some(PageRun::Opening { request: run, .. }) = self.page_runs.get(instance) {
             return Some((run.action.as_str(), PageRunPhase::Opening));
         }
         let addr = self.page_session_addr()?;
@@ -77,21 +78,26 @@ impl VfWebApp {
             return;
         }
         if let Some(addr) = self.page_run_addr() {
-            if self.state.branch_has_live_run(&addr.branch)
-                || self.composer.has_pending_send_for(&addr.session, &addr.branch)
-                || self.sending_page_run(&addr.session, &addr.branch)
-            {
-                self.composer.enqueue_plugin_run(&addr.session, &addr.branch, run);
-            } else if self.composer.front_queued(&addr.session, &addr.branch).is_some() {
-                self.composer.enqueue_plugin_run(&addr.session, &addr.branch, run);
-                if let Some(next) = self.dispatch_next_queued(&addr.session, &addr.branch) { intents.push(next); }
-            } else {
-                intents.push(self.send_page_run(addr, run, false));
-            }
+            self.dispatch_page_run(addr, run, false, intents);
         } else {
             self.open_page_run_session(run, intents);
         }
         self.needs_rerender = true;
+    }
+
+    /// Sends a page run to `addr`, or queues it behind a live run, a pending send or earlier queued work.
+    fn dispatch_page_run(&mut self, addr: SessionAddr, run: PluginRunRequest, opened: bool, intents: &mut Vec<ClientIntent>) {
+        if self.state.branch_has_live_run(&addr.branch)
+            || self.composer.has_pending_send_for(&addr.session, &addr.branch)
+            || self.sending_page_run(&addr.session, &addr.branch)
+        {
+            self.composer.enqueue_plugin_run(&addr.session, &addr.branch, run);
+        } else if self.composer.front_queued(&addr.session, &addr.branch).is_some() {
+            self.composer.enqueue_plugin_run(&addr.session, &addr.branch, run);
+            if let Some(next) = self.dispatch_next_queued(&addr.session, &addr.branch) { intents.push(next); }
+        } else {
+            intents.push(self.send_page_run(addr, run, opened));
+        }
     }
 
     fn is_global_run_page(&self, instance: &str) -> bool {
@@ -101,7 +107,7 @@ impl VfWebApp {
 
     fn open_page_run_session(&mut self, run: PluginRunRequest, intents: &mut Vec<ClientIntent>) -> bool {
         if !self.is_global_run_page(&run.instance) || !self.global.catalog_loaded
-            || self.page_runs.values().any(|run| matches!(run, PageRun::Opening(_)))
+            || self.page_runs.values().any(|run| matches!(run, PageRun::Opening { .. }))
         {
             return false;
         }
@@ -111,9 +117,23 @@ impl VfWebApp {
             self.global.origin_team = None;
         }
         let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
-        intents.push(ClientIntent::OpenPluginRunSession { cwd, op: run.op.clone() });
-        self.page_runs.insert(run.instance.clone(), PageRun::Opening(run));
+        // Runs from a page share one conversation per workspace, named after the plugin.
+        // The open conversation is never reused, because it just declined the run.
+        let current = self.state.session.as_ref().map(|session| session.uid.as_str());
+        let session_uid = self.run_session_title(&run.plugin).and_then(|title| self.sessions.rows.iter()
+            .filter(|row| !row.archived && row.team.is_none() && row.workspace == cwd && row.title == title
+                && Some(row.uid.as_str()) != current)
+            .max_by_key(|row| row.updated_ms).map(|row| row.uid.clone()));
+        let reused = session_uid.is_some();
+        intents.push(ClientIntent::OpenPluginRunSession { cwd, op: run.op.clone(), session_uid });
+        self.page_runs.insert(run.instance.clone(), PageRun::Opening { request: run, reused });
         true
+    }
+
+    /// The title of the conversation a plugin's page runs in, from its manifest.
+    fn run_session_title(&self, plugin: &str) -> Option<String> {
+        let title = self.state.global_plugins().find(|entry| entry.plugin_id == plugin)?.title.as_deref()?;
+        Some(session_title(title)).filter(|title| !title.is_empty())
     }
 
     fn send_page_run(&mut self, addr: SessionAddr, run: PluginRunRequest, opened: bool) -> ClientIntent {
@@ -141,9 +161,9 @@ impl VfWebApp {
     pub(super) fn settle_plugin_run_open(&mut self, op: &str, session: Option<&str>, message: Option<String>,
         intents: &mut Vec<ClientIntent>) {
         let Some(instance) = self.page_runs.iter().find_map(|(instance, run)|
-            matches!(run, PageRun::Opening(run) if run.op == op).then(|| instance.clone()))
+            matches!(run, PageRun::Opening { request, .. } if request.op == op).then(|| instance.clone()))
         else { return; };
-        let Some(PageRun::Opening(run)) = self.page_runs.remove(&instance) else { return; };
+        let Some(PageRun::Opening { request: run, reused }) = self.page_runs.remove(&instance) else { return; };
         self.needs_rerender = true;
         let Some(session) = session else {
             self.page_run_error(message);
@@ -162,20 +182,40 @@ impl VfWebApp {
         self.launchpad_team = None;
         if !self.page_run_allowed(&run.plugin) { return; }
         let Some(addr) = self.page_run_addr() else {
-            self.page_run_error(None);
+            if reused {
+                // The reused conversation cannot run it, for example in Plan mode. Open a new one instead.
+                self.global.run_session = None;
+                if !kept_origin {
+                    self.global.origin = None;
+                }
+                let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
+                intents.push(ClientIntent::OpenPluginRunSession { cwd, op: run.op.clone(), session_uid: None });
+                self.page_runs.insert(instance, PageRun::Opening { request: run, reused: false });
+            } else {
+                self.page_run_error(None);
+            }
             return;
         };
-        let title: String = run.summary.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(36).collect();
-        if !title.is_empty() {
-            intents.push(ClientIntent::UpdateSession {
-                session_uid: session.into(), expected_meta_rev: self.state.session_meta_rev.unwrap_or(0),
-                title: Some(title), archived: None, cwd: None,
-            });
+        let plugin_title = self.run_session_title(&run.plugin);
+        if !reused {
+            let title = plugin_title.clone().unwrap_or_else(|| session_title(&run.summary));
+            if !title.is_empty() {
+                intents.push(ClientIntent::UpdateSession {
+                    session_uid: session.into(), expected_meta_rev: self.state.session_meta_rev.unwrap_or(0),
+                    title: Some(title), archived: None, cwd: None,
+                });
+            }
         }
         if kept_origin {
-            self.state.toast = Some(ToastMessage { text: "Running in a new chat".into(), tone: ToastTone::Default });
+            let text = match plugin_title.filter(|_| reused) {
+                Some(title) => format!("Running in {title}"),
+                None => "Running in a new chat".into(),
+            };
+            self.state.toast = Some(ToastMessage { text, tone: ToastTone::Default });
         }
-        intents.push(self.send_page_run(addr, run, true));
+        // A reused conversation can hold earlier work, so the run takes its turn there. It does not count
+        // as opened, so a stale session reply can still open a new one.
+        self.dispatch_page_run(addr, run, !reused, intents);
     }
 
     pub(super) fn stop_page_run(&mut self, instance: &str, intents: &mut Vec<ClientIntent>) {
@@ -226,13 +266,13 @@ impl VfWebApp {
     }
 
     pub(super) fn discard_opening_page_runs(&mut self) {
-        self.page_runs.retain(|_, run| !matches!(run, PageRun::Opening(_)));
+        self.page_runs.retain(|_, run| !matches!(run, PageRun::Opening { .. }));
     }
 
     pub(super) fn reconcile_page_runs(&mut self) {
         let Some(session) = self.state.session.as_ref() else { return; };
         self.page_runs.retain(|_, run| match run {
-            PageRun::Opening(_) => true,
+            PageRun::Opening { .. } => true,
             PageRun::Active { addr, id: Some(id), .. } if addr.session == session.uid => {
                 self.state.active_runs.get(&addr.branch).is_some_and(|run| run.run_id == *id
                     && matches!(run.phase, RunPhase::Running | RunPhase::Parked))
@@ -247,6 +287,11 @@ impl VfWebApp {
             tone: ToastTone::Danger,
         });
     }
+}
+
+/// The first nonblank line of `text`, cut to the length of a conversation title.
+fn session_title(text: &str) -> String {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(36).collect()
 }
 
 #[cfg(test)]

@@ -161,7 +161,12 @@ pub enum ViewAction {
     Run { tool: String, args: RunArgs, summary: String },
     SetLocal { key: String, value: Option<String> },
     Open { target: OpenTarget },
-    Compose { text: String },
+    Compose {
+        text: String,
+        /// An expression for images from this page's receipts to attach to the draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -692,7 +697,10 @@ fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool,
             if key.trim().is_empty() { return Err(invalid(&format!("{path}/key"), "expected a local key")); }
             value.as_deref().map_or(Ok(()), |s| expr(s, "value"))
         }
-        ViewAction::Compose { text: value } => text(value, "text"),
+        ViewAction::Compose { text: value, attachments } => {
+            text(value, "text")?;
+            attachments.as_deref().map_or(Ok(()), |s| expr(s, "attachments"))
+        }
         ViewAction::Open { target } => match target {
             OpenTarget::Url { href } => {
                 text(href, "target/href")?;
@@ -918,6 +926,25 @@ mod tests {
             let spec = serde_json::from_value(json!({"sections":[section]})).unwrap();
             assert_eq!(validate_view_spec(&spec).unwrap_err().pointer, pointer);
         }
+    }
+
+    #[test]
+    fn compose_attachments_round_trip_and_reject_a_bad_expression() {
+        let spec = |action: Value| -> ViewSpec {
+            serde_json::from_value(json!({"sections":[{"kind":"section","actions":[
+                {"kind":"button","label":"Discuss","action":action}
+            ]}]})).unwrap()
+        };
+        let plain = json!({"kind":"compose","text":"Look"});
+        let valid = spec(plain.clone());
+        validate_view_spec(&valid).unwrap();
+        assert_eq!(serde_json::to_value(&valid).unwrap()["sections"][0]["actions"][0]["action"], plain);
+        let attached = json!({"kind":"compose","text":"","attachments":"$local.picked"});
+        let valid = spec(attached.clone());
+        validate_view_spec(&valid).unwrap();
+        assert_eq!(serde_json::to_value(&valid).unwrap()["sections"][0]["actions"][0]["action"], attached);
+        let invalid = spec(json!({"kind":"compose","text":"","attachments":"("}));
+        assert_eq!(validate_view_spec(&invalid).unwrap_err().pointer, "/sections/0/actions/0/action/attachments");
     }
 
     #[test]

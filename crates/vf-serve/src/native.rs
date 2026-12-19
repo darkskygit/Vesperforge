@@ -66,7 +66,7 @@ use crate::{
     backend::{
         Asset, CacheProbe, ContextScope, ContextStoreBackend, Fault, HandoffFrame, HandoffPixels,
         ImageDetails, ImageDevice, ImageEngineBackend, ImageIssue, ImageJob, ImageRun, ImageStage,
-        ImageStageOutput, LaneBudget, Memory, Model,
+        ImageStageOutput, LaneBudget, LoraListing, Memory, Model,
         NoContextStore, Prepared, PreparedImage, PreparedPipeline, PreparedStage, PreparedText,
         PreparedUpscaleStage, Result, TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
     },
@@ -4855,7 +4855,7 @@ impl ImageEngineBackend for NativeImages {
         )
     }
 
-    fn loras(&self, requested: Option<&str>) -> Vec<Value> {
+    fn loras(&self, requested: Option<&str>) -> LoraListing {
         // Only a full listing can prune the cache. Keep entries added during the scan.
         let mut stale = requested.is_none().then(|| {
             self.lora_cache
@@ -4877,30 +4877,45 @@ impl ImageEngineBackend for NativeImages {
             }
         }
         let mut records = Vec::new();
+        let mut complete = true;
         for (id, root) in roots {
-            if requested.is_some_and(|model| model != id) || root.canonicalize().as_ref().ok() != Some(&root) {
+            if requested.is_some_and(|model| model != id) {
                 continue;
             }
-            let Ok(dir) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&root)
-            else {
+            let opened = (root.canonicalize().as_ref().ok() == Some(&root))
+                .then(|| {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                        .open(&root)
+                        .ok()
+                })
+                .flatten()
+                .zip(fs::read_dir(&root).ok());
+            let Some((dir, entries)) = opened else {
+                complete = false;
                 continue;
             };
-            let Ok(entries) = fs::read_dir(&root) else { continue };
             let mut names = std::collections::BTreeSet::new();
-            for entry in entries.filter_map(std::result::Result::ok) {
-                let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "safetensors")
-                    && entry.file_type().is_ok_and(|kind| kind.is_file())
-                {
-                    names.insert(entry.file_name());
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    complete = false;
+                    continue;
+                };
+                if entry.path().extension().is_none_or(|ext| ext != "safetensors") {
+                    continue;
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_file() => {
+                        names.insert(entry.file_name());
+                    }
+                    Ok(_) => {}
+                    Err(_) => complete = false,
                 }
             }
             for name in names {
-                let Some(name) = name.to_str() else { continue };
-                let Ok(entry) = CString::new(name.as_bytes()) else {
+                let Some((name, entry)) = name.to_str().and_then(|name| Some((name, CString::new(name).ok()?))) else {
+                    complete = false;
                     continue;
                 };
                 // The directory descriptor confines reads even if a listed file is replaced.
@@ -4911,19 +4926,25 @@ impl ImageEngineBackend for NativeImages {
                         libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                     )
                 };
-                if fd >= 0
-                    && let Ok((key, info)) = self.lora_info(unsafe { File::from_raw_fd(fd) }) {
-                    if let Some(stale) = &mut stale {
-                        stale.remove(&key);
-                    }
-                    records.push(json!({
-                        "model": id, "name": name, "sha256": info.sha256,
-                        "bytes": info.bytes, "trigger_words": info.trigger_words,
-                    }));
+                if fd < 0 {
+                    complete = false;
+                    continue;
                 }
+                let Ok((key, info)) = self.lora_info(unsafe { File::from_raw_fd(fd) }) else {
+                    complete = false;
+                    continue;
+                };
+                if let Some(stale) = &mut stale {
+                    stale.remove(&key);
+                }
+                records.push(json!({
+                    "model": id, "name": name, "sha256": info.sha256,
+                    "bytes": info.bytes, "trigger_words": info.trigger_words,
+                }));
             }
         }
-        if let Some(stale) = stale.filter(|keys| !keys.is_empty()) {
+        // A partial scan cannot tell a removed file from one it failed to read.
+        if complete && let Some(stale) = stale.filter(|keys| !keys.is_empty()) {
             let mut cache = self.lora_cache.lock().unwrap();
             for key in stale {
                 cache.remove(&key);
@@ -4932,7 +4953,7 @@ impl ImageEngineBackend for NativeImages {
                 cache.shrink_to_fit();
             }
         }
-        records
+        LoraListing { data: records, complete }
     }
 
     fn prepare_on_device(&self, request: ImageJob) -> Result<PreparedImage> {
@@ -7221,7 +7242,7 @@ fn lora_catalog_reuses_large_cache_and_prunes_removed_adapters() {
     }
     let removed = root.join("adapter-0000.safetensors");
     let removed_key = lora_file_id(&File::open(&removed).unwrap()).unwrap();
-    assert_eq!(images.loras(None).len(), 1025);
+    assert_eq!(images.loras(None).data.len(), 1025);
     {
         let mut cache = images.lora_cache.lock().unwrap();
         assert_eq!(cache.len(), 1025);
@@ -7231,16 +7252,67 @@ fn lora_catalog_reuses_large_cache_and_prunes_removed_adapters() {
         }
     }
     let warm = images.loras(None);
-    assert_eq!(warm.len(), 1025);
-    assert!(warm.iter().all(|entry| entry["sha256"] == "cached"));
+    assert!(warm.complete);
+    assert_eq!(warm.data.len(), 1025);
+    assert!(warm.data.iter().all(|entry| entry["sha256"] == "cached"));
     fs::remove_file(removed).unwrap();
 
-    assert_eq!(images.loras(Some("moss-image")).len(), 1024);
+    assert_eq!(images.loras(Some("moss-image")).data.len(), 1024);
     assert!(images.lora_cache.lock().unwrap().contains_key(&removed_key));
-    assert_eq!(images.loras(None).len(), 1024);
+    assert_eq!(images.loras(None).data.len(), 1024);
     let cache = images.lora_cache.lock().unwrap();
     assert_eq!(cache.len(), 1024);
     assert!(!cache.contains_key(&removed_key));
+}
+
+#[cfg(test)]
+#[test]
+fn lora_catalog_reports_a_partial_scan_and_keeps_cached_adapters() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("adapters");
+    fs::create_dir(&root).unwrap();
+    let tokenizer = base.join("tokenizer.json");
+    Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default())
+        .save(&tokenizer, false)
+        .unwrap();
+    let images = NativeImages::load(
+        Some(ImageModelConfig {
+            id: "moss-image".into(),
+            transformer: base.clone(),
+            text_encoder: base.clone(),
+            vae: base.clone(),
+            tokenizer,
+            lora_dir: Some(root.clone()),
+            lane_wired_bytes: 1,
+            lane_peak_bytes: 2,
+        }),
+        Default::default(),
+    )
+    .unwrap();
+    let locked = root.join("locked.safetensors");
+    fs::write(root.join("open.safetensors"), [0u8; 8]).unwrap();
+    fs::write(&locked, [1u8; 8]).unwrap();
+    let full = images.loras(None);
+    assert!(full.complete);
+    assert_eq!(full.data.len(), 2);
+    let locked_key = lora_file_id(&File::open(&locked).unwrap()).unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(File::open(&locked).is_err(), "file modes must restrict this test user");
+    let partial = images.loras(None);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!partial.complete);
+    assert_eq!(partial.data.len(), 1);
+    assert_eq!(partial.data[0]["name"], "open.safetensors");
+    assert!(images.lora_cache.lock().unwrap().contains_key(&locked_key), "a partial scan keeps the cache");
+
+    fs::rename(&root, base.join("moved")).unwrap();
+    let missing = images.loras(None);
+    assert!(!missing.complete, "a directory that cannot be opened is not listed");
+    assert!(missing.data.is_empty());
+    assert_eq!(images.lora_cache.lock().unwrap().len(), 2);
 }
 
 #[cfg(test)]

@@ -200,6 +200,10 @@ impl VfWebApp {
         }
         self.discard_opening_page_runs();
         self.plugin_views.run_after_edit = None;
+        // Leaving the page drops a draft that waits for a new conversation. One for the origin stays.
+        if route.is_some() || self.global.pending_compose.as_ref().is_some_and(|pending| pending.target.is_none()) {
+            self.global.pending_compose = None;
+        }
         if self.global.route.is_none() {
             self.global.origin = self.active_rail_uid().map(str::to_owned);
             self.global.origin_team = self.team.as_ref().map(|team| team.snapshot.team);
@@ -423,15 +427,51 @@ impl VfWebApp {
         intents.push(ClientIntent::ClearSessionAddress);
     }
 
+    /// Images a page action names from this plugin's bound receipts. A hash that is malformed, that
+    /// no receipt of this page holds or that is not an image is dropped.
+    pub(super) fn view_attachments(&self, plugin: &str, entries: &Value) -> Vec<DraftAttachment> {
+        let Some(data) = self.state.plugin_view_data.get(plugin) else { return Vec::new() };
+        let entries = entries.as_array().map_or_else(|| std::slice::from_ref(entries), Vec::as_slice);
+        let mut out: Vec<DraftAttachment> = Vec::new();
+        for entry in entries {
+            if out.len() == MAX_VIEW_ATTACHMENTS { break; }
+            let Some(hash) = entry.as_str().or_else(|| entry["blob_hash"].as_str()) else { continue };
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || out.iter().any(|seen| ready_hash(seen) == Some(hash))
+            {
+                continue;
+            }
+            let Some(receipt) = find_plugin_attachment(data, hash) else { continue };
+            let mime = receipt["mime"].as_str().unwrap_or("image/png");
+            if !mime.starts_with("image/") || mime.chars().any(char::is_control) { continue; }
+            let side = |key: &str| receipt[key].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+            let label = plugin_attachment_label(receipt.get("meta"));
+            out.push(DraftAttachment {
+                id: format!("blob:{hash}"),
+                name: if label.is_empty() { "Image".into() } else { label },
+                mime: mime.to_owned(),
+                byte_len: receipt["byte_len"].as_u64().unwrap_or_default(),
+                state: AttachmentUploadState::Ready { recipe_hash: hash.to_owned() },
+                size: side("width").zip(side("height")).map(|(w, h)| [w, h]),
+                preview: None,
+            });
+        }
+        out
+    }
+
+    /// Writes page text and images into the composer. `attachments` is `Some` when the action names
+    /// images. Then the text joins the draft on its own line and never replaces it.
     pub(super) fn compose_from_view(
         &mut self,
         text: String,
+        attachments: Option<Vec<DraftAttachment>>,
         new_session: bool,
         intents: &mut Vec<ClientIntent>,
     ) {
         let global = self.global.route.is_some();
         if global && new_session && self.global_origin().is_some() {
             let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
+            self.global.pending_compose = Some(PendingCompose { target: None, text: String::new(), attachments });
             intents.push(ClientIntent::ComposeNewSession {
                 cwd,
                 text,
@@ -439,6 +479,16 @@ impl VfWebApp {
             });
             return;
         }
+        // While the page shows the conversation a run opened, the draft goes to the origin.
+        if global && let Some(origin) = self.global_origin().filter(|origin| self.active_rail_uid() != Some(*origin)) {
+            let team = self.sessions.row(origin).and_then(|row| row.team.as_ref()).map(|team| team.id)
+                .or(self.global.origin_team);
+            let target = Some((origin.to_owned(), team));
+            self.global.pending_compose = Some(PendingCompose { target, text, attachments });
+            self.return_from_global(intents);
+            return;
+        }
+        self.global.pending_compose = None;
         if global {
             self.discard_archived_origin(intents);
             self.navigate_global(None, intents);
@@ -446,26 +496,67 @@ impl VfWebApp {
             self.handle_hit_action("inspector:close", "", intents);
             self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
         }
-        let session = self
-            .state
-            .session
-            .as_ref()
-            .map(|s| s.uid.clone())
-            .unwrap_or_default();
-        let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
-        let draft = self.composer.draft_for(&session, &branch);
-        if !draft.text.is_empty() && draft.text != text {
-            self.undo_toast = Some(UndoToast {
-                text: "Draft replaced".into(),
-                action_label: "Undo".into(),
-                action: "global:undo_draft".into(),
-                payload: serde_json::json!([session, branch, draft.text, text]).to_string(),
-                until_ms: self.now_ms.saturating_add(6_000),
-                tone: ToastTone::Default,
-            });
+        self.land_compose(text, attachments, intents);
+    }
+
+    fn land_compose(&mut self, text: String, attachments: Option<Vec<DraftAttachment>>, intents: &mut Vec<ClientIntent>) {
+        let key = self.active_composer_draft_key().or_else(|| {
+            (self.team.is_none() && !self.state.is_read_only_member()).then(|| (
+                self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default(),
+                self.state.active_branch_id().unwrap_or("main").to_owned(),
+            ))
+        });
+        let Some((scope, branch)) = key else { return };
+        let draft = self.composer.draft_for(&scope, &branch);
+        if attachments.is_some() {
+            // Text that comes with images adds a line, so nothing the person typed is lost.
+            let held = draft.text.lines().any(|line| line.trim() == text.trim());
+            if !text.trim().is_empty() && !held {
+                let joined = if draft.text.is_empty() { text } else { format!("{}\n{text}", draft.text) };
+                self.composer.set_draft_text(&scope, &branch, joined);
+            }
+        } else {
+            if !draft.text.is_empty() && draft.text != text {
+                self.undo_toast = Some(UndoToast {
+                    text: "Draft replaced".into(),
+                    action_label: "Undo".into(),
+                    action: "global:undo_draft".into(),
+                    payload: serde_json::json!([scope, branch, draft.text, text]).to_string(),
+                    until_ms: self.now_ms.saturating_add(6_000),
+                    tone: ToastTone::Default,
+                });
+            }
+            self.composer.set_draft_text(&scope, &branch, text);
         }
-        self.composer.set_draft_text(&session, &branch, text);
+        for attachment in attachments.into_iter().flatten() {
+            if !draft.attachments.iter().any(|held| ready_hash(held).is_some() && ready_hash(held) == ready_hash(&attachment)) {
+                self.composer.add_attachment(&scope, &branch, attachment);
+            }
+        }
         intents.push(ClientIntent::FocusComposerAtEnd);
+    }
+
+    /// Lands a draft held for the conversation a page returned to, once it loads. Another address
+    /// drops it, except the lead conversation a team can load before the team itself.
+    pub(super) fn settle_pending_compose(&mut self) {
+        let Some((origin, team)) = self.global.pending_compose.as_ref().and_then(|p| p.target.clone()) else { return };
+        let session = self.state.session.as_ref().is_some_and(|session| session.uid == origin);
+        let arrived = match team {
+            Some(team) => self.team.as_ref().is_some_and(|t| t.snapshot.team == team),
+            None => self.team.is_none() && session,
+        };
+        if !arrived {
+            if !(team.is_some() && self.team.is_none() && session) {
+                self.global.pending_compose = None;
+            }
+            return;
+        }
+        let Some(compose) = self.global.pending_compose.take() else { return };
+        let mut intents = Vec::new();
+        self.land_compose(compose.text, compose.attachments, &mut intents);
+        self.composer.focused = true;
+        self.frame_intents.extend(intents);
+        self.needs_rerender = true;
     }
 
     pub fn settle_compose_new_session(
@@ -473,6 +564,8 @@ impl VfWebApp {
         text: String,
         submit: bool,
     ) -> Vec<ClientIntent> {
+        let attachments = self.global.pending_compose.take_if(|pending| pending.target.is_none())
+            .and_then(|pending| pending.attachments);
         let Some(session) = self
             .state
             .session
@@ -484,6 +577,9 @@ impl VfWebApp {
         let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
         self.set_global_route(None);
         self.composer.set_draft_text(&session, &branch, text);
+        for attachment in attachments.into_iter().flatten() {
+            self.composer.add_attachment(&session, &branch, attachment);
+        }
         self.composer.focused = true;
         self.needs_rerender = true;
         let mut intents = vec![ClientIntent::FocusComposerAtEnd];
@@ -492,6 +588,24 @@ impl VfWebApp {
             intents.extend(self.submit_composer(&session, &branch));
         }
         intents
+    }
+}
+
+/// A page sends at most this many images to the composer at once.
+const MAX_VIEW_ATTACHMENTS: usize = 4;
+
+/// Text and images a page action sends to the composer. `target` names the conversation and team
+/// it waits for, or none while a new conversation opens for it.
+pub(crate) struct PendingCompose {
+    pub(super) target: Option<(String, Option<i64>)>,
+    text: String,
+    attachments: Option<Vec<DraftAttachment>>,
+}
+
+fn ready_hash(attachment: &DraftAttachment) -> Option<&str> {
+    match &attachment.state {
+        AttachmentUploadState::Ready { recipe_hash } => Some(recipe_hash),
+        _ => None,
     }
 }
 
@@ -558,7 +672,7 @@ mod tests {
             }),
             &mut intents,
         );
-        app.compose_from_view("new prompt".into(), false, &mut intents);
+        app.compose_from_view("new prompt".into(), None, false, &mut intents);
         assert!(app.global.route.is_none());
         assert_eq!(app.composer.draft_for("", "main").text, "new prompt");
         assert!(matches!(
@@ -573,7 +687,7 @@ mod tests {
         app.handle_hit_action("toast:action", "", &mut intents);
         assert_eq!(app.composer.draft_for("", "main").text, "old draft");
 
-        app.compose_from_view("another prompt".into(), false, &mut intents);
+        app.compose_from_view("another prompt".into(), None, false, &mut intents);
         app.composer.set_draft_text("", "main", "new edit".into());
         app.handle_hit_action("toast:action", "", &mut intents);
         assert_eq!(app.composer.draft_for("", "main").text, "new edit");
@@ -601,7 +715,7 @@ mod tests {
         );
         app.state.session.as_mut().unwrap().archived = true;
         assert!(app.global_origin().is_none());
-        app.compose_from_view("Fresh prompt".into(), false, &mut intents);
+        app.compose_from_view("Fresh prompt".into(), None, false, &mut intents);
         assert!(app.state.session.is_none());
         assert_eq!(
             app.composer.draft_for("archived", "side").text,

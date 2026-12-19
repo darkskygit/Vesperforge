@@ -251,14 +251,8 @@ impl WasmClient {
     }
 
     fn fail_connection(&mut self, status: ConnectionStatus) {
-        if matches!(self.app.state.connection, ConnectionStatus::Connected) || self.app.plugin_offline_since_ms.is_none() {
-            self.app.plugin_offline_since_ms = Some(self.app.local_clock_ms);
-        }
-        self.app.snap_surface_motion();
-        self.app.fail_turn_detail_request();
-        if let Some(request) = &self.app.tree_nav.writing { self.app.discard_tree_request(request.generation); }
-        self.app.close_tree();
-        self.app.state.fence_stream(status);
+        let now_ms = self.app.local_clock_ms;
+        self.app.fail_connection(status, now_ms);
     }
 
     pub fn push_toast(&mut self, message: &str) {

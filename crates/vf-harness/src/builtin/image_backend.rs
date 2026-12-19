@@ -90,12 +90,19 @@ async fn bytes(mut response: Response, max: usize) -> Result<Vec<u8>, BackendErr
     Ok(data)
 }
 
-async fn catalog_data(response: Response) -> Result<Vec<Value>, BackendError> {
-    #[derive(serde::Deserialize)]
-    struct Catalog { data: Vec<Value> }
-    let catalog: Catalog = serde_json::from_slice(&bytes(response, 2 * 1024 * 1024).await?)
-        .map_err(|_| BackendError::Failed("invalid image catalog response".into()))?;
-    Ok(catalog.data)
+#[derive(serde::Deserialize)]
+struct Catalog {
+    data: Vec<Value>,
+    /// A service that predates the field lists every adapter it has.
+    #[serde(default = "listed_in_full")]
+    complete: bool,
+}
+
+fn listed_in_full() -> bool { true }
+
+async fn catalog(response: Response) -> Result<Catalog, BackendError> {
+    serde_json::from_slice(&bytes(response, 2 * 1024 * 1024).await?)
+        .map_err(|_| BackendError::Failed("invalid image catalog response".into()))
 }
 
 impl ImageBackend for LocalImageBackend<'_> {
@@ -118,16 +125,18 @@ impl ImageBackend for LocalImageBackend<'_> {
     fn models(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
         Box::pin(async move {
             let response = self.send(Method::GET, "/v1/models", None, None).await?;
-            let mut data = catalog_data(response).await?;
+            let mut data = catalog(response).await?.data;
             data.retain(|model| matches!(model["kind"].as_str(), Some("image" | "upscale")));
             Ok(Value::Array(data))
         })
     }
 
+    /// Returns `{"data", "complete"}`. `complete` is false when the service could not read every adapter.
     fn loras<'a>(&'a self, model: Option<&'a str>) -> BoxFuture<'a, Result<Value, BackendError>> {
         Box::pin(async move {
             let response = self.send_query(Method::GET, "/vf/v1/loras", None, None, model).await?;
-            Ok(Value::Array(catalog_data(response).await?))
+            let Catalog { data, complete } = catalog(response).await?;
+            Ok(serde_json::json!({"data": data, "complete": complete}))
         })
     }
 
@@ -182,9 +191,30 @@ mod tests {
         assert_eq!(models.as_array().unwrap().len(), 2);
         assert_eq!(models[0]["image_capabilities"]["steps"], 21);
         assert_eq!(models[1]["id"], "upscale");
-        assert_eq!(backend.loras(Some("fixture/a&b")).await.unwrap()[0]["model"], "fixture/a&b");
+        let loras = backend.loras(Some("fixture/a&b")).await.unwrap();
+        assert_eq!((&loras["data"][0]["model"], &loras["complete"]), (&json!("fixture/a&b"), &json!(true)));
         assert_eq!(backend.plan(&json!({"prompt":"fixture"})).await.unwrap()["observed"]["prompt"], "fixture");
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn adapter_listing_keeps_the_service_completeness() {
+        for (body, complete) in [
+            (json!({"data":[{"name":"a.safetensors"}],"complete":false}), false),
+            (json!({"data":[{"name":"a.safetensors"}],"complete":true}), true),
+            (json!({"data":[{"name":"a.safetensors"}]}), true),
+        ] {
+            let reply = body.clone();
+            let app = Router::new().route("/vf/v1/loras", get(move || async move { Json(reply) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let root = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let key = Secret::new("".into());
+            let loras = LocalImageBackend::new(&root, &key).unwrap().loras(None).await.unwrap();
+            assert_eq!(loras, json!({"data": body["data"], "complete": complete}), "{body}");
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
     }
 }

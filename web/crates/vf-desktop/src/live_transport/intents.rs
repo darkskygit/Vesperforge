@@ -14,7 +14,7 @@ use vf_web::state::{
 };
 
 use super::fetch::{
-    active_branch_id, active_session_uid, branch_path, command_accepted, command_failure,
+    AfterLoad, active_branch_id, active_session_uid, branch_path, command_accepted, command_failure,
     extract_cmd_addr, extract_error_message, parse_action_response, push_danger_toast,
     session_path, to_json_bytes, url_encode, wall_now_ms,
 };
@@ -113,7 +113,7 @@ impl LiveTransport {
                     && active_branch_id(app) == bid
                     && (stale || (reload && acc))
                 {
-                    this.load_branch_snapshot(app, &sid, &bid, None, false);
+                    this.load_branch_snapshot(app, &sid, &bid, AfterLoad::Nothing);
                 }
                 true
             }),
@@ -199,16 +199,8 @@ impl LiveTransport {
         );
     }
 
-    pub(super) fn open_new_session(
-        &mut self,
-        g: u64,
-        cwd: String,
-        worktree: bool,
-        compose: Option<(String, bool)>,
-        team_lp: bool,
-        plugin_op: Option<String>,
-    ) {
-        let is_compose = compose.is_some();
+    pub(super) fn open_new_session(&mut self, g: u64, cwd: String, worktree: bool, after: AfterLoad) {
+        let is_compose = matches!(after, AfterLoad::Compose(..));
         if is_compose {
             if self.composing_new_session {
                 return;
@@ -254,36 +246,14 @@ impl LiveTransport {
                     .and_then(|v| v.get("branch"))
                     .and_then(Value::as_str)
                     .unwrap_or("main");
-                if let Some(op) = plugin_op {
-                    if let Some(sid) = opened {
-                        this.load_branch_snapshot(app, sid, branch, None, false);
-                        this.dispatch_and_execute(
-                            app,
-                            UiEvent::PluginRunOpened {
-                                op,
-                                session_uid: Some(sid.to_owned()),
-                                message: None,
-                            },
-                        );
-                    } else {
-                        this.dispatch_and_execute(
-                            app,
-                            UiEvent::PluginRunOpened {
-                                op,
-                                session_uid: None,
-                                message: Some(extract_error_message(&res.text, res.status)),
-                            },
-                        );
-                    }
-                } else if let Some(sid) = opened {
-                    this.load_branch_snapshot(app, sid, branch, compose, team_lp);
-                } else {
-                    this.dispatch_and_execute(
+                let message = extract_error_message(&res.text, res.status);
+                match (opened, after) {
+                    (Some(sid), after) => this.load_branch_snapshot(app, sid, branch, after),
+                    (None, AfterLoad::PluginRun(op)) => this.dispatch_and_execute(
                         app,
-                        UiEvent::SessionCreateFailed {
-                            message: extract_error_message(&res.text, res.status),
-                        },
-                    );
+                        UiEvent::PluginRunOpened { op, session_uid: None, message: Some(message) },
+                    ),
+                    (None, _) => this.dispatch_and_execute(app, UiEvent::SessionCreateFailed { message }),
                 }
                 true
             }),
@@ -426,7 +396,7 @@ impl LiveTransport {
                                 .and_then(|v| v.get("branch"))
                                 .and_then(Value::as_str)
                         {
-                            this.load_branch_snapshot(app, &session_uid, b, None, false);
+                            this.load_branch_snapshot(app, &session_uid, b, AfterLoad::Nothing);
                         } else {
                             app.handle_action_response(parse_action_response(
                                 &res.text,
@@ -552,7 +522,7 @@ impl LiveTransport {
                 branch_id,
             } => {
                 self.flush_drafts(app, true);
-                self.load_branch_snapshot(app, &session_uid, &branch_id, None, false);
+                self.load_branch_snapshot(app, &session_uid, &branch_id, AfterLoad::Nothing);
             }
             ClientIntent::OpenTeam { team_id } => {
                 self.flush_drafts(app, true);
@@ -574,7 +544,7 @@ impl LiveTransport {
                         self.load_team_snapshot(app, team, false)
                     }
                     Some(ConnectionTarget::Branch { session, branch }) => {
-                        self.load_branch_snapshot(app, &session, &branch, None, false)
+                        self.load_branch_snapshot(app, &session, &branch, AfterLoad::Nothing)
                     }
                     None => self.boot(app, None),
                 }
@@ -582,19 +552,23 @@ impl LiveTransport {
             ClientIntent::LoadSessions => self.fetch_session_list(g, false),
             ClientIntent::LoadArchivedSessions => self.fetch_session_list(g, true),
             ClientIntent::NewSession { cwd } => {
-                self.open_new_session(g, cwd, false, None, false, None)
+                self.open_new_session(g, cwd, false, AfterLoad::Nothing)
             }
             ClientIntent::NewWorktreeSession { cwd } => {
-                self.open_new_session(g, cwd, true, None, false, None)
+                self.open_new_session(g, cwd, true, AfterLoad::Nothing)
             }
             ClientIntent::NewTeamLaunchpad { cwd } => {
-                self.open_new_session(g, cwd, false, None, true, None)
+                self.open_new_session(g, cwd, false, AfterLoad::TeamLaunchpad)
             }
             ClientIntent::ComposeNewSession { cwd, text, submit } => {
-                self.open_new_session(g, cwd, false, Some((text, submit)), false, None)
+                self.open_new_session(g, cwd, false, AfterLoad::Compose(text, submit))
             }
-            ClientIntent::OpenPluginRunSession { op, cwd } => {
-                self.open_new_session(g, cwd, false, None, false, Some(op))
+            // A reused conversation loads without a create request.
+            ClientIntent::OpenPluginRunSession { op, session_uid: Some(sid), .. } => {
+                self.load_branch_snapshot(app, &sid, "main", AfterLoad::PluginRun(op))
+            }
+            ClientIntent::OpenPluginRunSession { op, cwd, session_uid: None } => {
+                self.open_new_session(g, cwd, false, AfterLoad::PluginRun(op))
             }
             ClientIntent::UpdateSession {
                 session_uid,
@@ -668,7 +642,7 @@ impl LiveTransport {
                         },
                     );
                     let b = active_branch_id(app);
-                    this.load_branch_snapshot(app, &session_uid, &b, None, false);
+                    this.load_branch_snapshot(app, &session_uid, &b, AfterLoad::Nothing);
                     true
                 }),
             ),

@@ -198,7 +198,8 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;
                     let model: Option<&str> = decode(&params["model"])?;
                     let (models, loras) = tokio::try_join!(backend.models(), backend.loras(model)).map_err(rpc)?;
-                    Ok(json!({"models": models, "loras": loras}))
+                    let (loras, complete) = adapter_listing(loras);
+                    Ok(json!({"models": models, "loras": loras, "loras_complete": complete}))
                 }
                 "vf.image.plan" => {
                     let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;
@@ -462,4 +463,34 @@ impl SessionKernel {
 
 fn backend_task_requires_run() -> Value {
     json!({"code":"backend_task_requires_run","message":"long-running backend tasks must run through a session turn"})
+}
+
+/// Splits an image adapter listing into its adapters and whether it holds every one. A bare array
+/// is a full listing.
+fn adapter_listing(listing: Value) -> (Value, bool) {
+    match listing {
+        Value::Object(mut fields) => {
+            let complete = fields.get("complete").and_then(Value::as_bool).unwrap_or(true);
+            (fields.remove("data").unwrap_or_else(|| json!([])), complete)
+        }
+        listing => (listing, true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_listing_keeps_the_array_and_reads_completeness() {
+        let rows = json!([{"name": "a.safetensors"}]);
+        for (listing, complete) in [
+            (json!({"data": rows, "complete": false}), false),
+            (json!({"data": rows, "complete": true}), true),
+            (json!({"data": rows}), true),
+            (rows.clone(), true),
+        ] {
+            assert_eq!(adapter_listing(listing.clone()), (rows.clone(), complete), "{listing}");
+        }
+    }
 }

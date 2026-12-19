@@ -17,6 +17,16 @@ use super::{
     TransportEventInner, WorkerJob, WorkerTask,
 };
 
+/// What a branch load does once its snapshot arrives.
+pub(super) enum AfterLoad {
+    Nothing,
+    /// Seeds the new conversation's draft and sends it when asked.
+    Compose(String, bool),
+    TeamLaunchpad,
+    /// Settles the page run that waits for this conversation.
+    PluginRun(String),
+}
+
 impl LiveTransport {
     pub(super) fn auth_headers(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
         let mut h: Vec<(String, String)> = extra
@@ -277,14 +287,7 @@ impl LiveTransport {
         self.address_generation
     }
 
-    pub(super) fn load_branch_snapshot(
-        &mut self,
-        app: &mut VfWebApp,
-        sid: &str,
-        bid: &str,
-        after_compose: Option<(String, bool)>,
-        team_lp: bool,
-    ) {
+    pub(super) fn load_branch_snapshot(&mut self, app: &mut VfWebApp, sid: &str, bid: &str, after: AfterLoad) {
         if sid.is_empty() {
             return;
         }
@@ -306,38 +309,51 @@ impl LiveTransport {
             false,
             Box::new(move |this, app, res| {
                 this.address_loading = false;
-                if !res.ok {
-                    this.show_connection_error(
-                        app,
-                        g,
-                        res.status,
-                        extract_error_message(&res.text, res.status),
-                    );
-                    return true;
-                }
-                let Ok(snap) = serde_json::from_str::<PathSnapshot>(&res.text) else {
-                    this.show_connection_error(app, g, 0, "Invalid path snapshot".to_owned());
-                    return true;
+                let snap = match serde_json::from_str::<PathSnapshot>(&res.text) {
+                    _ if !res.ok => Err((res.status, extract_error_message(&res.text, res.status))),
+                    Err(_) => Err((0, "Invalid path snapshot".to_owned())),
+                    Ok(snap) if snap.addr.session != sid || snap.addr.branch != bid => {
+                        Err((0, "Snapshot address mismatch".to_owned()))
+                    }
+                    Ok(snap) => Ok(snap),
                 };
-                if snap.addr.session != sid || snap.addr.branch != bid {
-                    this.show_connection_error(app, g, 0, "Snapshot address mismatch".to_owned());
-                    return true;
-                }
-                let after = snap.last_seq;
+                let snap = match snap {
+                    Ok(snap) => snap,
+                    Err((status, message)) => {
+                        this.show_connection_error(app, g, status, message);
+                        if let AfterLoad::PluginRun(op) = after {
+                            this.dispatch_and_execute(app, UiEvent::PluginRunOpened {
+                                op,
+                                session_uid: None,
+                                message: Some("The session could not be loaded.".to_owned()),
+                            });
+                        }
+                        return true;
+                    }
+                };
+                let after_seq = snap.last_seq;
                 app.load_path_snapshot(snap);
-                if let Some((text, submit)) = after_compose {
-                    let f = app.settle_compose_new_session(text, submit);
-                    this.execute_intents(app, f);
-                }
-                if team_lp {
-                    let _ = app.activate_team_launchpad(&sid);
+                match after {
+                    AfterLoad::Nothing => {}
+                    AfterLoad::Compose(text, submit) => {
+                        let f = app.settle_compose_new_session(text, submit);
+                        this.execute_intents(app, f);
+                    }
+                    AfterLoad::TeamLaunchpad => {
+                        let _ = app.activate_team_launchpad(&sid);
+                    }
+                    AfterLoad::PluginRun(op) => this.dispatch_and_execute(app, UiEvent::PluginRunOpened {
+                        op,
+                        session_uid: Some(sid.clone()),
+                        message: None,
+                    }),
                 }
                 this.flush_drafts(app, false);
                 this.spawn_sse_slot(
                     StreamSlot::MainBranch,
                     g,
-                    format!("{}/events?after={after}", branch_path(&sid, &bid)),
-                    after,
+                    format!("{}/events?after={after_seq}", branch_path(&sid, &bid)),
+                    after_seq,
                     sid.clone(),
                 );
                 this.fetch_session_diff_and_worktree(g, &sid, true);
@@ -656,16 +672,7 @@ impl LiveTransport {
     }
 
     pub(super) fn fail_connection(&mut self, app: &mut VfWebApp, status: ConnectionStatus) {
-        if matches!(app.state.connection, ConnectionStatus::Connected)
-            || app.plugin_offline_since_ms.is_none()
-        {
-            app.plugin_offline_since_ms = Some(wall_now_ms());
-        }
-        app.snap_surface_motion();
-        app.fail_turn_detail_request();
-        app.discard_pending_tree_write();
-        app.close_tree();
-        app.state.fence_stream(status);
+        app.fail_connection(status, wall_now_ms());
     }
 
     pub(super) fn require_sign_in(&mut self, app: &mut VfWebApp, g: u64) {

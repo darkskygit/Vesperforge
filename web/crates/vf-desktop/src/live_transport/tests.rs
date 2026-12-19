@@ -645,6 +645,39 @@ fn open_team_keeps_team_state_after_lead_snapshot_loads() {
 }
 
 #[test]
+fn a_reused_plugin_run_chat_loads_its_branch_without_creating_a_session() {
+    let (base_url, harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut client = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    client.execute_intents(
+        &mut app,
+        vec![ClientIntent::OpenPluginRunSession {
+            cwd: ".".into(),
+            op: "run-1".into(),
+            session_uid: Some("sess-2".into()),
+        }],
+    );
+    pump_until(&rx, &mut client, &mut app, |a, t| {
+        !t.is_address_loading() && a.state.session.as_ref().is_some_and(|s| s.uid == "sess-2")
+    });
+    let paths: Vec<String> = harness
+        .lock()
+        .map(|h| h.request_auth_headers.iter().map(|(path, _)| path.clone()).collect())
+        .unwrap_or_default();
+    assert!(paths.iter().any(|path| path == "/v1/sessions/sess-2/branches/main"), "{paths:?}");
+    assert!(!paths.iter().any(|path| path == "/v1/sessions"), "{paths:?}");
+    client.shutdown();
+}
+
+#[test]
 fn sse_reconnects_with_last_event_id_after_eof() {
     let (base_url, harness) = spawn_loopback_harness(true);
     let (tx, rx) = mpsc::channel();

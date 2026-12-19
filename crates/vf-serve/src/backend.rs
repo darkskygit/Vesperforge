@@ -425,9 +425,16 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
         crate::native::image_capabilities(family, digest, None)
     }
 
-    fn loras(&self, _model: Option<&str>) -> Vec<Value> {
-        Vec::new()
+    fn loras(&self, _model: Option<&str>) -> LoraListing {
+        LoraListing { data: Vec::new(), complete: true }
     }
+}
+
+/// Adapter files an image backend found. `complete` is false when part of a directory could not be read.
+#[derive(Debug)]
+pub struct LoraListing {
+    pub data: Vec<Value>,
+    pub complete: bool,
 }
 
 pub(crate) fn replay_reasoning_tokens(replay: &[ReplaySeg]) -> u64 {

@@ -70,6 +70,8 @@ pub(crate) struct GlobalStage {
     pub origin_team: Option<i64>,
     /// The conversation this page opened to run a tool when its origin could not run it.
     pub run_session: Option<String>,
+    /// A draft a page action sent that waits for its conversation to load.
+    pub pending_compose: Option<crate::app::PendingCompose>,
     pub catalog_loaded: bool,
     pub parent_view: Option<String>,
     pub scroll: f32,
