@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use vf_web::draft_store::{Stored, Writes};
@@ -66,6 +67,46 @@ impl DesktopUiState {
             }
         }
         changed
+    }
+}
+
+#[derive(Debug)]
+struct UiStateInner {
+    path: Option<PathBuf>,
+    state: DesktopUiState,
+}
+
+/// Process-shared desktop UI state guarded by a mutex so multiple windows merge drafts and
+/// preferences without overwriting each other's writes to `ui-state.json`.
+#[derive(Clone, Debug)]
+pub struct SharedUiState(Arc<Mutex<UiStateInner>>);
+
+impl SharedUiState {
+    pub fn from_path(path: Option<PathBuf>) -> Self {
+        let state = path.as_deref().map(load_ui_state).unwrap_or_default();
+        Self(Arc::new(Mutex::new(UiStateInner { path, state })))
+    }
+
+    pub fn snapshot(&self) -> DesktopUiState {
+        self.0
+            .lock()
+            .map(|guard| guard.state.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn mutate_and_save(&self, f: impl FnOnce(&mut DesktopUiState) -> bool) {
+        if let Ok(mut guard) = self.0.lock()
+            && f(&mut guard.state)
+            && let Some(path) = guard.path.clone()
+        {
+            let _ = save_ui_state(&path, &guard.state);
+        }
+    }
+
+    pub fn mutate_in_memory(&self, f: impl FnOnce(&mut DesktopUiState)) {
+        if let Ok(mut guard) = self.0.lock() {
+            f(&mut guard.state);
+        }
     }
 }
 

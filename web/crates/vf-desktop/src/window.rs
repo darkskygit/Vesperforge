@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,10 +15,11 @@ use serde_json::json;
 use vf_gpui::input::{CursorKind, HitRegion, hit_test};
 use vf_gpui::scene::DrawCommand;
 use vf_gpui::theme::ThemeMode;
-use vf_web::app::{RenderedAppFrame, UiEvent, VfWebApp};
+use vf_harness_proto::session::SessionStatus;
+use vf_web::app::{AwayMark, RenderedAppFrame, UiEvent, VfWebApp};
 use vf_web::state::{ClientIntent, InputModality, ToastMessage, ToastTone};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -25,26 +27,53 @@ use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 use crate::clipboard::{self, ClipboardContent};
 use crate::core_text::CoreTextMeasurer;
-use crate::endpoint::{DEFAULT_TOKEN_ENV, EndpointConfig, resolve_or_spawn_endpoint};
+use crate::endpoint::{
+    DEFAULT_TOKEN_ENV, EndpointConfig, ResolvedEndpoint, resolve_or_spawn_endpoint,
+};
 use crate::file_drop::{self, DropAction};
 use crate::headless::HeadlessSurface;
 use crate::image_io;
 use crate::ime::{AnchorOverlay, ImeHostOp, KeyMods, TextInputHost};
 use crate::keychain;
 use crate::live_transport::{
-    HostEffect, LiveTransport, MAX_BLOB_BYTES, PendingUploadFile, TransportEvent,
+    BootTarget, HostEffect, LiveTransport, MAX_BLOB_BYTES, PendingUploadFile, TransportEvent,
 };
 use crate::macos_menu::{self, DesktopAction, EditAction, MenuHandle, ShortcutDedup};
+use crate::metal_ctx::MetalContext;
 use crate::notifications;
 use crate::renderer::MetalRenderer;
-use crate::storage::ui_state_path_for_data_dir;
+use crate::storage::{SharedUiState, ui_state_path_for_data_dir};
 use crate::transport::{IntentSink, NoopIntentSink};
+
+const CASCADE_STEP_LOGICAL: f64 = 24.0;
+const CASCADE_WRAP_MARGIN_LOGICAL: f64 = 48.0;
+pub const AWAY_NOTIFY_DEDUP_WINDOW: Duration = Duration::from_secs(2);
 
 /// Custom user events that wake the winit runloop without polling timers.
 #[derive(Debug)]
 enum DesktopEvent {
-    Transport(TransportEvent),
+    Transport(WindowId, TransportEvent),
     MenuAction(DesktopAction),
+}
+
+/// Process-wide effects bubbled up from a single `WindowSession` to `DesktopApp`.
+enum CrossWindowEffect {
+    BearerTokenUpdated {
+        token: String,
+    },
+    BearerTokenCleared {
+        base_url: String,
+    },
+    NotifyAwayChanged {
+        enabled: bool,
+    },
+    NotifyAway {
+        active_session_uid: Option<String>,
+        title: String,
+    },
+    ThemeChanged {
+        preference: String,
+    },
 }
 
 enum ActiveTransport {
@@ -60,9 +89,9 @@ impl ActiveTransport {
         }
     }
 
-    fn boot_if_live(&mut self, app: &mut VfWebApp) {
+    fn boot_if_live(&mut self, app: &mut VfWebApp, target: Option<BootTarget>) {
         if let Self::Live(live) = self {
-            live.boot(app, None);
+            live.boot_with_target(app, None, target);
         }
     }
 
@@ -91,13 +120,6 @@ impl ActiveTransport {
         }
     }
 
-    fn ui_state(&self) -> Option<&crate::storage::DesktopUiState> {
-        match self {
-            Self::Offline(_) => None,
-            Self::Live(live) => Some(live.ui_state()),
-        }
-    }
-
     fn base_url(&self) -> Option<&str> {
         match self {
             Self::Offline(_) => None,
@@ -121,6 +143,18 @@ impl ActiveTransport {
     fn set_bearer_token(&mut self, app: &mut VfWebApp, token: Option<String>) {
         if let Self::Live(live) = self {
             live.set_bearer_token(app, token);
+        }
+    }
+
+    fn clear_bearer_token_and_require_sign_in(&mut self, app: &mut VfWebApp) {
+        if let Self::Live(live) = self {
+            live.clear_bearer_token_and_require_sign_in(app);
+        }
+    }
+
+    fn sync_notify_when_away(&mut self, enabled: bool) {
+        if let Self::Live(live) = self {
+            live.sync_notify_when_away(enabled);
         }
     }
 
@@ -168,6 +202,255 @@ impl ActiveTransport {
             Self::Live(live) => live.has_loaded_image(hash, full),
         }
     }
+}
+
+/// Action taken when a window receives a close request or clean `Cmd+W`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosePolicy {
+    DestroyWindow,
+    HideToDock,
+}
+
+/// Destroys a secondary window when other windows remain open, or hides the last window to the
+/// Dock so SSE streams, Dock badges, and notifications remain active.
+pub fn classify_window_close(window_count: usize) -> ClosePolicy {
+    if window_count > 1 {
+        ClosePolicy::DestroyWindow
+    } else {
+        ClosePolicy::HideToDock
+    }
+}
+
+/// Most-recently-used window order for menu routing and focus fallback.
+#[derive(Clone, Debug)]
+pub struct WindowOrder<Id> {
+    order: Vec<Id>,
+}
+
+impl<Id> Default for WindowOrder<Id> {
+    fn default() -> Self {
+        Self { order: Vec::new() }
+    }
+}
+
+impl<Id: Copy + PartialEq> WindowOrder<Id> {
+    /// Moves `id` to the most-recently-used position, inserting it when absent.
+    pub fn touch(&mut self, id: Id) {
+        self.order.retain(|existing| *existing != id);
+        self.order.push(id);
+    }
+
+    /// Removes `id` from the order and returns whether it was present.
+    pub fn remove(&mut self, id: Id) -> bool {
+        let before = self.order.len();
+        self.order.retain(|existing| *existing != id);
+        self.order.len() != before
+    }
+
+    /// Returns the most-recently-used window identifier.
+    pub fn active(&self) -> Option<Id> {
+        self.order.last().copied()
+    }
+
+    /// Iterates window identifiers from most-recently-used to least-recently-used.
+    pub fn iter_mru(&self) -> impl Iterator<Item = Id> + '_ {
+        self.order.iter().rev().copied()
+    }
+
+    /// Returns the number of tracked windows.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Returns whether no windows are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// Snapshot of one window's pending attention state used for deduplicated Dock badge aggregation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowBadgeEntry {
+    pub active_session_uid: Option<String>,
+    pub pending_local: usize,
+    pub asks_you_session_uids: Vec<String>,
+    pub away_mark: Option<AwayMark>,
+    pub window_focused: bool,
+}
+
+impl WindowBadgeEntry {
+    fn from_app(app: &VfWebApp, window_focused: bool) -> Self {
+        let approvals = app.state.pending_approvals().len();
+        let questions = app.state.pending_questions.len();
+        let team_questions = app
+            .team
+            .as_ref()
+            .map_or(0, |t| usize::from(t.latest_question().is_some()));
+        let pending_local = approvals
+            .saturating_add(questions)
+            .saturating_add(team_questions);
+
+        let active_session_uid = if let Some(team) = &app.team {
+            Some(team.snapshot.lead.clone())
+        } else {
+            app.state.session.as_ref().map(|s| s.uid.clone())
+        };
+
+        let asks_you_session_uids = app
+            .sessions
+            .rows
+            .iter()
+            .filter(|row| !row.archived && row.status == SessionStatus::AsksYou)
+            .map(|row| row.uid.clone())
+            .collect();
+
+        Self {
+            active_session_uid,
+            pending_local,
+            asks_you_session_uids,
+            away_mark: app.away_mark(),
+            window_focused,
+        }
+    }
+}
+
+/// Aggregates Dock tile badge counts across all windows while deduplicating shared `session_uid`s.
+pub fn aggregate_multi_window_dock_badge(entries: &[WindowBadgeEntry]) -> Option<String> {
+    let mut per_session_pending: HashMap<&str, usize> = HashMap::new();
+    let mut unnamed_pending = 0usize;
+    let mut has_away_done = false;
+
+    for entry in entries {
+        if let Some(uid) = entry
+            .active_session_uid
+            .as_deref()
+            .filter(|uid| !uid.is_empty())
+        {
+            if entry.pending_local > 0 {
+                let slot = per_session_pending.entry(uid).or_insert(0);
+                *slot = (*slot).max(entry.pending_local);
+            }
+        } else if entry.pending_local > 0 {
+            unnamed_pending = unnamed_pending.max(entry.pending_local);
+        }
+
+        for uid in &entry.asks_you_session_uids {
+            if !uid.is_empty() {
+                let slot = per_session_pending.entry(uid.as_str()).or_insert(0);
+                *slot = (*slot).max(1);
+            }
+        }
+
+        if entry.away_mark == Some(AwayMark::Done) && !entry.window_focused {
+            has_away_done = true;
+        }
+    }
+
+    let total = per_session_pending
+        .values()
+        .copied()
+        .fold(unnamed_pending, usize::saturating_add);
+    if total > 0 {
+        return Some(total.to_string());
+    }
+    if has_away_done {
+        return Some("•".to_owned());
+    }
+    None
+}
+
+/// Picks the earliest wake deadline across visible windows, ignoring hidden windows so the runloop
+/// stays suspended in `ControlFlow::Wait` whenever no visible window needs a timer.
+pub fn next_multi_window_deadline(
+    windows: impl IntoIterator<Item = (bool, Option<Instant>)>,
+) -> Option<Instant> {
+    windows
+        .into_iter()
+        .filter_map(|(visible, deadline)| visible.then_some(deadline).flatten())
+        .min()
+}
+
+/// Decides whether an away notification should be posted, suppressing it when disabled, when any
+/// visible focused window is viewing the same session, or when an identical notification was
+/// posted within `AWAY_NOTIFY_DEDUP_WINDOW`.
+pub fn should_post_away_notification<'a>(
+    notify_when_away: bool,
+    active_session_uid: Option<&str>,
+    title: &str,
+    focused_session_uids: impl IntoIterator<Item = &'a str>,
+    last_posted: Option<(Option<&str>, &str, Instant)>,
+    now: Instant,
+) -> bool {
+    if !notify_when_away {
+        return false;
+    }
+    if let Some(uid) = active_session_uid.filter(|u| !u.is_empty())
+        && focused_session_uids.into_iter().any(|f| f == uid)
+    {
+        return false;
+    }
+    if let Some((prev_uid, prev_title, prev_at)) = last_posted
+        && prev_uid == active_session_uid
+        && prev_title == title
+        && now.saturating_duration_since(prev_at) < AWAY_NOTIFY_DEDUP_WINDOW
+    {
+        return false;
+    }
+    true
+}
+
+/// Computes the cascaded physical origin for a new window, wrapping back to the monitor origin
+/// plus 48 logical points when stepping by 24 logical points would exceed the monitor right or
+/// bottom edge.
+pub fn cascade_window_position(
+    active_origin: (i32, i32),
+    new_size: (u32, u32),
+    monitor_bounds: Option<((i32, i32), (u32, u32))>,
+    dpr: f64,
+) -> (i32, i32) {
+    let scale = dpr.max(1.0);
+    let step = (CASCADE_STEP_LOGICAL * scale).round() as i32;
+    let mut x = active_origin.0.saturating_add(step);
+    let mut y = active_origin.1.saturating_add(step);
+    if let Some(((mon_x, mon_y), (mon_w, mon_h))) = monitor_bounds {
+        let wrap_margin = (CASCADE_WRAP_MARGIN_LOGICAL * scale).round() as i32;
+        let max_x = mon_x.saturating_add(mon_w as i32);
+        let max_y = mon_y.saturating_add(mon_h as i32);
+        if x.saturating_add(new_size.0 as i32) > max_x {
+            x = mon_x.saturating_add(wrap_margin);
+        }
+        if y.saturating_add(new_size.1 as i32) > max_y {
+            y = mon_y.saturating_add(wrap_margin);
+        }
+    }
+    (x, y)
+}
+
+/// Formats the native macOS window title from the active session or team state.
+pub fn format_window_title(app: &VfWebApp) -> String {
+    if let Some(team) = &app.team {
+        let name = team
+            .snapshot
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Agent Team");
+        return format!("{name} - Vesperforge");
+    }
+    if let Some(session) = &app.state.session {
+        let title = session.title.trim();
+        if !title.is_empty() {
+            return format!("{title} - Vesperforge");
+        }
+        if let Some(row) = app.sessions.row(&session.uid) {
+            let row_title = row.title.trim();
+            if !row_title.is_empty() {
+                return format!("{row_title} - Vesperforge");
+            }
+        }
+    }
+    "Vesperforge".to_owned()
 }
 
 /// Next runloop scheduling action derived from `RenderedAppFrame.next_timer_ms`.
@@ -394,12 +677,10 @@ impl ClickTracker {
     }
 }
 
-struct DesktopApp {
-    cfg: WindowConfig,
-    proxy: EventLoopProxy<DesktopEvent>,
-    window: Option<Arc<Window>>,
-    layer: Option<Retained<CAMetalLayer>>,
-    _menu_handle: Option<MenuHandle>,
+/// Per-window independent workbench state sharing `MetalContext` and endpoint configuration.
+struct WindowSession {
+    window: Arc<Window>,
+    layer: Retained<CAMetalLayer>,
     renderer: MetalRenderer,
     measurer: Rc<CoreTextMeasurer>,
     app: VfWebApp,
@@ -410,8 +691,7 @@ struct DesktopApp {
     window_focused: bool,
     app_hidden: bool,
     notify_when_away: bool,
-    last_dock_badge: Option<String>,
-    shortcut_dedup: ShortcutDedup,
+    last_title: String,
     start_instant: Instant,
     base_now_ms: u64,
     base_wall_ms: Option<u64>,
@@ -427,114 +707,17 @@ struct DesktopApp {
     pending_dropped_files: Vec<PathBuf>,
     dirty: bool,
     next_deadline: Option<Instant>,
-    fatal_error: Option<String>,
+    pending_cross_effects: Vec<CrossWindowEffect>,
 }
 
-impl DesktopApp {
-    fn new(mut cfg: WindowConfig, proxy: EventLoopProxy<DesktopEvent>) -> Result<Self, String> {
-        let renderer = MetalRenderer::new()?;
-        let measurer = Rc::new(CoreTextMeasurer::new());
-        let transport = if cfg.demo.is_some() {
-            ActiveTransport::Offline(NoopIntentSink)
-        } else {
-            let endpoint_cfg = EndpointConfig {
-                connect: cfg.connect.clone(),
-                data_dir: cfg.data_dir.clone(),
-                token_env: cfg.token_env.clone(),
-            };
-            let resolved = resolve_or_spawn_endpoint(&endpoint_cfg)?;
-            let transport_proxy = proxy.clone();
-            let notify = Arc::new(move |ev: TransportEvent| {
-                let _ = transport_proxy.send_event(DesktopEvent::Transport(ev));
-            });
-            ActiveTransport::Live(LiveTransport::new(
-                resolved.base_url,
-                resolved.bearer_token,
-                ui_state_path_for_data_dir(cfg.data_dir.as_deref()),
-                notify,
-            ))
-        };
-        let mut saved_font_scale = 1.0f32;
-        let mut saved_notify_away = false;
-        if let Some(saved) = transport.ui_state() {
-            if !cfg.theme_explicit
-                && let Some(pref) = saved.theme_preference.as_deref()
-            {
-                cfg.theme = match pref {
-                    "light" => ThemeSelection::Light,
-                    "dark" => ThemeSelection::Dark,
-                    _ => ThemeSelection::System,
-                };
-            }
-            if !cfg.size_explicit
-                && let Some((w, h)) = saved.window_size
-                && w > 0
-                && h > 0
-            {
-                cfg.width = w;
-                cfg.height = h;
-            }
-            if let Some(scale) = saved.font_scale {
-                saved_font_scale = scale;
-            }
-            saved_notify_away = saved.notify_when_away;
-        }
-        let dark = matches!(cfg.theme, ThemeSelection::Dark);
-        let mode = if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        let mut app = VfWebApp::new(mode, false);
-        let font_scale = app.set_font_scale(saved_font_scale);
-        let measurer_dyn: Rc<dyn vf_gpui::text::TextMeasurer> = measurer.clone();
-        app.measurer.set_backend(measurer_dyn);
-        app.set_input_modality(InputModality {
-            coarse_pointer: false,
-            can_hover: true,
-        });
-        let native_input = cfg.demo.is_none();
-        app.set_native_text_input(native_input);
-        Ok(Self {
-            cfg,
-            proxy,
-            window: None,
-            layer: None,
-            _menu_handle: None,
-            renderer,
-            measurer,
-            app,
-            transport,
-            dark,
-            font_scale,
-            window_visible: true,
-            window_focused: true,
-            app_hidden: false,
-            notify_when_away: saved_notify_away,
-            last_dock_badge: None,
-            shortcut_dedup: ShortcutDedup::default(),
-            start_instant: Instant::now(),
-            base_now_ms: 1000,
-            base_wall_ms: None,
-            has_presented: false,
-            cursor: (0.0, 0.0),
-            last_cursor_kind: CursorKind::Default,
-            last_scene_cursor: CursorKind::Default,
-            last_hit_regions: Vec::new(),
-            modifiers: ModifiersState::empty(),
-            clicks: ClickTracker::new(),
-            native_input,
-            input_host: TextInputHost::new(),
-            pending_dropped_files: Vec::new(),
-            dirty: true,
-            next_deadline: None,
-            fatal_error: None,
-        })
-    }
-
+impl WindowSession {
     fn now_ms(&self) -> u64 {
         self.base_now_ms
             .saturating_add(self.start_instant.elapsed().as_millis() as u64)
+    }
+
+    fn take_cross_effects(&mut self) -> Vec<CrossWindowEffect> {
+        std::mem::take(&mut self.pending_cross_effects)
     }
 
     fn execute_intents(&mut self, intents: Vec<ClientIntent>) {
@@ -651,23 +834,30 @@ impl DesktopApp {
                             if let Err(err) = keychain::save_bearer_token(&base_url, &token) {
                                 self.push_toast(&err, ToastTone::Default);
                             }
-                            self.transport.set_bearer_token(&mut self.app, Some(token));
+                            self.pending_cross_effects
+                                .push(CrossWindowEffect::BearerTokenUpdated { token });
                             self.dirty = true;
                         }
                     }
                     HostEffect::ClearBearerToken { base_url } => {
-                        keychain::delete_bearer_token(&base_url);
+                        self.pending_cross_effects
+                            .push(CrossWindowEffect::BearerTokenCleared { base_url });
                     }
                     HostEffect::SetNotifyAway { enabled } => {
                         self.notify_when_away = enabled;
-                        if enabled {
-                            let _ = notifications::request_authorization();
-                        }
+                        self.pending_cross_effects
+                            .push(CrossWindowEffect::NotifyAwayChanged { enabled });
                     }
                     HostEffect::NotifyAway { title } => {
-                        if self.notify_when_away && !self.window_focused {
-                            let _ = notifications::post_away_notification(&title);
-                        }
+                        self.pending_cross_effects
+                            .push(CrossWindowEffect::NotifyAway {
+                                active_session_uid: self.badge_entry().active_session_uid,
+                                title,
+                            });
+                    }
+                    HostEffect::SetTheme { preference } => {
+                        self.pending_cross_effects
+                            .push(CrossWindowEffect::ThemeChanged { preference });
                     }
                 }
             }
@@ -880,18 +1070,16 @@ impl DesktopApp {
 
     fn apply_ime_ops(&mut self) {
         let ops = self.input_host.take_ime_ops();
-        let Some(w) = &self.window else {
-            return;
-        };
         for op in ops {
             match op {
-                ImeHostOp::SetImeAllowed(on) => w.set_ime_allowed(on),
+                ImeHostOp::SetImeAllowed(on) => self.window.set_ime_allowed(on),
                 ImeHostOp::ResetIme => {
-                    w.set_ime_allowed(false);
-                    w.set_ime_allowed(true);
+                    self.window.set_ime_allowed(false);
+                    self.window.set_ime_allowed(true);
                 }
                 ImeHostOp::SetImeCursorArea { x, y, w: cw, h } => {
-                    w.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(cw, h));
+                    self.window
+                        .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(cw, h));
                 }
             }
         }
@@ -952,18 +1140,31 @@ impl DesktopApp {
         );
     }
 
+    fn sync_window_title(&mut self) {
+        let title = format_window_title(&self.app);
+        if title != self.last_title {
+            self.window.set_title(&title);
+            self.last_title = title;
+        }
+    }
+
+    fn badge_entry(&self) -> WindowBadgeEntry {
+        WindowBadgeEntry::from_app(&self.app, self.window_focused)
+    }
+
     fn init_demo_if_requested(
         &mut self,
+        demo: Option<&str>,
         logical_w: f32,
         logical_h: f32,
         dpr: f32,
     ) -> Result<(), String> {
         #[cfg(feature = "visual-fixture")]
-        if let Some(scene) = self.cfg.demo.clone() {
+        if let Some(scene) = demo {
             let team = scene == "team"
                 || scene.starts_with("team-")
                 || matches!(
-                    scene.as_str(),
+                    scene,
                     "at-team-members"
                         | "drawer-narrow-team"
                         | "drawer-narrow-peek"
@@ -976,7 +1177,7 @@ impl DesktopApp {
             };
             self.app.set_now_ms(1000);
             self.app.set_local_clock_ms(wall_origin + 1000);
-            self.app.load_demo_state(&scene);
+            self.app.load_demo_state(scene);
             self.app.set_native_text_input(false);
             let mut frame = self.app.render_frame(logical_w, logical_h, dpr);
             for step in 1..=3u64 {
@@ -993,33 +1194,28 @@ impl DesktopApp {
         }
         #[cfg(not(feature = "visual-fixture"))]
         {
-            let _ = (logical_w, logical_h, dpr);
+            let _ = (demo, logical_w, logical_h, dpr);
         }
         Ok(())
     }
 
     fn configure_layer_size(&self, size: PhysicalSize<u32>, dpr: f64) {
-        if let Some(layer) = &self.layer {
-            layer.setDrawableSize(CGSize::new(
-                f64::from(size.width.max(1)),
-                f64::from(size.height.max(1)),
-            ));
-            layer.setContentsScale(dpr.max(1.0));
-        }
+        self.layer.setDrawableSize(CGSize::new(
+            f64::from(size.width.max(1)),
+            f64::from(size.height.max(1)),
+        ));
+        self.layer.setContentsScale(dpr.max(1.0));
     }
 
-    fn render_now(&mut self, sync_transaction: bool) {
+    fn render_now(&mut self, sync_transaction: bool) -> Result<(), String> {
         if !self.window_visible {
-            return;
+            return Ok(());
         }
-        let (Some(window), Some(layer)) = (self.window.clone(), self.layer.clone()) else {
-            return;
-        };
-        let size = window.inner_size();
+        let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
-            return;
+            return Ok(());
         }
-        let dpr = window.scale_factor().max(1.0) as f32;
+        let dpr = self.window.scale_factor().max(1.0) as f32;
         let logical_w = (size.width as f32 / dpr).max(1.0);
         let logical_h = (size.height as f32 / dpr).max(1.0);
         self.sync_clocks();
@@ -1050,7 +1246,7 @@ impl DesktopApp {
         self.request_missing_scene_images(&frame, dpr);
         self.last_hit_regions = frame.scene.hit_regions.clone();
         self.last_scene_cursor = frame.scene.cursor;
-        self.sync_dock_badge();
+        self.sync_window_title();
         let blink_ms = self
             .native_input
             .then(|| self.input_host.caret_blink_delay_ms(now))
@@ -1071,7 +1267,7 @@ impl DesktopApp {
             && frame.overlay_unchanged
             && !anchor_dirty
         {
-            return;
+            return Ok(());
         }
         let anchors = if self.native_input {
             self.input_host.build_overlay(&*self.measurer, self.dark)
@@ -1082,9 +1278,10 @@ impl DesktopApp {
         if sync_transaction {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            layer.setPresentsWithTransaction(true);
+            self.layer.setPresentsWithTransaction(true);
         }
-        let drawable = layer.nextDrawable();
+        let drawable = self.layer.nextDrawable();
+        let mut render_res = Ok(());
         if let Some(drawable) = drawable {
             match self.renderer.render_app_frame_to_drawable(
                 &frame,
@@ -1095,13 +1292,14 @@ impl DesktopApp {
                 sync_transaction,
             ) {
                 Ok(()) => self.has_presented = true,
-                Err(err) => self.fatal_error = Some(err),
+                Err(err) => render_res = Err(err),
             }
         }
         if sync_transaction {
             CATransaction::commit();
-            layer.setPresentsWithTransaction(false);
+            self.layer.setPresentsWithTransaction(false);
         }
+        render_res
     }
 
     fn apply_theme(&mut self, theme: Theme) {
@@ -1125,17 +1323,7 @@ impl DesktopApp {
             .unwrap_or(self.last_scene_cursor);
         if kind != self.last_cursor_kind {
             self.last_cursor_kind = kind;
-            if let Some(window) = &self.window {
-                window.set_cursor(cursor_icon(kind));
-            }
-        }
-    }
-
-    fn sync_dock_badge(&mut self) {
-        let badge = notifications::dock_badge_for_app(&self.app, self.window_focused);
-        if badge != self.last_dock_badge {
-            notifications::set_dock_badge(badge.as_deref());
-            self.last_dock_badge = badge;
+            self.window.set_cursor(cursor_icon(kind));
         }
     }
 
@@ -1166,22 +1354,17 @@ impl DesktopApp {
         self.transport.flush_drafts(&mut self.app, true);
         self.renderer.invalidate_content_cache();
         self.has_presented = false;
-        if let Some(window) = &self.window {
-            window.set_visible(false);
-        }
-        self.sync_dock_badge();
+        self.window.set_visible(false);
     }
 
     fn show_window(&mut self, unminimize: bool) {
         self.window_visible = true;
         self.window_focused = true;
-        if let Some(window) = &self.window {
-            if unminimize {
-                window.set_minimized(false);
-            }
-            window.set_visible(true);
-            window.focus_window();
+        if unminimize {
+            self.window.set_minimized(false);
         }
+        self.window.set_visible(true);
+        self.window.focus_window();
         self.sync_app_visibility();
         if self.native_input {
             let evs = self.input_host.set_window_focused(true, self.now_ms());
@@ -1189,7 +1372,6 @@ impl DesktopApp {
             self.apply_ime_ops();
         }
         self.has_presented = false;
-        self.sync_dock_badge();
         self.dirty = true;
     }
 
@@ -1205,22 +1387,573 @@ impl DesktopApp {
         self.dirty = true;
     }
 
+    fn resolve_cmd_click_target(&mut self, x: f32, y: f32) -> Option<BootTarget> {
+        let hit = hit_test(&self.last_hit_regions, x, y)?;
+        if hit.action != "sessions:open" || hit.payload.is_empty() {
+            return None;
+        }
+        let target = if let Some(team_id) = self
+            .app
+            .sessions
+            .row(&hit.payload)
+            .and_then(|row| row.team.as_ref())
+            .map(|t| t.id)
+        {
+            BootTarget::Team { team_id }
+        } else {
+            let branch = self
+                .app
+                .sessions
+                .branch_of
+                .get(&hit.payload)
+                .cloned()
+                .unwrap_or_else(|| "main".to_owned());
+            BootTarget::Branch {
+                session: hit.payload.clone(),
+                branch,
+            }
+        };
+        if self.app.command_palette_open {
+            self.app.command_palette_open = false;
+            self.app.palette_query.clear();
+            self.dirty = true;
+        }
+        Some(target)
+    }
+}
+
+struct DesktopApp {
+    cfg: WindowConfig,
+    resolved_endpoint: Option<ResolvedEndpoint>,
+    current_bearer_token: Option<String>,
+    ui_state: SharedUiState,
+    proxy: EventLoopProxy<DesktopEvent>,
+    _menu_handle: Option<MenuHandle>,
+    metal_ctx: Rc<MetalContext>,
+    saved_font_scale: f32,
+    notify_when_away: bool,
+    last_away_notification: Option<(Option<String>, String, Instant)>,
+    last_dock_badge: Option<String>,
+    shortcut_dedup: ShortcutDedup,
+    windows: HashMap<WindowId, WindowSession>,
+    window_order: WindowOrder<WindowId>,
+    fatal_error: Option<String>,
+}
+
+impl DesktopApp {
+    fn new(mut cfg: WindowConfig, proxy: EventLoopProxy<DesktopEvent>) -> Result<Self, String> {
+        let metal_ctx = Rc::new(MetalContext::new()?);
+        let mut resolved_endpoint = None;
+        let mut current_bearer_token = None;
+        let mut saved_font_scale = 1.0f32;
+        let mut saved_notify_away = false;
+        let ui_state = if cfg.demo.is_none() {
+            SharedUiState::from_path(ui_state_path_for_data_dir(cfg.data_dir.as_deref()))
+        } else {
+            SharedUiState::from_path(None)
+        };
+
+        if cfg.demo.is_none() {
+            let endpoint_cfg = EndpointConfig {
+                connect: cfg.connect.clone(),
+                data_dir: cfg.data_dir.clone(),
+                token_env: cfg.token_env.clone(),
+            };
+            let resolved = resolve_or_spawn_endpoint(&endpoint_cfg)?;
+            current_bearer_token = resolved.bearer_token.clone();
+            resolved_endpoint = Some(resolved);
+
+            let saved = ui_state.snapshot();
+            if !cfg.theme_explicit
+                && let Some(pref) = saved.theme_preference.as_deref()
+            {
+                cfg.theme = match pref {
+                    "light" => ThemeSelection::Light,
+                    "dark" => ThemeSelection::Dark,
+                    _ => ThemeSelection::System,
+                };
+            }
+            if !cfg.size_explicit
+                && let Some((w, h)) = saved.window_size
+                && w > 0
+                && h > 0
+            {
+                cfg.width = w;
+                cfg.height = h;
+            }
+            if let Some(scale) = saved.font_scale {
+                saved_font_scale = scale;
+            }
+            saved_notify_away = saved.notify_when_away;
+        }
+
+        Ok(Self {
+            cfg,
+            resolved_endpoint,
+            current_bearer_token,
+            ui_state,
+            proxy,
+            _menu_handle: None,
+            metal_ctx,
+            saved_font_scale,
+            notify_when_away: saved_notify_away,
+            last_away_notification: None,
+            last_dock_badge: None,
+            shortcut_dedup: ShortcutDedup::default(),
+            windows: HashMap::new(),
+            window_order: WindowOrder::default(),
+            fatal_error: None,
+        })
+    }
+
+    fn active_window_id(&self) -> Option<WindowId> {
+        self.window_order
+            .iter_mru()
+            .find(|id| self.windows.contains_key(id))
+    }
+
+    fn any_visible_window(&self) -> bool {
+        self.windows.values().any(|w| w.window_visible)
+    }
+
+    fn next_visible_window_id(&self) -> Option<WindowId> {
+        self.window_order
+            .iter_mru()
+            .find(|id| self.windows.get(id).is_some_and(|win| win.window_visible))
+    }
+
+    fn sync_dock_badge(&mut self) {
+        let entries: Vec<WindowBadgeEntry> = self
+            .windows
+            .values()
+            .map(WindowSession::badge_entry)
+            .collect();
+        let badge = aggregate_multi_window_dock_badge(&entries);
+        if badge != self.last_dock_badge {
+            notifications::set_dock_badge(badge.as_deref());
+            self.last_dock_badge = badge;
+        }
+    }
+
+    fn apply_cross_window_effects(&mut self, source_id: WindowId, effects: Vec<CrossWindowEffect>) {
+        for eff in effects {
+            match eff {
+                CrossWindowEffect::BearerTokenUpdated { token } => {
+                    self.current_bearer_token = Some(token.clone());
+                    for win in self.windows.values_mut() {
+                        win.transport
+                            .set_bearer_token(&mut win.app, Some(token.clone()));
+                        win.dirty = true;
+                    }
+                }
+                CrossWindowEffect::BearerTokenCleared { base_url } => {
+                    keychain::delete_bearer_token(&base_url);
+                    self.current_bearer_token = None;
+                    for (&id, win) in &mut self.windows {
+                        if id != source_id {
+                            win.transport
+                                .clear_bearer_token_and_require_sign_in(&mut win.app);
+                            win.dirty = true;
+                        }
+                    }
+                }
+                CrossWindowEffect::NotifyAwayChanged { enabled } => {
+                    self.notify_when_away = enabled;
+                    if enabled {
+                        let _ = notifications::request_authorization();
+                    }
+                    for (&id, win) in &mut self.windows {
+                        if id != source_id {
+                            win.notify_when_away = enabled;
+                            win.transport.sync_notify_when_away(enabled);
+                            let _ = win.app.dispatch_ui_event(UiEvent::NotifyAway { enabled });
+                            win.dirty = true;
+                        }
+                    }
+                }
+                CrossWindowEffect::NotifyAway {
+                    active_session_uid,
+                    title,
+                } => {
+                    let focused_uids: Vec<String> = self
+                        .windows
+                        .values()
+                        .filter(|w| w.window_visible && w.window_focused)
+                        .filter_map(|w| w.badge_entry().active_session_uid)
+                        .collect();
+                    let now = Instant::now();
+                    let last = self
+                        .last_away_notification
+                        .as_ref()
+                        .map(|(uid, t, at)| (uid.as_deref(), t.as_str(), *at));
+                    if should_post_away_notification(
+                        self.notify_when_away,
+                        active_session_uid.as_deref(),
+                        &title,
+                        focused_uids.iter().map(String::as_str),
+                        last,
+                        now,
+                    ) {
+                        self.last_away_notification =
+                            Some((active_session_uid, title.clone(), now));
+                        let _ = notifications::post_away_notification(&title);
+                    }
+                }
+                CrossWindowEffect::ThemeChanged { preference } => {
+                    self.cfg.theme = match preference.as_str() {
+                        "light" => ThemeSelection::Light,
+                        "dark" => ThemeSelection::Dark,
+                        _ => ThemeSelection::System,
+                    };
+                    let target_winit_theme = match self.cfg.theme {
+                        ThemeSelection::Light => Some(Theme::Light),
+                        ThemeSelection::Dark => Some(Theme::Dark),
+                        ThemeSelection::System => None,
+                    };
+                    for win in self.windows.values_mut() {
+                        win.window.set_theme(target_winit_theme);
+                        let dark = match self.cfg.theme {
+                            ThemeSelection::Dark => true,
+                            ThemeSelection::Light => false,
+                            ThemeSelection::System => {
+                                matches!(win.window.theme(), Some(Theme::Dark))
+                            }
+                        };
+                        win.dark = dark;
+                        win.app.set_theme_mode(if dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        });
+                        win.renderer.invalidate_content_cache();
+                        win.has_presented = false;
+                        win.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_window_cross_effects(&mut self, window_id: WindowId) {
+        let effects = self
+            .windows
+            .get_mut(&window_id)
+            .map(WindowSession::take_cross_effects)
+            .unwrap_or_default();
+        if !effects.is_empty() {
+            self.apply_cross_window_effects(window_id, effects);
+        }
+    }
+
+    fn spawn_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        target: Option<BootTarget>,
+    ) -> Option<WindowId> {
+        let mut attrs = Window::default_attributes()
+            .with_title("Vesperforge")
+            .with_inner_size(LogicalSize::new(
+                f64::from(self.cfg.width),
+                f64::from(self.cfg.height),
+            ));
+        attrs = match self.cfg.theme {
+            ThemeSelection::Light => attrs.with_theme(Some(Theme::Light)),
+            ThemeSelection::Dark => attrs.with_theme(Some(Theme::Dark)),
+            ThemeSelection::System => attrs,
+        };
+        if let Some(active) = self.active_window_id().and_then(|id| self.windows.get(&id))
+            && let Ok(pos) = active.window.outer_position()
+        {
+            let active_dpr = active.window.scale_factor().max(1.0);
+            let new_phys = (
+                (f64::from(self.cfg.width) * active_dpr).round().max(1.0) as u32,
+                (f64::from(self.cfg.height) * active_dpr).round().max(1.0) as u32,
+            );
+            let monitor_bounds = active.window.current_monitor().map(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                ((mp.x, mp.y), (ms.width, ms.height))
+            });
+            let (nx, ny) =
+                cascade_window_position((pos.x, pos.y), new_phys, monitor_bounds, active_dpr);
+            attrs = attrs.with_position(PhysicalPosition::new(nx, ny));
+        }
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                if self.windows.is_empty() {
+                    self.fatal_error = Some(format!("window creation failed: {err}"));
+                    event_loop.exit();
+                }
+                return None;
+            }
+        };
+        let window_id = window.id();
+
+        let renderer = match MetalRenderer::with_context(Rc::clone(&self.metal_ctx)) {
+            Ok(r) => r,
+            Err(err) => {
+                if self.windows.is_empty() {
+                    self.fatal_error = Some(err);
+                    event_loop.exit();
+                }
+                return None;
+            }
+        };
+
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&renderer.ctx.device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        if let Some(cs) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) {
+            layer.setColorspace(Some(&cs));
+        }
+        layer.setDisplaySyncEnabled(true);
+        layer.setMaximumDrawableCount(3);
+        let phys = window.inner_size();
+        let dpr = window.scale_factor().max(1.0);
+        layer.setDrawableSize(CGSize::new(
+            f64::from(phys.width.max(1)),
+            f64::from(phys.height.max(1)),
+        ));
+        layer.setContentsScale(dpr);
+
+        if let Ok(wh) = window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = wh.as_raw()
+        {
+            let ns_view: *mut AnyObject = handle.ns_view.as_ptr().cast();
+            unsafe {
+                let _: () = objc2::msg_send![ns_view, setWantsLayer: true];
+                let _: () = objc2::msg_send![ns_view, setLayer: &*layer];
+            }
+        }
+
+        let measurer = Rc::new(CoreTextMeasurer::new());
+        let dark = match self.cfg.theme {
+            ThemeSelection::Dark => true,
+            ThemeSelection::Light => false,
+            ThemeSelection::System => matches!(window.theme(), Some(Theme::Dark)),
+        };
+        let mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let mut app = VfWebApp::new(mode, false);
+        let font_scale = app.set_font_scale(self.saved_font_scale);
+        let measurer_dyn: Rc<dyn vf_gpui::text::TextMeasurer> = measurer.clone();
+        app.measurer.set_backend(measurer_dyn);
+        app.set_input_modality(InputModality {
+            coarse_pointer: false,
+            can_hover: true,
+        });
+        let native_input = self.cfg.demo.is_none();
+        app.set_native_text_input(native_input);
+
+        let transport = if let Some(resolved) = &self.resolved_endpoint {
+            let transport_proxy = self.proxy.clone();
+            let notify = Arc::new(move |ev: TransportEvent| {
+                let _ = transport_proxy.send_event(DesktopEvent::Transport(window_id, ev));
+            });
+            ActiveTransport::Live(LiveTransport::with_shared_ui_state(
+                resolved.base_url.clone(),
+                self.current_bearer_token.clone(),
+                self.ui_state.clone(),
+                notify,
+            ))
+        } else {
+            ActiveTransport::Offline(NoopIntentSink)
+        };
+
+        let mut session = WindowSession {
+            window,
+            layer,
+            renderer,
+            measurer,
+            app,
+            transport,
+            dark,
+            font_scale,
+            window_visible: true,
+            window_focused: true,
+            app_hidden: false,
+            notify_when_away: self.notify_when_away,
+            last_title: "Vesperforge".to_owned(),
+            start_instant: Instant::now(),
+            base_now_ms: 1000,
+            base_wall_ms: None,
+            has_presented: false,
+            cursor: (0.0, 0.0),
+            last_cursor_kind: CursorKind::Default,
+            last_scene_cursor: CursorKind::Default,
+            last_hit_regions: Vec::new(),
+            modifiers: ModifiersState::empty(),
+            clicks: ClickTracker::new(),
+            native_input,
+            input_host: TextInputHost::new(),
+            pending_dropped_files: Vec::new(),
+            dirty: true,
+            next_deadline: None,
+            pending_cross_effects: Vec::new(),
+        };
+
+        let logical_w = (phys.width as f64 / dpr).max(1.0) as f32;
+        let logical_h = (phys.height as f64 / dpr).max(1.0) as f32;
+        if let Err(err) = session.init_demo_if_requested(
+            self.cfg.demo.as_deref(),
+            logical_w,
+            logical_h,
+            dpr as f32,
+        ) {
+            if self.windows.is_empty() {
+                self.fatal_error = Some(err);
+                event_loop.exit();
+            }
+            return None;
+        }
+
+        if self._menu_handle.is_none() {
+            let menu_proxy = self.proxy.clone();
+            self._menu_handle = Some(macos_menu::install_main_menu(Arc::new(move |action| {
+                let _ = menu_proxy.send_event(DesktopEvent::MenuAction(action));
+            })));
+            if self.notify_when_away {
+                let _ = notifications::request_authorization();
+            }
+        }
+
+        for existing in self.windows.values_mut() {
+            if existing.window_focused {
+                existing.window_focused = false;
+                existing.sync_app_visibility();
+                if existing.native_input {
+                    let evs = existing
+                        .input_host
+                        .set_window_focused(false, existing.now_ms());
+                    existing.dispatch_ui_events(evs);
+                    existing.apply_ime_ops();
+                }
+                existing.dirty = true;
+            }
+        }
+
+        session.transport.boot_if_live(&mut session.app, target);
+        session.window.focus_window();
+        self.windows.insert(window_id, session);
+        self.window_order.touch(window_id);
+        self.sync_dock_badge();
+        Some(window_id)
+    }
+
+    fn close_or_hide_window(&mut self, window_id: WindowId) {
+        match classify_window_close(self.windows.len()) {
+            ClosePolicy::DestroyWindow => {
+                if let Some(mut win) = self.windows.remove(&window_id) {
+                    win.transport.flush_and_shutdown(&mut win.app);
+                }
+                self.window_order.remove(window_id);
+                if let Some(next_id) = self.next_visible_window_id()
+                    && let Some(next) = self.windows.get(&next_id)
+                {
+                    next.window.focus_window();
+                }
+                self.sync_dock_badge();
+            }
+            ClosePolicy::HideToDock => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    win.hide_window();
+                }
+                self.drain_window_cross_effects(window_id);
+                self.sync_dock_badge();
+            }
+        }
+    }
+
     fn execute_desktop_action(
         &mut self,
         event_loop: &ActiveEventLoop,
+        target_window: Option<WindowId>,
         action: DesktopAction,
         is_repeat: bool,
     ) {
-        if action != DesktopAction::Quit && self.input_host.is_composing() {
+        let composing_target = target_window.or_else(|| self.active_window_id());
+        if !matches!(
+            action,
+            DesktopAction::Quit | DesktopAction::ShowWindow | DesktopAction::AppDidBecomeActive
+        ) && composing_target
+            .and_then(|id| self.windows.get(&id))
+            .is_some_and(|w| w.input_host.is_composing())
+        {
             return;
         }
+
         let now_inst = Instant::now();
         if self.shortcut_dedup.should_skip(action, now_inst, is_repeat) {
             return;
         }
         self.shortcut_dedup.record(action, now_inst);
 
-        if !self.window_visible
+        if action == DesktopAction::Quit {
+            for win in self.windows.values_mut() {
+                win.transport.flush_and_shutdown(&mut win.app);
+            }
+            notifications::set_dock_badge(None);
+            self.last_dock_badge = None;
+            event_loop.exit();
+            return;
+        }
+
+        if action == DesktopAction::NewWindow {
+            let _ = self.spawn_window(event_loop, None);
+            return;
+        }
+
+        let Some(window_id) = target_window.or_else(|| self.active_window_id()) else {
+            if matches!(
+                action,
+                DesktopAction::ShowWindow | DesktopAction::AppDidBecomeActive
+            ) {
+                let _ = self.spawn_window(event_loop, None);
+            }
+            return;
+        };
+
+        if action == DesktopAction::ShowWindow {
+            let show_id = self
+                .window_order
+                .iter_mru()
+                .find(|id| {
+                    self.windows.get(id).is_some_and(|w| {
+                        !w.window_visible || w.window.is_minimized().unwrap_or(false)
+                    })
+                })
+                .unwrap_or(window_id);
+            if let Some(win) = self.windows.get_mut(&show_id) {
+                win.show_window(true);
+            }
+            self.window_order.touch(show_id);
+            self.drain_window_cross_effects(show_id);
+            self.sync_dock_badge();
+            return;
+        }
+
+        if action == DesktopAction::AppDidBecomeActive {
+            if !self.any_visible_window() {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    win.show_window(false);
+                }
+                self.window_order.touch(window_id);
+                self.drain_window_cross_effects(window_id);
+                self.sync_dock_badge();
+            }
+            return;
+        }
+
+        let Some(win) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+
+        if !win.window_visible
             && matches!(
                 action,
                 DesktopAction::NewSession
@@ -1231,66 +1964,51 @@ impl DesktopApp {
                     | DesktopAction::FocusComposer
             )
         {
-            self.show_window(true);
+            win.show_window(true);
         }
 
-        let (sid, bid) = self.active_session_branch();
+        let (sid, bid) = win.active_session_branch();
         let in_tree_search =
-            self.native_input && self.input_host.active_ephemeral_purpose() == Some("tree-search");
+            win.native_input && win.input_host.active_ephemeral_purpose() == Some("tree-search");
         let out = macos_menu::route_desktop_action(
-            &mut self.app,
+            &mut win.app,
             action,
             in_tree_search,
-            self.font_scale,
+            win.font_scale,
             &sid,
             &bid,
         );
-        if out.quit_app {
-            self.transport.flush_and_shutdown(&mut self.app);
-            notifications::set_dock_badge(None);
-            self.last_dock_badge = None;
-            event_loop.exit();
-            return;
-        }
         if out.close_window {
-            self.hide_window();
-            return;
-        }
-        if out.show_window {
-            self.show_window(true);
-            return;
-        }
-        if out.app_did_become_active {
-            if !self.window_visible {
-                self.show_window(false);
-            }
+            self.close_or_hide_window(window_id);
             return;
         }
         if !out.intents.is_empty() {
-            self.execute_intents(out.intents);
+            win.execute_intents(out.intents);
         }
         if !out.ui_events.is_empty() {
-            self.dispatch_ui_events(out.ui_events);
+            win.dispatch_ui_events(out.ui_events);
         }
         if out.focus_composer {
-            if self.native_input {
-                let evs = self.input_host.focus_composer(false, self.now_ms());
-                self.dispatch_ui_events(evs);
-                self.apply_ime_ops();
+            if win.native_input {
+                let evs = win.input_host.focus_composer(false, win.now_ms());
+                win.dispatch_ui_events(evs);
+                win.apply_ime_ops();
             } else {
-                self.execute_intents(vec![ClientIntent::FocusComposer]);
+                win.execute_intents(vec![ClientIntent::FocusComposer]);
             }
         }
+        let mut updated_scale = None;
         if let Some(applied) = out.font_scale_changed {
-            self.apply_font_scale(applied);
+            win.apply_font_scale(applied);
+            updated_scale = Some(applied);
         }
         if let Some(edit) = out.edit_action
-            && !self.input_host.is_composing()
+            && !win.input_host.is_composing()
         {
-            let now = self.now_ms();
+            let now = win.now_ms();
             match edit {
                 EditAction::Undo => {
-                    let (handled, intents) = self.app.route_key_down_with_repeat(
+                    let (handled, intents) = win.app.route_key_down_with_repeat(
                         true,
                         false,
                         false,
@@ -1301,52 +2019,63 @@ impl DesktopApp {
                         &bid,
                     );
                     if handled {
-                        self.execute_intents(intents);
-                    } else if self.native_input && self.input_host.has_active_input() {
-                        let evs = self.input_host.undo_active(now);
-                        self.dispatch_ui_events(evs);
-                        self.apply_ime_ops();
+                        win.execute_intents(intents);
+                    } else if win.native_input && win.input_host.has_active_input() {
+                        let evs = win.input_host.undo_active(now);
+                        win.dispatch_ui_events(evs);
+                        win.apply_ime_ops();
                     }
                 }
                 EditAction::Redo => {
-                    if self.native_input && self.input_host.has_active_input() {
-                        let evs = self.input_host.redo_active(now);
-                        self.dispatch_ui_events(evs);
-                        self.apply_ime_ops();
+                    if win.native_input && win.input_host.has_active_input() {
+                        let evs = win.input_host.redo_active(now);
+                        win.dispatch_ui_events(evs);
+                        win.apply_ime_ops();
                     }
                 }
                 EditAction::Cut => {
-                    if self.native_input
-                        && let Some((selected, evs)) = self.input_host.cut_active_selection(now)
+                    if win.native_input
+                        && let Some((selected, evs)) = win.input_host.cut_active_selection(now)
                     {
                         let _ = clipboard::write_clipboard_text(&selected);
-                        self.dispatch_ui_events(evs);
-                        self.apply_ime_ops();
+                        win.dispatch_ui_events(evs);
+                        win.apply_ime_ops();
                     }
                 }
                 EditAction::Copy => {
-                    if self.native_input
-                        && let Some(selected) = self.input_host.copy_active_selection()
+                    if win.native_input
+                        && let Some(selected) = win.input_host.copy_active_selection()
                     {
                         let _ = clipboard::write_clipboard_text(&selected);
                     } else {
-                        let canvas_sel = self.app.selected_text();
+                        let canvas_sel = win.app.selected_text();
                         if !canvas_sel.is_empty() {
                             let _ = clipboard::write_clipboard_text(&canvas_sel);
                         }
                     }
                 }
                 EditAction::Paste => {
-                    self.handle_paste();
+                    win.handle_paste();
                 }
                 EditAction::SelectAll => {
-                    if self.native_input && self.input_host.has_active_input() {
-                        self.input_host.select_all_active(now);
+                    if win.native_input && win.input_host.has_active_input() {
+                        win.input_host.select_all_active(now);
                     }
                 }
             }
         }
-        self.dirty = true;
+        win.dirty = true;
+        if let Some(scale) = updated_scale {
+            self.saved_font_scale = scale;
+            for (&id, other) in &mut self.windows {
+                if id != window_id {
+                    let applied = other.app.set_font_scale(scale);
+                    other.apply_font_scale(applied);
+                }
+            }
+        }
+        self.drain_window_cross_effects(window_id);
+        self.sync_dock_badge();
     }
 }
 
@@ -1392,442 +2121,468 @@ fn map_key_name(key: &Key) -> Option<String> {
 impl ApplicationHandler<DesktopEvent> for DesktopApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopEvent) {
         match event {
-            DesktopEvent::Transport(ev) => {
-                if self.transport.handle_event(&mut self.app, ev) {
-                    self.dirty = true;
+            DesktopEvent::Transport(window_id, ev) => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    if win.transport.handle_event(&mut win.app, ev) {
+                        win.dirty = true;
+                    }
+                    let frame_intents = win.app.take_frame_intents();
+                    if !frame_intents.is_empty() {
+                        win.execute_intents(frame_intents);
+                    }
+                    win.drain_host_effects();
+                    win.sync_window_title();
                 }
-                let frame_intents = self.app.take_frame_intents();
-                if !frame_intents.is_empty() {
-                    self.execute_intents(frame_intents);
-                }
-                self.drain_host_effects();
+                self.drain_window_cross_effects(window_id);
                 self.sync_dock_badge();
             }
             DesktopEvent::MenuAction(action) => {
-                self.execute_desktop_action(event_loop, action, false);
+                self.execute_desktop_action(event_loop, None, action, false);
             }
         }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            if !self.window_visible {
-                self.show_window(true);
-            }
+        if self.windows.is_empty() {
+            let _ = self.spawn_window(event_loop, None);
             return;
         }
-        let mut attrs = Window::default_attributes()
-            .with_title("Vesperforge")
-            .with_inner_size(LogicalSize::new(
-                f64::from(self.cfg.width),
-                f64::from(self.cfg.height),
-            ));
-        attrs = match self.cfg.theme {
-            ThemeSelection::Light => attrs.with_theme(Some(Theme::Light)),
-            ThemeSelection::Dark => attrs.with_theme(Some(Theme::Dark)),
-            ThemeSelection::System => attrs,
-        };
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(err) => {
-                self.fatal_error = Some(format!("window creation failed: {err}"));
-                event_loop.exit();
-                return;
-            }
-        };
-        if self.cfg.theme == ThemeSelection::System
-            && let Some(sys_theme) = window.theme()
+        if !self.any_visible_window()
+            && let Some(active_id) = self.active_window_id()
         {
-            self.apply_theme(sys_theme);
-        }
-
-        let layer = CAMetalLayer::new();
-        layer.setDevice(Some(&self.renderer.ctx.device));
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        if let Some(cs) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) {
-            layer.setColorspace(Some(&cs));
-        }
-        layer.setDisplaySyncEnabled(true);
-        layer.setMaximumDrawableCount(3);
-        let phys = window.inner_size();
-        let dpr = window.scale_factor().max(1.0);
-        layer.setDrawableSize(CGSize::new(
-            f64::from(phys.width.max(1)),
-            f64::from(phys.height.max(1)),
-        ));
-        layer.setContentsScale(dpr);
-
-        if let Ok(wh) = window.window_handle()
-            && let RawWindowHandle::AppKit(handle) = wh.as_raw()
-        {
-            let ns_view: *mut AnyObject = handle.ns_view.as_ptr().cast();
-            unsafe {
-                let _: () = objc2::msg_send![ns_view, setWantsLayer: true];
-                let _: () = objc2::msg_send![ns_view, setLayer: &*layer];
+            if let Some(win) = self.windows.get_mut(&active_id) {
+                win.show_window(true);
             }
+            self.drain_window_cross_effects(active_id);
+            self.sync_dock_badge();
         }
-
-        let logical_w = (phys.width as f64 / dpr).max(1.0) as f32;
-        let logical_h = (phys.height as f64 / dpr).max(1.0) as f32;
-        if let Err(err) = self.init_demo_if_requested(logical_w, logical_h, dpr as f32) {
-            self.fatal_error = Some(err);
-            event_loop.exit();
-            return;
-        }
-        if self._menu_handle.is_none() {
-            let menu_proxy = self.proxy.clone();
-            self._menu_handle = Some(macos_menu::install_main_menu(Arc::new(move |action| {
-                let _ = menu_proxy.send_event(DesktopEvent::MenuAction(action));
-            })));
-            if self.notify_when_away {
-                let _ = notifications::request_authorization();
-            }
-        }
-        self.window = Some(window);
-        self.layer = Some(layer);
-        self.transport.boot_if_live(&mut self.app);
-        self.dirty = true;
     }
 
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
-        let dpr = self
-            .window
-            .as_ref()
-            .map_or(1.0, |w| w.scale_factor().max(1.0) as f32);
-        match event {
-            WindowEvent::CloseRequested => {
-                self.hide_window();
+        if matches!(event, WindowEvent::CloseRequested) {
+            self.close_or_hide_window(window_id);
+            return;
+        }
+
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            ..
+        } = event
+            && self.resolved_endpoint.is_some()
+            && let Some(win) = self.windows.get_mut(&window_id)
+            && win.modifiers.super_key()
+            && !win.modifiers.alt_key()
+            && !win.modifiers.control_key()
+            && !win.modifiers.shift_key()
+        {
+            let (x, y) = win.cursor;
+            if let Some(target) = win.resolve_cmd_click_target(x, y) {
+                let _ = self.spawn_window(event_loop, Some(target));
+                return;
             }
-            WindowEvent::Resized(new_size) => {
-                self.configure_layer_size(new_size, f64::from(dpr));
-                let logical_w = (new_size.width as f32 / dpr).round().max(1.0) as u32;
-                let logical_h = (new_size.height as f32 / dpr).round().max(1.0) as u32;
-                self.transport.save_window_size(logical_w, logical_h);
-                self.renderer.invalidate_content_cache();
-                self.has_presented = false;
-                self.render_now(true);
-                self.dirty = false;
+        }
+
+        if let WindowEvent::KeyboardInput { ref event, .. } = event
+            && event.state == ElementState::Pressed
+        {
+            let matched = self.windows.get(&window_id).and_then(|win| {
+                if win.input_host.is_composing() {
+                    return None;
+                }
+                let key_name = map_key_name(&event.logical_key)?;
+                let in_tree_search = win.native_input
+                    && win.input_host.active_ephemeral_purpose() == Some("tree-search");
+                macos_menu::match_desktop_shortcut(
+                    win.modifiers.super_key(),
+                    win.modifiers.control_key(),
+                    win.modifiers.alt_key(),
+                    win.modifiers.shift_key(),
+                    &key_name,
+                    in_tree_search,
+                )
+            });
+            if let Some(action) = matched {
+                self.execute_desktop_action(event_loop, Some(window_id), action, event.repeat);
+                return;
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(window) = &self.window {
-                    self.configure_layer_size(window.inner_size(), scale_factor);
-                }
-                self.renderer.invalidate_content_cache();
-                self.has_presented = false;
-                self.render_now(true);
-                self.dirty = false;
-            }
-            WindowEvent::ThemeChanged(theme) => {
-                if self.cfg.theme == ThemeSelection::System {
-                    self.apply_theme(theme);
-                }
-            }
-            WindowEvent::Focused(focused) => {
-                if focused && !self.window_visible {
-                    self.window_visible = true;
-                    self.has_presented = false;
-                }
-                self.window_focused = focused;
-                self.sync_app_visibility();
-                if self.native_input {
-                    let evs = self.input_host.set_window_focused(focused, self.now_ms());
-                    self.dispatch_ui_events(evs);
-                    self.apply_ime_ops();
-                }
-                self.sync_dock_badge();
-                if self.window_visible {
-                    self.dirty = true;
-                }
-            }
-            WindowEvent::Ime(ime) if self.native_input => {
-                let now = self.now_ms();
-                let evs = match ime {
-                    Ime::Preedit(raw, clause) => {
-                        self.input_host.handle_ime_preedit(raw, clause, now)
+        }
+
+        let mut new_saved_size = None;
+        let mut focus_gained = false;
+        let mut render_err = None;
+        let mut badge_dirty = false;
+
+        {
+            let Some(win) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            let dpr = win.window.scale_factor().max(1.0) as f32;
+            match event {
+                WindowEvent::CloseRequested => {}
+                WindowEvent::Resized(new_size) => {
+                    win.configure_layer_size(new_size, f64::from(dpr));
+                    let logical_w = (new_size.width as f32 / dpr).round().max(1.0) as u32;
+                    let logical_h = (new_size.height as f32 / dpr).round().max(1.0) as u32;
+                    win.transport.save_window_size(logical_w, logical_h);
+                    new_saved_size = Some((logical_w, logical_h));
+                    win.renderer.invalidate_content_cache();
+                    win.has_presented = false;
+                    if let Err(err) = win.render_now(true) {
+                        render_err = Some(err);
                     }
-                    Ime::Commit(text) => self.input_host.handle_ime_commit(text, now),
-                    Ime::Enabled | Ime::Disabled => Vec::new(),
-                };
-                if !evs.is_empty() {
-                    self.dispatch_ui_events(evs);
-                    self.dirty = true;
-                } else if self.input_host.is_visual_dirty() {
-                    self.dirty = true;
+                    win.dirty = false;
+                    badge_dirty = true;
                 }
-                self.apply_ime_ops();
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let x = position.x as f32 / dpr;
-                let y = position.y as f32 / dpr;
-                self.cursor = (x, y);
-                if self.native_input && self.input_host.handle_pointer_move(x, y, &*self.measurer) {
-                    self.dirty = true;
-                    return;
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    win.configure_layer_size(win.window.inner_size(), scale_factor);
+                    win.renderer.invalidate_content_cache();
+                    win.has_presented = false;
+                    if let Err(err) = win.render_now(true) {
+                        render_err = Some(err);
+                    }
+                    win.dirty = false;
+                    badge_dirty = true;
                 }
-                let intents = self.app.dispatch_ui_event(UiEvent::PointerMove { x, y });
-                self.execute_intents(intents);
-                self.update_cursor(x, y);
-                self.dirty = true;
-            }
-            WindowEvent::CursorLeft { .. } => {
-                let intents = self.app.dispatch_ui_event(UiEvent::PointerLeave);
-                self.execute_intents(intents);
-                self.dirty = true;
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let (x, y) = self.cursor;
-                if self.native_input
-                    && button == MouseButton::Left
-                    && state == ElementState::Released
-                {
-                    self.input_host.handle_pointer_up();
+                WindowEvent::ThemeChanged(theme) => {
+                    if self.cfg.theme == ThemeSelection::System {
+                        win.apply_theme(theme);
+                    }
                 }
-                let intents = match (state, button) {
-                    (ElementState::Pressed, MouseButton::Right) => self
-                        .app
-                        .dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: false }),
-                    (ElementState::Pressed, btn) => {
-                        let clicks = self.clicks.register(x, y);
-                        let shift = self.modifiers.shift_key();
-                        if self.native_input && btn == MouseButton::Left {
-                            let outcome = self.input_host.handle_pointer_down(
-                                x,
-                                y,
-                                clicks,
-                                shift,
-                                &*self.measurer,
-                                self.now_ms(),
-                            );
-                            self.dispatch_ui_events(outcome.ui_events);
-                            self.apply_ime_ops();
-                            if let Some(ep) = outcome.open_surface {
-                                self.open_surface_in_browser(&ep);
+                WindowEvent::Focused(focused) => {
+                    if focused {
+                        focus_gained = true;
+                        if !win.window_visible {
+                            win.window_visible = true;
+                            win.has_presented = false;
+                        }
+                    }
+                    win.window_focused = focused;
+                    win.sync_app_visibility();
+                    if win.native_input {
+                        let evs = win.input_host.set_window_focused(focused, win.now_ms());
+                        win.dispatch_ui_events(evs);
+                        win.apply_ime_ops();
+                    }
+                    badge_dirty = true;
+                    if win.window_visible {
+                        win.dirty = true;
+                    }
+                }
+                WindowEvent::Ime(ime) if win.native_input => {
+                    let now = win.now_ms();
+                    let evs = match ime {
+                        Ime::Preedit(raw, clause) => {
+                            win.input_host.handle_ime_preedit(raw, clause, now)
+                        }
+                        Ime::Commit(text) => win.input_host.handle_ime_commit(text, now),
+                        Ime::Enabled | Ime::Disabled => Vec::new(),
+                    };
+                    if !evs.is_empty() {
+                        win.dispatch_ui_events(evs);
+                        win.dirty = true;
+                    } else if win.input_host.is_visual_dirty() {
+                        win.dirty = true;
+                    }
+                    win.apply_ime_ops();
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let x = position.x as f32 / dpr;
+                    let y = position.y as f32 / dpr;
+                    win.cursor = (x, y);
+                    if win.native_input && win.input_host.handle_pointer_move(x, y, &*win.measurer)
+                    {
+                        win.dirty = true;
+                    } else {
+                        let intents = win.app.dispatch_ui_event(UiEvent::PointerMove { x, y });
+                        win.execute_intents(intents);
+                        win.update_cursor(x, y);
+                        win.dirty = true;
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    let intents = win.app.dispatch_ui_event(UiEvent::PointerLeave);
+                    win.execute_intents(intents);
+                    win.dirty = true;
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let (x, y) = win.cursor;
+                    if win.native_input
+                        && button == MouseButton::Left
+                        && state == ElementState::Released
+                    {
+                        win.input_host.handle_pointer_up();
+                    }
+                    let mut consumed = false;
+                    let intents = match (state, button) {
+                        (ElementState::Pressed, MouseButton::Right) => win
+                            .app
+                            .dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: false }),
+                        (ElementState::Pressed, btn) => {
+                            let clicks = win.clicks.register(x, y);
+                            let shift = win.modifiers.shift_key();
+                            if win.native_input && btn == MouseButton::Left {
+                                let outcome = win.input_host.handle_pointer_down(
+                                    x,
+                                    y,
+                                    clicks,
+                                    shift,
+                                    &*win.measurer,
+                                    win.now_ms(),
+                                );
+                                win.dispatch_ui_events(outcome.ui_events);
+                                win.apply_ime_ops();
+                                if let Some(ep) = outcome.open_surface {
+                                    win.open_surface_in_browser(&ep);
+                                }
+                                consumed = outcome.consumed;
                             }
-                            if outcome.consumed {
-                                self.dirty = true;
-                                return;
+                            if consumed {
+                                Vec::new()
+                            } else {
+                                let button_id = match btn {
+                                    MouseButton::Left => 0,
+                                    MouseButton::Middle => 1,
+                                    MouseButton::Right => 2,
+                                    _ => 0,
+                                };
+                                win.app.dispatch_ui_event(UiEvent::PointerDown {
+                                    x,
+                                    y,
+                                    clicks,
+                                    shift,
+                                    button: button_id,
+                                    touch: false,
+                                })
                             }
                         }
-                        let button_id = match btn {
-                            MouseButton::Left => 0,
-                            MouseButton::Middle => 1,
-                            MouseButton::Right => 2,
-                            _ => 0,
-                        };
-                        self.app.dispatch_ui_event(UiEvent::PointerDown {
+                        (ElementState::Released, _) => {
+                            win.app.dispatch_ui_event(UiEvent::PointerUp { x, y })
+                        }
+                    };
+                    if !consumed {
+                        win.execute_intents(intents);
+                    }
+                    win.dirty = true;
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (x, y) = win.cursor;
+                    let (dx, dy, mode) = match delta {
+                        MouseScrollDelta::PixelDelta(pos) => {
+                            (-pos.x as f32 / dpr, -pos.y as f32 / dpr, 0u8)
+                        }
+                        MouseScrollDelta::LineDelta(lx, ly) => (-lx, -ly, 1u8),
+                    };
+                    if win.native_input
+                        && win.input_host.handle_wheel(
                             x,
                             y,
-                            clicks,
-                            shift,
-                            button: button_id,
-                            touch: false,
-                        })
-                    }
-                    (ElementState::Released, _) => {
-                        self.app.dispatch_ui_event(UiEvent::PointerUp { x, y })
-                    }
-                };
-                self.execute_intents(intents);
-                self.dirty = true;
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (x, y) = self.cursor;
-                let (dx, dy, mode) = match delta {
-                    MouseScrollDelta::PixelDelta(pos) => {
-                        (-pos.x as f32 / dpr, -pos.y as f32 / dpr, 0u8)
-                    }
-                    MouseScrollDelta::LineDelta(lx, ly) => (-lx, -ly, 1u8),
-                };
-                if self.native_input
-                    && self.input_host.handle_wheel(
-                        x,
-                        y,
-                        if mode == 1 { dy * 24.0 } else { dy },
-                        &*self.measurer,
-                    )
-                {
-                    self.dirty = true;
-                    return;
-                }
-                let intents = self.app.dispatch_ui_event(UiEvent::Wheel {
-                    x,
-                    y,
-                    delta_x: dx,
-                    delta_y: dy,
-                    delta_mode: mode,
-                });
-                self.execute_intents(intents);
-                self.dirty = true;
-            }
-            WindowEvent::ModifiersChanged(new_mods) => {
-                self.modifiers = new_mods.state();
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
-                    let key_name = map_key_name(&event.logical_key);
-                    let text = event.text.as_deref();
-                    if key_name.is_none() && text.is_none() {
-                        return;
-                    }
-                    let (sid, bid) = self.active_session_branch();
-                    if !self.input_host.is_composing()
-                        && let Some(key) = key_name.as_deref()
+                            if mode == 1 { dy * 24.0 } else { dy },
+                            &*win.measurer,
+                        )
                     {
-                        let in_tree_search = self.native_input
-                            && self.input_host.active_ephemeral_purpose() == Some("tree-search");
-                        if let Some(action) = macos_menu::match_desktop_shortcut(
-                            self.modifiers.super_key(),
-                            self.modifiers.control_key(),
-                            self.modifiers.alt_key(),
-                            self.modifiers.shift_key(),
-                            key,
-                            in_tree_search,
-                        ) {
-                            self.execute_desktop_action(event_loop, action, event.repeat);
-                            return;
-                        }
+                        win.dirty = true;
+                    } else {
+                        let intents = win.app.dispatch_ui_event(UiEvent::Wheel {
+                            x,
+                            y,
+                            delta_x: dx,
+                            delta_y: dy,
+                            delta_mode: mode,
+                        });
+                        win.execute_intents(intents);
+                        win.dirty = true;
                     }
-                    if self.native_input && self.input_host.has_active_input() {
-                        let now = self.now_ms();
-                        let mods = KeyMods {
-                            mod_primary: self.modifiers.super_key(),
-                            ctrl: self.modifiers.control_key(),
-                            alt: self.modifiers.alt_key(),
-                            shift: self.modifiers.shift_key(),
-                        };
-                        let menu_open = self.app.composer_has_slash_matches()
-                            || self.last_hit_regions.iter().any(|h| {
-                                matches!(
-                                    h.action.as_str(),
-                                    "mention:select" | "mention:select_skill"
-                                ) || h.id == "composer:slash_menu"
-                            });
-                        let has_pause = self.app.has_pending_pause_card()
-                            || self
-                                .app
-                                .team
-                                .as_ref()
-                                .is_some_and(|t| t.latest_question().is_some());
-                        let out = self.input_host.handle_key_down(
-                            key_name.as_deref().unwrap_or(""),
-                            text,
-                            mods,
-                            event.repeat,
-                            menu_open,
-                            has_pause,
-                            &*self.measurer,
-                            now,
-                        );
-                        self.dispatch_ui_events(out.ui_events);
-                        if out.try_tree_undo {
-                            let (handled, intents) = self.app.route_key_down_with_repeat(
-                                true,
-                                false,
-                                false,
-                                false,
-                                "z".into(),
-                                event.repeat,
-                                &sid,
-                                &bid,
-                            );
-                            if handled {
-                                self.execute_intents(intents);
-                            } else {
-                                let evs = self.input_host.undo_active(now);
-                                self.dispatch_ui_events(evs);
+                }
+                WindowEvent::ModifiersChanged(new_mods) => {
+                    win.modifiers = new_mods.state();
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if event.state == ElementState::Pressed {
+                        let key_name = map_key_name(&event.logical_key);
+                        let text = event.text.as_deref();
+                        if key_name.is_some() || text.is_some() {
+                            let (sid, bid) = win.active_session_branch();
+                            let mut handled_by_input = false;
+                            if win.native_input && win.input_host.has_active_input() {
+                                let now = win.now_ms();
+                                let mods = KeyMods {
+                                    mod_primary: win.modifiers.super_key(),
+                                    ctrl: win.modifiers.control_key(),
+                                    alt: win.modifiers.alt_key(),
+                                    shift: win.modifiers.shift_key(),
+                                };
+                                let menu_open = win.app.composer_has_slash_matches()
+                                    || win.last_hit_regions.iter().any(|h| {
+                                        matches!(
+                                            h.action.as_str(),
+                                            "mention:select" | "mention:select_skill"
+                                        ) || h.id == "composer:slash_menu"
+                                    });
+                                let has_pause = win.app.has_pending_pause_card()
+                                    || win
+                                        .app
+                                        .team
+                                        .as_ref()
+                                        .is_some_and(|t| t.latest_question().is_some());
+                                let out = win.input_host.handle_key_down(
+                                    key_name.as_deref().unwrap_or(""),
+                                    text,
+                                    mods,
+                                    event.repeat,
+                                    menu_open,
+                                    has_pause,
+                                    &*win.measurer,
+                                    now,
+                                );
+                                win.dispatch_ui_events(out.ui_events);
+                                if out.try_tree_undo {
+                                    let (handled, intents) = win.app.route_key_down_with_repeat(
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        "z".into(),
+                                        event.repeat,
+                                        &sid,
+                                        &bid,
+                                    );
+                                    if handled {
+                                        win.execute_intents(intents);
+                                    } else {
+                                        let evs = win.input_host.undo_active(now);
+                                        win.dispatch_ui_events(evs);
+                                    }
+                                    win.apply_ime_ops();
+                                    win.dirty = true;
+                                    handled_by_input = true;
+                                } else {
+                                    win.apply_ime_ops();
+                                    if out.consumed && !out.route_to_app {
+                                        win.dirty = true;
+                                        handled_by_input = true;
+                                    }
+                                }
                             }
-                            self.apply_ime_ops();
-                            self.dirty = true;
-                            return;
-                        }
-                        self.apply_ime_ops();
-                        if out.consumed && !out.route_to_app {
-                            self.dirty = true;
-                            return;
+                            if !handled_by_input && let Some(key_name) = key_name {
+                                let (_, intents) = win.app.route_key_down_with_repeat(
+                                    win.modifiers.super_key(),
+                                    win.modifiers.control_key(),
+                                    win.modifiers.alt_key(),
+                                    win.modifiers.shift_key(),
+                                    key_name,
+                                    event.repeat,
+                                    &sid,
+                                    &bid,
+                                );
+                                win.execute_intents(intents);
+                                win.dirty = true;
+                            }
                         }
                     }
-                    if let Some(key_name) = key_name {
-                        let (_, intents) = self.app.route_key_down_with_repeat(
-                            self.modifiers.super_key(),
-                            self.modifiers.control_key(),
-                            self.modifiers.alt_key(),
-                            self.modifiers.shift_key(),
-                            key_name,
-                            event.repeat,
-                            &sid,
-                            &bid,
-                        );
-                        self.execute_intents(intents);
-                        self.dirty = true;
+                }
+                WindowEvent::HoveredFile(_) => {
+                    let intents = win
+                        .app
+                        .dispatch_ui_event(UiEvent::StageDragOver { active: true });
+                    win.execute_intents(intents);
+                    win.dirty = true;
+                }
+                WindowEvent::HoveredFileCancelled => {
+                    let intents = win
+                        .app
+                        .dispatch_ui_event(UiEvent::StageDragOver { active: false });
+                    win.execute_intents(intents);
+                    win.dirty = true;
+                }
+                WindowEvent::DroppedFile(path) => {
+                    win.pending_dropped_files.push(path);
+                    win.dirty = true;
+                }
+                WindowEvent::RedrawRequested => {
+                    win.dirty = false;
+                    if let Err(err) = win.render_now(false) {
+                        render_err = Some(err);
                     }
+                    badge_dirty = true;
                 }
+                _ => {}
             }
-            WindowEvent::HoveredFile(_) => {
-                let intents = self
-                    .app
-                    .dispatch_ui_event(UiEvent::StageDragOver { active: true });
-                self.execute_intents(intents);
-                self.dirty = true;
-            }
-            WindowEvent::HoveredFileCancelled => {
-                let intents = self
-                    .app
-                    .dispatch_ui_event(UiEvent::StageDragOver { active: false });
-                self.execute_intents(intents);
-                self.dirty = true;
-            }
-            WindowEvent::DroppedFile(path) => {
-                self.pending_dropped_files.push(path);
-                self.dirty = true;
-            }
-            WindowEvent::RedrawRequested => {
-                self.dirty = false;
-                self.render_now(false);
-                if self.fatal_error.is_some() {
-                    event_loop.exit();
-                }
-            }
-            _ => {}
+        }
+
+        if let Some((w, h)) = new_saved_size {
+            self.cfg.width = w;
+            self.cfg.height = h;
+        }
+        if focus_gained {
+            self.window_order.touch(window_id);
+        }
+        self.drain_window_cross_effects(window_id);
+        if badge_dirty {
+            self.sync_dock_badge();
+        }
+        if let Some(err) = render_err {
+            self.fatal_error = Some(err);
+            event_loop.exit();
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.window_visible {
-            self.dirty = false;
-            self.next_deadline = None;
-            event_loop.set_control_flow(ControlFlow::Wait);
+        let mut cross_sources = Vec::new();
+        let mut any_redraw = false;
+        let now_inst = Instant::now();
+
+        for (&id, win) in &mut self.windows {
+            if !win.window_visible {
+                win.dirty = false;
+                win.next_deadline = None;
+                continue;
+            }
+            if !win.pending_dropped_files.is_empty() {
+                win.process_dropped_files();
+                if !win.pending_cross_effects.is_empty() {
+                    cross_sources.push(id);
+                }
+            }
+            if win.dirty {
+                win.dirty = false;
+                win.window.request_redraw();
+                any_redraw = true;
+                continue;
+            }
+            if let Some(deadline) = win.next_deadline
+                && now_inst >= deadline
+            {
+                win.next_deadline = None;
+                if win.native_input {
+                    let now = win.now_ms();
+                    let _ = win.input_host.tick_caret_blink(now);
+                }
+                win.window.request_redraw();
+                any_redraw = true;
+            }
+        }
+
+        for id in cross_sources {
+            self.drain_window_cross_effects(id);
+        }
+
+        if any_redraw {
             return;
         }
-        if !self.pending_dropped_files.is_empty() {
-            self.process_dropped_files();
-        }
-        if self.dirty {
-            self.dirty = false;
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
-            return;
-        }
-        if let Some(deadline) = self.next_deadline {
-            if Instant::now() >= deadline {
-                self.next_deadline = None;
-                if self.native_input {
-                    let now = self.now_ms();
-                    let _ = self.input_host.tick_caret_blink(now);
-                }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+
+        match next_multi_window_deadline(
+            self.windows
+                .values()
+                .map(|w| (w.window_visible, w.next_deadline)),
+        ) {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -1937,12 +2692,240 @@ fn apply_clock_offset(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use vf_gpui::input::CursorKind;
+    use vf_gpui::theme::ThemeMode;
+    use vf_web::app::{AwayMark, VfWebApp};
     use winit::window::CursorIcon;
 
     use super::{
-        FrameSchedule, ScheduleAction, cursor_icon, next_app_visibility_event, parse_window_config,
+        AWAY_NOTIFY_DEDUP_WINDOW, ClosePolicy, FrameSchedule, ScheduleAction, WindowBadgeEntry,
+        WindowOrder, aggregate_multi_window_dock_badge, cascade_window_position,
+        classify_window_close, cursor_icon, format_window_title, next_app_visibility_event,
+        next_multi_window_deadline, parse_window_config, should_post_away_notification,
     };
+
+    #[test]
+    fn should_post_away_notification_suppresses_focused_session_and_deduplicates_within_2s() {
+        let t0 = Instant::now();
+
+        // Disabled preference suppresses all notifications.
+        assert!(!should_post_away_notification(
+            false,
+            Some("s1"),
+            "Run finished",
+            std::iter::empty(),
+            None,
+            t0
+        ));
+
+        // Suppress when any visible focused window is viewing the same session.
+        assert!(!should_post_away_notification(
+            true,
+            Some("s1"),
+            "Run finished",
+            ["s1"],
+            None,
+            t0
+        ));
+
+        // Two unfocused windows viewing the same session deduplicate within 2 seconds.
+        assert!(should_post_away_notification(
+            true,
+            Some("s1"),
+            "Run finished",
+            std::iter::empty(),
+            None,
+            t0
+        ));
+        assert!(!should_post_away_notification(
+            true,
+            Some("s1"),
+            "Run finished",
+            std::iter::empty(),
+            Some((Some("s1"), "Run finished", t0)),
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(should_post_away_notification(
+            true,
+            Some("s1"),
+            "Run finished",
+            std::iter::empty(),
+            Some((Some("s1"), "Run finished", t0)),
+            t0 + AWAY_NOTIFY_DEDUP_WINDOW
+        ));
+
+        // Two unfocused windows on distinct sessions both notify cleanly.
+        assert!(should_post_away_notification(
+            true,
+            Some("s2"),
+            "Run finished",
+            ["s1"],
+            Some((Some("s1"), "Run finished", t0)),
+            t0 + Duration::from_millis(100)
+        ));
+    }
+
+    #[test]
+    fn cascade_window_position_offsets_and_wraps_at_monitor_edges() {
+        // Normal cascade steps by 24 logical points (48 physical pixels at 2x DPR).
+        assert_eq!(
+            cascade_window_position((100, 100), (1440, 900), Some(((0, 0), (3024, 1964))), 2.0),
+            (148, 148)
+        );
+
+        // Overflowing right and bottom edges wraps back to monitor origin plus 48 logical points.
+        assert_eq!(
+            cascade_window_position(
+                (1700, 1100),
+                (1440, 900),
+                Some(((100, 50), (3000, 1900))),
+                2.0
+            ),
+            (196, 146)
+        );
+    }
+
+    #[test]
+    fn classify_window_close_destroys_secondary_and_hides_last_window() {
+        assert_eq!(classify_window_close(3), ClosePolicy::DestroyWindow);
+        assert_eq!(classify_window_close(2), ClosePolicy::DestroyWindow);
+        assert_eq!(classify_window_close(1), ClosePolicy::HideToDock);
+        assert_eq!(classify_window_close(0), ClosePolicy::HideToDock);
+    }
+
+    #[test]
+    fn aggregate_multi_window_dock_badge_deduplicates_same_session_and_sums_distinct() {
+        // Two windows open on the same session with 2 pending approvals deduplicate to "2".
+        let same_session = vec![
+            WindowBadgeEntry {
+                active_session_uid: Some("s1".to_owned()),
+                pending_local: 2,
+                asks_you_session_uids: vec!["s1".to_owned()],
+                away_mark: None,
+                window_focused: true,
+            },
+            WindowBadgeEntry {
+                active_session_uid: Some("s1".to_owned()),
+                pending_local: 2,
+                asks_you_session_uids: vec!["s1".to_owned()],
+                away_mark: None,
+                window_focused: false,
+            },
+        ];
+        assert_eq!(
+            aggregate_multi_window_dock_badge(&same_session).as_deref(),
+            Some("2")
+        );
+
+        // Two windows on distinct sessions sum cleanly, and shared left-rail AsksYou deduplicates.
+        let distinct_sessions = vec![
+            WindowBadgeEntry {
+                active_session_uid: Some("s1".to_owned()),
+                pending_local: 1,
+                asks_you_session_uids: vec!["s1".to_owned(), "s3".to_owned()],
+                away_mark: None,
+                window_focused: true,
+            },
+            WindowBadgeEntry {
+                active_session_uid: Some("s2".to_owned()),
+                pending_local: 2,
+                asks_you_session_uids: vec!["s2".to_owned(), "s3".to_owned()],
+                away_mark: None,
+                window_focused: false,
+            },
+        ];
+        assert_eq!(
+            aggregate_multi_window_dock_badge(&distinct_sessions).as_deref(),
+            Some("4")
+        );
+
+        // No pending items and one background window done shows the away dot.
+        let away_done = vec![
+            WindowBadgeEntry {
+                active_session_uid: Some("s1".to_owned()),
+                pending_local: 0,
+                asks_you_session_uids: Vec::new(),
+                away_mark: Some(AwayMark::Done),
+                window_focused: true,
+            },
+            WindowBadgeEntry {
+                active_session_uid: Some("s2".to_owned()),
+                pending_local: 0,
+                asks_you_session_uids: Vec::new(),
+                away_mark: Some(AwayMark::Done),
+                window_focused: false,
+            },
+        ];
+        assert_eq!(
+            aggregate_multi_window_dock_badge(&away_done).as_deref(),
+            Some("•")
+        );
+
+        // All clear returns None.
+        let clear = vec![WindowBadgeEntry {
+            active_session_uid: Some("s1".to_owned()),
+            pending_local: 0,
+            asks_you_session_uids: Vec::new(),
+            away_mark: None,
+            window_focused: false,
+        }];
+        assert_eq!(aggregate_multi_window_dock_badge(&clear), None);
+    }
+
+    #[test]
+    fn multi_window_schedule_ignores_hidden_windows_and_picks_min_deadline() {
+        let base = Instant::now();
+        let t_hidden = base + Duration::from_millis(5);
+        let t_slow = base + Duration::from_millis(200);
+        let t_fast = base + Duration::from_millis(16);
+
+        // Hidden window with an earlier deadline is ignored in favor of visible windows.
+        assert_eq!(
+            next_multi_window_deadline([
+                (false, Some(t_hidden)),
+                (true, Some(t_slow)),
+                (true, Some(t_fast)),
+            ]),
+            Some(t_fast)
+        );
+
+        // All hidden or idle windows yield None so the runloop parks in Wait.
+        assert_eq!(
+            next_multi_window_deadline([(false, Some(t_hidden)), (true, None)]),
+            None
+        );
+        assert_eq!(next_multi_window_deadline([]), None);
+    }
+
+    #[test]
+    fn window_order_tracks_mru_and_falls_back_on_close() {
+        let mut order: WindowOrder<u64> = WindowOrder::default();
+        assert!(order.is_empty());
+        assert_eq!(order.active(), None);
+
+        order.touch(1);
+        order.touch(2);
+        order.touch(3);
+        assert_eq!(order.len(), 3);
+        assert_eq!(order.active(), Some(3));
+
+        order.touch(1);
+        assert_eq!(order.active(), Some(1));
+        assert_eq!(order.iter_mru().collect::<Vec<_>>(), vec![1, 3, 2]);
+
+        assert!(order.remove(1));
+        assert!(!order.remove(1));
+        assert_eq!(order.active(), Some(3));
+        assert_eq!(order.iter_mru().collect::<Vec<_>>(), vec![3, 2]);
+    }
+
+    #[test]
+    fn format_window_title_tracks_session_and_fallback() {
+        let app = VfWebApp::new(ThemeMode::Light, false);
+        assert_eq!(format_window_title(&app), "Vesperforge");
+    }
 
     #[test]
     fn visibility_latch_prevents_duplicate_hidden_or_visible_events() {

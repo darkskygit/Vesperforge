@@ -37,6 +37,7 @@ pub enum DesktopAction {
     Quit = 19,
     ShowWindow = 20,
     AppDidBecomeActive = 21,
+    NewWindow = 22,
 }
 
 impl DesktopAction {
@@ -64,6 +65,7 @@ impl DesktopAction {
             19 => Some(Self::Quit),
             20 => Some(Self::ShowWindow),
             21 => Some(Self::AppDidBecomeActive),
+            22 => Some(Self::NewWindow),
             _ => None,
         }
     }
@@ -120,6 +122,7 @@ pub struct ActionOutcome {
     pub close_window: bool,
     pub show_window: bool,
     pub app_did_become_active: bool,
+    pub new_window: bool,
     pub quit_app: bool,
     pub focus_composer: bool,
     pub font_scale_changed: Option<f32>,
@@ -144,10 +147,16 @@ pub fn match_desktop_shortcut(
     key: &str,
     in_tree_search: bool,
 ) -> Option<DesktopAction> {
-    if !super_key || ctrl {
+    if !super_key {
         return None;
     }
     let lower = key.to_ascii_lowercase();
+    if ctrl {
+        return match (alt, shift, lower.as_str()) {
+            (false, false, "n") => Some(DesktopAction::NewWindow),
+            _ => None,
+        };
+    }
     match (alt, shift, lower.as_str()) {
         (false, false, "n") => Some(DesktopAction::NewSession),
         (false, true, "n") => Some(DesktopAction::NewWorktreeSession),
@@ -314,6 +323,7 @@ pub fn route_desktop_action(
         DesktopAction::Quit => out.quit_app = true,
         DesktopAction::ShowWindow => out.show_window = true,
         DesktopAction::AppDidBecomeActive => out.app_did_become_active = true,
+        DesktopAction::NewWindow => out.new_window = true,
     }
     out
 }
@@ -333,6 +343,7 @@ mod macos {
     unsafe extern "C" {}
 
     const MOD_SHIFT: usize = 1 << 17;
+    const MOD_CONTROL: usize = 1 << 18;
     const MOD_OPTION: usize = 1 << 19;
     const MOD_COMMAND: usize = 1 << 20;
     const K_CORE_EVENT_CLASS: u32 = 0x6165_7674;
@@ -548,6 +559,14 @@ mod macos {
                     "n",
                     MOD_COMMAND | MOD_OPTION,
                     DesktopAction::NewTeam,
+                );
+                add_action_item(
+                    &file_menu,
+                    &target,
+                    "New Window",
+                    "n",
+                    MOD_COMMAND | MOD_CONTROL,
+                    DesktopAction::NewWindow,
                 );
                 add_separator(&file_menu);
                 add_action_item(
@@ -888,6 +907,22 @@ mod tests {
             Some(DesktopAction::NewTeam)
         );
         assert_eq!(
+            match_desktop_shortcut(true, true, false, false, "n", false),
+            Some(DesktopAction::NewWindow)
+        );
+        assert_eq!(
+            match_desktop_shortcut(true, true, false, false, "N", false),
+            Some(DesktopAction::NewWindow)
+        );
+        assert_eq!(
+            match_desktop_shortcut(true, true, false, true, "n", false),
+            None
+        );
+        assert_eq!(
+            match_desktop_shortcut(true, true, true, false, "n", false),
+            None
+        );
+        assert_eq!(
             match_desktop_shortcut(true, false, false, false, "w", false),
             Some(DesktopAction::CloseLayerOrWindow)
         );
@@ -1011,10 +1046,17 @@ mod tests {
         assert!(become_active.app_did_become_active);
         assert!(!become_active.show_window);
 
-        for tag in 1..=21 {
+        let new_window =
+            route_desktop_action(&mut app, DesktopAction::NewWindow, false, 1.0, "", "main");
+        assert!(new_window.new_window);
+        assert!(!new_window.quit_app);
+        assert!(!new_window.close_window);
+
+        for tag in 1..=22 {
             assert!(DesktopAction::from_tag(tag).is_some());
         }
         assert!(DesktopAction::from_tag(0).is_none());
+        assert!(DesktopAction::from_tag(23).is_none());
     }
 
     #[test]

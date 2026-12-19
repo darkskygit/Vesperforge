@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::fmt::{Debug, Write as _};
 use std::hash::{Hash, Hasher};
 use std::ptr::{NonNull, null};
+use std::rc::Rc;
 
 use std::time::Instant;
 
@@ -123,7 +124,7 @@ pub struct FrameTiming {
 
 /// Retained Metal 2D renderer covering all 20 `DrawCommand` variants, 56 icons, and plate blur.
 pub struct MetalRenderer {
-    pub ctx: MetalContext,
+    pub ctx: Rc<MetalContext>,
     pub atlas: GlyphAtlas,
     gray_tex: Tex,
     color_tex: Tex,
@@ -145,9 +146,15 @@ pub struct MetalRenderer {
 }
 
 impl MetalRenderer {
-    /// Creates a Metal renderer with grayscale and color shelf atlas textures.
+    /// Creates a Metal renderer with its own `MetalContext` and per-window atlas textures.
     pub fn new() -> Result<Self, String> {
-        let ctx = MetalContext::new()?;
+        let ctx = Rc::new(MetalContext::new()?);
+        Self::with_context(ctx)
+    }
+
+    /// Creates a Metal renderer sharing an existing `MetalContext` while owning per-window
+    /// glyph atlas, offscreen blur textures, and image caches.
+    pub fn with_context(ctx: Rc<MetalContext>) -> Result<Self, String> {
         let atlas = GlyphAtlas::new();
         let gray_tex = ctx.create_texture(
             atlas.gray.width,
@@ -1996,5 +2003,28 @@ mod tests {
         }
         assert!(surface.renderer.has_content_cache);
         assert_eq!(surface.renderer.cached_stage1, overlay2.stage1);
+    }
+
+    #[test]
+    fn with_context_shares_metal_context_and_isolates_per_window_image_cache() {
+        let Ok(first) = super::MetalRenderer::new() else {
+            if std::env::var_os("VF_REQUIRE_METAL").is_some() {
+                panic!("VF_REQUIRE_METAL=1 set but MetalRenderer::new failed");
+            }
+            return;
+        };
+        let Ok(mut second) = super::MetalRenderer::with_context(std::rc::Rc::clone(&first.ctx))
+        else {
+            panic!("MetalRenderer::with_context failed");
+        };
+        assert!(std::rc::Rc::ptr_eq(&first.ctx, &second.ctx));
+        let pixel = [0u8, 128, 255, 255];
+        assert!(
+            second
+                .set_image_bgra("a".repeat(64).as_str(), 1, 1, &pixel)
+                .is_ok()
+        );
+        assert!(second.has_image(&"a".repeat(64)));
+        assert!(!first.has_image(&"a".repeat(64)));
     }
 }

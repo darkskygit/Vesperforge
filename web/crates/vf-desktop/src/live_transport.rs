@@ -5,7 +5,7 @@ use crate::http_sse::{
     http_request_with_progress, stream_sse,
 };
 use crate::image_io::{self, MAX_BITMAP_EDGE};
-use crate::storage::{DesktopUiState, load_ui_state, save_ui_state};
+use crate::storage::{DesktopUiState, SharedUiState};
 use crate::transport::IntentSink;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -120,6 +120,14 @@ pub fn classify_navigate_url(url: &str, auth_required: bool) -> NavigateAction {
     NavigateAction::Ignore
 }
 
+/// Optional initial target for booting a newly opened desktop window directly into a session
+/// branch or agent team without creating a blank session first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootTarget {
+    Branch { session: String, branch: String },
+    Team { team_id: i64 },
+}
+
 /// Native desktop side effect produced by `LiveTransport` for the window shell to execute.
 #[derive(Debug)]
 pub enum HostEffect {
@@ -158,6 +166,9 @@ pub enum HostEffect {
     },
     NotifyAway {
         title: String,
+    },
+    SetTheme {
+        preference: String,
     },
 }
 
@@ -313,8 +324,7 @@ pub struct LiveTransport {
     base_url: String,
     bearer_token: Option<String>,
     default_cwd: Option<String>,
-    ui_state_path: Option<PathBuf>,
-    ui_state: DesktopUiState,
+    ui_state: SharedUiState,
     notify: Arc<dyn Fn(TransportEvent) + Send + Sync>,
     job_tx: Option<mpsc::Sender<WorkerTask>>,
     workers: Vec<JoinHandle<()>>,
@@ -343,10 +353,22 @@ impl LiveTransport {
         ui_state_path: Option<PathBuf>,
         notify: Arc<dyn Fn(TransportEvent) + Send + Sync>,
     ) -> Self {
-        let ui_state = ui_state_path
-            .as_deref()
-            .map(load_ui_state)
-            .unwrap_or_default();
+        Self::with_shared_ui_state(
+            base_url,
+            bearer_token,
+            SharedUiState::from_path(ui_state_path),
+            notify,
+        )
+    }
+
+    /// Creates a `LiveTransport` backed by a process-shared `SharedUiState` so concurrent windows
+    /// merge draft and preference updates safely onto one `ui-state.json`.
+    pub fn with_shared_ui_state(
+        base_url: String,
+        bearer_token: Option<String>,
+        ui_state: SharedUiState,
+        notify: Arc<dyn Fn(TransportEvent) + Send + Sync>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<WorkerTask>();
         let shared_rx = Arc::new(Mutex::new(rx));
         let mut workers = Vec::with_capacity(WORKER_THREADS);
@@ -498,7 +520,6 @@ impl LiveTransport {
             base_url: base_url.trim_end_matches('/').to_owned(),
             bearer_token,
             default_cwd: None,
-            ui_state_path,
             ui_state,
             notify,
             job_tx: Some(tx),
@@ -703,8 +724,8 @@ impl LiveTransport {
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
-    pub fn ui_state(&self) -> &DesktopUiState {
-        &self.ui_state
+    pub fn ui_state(&self) -> DesktopUiState {
+        self.ui_state.snapshot()
     }
     pub fn address_generation(&self) -> u64 {
         self.address_generation
@@ -720,25 +741,30 @@ impl LiveTransport {
     }
     pub fn flush_drafts(&mut self, app: &mut VfWebApp, force: bool) {
         self.prune_pending_uploads(app);
-        if self
-            .ui_state
-            .apply_draft_writes(&app.take_draft_writes(force))
-        {
-            self.persist_ui_state();
-        }
+        let writes = app.take_draft_writes(force);
+        self.ui_state
+            .mutate_and_save(|state| state.apply_draft_writes(&writes));
     }
     pub fn save_window_size(&mut self, w: u32, h: u32) {
-        if self.ui_state.window_size != Some((w, h)) {
-            self.ui_state.window_size = Some((w, h));
-            self.persist_ui_state();
-        }
+        self.ui_state.mutate_and_save(|state| {
+            if state.window_size != Some((w, h)) {
+                state.window_size = Some((w, h));
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn save_font_scale(&mut self, scale: f32) {
-        if self.ui_state.font_scale != Some(scale) {
-            self.ui_state.font_scale = Some(scale);
-            self.persist_ui_state();
-        }
+        self.ui_state.mutate_and_save(|state| {
+            if state.font_scale != Some(scale) {
+                state.font_scale = Some(scale);
+                true
+            } else {
+                false
+            }
+        });
     }
     pub fn shutdown(&mut self) {
         self.close_all_streams();
@@ -755,6 +781,23 @@ impl LiveTransport {
         self.bearer_token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         self.failed_images.clear();
         self.reload_current_or_boot(app);
+    }
+
+    /// Clears the in-memory bearer token and moves this window into `AuthRequired` without
+    /// issuing another logout HTTP request.
+    pub fn clear_bearer_token_and_require_sign_in(&mut self, app: &mut VfWebApp) {
+        self.flush_drafts(app, true);
+        self.bearer_token = None;
+        self.failed_images.clear();
+        let g = self.address_generation;
+        self.require_sign_in(app, g);
+    }
+
+    /// Mirrors a cross-window `notify_when_away` preference update into memory without rewriting
+    /// the shared UI state file.
+    pub fn sync_notify_when_away(&mut self, enabled: bool) {
+        self.ui_state
+            .mutate_in_memory(|state| state.notify_when_away = enabled);
     }
 
     fn reload_current_or_boot(&mut self, app: &mut VfWebApp) {
@@ -782,24 +825,52 @@ impl LiveTransport {
     }
 
     pub fn boot(&mut self, app: &mut VfWebApp, default_cwd: Option<&str>) {
+        self.boot_with_target(app, default_cwd, None);
+    }
+
+    /// Restores persisted UI preferences and connects either to an explicit initial target or by
+    /// creating or reusing a default session.
+    pub fn boot_with_target(
+        &mut self,
+        app: &mut VfWebApp,
+        default_cwd: Option<&str>,
+        target: Option<BootTarget>,
+    ) {
         if let Some(cwd) = default_cwd {
             self.default_cwd = Some(cwd.to_owned());
         }
-        if self
-            .ui_state
-            .apply_draft_writes(&app.load_drafts(self.ui_state.draft_entries()))
-        {
-            self.persist_ui_state();
-        }
-        app.set_tree_summary(self.ui_state.tree_summary);
-        if !self.ui_state.collapsed_groups.is_empty() {
+        let snapshot = self.ui_state.snapshot();
+        let writes = app.load_drafts(snapshot.draft_entries());
+        self.ui_state
+            .mutate_and_save(|state| state.apply_draft_writes(&writes));
+        app.set_tree_summary(snapshot.tree_summary);
+        if !snapshot.collapsed_groups.is_empty() {
             let _ = app.dispatch_ui_event(UiEvent::RestoreCollapsedGroups {
-                groups: self.ui_state.collapsed_groups.clone(),
+                groups: snapshot.collapsed_groups,
             });
         }
         let _ = app.dispatch_ui_event(UiEvent::NotifyAway {
-            enabled: self.ui_state.notify_when_away,
+            enabled: snapshot.notify_when_away,
         });
+        match target {
+            Some(BootTarget::Branch { session, branch }) => {
+                self.open_branch(app, &session, &branch);
+                let g = self.address_generation;
+                self.fetch_model_catalog(g, None);
+                self.fetch_global_settings(g);
+                self.fetch_session_list(g, false);
+                return;
+            }
+            Some(BootTarget::Team { team_id }) => {
+                self.open_team(app, team_id);
+                let g = self.address_generation;
+                self.fetch_model_catalog(g, None);
+                self.fetch_global_settings(g);
+                self.fetch_session_list(g, false);
+                return;
+            }
+            None => {}
+        }
         self.address_generation = self.address_generation.saturating_add(1);
         let g = self.address_generation;
         self.post(
@@ -937,11 +1008,6 @@ impl LiveTransport {
         );
     }
 
-    fn persist_ui_state(&self) {
-        if let Some(path) = &self.ui_state_path {
-            let _ = save_ui_state(path, &self.ui_state);
-        }
-    }
     fn auth_headers(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
         let mut h: Vec<(String, String)> = extra
             .iter()
@@ -1349,8 +1415,12 @@ impl LiveTransport {
                         app.load_team_snapshot(snap);
                         app.load_team_lead_path(ls);
                         if let Some(t) = app.team.as_mut()
-                            && let Some(&open) =
-                                this.ui_state.team_activity_open.get(&team_id.to_string())
+                            && let Some(open) = this
+                                .ui_state
+                                .snapshot()
+                                .team_activity_open
+                                .get(&team_id.to_string())
+                                .copied()
                         {
                             t.activity_open = open;
                         }
@@ -3061,16 +3131,34 @@ impl LiveTransport {
                 self.require_sign_in(app, g);
             }
             ClientIntent::SaveCollapsedGroups { groups } => {
-                self.ui_state.collapsed_groups = groups;
-                self.persist_ui_state();
+                self.ui_state.mutate_and_save(|state| {
+                    if state.collapsed_groups != groups {
+                        state.collapsed_groups = groups;
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
             ClientIntent::SaveTreeSummary { enabled } => {
-                self.ui_state.tree_summary = enabled;
-                self.persist_ui_state();
+                self.ui_state.mutate_and_save(|state| {
+                    if state.tree_summary != enabled {
+                        state.tree_summary = enabled;
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
             ClientIntent::SetNotifyAway { enabled } => {
-                self.ui_state.notify_when_away = enabled;
-                self.persist_ui_state();
+                self.ui_state.mutate_and_save(|state| {
+                    if state.notify_when_away != enabled {
+                        state.notify_when_away = enabled;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 self.pending_effects
                     .push(HostEffect::SetNotifyAway { enabled });
             }
@@ -3078,21 +3166,34 @@ impl LiveTransport {
                 self.pending_effects.push(HostEffect::NotifyAway { title });
             }
             ClientIntent::SetTheme { preference } => {
-                self.ui_state.theme_preference = Some(
-                    match preference {
-                        ThemePreference::System => "system",
-                        ThemePreference::Light => "light",
-                        ThemePreference::Dark => "dark",
+                let pref = match preference {
+                    ThemePreference::System => "system",
+                    ThemePreference::Light => "light",
+                    ThemePreference::Dark => "dark",
+                }
+                .to_owned();
+                let pref_save = pref.clone();
+                self.ui_state.mutate_and_save(|state| {
+                    if state.theme_preference.as_deref() != Some(pref_save.as_str()) {
+                        state.theme_preference = Some(pref_save);
+                        true
+                    } else {
+                        false
                     }
-                    .to_owned(),
-                );
-                self.persist_ui_state();
+                });
+                self.pending_effects
+                    .push(HostEffect::SetTheme { preference: pref });
             }
             ClientIntent::SaveTeamActivity { team_id, open } => {
-                self.ui_state
-                    .team_activity_open
-                    .insert(team_id.to_string(), open);
-                self.persist_ui_state();
+                let key = team_id.to_string();
+                self.ui_state.mutate_and_save(|state| {
+                    if state.team_activity_open.get(&key).copied() != Some(open) {
+                        state.team_activity_open.insert(key, open);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
             ClientIntent::RetryAttachment { id } => {
                 if let Some(u) = self.pending_uploads.get(&id) {
@@ -5665,5 +5766,424 @@ mod tests {
         desktop.shutdown();
         let alive = unsafe { libc::kill(info.pid as libc::pid_t, 0) };
         assert_eq!(alive, 0);
+    }
+
+    #[test]
+    fn dual_window_live_transports_sync_sse_survive_secondary_close_and_broadcast_sign_out() {
+        let (base_url, harness) = spawn_loopback_harness(false);
+        if let Ok(mut g) = harness.lock() {
+            g.required_token = Some("shared-window-token".to_owned());
+        }
+
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let mut win1 = LiveTransport::new(
+            base_url.clone(),
+            Some("shared-window-token".to_owned()),
+            None,
+            Arc::new(move |ev| {
+                let _ = tx1.send(ev);
+            }),
+        );
+        let mut win2 = LiveTransport::new(
+            base_url.clone(),
+            Some("shared-window-token".to_owned()),
+            None,
+            Arc::new(move |ev| {
+                let _ = tx2.send(ev);
+            }),
+        );
+        let mut app1 = VfWebApp::new(ThemeMode::Light, false);
+        let mut app2 = VfWebApp::new(ThemeMode::Light, false);
+
+        // Both windows connect to the same endpoint with distinct targets or shared session.
+        win1.boot_with_target(
+            &mut app1,
+            None,
+            Some(super::BootTarget::Branch {
+                session: "sess-1".to_owned(),
+                branch: "main".to_owned(),
+            }),
+        );
+        win2.boot_with_target(
+            &mut app2,
+            None,
+            Some(super::BootTarget::Branch {
+                session: "sess-1".to_owned(),
+                branch: "main".to_owned(),
+            }),
+        );
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        pump_until(&rx2, &mut win2, &mut app2, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        // A live SSE broadcast reaches both windows concurrently.
+        let seq1 = if let Ok(mut g) = harness.lock() {
+            let nid = g.next_node_id;
+            g.next_node_id += 1;
+            let node = Node {
+                id: nid,
+                session_uid: "sess-1".to_owned(),
+                parent_id: g.nodes.last().map(|n| n.id),
+                gen_id: None,
+                kind: NodeKind::User,
+                call_node_id: None,
+                call_id: None,
+                body: "dual-window-sync-1".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
+                meta: None,
+                blobs: Vec::new(),
+                created_ms: 2100,
+            };
+            g.nodes.push(node.clone());
+            g.broadcast(ServerEvent::NodeCommitted {
+                session_uid: "sess-1".to_owned(),
+                branch_id: "main".to_owned(),
+                node,
+            })
+        } else {
+            0
+        };
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| a.state.last_seq >= seq1);
+        pump_until(&rx2, &mut win2, &mut app2, |a, _| a.state.last_seq >= seq1);
+        assert!(
+            app1.state
+                .nodes
+                .values()
+                .any(|n| n.body == "dual-window-sync-1")
+        );
+        assert!(
+            app2.state
+                .nodes
+                .values()
+                .any(|n| n.body == "dual-window-sync-1")
+        );
+
+        // Signing out in window 1 and syncing window 2 strips the cached token from both windows.
+        win1.execute_intents(&mut app1, vec![ClientIntent::SignOut]);
+        let effects = win1.take_host_effects();
+        assert!(effects.iter().any(|eff| matches!(
+            eff,
+            HostEffect::ClearBearerToken { base_url: url } if url == &base_url
+        )));
+        win2.clear_bearer_token_and_require_sign_in(&mut app2);
+        assert!(matches!(
+            app1.state.connection,
+            ConnectionStatus::AuthRequired
+        ));
+        assert!(matches!(
+            app2.state.connection,
+            ConnectionStatus::AuthRequired
+        ));
+
+        win2.open_branch(&mut app2, "sess-2", "main");
+        pump_until(&rx2, &mut win2, &mut app2, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::AuthRequired)
+                && harness.lock().ok().is_some_and(|g| {
+                    g.request_auth_headers
+                        .iter()
+                        .any(|(p, _)| p.starts_with("/v1/sessions/sess-2/"))
+                })
+        });
+        let win2_headers: Vec<Option<String>> = harness
+            .lock()
+            .map(|g| {
+                g.request_auth_headers
+                    .iter()
+                    .filter(|(p, _)| p.starts_with("/v1/sessions/sess-2/"))
+                    .map(|(_, h)| h.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(!win2_headers.is_empty());
+        assert!(win2_headers.iter().all(Option::is_none));
+
+        // Broadcasting a fresh bearer token reconnects both windows.
+        win1.set_bearer_token(&mut app1, Some("shared-window-token".to_owned()));
+        win2.set_bearer_token(&mut app2, Some("shared-window-token".to_owned()));
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        pump_until(&rx2, &mut win2, &mut app2, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        // Closing window 2 leaves window 1 SSE stream alive for subsequent events.
+        win2.shutdown();
+        let seq2 = if let Ok(mut g) = harness.lock() {
+            let nid = g.next_node_id;
+            g.next_node_id += 1;
+            let node = Node {
+                id: nid,
+                session_uid: "sess-1".to_owned(),
+                parent_id: g.nodes.last().map(|n| n.id),
+                gen_id: None,
+                kind: NodeKind::User,
+                call_node_id: None,
+                call_id: None,
+                body: "window-1-still-alive".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
+                meta: None,
+                blobs: Vec::new(),
+                created_ms: 2200,
+            };
+            g.nodes.push(node.clone());
+            g.broadcast(ServerEvent::NodeCommitted {
+                session_uid: "sess-1".to_owned(),
+                branch_id: "main".to_owned(),
+                node,
+            })
+        } else {
+            0
+        };
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| a.state.last_seq >= seq2);
+        assert!(
+            app1.state
+                .nodes
+                .values()
+                .any(|n| n.body == "window-1-still-alive")
+        );
+
+        win1.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_harness_daemon_dual_window_live_sync_and_secondary_close() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let Some(bin) = std::env::var_os("VESPERFORGE_HARNESS_BIN")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+        else {
+            return;
+        };
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let root_dir = std::env::temp_dir().join(format!(
+            "vf-real-dual-window-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let data_dir = root_dir.join("data");
+        let ws_dir = root_dir.join("ws");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&ws_dir);
+        let ws_str = ws_dir.to_string_lossy().into_owned();
+        let secret = "vf-test-dual-window-token";
+        let info = match crate::endpoint::spawn_and_wait_service_daemon(
+            &bin,
+            &data_dir,
+            Some("127.0.0.1:0"),
+            &[("VF_HARNESS_TOKEN", secret)],
+            Some(secret),
+        ) {
+            Ok(info) => info,
+            Err(err) => panic!("failed to spawn real harness daemon for dual-window test: {err}"),
+        };
+
+        struct DaemonGuard {
+            pid: u32,
+            dir: std::path::PathBuf,
+        }
+        impl Drop for DaemonGuard {
+            fn drop(&mut self) {
+                if self.pid > 1 {
+                    unsafe {
+                        libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _guard = DaemonGuard {
+            pid: info.pid,
+            dir: root_dir,
+        };
+
+        let base_url = info.listen_url.clone();
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let mut win1 = LiveTransport::new(
+            base_url.clone(),
+            Some(secret.to_owned()),
+            None,
+            Arc::new(move |ev| {
+                let _ = tx1.send(ev);
+            }),
+        );
+        let mut win2 = LiveTransport::new(
+            base_url,
+            Some(secret.to_owned()),
+            None,
+            Arc::new(move |ev| {
+                let _ = tx2.send(ev);
+            }),
+        );
+        let mut app1 = VfWebApp::new(ThemeMode::Light, false);
+        let mut app2 = VfWebApp::new(ThemeMode::Light, false);
+
+        win1.boot(&mut app1, Some(&ws_str));
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| {
+            a.state.session.is_some() && matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        let sid = app1
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.uid.clone())
+            .unwrap_or_default();
+        assert!(!sid.is_empty());
+
+        win2.boot_with_target(
+            &mut app2,
+            Some(&ws_str),
+            Some(super::BootTarget::Branch {
+                session: sid.clone(),
+                branch: "main".to_owned(),
+            }),
+        );
+        pump_until(&rx2, &mut win2, &mut app2, |a, _| {
+            a.state.session.as_ref().map(|s| s.uid.as_str()) == Some(sid.as_str())
+                && matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        // A command from window 2 streams over SSE to window 1.
+        let seq1_before = app1.state.last_seq;
+        win2.execute_intents(
+            &mut app2,
+            vec![ClientIntent::SetContextConfig {
+                session_uid: sid.clone(),
+                branch_id: "main".to_owned(),
+                limits: vf_web::state::PathContextLimits::default(),
+                op_id: "op-dual-win2".to_owned(),
+            }],
+        );
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| {
+            a.state.last_seq > seq1_before
+        });
+
+        // Closing window 2 keeps window 1 live and responsive to further updates.
+        win2.shutdown();
+        let seq1_after_close = app1.state.last_seq;
+        win1.execute_intents(
+            &mut app1,
+            vec![ClientIntent::SetContextConfig {
+                session_uid: sid,
+                branch_id: "main".to_owned(),
+                limits: vf_web::state::PathContextLimits::default(),
+                op_id: "op-dual-win1-after-close".to_owned(),
+            }],
+        );
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| {
+            a.state.last_seq > seq1_after_close
+        });
+
+        win1.shutdown();
+    }
+
+    #[test]
+    fn shared_ui_state_preserves_drafts_and_preferences_across_windows() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use vf_web::app::UiEvent;
+
+        use crate::storage::{SharedUiState, load_ui_state};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "vf-shared-ui-state-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = root.join("ui-state.json");
+        let shared = SharedUiState::from_path(Some(path.clone()));
+
+        let (base_url, _harness) = spawn_loopback_harness(false);
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let mut win1 = LiveTransport::with_shared_ui_state(
+            base_url.clone(),
+            None,
+            shared.clone(),
+            Arc::new(move |ev| {
+                let _ = tx1.send(ev);
+            }),
+        );
+        let mut win2 = LiveTransport::with_shared_ui_state(
+            base_url,
+            None,
+            shared,
+            Arc::new(move |ev| {
+                let _ = tx2.send(ev);
+            }),
+        );
+        let mut app1 = VfWebApp::new(ThemeMode::Light, false);
+        let mut app2 = VfWebApp::new(ThemeMode::Light, false);
+        app1.set_now_ms(1000);
+        app1.set_local_clock_ms(1_735_689_600_000);
+        app2.set_now_ms(1000);
+        app2.set_local_clock_ms(1_735_689_600_000);
+
+        win1.boot_with_target(
+            &mut app1,
+            None,
+            Some(super::BootTarget::Branch {
+                session: "sess-1".to_owned(),
+                branch: "main".to_owned(),
+            }),
+        );
+        win2.boot_with_target(
+            &mut app2,
+            None,
+            Some(super::BootTarget::Branch {
+                session: "sess-2".to_owned(),
+                branch: "main".to_owned(),
+            }),
+        );
+        pump_until(&rx1, &mut win1, &mut app1, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+        pump_until(&rx2, &mut win2, &mut app2, |a, _| {
+            matches!(a.state.connection, ConnectionStatus::Connected)
+        });
+
+        let _ = app1.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "window one draft".to_owned(),
+        });
+        win1.flush_drafts(&mut app1, true);
+        win1.save_font_scale(1.2);
+
+        let _ = app2.dispatch_ui_event(UiEvent::ComposerInput {
+            text: "window two draft".to_owned(),
+        });
+        win2.flush_drafts(&mut app2, true);
+        win2.save_window_size(1280, 800);
+        win2.shutdown();
+
+        let persisted = load_ui_state(&path);
+        assert_eq!(persisted.font_scale, Some(1.2));
+        assert_eq!(persisted.window_size, Some((1280, 800)));
+        assert_eq!(
+            persisted
+                .drafts
+                .get("vf.draft:sess-1:main")
+                .map(|d| d.t.as_str()),
+            Some("window one draft")
+        );
+        assert_eq!(
+            persisted
+                .drafts
+                .get("vf.draft:sess-2:main")
+                .map(|d| d.t.as_str()),
+            Some("window two draft")
+        );
+
+        win1.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
