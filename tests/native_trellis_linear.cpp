@@ -8,6 +8,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -168,8 +169,16 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
 
     for (int rows : decode_widths) {
         const auto xw = mx::slice(x, {0, 0}, {rows, k});
+        const uint64_t before_exact_prefill = gpu::exact_prefill_calls;
         const auto result = vf::dsv41::decode_linear(weights, xw, "proj", true, false);
         mx::eval(result);
+        if (rows > gpu::decode_tile_rows && gpu::nax_prefill_supported(tr)) {
+            require(gpu::exact_prefill_calls > before_exact_prefill,
+                    label + " width=" + std::to_string(rows) + " must hit dense_prefill_exact");
+        } else {
+            require(gpu::exact_prefill_calls == before_exact_prefill,
+                    label + " width=" + std::to_string(rows) + " must stay on dense_decode");
+        }
         for (int row = 0; row < rows; ++row) {
             const auto actual = std::span(result.data<Bf>() + size_t(row) * n, n);
             const auto row_label = label + " width=" + std::to_string(rows) + " row=" + std::to_string(row);
@@ -364,6 +373,113 @@ void test_nax_poisoned_pool(Shape shape) {
     std::cout << "NaN-poisoned NAX pool NSPLIT=" << splits << " M={1,2,3,4,5,6,15} passed\n";
 }
 
+void test_exact_prefill_poisoned_pool() {
+    for (const Shape shape : {Shape{128, 1280, 256}, Shape{5120, 2304, 256}}) {
+        const auto [n, k, rot] = shape;
+        std::mt19937 rng(823u + uint32_t(n));
+        auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        const int splits = k / gpu::rotation_group(rot);
+        for (int rows : {25, 31, 33, 63, 99}) {
+            std::vector<Bf> values(size_t(rows) * k);
+            for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+            const Array x(values.data(), {rows, k}, mx::bfloat16);
+            const auto clean = gpu::dense_prefill_exact(tr, x);
+            mx::eval(clean);
+            mx::synchronize();
+            const auto label = "exact prefill poisoned pool N=" + std::to_string(n) +
+                               " K=" + std::to_string(k) + " M=" + std::to_string(rows);
+
+            std::vector<uintptr_t> half_buffers, float_buffers;
+            {
+                std::vector<mx::allocator::Data> seeded;
+                auto& allocator = mx::allocator::allocator();
+                const auto seed = [&]<typename Bits>(size_t count, Bits bits, std::vector<uintptr_t>& addresses) {
+                    size_t old_cache;
+                    do {
+                        old_cache = mx::get_cache_memory();
+                        auto data = mx::allocator::malloc(count * sizeof(Bits));
+                        auto buffer = data.buffer();
+                        auto* ptr = static_cast<Bits*>(buffer.raw_ptr());
+                        std::fill_n(ptr, allocator.size(buffer) / sizeof(Bits), bits);
+                        addresses.push_back(reinterpret_cast<uintptr_t>(ptr));
+                        seeded.push_back(std::move(data));
+                    } while (mx::get_cache_memory() < old_cache);
+                };
+                seed(size_t(rows) * n, uint16_t(0x7fc0), half_buffers);
+                seed(size_t(rows) * k, uint16_t(0x7fc0), half_buffers);
+                seed(size_t(rows) * splits, uint32_t(0x7fc00000), float_buffers);
+                mx::synchronize();
+            }
+            const auto actual = gpu::dense_prefill_exact(tr, x);
+            mx::eval(actual);
+            mx::synchronize();
+            const auto reused = [&](const auto* ptr, const std::vector<uintptr_t>& seeds) {
+                return std::find(seeds.begin(), seeds.end(), reinterpret_cast<uintptr_t>(ptr)) != seeds.end();
+            };
+            require(reused(actual.data<Bf>(), half_buffers), label + " output must reuse poisoned memory");
+            const auto got = std::span(actual.data<Bf>(), actual.size());
+            for (const auto value : got) require(std::isfinite(float(value)), label + " finite output");
+            equal_bits(got, {clean.data<Bf>(), clean.size()}, label);
+        }
+        std::cout << "NaN-poisoned exact prefill pool N=" << n << " K=" << k
+                  << " M={25,31,33,63,99} passed\n";
+    }
+}
+
+void bench_exact_prefill_2048() {
+    constexpr int rows = 2048, n = 5120, k = 5120, rot = 1024;
+    std::mt19937 rng(2048);
+    auto weights = make_weights(TrellisCode::T2p5, n, k, rot, rng);
+    const auto& tr = *weights.trellis_linear("proj");
+    std::vector<Bf> values(size_t(rows) * k);
+    for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+    const Array x(values.data(), {rows, k}, mx::bfloat16);
+    mx::eval({x, tr.words, tr.rscale, tr.signs_concat});
+    mx::synchronize();
+
+    const auto run_decode_chunks = [&]() {
+        constexpr int chunk = gpu::decode_tile_rows;
+        std::vector<Array> chunks;
+        chunks.reserve((rows + chunk - 1) / chunk);
+        for (int start = 0; start < rows; start += chunk) {
+            chunks.push_back(gpu::dense_decode(
+                tr, mx::slice(x, {start, 0}, {std::min(start + chunk, rows), k}, mx::Device::gpu)));
+        }
+        return mx::concatenate(chunks, 0, mx::Device::gpu);
+    };
+
+    const auto check_exact = gpu::dense_prefill_exact(tr, x);
+    const auto check_decode = run_decode_chunks();
+    mx::eval({check_exact, check_decode});
+    mx::synchronize();
+    equal_bits({check_exact.data<Bf>(), check_exact.size()},
+               {check_decode.data<Bf>(), check_decode.size()},
+               "M=2048 exact prefill vs chunked decode");
+
+    const auto measure_ms = [](auto&& fn) {
+        for (int i = 0; i < 2; ++i) {
+            auto out = fn();
+            mx::eval(out);
+            mx::synchronize();
+        }
+        constexpr int iters = 5;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            auto out = fn();
+            mx::eval(out);
+            mx::synchronize();
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(iters);
+    };
+    const double exact_ms = measure_ms([&] { return gpu::dense_prefill_exact(tr, x); });
+    const double decode_ms = measure_ms(run_decode_chunks);
+    std::cout << "M=2048 N=5120 K=5120 T2p5 exact_prefill=" << exact_ms
+              << " ms vs chunked_decode=" << decode_ms
+              << " ms speedup=" << (decode_ms / exact_ms) << "x\n";
+}
+
 void test_trellis_decode_readout() {
     namespace dsv41 = vf::dsv41;
     namespace precision = vf::precision;
@@ -398,10 +514,14 @@ void test_trellis_decode_readout() {
         }
         {
             const uint64_t saved_calls = gpu::nax_rows_calls;
+            const uint64_t saved_exact_calls = gpu::exact_prefill_calls;
             gpu::nax_rows_calls = 41u;
+            gpu::exact_prefill_calls = 53u;
             const auto stats = dsv41::prewarm_decode(model);
             require(gpu::nax_rows_calls == 41u, "prewarm_decode must restore trellis::nax_rows_calls");
+            require(gpu::exact_prefill_calls == 53u, "prewarm_decode must restore trellis::exact_prefill_calls");
             gpu::nax_rows_calls = saved_calls;
+            gpu::exact_prefill_calls = saved_exact_calls;
             prewarm_dispatches[n == 5120 ? 1 : 0] = stats.dispatches;
         }
         const auto decode = [&](int rows, precision::Plan plan) {
@@ -579,27 +699,36 @@ int main(int argc, char** argv) {
             test_nax_prefill(codes);
         }
         test_trellis_decode_readout();
-        std::array<int, 67> exact_widths = {};
-        std::iota(exact_widths.begin(), exact_widths.begin() + 64, 1);
-        exact_widths[64] = 65;
-        exact_widths[65] = 127;
-        exact_widths[66] = 128;
+        std::array<int, 35> exact_widths = {};
+        std::iota(exact_widths.begin(), exact_widths.begin() + 25, 1);
+        exact_widths[25] = 31;
+        exact_widths[26] = 32;
+        exact_widths[27] = 33;
+        exact_widths[28] = 63;
+        exact_widths[29] = 64;
+        exact_widths[30] = 65;
+        exact_widths[31] = 99;
+        exact_widths[32] = 127;
+        exact_widths[33] = 128;
+        exact_widths[34] = 256;
         constexpr int prefill_widths[] = {5, 16, 17, 33, 64};
-        constexpr int narrow_exact[] = {1, 5};
+        constexpr int real_exact[] = {1, 5, 25, 31, 32, 33, 63, 64, 65, 99, 127, 128, 256};
         constexpr int narrow_prefill[] = {5};
         for (auto code : codes) test_projection(code, {128, 1280, 256}, exact_widths, prefill_widths, true);
         for (const Shape shape : {Shape{128, 2304, 256}, {128, 5120, 1024}, {128, 8192, 8192}}) {
             test_projection(TrellisCode::T2p5, shape, exact_widths, prefill_widths, true);
         }
-        const auto trellis6_widths = std::span(exact_widths).first(24);
+        const auto trellis6_widths = std::span(exact_widths).first(25);
         for (const Shape shape : {Shape{128, 2304, 256}, {128, 5120, 1024}, {128, 8192, 4096}}) {
             test_projection(TrellisCode::T6, shape, trellis6_widths, {}, true);
         }
         for (const Shape shape : {Shape{1280, 5120, 1024}, {2304, 5120, 1024}, {4096, 1280, 256},
                                   {5120, 2304, 256}, {5120, 8192, 4096}, {32768, 1280, 256}}) {
-            test_projection(TrellisCode::T2, shape, narrow_exact, narrow_prefill, false);
+            test_projection(TrellisCode::T2, shape, real_exact, narrow_prefill, false);
         }
         test_poisoned_padding();
+        test_exact_prefill_poisoned_pool();
+        bench_exact_prefill_2048();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

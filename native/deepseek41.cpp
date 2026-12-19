@@ -2441,18 +2441,21 @@ struct RestorePrewarmCalls {
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
     uint64_t saved_trellis_rows;
+    uint64_t saved_trellis_exact_prefill;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
-          saved_trellis_rows(trellis::nax_rows_calls) {}
+          saved_trellis_rows(trellis::nax_rows_calls),
+          saved_trellis_exact_prefill(trellis::exact_prefill_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
         trellis::nax_rows_calls = saved_trellis_rows;
+        trellis::exact_prefill_calls = saved_trellis_exact_prefill;
     }
 };
 
@@ -2940,6 +2943,9 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     for (const int rows : {1, 3, 6}) {
                         roots.push_back(trellis::nax_rows(*proj, zeros_for(rows, proj->k)));
                     }
+                }
+                if (trellis::nax_prefill_supported(*proj)) {
+                    roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
                 }
                 roots.push_back(trellis::dense_prefill(*proj, zeros_for(5, proj->k), has_nax));
             }

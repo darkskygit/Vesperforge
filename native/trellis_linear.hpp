@@ -938,6 +938,246 @@ inline array nax_rows(const TrellisLinearEntry& tr, const array& x) {
     return mx::concatenate(chunks, 0, mx::Device::gpu);
 }
 
+inline constexpr auto exact_prefill_header = R"metal(
+inline uint4 trellis_exact_load_half8(const device half* p) { return *(const device uint4*)p; }
+inline uint4 trellis_exact_load_half8(const constant half* p) { return *(const constant uint4*)p; }
+
+template <int K, int W, int STEP, int FINE>
+inline void trellis_exact_load_b_tile(const device uint* bank, int col, int k, int tid,
+                                      threadgroup uchar4 (*b_tg)[4][129]) {
+    const int kc_tile = tid & 3;
+    const int group = (tid >> 2) & 3;
+    const int nr_tile = tid >> 4;
+    const device uint4* wrow = (const device uint4*)bank + size_t(col / 16 + nr_tile) * (K / 16) * (W / 4);
+    const auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k / 16 + kc_tile, group);
+    const int n_local_base = nr_tile * 16 + group * 4;
+    #pragma unroll
+    for (int rl = 0; rl < 4; ++rl) {
+        const int n_col = n_local_base + rl;
+        #pragma unroll
+        for (int kq = 0; kq < 4; ++kq) {
+            b_tg[kq][kc_tile][n_col] = decode_quad<STEP, FINE>(words, rl * 4 + kq);
+        }
+    }
+}
+
+template <int BM, int K, typename Xh>
+inline void trellis_exact_load_xh_tile(Xh xh, int row, int len, int c, int tid,
+                                       threadgroup half (*xh_tg)[64]) {
+    if constexpr (BM == 32) {
+        const int a_tid = tid - 128;
+        const int k_vec = a_tid & 7;
+        const int m_base = a_tid >> 3;
+        #pragma unroll
+        for (int mr = m_base; mr < 32; mr += 16) {
+            const uint4 val = (mr < len)
+                ? trellis_exact_load_half8(xh + size_t(row + mr) * K + c + k_vec * 8)
+                : uint4(0u);
+            *(threadgroup uint4*)(xh_tg[mr] + k_vec * 8) = val;
+        }
+    } else {
+        const int k_vec = tid & 7;
+        const int mr = tid >> 3;
+        const uint4 val = (mr < len)
+            ? trellis_exact_load_half8(xh + size_t(row + mr) * K + c + k_vec * 8)
+            : uint4(0u);
+        *(threadgroup uint4*)(xh_tg[mr] + k_vec * 8) = val;
+    }
+}
+
+template <int M_ACT>
+inline void trellis_exact_fma_tile(const threadgroup uchar4 (*b_tg)[4][129],
+                                   const threadgroup half (*xh_tg)[64],
+                                   int m_off, int n0, int n1,
+                                   thread float (*acc)[2]) {
+    #pragma clang fp reassociate(off) contract(off)
+    #pragma unroll
+    for (int kc_tile = 0; kc_tile < 4; ++kc_tile) {
+        #pragma unroll
+        for (int kq = 0; kq < 4; ++kq) {
+            const float4 b0 = float4(as_type<half4>(ushort4(b_tg[kq][kc_tile][n0])));
+            const float4 b1 = float4(as_type<half4>(ushort4(b_tg[kq][kc_tile][n1])));
+            const int k_off = kc_tile * 16 + kq * 4;
+            #pragma unroll
+            for (int r = 0; r < M_ACT; ++r) {
+                const half4 xv = *(const threadgroup half4*)(xh_tg[m_off + r] + k_off);
+                acc[r][0] = fma(float(xv[0]), b0[0], acc[r][0]);
+                acc[r][0] = fma(float(xv[1]), b0[1], acc[r][0]);
+                acc[r][0] = fma(float(xv[2]), b0[2], acc[r][0]);
+                acc[r][0] = fma(float(xv[3]), b0[3], acc[r][0]);
+                acc[r][1] = fma(float(xv[0]), b1[0], acc[r][1]);
+                acc[r][1] = fma(float(xv[1]), b1[1], acc[r][1]);
+                acc[r][1] = fma(float(xv[2]), b1[2], acc[r][1]);
+                acc[r][1] = fma(float(xv[3]), b1[3], acc[r][1]);
+            }
+        }
+    }
+}
+
+template <typename Scale, typename Signs>
+inline void trellis_exact_fwht128_row(const threadgroup float* smem_row,
+                                      Scale rs, float rs_scale,
+                                      Signs osign, int col, uint lane,
+                                      thread float* zz) {
+    #pragma clang fp reassociate(off) contract(off)
+    const int rb = 4 * int(lane);
+    const int col_n = col + rb;
+    const float4 v = *(const threadgroup float4*)(smem_row + rb);
+    zz[0] = v.x * (float(rs[col_n]) * rs_scale);
+    zz[1] = v.y * (float(rs[col_n + 1]) * rs_scale);
+    zz[2] = v.z * (float(rs[col_n + 2]) * rs_scale);
+    zz[3] = v.w * (float(rs[col_n + 3]) * rs_scale);
+    fwht128_simd(zz, lane);
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        zz[q] = with_sign(zz[q], osign, col_n + q);
+    }
+}
+)metal";
+
+inline constexpr auto exact_prefill_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int S = K / XG;
+    constexpr int SG_M = BM / 8;
+    constexpr int NUM_SG = BM == 32 ? 8 : 4;
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
+
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int sg_m = tid >> 6;
+    const int col_pair = tid & 63;
+    const int m_off = sg_m * 8;
+    const int n0 = 2 * col_pair;
+    const int n1 = n0 + 1;
+    const int col = int(threadgroup_position_in_grid.x) * BN;
+    const int row = int(threadgroup_position_in_grid.y) * BM;
+    const int len = min(BM, rows - row);
+    const int m_act = min(8, max(0, len - m_off));
+
+    union alignas(16) ExactPrefillSmem {
+        struct {
+            uchar4 b[4][4][129];
+            half xh[BM][64];
+        } tile;
+        float epilogue[8][128];
+    };
+    threadgroup ExactPrefillSmem smem;
+
+    float total[8][2];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        total[r][0] = 0.0f;
+        total[r][1] = 0.0f;
+    }
+
+    for (int split = 0; split < S; ++split) {
+        float acc[8][2];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            acc[r][0] = 0.0f;
+            acc[r][1] = 0.0f;
+        }
+        const int first = split * XG;
+        for (int c = first; c < first + XG; c += BK) {
+            if constexpr (BM == 32) {
+                if (tid < 128) {
+                    trellis_exact_load_b_tile<K, W, STEP, FINE>(w, col, c, tid, smem.tile.b);
+                } else {
+                    trellis_exact_load_xh_tile<BM, K>(xh, row, len, c, tid, smem.tile.xh);
+                }
+            } else {
+                trellis_exact_load_b_tile<K, W, STEP, FINE>(w, col, c, tid, smem.tile.b);
+                trellis_exact_load_xh_tile<BM, K>(xh, row, len, c, tid, smem.tile.xh);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (m_act > 0) {
+                if (m_act <= 4) {
+                    trellis_exact_fma_tile<4>(smem.tile.b, smem.tile.xh, m_off, n0, n1, acc);
+                } else {
+                    trellis_exact_fma_tile<8>(smem.tile.b, smem.tile.xh, m_off, n0, n1, acc);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (m_act > 0) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < m_act) {
+                    const float offset = centre * xsum[size_t(row + m_off + r) * S + split];
+                    total[r][0] += acc[r][0] * (64.0f * 16777216.0f) - offset;
+                    total[r][1] += acc[r][1] * (64.0f * 16777216.0f) - offset;
+                }
+            }
+        }
+    }
+
+    const auto osign = signs + K / 32;
+    const int rb = 4 * int(lane);
+    #pragma unroll
+    for (int g = 0; g < SG_M; ++g) {
+        const int m_base_g = g * 8;
+        const int m_act_g = min(8, max(0, len - m_base_g));
+        if (m_act_g <= 0) break;
+        if (sg_m == g) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < m_act_g) {
+                    smem.epilogue[r][n0] = total[r][0];
+                    smem.epilogue[r][n1] = total[r][1];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int r = sg; r < 8; r += NUM_SG) {
+            if (r < m_act_g) {
+                float zz[4];
+                trellis_exact_fwht128_row(smem.epilogue[r], rs, rs_scale, osign, col, lane, zz);
+                device bfloat* dst = y + size_t(row + m_base_g + r) * N + col + rb;
+                dst[0] = bfloat(zz[0]);
+                dst[1] = bfloat(zz[1]);
+                dst[2] = bfloat(zz[2]);
+                dst[3] = bfloat(zz[3]);
+            }
+        }
+        if (g + 1 < SG_M) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+)metal";
+
+inline thread_local uint64_t exact_prefill_calls = 0;
+
+inline array dense_prefill_exact(const TrellisLinearEntry& tr, const array& x) {
+    static const std::string header =
+        std::string(signs_header) + codes_header + nax_rows_header + exact_prefill_header;
+    static const auto kernel = vf::metal_kernel(
+        "trellis_dense_prefill_exact", {"w", "xh", "xsum", "rs", "signs", "rows"}, {"y"},
+        exact_prefill_source, header);
+    const int rows = x.shape(0);
+    const int xg = rotation_group(tr.rot_in);
+    const auto spec = parameters(tr.code);
+    const float rs_scale = rscale_normalizer(tr.rot_in, false);
+    const auto rotated = rotate(tr, x, rows, false);
+    constexpr int bn = 128;
+    const int n_tiles = tr.n / bn;
+    const int bm = size_t((rows + 31) / 32) * size_t(n_tiles) < 64 ? 16 : 32;
+    const int m_tiles = (rows + bm - 1) / bm;
+    const int tgroup = bm == 32 ? 256 : 128;
+    ++exact_prefill_calls;
+    return kernel(
+        {tr.words, rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
+        {{rows, tr.n}}, {mx::bfloat16}, {tgroup * n_tiles, m_tiles, 1}, {tgroup, 1, 1},
+        {{"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", xg}, {"W", static_cast<int>(tr.code)},
+         {"STEP", spec.step}, {"FINE", spec.fine},
+         {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
 inline constexpr auto nax_prefill_header = R"metal(
 inline uint4 trellis_load_half8_bits(const device half* p) { return *(const device uint4*)p; }
 inline uint4 trellis_load_half8_bits(const constant half* p) { return *(const constant uint4*)p; }
@@ -1205,6 +1445,9 @@ inline array project_linear(const TrellisLinearEntry& tr, const array& x,
         }
         constexpr int chunk = decode_tile_rows;
         if (rows <= chunk) return dense_decode(tr, flat);
+        if (nax_prefill_supported(tr) && mx::default_device() == mx::Device::gpu) {
+            return dense_prefill_exact(tr, flat);
+        }
         std::vector<array> chunks;
         chunks.reserve((rows + chunk - 1) / chunk);
         for (int start = 0; start < rows; start += chunk) {
