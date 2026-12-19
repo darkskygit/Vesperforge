@@ -1150,6 +1150,7 @@ inline constexpr auto exact_prefill_source = R"metal(
 )metal";
 
 inline thread_local uint64_t exact_prefill_calls = 0;
+inline thread_local uint64_t nax_prefill_calls = 0;
 
 inline array dense_prefill_exact(const TrellisLinearEntry& tr, const array& x) {
     static const std::string header =
@@ -1369,6 +1370,7 @@ inline array dense_prefill_nax(const TrellisLinearEntry& tr, const std::vector<a
     const int n_tiles = tr.n / bn;
     const auto spec = parameters(tr.code);
     const float rs_scale = rscale_normalizer(tr.rot_in, false);
+    ++nax_prefill_calls;
     return kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
         {{rows, tr.n}}, {mx::bfloat16}, {nax_threads * n_tiles, m_tiles, 1}, {nax_threads, 1, 1},
@@ -1404,6 +1406,7 @@ inline array prefill_tiles(const TrellisLinearEntry& tr, const std::vector<array
         {threads * (tr.n / bn), tiles, splits}, {threads, 1, 1},
         {{"N", tr.n}, {"K", tr.k}, {"S", splits}, {"W", static_cast<int>(tr.code)},
          {"STEP", spec.step}, {"FINE", spec.fine}}, std::nullopt, false, mx::Device::gpu)[0];
+    if (nax) ++nax_prefill_calls;
     return finish(tr, partial, rotated[1], spec.centre, true);
 }
 

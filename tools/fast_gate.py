@@ -32,6 +32,26 @@ SCHEMA_VERSION = 1
 KL_NEG_TOL = -1e-6
 # Upper limits by zero-based context bucket index in src/precision.rs.
 CONTEXT_BUCKETS = (8192, 16384, 32768, 65536, 262144, None)
+DEEPSEEK_WIDE_ROWS = 16
+DEEPSEEK_MAX_WIDE_ROWS = 32
+DS41_PLAN_NAMES = (
+    "C_DS41_PREFILL",
+    "C_DS41_VERIFY_NAX",
+    "C_DS41_TRELLIS_PREFILL",
+    "C_DS41_TRELLIS_NAX",
+)
+
+
+def _load_plan_catalog():
+    catalog_path = Path(__file__).resolve().with_name("lossy_gate_plans.json")
+    plans = json.loads(catalog_path.read_text(encoding="utf-8"))["plans"]
+    return {name: int(value) for name, value in plans.items()}
+
+
+PLAN_CATALOG = _load_plan_catalog()
+DS41_PLAN_BITS = {name: PLAN_CATALOG[name] for name in DS41_PLAN_NAMES}
+DS41_ALL_MASK = sum(DS41_PLAN_BITS.values())
+DS41_DECODE_MASK = DS41_PLAN_BITS["C_DS41_VERIFY_NAX"] | DS41_PLAN_BITS["C_DS41_TRELLIS_NAX"]
 
 RECEIPT_HELP = """
 Use the scope from plan-matrix. Pass the frozen JSON manifest to both
@@ -131,6 +151,30 @@ def candidate_plan(value):
     if isinstance(value, str) and value != "EXACT" and re.fullmatch(r"[A-Z][A-Z0-9_]*", value):
         return value
     raise ValueError("candidate_plan must name a candidate or give a nonzero u32 mask")
+
+
+def plan_width_ineligible_reason(plan, width):
+    bits = None
+    if plan in PLAN_CATALOG:
+        bits = PLAN_CATALOG[plan]
+    elif isinstance(plan, str) and re.fullmatch(r"0[xX][0-9a-fA-F]+", plan):
+        bits = int(plan, 16)
+    if bits is not None and (bits & DS41_ALL_MASK) != 0:
+        if (bits & ~DS41_ALL_MASK) != 0:
+            return "DeepSeek candidate plan must not include non-DeepSeek bits"
+        if (bits & DS41_DECODE_MASK) == 0:
+            return "prefill-only DeepSeek plan requires a decode acceleration bit"
+        if width > DEEPSEEK_MAX_WIDE_ROWS:
+            return f"DeepSeek batch width must be at most {DEEPSEEK_MAX_WIDE_ROWS}"
+        if (bits & DS41_PLAN_BITS["C_DS41_VERIFY_NAX"]) != 0:
+            if width == 1:
+                return "W = 1 uses exact precision"
+            if width < DEEPSEEK_WIDE_ROWS:
+                return f"C_DS41_VERIFY_NAX requires exact_W >= {DEEPSEEK_WIDE_ROWS}"
+        return None
+    if width == 1:
+        return "W = 1 uses exact precision"
+    return None
 
 
 def validate_scope(scope, ladder):
@@ -499,8 +543,9 @@ def evaluate(scope, records, suite_data):
         raise ValueError("suite_sha256 differs from suite manifest file")
     ladder, expected = parse_suite(suite_data)
     scope = validate_scope(scope, ladder)
-    if scope["exact_W"] == 1:
-        return refusal(scope, "W = 1 uses exact precision")
+    ineligible = plan_width_ineligible_reason(scope["candidate_plan"], scope["exact_W"])
+    if ineligible is not None:
+        return refusal(scope, ineligible)
     cases = {neighbor: {"comparison": {}, "replay": {}} for neighbor in NEIGHBORS}
     for index, record in enumerate(records, start=1):
         try:
@@ -538,9 +583,10 @@ def evaluate(scope, records, suite_data):
 
 def plan_matrix(scope, suite_cells):
     width = scope["exact_W"]
-    if width == 1:
+    ineligible = plan_width_ineligible_reason(scope["candidate_plan"], width)
+    if ineligible is not None:
         return {
-            "scope": scope, "eligible": False,
+            "scope": scope, "eligible": False, "ineligible_reason": ineligible,
             "arms": {"exact": {"precision": "exact", "quant": scope["quant"]}},
         }
     return {

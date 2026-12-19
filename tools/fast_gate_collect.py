@@ -109,7 +109,7 @@ def command_matrix(args, suite_data):
         raise ValueError(f"--width must be at most {MAX_BATCH_WIDTH}")
     matrix = gate.plan_matrix(scope, cells)
     if not matrix["eligible"]:
-        raise ValueError("W = 1 uses exact precision and has no paired receipt")
+        raise ValueError(matrix.get("ineligible_reason", "W = 1 uses exact precision and has no paired receipt"))
     for name, arm in matrix["arms"].items():
         if name == "lower_quant":
             model = args.lower_model if args.lower_model is not None else "<lower-model>"
@@ -124,17 +124,24 @@ def command_matrix(args, suite_data):
     return matrix
 
 
-def planned_cases(matrix):
-    return {
+def ordered_cases(matrix):
+    return [
         (cell["neighbor"], kind, case)
         for cell in matrix["cells"] for kind in KINDS for case in cell[f"{kind}_case_ids"]
-    }
+    ]
 
 
-def run_probe(command, matrix, suite_data):
+def planned_cases(matrix):
+    return set(ordered_cases(matrix))
+
+
+def run_probe(command, matrix, suite_data, case_filter=None):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("VESPERFORGE_", "MLX_", "METAL_", "MTL_"))}
-    request = json.dumps({"matrix": matrix, "suite_json": suite_data.decode("utf-8")}, allow_nan=False)
+    payload = {"matrix": matrix, "suite_json": suite_data.decode("utf-8")}
+    if case_filter is not None:
+        payload["case_filter"] = case_filter
+    request = json.dumps(payload, allow_nan=False)
     request_bytes = (request + "\n").encode("utf-8")
     stderr_chunks = []
     thread_errors = []
@@ -220,28 +227,113 @@ def run_probe(command, matrix, suite_data):
             yield gate.decode_json(line)
 
 
-def collect(matrix, rows):
-    """Validate probe evidence and retain observations for the evaluator."""
+def validate_record_row(row, scope, label):
+    """Validate one paired record object and return its key and canonical JSON line."""
+    row = gate.object_value(row, label)
+    if "error" in row:
+        raise ValueError(f"probe failed: {row['error']}")
+    key, _ = gate.parse_record(row, scope)
+    if "applied_plan" not in row["arms"]["candidate"]:
+        raise ValueError("candidate.applied_plan must be reported, using null for an unused plan")
+    return key, json.dumps(row, allow_nan=False)
+
+
+def collect_row_map(matrix, rows, expected_cases=None):
+    """Validate probe evidence for a full run or chunk and return a key-to-JSONL map."""
     scope = matrix["scope"]
-    remaining = planned_cases(matrix)
-    lines = [json.dumps({"scope": scope}, allow_nan=False)]
+    remaining = set(planned_cases(matrix) if expected_cases is None else expected_cases)
+    collected = {}
     for index, row in enumerate(rows, 1):
         try:
-            row = gate.object_value(row, "probe row")
-            if "error" in row:
-                raise ValueError(f"probe failed: {row['error']}")
-            key, _ = gate.parse_record(row, scope)
+            key, line = validate_record_row(row, scope, "probe row")
             if key not in remaining:
                 raise ValueError(f"unexpected or duplicate case {key!r}")
-            if "applied_plan" not in row["arms"]["candidate"]:
-                raise ValueError("candidate.applied_plan must be reported, using null for an unused plan")
-            lines.append(json.dumps(row, allow_nan=False))
+            collected[key] = line
         except (OverflowError, ValueError) as error:
             raise ValueError(f"probe row {index}: {error}") from error
         remaining.remove(key)
     if remaining:
         raise ValueError(f"probe omitted {len(remaining)} cases, first {min(remaining)!r}")
+    return collected
+
+
+def collect_rows(matrix, rows, expected_cases=None):
+    """Validate probe evidence for a full run or chunk and return JSONL record lines."""
+    order = ordered_cases(matrix) if expected_cases is None else list(expected_cases)
+    collected = collect_row_map(matrix, rows, expected_cases)
+    return [collected[key] for key in order]
+
+
+def collect(matrix, rows):
+    """Validate probe evidence and retain observations for the evaluator."""
+    scope = matrix["scope"]
+    header = json.dumps({"scope": scope}, allow_nan=False)
+    lines = [header, *collect_rows(matrix, rows)]
     return "\n".join(lines) + "\n"
+
+
+def read_completed_cases(path, matrix):
+    """Validate an existing partial JSONL receipt and return its completed case map."""
+    raw = Path(path).read_text(encoding="utf-8")
+    nonempty = [line for line in raw.split("\n") if line.strip()]
+    if not nonempty:
+        return {}
+    header = gate.decode_json(nonempty[0])
+    if not isinstance(header, dict) or set(header) != {"scope"}:
+        raise ValueError("existing receipt must start with an object containing only scope")
+    scope = matrix["scope"]
+    if header["scope"] != scope:
+        raise ValueError("existing receipt scope differs from requested matrix scope")
+    planned = planned_cases(matrix)
+    completed = {}
+    for index, line in enumerate(nonempty[1:], 1):
+        try:
+            key, canonical = validate_record_row(gate.decode_json(line), scope, f"existing receipt row {index}")
+            if key not in planned:
+                raise ValueError(f"unexpected case {key!r}")
+            if key in completed:
+                raise ValueError(f"duplicate case {key!r}")
+            completed[key] = canonical
+        except (OverflowError, ValueError) as error:
+            raise ValueError(f"existing receipt row {index}: {error}") from error
+    return completed
+
+
+def collect_chunked(command, matrix, suite_data, out_path, chunk_cases=None, resume=False):
+    """Collect paired evidence in crash-atomic chunks with optional resume."""
+    scope = matrix["scope"]
+    all_cases = ordered_cases(matrix)
+    completed = {}
+    dest = None if out_path is None or out_path == "-" else Path(out_path)
+    if resume:
+        if dest is None:
+            raise ValueError("--resume requires --out to name a file")
+        if dest.exists():
+            completed = read_completed_cases(dest, matrix)
+    remaining = [case for case in all_cases if case not in completed]
+    if not remaining:
+        return
+    step = len(remaining) if chunk_cases is None else chunk_cases
+    header_line = json.dumps({"scope": scope}, allow_nan=False)
+    wrote_stdout_header = False
+    for start in range(0, len(remaining), step):
+        chunk = remaining[start:start + step]
+        case_filter = [{"neighbor": n, "kind": k, "case_id": c} for n, k, c in chunk]
+        chunk_map = collect_row_map(
+            matrix,
+            run_probe(command, matrix, suite_data, case_filter=case_filter),
+            chunk,
+        )
+        completed.update(chunk_map)
+        if dest is None:
+            if not wrote_stdout_header:
+                sys.stdout.write(header_line + "\n")
+                wrote_stdout_header = True
+            sys.stdout.write("\n".join(chunk_map[key] for key in chunk) + "\n")
+            sys.stdout.flush()
+        else:
+            ordered_lines = [header_line, *(completed[key] for key in all_cases if key in completed)]
+            write_receipt(dest, "\n".join(ordered_lines) + "\n")
 
 
 def write_receipt(path, receipt):
@@ -253,6 +345,8 @@ def write_receipt(path, receipt):
     try:
         with tmp:
             tmp.write(receipt)
+            tmp.flush()
+            os.fsync(tmp.fileno())
         os.replace(tmp.name, dest)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
@@ -333,7 +427,7 @@ def main(argv=None):
     parser.add_argument("--model-id")
     parser.add_argument("--quant")
     parser.add_argument("--candidate-plan")
-    parser.add_argument("--width", type=int, help=f"paired batch width (2 to {MAX_BATCH_WIDTH})")
+    parser.add_argument("--width", type=int, help=f"paired batch width (1 to {MAX_BATCH_WIDTH})")
     parser.add_argument("--context-bucket", type=int)
     parser.add_argument("--commit", help="full Git object ID of the measured engine")
     parser.add_argument("--seed", action="append", type=int, help="repeat for each sampling seed (default: 0 to 7)")
@@ -344,10 +438,16 @@ def main(argv=None):
     parser.add_argument("--vf-bin", default="vesperforge")
     parser.add_argument("--gate-bin", default="vesperforge-lossy-gate")
     parser.add_argument("--out", help="write the paired JSONL receipt to this path (default: stdout)")
+    parser.add_argument("--chunk-cases", type=int, help="collect at most N cases per probe invocation and fsync each chunk")
+    parser.add_argument("--resume", action="store_true", help="skip cases already recorded in --out when scope matches")
     args = parser.parse_args(argv)
     try:
         if args.self_test:
             return self_test()
+        if args.chunk_cases is not None and args.chunk_cases < 1:
+            raise ValueError("--chunk-cases must be an integer >= 1")
+        if args.resume and (args.out is None or args.out == "-"):
+            raise ValueError("--resume requires --out to name a file")
         required = ["suite", "model_id", "quant", "candidate_plan", "width", "context_bucket", "commit"]
         if not args.dry_run:
             required.extend(["model", "lower_model"])
@@ -366,8 +466,12 @@ def main(argv=None):
             print(json.dumps({"gate_command": command, "matrix": matrix, "case_counts": counts,
                               "arm_runs": len(gate.ARMS) * len(cases)}, indent=2, allow_nan=False))
             return 0
-        receipt = collect(matrix, run_probe(command, matrix, suite_data))
-        write_receipt(args.out, receipt)
+        if args.chunk_cases is not None or args.resume:
+            collect_chunked(command, matrix, suite_data, args.out,
+                            chunk_cases=args.chunk_cases, resume=args.resume)
+        else:
+            receipt = collect(matrix, run_probe(command, matrix, suite_data))
+            write_receipt(args.out, receipt)
     except (ArithmeticError, OSError, ValueError) as error:
         parser.error(str(error))
     return 0

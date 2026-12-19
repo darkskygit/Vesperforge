@@ -5777,6 +5777,14 @@ impl TextSession<'_> {
         res
     }
 
+    /// Decode `token` and return full logits while capturing them in `slot` (0 exact, 1 cand).
+    pub fn decode_capture(&mut self, token: u32, slot: i32) -> Result<TextOutput, TextError> {
+        self.capture_scores(slot)?;
+        let res = self.decode(token);
+        let _ = self.capture_scores(-1);
+        res
+    }
+
     /// Compare `exact` (slot 0) against `cand` (slot 1) on the device and release both captures.
     pub fn compare_captured(
         exact: &mut Self, cand: &mut Self, target: Option<u32>,
@@ -5788,6 +5796,17 @@ impl TextSession<'_> {
             )
         })?;
         Ok(stats)
+    }
+
+    /// Read and release the captured FP32 logits in `slot` (0 or 1).
+    pub fn take_captured_logits(&mut self, slot: i32) -> Result<Vec<f32>, TextError> {
+        let mut logits = vec![0.0f32; self.model.vocab_size()];
+        native_call(|err, cap| unsafe {
+            vf_text_session_take_captured(
+                self.native.as_ptr(), slot, logits.as_mut_ptr(), logits.len(), err, cap,
+            )
+        })?;
+        Ok(logits)
     }
 
     /// Relative Frobenius distance `||S_cand - S_exact|| / ||S_exact||` across two sessions.
@@ -8581,6 +8600,16 @@ pub fn reset_dsv41_trellis_nax_hits() {
     unsafe { vf_dsv41_reset_trellis_nax_hits() }
 }
 
+/// Read the current thread's DeepSeek Trellis NAX prefill launch count.
+pub fn dsv41_trellis_prefill_hits() -> u64 {
+    unsafe { vf_dsv41_trellis_prefill_hits() }
+}
+
+/// Reset the current thread's DeepSeek Trellis NAX prefill launch count.
+pub fn reset_dsv41_trellis_prefill_hits() {
+    unsafe { vf_dsv41_reset_trellis_prefill_hits() }
+}
+
 /// Calls and rows for unmasked then masked sharded DeepSeek Indexer selection.
 pub fn dsv41_indexer_shard_stats() -> [u64; 4] {
     let mut counts = [0; 4];
@@ -8607,6 +8636,8 @@ unsafe extern "C" {
     fn vf_dsv41_reset_verify_nax_hits();
     fn vf_dsv41_trellis_nax_hits() -> u64;
     fn vf_dsv41_reset_trellis_nax_hits();
+    fn vf_dsv41_trellis_prefill_hits() -> u64;
+    fn vf_dsv41_reset_trellis_prefill_hits();
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;
     fn vf_text_model_has_nax_sdpa(model: *const c_void) -> bool;
     fn vf_text_model_has_qwen27_dflash2_nax_qmv(model: *const c_void) -> bool;
@@ -9064,6 +9095,10 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_text_sessions_compare(
         exact: *mut c_void, cand: *mut c_void, target: u32, out: *mut DualStats,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_take_captured(
+        session: *mut c_void, slot: i32, out: *mut f32, len: usize,
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_sessions_state_distance(

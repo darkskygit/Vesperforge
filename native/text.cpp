@@ -7585,6 +7585,30 @@ int vf_text_sessions_compare(void* exact_handle, void* cand_handle, uint32_t tar
     });
 }
 
+// Read the captured FP32 readout from `slot` (0 or 1) into `out` and release the slot.
+int vf_text_session_take_captured(void* handle, int32_t slot, float* out, size_t len,
+                                  char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || slot < 0 || slot > 1 || !out) {
+            throw std::invalid_argument("invalid captured score readout arguments");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        auto scores = std::move(session.captured[static_cast<size_t>(slot)]);
+        session.captured[static_cast<size_t>(slot)].reset();
+        if (!scores) {
+            throw std::invalid_argument("no captured scores in slot");
+        }
+        auto flat = vf::mx::contiguous(
+            vf::mx::astype(vf::mx::reshape(*scores, {-1}), vf::mx::float32, vf::mx::Device::gpu),
+            false, vf::mx::Device::gpu);
+        vf::mx::eval(flat);
+        if (flat.size() != len) {
+            throw std::invalid_argument("captured score buffer size mismatch");
+        }
+        std::memcpy(out, flat.data<float>(), len * sizeof(float));
+    });
+}
+
 // Compare the current recurrent states across two sessions of the same model:
 // ||S_cand - S_exact|| / ||S_exact||.
 int vf_text_sessions_state_distance(void* exact_handle, void* cand_handle, float* out,
@@ -8233,6 +8257,15 @@ extern "C" uint64_t vf_dsv41_trellis_nax_hits() noexcept {
 
 extern "C" void vf_dsv41_reset_trellis_nax_hits() noexcept {
     vf::trellis::nax_rows_calls = 0;
+}
+
+extern "C" uint64_t vf_dsv41_trellis_prefill_hits() noexcept {
+    return vf::trellis::nax_prefill_calls + vf::trellis_moe::nax_launches;
+}
+
+extern "C" void vf_dsv41_reset_trellis_prefill_hits() noexcept {
+    vf::trellis::nax_prefill_calls = 0;
+    vf::trellis_moe::nax_launches = 0;
 }
 
 extern "C" void vf_dsv41_indexer_shard_stats(uint64_t* out) noexcept {

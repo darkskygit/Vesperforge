@@ -101,6 +101,9 @@ impl Plan {
     /// Explicit Trellis NAX candidate for greedy DeepSeek-V4.1 decode and verification.
     pub const C_DS41_TRELLIS_NAX: Self = Self(1 << 27);
     const DS41_DECODE_NAX: Self = Self::C_DS41_VERIFY_NAX.union(Self::C_DS41_TRELLIS_NAX);
+    const DS41_NAX_ALL: Self = Self::DS41_DECODE_NAX
+        .union(Self::C_DS41_TRELLIS_PREFILL)
+        .union(Self::C_DS41_PREFILL);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -262,12 +265,12 @@ impl Plan {
         }
     }
 
-    /// Strip DeepSeek NAX decode candidates when the model is not DeepSeek-V4.1 or the device lacks NAX.
+    /// Strip DeepSeek NAX candidates when the model is not DeepSeek-V4.1 or the device lacks NAX.
     pub const fn admit_dsv41_verify_nax(self, model: ModelKind, has_nax: bool) -> Self {
         if matches!(model, ModelKind::DeepSeek41) && has_nax {
             self
         } else {
-            self.without(Self::DS41_DECODE_NAX)
+            self.without(Self::DS41_NAX_ALL)
         }
     }
 
@@ -1169,6 +1172,10 @@ mod tests {
         assert_eq!(both.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), both);
         assert_eq!(both.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
         assert_eq!(plan.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
+        let all_dsv41_nax = both | Plan::C_DS41_TRELLIS_PREFILL | Plan::C_DS41_PREFILL;
+        assert_eq!(all_dsv41_nax.admit_dsv41_verify_nax(ModelKind::DeepSeek41, true), all_dsv41_nax);
+        assert_eq!(all_dsv41_nax.admit_dsv41_verify_nax(ModelKind::DeepSeek41, false), Plan::EXACT);
+        assert_eq!(all_dsv41_nax.admit_dsv41_verify_nax(ModelKind::Qwen27, true), Plan::EXACT);
         assert_eq!(effective_plain_decode_plans(&[plan], |_| false), vec![plan]);
         assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(plan)));
     }

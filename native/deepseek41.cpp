@@ -2443,6 +2443,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_moe_exact_prefill;
     uint64_t saved_trellis_rows;
     uint64_t saved_trellis_exact_prefill;
+    uint64_t saved_trellis_nax_prefill;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_shared(shared_ffn::calls),
@@ -2450,7 +2451,8 @@ struct RestorePrewarmCalls {
           saved_trellis_moe_nax(trellis_moe::nax_launches),
           saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
-          saved_trellis_exact_prefill(trellis::exact_prefill_calls) {}
+          saved_trellis_exact_prefill(trellis::exact_prefill_calls),
+          saved_trellis_nax_prefill(trellis::nax_prefill_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         shared_ffn::calls = saved_shared;
@@ -2459,6 +2461,7 @@ struct RestorePrewarmCalls {
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis::nax_rows_calls = saved_trellis_rows;
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
+        trellis::nax_prefill_calls = saved_trellis_nax_prefill;
     }
 };
 

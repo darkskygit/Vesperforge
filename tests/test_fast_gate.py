@@ -13,7 +13,7 @@ import unittest
 from tools import fast_gate as gate
 
 
-def fixture(n=gate.MIN_P99_N, width=2):
+def fixture(n=gate.MIN_P99_N, width=2, plan="C_TEST"):
     ladder = ["q8", "q6", "q5", "q4"]
     manifest = {
         "quant_ladder": ladder,
@@ -26,10 +26,11 @@ def fixture(n=gate.MIN_P99_N, width=2):
         },
     }
     suite = json.dumps(manifest, sort_keys=True).encode()
+    normalized_plan = gate.candidate_plan(plan)
     scope = {
         "schema_version": 1, "model_id": "example/test-model", "quant": "q6",
         "lower_quant": "q5", "quant_ladder": ladder,
-        "candidate_plan": "C_TEST", "exact_W": width, "commit": "1" * 40,
+        "candidate_plan": normalized_plan, "exact_W": width, "commit": "1" * 40,
         "context_bucket": 2, "external_draft": False,
         "suite_sha256": hashlib.sha256(suite).hexdigest(), "sampling_seeds": [1, 2, 3, 4],
     }
@@ -65,7 +66,7 @@ def fixture(n=gate.MIN_P99_N, width=2):
                     **observations(name), "kl": kl, "nll": exact_nll + loss, "speed": base_speed * speed_ratio,
                     "task_correct": correct, "format_ok": exact_format, "sampled": sampled,
                 }
-            arms["candidate"].update(applied_plan="C_TEST", coverage_hits=2, stock_fallback=False)
+            arms["candidate"].update(applied_plan=normalized_plan, coverage_hits=2, stock_fallback=False)
             arms["one_ulp"].update(ulp_perturbations=5, max_perturbation_ulp=1)
             records.append({
                 "kind": "comparison", "neighbor": neighbor, "case_id": f"answer-{index}",
@@ -78,7 +79,7 @@ def fixture(n=gate.MIN_P99_N, width=2):
             }
             for name in gate.ARMS
         }
-        arms["candidate"].update(applied_plan="C_TEST", coverage_hits=1, stock_fallback=False)
+        arms["candidate"].update(applied_plan=normalized_plan, coverage_hits=1, stock_fallback=False)
         arms["one_ulp"].update(ulp_perturbations=20, max_perturbation_ulp=1)
         records.append({"kind": "replay", "neighbor": neighbor, "case_id": "tools", "arms": arms})
     return scope, records, suite
@@ -373,6 +374,59 @@ class FastGateTests(unittest.TestCase):
             self.assertEqual(exited.exception.code, 2)
             self.assertIn("--out must differ from --records", error.getvalue())
             self.assertEqual(records.read_bytes(), data)
+
+    def test_singleton_eligibility_separates_trellis_and_wide_verify_plans(self):
+        for plan in ("C_DS41_TRELLIS_NAX", "0x0c000000", "0x0c400000"):
+            with self.subTest(singleton_plan=plan):
+                scope, rows, suite = fixture(width=1, plan=plan)
+                matrix = gate.plan_matrix(scope, gate.parse_suite(suite)[1])
+                self.assertTrue(matrix["eligible"])
+                self.assertEqual(set(matrix["arms"]), set(gate.ARMS))
+                self.assertTrue(all(cell["neighbor_lanes"] == 0 for cell in matrix["cells"]))
+                verdict = gate.evaluate(scope, rows, suite)
+                self.assertEqual(verdict["verdict"], "CERTIFIED", verdict["issues"])
+                self.assertEqual(verdict["exact_W"], 1)
+                self.assertEqual(verdict["candidate_plan"], gate.candidate_plan(plan))
+
+        for plan in ("C_DS41_TRELLIS_PREFILL", "C_DS41_PREFILL", "0x04400000"):
+            for width in (1, 16):
+                with self.subTest(prefill_only=plan, width=width):
+                    scope, rows, suite = fixture(width=width, plan=plan)
+                    matrix = gate.plan_matrix(scope, gate.parse_suite(suite)[1])
+                    self.assertFalse(matrix["eligible"])
+                    verdict = gate.evaluate(scope, rows, suite)
+                    self.assertEqual(verdict["verdict"], "NOT_CERTIFIED")
+                    self.assertIn("prefill-only DeepSeek plan", verdict["issues"][0])
+
+        for plan in ("C_DS41_VERIFY_NAX", "0x02000000", "0x0e000000"):
+            for bad_width in (1, 2, 15):
+                with self.subTest(wide_plan=plan, bad_width=bad_width):
+                    scope_bad, rows_bad, suite = fixture(width=bad_width, plan=plan)
+                    matrix_bad = gate.plan_matrix(scope_bad, gate.parse_suite(suite)[1])
+                    self.assertFalse(matrix_bad["eligible"])
+                    self.assertEqual(matrix_bad["arms"], {
+                        "exact": {"precision": "exact", "quant": scope_bad["quant"]},
+                    })
+                    verdict_bad = gate.evaluate(scope_bad, rows_bad, suite)
+                    self.assertEqual(verdict_bad["verdict"], "NOT_CERTIFIED")
+
+            with self.subTest(wide_plan=plan, width=16):
+                scope_w16, rows_w16, suite_w16 = fixture(width=16, plan=plan)
+                matrix_w16 = gate.plan_matrix(scope_w16, gate.parse_suite(suite_w16)[1])
+                self.assertTrue(matrix_w16["eligible"])
+                self.assertTrue(all(cell["neighbor_lanes"] == 15 for cell in matrix_w16["cells"]))
+                verdict_w16 = gate.evaluate(scope_w16, rows_w16, suite_w16)
+                self.assertEqual(verdict_w16["verdict"], "CERTIFIED", verdict_w16["issues"])
+                self.assertEqual(verdict_w16["exact_W"], 16)
+
+        for width in (2, 16):
+            with self.subTest(mixed_ds41_mask="0x0e000001", width=width):
+                scope_mix, rows_mix, suite_mix = fixture(width=width, plan="0x0e000001")
+                matrix_mix = gate.plan_matrix(scope_mix, gate.parse_suite(suite_mix)[1])
+                self.assertFalse(matrix_mix["eligible"])
+                verdict_mix = gate.evaluate(scope_mix, rows_mix, suite_mix)
+                self.assertEqual(verdict_mix["verdict"], "NOT_CERTIFIED")
+                self.assertIn("non-DeepSeek bits", verdict_mix["issues"][0])
 
 
 def self_test():

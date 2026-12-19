@@ -88,6 +88,41 @@ class FastGateCollectTests(unittest.TestCase):
         self.assertTrue(all(cell["neighbor_lanes"] == 31 and cell["replay_rounds"] == 20
                             for cell in matrix["cells"]))
 
+    def test_dry_run_accepts_singleton_trellis_plans_and_rejects_wide_plans_at_width_one(self):
+        for plan, normalized in (
+            ("0x0c000000", "0xc000000"),
+            ("C_DS41_TRELLIS_NAX", "C_DS41_TRELLIS_NAX"),
+        ):
+            with self.subTest(singleton_plan=plan):
+                run = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "1")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                matrix = json.loads(run.stdout)["matrix"]
+                self.assertTrue(matrix["eligible"])
+                self.assertEqual(matrix["scope"]["exact_W"], 1)
+                self.assertEqual(matrix["scope"]["candidate_plan"], normalized)
+                self.assertTrue(all(cell["neighbor_lanes"] == 0 for cell in matrix["cells"]))
+                self.assertEqual(matrix["arms"]["candidate"]["argv"][-2:], ["--streams", "1"])
+                self.assertEqual(matrix["arms"]["candidate"]["environment"],
+                                 {collector.CANDIDATE_ENV: normalized})
+        for plan in ("C_DS41_TRELLIS_PREFILL", "C_DS41_PREFILL"):
+            with self.subTest(prefill_only=plan):
+                run = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "1")
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("prefill-only DeepSeek plan", run.stderr)
+        for plan in ("C_DS41_VERIFY_NAX", "0x0e000000"):
+            with self.subTest(wide_plan=plan):
+                run = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "1")
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("W = 1 uses exact precision", run.stderr)
+                run_w2 = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "2")
+                self.assertEqual(run_w2.returncode, 2)
+                self.assertIn("C_DS41_VERIFY_NAX requires exact_W >= 16", run_w2.stderr)
+                run_w16 = self.cli("--dry-run", *self.args, "--candidate-plan", plan, "--width", "16")
+                self.assertEqual(run_w16.returncode, 0, run_w16.stderr)
+                matrix_w16 = json.loads(run_w16.stdout)["matrix"]
+                self.assertTrue(matrix_w16["eligible"])
+                self.assertTrue(all(cell["neighbor_lanes"] == 15 for cell in matrix_w16["cells"]))
+
     def test_dry_run_rejects_invalid_manifest_and_scope(self):
         checkpoint = self.root / "model"
         checkpoint.mkdir()
@@ -454,6 +489,111 @@ sys.stdout.flush()
                 list(collector.run_probe(["probe"], {}, b"{}"))
         self.assertTrue(killed.is_set())
         self.assertEqual(unblocked_by_kill, [True])
+
+    def test_chunked_and_resumed_collection_matches_single_shot_evaluation(self):
+        log_path = self.root / "probe_calls.jsonl"
+        probe = self.executable("chunk probe", f'''import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {str(ROOT)!r})
+from tools import fast_gate_collect as collector
+request = json.load(sys.stdin)
+matrix = request["matrix"]
+case_filter = request.get("case_filter")
+with open({str(log_path)!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(case_filter) + "\\n")
+selected = None if case_filter is None else {{
+    (item["neighbor"], item["kind"], item["case_id"]) for item in case_filter
+}}
+for row in collector.mock_rows(matrix):
+    key = (row["neighbor"], row["kind"], row["case_id"])
+    if selected is None or key in selected:
+        print(json.dumps(row))
+''')
+        single_out = self.root / "single.jsonl"
+        run_single = self.cli(*self.args, "--gate-bin", probe, "--out", str(single_out))
+        self.assertEqual(run_single.returncode, 0, run_single.stderr)
+        single_eval = subprocess.run(
+            [sys.executable, "-B", "tools/fast_gate.py", "evaluate", "--suite",
+             str(self.suite), "--records", str(single_out)],
+            cwd=ROOT, text=True, capture_output=True,
+        )
+        self.assertEqual(single_eval.returncode, 0, single_eval.stderr)
+        single_result = json.loads(single_eval.stdout)
+        single_result.pop("records_sha256")
+
+        log_path.unlink()
+        run_chunked = self.cli(*self.args, "--gate-bin", probe, "--chunk-cases", "400", "--out", str(self.output))
+        self.assertEqual(run_chunked.returncode, 0, run_chunked.stderr)
+        calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([len(chunk) for chunk in calls], [400, 400, 400, 300])
+        status, chunked_result = self.evaluate()
+        self.assertEqual(status, 0, chunked_result["issues"])
+        self.assertEqual(chunked_result["verdict"], "CERTIFIED")
+        chunked_compare = dict(chunked_result)
+        chunked_compare.pop("records_sha256")
+        self.assertEqual(chunked_compare, single_result)
+
+        # Truncate to header + first 500 cases without a trailing newline and resume.
+        lines = self.output.read_text(encoding="utf-8").splitlines()
+        self.output.write_text("\n".join(lines[:501]), encoding="utf-8")
+        log_path.unlink()
+        run_resumed = self.cli(*self.args, "--gate-bin", probe, "--chunk-cases", "400", "--resume", "--out", str(self.output))
+        self.assertEqual(run_resumed.returncode, 0, run_resumed.stderr)
+        resumed_calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([len(chunk) for chunk in resumed_calls], [400, 400, 200])
+        status, resumed_result = self.evaluate()
+        self.assertEqual(status, 0, resumed_result["issues"])
+        resumed_compare = dict(resumed_result)
+        resumed_compare.pop("records_sha256")
+        self.assertEqual(resumed_compare, single_result)
+
+        # Chunk-0 failure never overwrites an existing receipt or creates a partial file.
+        failing_probe = self.executable("failing chunk probe", "import sys\nsys.exit('boom')\n")
+        existing = self.root / "existing.jsonl"
+        existing.write_bytes(b"preserve existing\n")
+        run_fail_existing = self.cli(*self.args, "--gate-bin", failing_probe, "--chunk-cases", "10",
+                                     "--out", str(existing))
+        self.assertEqual(run_fail_existing.returncode, 2)
+        self.assertEqual(existing.read_bytes(), b"preserve existing\n")
+        fresh_out = self.root / "fresh.jsonl"
+        run_fail_fresh = self.cli(*self.args, "--gate-bin", failing_probe, "--chunk-cases", "10",
+                                  "--out", str(fresh_out))
+        self.assertEqual(run_fail_fresh.returncode, 2)
+        self.assertFalse(fresh_out.exists())
+
+        # A second --resume on a complete receipt does not invoke the probe.
+        log_path.unlink()
+        run_noop = self.cli(*self.args, "--gate-bin", probe, "--resume", "--out", str(self.output))
+        self.assertEqual(run_noop.returncode, 0, run_noop.stderr)
+        self.assertFalse(log_path.exists())
+
+        # --resume refuses a mismatched scope without modifying the receipt.
+        before = self.output.read_bytes()
+        run_bad = self.cli(*self.args, "--width", "16", "--gate-bin", probe, "--resume", "--out", str(self.output))
+        self.assertEqual(run_bad.returncode, 2)
+        self.assertIn("existing receipt scope differs", run_bad.stderr)
+        self.assertEqual(self.output.read_bytes(), before)
+
+        # --resume refuses a receipt containing a row with a top-level error field.
+        poisoned = self.root / "poisoned.jsonl"
+        first_row = json.loads(lines[1])
+        first_row["error"] = "corrupted probe row"
+        poisoned.write_text("\n".join([lines[0], json.dumps(first_row)]) + "\n", encoding="utf-8")
+        poisoned_before = poisoned.read_bytes()
+        run_poisoned = self.cli(*self.args, "--gate-bin", probe, "--resume", "--out", str(poisoned))
+        self.assertEqual(run_poisoned.returncode, 2)
+        self.assertIn("probe failed: corrupted probe row", run_poisoned.stderr)
+        self.assertEqual(poisoned.read_bytes(), poisoned_before)
+
+        for bad_args, reason in (
+            (["--chunk-cases", "0"], "--chunk-cases must be an integer >= 1"),
+            (["--resume"], "--resume requires --out to name a file"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                run = self.cli(*self.args, *bad_args)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(reason, run.stderr)
 
 
 if __name__ == "__main__":

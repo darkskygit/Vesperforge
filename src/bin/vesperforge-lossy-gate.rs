@@ -35,8 +35,10 @@ use vesperforge::{
     load_policy,
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
-    text::{DualStats, MTP_VERIFY_ROWS, SavepointId, TextModel, TextSession, dsv41_verify_nax_hits,
-        nax_verify_qmv_calls_by_width as nax_verify_calls_by_width, nax_verify_sdpa_calls_by_width},
+    text::{DualStats, MTP_VERIFY_ROWS, SavepointId, TextModel, TextSession,
+        dsv41_nax_sparse_prefill_calls, dsv41_trellis_nax_hits, dsv41_trellis_prefill_hits,
+        dsv41_verify_nax_hits, nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
+        nax_verify_sdpa_calls_by_width},
 };
 
 const DEEPSEEK_WIDE_ROWS: usize = Plan::DSV41_VERIFY_NAX_MIN_ROWS;
@@ -1751,13 +1753,73 @@ mod fast_gate {
     const REPLAY_ROUNDS: usize = 20;
     const REPLAY_TOKEN_BUDGET: usize = 4096;
     const PROGRESS_INTERVAL: usize = 25;
-    const PLAN: Plan = Plan::C_DS41_VERIFY_NAX;
+    const ALLOWED_PLANS: Plan = Plan::C_DS41_VERIFY_NAX
+        .union(Plan::C_DS41_TRELLIS_PREFILL)
+        .union(Plan::C_DS41_TRELLIS_NAX)
+        .union(Plan::C_DS41_PREFILL);
+
+    fn parse_candidate_plan(raw: &str) -> Result<Plan> {
+        let Some(plan) = precision::parse_candidate_plan_override(Some(raw))? else {
+            return Err("fast gate requires a nonzero DeepSeek candidate plan".into());
+        };
+        if plan.is_exact()
+            || !plan.without(ALLOWED_PLANS).is_exact()
+            || plan.for_decode().is_exact()
+        {
+            return Err(format!(
+                "fast gate batch score capture requires a DeepSeek decode candidate plan, not {raw:?}"
+            )
+            .into());
+        }
+        Ok(plan)
+    }
+
+    const fn min_width_for_plan(plan: Plan) -> usize {
+        if plan.contains(Plan::C_DS41_VERIFY_NAX) {
+            DEEPSEEK_WIDE_ROWS
+        } else {
+            1
+        }
+    }
+
+    const fn candidate_decode_hits(
+        plan: Plan,
+        verify_hits: u64,
+        trellis_hits: u64,
+    ) -> Option<u64> {
+        let mut hits = 0;
+        if plan.contains(Plan::C_DS41_VERIFY_NAX) {
+            if verify_hits == 0 {
+                return None;
+            }
+            hits += verify_hits;
+        }
+        if plan.contains(Plan::C_DS41_TRELLIS_NAX) {
+            if trellis_hits == 0 {
+                return None;
+            }
+            hits += trellis_hits;
+        }
+        if hits > 0 { Some(hits) } else { None }
+    }
+
+    #[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+    #[serde(deny_unknown_fields)]
+    struct CaseFilter {
+        neighbor: String,
+        kind: String,
+        case_id: String,
+    }
+
+    type CaseKey = (String, String, String);
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
         matrix: Matrix,
         suite_json: String,
+        #[serde(default)]
+        case_filter: Option<Vec<CaseFilter>>,
     }
 
     #[derive(Deserialize)]
@@ -1985,9 +2047,11 @@ mod fast_gate {
     }
 
     impl Request {
-        fn validate(&self) -> Result<(Suite, PathBuf, PathBuf)> {
+        fn validate(&self) -> Result<(Suite, Plan, PathBuf, PathBuf, Option<BTreeSet<CaseKey>>)> {
             let matrix = &self.matrix;
             let scope = &matrix.scope;
+            let plan = parse_candidate_plan(&scope.candidate_plan)?;
+            let min_width = min_width_for_plan(plan);
             if !matrix.eligible
                 || scope.schema_version != 1
                 || scope.model_id.trim().is_empty()
@@ -1996,17 +2060,13 @@ mod fast_gate {
                     .commit
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                || !(DEEPSEEK_WIDE_ROWS..=DEEPSEEK_MAX_WIDE_ROWS).contains(&scope.exact_width)
+                || !(min_width..=DEEPSEEK_MAX_WIDE_ROWS).contains(&scope.exact_width)
                 || scope.sampling_seeds.len() < 2
                 || scope.sampling_seeds.len() % 2 != 0
                 || scope.sampling_seeds.iter().collect::<BTreeSet<_>>().len()
                     != scope.sampling_seeds.len()
             {
                 return Err("invalid fast gate scope or DeepSeek batch width".into());
-            }
-            if precision::parse_candidate_plan_override(Some(&scope.candidate_plan))? != Some(PLAN)
-            {
-                return Err("fast gate batch score capture requires C_DS41_VERIFY_NAX".into());
             }
             let bound = precision::CONTEXT_BUCKETS
                 .get(scope.context_bucket)
@@ -2067,7 +2127,7 @@ mod fast_gate {
                     .ok_or("missing neighbor fixture cell")?;
                 if cell.neighbor_lanes != scope.exact_width - 1
                     || cell.victim_lanes != 1
-                    || fixtures.neighbors.len() != cell.neighbor_lanes
+                    || fixtures.neighbors.len() < cell.neighbor_lanes
                     || cell.sampling_seeds != scope.sampling_seeds
                     || cell.replay_rounds != REPLAY_ROUNDS
                     || cell.replay_token_budget != REPLAY_TOKEN_BUDGET
@@ -2133,7 +2193,55 @@ mod fast_gate {
             {
                 return Err("fast gate suite has no cases".into());
             }
-            Ok((suite, exact, lower))
+            let selected = match &self.case_filter {
+                None => None,
+                Some(entries) => {
+                    if entries.is_empty() {
+                        return Err("fast gate case_filter must not be empty".into());
+                    }
+                    let mut planned = BTreeSet::new();
+                    for cell in &matrix.cells {
+                        for id in &cell.comparison_case_ids {
+                            planned.insert((
+                                cell.neighbor.as_str(),
+                                "comparison",
+                                id.as_str(),
+                            ));
+                        }
+                        for id in &cell.replay_case_ids {
+                            planned.insert((cell.neighbor.as_str(), "replay", id.as_str()));
+                        }
+                    }
+                    let mut filter = BTreeSet::new();
+                    for entry in entries {
+                        if !planned.contains(&(
+                            entry.neighbor.as_str(),
+                            entry.kind.as_str(),
+                            entry.case_id.as_str(),
+                        )) {
+                            return Err(format!(
+                                "unknown case_filter entry {}/{}/{}",
+                                entry.neighbor, entry.kind, entry.case_id
+                            )
+                            .into());
+                        }
+                        let key = (
+                            entry.neighbor.clone(),
+                            entry.kind.clone(),
+                            entry.case_id.clone(),
+                        );
+                        if !filter.insert(key) {
+                            return Err(format!(
+                                "duplicate case_filter entry {}/{}/{}",
+                                entry.neighbor, entry.kind, entry.case_id
+                            )
+                            .into());
+                        }
+                    }
+                    Some(filter)
+                }
+            };
+            Ok((suite, plan, exact, lower, selected))
         }
     }
 
@@ -2360,6 +2468,7 @@ mod fast_gate {
         gate: &'a Gate,
         quant: &'a str,
         candidate_plan: Option<&'a str>,
+        plan: Plan,
         one_ulp: bool,
     }
 
@@ -2367,7 +2476,8 @@ mod fast_gate {
         fn plan(&self) -> Result<Plan> {
             let model = self.gate.model()?;
             Ok(if self.candidate_plan.is_some() {
-                PLAN.admit_dsv41_verify_nax(model.kind(), model.has_dsv41_verify_nax())
+                self.plan
+                    .admit_dsv41_verify_nax(model.kind(), model.has_dsv41_verify_nax())
             } else {
                 Plan::EXACT
             })
@@ -2386,18 +2496,57 @@ mod fast_gate {
         }
     }
 
+    fn check_prefill_leaks(plan: Plan, trellis_prefill_hits: u64, sparse_prefill_hits: u64) -> Result<()> {
+        if !plan.contains(Plan::C_DS41_TRELLIS_PREFILL) && trellis_prefill_hits != 0 {
+            return Err("prefill unexpectedly launched trellis NAX".into());
+        }
+        if !plan.contains(Plan::C_DS41_PREFILL) && sparse_prefill_hits != 0 {
+            return Err("prefill unexpectedly launched sparse NAX".into());
+        }
+        Ok(())
+    }
+
+    fn check_decode_leaks(plan: Plan, verify_hits: u64, trellis_hits: u64) -> Result<()> {
+        if !plan.contains(Plan::C_DS41_VERIFY_NAX) && verify_hits != 0 {
+            return Err("decode unexpectedly launched verify NAX".into());
+        }
+        if !plan.intersects(Plan::C_DS41_VERIFY_NAX | Plan::C_DS41_TRELLIS_NAX) && trellis_hits != 0
+        {
+            return Err("decode unexpectedly launched trellis NAX".into());
+        }
+        Ok(())
+    }
+
     fn prefill<'a>(
         arm: &Arm<'a>,
         prompt: &[u32],
         context: usize,
-    ) -> Result<(TextSession<'a>, Vec<f32>)> {
-        let mut session = arm.gate.session(context, arm.plan()?)?;
+    ) -> Result<(TextSession<'a>, Vec<f32>, bool)> {
+        let plan = arm.plan()?;
+        let mut session = arm.gate.session(context, plan)?;
+        let prior_trellis_prefill = dsv41_trellis_prefill_hits();
+        let prior_sparse_prefill = dsv41_nax_sparse_prefill_calls();
         let logits = session.prefill(prompt)?.logits;
-        Ok((session, logits))
+        let trellis_prefill_hits = dsv41_trellis_prefill_hits().wrapping_sub(prior_trellis_prefill);
+        let sparse_prefill_hits =
+            dsv41_nax_sparse_prefill_calls().wrapping_sub(prior_sparse_prefill);
+        check_prefill_leaks(plan, trellis_prefill_hits, sparse_prefill_hits)?;
+        let prefill_ok = if arm.candidate_plan.is_some() {
+            (!arm.plan.contains(Plan::C_DS41_TRELLIS_PREFILL)
+                || prompt.len() < 5
+                || trellis_prefill_hits > 0)
+                && (!arm.plan.contains(Plan::C_DS41_PREFILL)
+                    || prompt.len() < 16
+                    || sparse_prefill_hits > 0)
+        } else {
+            true
+        };
+        Ok((session, logits, prefill_ok))
     }
 
     struct NeighborPool<'a, 't> {
         tokens: &'t [NeighborTokens],
+        prefill_plan: Plan,
         sessions: Vec<TextSession<'a>>,
         marks: Vec<SavepointId>,
         budget: usize,
@@ -2407,7 +2556,13 @@ mod fast_gate {
     }
 
     impl<'a, 't> NeighborPool<'a, 't> {
-        fn new(gate: &'a Gate, tokens: &'t [NeighborTokens], budget: usize) -> Result<Self> {
+        fn new(
+            gate: &'a Gate,
+            tokens: &'t [NeighborTokens],
+            prefill_plan: Plan,
+            budget: usize,
+        ) -> Result<Self> {
+            let prefill_plan = prefill_plan.for_prefill();
             let mut sessions = Vec::with_capacity(tokens.len());
             let mut marks = Vec::with_capacity(tokens.len());
             for lane in tokens {
@@ -2416,14 +2571,22 @@ mod fast_gate {
                     .len()
                     .checked_add(budget)
                     .ok_or("neighbor context budget overflows")?;
-                let mut session = gate.session(context, Plan::EXACT)?;
+                let mut session = gate.session(context, prefill_plan)?;
+                let prior_trellis_prefill = dsv41_trellis_prefill_hits();
+                let prior_sparse_prefill = dsv41_nax_sparse_prefill_calls();
                 session.prefill(&lane.prompt)?;
+                check_prefill_leaks(
+                    prefill_plan,
+                    dsv41_trellis_prefill_hits().wrapping_sub(prior_trellis_prefill),
+                    dsv41_nax_sparse_prefill_calls().wrapping_sub(prior_sparse_prefill),
+                )?;
                 let mark = session.savepoint()?;
                 sessions.push(session);
                 marks.push(mark);
             }
             Ok(Self {
                 tokens,
+                prefill_plan,
                 sessions,
                 marks,
                 budget,
@@ -2434,8 +2597,8 @@ mod fast_gate {
         }
 
         fn restore(&mut self, plan: Plan) -> Result<()> {
-            if plan.for_prefill() != Plan::EXACT {
-                return Err("neighbor pool requires an exact prefill plan".into());
+            if plan.for_prefill() != self.prefill_plan {
+                return Err("neighbor pool prefill plan mismatch".into());
             }
             for (session, &mark) in self.sessions.iter_mut().zip(&self.marks) {
                 session.rollback(mark)?;
@@ -2457,7 +2620,7 @@ mod fast_gate {
         gate: &'a Gate,
         tokens: &'t [NeighborTokens],
         budget: usize,
-        pool: Option<NeighborPool<'a, 't>>,
+        pools: Vec<NeighborPool<'a, 't>>,
     }
 
     impl<'a, 't> LazyNeighborPool<'a, 't> {
@@ -2466,7 +2629,7 @@ mod fast_gate {
                 gate,
                 tokens,
                 budget,
-                pool: None,
+                pools: Vec::new(),
             }
         }
 
@@ -2474,11 +2637,14 @@ mod fast_gate {
             self.tokens
         }
 
-        fn get_or_init(&mut self) -> Result<&mut NeighborPool<'a, 't>> {
-            if self.pool.is_none() {
-                self.pool = Some(NeighborPool::new(self.gate, self.tokens, self.budget)?);
+        fn get_or_init(&mut self, plan: Plan) -> Result<&mut NeighborPool<'a, 't>> {
+            let key = plan.for_prefill();
+            if let Some(index) = self.pools.iter().position(|pool| pool.prefill_plan == key) {
+                return Ok(&mut self.pools[index]);
             }
-            Ok(self.pool.as_mut().unwrap())
+            self.pools
+                .push(NeighborPool::new(self.gate, self.tokens, key, self.budget)?);
+            Ok(self.pools.last_mut().unwrap())
         }
     }
 
@@ -2502,9 +2668,9 @@ mod fast_gate {
             prompt: &[u32],
             context: usize,
             neighbor_budget: usize,
-        ) -> Result<(Self, Vec<f32>)> {
+        ) -> Result<(Self, Vec<f32>, bool)> {
             pool.prepare(arm.plan()?, neighbor_budget)?;
-            let (victim, logits) = prefill(arm, prompt, context)?;
+            let (victim, logits, prefill_ok) = prefill(arm, prompt, context)?;
             Ok((
                 Self {
                     arm: *arm,
@@ -2513,6 +2679,7 @@ mod fast_gate {
                     tick: 0,
                 },
                 logits,
+                prefill_ok,
             ))
         }
 
@@ -2547,7 +2714,8 @@ mod fast_gate {
                 .zip(inputs)
                 .collect();
             let width = lanes.len();
-            let prior = dsv41_verify_nax_hits();
+            let prior_verify = dsv41_verify_nax_hits();
+            let prior_trellis = dsv41_trellis_nax_hits();
             let token = if sampling.is_greedy_unconstrained() {
                 self.arm.gate.batch_decode(&mut lanes, None, capture)?[0]
             } else {
@@ -2562,17 +2730,21 @@ mod fast_gate {
                     .into_iter()
                     .collect::<std::result::Result<Vec<_>, _>>()?[0]
             };
-            let hits = dsv41_verify_nax_hits().wrapping_sub(prior);
-            if (self.arm.candidate_plan.is_none() || !sampling.is_greedy_unconstrained())
-                && hits != 0
-            {
-                return Err("an exact decode unexpectedly launched verify NAX".into());
-            }
+            let active_plan = if sampling.is_greedy_unconstrained() {
+                self.arm.plan()?
+            } else {
+                Plan::EXACT
+            };
+            let verify_hits = dsv41_verify_nax_hits().wrapping_sub(prior_verify);
+            let trellis_hits = dsv41_trellis_nax_hits().wrapping_sub(prior_trellis);
+            check_decode_leaks(active_plan, verify_hits, trellis_hits)?;
+            let hits = candidate_decode_hits(self.arm.plan, verify_hits, trellis_hits).unwrap_or(0);
             self.tick += 1;
             Ok(DecodeTick { token, width, hits })
         }
     }
 
+    #[cfg(test)]
     fn peek_exact(session: &mut TextSession<'_>, token: u32) -> Result<Vec<f32>> {
         // Read the row-exact victim scores before committing this input to the batch.
         let mark = session.savepoint()?;
@@ -2711,15 +2883,18 @@ mod fast_gate {
         coverage: &mut Coverage,
         spool: &mut impl Write,
     ) -> Result<[Totals; 3]> {
-        let mut exact = exact.gate.session(work.context, Plan::EXACT)?;
-        let exact_seed = exact.prefill(&work.prompt)?.logits;
-        let (mut candidate, candidate_seed) = Batch::new(
+        let (mut exact, exact_seed, _) = prefill(exact, &work.prompt, work.context)?;
+        let (mut candidate, candidate_seed, prefill_ok) = Batch::new(
             candidate,
             pool,
             &work.prompt,
             work.context,
             work.fixture.max_output_tokens,
         )?;
+        if !prefill_ok {
+            coverage.fallback = true;
+            return Err("candidate prefill did not exercise requested NAX plan".into());
+        }
         let mut totals: [Totals; 3] = std::array::from_fn(|_| Totals::default());
         let mut bytes = Vec::new();
         let mut reference = |logits: &[f32], target| -> Result<()> {
@@ -2738,8 +2913,15 @@ mod fast_gate {
         let greedy = SamplingSpec::default();
         for pair in work.targets.windows(2) {
             let (token, target) = (pair[0], pair[1]);
-            reference(&peek_exact(&mut exact, token)?, target)?;
-            exact.decode_greedy_capture(token, 0)?;
+            let prior_verify = dsv41_verify_nax_hits();
+            let prior_trellis = dsv41_trellis_nax_hits();
+            let exact_out = exact.decode_capture(token, 0)?;
+            check_decode_leaks(
+                Plan::EXACT,
+                dsv41_verify_nax_hits().wrapping_sub(prior_verify),
+                dsv41_trellis_nax_hits().wrapping_sub(prior_trellis),
+            )?;
+            reference(&exact_out.logits, target)?;
             let tick = candidate.decode(token, Some(1), &greedy)?;
             coverage.observe(tick.hits);
             let stats =
@@ -2800,7 +2982,7 @@ mod fast_gate {
         // Pre-grow pooled neighbor global KV slabs with a throwaway victim so
         // every arm starts the timed decode with an identical fresh victim.
         if inputs.len() > pool.warmed_steps {
-            let (mut warmup_batch, _) = Batch::new(
+            let (mut warmup_batch, _, _) = Batch::new(
                 arm,
                 pool,
                 &work.prompt,
@@ -2813,7 +2995,7 @@ mod fast_gate {
             warmup_batch.pool.restore(arm.plan()?)?;
             warmup_batch.pool.warmed_steps = inputs.len();
         }
-        let (mut batch, _) = Batch::new(
+        let (mut batch, _, prefill_ok) = Batch::new(
             arm,
             pool,
             &work.prompt,
@@ -2854,7 +3036,10 @@ mod fast_gate {
         }
         let arbiter = WiredLimitArbiter::global();
         arbiter.sync_before_unload()?;
-        let mut coverage = Coverage::default();
+        let mut coverage = Coverage {
+            hits: 0,
+            fallback: !prefill_ok,
+        };
         let mut width = 1;
         let begin = Instant::now();
         for &token in inputs {
@@ -2926,22 +3111,40 @@ mod fast_gate {
                 if ids.len() == limit {
                     break StopReason::MaxOutputTokens;
                 }
-                let exact = evidence
-                    .perturbation
-                    .is_some()
-                    .then(|| peek_exact(&mut self.victim, token))
-                    .transpose()?;
-                let next = self.decode(token, None, sampling)?;
-                evidence.width = evidence.width.max(next.width);
-                if sampling.is_greedy_unconstrained() {
-                    coverage.observe(next.hits);
-                }
-                token = match exact {
-                    Some(mut logits) => {
-                        draw(&mut logits, sampling, self.victim.consumed(), evidence)?
+                if evidence.perturbation.is_some() {
+                    if self.pool.sessions.is_empty() {
+                        let prior_verify = dsv41_verify_nax_hits();
+                        let prior_trellis = dsv41_trellis_nax_hits();
+                        let mut logits = self.victim.decode(token)?.logits;
+                        check_decode_leaks(
+                            Plan::EXACT,
+                            dsv41_verify_nax_hits().wrapping_sub(prior_verify),
+                            dsv41_trellis_nax_hits().wrapping_sub(prior_trellis),
+                        )?;
+                        evidence.width = evidence.width.max(1);
+                        if sampling.is_greedy_unconstrained() {
+                            coverage.observe(0);
+                        }
+                        self.tick += 1;
+                        token = draw(&mut logits, sampling, self.victim.consumed(), evidence)?;
+                    } else {
+                        // Advance the full W-wide exact batch and capture lane 0 logits in one pass.
+                        let next = self.decode(token, Some(0), &SamplingSpec::default())?;
+                        let mut logits = self.victim.take_captured_logits(0)?;
+                        evidence.width = evidence.width.max(next.width);
+                        if sampling.is_greedy_unconstrained() {
+                            coverage.observe(next.hits);
+                        }
+                        token = draw(&mut logits, sampling, self.victim.consumed(), evidence)?;
                     }
-                    None => next.token,
-                };
+                } else {
+                    let next = self.decode(token, None, sampling)?;
+                    evidence.width = evidence.width.max(next.width);
+                    if sampling.is_greedy_unconstrained() {
+                        coverage.observe(next.hits);
+                    }
+                    token = next.token;
+                }
             };
             Ok(Generation {
                 ids,
@@ -3005,12 +3208,18 @@ mod fast_gate {
         seeds: &[u64],
         mut evidence: Evidence<'_>,
         totals: Totals,
+        reused_speed: Option<f64>,
     ) -> Result<Value> {
         // Keep timed decode on its own fresh victim without capture or retained victim savepoints.
-        let (speed, width, timing) = timed_decode(arm, work, pool)?;
+        let (speed, width, timing) = match reused_speed {
+            Some(speed) => (speed, pool.tokens.len() + 1, Coverage::default()),
+            None => timed_decode(arm, work, pool)?,
+        };
         evidence.width = width;
         let budget = work.fixture.max_output_tokens;
-        let (mut batch, logits) = Batch::new(arm, pool, &work.prompt, work.context, budget)?;
+        let (mut batch, logits, prefill_ok) =
+            Batch::new(arm, pool, &work.prompt, work.context, budget)?;
+        evidence.coverage.fallback |= !prefill_ok;
         let victim_mark = batch.savepoint()?;
         let generate = |batch: &mut Batch<'_, '_, '_>,
                         sampling: &SamplingSpec,
@@ -3239,12 +3448,14 @@ mod fast_gate {
                     pool.tokens(),
                 )?;
                 let initialized = victim.take().is_some();
-                let pool = pool.get_or_init()?;
+                let arm_plan = arm.plan()?;
+                let pool = pool.get_or_init(arm_plan)?;
                 if !initialized {
-                    pool.prepare(arm.plan()?, REPLAY_TOKEN_BUDGET)?;
+                    pool.prepare(arm_plan, REPLAY_TOKEN_BUDGET)?;
                     tick = 0;
                 }
-                let (session, logits) = prefill(arm, prompt, context)?;
+                let (session, logits, prefill_ok) = prefill(arm, prompt, context)?;
+                evidence.coverage.fallback |= !prefill_ok;
                 let mut batch = Batch {
                     arm: *arm,
                     victim: session,
@@ -3293,7 +3504,7 @@ mod fast_gate {
         row
     }
 
-    fn load(path: PathBuf, width: usize) -> Result<Gate> {
+    fn load(path: PathBuf, width: usize, plan: Plan) -> Result<Gate> {
         let model = TextModel::load_deepseek41_with_mtp(&path, width, None, Some(false))?;
         Ok(Gate {
             model_path: path,
@@ -3301,7 +3512,7 @@ mod fast_gate {
             wired_limit: None,
             model: OnceCell::from(model),
             chat: None,
-            plan: PLAN,
+            plan,
             draft: None,
             rows: 0,
             verify_steps: Cell::new(0),
@@ -3312,6 +3523,7 @@ mod fast_gate {
     fn with_checkpoint<T>(
         path: PathBuf,
         width: usize,
+        plan: Plan,
         resident_sessions: usize,
         observe: impl FnOnce(&Gate) -> Result<T>,
     ) -> Result<T> {
@@ -3322,7 +3534,7 @@ mod fast_gate {
             Some(false),
         )?;
         let mut cache = arbiter.cache_lease(4 << 30)?;
-        let gate = load(path, width)?;
+        let gate = load(path, width, plan)?;
         let result = observe(&gate);
         let drained = arbiter.sync_before_unload();
         drop(gate);
@@ -3422,15 +3634,24 @@ mod fast_gate {
         matrix: &Matrix,
         suite: &Suite,
         chat: &chat::Chat,
+        filter: Option<&BTreeSet<CaseKey>>,
         mut observe: impl FnMut(&str, &str, &mut LazyNeighborPool<'a, '_>, Case<'_>) -> Result<()>,
     ) -> Result<()> {
         let max_context = gate.model()?.max_context();
+        let selected = |neighbor: &str, kind: &str, id: &str| {
+            filter.is_none_or(|keys| {
+                keys.contains(&(neighbor.to_owned(), kind.to_owned(), id.to_owned()))
+            })
+        };
         for cell in &matrix.cells {
             let fixtures = &suite.cells[&cell.neighbor];
-            let neighbors = encode_neighbors(chat, &fixtures.neighbors)?;
+            let neighbors = encode_neighbors(chat, &fixtures.neighbors[..cell.neighbor_lanes])?;
             let budget = cell_neighbor_budget(cell, fixtures, &neighbors, max_context);
             let mut pool = LazyNeighborPool::new(gate, &neighbors, budget);
             for id in &cell.comparison_case_ids {
+                if !selected(&cell.neighbor, "comparison", id) {
+                    continue;
+                }
                 observe(
                     &cell.neighbor,
                     id,
@@ -3440,6 +3661,9 @@ mod fast_gate {
                 .map_err(|error| format!("comparison {} / {id}: {error}", cell.neighbor))?;
             }
             for id in &cell.replay_case_ids {
+                if !selected(&cell.neighbor, "replay", id) {
+                    continue;
+                }
                 observe(
                     &cell.neighbor,
                     id,
@@ -3473,116 +3697,152 @@ mod fast_gate {
 
     pub(super) fn run(input: impl BufRead, mut output: impl Write) -> Result<()> {
         let request: Request = serde_json::from_reader(input)?;
-        let (suite, exact_path, lower_path) = request.validate()?;
+        let (suite, candidate_plan, exact_path, lower_path, case_filter) = request.validate()?;
         let matrix = &request.matrix;
         let scope = &matrix.scope;
         let bucket = scope.context_bucket;
         let chat = shared_chat(&exact_path, &lower_path)?;
         let mut spool = reference_spool()?;
         let mut rows = Vec::new();
-        let total_cases: usize = matrix
-            .cells
-            .iter()
-            .map(|cell| cell.comparison_case_ids.len() + cell.replay_case_ids.len())
-            .sum();
+        let total_cases: usize = match &case_filter {
+            Some(filter) => filter.len(),
+            None => matrix
+                .cells
+                .iter()
+                .map(|cell| cell.comparison_case_ids.len() + cell.replay_case_ids.len())
+                .sum(),
+        };
         let started = Instant::now();
 
         let width = scope.exact_width;
+        let resident_sessions = if !candidate_plan.for_prefill().is_exact() && width > 1 {
+            2 * width
+        } else {
+            width + 1
+        };
         log_phase_progress("exact+one_ulp+candidate", "start", 0, total_cases, None, started);
         // Teacher scoring needs one exact victim alongside the candidate batch.
-        let exact_vocab = with_checkpoint(exact_path, width, width + 1, |gate| {
-            let model = gate.model()?;
-            let quant = checkpoint_quant(&suite, model, &scope.quant)?;
-            let exact = Arm {
-                gate,
-                quant,
-                candidate_plan: None,
-                one_ulp: false,
-            };
-            let one_ulp = Arm {
-                one_ulp: true,
-                ..exact
-            };
-            let candidate = Arm {
-                candidate_plan: Some(&scope.candidate_plan),
-                ..exact
-            };
-            let mut reference = BufWriter::new(&mut spool);
-            let mut exact_done = 0usize;
-            for_cases(gate, matrix, &suite, &chat, |neighbor, id, pool, case| {
-                let row = match case {
-                    Case::Comparison(fixture) => {
-                        let work = ComparisonWork::new(fixture, &chat, bucket)?;
-                        work.validate(model, pool.tokens())?;
-                        let pool = pool.get_or_init()?;
-                        let observed_bucket = precision::context_bucket(work.context);
-                        let exact_evidence = exact.evidence(observed_bucket)?;
-                        let mut ulp_evidence = one_ulp.evidence(observed_bucket)?;
-                        let mut candidate_evidence = candidate.evidence(observed_bucket)?;
-                        let [e, u, c] = exact_teacher(
-                            &exact,
-                            &candidate,
-                            &work,
-                            pool,
-                            ulp_evidence.perturbation.as_mut().unwrap(),
-                            &mut candidate_evidence.coverage,
-                            &mut reference,
-                        )?;
-                        let mut observe = |arm, evidence, totals| {
-                            comparison_observation(
-                                arm,
-                                &work,
-                                &chat,
-                                pool,
-                                &scope.sampling_seeds,
-                                evidence,
-                                totals,
-                            )
-                        };
-                        record(
-                            neighbor,
-                            id,
-                            [
-                                observe(&exact, exact_evidence, e)?,
-                                Value::Null,
-                                observe(&one_ulp, ulp_evidence, u)?,
-                                observe(&candidate, candidate_evidence, c)?,
-                            ],
-                            Some(work.targets.len()),
-                        )
-                    }
-                    Case::Replay(fixture) => {
-                        let mut observe = |arm| replay(fixture, arm, &chat, pool, bucket);
-                        record(
-                            neighbor,
-                            id,
-                            [
-                                observe(&exact)?,
-                                Value::Null,
-                                observe(&one_ulp)?,
-                                observe(&candidate)?,
-                            ],
-                            None,
-                        )
-                    }
+        let exact_vocab =
+            with_checkpoint(exact_path, width, candidate_plan, resident_sessions, |gate| {
+                let model = gate.model()?;
+                let quant = checkpoint_quant(&suite, model, &scope.quant)?;
+                let exact = Arm {
+                    gate,
+                    quant,
+                    candidate_plan: None,
+                    plan: Plan::EXACT,
+                    one_ulp: false,
                 };
-                rows.push(row);
-                exact_done += 1;
-                if exact_done.is_multiple_of(PROGRESS_INTERVAL) {
-                    log_phase_progress(
-                        "exact+one_ulp+candidate",
-                        "case",
-                        exact_done,
-                        total_cases,
-                        Some((neighbor, id)),
-                        started,
-                    );
-                }
-                Ok(())
+                let one_ulp = Arm {
+                    one_ulp: true,
+                    ..exact
+                };
+                let candidate = Arm {
+                    candidate_plan: Some(&scope.candidate_plan),
+                    plan: candidate_plan,
+                    ..exact
+                };
+                let mut reference = BufWriter::new(&mut spool);
+                let mut exact_done = 0usize;
+                for_cases(
+                    gate,
+                    matrix,
+                    &suite,
+                    &chat,
+                    case_filter.as_ref(),
+                    |neighbor, id, pool, case| {
+                        let row = match case {
+                            Case::Comparison(fixture) => {
+                                let work = ComparisonWork::new(fixture, &chat, bucket)?;
+                                work.validate(model, pool.tokens())?;
+                                let observed_bucket = precision::context_bucket(work.context);
+                                let exact_evidence = exact.evidence(observed_bucket)?;
+                                let mut ulp_evidence = one_ulp.evidence(observed_bucket)?;
+                                let mut candidate_evidence = candidate.evidence(observed_bucket)?;
+                                let candidate_pool = pool.get_or_init(candidate.plan()?)?;
+                                let [e, u, c] = exact_teacher(
+                                    &exact,
+                                    &candidate,
+                                    &work,
+                                    candidate_pool,
+                                    ulp_evidence.perturbation.as_mut().unwrap(),
+                                    &mut candidate_evidence.coverage,
+                                    &mut reference,
+                                )?;
+                                let candidate_row = comparison_observation(
+                                    &candidate,
+                                    &work,
+                                    &chat,
+                                    candidate_pool,
+                                    &scope.sampling_seeds,
+                                    candidate_evidence,
+                                    c,
+                                    None,
+                                )?;
+                                let exact_pool = pool.get_or_init(Plan::EXACT)?;
+                                let exact_row = comparison_observation(
+                                    &exact,
+                                    &work,
+                                    &chat,
+                                    exact_pool,
+                                    &scope.sampling_seeds,
+                                    exact_evidence,
+                                    e,
+                                    None,
+                                )?;
+                                let exact_speed = exact_row["speed"]
+                                    .as_f64()
+                                    .ok_or("missing exact arm speed")?;
+                                let ulp_row = comparison_observation(
+                                    &one_ulp,
+                                    &work,
+                                    &chat,
+                                    exact_pool,
+                                    &scope.sampling_seeds,
+                                    ulp_evidence,
+                                    u,
+                                    Some(exact_speed),
+                                )?;
+                                record(
+                                    neighbor,
+                                    id,
+                                    [exact_row, Value::Null, ulp_row, candidate_row],
+                                    Some(work.targets.len()),
+                                )
+                            }
+                            Case::Replay(fixture) => {
+                                let mut observe = |arm| replay(fixture, arm, &chat, pool, bucket);
+                                record(
+                                    neighbor,
+                                    id,
+                                    [
+                                        observe(&exact)?,
+                                        Value::Null,
+                                        observe(&one_ulp)?,
+                                        observe(&candidate)?,
+                                    ],
+                                    None,
+                                )
+                            }
+                        };
+                        rows.push(row);
+                        exact_done += 1;
+                        if exact_done.is_multiple_of(PROGRESS_INTERVAL) {
+                            log_phase_progress(
+                                "exact+one_ulp+candidate",
+                                "case",
+                                exact_done,
+                                total_cases,
+                                Some((neighbor, id)),
+                                started,
+                            );
+                        }
+                        Ok(())
+                    },
+                )?;
+                reference.flush()?;
+                Ok(model.vocab_size())
             })?;
-            reference.flush()?;
-            Ok(model.vocab_size())
-        })?;
         log_phase_progress(
             "exact+one_ulp+candidate",
             "end",
@@ -3594,7 +3854,7 @@ mod fast_gate {
 
         spool.rewind()?;
         log_phase_progress("lower_quant", "start", 0, total_cases, None, started);
-        with_checkpoint(lower_path, width, width, |gate| {
+        with_checkpoint(lower_path, width, Plan::EXACT, width, |gate| {
             let model = gate.model()?;
             let quant = checkpoint_quant(&suite, model, &scope.lower_quant)?;
             if model.vocab_size() != exact_vocab {
@@ -3604,45 +3864,54 @@ mod fast_gate {
                 gate,
                 quant,
                 candidate_plan: None,
+                plan: Plan::EXACT,
                 one_ulp: false,
             };
             let mut reference = BufReader::new(&mut spool);
             let mut receipts = rows.iter_mut();
             let mut lower_done = 0usize;
-            for_cases(gate, matrix, &suite, &chat, |neighbor, id, pool, case| {
-                let row = receipts.next().ok_or("missing phase A observation")?;
-                row["arms"]["lower_quant"] = match case {
-                    Case::Comparison(fixture) => {
-                        let work = ComparisonWork::new(fixture, &chat, bucket)?;
-                        work.validate(model, pool.tokens())?;
-                        let evidence = lower.evidence(precision::context_bucket(work.context))?;
-                        let totals = lower_teacher(&lower, &work, &mut reference)?;
-                        let pool = pool.get_or_init()?;
-                        comparison_observation(
-                            &lower,
-                            &work,
-                            &chat,
-                            pool,
-                            &scope.sampling_seeds,
-                            evidence,
-                            totals,
-                        )?
+            for_cases(
+                gate,
+                matrix,
+                &suite,
+                &chat,
+                case_filter.as_ref(),
+                |neighbor, id, pool, case| {
+                    let row = receipts.next().ok_or("missing phase A observation")?;
+                    row["arms"]["lower_quant"] = match case {
+                        Case::Comparison(fixture) => {
+                            let work = ComparisonWork::new(fixture, &chat, bucket)?;
+                            work.validate(model, pool.tokens())?;
+                            let evidence = lower.evidence(precision::context_bucket(work.context))?;
+                            let totals = lower_teacher(&lower, &work, &mut reference)?;
+                            let pool = pool.get_or_init(Plan::EXACT)?;
+                            comparison_observation(
+                                &lower,
+                                &work,
+                                &chat,
+                                pool,
+                                &scope.sampling_seeds,
+                                evidence,
+                                totals,
+                                None,
+                            )?
+                        }
+                        Case::Replay(fixture) => replay(fixture, &lower, &chat, pool, bucket)?,
+                    };
+                    lower_done += 1;
+                    if lower_done.is_multiple_of(PROGRESS_INTERVAL) {
+                        log_phase_progress(
+                            "lower_quant",
+                            "case",
+                            lower_done,
+                            total_cases,
+                            Some((neighbor, id)),
+                            started,
+                        );
                     }
-                    Case::Replay(fixture) => replay(fixture, &lower, &chat, pool, bucket)?,
-                };
-                lower_done += 1;
-                if lower_done.is_multiple_of(PROGRESS_INTERVAL) {
-                    log_phase_progress(
-                        "lower_quant",
-                        "case",
-                        lower_done,
-                        total_cases,
-                        Some((neighbor, id)),
-                        started,
-                    );
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             if !reference.fill_buf()?.is_empty() || receipts.next().is_some() {
                 return Err("unpaired phase A observations".into());
             }
@@ -3660,7 +3929,8 @@ mod fast_gate {
     mod tests {
         use super::*;
 
-        fn envelope() -> Value {
+        fn envelope_with(plan: &str, width: usize) -> Value {
+            let neighbor_lanes = width - 1;
             let mut cells = BTreeMap::new();
             let mut matrix_cells = Vec::new();
             for neighbor in NEIGHBORS {
@@ -3673,14 +3943,14 @@ mod fast_gate {
                 };
                 let ids: Vec<_> = comparison.as_object().unwrap().keys().collect();
                 matrix_cells.push(json!({
-                    "neighbor": neighbor, "neighbor_lanes": 15, "victim_lanes": 1,
+                    "neighbor": neighbor, "neighbor_lanes": neighbor_lanes, "victim_lanes": 1,
                     "comparison_case_ids": ids, "replay_case_ids": [], "sampling_seeds": [7, 8],
                     "replay_rounds": 20, "replay_token_budget": 4096,
                     "comparison_cases_min": 299, "replays_min": 1,
                 }));
                 cells.insert(neighbor, json!({
                     "comparison_case_ids": ids, "replay_case_ids": [], "comparison": comparison,
-                    "replay": {}, "neighbors": vec![json!({"prompt_ids": [30, 31], "continuation_ids": [32, 33]}); 15],
+                    "replay": {}, "neighbors": vec![json!({"prompt_ids": [30, 31], "continuation_ids": [32, 33]}); neighbor_lanes],
                 }));
             }
             let suite = json!({
@@ -3689,12 +3959,12 @@ mod fast_gate {
             .to_string();
             let mut arms = BTreeMap::new();
             for arm in ARMS {
-                let candidate = (arm == "candidate").then_some("C_DS41_VERIFY_NAX");
+                let candidate = (arm == "candidate").then_some(plan);
                 let lower = arm == "lower_quant";
                 let precision = if candidate.is_some() { "fast" } else { "exact" };
                 let mut command = json!({
                     "argv": ["vesperforge", "--model", if lower { "lower" } else { "exact" },
-                        "--precision", precision, "--requests", "-", "--streams", "16"],
+                        "--precision", precision, "--requests", "-", "--streams", width.to_string()],
                     "environment": {"VESPERFORGE_CANDIDATE_PLAN": candidate},
                     "quant": if lower { "q4" } else { "q6" }, "precision": precision,
                 });
@@ -3712,21 +3982,27 @@ mod fast_gate {
                     "eligible": true, "context_upper_tokens": 8192, "arms": arms, "cells": matrix_cells,
                     "scope": {
                         "schema_version": 1, "model_id": "example", "quant": "q6", "lower_quant": "q4",
-                        "quant_ladder": ["q6", "q4"], "candidate_plan": "C_DS41_VERIFY_NAX",
-                        "exact_W": 16, "context_bucket": 0, "external_draft": false, "commit": "1".repeat(40),
+                        "quant_ladder": ["q6", "q4"], "candidate_plan": plan,
+                        "exact_W": width, "context_bucket": 0, "external_draft": false, "commit": "1".repeat(40),
                         "suite_sha256": digest(suite.as_bytes()), "sampling_seeds": [7, 8],
                     },
                 },
             })
         }
 
+        fn envelope() -> Value {
+            envelope_with("C_DS41_VERIFY_NAX", 16)
+        }
+
         #[test]
         fn collector_cli_accepts_only_one_flag_and_validates_matrix() {
             let mut input = envelope();
             let request: Request = serde_json::from_value(input.clone()).unwrap();
-            let (_, exact, lower) = request.validate().unwrap();
+            let (_, plan, exact, lower, filter) = request.validate().unwrap();
+            assert_eq!(plan, Plan::C_DS41_VERIFY_NAX);
             assert_eq!(exact, Path::new("exact"));
             assert_eq!(lower, Path::new("lower"));
+            assert!(filter.is_none());
 
             let error = run_with_io(
                 ["--fast-gate-v1", "--model"].map(str::to_owned),
@@ -3836,12 +4112,17 @@ mod fast_gate {
                 } else {
                     &primary
                 };
-                let gate = load(checkpoint.0.clone(), width).unwrap();
+                let gate = load(checkpoint.0.clone(), width, Plan::C_DS41_VERIFY_NAX).unwrap();
                 let arm = Arm {
                     gate: &gate,
                     quant: if name == "lower_quant" { "q4" } else { "q6" },
                     one_ulp: name == "one_ulp",
                     candidate_plan: (name == "candidate").then_some("C_DS41_VERIFY_NAX"),
+                    plan: if name == "candidate" {
+                        Plan::C_DS41_VERIFY_NAX
+                    } else {
+                        Plan::EXACT
+                    },
                 };
                 for prompt in [(16..52).collect::<Vec<_>>(), (50..91).collect()] {
                     let context = prompt.len() + budget;
@@ -3857,16 +4138,18 @@ mod fast_gate {
                         .chain([&greedy])
                         .map(|sampling| {
                             let mut fresh_pool =
-                                NeighborPool::new(arm.gate, &neighbors, budget).unwrap();
-                            let (mut fresh, logits) =
+                                NeighborPool::new(arm.gate, &neighbors, Plan::EXACT, budget)
+                                    .unwrap();
+                            let (mut fresh, logits, _) =
                                 Batch::new(&arm, &mut fresh_pool, &prompt, context, budget)
                                     .unwrap();
                             let outcome = run(&mut fresh, logits.clone(), sampling);
                             (logits, outcome)
                         })
                         .collect();
-                    let mut pool = NeighborPool::new(arm.gate, &neighbors, budget).unwrap();
-                    let (mut batch, logits) =
+                    let mut pool =
+                        NeighborPool::new(arm.gate, &neighbors, Plan::EXACT, budget).unwrap();
+                    let (mut batch, logits, _) =
                         Batch::new(&arm, &mut pool, &prompt, context, budget).unwrap();
                     let victim_mark = batch.savepoint().unwrap();
                     for (trial, (sampling, (cold_logits, (cold, mut cold_evidence)))) in
@@ -3925,7 +4208,7 @@ mod fast_gate {
                     neighbor_budget: usize,
                 ) -> (Self, Vec<f32>) {
                     let mut sessions = Vec::with_capacity(neighbors.len() + 1);
-                    let (victim, logits) = prefill(arm, prompt, context).unwrap();
+                    let (victim, logits, _) = prefill(arm, prompt, context).unwrap();
                     sessions.push(victim);
                     for lane in neighbors {
                         let lane_context = lane.prompt.len() + neighbor_budget;
@@ -3945,7 +4228,7 @@ mod fast_gate {
 
                 fn replace_victim(&mut self, prompt: &[u32], context: usize) -> Vec<f32> {
                     drop(self.sessions.remove(0));
-                    let (session, logits) = prefill(&self.arm, prompt, context).unwrap();
+                    let (session, logits, _) = prefill(&self.arm, prompt, context).unwrap();
                     assert_eq!(session.savepoint_depth(), 0);
                     self.sessions.insert(0, session);
                     logits
@@ -4061,12 +4344,13 @@ mod fast_gate {
             // Keep pool_budget strictly larger than every comparison case budget.
             let pool_budget = 24usize;
 
-            let gate = load(primary.0.clone(), width).unwrap();
+            let gate = load(primary.0.clone(), width, Plan::C_DS41_VERIFY_NAX).unwrap();
             let has_nax = gate.model().unwrap().has_dsv41_verify_nax();
             let exact = Arm {
                 gate: &gate,
                 quant: "q6",
                 candidate_plan: None,
+                plan: Plan::EXACT,
                 one_ulp: false,
             };
             let one_ulp = Arm {
@@ -4075,11 +4359,12 @@ mod fast_gate {
             };
             let candidate = Arm {
                 candidate_plan: Some("C_DS41_VERIFY_NAX"),
+                plan: Plan::C_DS41_VERIFY_NAX,
                 ..exact
             };
 
             let mut lazy = LazyNeighborPool::new(&gate, &neighbors, pool_budget);
-            assert!(lazy.pool.is_none());
+            assert!(lazy.pools.is_empty());
 
             let mut reference_spools = Vec::new();
             let mut fixtures = Vec::new();
@@ -4109,7 +4394,7 @@ mod fast_gate {
                 }))
                 .unwrap();
                 let work = ComparisonWork::new(&fixture, &chat, 0).unwrap();
-                let pool = lazy.get_or_init().unwrap();
+                let pool = lazy.get_or_init(Plan::EXACT).unwrap();
 
                 // 1. Compare exact_teacher against a zero-savepoint FreshBatch teacher.
                 let mut pooled_ulp_ev = one_ulp.evidence(0).unwrap();
@@ -4206,7 +4491,7 @@ mod fast_gate {
                     assert_eq!(obs_w, width);
 
                     // Step-by-step timed_decode token parity after nested StepMark warmup.
-                    let (mut step_batch, _) =
+                    let (mut step_batch, _, _) =
                         Batch::new(arm, pool, &work.prompt, work.context, *budget).unwrap();
                     let v_mark = step_batch.savepoint().unwrap();
                     let n_marks: Vec<_> = step_batch
@@ -4245,7 +4530,7 @@ mod fast_gate {
                     drop(step_batch);
 
                     // Raw greedy + sampled token IDs vs zero-savepoint FreshBatch.
-                    let (mut pooled_batch, pooled_logits) =
+                    let (mut pooled_batch, pooled_logits, _) =
                         Batch::new(arm, pool, &work.prompt, work.context, *budget).unwrap();
                     let victim_mark = pooled_batch.savepoint().unwrap();
                     let trials: Vec<SamplingSpec> = std::iter::once(greedy.clone())
@@ -4294,6 +4579,7 @@ mod fast_gate {
                         &seeds,
                         ev_template,
                         tot,
+                        None,
                     )
                     .unwrap();
                     if arm_name == "exact" {
@@ -4314,20 +4600,26 @@ mod fast_gate {
                 (24..54).collect::<Vec<_>>(),
             ];
             let replay_turn_budget = 3usize;
-            for (arm_name, arm) in [("exact", &exact), ("candidate", &candidate), ("exact_again", &exact)] {
+            for (arm_name, arm) in [
+                ("exact", &exact),
+                ("one_ulp", &one_ulp),
+                ("candidate", &candidate),
+                ("exact_again", &exact),
+            ] {
                 let mut victim = None::<TextSession<'_>>;
                 let mut tick = 0usize;
                 let mut fresh_replay = None::<FreshBatch<'_, '_>>;
                 for (turn, prompt) in replay_prompts.iter().enumerate() {
                     let context = prompt.len() + replay_turn_budget;
                     let initialized = victim.take().is_some();
-                    let pool = lazy.get_or_init().unwrap();
+                    let arm_plan = arm.plan().unwrap();
+                    let pool = lazy.get_or_init(arm_plan).unwrap();
                     if !initialized {
-                        pool.prepare(arm.plan().unwrap(), replay_prompts.len() * replay_turn_budget)
+                        pool.prepare(arm_plan, replay_prompts.len() * replay_turn_budget)
                             .unwrap();
                         tick = 0;
                     }
-                    let (session, p_logits) = prefill(arm, prompt, context).unwrap();
+                    let (session, p_logits, _) = prefill(arm, prompt, context).unwrap();
                     let mut p_batch = Batch {
                         arm: *arm,
                         victim: session,
@@ -4380,26 +4672,28 @@ mod fast_gate {
                 }
             }
 
-            let pool = lazy.pool.as_ref().unwrap();
+            assert_eq!(lazy.pools.len(), 1);
+            let pool = &lazy.pools[0];
             assert_eq!(pool.prefills, neighbors.len());
             assert!(pool.sessions.iter().all(|s| s.savepoint_depth() == 1));
             let cand_plan = candidate.plan().unwrap();
-            lazy.get_or_init()
+            lazy.get_or_init(cand_plan)
                 .unwrap()
                 .prepare(cand_plan, pool_budget)
                 .unwrap();
-            for (session, lane) in lazy.pool.as_ref().unwrap().sessions.iter().zip(&neighbors) {
+            for (session, lane) in lazy.pools[0].sessions.iter().zip(&neighbors) {
                 assert_eq!(session.plan(), cand_plan);
                 assert_eq!(session.consumed(), lane.prompt.len());
                 assert_eq!(session.savepoint_depth(), 1);
             }
 
             // 4. lower_quant arm with real lower_teacher totals (non-zero KL) vs zero-savepoint FreshBatch.
-            let lower_gate = load(lower.0.clone(), width).unwrap();
+            let lower_gate = load(lower.0.clone(), width, Plan::EXACT).unwrap();
             let lower_arm = Arm {
                 gate: &lower_gate,
                 quant: "q4",
                 candidate_plan: None,
+                plan: Plan::EXACT,
                 one_ulp: false,
             };
             let mut lower_lazy = LazyNeighborPool::new(&lower_gate, &neighbors, pool_budget);
@@ -4412,7 +4706,7 @@ mod fast_gate {
                 assert!(totals.kl > 0.0 && totals.kl.is_finite(), "case {case_idx} lower kl");
                 assert!(totals.nll.is_finite());
 
-                let pool = lower_lazy.get_or_init().unwrap();
+                let pool = lower_lazy.get_or_init(Plan::EXACT).unwrap();
                 let inputs = &work.targets[..work.targets.len() - 1];
                 let (lower_speed, lower_w, lower_timing_cov) =
                     timed_decode(&lower_arm, &work, pool).unwrap();
@@ -4420,7 +4714,7 @@ mod fast_gate {
                 assert_eq!(lower_w, width);
                 assert!(pool.warmed_steps >= inputs.len());
 
-                let (mut lower_step_batch, _) =
+                let (mut lower_step_batch, _, _) =
                     Batch::new(&lower_arm, pool, &work.prompt, work.context, budget).unwrap();
                 let lv_mark = lower_step_batch.savepoint().unwrap();
                 let ln_marks: Vec<_> = lower_step_batch
@@ -4451,7 +4745,7 @@ mod fast_gate {
                 assert_eq!(lower_timing_cov.fallback, fresh_lower_cov.fallback);
                 drop(lower_step_batch);
 
-                let (mut p_batch, p_logits) =
+                let (mut p_batch, p_logits, _) =
                     Batch::new(&lower_arm, pool, &work.prompt, work.context, budget).unwrap();
                 let v_mark = p_batch.savepoint().unwrap();
                 for (trial, spec) in [
@@ -4491,11 +4785,12 @@ mod fast_gate {
                     &seeds,
                     lower_arm.evidence(0).unwrap(),
                     totals,
+                    None,
                 )
                 .unwrap();
                 assert!(row["kl"].as_f64().unwrap() > 0.0);
             }
-            assert_eq!(lower_lazy.pool.as_ref().unwrap().prefills, neighbors.len());
+            assert_eq!(lower_lazy.pools[0].prefills, neighbors.len());
         }
 
         #[test]
@@ -4514,7 +4809,7 @@ mod fast_gate {
             let mut suite: Value =
                 serde_json::from_str(input["suite_json"].as_str().unwrap()).unwrap();
             let fingerprint = |path: &Path| {
-                let gate = load(path.to_owned(), 16).unwrap();
+                let gate = load(path.to_owned(), 16, Plan::C_DS41_VERIFY_NAX).unwrap();
                 hex_sha256(&gate.model().unwrap().source_weight_fingerprint().unwrap())
             };
             suite["source_weight_fingerprints"] = json!({
@@ -4531,7 +4826,7 @@ mod fast_gate {
                     &primary.0
                 });
             }
-            let has_nax = load(primary.0.clone(), 16)
+            let has_nax = load(primary.0.clone(), 16, Plan::C_DS41_VERIFY_NAX)
                 .unwrap()
                 .model()
                 .unwrap()
@@ -4825,6 +5120,251 @@ mod fast_gate {
             );
             assert_eq!(row["arms"]["exact"]["turns"].as_array().unwrap().len(), 2);
             assert!(row.get("reference_tokens").is_none());
+        }
+
+        #[test]
+        fn candidate_plan_and_width_matrix_validates_trellis_and_verify_plans() {
+            let trellis_both = Plan::C_DS41_TRELLIS_PREFILL | Plan::C_DS41_TRELLIS_NAX;
+            let all_three = Plan::C_DS41_VERIFY_NAX | trellis_both;
+            assert_eq!(trellis_both.bits(), 0x0c00_0000);
+            assert_eq!(all_three.bits(), 0x0e00_0000);
+
+            let cases: &[(&str, usize, Option<Plan>)] = &[
+                ("0x0c000000", 1, Some(trellis_both)),
+                ("0xc000000", 2, Some(trellis_both)),
+                ("0x0c000000", 16, Some(trellis_both)),
+                ("0x0c000000", 32, Some(trellis_both)),
+                ("0x0c000000", 33, None),
+                ("C_DS41_TRELLIS_NAX", 1, Some(Plan::C_DS41_TRELLIS_NAX)),
+                // Prefill-only plans without a decode acceleration bit are refused.
+                ("C_DS41_TRELLIS_PREFILL", 1, None),
+                ("C_DS41_PREFILL", 1, None),
+                ("0x0c400000", 1, Some(trellis_both | Plan::C_DS41_PREFILL)),
+                ("C_DS41_VERIFY_NAX", 1, None),
+                ("C_DS41_VERIFY_NAX", 2, None),
+                ("C_DS41_VERIFY_NAX", 15, None),
+                ("C_DS41_VERIFY_NAX", 16, Some(Plan::C_DS41_VERIFY_NAX)),
+                ("C_DS41_VERIFY_NAX", 32, Some(Plan::C_DS41_VERIFY_NAX)),
+                ("0x0e000000", 1, None),
+                ("0x0e000000", 2, None),
+                ("0x0e000000", 15, None),
+                ("0x0e000000", 16, Some(all_three)),
+                ("0x0e000000", 32, Some(all_three)),
+                ("0x0e400000", 16, Some(all_three | Plan::C_DS41_PREFILL)),
+                ("EXACT", 16, None),
+                ("0x0", 16, None),
+                ("C_VERIFY_NAX_QMV", 16, None),
+            ];
+            for &(plan_str, width, expected) in cases {
+                let request: Request =
+                    serde_json::from_value(envelope_with(plan_str, width)).unwrap();
+                match expected {
+                    Some(expected_plan) => {
+                        let (_, actual, _, _, _) = request
+                            .validate()
+                            .unwrap_or_else(|e| panic!("{plan_str} W={width}: {e}"));
+                        assert_eq!(actual, expected_plan, "{plan_str} W={width}");
+                    }
+                    None => {
+                        assert!(request.validate().is_err(), "{plan_str} W={width} should fail");
+                    }
+                }
+            }
+
+            // Per-bit decode coverage rejects partial hits.
+            assert_eq!(candidate_decode_hits(Plan::C_DS41_VERIFY_NAX, 3, 0), Some(3));
+            assert_eq!(candidate_decode_hits(Plan::C_DS41_VERIFY_NAX, 0, 5), None);
+            assert_eq!(candidate_decode_hits(Plan::C_DS41_TRELLIS_NAX, 0, 5), Some(5));
+            assert_eq!(candidate_decode_hits(Plan::C_DS41_TRELLIS_NAX, 3, 0), None);
+            assert_eq!(candidate_decode_hits(trellis_both, 0, 5), Some(5));
+            assert_eq!(candidate_decode_hits(trellis_both, 3, 0), None);
+            assert_eq!(candidate_decode_hits(all_three, 3, 0), None);
+            assert_eq!(candidate_decode_hits(all_three, 0, 5), None);
+            assert_eq!(candidate_decode_hits(all_three, 3, 5), Some(8));
+
+            // Per-bit leak checks reject unrequested NAX launches while allowing VERIFY_NAX -> trellis decode.
+            assert!(check_decode_leaks(Plan::EXACT, 0, 0).is_ok());
+            assert!(check_decode_leaks(Plan::EXACT, 1, 0).is_err());
+            assert!(check_decode_leaks(Plan::EXACT, 0, 1).is_err());
+            assert!(check_decode_leaks(Plan::C_DS41_VERIFY_NAX, 1, 1).is_ok());
+            assert!(check_decode_leaks(Plan::C_DS41_TRELLIS_NAX, 0, 1).is_ok());
+            assert!(check_decode_leaks(Plan::C_DS41_TRELLIS_NAX, 1, 1).is_err());
+            assert!(check_prefill_leaks(Plan::EXACT, 0, 0).is_ok());
+            assert!(check_prefill_leaks(Plan::EXACT, 1, 0).is_err());
+            assert!(check_prefill_leaks(Plan::EXACT, 0, 1).is_err());
+            assert!(check_prefill_leaks(Plan::C_DS41_TRELLIS_PREFILL, 1, 0).is_ok());
+            assert!(check_prefill_leaks(Plan::C_DS41_TRELLIS_PREFILL, 1, 1).is_err());
+            assert!(check_prefill_leaks(Plan::C_DS41_PREFILL, 0, 1).is_ok());
+            assert!(check_prefill_leaks(Plan::C_DS41_PREFILL, 1, 1).is_err());
+
+            // One frozen suite with 15 neighbors validates across W=1, 2, 4, 16.
+            let wide = envelope_with("0x0c000000", 16);
+            let frozen_suite = wide["suite_json"].as_str().unwrap().to_owned();
+            let frozen_sha = digest(frozen_suite.as_bytes());
+            for width in [1usize, 2, 4, 16] {
+                let mut reused = envelope_with("0x0c000000", width);
+                reused["suite_json"] = json!(frozen_suite);
+                reused["matrix"]["scope"]["suite_sha256"] = json!(frozen_sha);
+                let request: Request = serde_json::from_value(reused).unwrap();
+                assert!(request.validate().is_ok(), "frozen suite reuse failed at W={width}");
+            }
+
+            // case_filter accepts valid subsets and rejects empty, duplicate or unknown entries.
+            let mut filtered = envelope_with("C_DS41_VERIFY_NAX", 16);
+            filtered["case_filter"] =
+                json!([{"neighbor": "short_answer", "kind": "comparison", "case_id": "answer"}]);
+            let (_, _, _, _, selected) = serde_json::from_value::<Request>(filtered.clone())
+                .unwrap()
+                .validate()
+                .unwrap();
+            assert_eq!(selected.unwrap().len(), 1);
+            for bad in [
+                json!([]),
+                json!([
+                    {"neighbor": "short_answer", "kind": "comparison", "case_id": "answer"},
+                    {"neighbor": "short_answer", "kind": "comparison", "case_id": "answer"}
+                ]),
+                json!([{"neighbor": "short_answer", "kind": "comparison", "case_id": "missing"}]),
+            ] {
+                filtered["case_filter"] = bad;
+                assert!(serde_json::from_value::<Request>(filtered.clone())
+                    .unwrap()
+                    .validate()
+                    .is_err());
+            }
+        }
+
+        #[test]
+        fn singleton_width_one_comparison_and_generation_run_without_neighbors() {
+            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
+            let chat = chat::Chat::load(&primary.0).unwrap();
+            let plan = Plan::C_DS41_TRELLIS_PREFILL | Plan::C_DS41_TRELLIS_NAX;
+            let gate = load(primary.0.clone(), 1, plan).unwrap();
+            let exact = Arm {
+                gate: &gate,
+                quant: "q6",
+                candidate_plan: None,
+                plan: Plan::EXACT,
+                one_ulp: false,
+            };
+            let one_ulp = Arm {
+                one_ulp: true,
+                ..exact
+            };
+            let candidate = Arm {
+                candidate_plan: Some("0xc000000"),
+                plan,
+                ..exact
+            };
+            let fixture: Comparison = serde_json::from_value(json!({
+                "prompt_ids": (16..52).collect::<Vec<_>>(),
+                "reference_ids": [60, 61, 62],
+                "expected_answer": "token24",
+                "context_tokens": 256,
+                "max_output_tokens": 4,
+                "temperature": 0.8,
+            }))
+            .unwrap();
+            let work = ComparisonWork::new(&fixture, &chat, 0).unwrap();
+            let mut lazy = LazyNeighborPool::new(&gate, &[], 4);
+            let exact_pool = lazy.get_or_init(exact.plan().unwrap()).unwrap();
+            assert_eq!(exact_pool.prefills, 0);
+            assert!(exact_pool.sessions.is_empty());
+
+            let exact_row = comparison_observation(
+                &exact,
+                &work,
+                &chat,
+                exact_pool,
+                &[7, 8],
+                exact.evidence(0).unwrap(),
+                Totals { kl: 0.0, nll: 1.0 },
+                None,
+            )
+            .unwrap();
+            assert_eq!(exact_row["observed_W"], 1);
+            assert_eq!(exact_row["applied_plan"], "EXACT");
+            let exact_speed = exact_row["speed"].as_f64().unwrap();
+            let ulp_row = comparison_observation(
+                &one_ulp,
+                &work,
+                &chat,
+                exact_pool,
+                &[7, 8],
+                one_ulp.evidence(0).unwrap(),
+                Totals { kl: 1e-9, nll: 1.0 },
+                Some(exact_speed),
+            )
+            .unwrap();
+            assert_eq!(ulp_row["observed_W"], 1);
+            assert_eq!(ulp_row["speed"], exact_speed);
+            assert_eq!(ulp_row["max_perturbation_ulp"], 1);
+
+            let cand_pool = lazy.get_or_init(candidate.plan().unwrap()).unwrap();
+            let (speed, width, timing) = timed_decode(&candidate, &work, cand_pool).unwrap();
+            assert!(speed.is_finite() && speed > 0.0);
+            assert_eq!(width, 1);
+            // Fixture::new() has affine weights only, so Trellis NAX hits must stay zero and report fallback.
+            assert_eq!(timing.hits, 0);
+            assert!(timing.fallback);
+            let cand_row = comparison_observation(
+                &candidate,
+                &work,
+                &chat,
+                cand_pool,
+                &[7, 8],
+                candidate.evidence(0).unwrap(),
+                Totals { kl: 0.0, nll: 1.0 },
+                None,
+            )
+            .unwrap();
+            assert_eq!(cand_row["observed_W"], 1);
+            assert_eq!(cand_row["coverage_hits"], 0);
+            assert_eq!(cand_row["applied_plan"], Value::Null);
+            assert_eq!(cand_row["stock_fallback"], true);
+        }
+
+        #[test]
+        fn combined_trellis_plan_refuses_affine_only_checkpoint_without_trellis_hits() {
+            let (primary, _) = super::super::deepseek_fixture::Fixture::new();
+            let lower = super::super::deepseek_fixture::Fixture::with_affine_dense(64);
+            let mut input = envelope_with("0xe000000", 16);
+            let mut suite: Value =
+                serde_json::from_str(input["suite_json"].as_str().unwrap()).unwrap();
+            let plan = Plan::C_DS41_VERIFY_NAX
+                | Plan::C_DS41_TRELLIS_PREFILL
+                | Plan::C_DS41_TRELLIS_NAX;
+            let fingerprint = |path: &Path| {
+                let gate = load(path.to_owned(), 16, plan).unwrap();
+                hex_sha256(&gate.model().unwrap().source_weight_fingerprint().unwrap())
+            };
+            suite["source_weight_fingerprints"] = json!({
+                "q6": fingerprint(&primary.0),
+                "q4": fingerprint(&lower.0),
+            });
+            let suite = suite.to_string();
+            input["matrix"]["scope"]["suite_sha256"] = json!(digest(suite.as_bytes()));
+            input["suite_json"] = json!(suite);
+            for arm in ARMS {
+                input["matrix"]["arms"][arm]["argv"][2] = json!(if arm == "lower_quant" {
+                    &lower.0
+                } else {
+                    &primary.0
+                });
+            }
+            let mut output = Vec::new();
+            let err = run_with_io(
+                ["--fast-gate-v1".into()],
+                input.to_string().as_bytes(),
+                &mut output,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("candidate prefill did not exercise requested NAX plan"),
+                "unexpected error: {err}"
+            );
+            assert!(output.is_empty());
         }
     }
 }
