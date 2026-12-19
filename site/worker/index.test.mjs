@@ -79,9 +79,10 @@ test("every machine and model has one- and optional four-session runs led by Ves
   assert.ok(models.find((m) => m.id === hero.model));
   for (const hw of machines) {
     for (const m of hw.models) {
-      const streams = m.image ? Object.keys(m.runs) : ["1", "4"];
+      const streams = Object.keys(m.runs);
       assert.ok(streams.includes("1"), `${hw.chip} ${m.name} missing W=1`);
       for (const w of streams) {
+        assert.ok(w === "1" || w === "4", `${hw.chip} ${m.name} unexpected W=${w}`);
         const run = m.runs[w];
         assert.ok(run, `${hw.chip} ${m.name} W=${w}`);
         assert.equal(Object.keys(run)[0], "vf", `${hw.chip} ${m.name} W=${w}: Vesperforge first`);

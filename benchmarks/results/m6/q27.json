@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "machine": "m6",
+  "model": "q27",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "8K": {
+            "metrics": {
+              "prefill": 326.7311976130844,
+              "decode": 14.89018445059231,
+              "memory": 9.78044805675745,
+              "tg_active": 14.89049848439653,
+              "e2e": 33.503766833,
+              "ttft_min": 24.97465825,
+              "ttft_max": 24.97465825
+            },
+            "status": "ok",
+            "engineVersion": "0.0.61",
+            "checkpoint": "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.61",
+              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
+              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 38.27291604099446,
+              "measuredAt": "2026-12-19T21:37:23.135626Z",
+              "cellDigest": "687a678de53123fdf9d8e583c5801347e16920198fe9f28ad9b59b0280c3af38",
+              "inputTokens": [
+                8160
+              ],
+              "outputTokens": [
+                128
+              ]
+            }
+          },
+          "16K": {
+            "metrics": {
+              "prefill": 297.83361877811575,
+              "decode": 13.993640459192179,
+              "memory": 10.229972027242184,
+              "tg_active": 13.993859942060938,
+              "e2e": 63.770518333,
+              "ttft_min": 54.694967166,
+              "ttft_max": 54.694967166
+            },
+            "status": "ok",
+            "engineVersion": "0.0.61",
+            "checkpoint": "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.61",
+              "tarballSha256": "10a2407bdf4d696681a87f1ede414e20f6d72393a7a006c3b2e8cc70f399609f",
+              "binarySha256": "545bf26c2b74311e3ba26b8182e51e60bfa8e755ac3fa5d7cf62d28c5152e427",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 68.56831299999612,
+              "measuredAt": "2026-12-19T21:38:31.773022Z",
+              "cellDigest": "a50890f5e05e76b876f4a0d155d224b8605cb4f6008606e1a2a3542864cfee39",
+              "inputTokens": [
+                16290
+              ],
+              "outputTokens": [
+                128
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

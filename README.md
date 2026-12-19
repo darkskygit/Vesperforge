@@ -306,7 +306,15 @@ oMLX Lightning).
 | Qwen3.8-27B | GGUF (`Q4_0`) | 64K | 4 | Vesperforge | 325.0 | 18.3 (18.3) | 865.8 | 838.1 / 838.1 | 40.1 |
 <!-- /benchmarks:m5-pro-text -->
 
-### Image generation (M5 Ultra, M5 Max and M5 Pro)
+### Apple M6 (16 GiB): language models
+
+<!-- benchmarks:m6-text -->
+| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
+| --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
+| Qwen3.8-27B | SafeTensors | 16K | 1 | Vesperforge | 297.8 | 14.0 (14.0) | 63.8 | 54.7 | 10.2 |
+<!-- /benchmarks:m6-text -->
+
+### Image generation (M5 Ultra, M5 Max, M5 Pro and M6)
 
 <!-- benchmarks:images -->
 | Host | Model | Format | Size | W | Runtime | s/image | Memory GiB |

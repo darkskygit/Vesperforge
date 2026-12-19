@@ -32,6 +32,10 @@
     "1M": [
       950000,
       1048576
+    ],
+    "16K": [
+      12000,
+      20000
     ]
   },
   "hero": {
@@ -1381,6 +1385,45 @@
         "modelIdentifier": "Mac18,5"
       },
       "panels": [
+        {
+          "id": "q27",
+          "name": "Qwen3.8-27B",
+          "shortFamily": "Qwen",
+          "modality": "text",
+          "kind": "Dense",
+          "inputs": "Text",
+          "weights": null,
+          "context": "16K",
+          "contextNote": "8K to 16K single-session context on 16 GB unified memory",
+          "contextByStream": {
+            "1": "16K"
+          },
+          "checkpoint": "2-bit MLX SafeTensors",
+          "publicCheckpoints": {
+            "vf": [
+              "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly"
+            ]
+          },
+          "seriesCheckpoint": {},
+          "seriesFormat": {
+            "vf": "SafeTensors"
+          },
+          "stops": [
+            "8K",
+            "16K"
+          ],
+          "streamTargets": {
+            "1": "16K"
+          },
+          "methodologyNotes": [
+            "Measured with public synthetic technical prose prompts on unified memory without swap."
+          ],
+          "readme": {
+            "seriesOrder": [
+              "vf"
+            ]
+          }
+        },
         {
           "id": "krea2",
           "name": "Krea 2",

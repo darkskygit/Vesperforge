@@ -23,6 +23,7 @@ import m5_pro_krea2 from "../../../benchmarks/results/m5-pro/krea2.json" with { 
 import m5_pro_anima_turbo from "../../../benchmarks/results/m5-pro/anima-turbo.json" with { type: "json" };
 import m5_pro_anima_base from "../../../benchmarks/results/m5-pro/anima-base.json" with { type: "json" };
 import m5_pro_moss from "../../../benchmarks/results/m5-pro/moss.json" with { type: "json" };
+import m6_q27 from "../../../benchmarks/results/m6/q27.json" with { type: "json" };
 import m6_krea2 from "../../../benchmarks/results/m6/krea2.json" with { type: "json" };
 import m6_anima_turbo from "../../../benchmarks/results/m6/anima-turbo.json" with { type: "json" };
 import m6_anima_base from "../../../benchmarks/results/m6/anima-base.json" with { type: "json" };
@@ -51,6 +52,7 @@ const results = new Map([
   ["m5-pro/anima-turbo", m5_pro_anima_turbo],
   ["m5-pro/anima-base", m5_pro_anima_base],
   ["m5-pro/moss", m5_pro_moss],
+  ["m6/q27", m6_q27],
   ["m6/krea2", m6_krea2],
   ["m6/anima-turbo", m6_anima_turbo],
   ["m6/anima-base", m6_anima_base],

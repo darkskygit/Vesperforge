@@ -539,6 +539,15 @@ recorded version when known.
 | 64K | 4 | Vesperforge (SafeTensors) | 865.0 | 865.0 | 895.6 | 16.6 | 16.6 | 35.4 |
 | 64K | 4 | Vesperforge (GGUF) | 838.1 | 838.1 | 865.8 | 18.3 | 18.3 | 40.1 |
 | 64K | 4 | oMLX | 825.6 | 900.3 | 910.3 | 24.5 | 6.0 | 38.4 |
+
+### Apple M6 (16 GB)
+
+#### Qwen3.8-27B
+
+| Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
+| --- | --: | --- | --: | --: | --: | --: | --: | --: |
+| 8K | 1 | Vesperforge (SafeTensors) | 25.0 | 25.0 | 33.5 | 14.9 | 14.9 | 9.8 |
+| 16K | 1 | Vesperforge (SafeTensors) | 54.7 | 54.7 | 63.8 | 14.0 | 14.0 | 10.2 |
 <!-- /benchmarks:per-machine-ttft-e2e -->
 
 <details>
