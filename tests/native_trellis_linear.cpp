@@ -726,9 +726,13 @@ int main(int argc, char** argv) {
                                   {5120, 2304, 256}, {5120, 8192, 4096}, {32768, 1280, 256}}) {
             test_projection(TrellisCode::T2, shape, real_exact, narrow_prefill, false);
         }
+        bool run_bench = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--bench") run_bench = true;
+        }
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
-        bench_exact_prefill_2048();
+        if (run_bench) bench_exact_prefill_2048();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

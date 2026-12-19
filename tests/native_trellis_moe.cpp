@@ -8,10 +8,12 @@
 #include "../native/trellis_reference.hpp"
 
 #include <bit>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <string_view>
 
 namespace {
 namespace gpu = vf::trellis_moe;
@@ -199,7 +201,7 @@ void check_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int rot_g
     auto weights = make_bank(gu, dn, hidden, inter, rot_gu, rot_dn, shared, rng);
     const auto& bank = *weights.trellis_experts("bank");
     require(bank.shared_gu_isign == shared && bank.rot_dn == rot_dn, "loaded expert rotation layout");
-    const int rows = full_widths ? 128 : 13;
+    const int rows = full_widths ? 128 : 65;
     const int row_size = topk * hidden;
     std::vector<Bf> xs(size_t(rows) * hidden);
     for (auto& x : xs) x = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
@@ -227,13 +229,14 @@ void check_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int rot_g
     for (int r = 0; r < (full_widths ? 5 : 1); ++r) {
         cpu_max_ulp = std::max(cpu_max_ulp, check_reference(bank, x, ix, rw, xs, ids, ws, singles[r], r));
     }
-    std::vector<int> widths{1, 2, 5, rows};
+    std::vector<int> widths{1, 2, 5, 13, 33, 65};
     if (full_widths) {
         widths.resize(32);
         std::iota(widths.begin(), widths.end(), 1);
-        widths.insert(widths.end(), {33, 64, 128});
+        widths.insert(widths.end(), {33, 63, 64, 65, 99, 128});
     }
     const auto before = gpu::nax_launches;
+    const auto before_exact = gpu::exact_prefill_calls;
     for (const int width : widths) {
         auto output = run(0, width, true);
         mx::eval(output);
@@ -243,6 +246,7 @@ void check_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int rot_g
         }
     }
     require(gpu::nax_launches == before, "exact rows cannot select NAX");
+    require(gpu::exact_prefill_calls > before_exact, "exact prefill rows must launch trellis_moe_prefill_exact");
     const auto whole = run(0, 5, true);
     const auto split = mx::concatenate({run(0, 4, true), run(4, 5, true)}, 0);
     mx::eval({whole, split});
@@ -266,10 +270,11 @@ void check_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int rot_g
     require(gpu::nax_launches - before == expected_nax, "only non-exact prefill launches NAX");
     std::cout << "PASS code=" << static_cast<int>(gu) << '/' << static_cast<int>(dn)
               << " K=" << hidden << " inter=" << inter << " shared_gu_isign=" << shared
-              << " exact=" << (full_widths ? "1..32,33,64,128" : "1,2,5,13")
+              << " exact=" << (full_widths ? "1..32,33,63,64,65,99,128" : "1,2,5,13,33,65")
               << " gate/up, down with Metal exp and width 0-ULP, pure CPU max BF16 ULP=" << cpu_max_ulp
               << ", SIMD L2=" << simd_error << ", prefill L2=" << prefill_error
-              << ", NAX launches=" << gpu::nax_launches - before << '\n';
+              << ", NAX launches=" << gpu::nax_launches - before
+              << ", exact_prefill_calls=" << gpu::exact_prefill_calls - before_exact << '\n';
 }
 
 void check_poisoned_padding() {
@@ -352,8 +357,10 @@ void check_prefill_model() {
     model.weights.finalize_trellis();
 
     const auto launches = gpu::nax_launches;
+    const auto exact_calls_pre = gpu::exact_prefill_calls;
     require(ds::prewarm_decode(model).dispatches > 0, "mixed Trellis model must prewarm projections");
     require(gpu::nax_launches == launches, "prewarm must preserve the MoE NAX counter");
+    require(gpu::exact_prefill_calls == exact_calls_pre, "prewarm must preserve the MoE exact prefill counter");
     auto prefill = [&](ds::Session& session, const ds::PrefillSegment& segment, bool cone,
                        vf::precision::Plan plan = vf::precision::exact) {
         std::vector<ds::Session*> lanes{&session};
@@ -444,7 +451,20 @@ void check_prefill_model() {
     }
     compare(whole_logits, ds::forward_readout(model, h, pre_mix, true), "exact layer prefill and cohort readout");
     require(gpu::nax_launches == exact_launches, "exact chunk parity must not launch Trellis MoE NAX");
-    std::cout << "PASS mixed Trellis model prewarm, exact 17-row prefill, DS_CONE KV capacities and 5 vs 4+1 bit parity\n";
+
+    std::vector<int32_t> tokens65(65);
+    for (int i = 0; i < 65; ++i) tokens65[i] = 1 + (i % 20);
+    std::vector<int32_t> tokens32(tokens65.begin(), tokens65.begin() + 32);
+    std::vector<int32_t> tokens33(tokens65.begin() + 32, tokens65.end());
+    const auto exact_calls_65 = gpu::exact_prefill_calls;
+    ds::Session whole65(cfg, 65), split65(cfg, 65);
+    const auto logits65 = prefill(whole65, {.tokens = tokens65, .is_image = {}, .full_logits = true}, false);
+    const auto first32 = prefill(split65, {.tokens = tokens32, .is_image = {}, .full_logits = true}, false);
+    const auto last33 = prefill(split65, {.tokens = tokens33, .is_image = {}, .full_logits = true}, false);
+    compare(logits65, mx::concatenate({first32, last33}, 0), "exact model prefill 65 vs 32+33 must be bit-exact");
+    require(gpu::nax_launches == exact_launches, "exact 65-row prefill must not launch Trellis MoE NAX");
+    require(gpu::exact_prefill_calls > exact_calls_65, "exact 65-row prefill must launch trellis_moe_prefill_exact");
+    std::cout << "PASS mixed Trellis model prewarm, exact 17-row prefill, DS_CONE KV capacities and 5 vs 4+1, 65 vs 32+33 bit parity\n";
     std::cout << "PASS five-row auto and exact bit parity, explicit Trellis GEMM prefill\n";
 }
 
@@ -622,18 +642,241 @@ void check_prefill_nax() {
               << (overall_bf16_match * 100.0) << "%\n";
 }
 
+void check_prefill_exact_routing_patterns() {
+    constexpr int hidden = 256, inter = 256, k_topk = 4, k_experts = 160;
+    constexpr int widths[] = {33, 65, 128};
+    constexpr TrellisCode all_codes[] = {
+        TrellisCode::T2, TrellisCode::T2p5, TrellisCode::T3,
+        TrellisCode::T3p5, TrellisCode::T4, TrellisCode::T5, TrellisCode::T6,
+    };
+    std::mt19937 rng(2501);
+    for (int ci = 0; ci < 7; ++ci) {
+        const TrellisCode gu_code = all_codes[ci];
+        const TrellisCode dn_code = all_codes[(ci + 3) % 7];
+        for (const bool shared : {true, false}) {
+            vf::Weights weights;
+            add_projection(weights, "ebank.gate_up_proj", gu_code, 2 * inter, hidden, 128, k_experts, shared, rng);
+            add_projection(weights, "ebank.down_proj", dn_code, hidden, inter, 128, k_experts, false, rng);
+            weights.finalize_trellis();
+            const auto& bank = *weights.trellis_experts("ebank");
+
+            constexpr int max_m = 128;
+            std::vector<Bf> xs(size_t(max_m) * hidden);
+            for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+            std::vector<float> ws(size_t(max_m) * k_topk);
+            for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+            const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
+            const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
+
+            const auto test_pattern = [&](int m, const char* name, const std::vector<uint32_t>& ids_vec) {
+                const Array x = mx::slice(x_all, {0, 0}, {m, hidden});
+                const Array rw = mx::slice(w_all, {0, 0}, {m, k_topk});
+                const Array ix(ids_vec.data(), {m, k_topk}, mx::uint32);
+                const auto before_nax = gpu::nax_launches;
+                const auto before_exact = gpu::exact_prefill_calls;
+                const auto ref_out = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit),
+                                                 {m, k_topk, hidden});
+                const auto exact_out = gpu::forward_routed(bank, x, ix, rw, limit, true);
+                mx::eval({ref_out, exact_out});
+                require(gpu::nax_launches == before_nax,
+                        std::string("prefill_exact must not launch NAX: ") + name);
+                require(gpu::exact_prefill_calls - before_exact == 2u,
+                        std::string("prefill_exact must launch twice: ") + name);
+                const std::string tag = "prefill_exact code=" + std::to_string(static_cast<int>(gu_code)) + "/" +
+                                        std::to_string(static_cast<int>(dn_code)) +
+                                        " shared=" + std::to_string(shared) +
+                                        " m=" + std::to_string(m) + " " + name;
+                equal_bits(exact_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), tag);
+            };
+
+            for (const int m : widths) {
+                const int total_routes = m * k_topk;
+                // Uniform routing across all experts.
+                std::vector<uint32_t> uniform_ids(total_routes);
+                for (int r = 0; r < m; ++r) {
+                    for (int s = 0; s < k_topk; ++s) {
+                        uniform_ids[size_t(r) * k_topk + s] = uint32_t((r * 5 + s * 3) % k_experts);
+                    }
+                }
+                test_pattern(m, "uniform", uniform_ids);
+
+                // Hot-expert skewed: >70 routes on expert 0 spanning >=3 BM=32 tiles, most experts empty.
+                std::vector<uint32_t> skewed_ids(total_routes);
+                for (int i = 0; i < total_routes; ++i) {
+                    const int mod = i % 20;
+                    skewed_ids[i] = mod < 16 ? 0u : (mod < 19 ? 1u : 2u);
+                }
+                test_pattern(m, "skewed-hot", skewed_ids);
+
+                // Zero-overlap / len==1 sparse tiles.
+                std::vector<uint32_t> sparse_ids(total_routes);
+                if (total_routes <= k_experts) {
+                    for (int i = 0; i < total_routes; ++i) sparse_ids[i] = uint32_t(i);
+                } else {
+                    for (int i = 0; i < total_routes; ++i) {
+                        sparse_ids[i] = i < 120 ? uint32_t(i + 1) : 0u;
+                    }
+                }
+                test_pattern(m, "sparse-len1", sparse_ids);
+
+                // Duplicate expert IDs within each row.
+                std::vector<uint32_t> dup_ids(total_routes);
+                for (int r = 0; r < m; ++r) {
+                    const uint32_t e = uint32_t(r % 7);
+                    for (int s = 0; s < k_topk; ++s) dup_ids[size_t(r) * k_topk + s] = e;
+                }
+                test_pattern(m, "duplicate-in-row", dup_ids);
+            }
+        }
+    }
+    std::cout << "PASS prefill_exact_routing_patterns 0-ULP across all 7 codes, S=2, shared_gu_isign={0,1}, M={33,65,128}, uniform/skewed/sparse-len1/duplicate-in-row\n";
+}
+
+void check_prefill_exact_poisoned_pool() {
+    constexpr int hidden = 256, inter = 256, k_topk = 4, k_experts = 64, m = 33;
+    constexpr int total_routes = m * k_topk;
+    std::mt19937 rng(2502);
+    for (const bool shared : {true, false}) {
+        vf::Weights weights;
+        add_projection(weights, "pexact.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden, 256, k_experts, shared, rng);
+        add_projection(weights, "pexact.down_proj", TrellisCode::T3, hidden, inter, 256, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("pexact");
+
+        std::vector<Bf> xs(size_t(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<uint32_t> ids(total_routes);
+        // Mix len==1, len==5, and multi-tile lengths so partial BM=32 tails are exercised.
+        for (int i = 0; i < total_routes; ++i) {
+            if (i < 40) ids[i] = uint32_t(i + 1);
+            else if (i < 45) ids[i] = 50u;
+            else ids[i] = 0u;
+        }
+        std::vector<float> ws(total_routes);
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+        const Array expected = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit), {m, k_topk, hidden});
+        mx::eval(expected);
+        mx::synchronize();
+        mx::clear_cache();
+
+        {
+            const Array nan_val(std::numeric_limits<float>::quiet_NaN());
+            const auto p1 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::float16));
+            const auto p2 = mx::contiguous(mx::full({m, hidden}, nan_val, mx::float16));
+            const auto p3 = mx::contiguous(mx::full({total_routes, 2 * inter}, nan_val, mx::float32));
+            const auto p4 = mx::contiguous(mx::full({total_routes, inter}, nan_val, mx::float16));
+            const auto p5 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::bfloat16));
+            mx::eval({p1, p2, p3, p4, p5});
+            mx::synchronize();
+        }
+
+        const Array actual = gpu::forward_routed(bank, x, ix, rw, limit, true);
+        mx::eval(actual);
+        for (size_t i = 0; i < actual.size(); ++i) {
+            require(std::isfinite(float(actual.data<Bf>()[i])), "poisoned prefill_exact output must be finite");
+        }
+        equal_bits(actual.data<Bf>(), expected.data<Bf>(), actual.size(),
+                   "poisoned pool prefill_exact shared=" + std::to_string(shared));
+    }
+    std::cout << "PASS prefill_exact NaN-poisoned pool reuse 0-ULP (shared_gu_isign={0,1})\n";
+}
+
+void bench_prefill_exact_m2048() {
+    constexpr int hidden = 5120, inter = 2304, k_topk = 6, k_experts = 64, m = 2048;
+    std::mt19937 rng(2503);
+    vf::Weights weights;
+    add_projection(weights, "bench.gate_up_proj", TrellisCode::T2p5, 2 * inter, hidden, 1024, k_experts, true, rng);
+    add_projection(weights, "bench.down_proj", TrellisCode::T2p5, hidden, inter, 256, k_experts, false, rng);
+    weights.finalize_trellis();
+    const auto& bank = *weights.trellis_experts("bench");
+
+    std::vector<Bf> xs(size_t(m) * hidden);
+    for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+    std::vector<uint32_t> ids(size_t(m) * k_topk);
+    std::vector<float> ws(size_t(m) * k_topk);
+    for (int r = 0; r < m; ++r) {
+        for (int s = 0; s < k_topk; ++s) {
+            ids[size_t(r) * k_topk + s] = uint32_t((r * 7 + s * 11) % k_experts);
+            ws[size_t(r) * k_topk + s] = float(313 + (r + s) % 509) / 997.0f;
+        }
+    }
+    const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+    const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+    const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+    auto run_legacy_chunked = [&]() {
+        std::vector<Array> chunks;
+        chunks.reserve((m + gpu::decode_rows - 1) / gpu::decode_rows);
+        for (int start = 0; start < m; start += gpu::decode_rows) {
+            const int end = std::min(start + gpu::decode_rows, m);
+            auto xc = mx::slice(x, {start, 0}, {end, hidden});
+            auto ic = mx::slice(ix, {start, 0}, {end, k_topk});
+            auto wc = mx::slice(rw, {start, 0}, {end, k_topk});
+            chunks.push_back(gpu::trellis_moe_decode_union(bank, xc, ic, wc, limit));
+        }
+        return mx::reshape(mx::concatenate(chunks, 0), {m, k_topk, hidden});
+    };
+
+    // Warmup both paths.
+    {
+        auto w0 = gpu::trellis_moe_prefill_exact(bank, x, ix, rw, limit);
+        auto w1 = run_legacy_chunked();
+        mx::eval({w0, w1});
+        mx::synchronize();
+    }
+
+    constexpr int iters = 3;
+    double exact_ms = 0.0;
+    for (int i = 0; i < iters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto out = gpu::trellis_moe_prefill_exact(bank, x, ix, rw, limit);
+        mx::eval(out);
+        mx::synchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        exact_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    exact_ms /= double(iters);
+
+    double legacy_ms = 0.0;
+    for (int i = 0; i < iters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto out = run_legacy_chunked();
+        mx::eval(out);
+        mx::synchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        legacy_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    legacy_ms /= double(iters);
+
+    std::cout << "BENCH M=" << m << " E=" << k_experts << " topk=" << k_topk
+              << " hidden=" << hidden << " inter=" << inter << " T2p5/T2p5: "
+              << "prefill_exact=" << exact_ms << " ms, legacy_chunked_decode_union="
+              << legacy_ms << " ms, speedup=" << (legacy_ms / exact_ms) << "x\n";
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        bool run_bench = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--bench") run_bench = true;
+        }
         mx::set_default_device(mx::Device::gpu);
         check_bank(TrellisCode::T2, TrellisCode::T2p5, 256, 256, 256, 256, true, true);
         check_bank(TrellisCode::T2p5, TrellisCode::T3, 256, 384, 256, 128, false, true);
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
         check_decode_union();
+        check_prefill_exact_routing_patterns();
+        check_prefill_exact_poisoned_pool();
         check_prefill_nax();
         check_poisoned_padding();
         check_prefill_model();
+        if (run_bench) bench_prefill_exact_m2048();
         mx::synchronize();
         return 0;
     } catch (const std::exception& error) {

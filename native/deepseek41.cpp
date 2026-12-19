@@ -2440,6 +2440,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
+    uint64_t saved_trellis_moe_exact_prefill;
     uint64_t saved_trellis_rows;
     uint64_t saved_trellis_exact_prefill;
     RestorePrewarmCalls() noexcept
@@ -2447,6 +2448,7 @@ struct RestorePrewarmCalls {
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
+          saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
           saved_trellis_exact_prefill(trellis::exact_prefill_calls) {}
     ~RestorePrewarmCalls() noexcept {
@@ -2454,6 +2456,7 @@ struct RestorePrewarmCalls {
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
+        trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis::nax_rows_calls = saved_trellis_rows;
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
     }
@@ -2959,6 +2962,12 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     roots.push_back(trellis_moe::forward_routed(
                         *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
                         sw_for(rows, cfg.moe_topk), cfg.swiglu_limit, rows == 1));
+                }
+                if (trellis::nax_prefill_supported(bank->gu) &&
+                    trellis::nax_prefill_supported(bank->dn)) {
+                    roots.push_back(trellis_moe::forward_routed(
+                        *bank, zeros_for(33, bank->hidden), idx_for(33, cfg.moe_topk),
+                        sw_for(33, cfg.moe_topk), cfg.swiglu_limit, true));
                 }
             }
         }
