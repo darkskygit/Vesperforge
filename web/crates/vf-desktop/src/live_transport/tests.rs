@@ -670,10 +670,23 @@ fn a_reused_plugin_run_chat_loads_its_branch_without_creating_a_session() {
     });
     let paths: Vec<String> = harness
         .lock()
-        .map(|h| h.request_auth_headers.iter().map(|(path, _)| path.clone()).collect())
+        .map(|h| {
+            h.request_auth_headers
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect()
+        })
         .unwrap_or_default();
-    assert!(paths.iter().any(|path| path == "/v1/sessions/sess-2/branches/main"), "{paths:?}");
-    assert!(!paths.iter().any(|path| path == "/v1/sessions"), "{paths:?}");
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "/v1/sessions/sess-2/branches/main"),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path == "/v1/sessions"),
+        "{paths:?}"
+    );
     client.shutdown();
 }
 

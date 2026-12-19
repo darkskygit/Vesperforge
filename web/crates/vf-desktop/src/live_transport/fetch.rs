@@ -287,7 +287,13 @@ impl LiveTransport {
         self.address_generation
     }
 
-    pub(super) fn load_branch_snapshot(&mut self, app: &mut VfWebApp, sid: &str, bid: &str, after: AfterLoad) {
+    pub(super) fn load_branch_snapshot(
+        &mut self,
+        app: &mut VfWebApp,
+        sid: &str,
+        bid: &str,
+        after: AfterLoad,
+    ) {
         if sid.is_empty() {
             return;
         }
@@ -322,11 +328,14 @@ impl LiveTransport {
                     Err((status, message)) => {
                         this.show_connection_error(app, g, status, message);
                         if let AfterLoad::PluginRun(op) = after {
-                            this.dispatch_and_execute(app, UiEvent::PluginRunOpened {
-                                op,
-                                session_uid: None,
-                                message: Some("The session could not be loaded.".to_owned()),
-                            });
+                            this.dispatch_and_execute(
+                                app,
+                                UiEvent::PluginRunOpened {
+                                    op,
+                                    session_uid: None,
+                                    message: Some("The session could not be loaded.".to_owned()),
+                                },
+                            );
                         }
                         return true;
                     }
@@ -342,11 +351,14 @@ impl LiveTransport {
                     AfterLoad::TeamLaunchpad => {
                         let _ = app.activate_team_launchpad(&sid);
                     }
-                    AfterLoad::PluginRun(op) => this.dispatch_and_execute(app, UiEvent::PluginRunOpened {
-                        op,
-                        session_uid: Some(sid.clone()),
-                        message: None,
-                    }),
+                    AfterLoad::PluginRun(op) => this.dispatch_and_execute(
+                        app,
+                        UiEvent::PluginRunOpened {
+                            op,
+                            session_uid: Some(sid.clone()),
+                            message: None,
+                        },
+                    ),
                 }
                 this.flush_drafts(app, false);
                 this.spawn_sse_slot(

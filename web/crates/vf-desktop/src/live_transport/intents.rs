@@ -14,9 +14,9 @@ use vf_web::state::{
 };
 
 use super::fetch::{
-    AfterLoad, active_branch_id, active_session_uid, branch_path, command_accepted, command_failure,
-    extract_cmd_addr, extract_error_message, parse_action_response, push_danger_toast,
-    session_path, to_json_bytes, url_encode, wall_now_ms,
+    AfterLoad, active_branch_id, active_session_uid, branch_path, command_accepted,
+    command_failure, extract_cmd_addr, extract_error_message, parse_action_response,
+    push_danger_toast, session_path, to_json_bytes, url_encode, wall_now_ms,
 };
 use super::{
     ConnectionTarget, FenceScope, HostEffect, HttpSettle, LiveTransport, MAX_BLOB_BYTES,
@@ -199,7 +199,13 @@ impl LiveTransport {
         );
     }
 
-    pub(super) fn open_new_session(&mut self, g: u64, cwd: String, worktree: bool, after: AfterLoad) {
+    pub(super) fn open_new_session(
+        &mut self,
+        g: u64,
+        cwd: String,
+        worktree: bool,
+        after: AfterLoad,
+    ) {
         let is_compose = matches!(after, AfterLoad::Compose(..));
         if is_compose {
             if self.composing_new_session {
@@ -251,9 +257,15 @@ impl LiveTransport {
                     (Some(sid), after) => this.load_branch_snapshot(app, sid, branch, after),
                     (None, AfterLoad::PluginRun(op)) => this.dispatch_and_execute(
                         app,
-                        UiEvent::PluginRunOpened { op, session_uid: None, message: Some(message) },
+                        UiEvent::PluginRunOpened {
+                            op,
+                            session_uid: None,
+                            message: Some(message),
+                        },
                     ),
-                    (None, _) => this.dispatch_and_execute(app, UiEvent::SessionCreateFailed { message }),
+                    (None, _) => {
+                        this.dispatch_and_execute(app, UiEvent::SessionCreateFailed { message })
+                    }
                 }
                 true
             }),
@@ -564,12 +576,16 @@ impl LiveTransport {
                 self.open_new_session(g, cwd, false, AfterLoad::Compose(text, submit))
             }
             // A reused conversation loads without a create request.
-            ClientIntent::OpenPluginRunSession { op, session_uid: Some(sid), .. } => {
-                self.load_branch_snapshot(app, &sid, "main", AfterLoad::PluginRun(op))
-            }
-            ClientIntent::OpenPluginRunSession { op, cwd, session_uid: None } => {
-                self.open_new_session(g, cwd, false, AfterLoad::PluginRun(op))
-            }
+            ClientIntent::OpenPluginRunSession {
+                op,
+                session_uid: Some(sid),
+                ..
+            } => self.load_branch_snapshot(app, &sid, "main", AfterLoad::PluginRun(op)),
+            ClientIntent::OpenPluginRunSession {
+                op,
+                cwd,
+                session_uid: None,
+            } => self.open_new_session(g, cwd, false, AfterLoad::PluginRun(op)),
             ClientIntent::UpdateSession {
                 session_uid,
                 expected_meta_rev,
