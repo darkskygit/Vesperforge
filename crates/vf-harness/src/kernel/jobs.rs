@@ -1613,7 +1613,7 @@ mod tests {
             workspace: workspace.clone(),
             selection: None, capabilities: super::super::HostCapabilities::HEADLESS_CLI, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
-        let ctx = ToolCtx { caller_env: None, workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
+        let ctx = ToolCtx { caller_env: None, workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST, session_uid: None };
         // The job holds the gate open for reading and writing, so the test's writer open always
         // finds a reader and the line it writes stays buffered until the job reads it. A writer
         // that only opens and closes the gate can miss a reader that is still inside `open`.
@@ -2277,8 +2277,13 @@ impl SessionKernel {
                             };
                             match asset_result {
                                 Ok(image) => {
-                                    let hash = self.blobs().put(&image.bytes, &image.mime)?;
                                     let result = job.result.unwrap_or(Value::Null);
+                                    // Check the largest ordinal before storing, so a refused image spends no ordinal.
+                                    let bound = json!({"ordinal": u64::MAX, "result": result, "provenance": item.provenance});
+                                    if bound.to_string().len() > super::blob::META_LIMIT {
+                                        break Ok(Err("image result and provenance exceed 29 KiB".into()));
+                                    }
+                                    let hash = self.blobs().put(&image.bytes, &image.mime)?;
                                     let ordinal = self.inner.plugin_store.next_image_ordinal(&task.plugin)?;
                                     let mut receipt = format!("#{ordinal}");
                                     if let Some(seed) = result["seed"].as_u64().or_else(|| request["seed"].as_u64()) {
@@ -2289,9 +2294,6 @@ impl SessionKernel {
                                         receipt = format!("{}\n{receipt}", image_receipt(&result, asset, &hash));
                                     }
                                     let meta = json!({"ordinal": ordinal, "result": result, "provenance": item.provenance});
-                                    if meta.to_string().len() > 16 * 1024 {
-                                        break Ok(Err("image result and provenance exceed 16 KiB".into()));
-                                    }
                                     break Ok(Ok((receipt, ToolAttachment { blob_hash: hash, mime: image.mime,
                                         audience: Default::default(), meta: Some(meta) })));
                                 }
@@ -2425,6 +2427,10 @@ impl SessionKernel {
         {
             return Ok(Vec::new());
         }
+        // Both commit paths check attachments the same way, so a restart keeps the images a run would keep.
+        let failure = super::blob::check_tools(tx, attachments).err().map(|err| ToolOutput::error(err.to_string()));
+        let out = failure.as_ref().unwrap_or(out);
+        let attachments = if failure.is_some() { &[][..] } else { attachments };
         let original = tree::node(tx, &addr.session, call)?;
         let tool = super::model::meta_str(&original, "tool");
         let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };

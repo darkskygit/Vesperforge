@@ -190,6 +190,7 @@ confirm_domains = ["lock"]
         caller_env: None,
         workspace: fixture.workspace.clone(),
         run: RunPolicy { access: SandboxMode::WorkspaceWrite, network: false },
+        session_uid: None,
     };
     let mut status = fixture.registry.service_health(&fixture.workspace, ID).unwrap();
     let mut pgid = running(&mut status).await;
@@ -321,7 +322,7 @@ async fn network_broker_blocks_dns_rebinding_self_ports_and_metadata() {
     let kernel = fixture.kernel();
     let addr = kernel.open(fixture.workspace.clone(), HostInjection::default()).await.unwrap();
     let tool = fixture.registry.pin_for_workspace(&addr, &fixture.workspace, &BTreeSet::new()).tool("inspect").unwrap();
-    let output = tool.call(json!({}), &ToolCtx { caller_env: None, workspace: fixture.workspace.clone(), run: RunPolicy::HOST }).await;
+    let output = tool.call(json!({}), &ToolCtx { caller_env: None, workspace: fixture.workspace.clone(), run: RunPolicy::HOST, session_uid: None }).await;
     let status = fixture.registry.service_health(&fixture.workspace, ID).unwrap();
     assert_eq!(output.content, "brokered", "service status: {:?}", *status.borrow());
     assert!(!output.is_error);
@@ -435,7 +436,7 @@ exports.service = ({method, id}) => {
     let mut status = fixture.registry.service_health(&fixture.workspace, ID).unwrap();
     assert_eq!(*status.borrow(), ServiceHealth::Stopped);
     let tool = fixture.registry.pin_for_workspace(&addr, &fixture.workspace, &BTreeSet::new()).tool("inspect").unwrap();
-    let ctx = ToolCtx { caller_env: None, workspace: fixture.workspace.clone(), run: RunPolicy::HOST };
+    let ctx = ToolCtx { caller_env: None, workspace: fixture.workspace.clone(), run: RunPolicy::HOST, session_uid: None };
     assert_eq!(tool.call(json!({}), &ctx).await.content, "1");
     let pgid = running(&mut status).await;
     assert_eq!(tool.call(json!({}), &ctx).await.content, "2");

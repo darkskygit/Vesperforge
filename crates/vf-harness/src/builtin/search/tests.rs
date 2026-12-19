@@ -15,6 +15,7 @@ async fn call(
         caller_env: None,
         workspace: workspace.to_owned(),
         run: RunPolicy::HOST,
+        session_uid: None,
     };
     tool.call(args, &ctx).await
 }
@@ -329,6 +330,7 @@ async fn search_paths_can_be_read_without_rewriting() {
         caller_env: None,
         workspace: root.clone(),
         run: RunPolicy::HOST,
+        session_uid: None,
     };
     for (search_root, file, expected, text) in [
         (

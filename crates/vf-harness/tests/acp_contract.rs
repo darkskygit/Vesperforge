@@ -2023,6 +2023,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
         caller_env: None,
         workspace: dir.path().to_owned(),
         run: RunPolicy::HOST,
+        session_uid: None,
     };
     assert_eq!(
         old.call(json!({}), &ctx).await,

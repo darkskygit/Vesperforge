@@ -394,3 +394,106 @@ fn the_team_launchpad_slash_menu_hides_single_agent_commands_and_enter_runs_the_
     let palette = crate::bridge::build_palette_items(&app.state, &app.sessions, &[], 0, app.hide_solo_slash());
     assert!(!palette.iter().any(|item| item.payload == "/tree"), "the palette hides single agent commands too");
 }
+
+fn open_run_page(app: &mut VfWebApp) {
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.state.register_plugin_entry(crate::state::PluginRegistration {
+        plugin_id: "audio".into(), origin: vf_harness_proto::ext::Origin::UserGlobal, ..Default::default()
+    });
+    app.global.catalog_loaded = true;
+    app.set_global_route(Some(crate::global_stage::GlobalRoute::Page {
+        plugin: "audio".into(), view: "review".into(), param: None,
+    }));
+}
+
+#[test]
+fn a_page_run_from_a_team_opens_a_new_chat_and_closing_returns_to_the_team() {
+    let launchpad = || {
+        let app = launchpad_app();
+        assert!(app.is_team_launchpad());
+        app
+    };
+    let team = || active_team(image_models(), json!([member("lead", true, "model-a")]));
+    for (start, origin) in [(Box::new(launchpad) as Box<dyn Fn() -> VfWebApp>, "launchpad"), (Box::new(team), "lead")] {
+        let mut app = start();
+        open_run_page(&mut app);
+        assert_eq!(app.global_origin(), Some(origin));
+        let run = super::plugin_runs::PluginRunRequest {
+            op: "analyze-1".into(), instance: "audio/review/".into(), action: "footer/primary".into(),
+            plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
+        };
+        let mut intents = Vec::new();
+        app.start_page_run(run, &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { .. }]), "{origin}: {intents:?}");
+        if origin == "launchpad" {
+            assert!(app.is_team_launchpad(), "the launchpad stays a team");
+        }
+
+        app.load_path_snapshot(empty_session("fresh", image_models()));
+        app.state.connection = crate::state::ConnectionStatus::Connected;
+        intents.clear();
+        app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
+        assert!(intents.iter().any(|intent| matches!(intent,
+            ClientIntent::RunPluginTool { command: vf_harness_proto::events::KernelCommand::RunPluginTool { addr, .. }, .. }
+            if addr.session == "fresh")), "{origin}: {intents:?}");
+        assert_eq!(app.global.origin.as_deref(), Some(origin));
+        assert_eq!(app.global_origin(), Some(origin));
+        assert_eq!(app.state.toast.as_ref().map(|toast| toast.text.as_str()), Some("Running in a new chat"));
+        assert_eq!(app.page_run_action("audio/review/").map(|(action, _)| action), Some("footer/primary"));
+
+        intents.clear();
+        app.return_from_global(&mut intents);
+        assert!(app.global.route.is_none());
+        let returned = intents.iter().any(|intent| match intent {
+            ClientIntent::OpenTeam { team_id } => origin == "lead" && *team_id == 4,
+            ClientIntent::CheckoutBranch { session_uid, .. } => origin == "launchpad" && session_uid == origin,
+            _ => false,
+        });
+        assert!(returned, "{origin}: {intents:?}");
+    }
+}
+
+fn listed(uid: &str, archived: bool) -> vf_harness_proto::session::SessionSummary {
+    serde_json::from_value(json!({
+        "uid": uid, "workspace": "/work/release", "title": uid, "archived": archived, "meta_rev": 1,
+        "branch_count": 1, "preview": "", "status": "idle", "updated_ms": 0,
+    }))
+    .unwrap_or_else(|err| panic!("row: {err}"))
+}
+
+#[test]
+fn a_page_run_keeps_its_new_chat_when_the_origin_is_archived_or_gone() {
+    for archived_locally in [true, false] {
+        let mut app = launchpad_app();
+        open_run_page(&mut app);
+        let run = |op: &str| super::plugin_runs::PluginRunRequest {
+            op: op.into(), instance: "audio/review/".into(), action: "footer/primary".into(),
+            plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
+        };
+        let mut intents = Vec::new();
+        app.start_page_run(run("analyze-1"), &mut intents);
+        app.load_path_snapshot(empty_session("fresh", image_models()));
+        app.state.connection = crate::state::ConnectionStatus::Connected;
+        app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
+        app.settle_plugin_run_reply("fresh", "analyze-1", Some(7), None, false, &mut intents);
+        app.settle_page_run_closed("fresh", "main", 7);
+        let page = |rows| vf_harness_proto::session::SessionPage { sessions: rows, archived_count: 0, next: None };
+        app.sessions.apply_page(page(vec![listed("launchpad", false), listed("fresh", false)]), 0, Some("fresh"));
+        assert_eq!(app.global_origin(), Some("launchpad"));
+        if archived_locally {
+            app.sessions.apply_update(listed("launchpad", true));
+        } else {
+            app.sessions.apply_page(page(vec![listed("fresh", false)]), 0, Some("fresh"));
+            assert!(!app.sessions.has_more);
+        }
+        assert_eq!(app.global_origin(), Some("fresh"), "archived locally {archived_locally}");
+
+        intents.clear();
+        app.start_page_run(run("analyze-2"), &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::RunPluginTool { session_uid, .. }] if session_uid == "fresh"),
+            "archived locally {archived_locally}: {intents:?}");
+        intents.clear();
+        app.return_from_global(&mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::ReturnFromGlobal]), "archived locally {archived_locally}: {intents:?}");
+    }
+}

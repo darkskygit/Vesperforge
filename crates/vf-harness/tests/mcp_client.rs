@@ -340,6 +340,7 @@ async fn call(registry: &Registry, workspace: &Path, args: Value) -> ToolOutput 
             caller_env: None,
             workspace: workspace.into(),
             run: RunPolicy::HOST,
+            session_uid: None,
         },
     ))
     .await
@@ -694,7 +695,8 @@ async fn acp_can_mount_a_session_tool_over_the_user_default() {
                     &ToolCtx {
                         caller_env: None,
                         workspace: f.work.clone(),
-                        run: RunPolicy::HOST
+                        run: RunPolicy::HOST,
+                        session_uid: None,
                     }
                 ))
                 .await

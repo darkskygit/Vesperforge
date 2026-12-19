@@ -635,6 +635,7 @@ async fn process_contract() {
         caller_env: None,
         workspace: workspace.path().into(),
         run: RunPolicy::HOST,
+        session_uid: None,
     };
     let success = tool.call(json!({}), &ctx).await;
     assert!(!success.is_error, "{}", success.content);
@@ -775,6 +776,7 @@ async fn command_tool_writes_only_under_the_effective_workspace_policy() {
                     caller_env: None,
                     workspace: workspace.path().into(),
                     run: RunPolicy::HOST,
+                    session_uid: None,
                 },
             )
             .await;

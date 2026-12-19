@@ -160,7 +160,8 @@ async fn failed_js_self_test_retains_the_previous_revision() {
             &ToolCtx {
                 caller_env: None,
                 workspace,
-                run: RunPolicy::HOST
+                run: RunPolicy::HOST,
+                session_uid: None,
             }
         )
         .await,
@@ -195,6 +196,7 @@ async fn js_execution_limits_count_toward_the_circuit_breaker() {
             caller_env: None,
             workspace: workspace.clone(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         let breaker = host.breaker_for(&workspace).unwrap();
         for strike in 1..=3 {
@@ -292,7 +294,8 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
             &ToolCtx {
                 caller_env: None,
                 workspace,
-                run: RunPolicy::HOST
+                run: RunPolicy::HOST,
+                session_uid: None,
             }
         )
         .await,
@@ -316,7 +319,8 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
             &ToolCtx {
                 caller_env: None,
                 workspace: other,
-                run: RunPolicy::HOST
+                run: RunPolicy::HOST,
+                session_uid: None,
             }
         )
         .await

@@ -415,6 +415,7 @@ async fn tool_images_obey_audience_budget_and_model_modalities() {
             pinned_only: false,
             with_attachments: false,
             limit: 100,
+            session_uid: None,
         };
         assert_eq!(kernel.plugin_receipts("images", &query).unwrap().len(), 2);
         let mut conn = db::open(&dir.path().join("state/harness.sqlite")).unwrap();

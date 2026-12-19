@@ -116,6 +116,8 @@ pub struct SessionListView {
     pub hovered_row: Option<String>,
     pub loading: bool,
     pub loaded: bool,
+    /// The list has rows past its first page.
+    pub has_more: bool,
     pub stale: bool,
     pub failed: bool,
     /// Wall clock time of the last page, for relative times.
@@ -223,6 +225,7 @@ impl SessionListView {
     pub fn apply_page(&mut self, mut page: SessionPage, now_ms: u64, current: Option<&str>) {
         self.loading = false;
         self.loaded = true;
+        self.has_more = page.next.is_some();
         self.failed = false;
         self.loaded_at_ms = now_ms;
         self.archived_count = page.archived_count;

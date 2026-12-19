@@ -930,6 +930,7 @@ impl SessionKernel {
             caller_env: None,
             workspace: job.root.clone(),
             run: REVIEW_RUN,
+            session_uid: None,
         };
         tool.call(args, &ctx).await
     }

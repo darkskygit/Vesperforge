@@ -48,10 +48,22 @@ enum InstalledHealth {
 }
 
 impl VfWebApp {
+    /// The conversation the page returns to. While the page shows a conversation it opened to
+    /// run a tool, that is the origin when it is still live and the run conversation otherwise.
     pub(crate) fn global_origin(&self) -> Option<&str> {
         let origin = self.global.origin.as_deref()?;
-        (self.active_rail_uid() == Some(origin)
-            && !self
+        let active = self.active_rail_uid()?;
+        if active != origin {
+            let run = self.global.run_session.as_deref()
+                .filter(|run| *run == active && !self.state.session.as_ref().is_some_and(|session| session.archived))?;
+            // A row missing from a partial or unloaded list may still be live.
+            let live = match self.sessions.row(origin) {
+                Some(row) => !row.archived,
+                None => !self.sessions.loaded || self.sessions.has_more,
+            };
+            return Some(if live { origin } else { run });
+        }
+        (!self
                 .state
                 .session
                 .as_ref()
@@ -190,6 +202,7 @@ impl VfWebApp {
         self.plugin_views.run_after_edit = None;
         if self.global.route.is_none() {
             self.global.origin = self.active_rail_uid().map(str::to_owned);
+            self.global.origin_team = self.team.as_ref().map(|team| team.snapshot.team);
         }
         self.global.parent_view = match (&self.global.route, &route) {
             (
@@ -216,6 +229,8 @@ impl VfWebApp {
         };
         if route.is_none() {
             self.global.origin = None;
+            self.global.origin_team = None;
+            self.global.run_session = None;
         }
         self.global.route = route;
         self.global.scroll = 0.0;
@@ -250,6 +265,12 @@ impl VfWebApp {
     }
 
     pub(super) fn return_from_global(&mut self, intents: &mut Vec<ClientIntent>) {
+        // After a run opened another conversation, closing returns to the one the page opened from.
+        if let Some(origin) = self.global_origin().filter(|origin| self.active_rail_uid() != Some(*origin)) {
+            let origin = origin.to_owned();
+            self.handle_hit_action("sessions:open", &origin, intents);
+            return;
+        }
         if self.global.route.is_some() {
             self.set_global_route(None);
             intents.push(ClientIntent::ReturnFromGlobal);

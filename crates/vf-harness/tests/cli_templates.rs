@@ -382,6 +382,7 @@ async fn read_only_policy_confines_a_trusted_cli_template() {
         caller_env: None,
         workspace: workspace.clone(),
         run: RunPolicy::HOST,
+        session_uid: None,
     };
     let args = tool
         .freeze_args(json!({"output": "forbidden.txt"}))

@@ -1940,6 +1940,91 @@ async fn worker_receipt_queries_and_attachment_deletes_are_scoped() {
     assert!(clock_guard.await.unwrap().is_err());
 }
 
+/// A tool call carries the session that runs it. A worker that passes that session on sees only that
+/// session's receipts. A lookup by ordinal without a session still finds any receipt of the plugin.
+#[tokio::test(start_paused = true)]
+async fn worker_receipt_queries_stay_in_the_calling_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let workspace = root.join("workspace");
+    let path = PathBuf::from(".vf/plugins/bridge");
+    std::fs::create_dir_all(workspace.join(&path)).unwrap();
+    std::fs::write(workspace.join(&path).join("plugin.toml"), BRIDGE_MANIFEST
+        .replace("user = [\"subjects\", \"recipes\"]", "workspace = [\"recipes\"]")
+        .replace("docs.user.recipes", "docs.workspace.recipes")).unwrap();
+    std::fs::write(workspace.join(&path).join("worker.js"), BRIDGE_WORKER
+        .replace("provenance: {cell}", "provenance: {cell, caller: frame.params.session_uid ?? null}")).unwrap();
+    trust.grant(&workspace, "bridge", &PluginPreview::read(&workspace, &path).unwrap().content_hash).unwrap();
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: Arc::new(Scripted { distinct_images: true, ..Default::default() }), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let mut sessions = Vec::new();
+    for key in ["a", "b"] {
+        let addr = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+        let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+        kernel.dispatch(KernelCommand::RunPluginTool {
+            addr: addr.clone(), op: OpId(key.into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
+            args: json!({"key":key,"count":1}), summary: "Generate fixture image".into(),
+        }).await.unwrap();
+        next_done(&mut events).await;
+        sessions.push(addr.session);
+    }
+    let [a, b] = sessions.as_slice() else { unreachable!() };
+    let rpc = |method: &str, params: Value| {
+        let args = json!({"tool":"bridge.rpc","op_id":"","args":{"method":method,"params":params}});
+        let (app, uri) = (&app, format!("/v1/sessions/{a}/plugins/bridge/ui-call"));
+        async move {
+            let (status, reply) = host_request(app, "POST", &uri, args).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap()
+        }
+    };
+
+    let all = rpc("receipts.list", json!({"with_attachments":true})).await;
+    let owners: Vec<_> = all["receipts"].as_array().unwrap().iter().map(|receipt| (
+        receipt["session_uid"].as_str().unwrap().to_owned(),
+        receipt["attachments"][0]["meta"]["provenance"]["caller"].as_str().unwrap().to_owned(),
+        receipt["attachments"][0]["meta"]["ordinal"].as_u64().unwrap(),
+    )).collect();
+    assert_eq!(owners, [(b.clone(), b.clone(), 2), (a.clone(), a.clone(), 1)], "the worker saw the session that ran it");
+    for (session, ordinal) in [(a, 1), (b, 2)] {
+        let page = rpc("receipts.list", json!({"with_attachments":true,"session_uid":session})).await;
+        let receipts = page["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1, "{session}");
+        assert_eq!(receipts[0]["session_uid"], json!(session));
+        assert_eq!(receipts[0]["attachments"][0]["meta"]["ordinal"], ordinal);
+    }
+    let b_hash = all["receipts"][0]["attachments"][0]["blob_hash"].clone();
+    for (selector, found) in [
+        (json!({"ordinal":2,"session_uid":a}), false),
+        (json!({"blob_hash":b_hash,"session_uid":a}), false),
+        (json!({"ordinal":1,"session_uid":a}), true),
+        (json!({"ordinal":2}), true),
+    ] {
+        let reply = rpc("receipts.lookup", selector.clone()).await;
+        assert_eq!(reply["found"], found, "{selector}");
+        if found {
+            let owner = if selector["ordinal"] == 1 { a } else { b };
+            assert_eq!(reply["receipt"]["session_uid"], json!(owner), "{selector}");
+        }
+    }
+    let refused = rpc("receipts.delete_attachments", json!({"selectors":[{"ordinal":2,"session_uid":a}]})).await;
+    assert_eq!(refused["code"], -32000);
+    assert_eq!(rpc("receipts.lookup", json!({"ordinal":2})).await["found"], true);
+
+    kernel.shutdown().await;
+    drop(clock);
+    assert!(clock_guard.await.unwrap().is_err());
+}
+
 #[test]
 fn project_manifests_cannot_declare_or_link_user_documents_or_bind_settings() {
     use vf_harness::ext::manifest::Manifest;

@@ -76,6 +76,9 @@ fn stub() -> (Stub, Arc<StubState>) {
                 "offline" => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
                 "restarted" => json!({"id": id, "status": "failed", "error": "server_restarted"}),
                 "cancel" => json!({"id": id, "status": "running", "progress": {"stage": "denoising", "step": 1, "total_steps": 3}}),
+                "large" | "oversized" => json!({"id": id, "status": "completed", "asset_id": "asset", "result": {
+                    "seed": 7, "note": "r".repeat(if id == "large" { 6 } else { 17 } * 1024),
+                }}),
                 "race" | "completed" => json!({"id": id, "status": "completed", "asset_id": "asset", "result": {
                     "width": 1024, "height": 768, "seed": 7, "effective": {"steps": 21},
                     "elapsed_ms": 320, "warnings": [{"message": "The prompt was trimmed."}]
@@ -126,7 +129,7 @@ impl ImageBackend for Stub {
             if response.status().is_server_error() {
                 return Err(BackendError::Retry);
             }
-            let bytes = to_bytes(response.into_body(), 16_384).await.unwrap();
+            let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
             Ok(serde_json::from_slice(&bytes).unwrap())
         })
     }
@@ -214,6 +217,16 @@ impl Tool for ImageTool {
         _: Option<&'a StateSnapshot>,
     ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
         Box::pin(async move {
+            let item = |label: Option<&str>, prompt: &str, provenance| vf_harness_proto::jobs::VfImageItem {
+                label: label.map(Into::into), request: json!({"prompt": prompt}), input_blob: None, provenance,
+            };
+            let items = match args["prompt"].as_str() {
+                Some("partial") => vec![item(Some("Cell 1"), "completed", Value::Null), item(Some("Cell 2"), "restarted", Value::Null)],
+                Some("large") => vec![item(None, "large", json!({"text": "p".repeat(11 * 1024)}))],
+                _ => vec![vf_harness_proto::jobs::VfImageItem {
+                    label: None, request: args, input_blob: None, provenance: Value::Null,
+                }],
+            };
             (
                 ToolOutput::ok("image requested"),
                 StatePatch::default(),
@@ -222,9 +235,7 @@ impl Tool for ImageTool {
                     backend_task: Some(BackendTaskSpec::VfImage {
                         idempotency_key: "image-request".into(),
                         endpoint_path: IMAGE_JOBS_PATH.into(),
-                        items: vec![vf_harness_proto::jobs::VfImageItem {
-                            label: None, request: args, input_blob: None, provenance: Value::Null,
-                        }],
+                        items,
                         summary_header: None,
                     }),
                 },
@@ -299,6 +310,7 @@ fn query() -> ReceiptQuery {
         status: None,
         pinned_only: false, with_attachments: false,
         limit: 100,
+        session_uid: None,
     }
 }
 
@@ -541,6 +553,16 @@ fn seed_interrupted_task(
     remote_id: Option<&str>,
     cancelled: bool,
 ) -> i64 {
+    seed_interrupted_batch(dir, addr, remote_id, cancelled, json!({"idempotency_key": "persisted-key", "prompt": "completed"}))
+}
+
+fn seed_interrupted_batch(
+    dir: &Path,
+    addr: &SessionAddr,
+    remote_id: Option<&str>,
+    cancelled: bool,
+    request: Value,
+) -> i64 {
     let mut conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
     db::write_tx(&mut conn, |tx| {
         let session: i64 = tx.query_row("SELECT id FROM session WHERE uid=?1", [&addr.session], |row| row.get(0))?;
@@ -560,7 +582,7 @@ fn seed_interrupted_task(
         tx.execute("INSERT INTO exec(call_node_id,run_id,class,state,lock_protocol) VALUES (?1,?2,'plugin','intent',?3)",
             params![call, run, db::WRITE_LOCK_PROTOCOL])?;
         tx.execute("INSERT INTO backend_task VALUES (?1,?2,'former-host','image','loopback-fixture',?3,?4,?5,1)",
-            params![call, run, json!({"idempotency_key": "persisted-key", "prompt": "completed"}).to_string(), remote_id, cancelled])?;
+            params![call, run, request.to_string(), remote_id, cancelled])?;
         Ok(head)
     }).unwrap()
 }
@@ -706,4 +728,80 @@ async fn resuming_a_conversation_skips_the_pending_recovery_without_a_second_res
         .query_row("SELECT count(*) FROM backend_task", [], |row| row.get(0))
         .unwrap();
     assert_eq!(pending, 0);
+}
+
+async fn run_to_done(kernel: &SessionKernel, addr: &SessionAddr, prompt: &str) {
+    let mut events = begin(kernel, addr, prompt).await;
+    wait_for(&mut events, |event| matches!(event, ServerEvent::RunState { phase: RunPhase::Done, .. })).await;
+}
+
+fn image_result(kernel: &SessionKernel, addr: &SessionAddr, call_id: &str) -> vf_harness_proto::tree::Node {
+    kernel.snapshot(addr).unwrap().nodes.into_iter()
+        .find(|node| node.kind == NodeKind::ToolResult && node.call_id.as_deref() == Some(call_id))
+        .unwrap()
+}
+
+/// The first cell of a two cell batch finishes and the second fails. The failed result keeps the
+/// finished image, its ordinal and its receipt on the live path and after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_failed_batch_keeps_its_finished_images_on_live_and_recovered_commits() {
+    for recovered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = stub();
+        let mut kernel = start(dir.path(), server.clone());
+        let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+        let call_id = if recovered {
+            let after = kernel.snapshot(&addr).unwrap().last_seq;
+            drop(kernel);
+            seed_interrupted_batch(dir.path(), &addr, None, false, json!({"items": [
+                {"label": "Cell 1", "request": {"prompt": "completed", "idempotency_key": "cell-1"}},
+                {"label": "Cell 2", "request": {"prompt": "restarted", "idempotency_key": "cell-2"}},
+            ], "summary_header": null, "outputs": []}));
+            kernel = start(dir.path(), server);
+            let mut events = kernel.subscribe(&addr, Cursor::After(after)).unwrap();
+            wait_for(&mut events, |event| matches!(event, ServerEvent::NodeCommitted { node, .. }
+                if node.kind == NodeKind::ToolResult && node.call_id.as_deref() == Some("recovered"))).await;
+            "recovered"
+        } else {
+            run_to_done(&kernel, &addr, "partial").await;
+            "image-call"
+        };
+        let result = image_result(&kernel, &addr, call_id);
+        let meta = result.meta.as_ref().unwrap();
+        assert_eq!((meta["is_error"].clone(), meta["status"].clone()), (json!(true), json!("failed")), "{recovered}");
+        assert_eq!(result.body, "#1 seed 7 · Cell 1\nImage generation stopped because the image service restarted.");
+        assert_eq!(meta["attachment_meta"]["attachment:000"]["ordinal"], 1, "{recovered}");
+        assert_eq!(result.blobs.len(), 1, "{recovered}");
+        let receipts = kernel.plugin_receipts("image", &ReceiptQuery { tool_name: None, ..query() }).unwrap();
+        let [receipt] = receipts.as_slice() else { panic!("{recovered}: {receipts:?}") };
+        assert_eq!(receipt.status, "failed");
+        assert_eq!(receipt.attachments.len(), 1);
+        assert_eq!(receipt.attachments[0].blob_hash, result.blobs[0].content_hash);
+        assert_eq!(receipt.attachments[0].meta.as_ref().unwrap()["ordinal"], 1);
+    }
+}
+
+/// An 11 KiB provenance with a 6 KiB result stores its image. A refused result spends no ordinal.
+#[tokio::test(start_paused = true)]
+async fn image_metadata_fits_the_result_and_provenance_limits_without_spending_ordinals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = stub();
+    let kernel = start(dir.path(), server);
+    let refused = new_session(&kernel, &dir.path().join("refused")).await;
+    run_to_done(&kernel, &refused, "oversized").await;
+    let result = image_result(&kernel, &refused, "image-call");
+    assert_eq!(result.body, "image result metadata exceeds 16 KiB");
+    assert!(result.blobs.is_empty());
+
+    let stored = new_session(&kernel, &dir.path().join("stored")).await;
+    run_to_done(&kernel, &stored, "large").await;
+    let result = image_result(&kernel, &stored, "image-call");
+    assert_eq!(result.meta.as_ref().unwrap()["is_error"], false, "{}", result.body);
+    assert_eq!(result.blobs.len(), 1);
+    let receipt = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
+    let meta = receipt.attachments[0].meta.as_ref().unwrap();
+    assert_eq!(meta["ordinal"], 1, "the refused image spent no ordinal");
+    assert_eq!(meta["provenance"]["text"].as_str().unwrap().len(), 11 * 1024);
+    assert_eq!(meta["result"]["note"].as_str().unwrap().len(), 6 * 1024);
+    assert!(meta.to_string().len() > 16 * 1024);
 }

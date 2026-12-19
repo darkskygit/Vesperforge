@@ -74,8 +74,9 @@ pub(crate) fn stream_attachment(b: &BlobRef) -> StreamAttachment {
     }
 }
 
+/// A failed result still shows the images it finished, such as the first cells of a batch that stopped.
 pub(crate) fn tool_images(result: &vf_harness_proto::tree::Node) -> Vec<StreamAttachment> {
-    if result.kind != NodeKind::ToolResult || result.meta.as_ref().and_then(|m| m["is_error"].as_bool()) == Some(true) {
+    if result.kind != NodeKind::ToolResult {
         return Vec::new();
     }
     result.blobs.iter().filter(|blob| {

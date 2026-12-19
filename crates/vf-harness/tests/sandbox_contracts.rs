@@ -245,6 +245,7 @@ async fn built_in_file_tools_follow_read_only_and_read_exclusions() {
         caller_env: None,
         workspace: root.clone(),
         run: RunPolicy::HOST,
+        session_uid: None,
     };
 
     for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
@@ -311,6 +312,7 @@ async fn built_in_read_and_write_share_additional_roots() {
         caller_env: None,
         workspace: root,
         run: RunPolicy::HOST,
+        session_uid: None,
     };
     let target = extra.join("file.txt");
     let write = tools
@@ -434,6 +436,7 @@ esac
                     caller_env: None,
                     workspace,
                     run: RunPolicy::HOST,
+                    session_uid: None,
                 },
                 runner,
                 policy: base.tighten(&overlay),
@@ -792,6 +795,7 @@ mod native {
             caller_env: None,
             workspace: workspace.to_owned(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         tool.call(json!({ "command": command, "timeout_ms": 10000 }), &ctx)
             .await
@@ -975,6 +979,7 @@ mod native {
             caller_env: None,
             workspace: home,
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         let denied = read.call(json!({ "path": ".ssh/test.txt" }), &ctx).await;
         let evidence = assert_denial(&denied, "filesystem");

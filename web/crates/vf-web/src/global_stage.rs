@@ -64,7 +64,12 @@ pub enum SettingsTab {
 #[derive(Default)]
 pub(crate) struct GlobalStage {
     pub route: Option<GlobalRoute>,
+    /// The conversation the person opened this page from. Closing the page returns to it.
     pub origin: Option<String>,
+    /// The team the origin led, so closing the page opens the team again.
+    pub origin_team: Option<i64>,
+    /// The conversation this page opened to run a tool when its origin could not run it.
+    pub run_session: Option<String>,
     pub catalog_loaded: bool,
     pub parent_view: Option<String>,
     pub scroll: f32,

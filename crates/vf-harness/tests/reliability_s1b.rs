@@ -454,6 +454,7 @@ async fn shutdown_commits_a_completed_image_from_an_active_run() {
                 status: None,
                 pinned_only: false, with_attachments: false,
                 limit: 10,
+                session_uid: None,
             },
         )
         .unwrap();

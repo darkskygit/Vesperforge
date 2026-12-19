@@ -47,15 +47,19 @@ fn invalid_params(error: impl std::fmt::Display) -> RpcError {
 struct AttachmentSelector {
     ordinal: Option<u64>,
     blob_hash: Option<String>,
+    /// Limits the match to attachments of this session.
+    #[serde(default)]
+    session_uid: Option<String>,
 }
 
 impl AttachmentSelector {
-    fn parse(self) -> Result<ReceiptSelector, RpcError> {
-        match (self.ordinal, self.blob_hash) {
-            (Some(ordinal), None) => Ok(ReceiptSelector::Ordinal(ordinal)),
-            (None, Some(hash)) => super::blob::parse_hash(&hash).map(ReceiptSelector::BlobHash).map_err(invalid_params),
-            _ => Err(invalid_params("provide exactly one of ordinal or blob_hash")),
-        }
+    fn parse(self) -> Result<(Option<String>, ReceiptSelector), RpcError> {
+        let selector = match (self.ordinal, self.blob_hash) {
+            (Some(ordinal), None) => ReceiptSelector::Ordinal(ordinal),
+            (None, Some(hash)) => ReceiptSelector::BlobHash(super::blob::parse_hash(&hash).map_err(invalid_params)?),
+            _ => return Err(invalid_params("provide exactly one of ordinal or blob_hash")),
+        };
+        Ok((self.session_uid, selector))
     }
 }
 
@@ -171,8 +175,8 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                 }
                 "receipts.lookup" => {
                     let query: AttachmentSelector = serde_json::from_value(params).map_err(invalid_params)?;
-                    let selector = query.parse()?;
-                    let found = kernel.lookup_plugin_receipt(&key.plugin_id, root, selector).map_err(rpc)?;
+                    let (session, selector) = query.parse()?;
+                    let found = kernel.lookup_plugin_receipt(&key.plugin_id, root, session.as_deref(), selector).map_err(rpc)?;
                     Ok(match found {
                         Some((receipt, attachment)) => json!({
                             "found": true, "receipt": receipt, "meta": attachment.meta, "attachment": attachment,
@@ -345,7 +349,7 @@ impl SessionKernel {
         }
         let mut query = ReceiptQuery {
             limit: 64, before_ms: None, before_node_id: None, status: None, tool_name: None,
-            pinned_only: false, with_attachments: false,
+            pinned_only: false, with_attachments: false, session_uid: None,
         };
         let receipts = self.session_plugin_receipts(id, &query, session)?;
         query.with_attachments = true;
@@ -435,12 +439,12 @@ impl SessionKernel {
                     &json!(domain.domains).to_string())? { return Ok(result); }
             }
             let (content, is_error, needs_run) = if let Some(service) = service {
-                match service.call_tool(&call.tool, call.args, Caller::Ui).await {
+                match service.call_tool(&call.tool, call.args, Caller::Ui, None).await {
                     Ok(reply) => (reply.content, reply.is_error, reply.backend_task.is_some()),
                     Err(error) => (error, true, false),
                 }
             } else {
-                let ctx = ToolCtx { caller_env: None, workspace: root.clone().or_else(|| kernel.inner.vesperforge_home.clone()).unwrap_or_default(), run: RunPolicy::HOST };
+                let ctx = ToolCtx { caller_env: None, workspace: root.clone().or_else(|| kernel.inner.vesperforge_home.clone()).unwrap_or_default(), run: RunPolicy::HOST, session_uid: None };
                 let (out, needs_run) = tool.call_ui(call.args, &ctx).await;
                 (out.content, out.is_error, needs_run)
             };

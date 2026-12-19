@@ -94,6 +94,9 @@ pub struct ToolCtx {
     /// Preset of the run that made the call. A tool narrows its own sandbox boundary with it.
     /// A fine-grained session runs under `RunPolicy::HOST`.
     pub run: RunPolicy,
+    /// Session of the call, taken from the run's address and never from model arguments.
+    /// A call from a plugin page has none.
+    pub session_uid: Option<String>,
 }
 
 /// A tool provider. Execution happens after the kernel froze the arguments and wrote `intent`.

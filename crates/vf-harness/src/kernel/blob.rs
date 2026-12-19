@@ -23,6 +23,9 @@ use super::{KernelError, db};
 /// How long an uploaded blob stays pinned before a node must reference it.
 const UPLOAD_PIN_MS: i64 = 60 * 60 * 1000;
 
+/// Blob metadata holds the largest image result (16 KiB) and provenance (12 KiB) with their JSON wrapper.
+pub(super) const META_LIMIT: usize = 29 * 1024;
+
 pub(crate) fn store_options() -> SqliteStoreOptions {
     SqliteStoreOptions {
         namespace: Some("ap".to_owned()),
@@ -201,8 +204,8 @@ fn read_recipe(store: &RusqliteStore<'_>, hash: Hash32) -> Result<Vec<u8>, Kerne
 
 pub(super) fn set_meta(conn: &Connection, hash: &Hash32, meta: &Value) -> Result<(), KernelError> {
     let body = meta.to_string();
-    if body.len() > 16 * 1024 {
-        return Err(KernelError::Invalid("blob metadata exceeds 16 KiB".into()));
+    if body.len() > META_LIMIT {
+        return Err(KernelError::Invalid("blob metadata exceeds 29 KiB".into()));
     }
     conn.execute("INSERT INTO blob_meta VALUES (?1,?2) ON CONFLICT DO UPDATE SET meta_json=excluded.meta_json",
         params![hash.as_bytes().as_slice(), body])?;
@@ -216,8 +219,8 @@ pub(super) fn require(conn: &Connection, hash: &Hash32) -> Result<BlobFacts, Ker
 pub(super) fn check_tools(conn: &Connection, attachments: &[ToolAttachment]) -> Result<(), KernelError> {
     for attachment in attachments {
         require(conn, &parse_hash(&attachment.blob_hash)?)?;
-        if attachment.meta.as_ref().is_some_and(|meta| meta.to_string().len() > 16 * 1024) {
-            return Err(KernelError::Invalid("blob metadata exceeds 16 KiB".into()));
+        if attachment.meta.as_ref().is_some_and(|meta| meta.to_string().len() > META_LIMIT) {
+            return Err(KernelError::Invalid("blob metadata exceeds 29 KiB".into()));
         }
     }
     Ok(())

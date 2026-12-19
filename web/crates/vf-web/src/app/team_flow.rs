@@ -112,6 +112,11 @@ impl VfWebApp {
         self.state.session.is_some() && !self.state.is_read_only_member() && self.state.worktree_info.is_none()
     }
 
+    /// An empty conversation that will start as a team.
+    pub(crate) fn is_team_launchpad(&self) -> bool {
+        self.launchpad_team.is_some() && self.is_empty_launchpad()
+    }
+
     /// An empty conversation starts as a team when the host can run one.
     pub(crate) fn default_launchpad_team(&self) -> Option<team::TeamPresetOption> {
         (self.is_empty_launchpad() && self.team_available()).then_some(team::TeamPresetOption::WorkspaceWrite)

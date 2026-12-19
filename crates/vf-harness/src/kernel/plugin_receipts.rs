@@ -54,7 +54,7 @@ pub(super) enum ReceiptSelector {
 
 const MEDIA_RECEIPT: ReceiptQuery = ReceiptQuery {
     before_ms: None, before_node_id: None, tool_name: None, status: None,
-    pinned_only: false, with_attachments: true, limit: 1,
+    pinned_only: false, with_attachments: true, limit: 1, session_uid: None,
 };
 
 fn receipt_attachments(conn: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
@@ -86,7 +86,7 @@ struct MatchedAttachment {
     pinned: bool,
 }
 
-fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, selector: ReceiptSelector)
+fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, session: Option<&str>, selector: ReceiptSelector)
     -> Result<Option<MatchedAttachment>, KernelError>
 {
     let selector = match selector {
@@ -103,13 +103,13 @@ fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, 
          JOIN node n ON n.id=b.node_id
          LEFT JOIN blob_meta m ON m.content_hash=b.content_hash
          LEFT JOIN blob_pin p ON p.content_hash=b.content_hash AND p.plugin_id=r.plugin_id
-         WHERE r.plugin_id=?1 AND (?2 IS NULL OR s.workspace_root=?2)
+         WHERE r.plugin_id=?1 AND (?2 IS NULL OR s.workspace_root=?2) AND (?4 IS NULL OR s.uid=?4)
          AND n.kind='tool_result' AND b.slot GLOB 'attachment:*'
          AND b.audience!='model_only' AND (b.content_hash=?3 OR
             json_extract(COALESCE(json_extract(n.meta_json,'$.attachment_meta.' || json_quote(b.slot)),
                 m.meta_json),'$.ordinal')=?3)
          ORDER BY r.created_ms DESC,r.call_node_id DESC,b.slot LIMIT 1",
-    )?.query_row(params![plugin, workspace, selector], |row| Ok(MatchedAttachment {
+    )?.query_row(params![plugin, workspace, selector, session], |row| Ok(MatchedAttachment {
         call: row.get(0)?, node: row.get(1)?, slot: row.get(2)?, pinned: row.get(3)?,
     })).optional()?)
 }
@@ -144,6 +144,10 @@ impl SessionKernel {
     fn query_plugin_receipts(tx: &Connection, plugin: &str, query: &ReceiptQuery, session: Option<&str>,
         workspace: Option<&str>, call: Option<i64>,
     ) -> Result<Vec<PluginReceipt>, KernelError> {
+        let session = match (session, query.session_uid.as_deref()) {
+            (Some(route), Some(asked)) if route != asked => return Ok(Vec::new()),
+            (route, asked) => route.or(asked),
+        };
         let mut select = tx.prepare_cached(
             "SELECT r.call_node_id, s.uid, r.branch_id, r.tool_name, r.status, r.created_ms, r.summary_json,
                     e.final_args_json,s.title,s.archived
@@ -183,13 +187,14 @@ impl SessionKernel {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(super) fn lookup_plugin_receipt(&self, plugin: &str, root: Option<&Path>, selector: ReceiptSelector)
+    /// A `session` limits the lookup to that session's receipts.
+    pub(super) fn lookup_plugin_receipt(&self, plugin: &str, root: Option<&Path>, session: Option<&str>, selector: ReceiptSelector)
         -> Result<Option<(PluginReceipt, ReceiptAttachment)>, KernelError>
     {
         let workspace = root.map(Path::to_string_lossy);
         self.with_db(|conn| {
             let tx = conn.transaction()?;
-            let Some(matched) = resolve_attachment(&tx, plugin, workspace.as_deref(), selector)? else { return Ok(None) };
+            let Some(matched) = resolve_attachment(&tx, plugin, workspace.as_deref(), session, selector)? else { return Ok(None) };
             let MatchedAttachment { call, node, slot, .. } = matched;
             let receipt = Self::query_plugin_receipts(&tx, plugin, &MEDIA_RECEIPT, None, workspace.as_deref(), Some(call))?
                 .pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -199,7 +204,7 @@ impl SessionKernel {
         })
     }
 
-    pub(super) fn delete_receipt_attachments(&self, plugin: &str, root: Option<&Path>, selectors: Vec<ReceiptSelector>)
+    pub(super) fn delete_receipt_attachments(&self, plugin: &str, root: Option<&Path>, selectors: Vec<(Option<String>, ReceiptSelector)>)
         -> Result<usize, KernelError>
     {
         if !(1..=64).contains(&selectors.len()) {
@@ -209,8 +214,8 @@ impl SessionKernel {
         let (deleted, calls) = self.write(|tx| {
             let mut slots = BTreeSet::new();
             let mut calls = BTreeSet::new();
-            for selector in selectors {
-                let target = resolve_attachment(tx, plugin, workspace.as_deref(), selector)?
+            for (session, selector) in selectors {
+                let target = resolve_attachment(tx, plugin, workspace.as_deref(), session.as_deref(), selector)?
                     .ok_or_else(|| KernelError::NotFound("plugin receipt attachment".into()))?;
                 if target.pinned {
                     return Err(KernelError::Invalid("kept images cannot be deleted; unkeep them first".into()));

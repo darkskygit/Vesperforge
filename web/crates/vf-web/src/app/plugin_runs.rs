@@ -27,8 +27,11 @@ pub(super) enum PageRun {
 impl VfWebApp {
     fn page_session_addr(&self) -> Option<SessionAddr> {
         let session = self.state.session.as_ref()?;
-        if session.uid.is_empty() || self.team.is_some()
-            || self.global.route.is_some() && self.global.origin.as_deref() != Some(session.uid.as_str())
+        let page_session = [&self.global.origin, &self.global.run_session].into_iter()
+            .any(|uid| uid.as_deref() == Some(session.uid.as_str()));
+        // A page never runs in a team or in an empty conversation that starts as a team.
+        if session.uid.is_empty() || self.team.is_some() || self.is_team_launchpad()
+            || self.global.route.is_some() && !page_session
         {
             return None;
         }
@@ -102,6 +105,11 @@ impl VfWebApp {
         {
             return false;
         }
+        // A missing or archived origin has nothing to return to, so the new conversation takes its place.
+        if self.global_origin().is_none() {
+            self.global.origin = None;
+            self.global.origin_team = None;
+        }
         let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
         intents.push(ClientIntent::OpenPluginRunSession { cwd, op: run.op.clone() });
         self.page_runs.insert(run.instance.clone(), PageRun::Opening(run));
@@ -145,7 +153,11 @@ impl VfWebApp {
         {
             return;
         }
-        self.global.origin = Some(session.to_owned());
+        let kept_origin = self.global.origin.is_some();
+        if !kept_origin {
+            self.global.origin = Some(session.to_owned());
+        }
+        self.global.run_session = Some(session.to_owned());
         // A plugin run is a single agent's turn.
         self.launchpad_team = None;
         if !self.page_run_allowed(&run.plugin) { return; }
@@ -159,6 +171,9 @@ impl VfWebApp {
                 session_uid: session.into(), expected_meta_rev: self.state.session_meta_rev.unwrap_or(0),
                 title: Some(title), archived: None, cwd: None,
             });
+        }
+        if kept_origin {
+            self.state.toast = Some(ToastMessage { text: "Running in a new chat".into(), tone: ToastTone::Default });
         }
         intents.push(self.send_page_run(addr, run, true));
     }

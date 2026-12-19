@@ -729,6 +729,9 @@ pub struct ReceiptQuery {
     pub with_attachments: bool,
     #[serde(default = "default_receipt_limit")]
     pub limit: u32,
+    /// Limits the page to receipts of this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_uid: Option<String>,
 }
 
 fn default_receipt_limit() -> u32 { 64 }

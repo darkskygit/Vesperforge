@@ -1699,6 +1699,7 @@ async fn run_tool(
             None if approval == Some(PermissionMode::SandboxAuto) => SANDBOX_AUTO_RUN,
             None => RunPolicy::HOST,
         },
+        session_uid: Some(addr.session.clone()),
     };
     let shell_sandbox = snap.core_shell_sandbox();
     if !plan
@@ -4128,7 +4129,8 @@ impl SessionKernel {
             let attachment_error = super::blob::check_tools(tx, attachments).err();
             let failure = attachment_error.as_ref().map(|err| ToolOutput::error(err.to_string()));
             let out = failure.as_ref().unwrap_or(out);
-            let attachments = if out.is_error { &[] } else { attachments };
+            // A tool error keeps the attachments it finished. Only a failed attachment check drops them.
+            let attachments = if failure.is_some() { &[] } else { attachments };
             let state = if denial.is_some() {
                 ExecStatus::Denied
             } else if out.is_error {

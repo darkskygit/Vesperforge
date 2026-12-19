@@ -1207,6 +1207,7 @@ mod tests {
             caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         let out = tool("write")
             .call(json!({ "path": "a/b.txt", "content": "hello world" }), &ctx)
@@ -1359,6 +1360,7 @@ mod tests {
             caller_env: None,
             workspace: workspace.clone(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         let policy =
             with_default_denials(&SandboxPolicy::workspace_write(workspace.to_str().unwrap()))
@@ -1421,6 +1423,7 @@ mod tests {
             caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         // 8 MiB on each stream. Without concurrent draining the child blocks on a full pipe.
         let out = tool("bash")
@@ -1478,6 +1481,7 @@ mod tests {
             caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         for path in ["evil", "out/new.txt"] {
             let out = tool("write")
@@ -1510,6 +1514,7 @@ mod tests {
             caller_env: None,
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
+            session_uid: None,
         };
         let out = tool("bash")
             .call(

@@ -924,6 +924,7 @@ async fn inplace_repo_sandbox_pins_dot_git_and_blocks_control_writes() {
                     access,
                     network: false,
                 },
+                session_uid: None,
             };
             bash.call(json!({ "command": command }), &ctx).await
         }

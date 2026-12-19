@@ -587,7 +587,10 @@ impl Service {
             .call(&self.key, method, params).await
     }
 
-    pub(crate) async fn call_tool(self: &Arc<Self>, name: &str, args: Value, caller: Caller) -> Result<ServiceToolReply, String> {
+    /// `session_uid` names the calling session. The host sets it, so a worker can scope its own queries to it.
+    pub(crate) async fn call_tool(self: &Arc<Self>, name: &str, args: Value, caller: Caller, session_uid: Option<&str>)
+        -> Result<ServiceToolReply, String>
+    {
         if !self.capabilities.tools.iter().any(|tool| tool.name() == name) {
             return Err("service tool is unavailable".into());
         }
@@ -600,7 +603,7 @@ impl Service {
         let peer = timeout(PROBE, ready.wait_for(Option::is_some)).await
             .map_err(|_| "service is not ready")?.map_err(|_| "service stopped")?
             .clone().ok_or("service stopped")?;
-        let reply = timeout(PROBE, peer.request("tool.call", json!({"name":name,"args":args,"caller":caller})))
+        let reply = timeout(PROBE, peer.request("tool.call", json!({"name":name,"args":args,"caller":caller,"session_uid":session_uid})))
             .await.map_err(|_| "tool.call timed out")??;
         serde_json::from_value(reply).map_err(|error| error.to_string())
     }
@@ -632,7 +635,7 @@ impl Tool for ServiceTool {
         Box::pin(async move {
             let scope = ctx.workspace.canonicalize().ok();
             let result = if self.0.key.scope_root.as_ref().is_none_or(|root| Some(root) == scope.as_ref()) {
-                self.0.call_tool(&self.1.name, args, Caller::Agent).await
+                self.0.call_tool(&self.1.name, args, Caller::Agent, ctx.session_uid.as_deref()).await
             } else {
                 Err("plugin tool belongs to another workspace".into())
             };

@@ -221,7 +221,7 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
   `nosniff` and a sandboxing content security policy. PNG, JPEG, WebP and GIF can render inline.
   Other types are served as attachments. With `?max_edge=512`, a stored variant takes priority.
   A miss returns the original bytes with `X-Vf-Blob-Variant: original`. The host does not rescale
-  images. Blob metadata is limited to 16 KiB and follows the content hash.
+  images. Blob metadata is limited to 29 KiB and follows the content hash.
 - The projector reads live image bytes from the blob store and the model adapter serializes them
   for the configured protocol. A model whose status says it reads text only gets no image bytes,
   and its user message ends with a note such as `[1 image omitted: model reads text only]`.
@@ -231,6 +231,8 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
   out of user snapshots. When the selected model reports image input support, the model receives up
   to four recent `model_only` and `both` images from the active path. Older results retain their text.
   Tool results with `model_only` images must carry enough text for models that only read text.
+  A failed tool result keeps its valid attachments, and the conversation shows its `user_only` images.
+  An attachment that fails its own checks drops every attachment of that result.
   Session copies and archives preserve attachment audiences.
 
 ## 5. Plugin Declarations and Publication
@@ -475,8 +477,11 @@ The browser sends invocations to `POST /v1/sessions/{session}/plugins/{plugin}/u
 A button or item can also declare `kind = "run"` for a costly tool with `confirm = false`.
 The action carries literal object arguments or an expression that returns an object, plus a
 templated summary. The browser sends `RunPluginTool` to the active branch or adds it to the
-branch queue during existing work. On a global page with a missing, archived, team or Plan
-origin, the first run opens a regular session and pins it as the origin for subsequent runs.
+branch queue during existing work. On a global page whose origin is missing, archived, a team,
+an empty conversation that starts as a team or in Plan mode, the first run opens a regular session
+and later runs from the page use it. The new session takes the place of a missing or archived
+origin. Any other origin stays, the page shows `Running in a new chat`, and closing the page
+returns to that origin.
 Offline pages keep local actions available. Host actions carry the branch address, view revision and
 operation ID to `POST /v1/commands`. The kernel checks for a prior receipt before rejecting a
 stale revision as `stale_view`. Stage layout settings refer to built in layouts. Older stored
@@ -624,7 +629,10 @@ Jobs report per-item progress and forward cancellation to the active remote job.
 checkpoints completed items and the current job ID so recovery resumes at the next unfinished
 item. Completed images enter the blob store as `user_only` attachments. Their metadata holds
 the plugin's image ordinal, the service result and provenance. The tool result lists the image
-numbers and seeds below an optional summary header.
+numbers and seeds below an optional summary header. Provenance holds up to 12 KiB and the
+service result up to 16 KiB. The host checks both before it stores the image, so a refused image
+takes no ordinal. A task that fails or stops after some items keeps their images on its failed
+result. A recovered task commits the same result as a live one.
 
 The same capability allows `vf.image.catalog` for image and upscale models and their adapters,
 `vf.image.plan` for request planning, and `blobs.pin` for the plugin's own attachments.
@@ -686,7 +694,8 @@ start on first use. Set `health_interval_ms` and `graceful_stop_ms` to override 
 restart an isolated service.
 
 The service receives `service.init`, `service.ping`, `tool.call` and `service.shutdown` as JSON RPC
-2.0 messages on stdio. A healthy ping returns `{"ok": true}`. A JavaScript service exports
+2.0 messages on stdio. `tool.call` carries `{name, args, caller, session_uid}`. The host takes
+`session_uid` from the address of the run that made the call and sends null for a page call. A healthy ping returns `{"ok": true}`. A JavaScript service exports
 `service(frame)`, keeps its globals and sends messages with `host.send(JSON.stringify(frame))`.
 A service tool can declare its `description` and object `parameters` schema. Device tools can declare
 `actuate` and `confirm_domains`. All team presets hide device tools from leads and workers. A direct call returns
@@ -704,6 +713,10 @@ patch field. UI audit receipts use `receipt_appended`.
 Workers page their own history with `receipts.list`, using the receipt cursor and optional media or pin filters.
 `receipts.lookup` finds a visible attachment by ordinal or blob hash and returns its frozen
 metadata and current pin state. These calls use the worker's plugin and workspace scope.
+`receipts.list`, `receipts.lookup` and each delete selector take an optional `session_uid` that
+limits the match to that session. A worker passes the `session_uid` of its tool call to keep a
+listing or an image search in the calling session. A lookup by ordinal without it finds the
+attachment in any session of the scope.
 `receipts.delete_attachments` takes `{"selectors":[{"ordinal":12},{"blob_hash":"<hash>"}]}`
 with 1 to 64 selectors and returns the number of distinct slots deleted in `deleted`.
 A hash selects one visible slot in receipt order. The host validates every selector in one

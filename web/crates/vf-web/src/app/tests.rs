@@ -10188,14 +10188,16 @@ fn tool_images_project_identically_from_live_events_and_path_snapshot() {
 }
 
 #[test]
-fn tool_images_hide_private_failed_and_invalid_results() {
+fn tool_images_show_failed_results_and_hide_private_and_invalid_images() {
     use vf_harness_proto::tree::AttachmentAudience::{Both, ModelOnly, UserOnly};
     for (audience, error, mime, hash, visible) in [
         (Some(UserOnly), false, "image/png", "aa".repeat(32), true),
         (None, false, "image/png", "aa".repeat(32), true),
         (Some(ModelOnly), false, "image/png", "aa".repeat(32), false),
         (Some(Both), false, "image/png", "aa".repeat(32), false),
-        (Some(UserOnly), true, "image/png", "aa".repeat(32), false),
+        (Some(UserOnly), true, "image/png", "aa".repeat(32), true),
+        (None, true, "image/png", "aa".repeat(32), true),
+        (Some(ModelOnly), true, "image/png", "aa".repeat(32), false),
         (Some(UserOnly), false, "text/plain", "aa".repeat(32), false),
         (Some(UserOnly), false, "image/png", "zz".repeat(32), false),
     ] {
