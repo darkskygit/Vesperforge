@@ -149,7 +149,7 @@ fn default_low_watermark_bytes(recommended: u64) -> u64 {
     if recommended == 0 {
         DEFAULT_LOW_WATERMARK_MIB << 20
     } else {
-        (recommended / 5).clamp(9 << 30, 20 << 30)
+        (recommended / 5).clamp(2 << 30, 20 << 30)
     }
 }
 
@@ -3141,8 +3141,9 @@ mod tests {
     fn low_watermark_scales_and_explicit_mib_overrides_it() {
         let gib = 1_u64 << 30;
         for (recommended, expected) in [
-            (0, 20 * gib), (32, 9 * gib), (48, 48 * gib / 5), (96, 96 * gib / 5),
-            (192, 20 * gib), (240, 20 * gib),
+            (0, 20 * gib), (7, 2 * gib), (12, 12 * gib / 5), (16, 16 * gib / 5),
+            (24, 24 * gib / 5), (32, 32 * gib / 5), (48, 48 * gib / 5),
+            (96, 96 * gib / 5), (192, 20 * gib), (240, 20 * gib),
         ] {
             let recommended = recommended * gib;
             assert_eq!(default_low_watermark_bytes(recommended), expected);

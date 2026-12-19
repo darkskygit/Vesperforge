@@ -3670,7 +3670,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     } else {
         BatchPhaseCache::flash()
     };
-    let policy = load_policy::resolve(
+    let policy = load_policy::resolve_for_host(
         &LoadPolicyInput {
             entry: Entry::Batch { streams: options.streams },
             precision: options.precision,
@@ -3681,6 +3681,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         },
         &checkpoint,
         &EnvKnobs::from_env(),
+        vesperforge::text::host_memory_bytes().unwrap_or(0),
     );
     let draft_setup = if let Some(draft_dir) = &options.draft_model {
         let (target_kind, target_spec) = TextModel::probe_dflash2_target(&path)?;

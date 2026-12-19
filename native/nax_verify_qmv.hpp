@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal41_nax.hpp"
 #include "metal_kernel.hpp"
 #include "vendor/kq_verify_nax.hpp"
 
@@ -56,7 +57,8 @@ inline bool supported(const mx::array& x, const mx::array& w, const mx::array& s
 inline int grid_splits(int n, int k, int group_size) {
     constexpr size_t max_rows = 8;
     const int groups = n / 32;
-    int splits = std::min(16, (1280 + groups - 1) / groups);
+    const int target_tgs = vf::is_small_apple11_gpu() ? (vf::device_gpu_cores() * 24) : 1280;
+    int splits = std::min(16, (target_tgs + groups - 1) / groups);
     while (splits > 1 && ((k / group_size) % splits != 0 ||
            size_t(splits) * max_rows * size_t(n) * sizeof(float) > (4u << 20))) {
         --splits;

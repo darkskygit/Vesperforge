@@ -1,5 +1,6 @@
 #include "stream_sync.hpp"
 #include "image_projection.hpp"
+#include "metal41_nax.hpp"
 #include "metal_kernel.hpp"
 
 #include <cmath>
@@ -23,6 +24,21 @@ namespace {
 bool w8a8_ref_enabled() {
     const char* v = std::getenv("VESPERFORGE_W8A8_REF");
     return v && v[0] == '1' && v[1] == '\0';
+}
+
+// Set VESPERFORGE_W8A8_TILE_MODE=stock to select the 128x64 schedule as an A/B
+// control on small Apple11 GPUs, or 64x128 to exercise the 64x128 schedule.
+bool w8a8_use_small_apple11_tile(mx::Device device) noexcept {
+    if (const char* v = std::getenv("VESPERFORGE_W8A8_TILE_MODE")) {
+        const std::string_view sv(v);
+        if (sv == "stock") {
+            return false;
+        }
+        if (sv == "64x128") {
+            return true;
+        }
+    }
+    return vf::is_small_apple11_gpu(device);
 }
 
 inline constexpr auto metal3_header = R"metal(
@@ -823,15 +839,23 @@ Array run_w8a8_nax(const Array& a_i8, const Array& x_scale_1d, const Array& b_i8
     const Array& bias_arg = has_bias ? *bias : dummy_bias;
 
     if (M >= 64 && N >= 64) {
-        const int bm = (M >= 128) ? 128 : 64;
-        const int bn = 64;
-        const int bk = (M >= 128 && K >= 8192) ? 256 : 128;
+        const bool small_apple11 = w8a8_use_small_apple11_tile(mx::to_stream(stream).device);
+        const int bm = (!small_apple11 && M >= 128) ? 128 : 64;
+        const int bn = (small_apple11 && N >= 128) ? 128 : 64;
+        const int bk = (!small_apple11 && M >= 128 && K >= 8192) ? 256 : 128;
         constexpr int threads = 128;
         const int tiles_m = (M + bm - 1) / bm;
         const int tiles_n = (N + bn - 1) / bn;
-        // Group eight row tiles for weight reuse without padding the last group.
-        const bool compact_swizzle = M >= 4096 && M <= 4608;
-        const int swizzle_log = compact_swizzle ? 3 : (tiles_m >= 4 ? 2 : 0);
+        bool compact_swizzle;
+        int swizzle_log;
+        if (small_apple11) {
+            compact_swizzle = false;
+            swizzle_log = (K >= 16384 && tiles_n >= 12) ? 0 : (tiles_m >= 2 ? 1 : 0);
+        } else {
+            // Group eight row tiles for weight reuse without padding the last group.
+            compact_swizzle = M >= 4096 && M <= 4608;
+            swizzle_log = compact_swizzle ? 3 : (tiles_m >= 4 ? 2 : 0);
+        }
         const int grid_y = compact_swizzle ? tiles_m : (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
         const int grid_x = (compact_swizzle ? tiles_n : tiles_n << swizzle_log) * threads;
 
@@ -942,15 +966,24 @@ bool probe_w8a8_nax(mx::Device device) {
             }
         } drain_guard{stream};
         // Probe sg1 (M=35, N=33), sg4 boundary (M=129, N=65), sg4 16-bit BF16/FP16
-        // interior cooperative store (M=128, N=64), and K=16384 full-scale int32
-        // non-overflow (+127 x +127 x 16384 = 264,241,152).
+        // interior cooperative store (M=128, N=64), K=16384 full-scale int32
+        // non-overflow (+127 x +127 x 16384 = 264,241,152), and BN=128 boundary
+        // tiles when the small-Apple11 schedule is active.
         struct ProbeCase { int M; int N; int K; mx::Dtype dt; };
-        for (const auto tc : std::vector<ProbeCase>{
-                 {35, 33, 512, mx::float32},
-                 {129, 65, 512, mx::float32},
-                 {128, 64, 512, mx::bfloat16},
-                 {128, 64, 512, mx::float16},
-                 {128, 64, 16384, mx::float32}}) {
+        std::vector<ProbeCase> cases{
+            {35, 33, 512, mx::float32},
+            {129, 65, 512, mx::float32},
+            {128, 64, 512, mx::bfloat16},
+            {128, 64, 512, mx::float16},
+            {128, 128, 16384, mx::float32},
+        };
+        if (w8a8_use_small_apple11_tile(device)) {
+            cases.push_back({64, 127, 512, mx::float32});
+            cases.push_back({64, 128, 512, mx::bfloat16});
+            cases.push_back({65, 129, 512, mx::float16});
+            cases.push_back({129, 255, 512, mx::float32});
+        }
+        for (const auto tc : cases) {
             const int8_t av = (tc.K == 16384) ? int8_t(127) : int8_t(2);
             const int8_t bv = (tc.K == 16384) ? int8_t(127) : int8_t(3);
             const Array a = mx::full({tc.M, tc.K}, av, mx::int8, stream);

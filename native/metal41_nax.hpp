@@ -523,6 +523,30 @@ private:
 
 } // namespace metal41
 
+// True when the active Metal GPU supports Apple11 (MTLGPUFamilyApple11 = 1011)
+// and reports 1 to 20 GPU cores.
+inline bool is_small_apple11_gpu(mlx::core::Device device = mlx::core::Device::gpu) noexcept {
+    if (device != mlx::core::Device::gpu) {
+        return false;
+    }
+    static const bool matched = []() noexcept -> bool {
+        try {
+            if (!mlx::core::metal::is_available() || !mlx::core::metal::is_nax_available()) {
+                return false;
+            }
+            auto* mtl_dev = mlx::core::metal::device(mlx::core::Device::gpu).mtl_device();
+            if (!metal41::apple11_gpu_family_supported(mtl_dev)) {
+                return false;
+            }
+            const int32_t cores = device_gpu_cores();
+            return cores > 0 && cores <= 20;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return matched;
+}
+
 // True when the active Metal GPU is Apple11 (MTLGPUFamilyApple11 = 1011) and
 // the driver compiles MTLLanguageVersion4_1 (0x40001) at runtime.
 // Set VESPERFORGE_APPLE11_NAX=0 to disable for A/B runs.

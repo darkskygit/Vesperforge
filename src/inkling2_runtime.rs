@@ -325,6 +325,9 @@ impl TextModel {
                 mtp_enabled,
                 requested,
                 wired_limit,
+                crate::load_policy::text_cache_limit_for_host(
+                    crate::text::host_memory_bytes().unwrap_or(0),
+                ),
             )?;
             (budget, None)
         };

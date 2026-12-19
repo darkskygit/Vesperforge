@@ -1616,7 +1616,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     } else {
         None
     };
-    let policy = load_policy::resolve(
+    let policy = load_policy::resolve_for_host(
         &LoadPolicyInput {
             entry: Entry::Prompt,
             precision: options.precision,
@@ -1627,6 +1627,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         },
         &checkpoint,
         &EnvKnobs::from_env(),
+        vesperforge::text::host_memory_bytes().unwrap_or(0),
     );
     let wired = match options.wired_gib.filter(|_| !checkpoint.manages_wired_budget()) {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(

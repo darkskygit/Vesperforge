@@ -1185,7 +1185,9 @@ impl MossModel {
 fn image_cache_lease(width: i32, height: i32) -> Result<crate::governor::WiredLease<'static>> {
     const GIB: u64 = 1 << 30;
     let host = crate::text::host_memory_bytes().unwrap_or(0);
-    let limit = if (width / 16) * (height / 16) <= 4096 {
+    let limit = if host > 0 && host <= 32 * GIB {
+        crate::load_policy::text_cache_limit_for_host(host)
+    } else if (width / 16) * (height / 16) <= 4096 {
         4 * GIB
     } else if host >= 192 * GIB {
         12 * GIB

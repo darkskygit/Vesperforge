@@ -46,6 +46,17 @@ pub fn resolve_serve_cache_limit(
 }
 /// MLX buffer-cache limit for the other text families outside the Flash batch pool.
 pub const TEXT_CACHE_LIMIT_BYTES: u64 = 4 * GIB;
+/// Host-scaled MLX buffer-cache limit for text families.
+/// Preserves 4 GiB on 64 GiB+ hosts and narrows to 512 MiB (<= 16 GiB) or 1 GiB (<= 32 GiB).
+pub fn text_cache_limit_for_host(host_total_bytes: u64) -> u64 {
+    if host_total_bytes == 0 || host_total_bytes > 32 * GIB {
+        TEXT_CACHE_LIMIT_BYTES
+    } else if host_total_bytes <= 16 * GIB {
+        512 << 20
+    } else {
+        GIB
+    }
+}
 /// MLX buffer-cache limits for DeepSeek prefill and decode, respectively.
 pub const DEEPSEEK41_PREFILL_CACHE_BYTES: u64 = 3 * GIB / 2;
 pub const DEEPSEEK41_DECODE_CACHE_BYTES: u64 = GIB;
@@ -469,6 +480,16 @@ pub struct ResolvedLoadPolicy {
 }
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
+    resolve_for_host(input, checkpoint, env, 0)
+}
+
+pub fn resolve_for_host(
+    input: &LoadPolicyInput,
+    checkpoint: &Checkpoint,
+    env: &EnvKnobs,
+    host_total_bytes: u64,
+) -> ResolvedLoadPolicy {
+    let text_cache_limit = text_cache_limit_for_host(host_total_bytes);
     if checkpoint.ernie55 {
         let mtp = !input.no_mtp && (input.mtp || (!env.mtp_disabled() && !input.comparison));
         return ResolvedLoadPolicy {
@@ -478,7 +499,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
-            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+            cache_limit_bytes: Some(text_cache_limit),
         };
     }
     if checkpoint.inkling2 {
@@ -490,7 +511,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
-            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+            cache_limit_bytes: Some(text_cache_limit),
         };
     }
     if checkpoint.bailing {
@@ -506,7 +527,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_sparse_nax: false,
             load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
             wired_candidates_gib: None,
-            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+            cache_limit_bytes: Some(text_cache_limit),
         };
     }
     if checkpoint.deepseek41 {
@@ -590,10 +611,10 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
     } else {
         None
     };
-    let family_cache = if checkpoint.glm { GLM_CACHE_LIMIT_BYTES } else { TEXT_CACHE_LIMIT_BYTES };
+    let family_cache = if checkpoint.glm { GLM_CACHE_LIMIT_BYTES } else { text_cache_limit };
     let cache_limit_bytes = match input.entry {
         Entry::Batch { .. } | Entry::Serve => Some(family_cache),
-        Entry::Prompt if checkpoint.flash_next => Some(TEXT_CACHE_LIMIT_BYTES),
+        Entry::Prompt if checkpoint.flash_next => Some(text_cache_limit),
         Entry::Prompt => (defaults && checkpoint.glm).then_some(GLM_CACHE_LIMIT_BYTES),
     };
     ResolvedLoadPolicy {
@@ -1314,7 +1335,12 @@ pub fn inkling2_lane_memory(manifest: &Inkling2Manifest, mtp: bool) -> Result<(u
 /// Bound scratch for up to 4096 total prefill rows (`min(chunk * streams, 4096)` for up to four
 /// streams). The routed activations, expanded readout weights and retained sliding windows can
 /// overlap during evaluation.
-fn inkling2_scratch(manifest: &Inkling2Manifest, streams: usize, mtp: bool) -> Result<Inkling2Scratch, TextError> {
+fn inkling2_scratch(
+    manifest: &Inkling2Manifest,
+    streams: usize,
+    mtp: bool,
+    cache_limit_bytes: u64,
+) -> Result<Inkling2Scratch, TextError> {
     let cfg = &manifest.config.text_config;
     let chunk = crate::text::inkling2_prefill_chunk() as u64;
     let rows = (chunk * streams.min(4) as u64).min(4096);
@@ -1325,7 +1351,7 @@ fn inkling2_scratch(manifest: &Inkling2Manifest, streams: usize, mtp: bool) -> R
     Ok(Inkling2Scratch {
         load_bytes: 0,
         inference_bytes: expanded_experts.saturating_add(readout_cast).saturating_add(savepoints)
-            .saturating_add(TEXT_CACHE_LIMIT_BYTES),
+            .saturating_add(cache_limit_bytes),
     })
 }
 
@@ -1336,11 +1362,12 @@ fn inkling2_budget(
     mtp: bool,
     requested: usize,
     wired: u64,
+    cache_limit_bytes: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
     let wired_for_text = wired.saturating_sub(vision_bytes);
-    let plain = inkling2_scratch(manifest, streams, false)?;
+    let plain = inkling2_scratch(manifest, streams, false, cache_limit_bytes)?;
     let mut budget = if mtp && manifest.has_mtp() {
-        let draft = inkling2_scratch(manifest, streams, true)?;
+        let draft = inkling2_scratch(manifest, streams, true, cache_limit_bytes)?;
         manifest
             .admit(requested, streams, wired_for_text, plain, draft)
             .map_err(TextError::other)?
@@ -1359,9 +1386,14 @@ fn inkling2_budget(
 
 /// Estimate the startup footprint against the device cap before using live host headroom.
 pub fn inkling2_preflight(
-    manifest: &Inkling2Manifest, streams: usize, mtp: bool, limits: [u64; 4], cap: Option<u64>,
+    manifest: &Inkling2Manifest,
+    streams: usize,
+    mtp: bool,
+    limits: [u64; 4],
+    cap: Option<u64>,
+    cache_limit_bytes: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
-    inkling2_preflight_with_vision(manifest, 0, streams, mtp, limits, cap)
+    inkling2_preflight_with_vision(manifest, 0, streams, mtp, limits, cap, cache_limit_bytes)
 }
 
 /// Estimate the startup footprint including optional resident vision tower bytes.
@@ -1372,6 +1404,7 @@ pub fn inkling2_preflight_with_vision(
     mtp: bool,
     limits: [u64; 4],
     cap: Option<u64>,
+    cache_limit_bytes: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
     let wired = static_wired_cap(limits).saturating_sub(1);
     inkling2_budget(
@@ -1381,6 +1414,7 @@ pub fn inkling2_preflight_with_vision(
         mtp,
         0,
         cap.map_or(wired, |cap| cap.min(wired)),
+        cache_limit_bytes,
     )
 }
 
@@ -1392,8 +1426,9 @@ pub fn plan_inkling2_wired(
     mtp: bool,
     requested: usize,
     cap: Option<u64>,
+    cache_limit_bytes: u64,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
-    plan_inkling2_wired_with_vision(manifest, 0, limits, streams, mtp, requested, cap)
+    plan_inkling2_wired_with_vision(manifest, 0, limits, streams, mtp, requested, cap, cache_limit_bytes)
 }
 
 /// Plan the Inkling 2 wired budget including optional resident vision tower bytes.
@@ -1405,11 +1440,20 @@ pub fn plan_inkling2_wired_with_vision(
     mtp: bool,
     requested: usize,
     cap: Option<u64>,
+    cache_limit_bytes: u64,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
     let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
     let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
     let wired = cap.map_or(wired, |cap| cap.min(wired));
-    let budget = inkling2_budget(manifest, vision_bytes, streams, mtp, requested, wired)?;
+    let budget = inkling2_budget(
+        manifest,
+        vision_bytes,
+        streams,
+        mtp,
+        requested,
+        wired,
+        cache_limit_bytes,
+    )?;
     Ok((wired, budget))
 }
 
@@ -1419,11 +1463,12 @@ pub fn configure_inkling2_wired(
 ) -> Result<(Inkling2MemoryBudget, MemoryLease), TextError> {
     let unavailable = || TextError::wired_admission("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap)
+    let cache_limit_bytes = text_cache_limit_for_host(crate::text::host_memory_bytes().unwrap_or(0));
+    let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap, cache_limit_bytes)
         .map_err(|error| TextError::wired_admission(error.to_string()))?;
     #[cfg(not(test))]
     if mtp && !budget.with_mtp && !crate::quant_convert::is_quiet() {
-        let reason = inkling2_scratch(manifest, streams, true)
+        let reason = inkling2_scratch(manifest, streams, true, cache_limit_bytes)
             .ok()
             .and_then(|scratch| manifest.mtp_drop_reason(requested, streams, wired, scratch).ok().flatten())
             .unwrap_or("unavailable for this configuration");
@@ -2928,5 +2973,28 @@ mod tests {
         // Tight server cap still rejects even when host limits are omitted.
         assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, None, None, Some(30 * GIB), false));
         assert!(flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, None, None, Some(32 * GIB), false));
+    }
+
+    #[test]
+    fn text_cache_limit_scales_for_small_hosts_and_preserves_64g_plus() {
+        let env = EnvKnobs::default();
+        let host_cases = [
+            (0, TEXT_CACHE_LIMIT_BYTES),
+            (7 * GIB, 512 << 20),
+            (16 * GIB, 512 << 20),
+            (24 * GIB, GIB),
+            (32 * GIB, GIB),
+            (64 * GIB, TEXT_CACHE_LIMIT_BYTES),
+            (256 * GIB, TEXT_CACHE_LIMIT_BYTES),
+        ];
+        for (host, expected) in host_cases {
+            assert_eq!(text_cache_limit_for_host(host), expected, "host={host}");
+            let dense = resolve_for_host(&LoadPolicyInput::serve(), &DENSE, &env, host);
+            assert_eq!(dense.cache_limit_bytes, Some(expected), "host={host}");
+            let flash = resolve_for_host(&input(Entry::Prompt), &FLASH, &env, host);
+            assert_eq!(flash.cache_limit_bytes, Some(expected), "host={host}");
+            let glm = resolve_for_host(&LoadPolicyInput::serve(), &GLM, &env, host);
+            assert_eq!(glm.cache_limit_bytes, Some(GLM_CACHE_LIMIT_BYTES), "host={host}");
+        }
     }
 }

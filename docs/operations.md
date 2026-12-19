@@ -245,9 +245,11 @@ per-model residency defaults: `preload` (`false`), `pin` (`false`),
 The device gate compares projected wired usage with `metal_cap_bytes`.
 The host gate takes the smaller margin between `policy_cap_bytes` minus
 projected peak and OS available memory minus `os_reserve_bytes` and pending
-allocations. Configured caps override host-derived defaults (`os_reserve =
-clamp(total / 16, 8 GiB, 20 GiB)` and `metal_cap = total - os_reserve -
-4 GiB`). An explicit Metal cap for
+allocations. Configured caps override host-derived defaults. Hosts with 64 GiB or more use
+`os_reserve = clamp(total / 16, 8 GiB, 20 GiB)`. Hosts below 64 GiB use
+`os_reserve = min(total * 3 / 16, 8 GiB)`. Every host sets
+`policy_cap = total - os_reserve` and
+`metal_cap = policy_cap - clamp(total / 16, 1.5 GiB, 4 GiB)`. An explicit Metal cap for
 the native adapter also sets the MLX wired limit at device startup.
 `mlx_cache_limit_bytes` optionally sets the process-wide MLX allocator cache limit.
 Each MOSS-Image run may lower this limit and restores the prior limit when it ends.

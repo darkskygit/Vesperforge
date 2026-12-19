@@ -65,9 +65,14 @@ pub struct DualGateBudget {
 impl DualGateBudget {
     pub fn for_host_memory(total_host_bytes: u64) -> Self {
         let gib = 1_u64 << 30;
-        let os_reserve = (total_host_bytes / 16).clamp(8 * gib, 20 * gib);
+        let os_reserve = if total_host_bytes >= 64 * gib {
+            (total_host_bytes / 16).clamp(8 * gib, 20 * gib)
+        } else {
+            (total_host_bytes.saturating_mul(3) / 16).min(8 * gib)
+        };
+        let metal_margin = (total_host_bytes / 16).clamp(3 * gib / 2, 4 * gib);
         let policy_cap = total_host_bytes.saturating_sub(os_reserve);
-        let metal_cap = total_host_bytes.saturating_sub(os_reserve + 4 * gib);
+        let metal_cap = policy_cap.saturating_sub(metal_margin);
         Self {
             metal_cap_bytes: metal_cap,
             policy_cap_bytes: policy_cap,
@@ -1069,6 +1074,36 @@ mod tests {
         };
         for (pending, available, admitted) in [(0, 19, false), (0, 20, true), (1, 20, false), (1, 21, true)] {
             assert_eq!(budget.check_admission(0, 0, pending, available).is_ok(), admitted);
+        }
+    }
+
+    #[test]
+    fn host_memory_budget_scales_small_hosts_and_preserves_64g_plus() {
+        let gib = 1_u64 << 30;
+        let mib = 1_u64 << 20;
+        let cases = [
+            (7 * gib, 7 * 3 * gib / 16, 7 * gib - 7 * 3 * gib / 16, 7 * gib - 7 * 3 * gib / 16 - 1536 * mib),
+            (16 * gib, 3 * gib, 13 * gib, 11 * gib + 512 * mib),
+            (24 * gib, 4 * gib + 512 * mib, 19 * gib + 512 * mib, 18 * gib),
+            (32 * gib, 6 * gib, 26 * gib, 24 * gib),
+            (36 * gib, 6 * gib + 768 * mib, 29 * gib + 256 * mib, 27 * gib),
+            (48 * gib, 8 * gib, 40 * gib, 37 * gib),
+            (64 * gib, 8 * gib, 56 * gib, 52 * gib),
+            (256 * gib, 16 * gib, 240 * gib, 236 * gib),
+        ];
+        let mut prev_metal = 0;
+        let mut prev_policy = 0;
+        for (host, os_reserve, policy_cap, metal_cap) in cases {
+            let budget = DualGateBudget::for_host_memory(host);
+            assert_eq!(budget.os_reserve_bytes, os_reserve, "host={host}");
+            assert_eq!(budget.policy_cap_bytes, policy_cap, "host={host}");
+            assert_eq!(budget.metal_cap_bytes, metal_cap, "host={host}");
+            assert!(budget.metal_cap_bytes <= budget.policy_cap_bytes);
+            assert_eq!(budget.policy_cap_bytes + budget.os_reserve_bytes, host);
+            assert!(budget.metal_cap_bytes >= prev_metal, "non-monotonic metal_cap at host={host}");
+            assert!(budget.policy_cap_bytes >= prev_policy, "non-monotonic policy_cap at host={host}");
+            prev_metal = budget.metal_cap_bytes;
+            prev_policy = budget.policy_cap_bytes;
         }
     }
 }

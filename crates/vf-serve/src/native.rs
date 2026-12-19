@@ -798,10 +798,11 @@ impl NativeText {
                 Dialect::new(kind, ids).ok()
             });
         let kind = gguf.as_ref().map_or_else(|| Checkpoint::probe(&checkpoint), Checkpoint::from_gguf);
-        let policy = load_policy::resolve(
+        let policy = load_policy::resolve_for_host(
             &LoadPolicyInput::serve_with_precision(config.precision),
             &kind,
             &EnvKnobs::from_env(),
+            vesperforge::text::host_memory_bytes().unwrap_or(0),
         );
         if ernie55.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Ernie55) {
             return Err(Fault::new("invalid_config", "ERNIE 5.5 tokenizer lacks its chat control tokens"));
@@ -865,6 +866,7 @@ impl NativeText {
                 matches!(policy.load, load_policy::ModelLoad::Mtp),
                 limits,
                 cap,
+                policy.cache_limit_bytes.unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES),
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
@@ -1253,10 +1255,11 @@ impl NativeText {
         cooperative: bool,
     ) -> Result<Box<dyn Device>> {
         let checkpoint = Checkpoint::probe(&self.checkpoint);
-        let policy = load_policy::resolve(
+        let policy = load_policy::resolve_for_host(
             &LoadPolicyInput::serve_with_precision(self.precision),
             &checkpoint,
             &EnvKnobs::from_env(),
+            vesperforge::text::host_memory_bytes().unwrap_or(0),
         );
         let deepseek41 = self.deepseek41_lane_memory.is_some();
         let streams = self.resolved_device_streams(lanes);
@@ -1292,6 +1295,8 @@ impl NativeText {
                 self.inkling2_mtp == Some(true),
                 0,
                 wired_limit,
+                load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy)
+                    .unwrap_or(load_policy::TEXT_CACHE_LIMIT_BYTES),
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
             inkling2_live_mtp = Some(budget.with_mtp);

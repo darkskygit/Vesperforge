@@ -993,6 +993,173 @@ void test_fail_closed_validation() {
     check(ceiling_rejected, "linear_w8a8_k_above_130816_fails_closed");
 }
 
+void test_w8a8_small_apple11_tile_boundaries_0_ulp() {
+    uint32_t seed = 1200;
+
+    auto make_inputs = [&](int M, int N, int K, mx::Dtype dt, bool with_bias, int scale_mode) {
+        const Array a = mx::astype(
+            mx::clip(mx::round(mx::random::normal({M, K}, mx::float32, 0.0f, 35.0f, mx::random::key(seed++))),
+                     Array(-127.0f), Array(127.0f)),
+            mx::int8);
+        const Array b = mx::astype(
+            mx::clip(mx::round(mx::random::normal({N, K}, mx::float32, 0.0f, 35.0f, mx::random::key(seed++))),
+                     Array(-127.0f), Array(127.0f)),
+            mx::int8);
+        RotatedQuantActivation qx;
+        qx.x_q = a;
+        qx.x_scale = mx::abs(mx::random::normal({M, 1}, mx::float32, 0.0f, 0.03f, mx::random::key(seed++))) + 0.004f;
+        qx.x_orig = mx::random::normal({M, K}, mx::float32, 0.0f, 0.25f, mx::random::key(seed++));
+
+        Array ws(0.0f);
+        if (scale_mode == 0) {
+            ws = mx::abs(mx::random::normal({N, 1}, mx::float32, 0.0f, 0.03f, mx::random::key(seed++))) + 0.003f;
+        } else if (scale_mode == 1) {
+            ws = mx::abs(mx::random::normal({N}, mx::float32, 0.0f, 0.03f, mx::random::key(seed++))) + 0.003f;
+        } else {
+            ws = Array(0.015625f, mx::float32);
+        }
+
+        Weights w;
+        w.tensors.emplace("t.weight", b);
+        w.tensors.emplace("t.weight_scale", ws);
+        w.tensors.emplace("t.comfy_quant", default_comfy_quant());
+        if (with_bias) {
+            const Array bias_f32 = mx::random::normal({N}, mx::float32, 0.0f, 0.2f, mx::random::key(seed++));
+            w.tensors.emplace("t.bias", dt == mx::float32 ? bias_f32 : mx::astype(bias_f32, dt));
+        }
+        return std::pair<RotatedQuantActivation, Weights>(std::move(qx), std::move(w));
+    };
+
+    auto check_0ulp_pair = [](const Array& got, const Array& ref) -> bool {
+        if (got.shape() != ref.shape() || got.dtype() != ref.dtype()) {
+            return false;
+        }
+        const Array gc = mx::contiguous(mx::astype(got, mx::float32));
+        const Array rc = mx::contiguous(mx::astype(ref, mx::float32));
+        mx::eval(gc, rc);
+        const float* gp = gc.data<float>();
+        for (size_t i = 0; i < gc.size(); ++i) {
+            if (!std::isfinite(gp[i])) {
+                return false;
+            }
+        }
+        return std::memcmp(gc.data<float>(), rc.data<float>(), rc.size() * sizeof(float)) == 0;
+    };
+
+    // 1. Full boundary matrix covering N in {64, 127, 128, 129, 255, 256},
+    // M in {63, 64, 65, 129}, K in {512, 6144}, across BF16/FP16/FP32,
+    // with/without bias and non-uniform scales, comparing 64x128 vs stock vs REF at 0 ULP.
+    bool boundary_ok = true;
+    const int ms[] = {63, 64, 65, 129};
+    const int ns[] = {64, 127, 128, 129, 255, 256};
+    const int ks[] = {512, 6144};
+    const mx::Dtype dts[] = {mx::bfloat16, mx::float16, mx::float32};
+
+    for (int K : ks) {
+        for (int M : ms) {
+            for (int N : ns) {
+                const mx::Dtype dt = dts[(M + N + K / 512) % 3];
+                const bool with_bias = ((M + N) & 1) == 0;
+                const int scale_mode = (M + N) % 3;
+                auto [qx, w] = make_inputs(M, N, K, dt, with_bias, scale_mode);
+                Array y_64x128(0.0f);
+                Array y_stock(0.0f);
+                Array y_ref(0.0f);
+                {
+                    ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "64x128");
+                    y_64x128 = linear_w8a8(qx, w, "t", dt);
+                }
+                {
+                    ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "stock");
+                    y_stock = linear_w8a8(qx, w, "t", dt);
+                }
+                {
+                    ScopedEnvVar ref_env("VESPERFORGE_W8A8_REF", "1");
+                    y_ref = linear_w8a8(qx, w, "t", dt);
+                }
+                if (!check_0ulp_pair(y_64x128, y_ref) || !check_0ulp_pair(y_64x128, y_stock)) {
+                    std::printf("  [64x128 boundary fail] M=%d N=%d K=%d bias=%d mode=%d\n",
+                                M, N, K, with_bias ? 1 : 0, scale_mode);
+                    boundary_ok = false;
+                    break;
+                }
+            }
+            if (!boundary_ok) {
+                break;
+            }
+        }
+        if (!boundary_ok) {
+            break;
+        }
+    }
+    check(boundary_ok, "w8a8_64x128_boundary_m63_64_65_129_n64_127_128_129_255_256_k512_6144_0_ulp");
+
+    // 2. All three dtypes + bias + LoRA on N=127 (BN=64 guard), N=128 (BN=128 interior),
+    // and N=129 (BN=128 edge clamp).
+    bool dtype_lora_ok = true;
+    for (int N : {127, 128, 129}) {
+        for (mx::Dtype dt : dts) {
+            auto [qx, w] = make_inputs(65, N, 512, dt, true, 0);
+            const Array down = mx::random::normal({8, 512}, mx::float32, 0.0f, 0.01f, mx::random::key(seed++));
+            const Array up = mx::random::normal({N, 8}, mx::float32, 0.0f, 0.01f, mx::random::key(seed++));
+            const std::vector<LoraBypass> loras{LoraBypass(down, up, 0.5f)};
+            Array y_64x128(0.0f);
+            Array y_stock(0.0f);
+            {
+                ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "64x128");
+                y_64x128 = linear_w8a8(qx, w, "t", dt, loras);
+            }
+            {
+                ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "stock");
+                y_stock = linear_w8a8(qx, w, "t", dt, loras);
+            }
+            if (!check_0ulp_pair(y_64x128, y_stock)) {
+                std::printf("  [64x128 lora fail] N=%d\n", N);
+                dtype_lora_ok = false;
+                break;
+            }
+        }
+        if (!dtype_lora_ok) {
+            break;
+        }
+    }
+    check(dtype_lora_ok, "w8a8_64x128_bf16_fp16_fp32_bias_lora_0_ulp");
+
+    // 3. Swizzle parity: swz=0 (K=16384, tiles_n=12 -> N=1536) and swz=1 vs stock swz=3 compact (M=4096).
+    bool swizzle_ok = true;
+    {
+        auto [qx0, w0] = make_inputs(129, 1536, 16384, mx::bfloat16, true, 1);
+        Array y_swz0(0.0f);
+        Array y_stock0(0.0f);
+        {
+            ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "64x128");
+            y_swz0 = linear_w8a8(qx0, w0, "t", mx::bfloat16);
+        }
+        {
+            ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "stock");
+            y_stock0 = linear_w8a8(qx0, w0, "t", mx::bfloat16);
+        }
+        swizzle_ok &= check_0ulp_pair(y_swz0, y_stock0);
+        mx::clear_cache();
+    }
+    {
+        auto [qx3, w3] = make_inputs(4096, 255, 512, mx::bfloat16, true, 0);
+        Array y_swz1(0.0f);
+        Array y_swz3(0.0f);
+        {
+            ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "64x128");
+            y_swz1 = linear_w8a8(qx3, w3, "t", mx::bfloat16);
+        }
+        {
+            ScopedEnvVar mode("VESPERFORGE_W8A8_TILE_MODE", "stock");
+            y_swz3 = linear_w8a8(qx3, w3, "t", mx::bfloat16);
+        }
+        swizzle_ok &= check_0ulp_pair(y_swz1, y_swz3);
+        mx::clear_cache();
+    }
+    check(swizzle_ok, "w8a8_64x128_swz0_swz1_vs_swz3_0_ulp");
+}
+
 } // namespace
 
 int main() {
@@ -1006,6 +1173,7 @@ int main() {
     test_shape_matrix_scale_variants_bias_and_ref_parity();
     test_shared_activation_lora_bypass_and_embed_take();
     test_fail_closed_validation();
+    test_w8a8_small_apple11_tile_boundaries_0_ulp();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();
