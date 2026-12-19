@@ -15,7 +15,7 @@ use vf_harness_proto::events::RunPhase;
 use crate::app::{ComposerDomTheme, PresenceKey, PresenceSnapshot, RenderedAppFrame, VfWebApp};
 use crate::bridge::{
     build_changes, build_launchpad_models, build_launchpad_starters,
-    build_member_peek, build_pulse_state, build_stream_turns,
+    build_member_peek, build_pulse_state, build_stream_turns, build_stream_turns_with_open,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
 use crate::deck::{bottom_deck_rect, control_height, render_command_deck_with_pointer};
@@ -624,7 +624,15 @@ pub fn render_workbench_frame(
                     app.peek_stream.as_deref().filter(|state| state.matches_session(uid))
                 }
             }).map_or_else(Vec::new, |state| {
-                let mut turns = build_stream_turns(state, app.job_wall_ms());
+                let mut peek_open = std::collections::BTreeSet::new();
+                peek_activity.fold.collect_open_steps(&mut peek_open);
+                if !state.live_output.is_empty() || !peek_activity.fold.live_tool_tails.is_empty() {
+                    let wall = app.job_wall_ms();
+                    peek_activity.fold.wall_ms = if wall > 0 { wall } else { app.now_ms };
+                } else {
+                    peek_activity.fold.wall_ms = 0;
+                }
+                let mut turns = build_stream_turns_with_open(state, app.job_wall_ms(), &peek_open);
                 turns.retain(|turn| !turn.blocks.is_empty() || turn.receipt.is_some());
                 for turn in &mut turns {
                     turn.hide_prompt = true;

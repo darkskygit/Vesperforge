@@ -216,8 +216,7 @@ impl VfWebApp {
         }
         if action == "team:peek_step" {
             if let Ok(node) = payload.parse() {
-                let open = &mut self.peek_activity.fold.steps;
-                if !open.remove(&node) { open.insert(node); }
+                self.peek_activity.fold.toggle_step(node, self.now_ms);
             }
             return true;
         }
@@ -225,8 +224,7 @@ impl VfWebApp {
             if let Some((node, segment)) = payload.split_once(':')
                 && let (Ok(node), Ok(segment)) = (node.parse(), segment.parse())
             {
-                let open = &mut self.peek_activity.fold.work;
-                if !open.remove(&(node, segment)) { open.insert((node, segment)); }
+                self.peek_activity.fold.toggle_work((node, segment), self.now_ms);
             }
             return true;
         }
@@ -2146,9 +2144,7 @@ impl VfWebApp {
                 if let Ok(nid) = payload.parse::<i64>() {
                     self.set_focused_node(Some(nid));
                     self.pin_stream_for_toggle();
-                    if !self.fold.steps.insert(nid) {
-                        self.fold.steps.remove(&nid);
-                    }
+                    self.fold.toggle_step(nid, self.now_ms);
                 }
             }
             "turn:toggle_work" => {

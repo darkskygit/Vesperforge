@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use vf_harness_proto::events::RunPhase;
 use vf_harness_proto::plan::{AskUserQuestion, PlanSnapshot};
@@ -8,7 +9,7 @@ use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
 use crate::plan_row::PlanRowData;
 use crate::state::ClientState;
 use crate::stream::{
-    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn, ToolImageBlock, ToolStatus, ToolStep, TurnBlock,
+    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn, ThoughtText, ToolImageBlock, ToolStatus, ToolStep, TurnBlock,
 };
 
 use super::changes::edit_counts;
@@ -53,6 +54,16 @@ pub(crate) fn tool_images(result: &vf_harness_proto::tree::Node) -> Vec<StreamAt
 /// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s. Each turn keeps its
 /// reasoning, text and tool calls in path order, so a reply reads the way the run went.
 pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> {
+    build_stream_turns_with_open(state, wall_ms, &state.open_thought_nodes)
+}
+
+/// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s using an explicit set of
+/// expanded reasoning node IDs (for secondary views like `MemberPeek` that keep their own fold).
+pub fn build_stream_turns_with_open(
+    state: &ClientState,
+    wall_ms: u64,
+    open_thought_nodes: &BTreeSet<i64>,
+) -> Vec<StreamTurn> {
     let nodes = state.active_branch_path();
     let active_bid = state.active_branch_id().unwrap_or("main");
     let active_run = state.active_runs.get(active_bid);
@@ -141,6 +152,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     show_caret: false,
                     caret_alpha: 0.0,
                     receipt: None,
+                    allow_exposed: false,
                 });
             }
             NodeKind::Reasoning => {
@@ -151,7 +163,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                         .as_ref()
                         .and_then(|m| m.get("duration_ms"))
                         .and_then(serde_json::Value::as_u64);
-                    push_thought(&mut turn.blocks, node.id, duration, &node.body, false);
+                    push_thought(&mut turn.blocks, node.id, duration, &node.body, false, open_thought_nodes);
                     note_end(turn, node.created_ms);
                 }
             }
@@ -317,7 +329,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     node_id: node.id, is_fork: false, is_live: false, is_error: false, is_approval: false,
                     hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(),
                     sibling_idx: 1, sibling_total: 1, blocks: vec![block], start_ms: 0, ends_ms: Vec::new(),
-                    show_caret: false, caret_alpha: 0.0, receipt: None,
+                    show_caret: false, caret_alpha: 0.0, receipt: None, allow_exposed: false,
                 });
             }
             NodeKind::Inject | NodeKind::System => {
@@ -353,7 +365,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 }
             }
             if !run.streaming_reasoning.is_empty() && run.streaming_text.is_empty() {
-                push_thought(&mut last.blocks, 0, None, &run.streaming_reasoning, true);
+                push_thought(&mut last.blocks, 0, None, &run.streaming_reasoning, true, open_thought_nodes);
             }
             if !run.streaming_text.is_empty() {
                 let cap = state
@@ -379,7 +391,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
             node_id: crate::stream::HANDOFF_ROW, is_fork: false, is_live: failed.is_none(), is_error: false, is_approval: false,
             hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(), sibling_idx: 1, sibling_total: 1,
             blocks: vec![TurnBlock::Summary { node_id: crate::stream::HANDOFF_ROW, text: String::new(), tokens: None, handoff }],
-            start_ms: 0, ends_ms: Vec::new(), show_caret: false, caret_alpha: 0.0, receipt: None,
+            start_ms: 0, ends_ms: Vec::new(), show_caret: false, caret_alpha: 0.0, receipt: None, allow_exposed: false,
         });
     }
 
@@ -393,11 +405,14 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
     let standalone = |t: &StreamTurn| t.hide_prompt && matches!(t.blocks.first(), Some(TurnBlock::Summary { .. }));
     let last_id = turns.iter().rev().find(|t| !standalone(t)).map(|t| t.node_id);
     for turn in &mut turns {
+        let is_final_turn = Some(turn.node_id) == last_id;
+        let active = turn.is_live || turn.is_approval;
+        turn.allow_exposed = !active && is_final_turn;
         if turn.is_live || standalone(turn) {
             turn.receipt = None;
             continue;
         }
-        let last = Some(turn.node_id) == last_id;
+        let last = is_final_turn;
         let duration_ms = turn_wall_ms(turn.start_ms, turn.ends_ms.iter().copied());
         let summary = state.turn_summaries.get(&turn.node_id);
         let cache = summary.filter(|s| s.prompt_tokens > 0).map(|s| {
@@ -538,12 +553,14 @@ fn push_thought(
     duration_ms: Option<u64>,
     body: &str,
     live: bool,
+    open_thoughts: &BTreeSet<i64>,
 ) {
+    let trimmed = body.trim();
     if let Some(TurnBlock::Thought {
+        node_id: prev_id,
         duration_ms: total,
         detail,
         live: was_live,
-        ..
     }) = blocks.last_mut()
         && !*was_live
     {
@@ -551,19 +568,51 @@ fn push_thought(
             (Some(a), Some(b)) => Some(a + b),
             (a, b) => a.or(b),
         };
-        if !body.trim().is_empty() {
-            if !detail.is_empty() {
-                detail.push_str("\n\n");
+        if !trimmed.is_empty() {
+            match detail {
+                ThoughtText::Collapsed { has_text } => {
+                    *has_text = true;
+                }
+                ThoughtText::Open { text, rev } => {
+                    let mut merged = String::with_capacity(text.len() + 2 + trimmed.len());
+                    if !text.is_empty() {
+                        merged.push_str(text);
+                        merged.push_str("\n\n");
+                    }
+                    merged.push_str(trimmed);
+                    let len = merged.len() as u64;
+                    let hash = crate::stream::sample_hash(merged.as_bytes());
+                    *text = Arc::from(merged);
+                    *rev = (*prev_id as u64)
+                        .wrapping_mul(31)
+                        .wrapping_add(len)
+                        .wrapping_mul(31)
+                        .wrapping_add(hash)
+                        .max(1);
+                }
             }
-            detail.push_str(body.trim());
         }
         *was_live = live;
         return;
     }
+    let detail = if open_thoughts.contains(&node_id) {
+        let hash = crate::stream::sample_hash(trimmed.as_bytes());
+        let rev = (node_id as u64)
+            .wrapping_mul(31)
+            .wrapping_add(trimmed.len() as u64)
+            .wrapping_mul(31)
+            .wrapping_add(hash)
+            .max(1);
+        ThoughtText::open_with_rev(Arc::from(trimmed), rev)
+    } else {
+        ThoughtText::Collapsed {
+            has_text: !trimmed.is_empty(),
+        }
+    };
     blocks.push(TurnBlock::Thought {
         node_id,
         duration_ms,
-        detail: body.trim().to_owned(),
+        detail,
         live,
     });
 }
@@ -663,7 +712,15 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         .and_then(serde_json::Value::as_str)
         .unwrap_or("tool");
     let meta_args = node.meta.as_ref().and_then(|m| m.get("args"));
+    let started_ms = node.created_ms.max(0) as u64;
     let Some(exec) = state.execs.get(&node.id) else {
+        let live_tail = (meta_tool == "bash" && run_active)
+            .then(|| state.live_output.get(&node.id))
+            .flatten()
+            .and_then(|tail| {
+                let joined = tail.lines().collect::<Vec<_>>().join("\n");
+                (!joined.trim().is_empty()).then(|| Arc::from(joined))
+            });
         return TurnBlock::Tool(ToolStep {
             node_id: node.id,
             tool: meta_tool.to_owned(),
@@ -676,6 +733,8 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
             policy_blocked: false,
             request_preview: None,
             plugin_page: None,
+            live_tail,
+            started_ms,
         });
     };
     let workspace_root = state.session.as_ref().map(|s| s.workspace_root.as_str());
@@ -745,21 +804,15 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         let args = if exec.tool_name == "start_member" { Some(effective_args) } else { args };
         tool_summary(&exec.tool_name, &exec.ui_details, args)
     };
-    if exec.tool_name == "bash" && !done && run_active
-        && let Some(tail) = state.live_output.get(&node.id)
-    {
-        return TurnBlock::Card(StreamCard::Command {
-            call_node_id: node.id,
-            job: None,
-            cmd: summary,
-            passed_label: None,
-            elapsed: elapsed_text(wall_ms.saturating_sub(node.created_ms.max(0) as u64)),
-            running: true,
-            tail: tail.lines().map(str::to_owned).collect(),
+    let live_tail = (exec.tool_name == "bash" && !done && run_active)
+        .then(|| state.live_output.get(&node.id))
+        .flatten()
+        .and_then(|tail| {
+            let joined = tail.lines().collect::<Vec<_>>().join("\n");
+            (!joined.trim().is_empty()).then(|| Arc::from(joined))
         });
-    }
     let duration_ms = if exec.tool_name == "job_wait" && !done && run_active {
-        Some(wall_ms.saturating_sub(node.created_ms.max(0) as u64))
+        Some(wall_ms.saturating_sub(started_ms))
     } else {
         exec.duration_ms
     };
@@ -787,6 +840,8 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: 
         policy_blocked,
         request_preview,
         plugin_page,
+        live_tail,
+        started_ms,
     })
 }
 

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -72,6 +73,7 @@ pub(crate) struct TurnInspector {
     generation: u32,
     pending: Option<Request>,
     queued_raw: VecDeque<i64>,
+    pub(crate) thought_wraps: RefCell<HashMap<i64, crate::stream::ThoughtWrapCache>>,
 }
 
 #[derive(Serialize)]

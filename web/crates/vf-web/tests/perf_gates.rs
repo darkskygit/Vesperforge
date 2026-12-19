@@ -499,12 +499,16 @@ struct CountingMeasurer {
     widths: RefCell<HashMap<WidthKey, f32>>,
     new_widths: Cell<usize>,
     history_reflows: Cell<usize>,
+    thought_measures: Cell<usize>,
 }
 
 impl TextMeasurer for CountingMeasurer {
     fn measure_width(&self, text: &str, size: f32, mono: bool, weight: FontWeight) -> f32 {
         if text.starts_with("Review marker ") && !text.starts_with("Review marker 200.") {
             self.history_reflows.set(self.history_reflows.get() + 1);
+        }
+        if text.contains("ThoughtLine") {
+            self.thought_measures.set(self.thought_measures.get() + 1);
         }
         *self.widths.borrow_mut().entry((text.to_owned(), size.to_bits(), mono, weight as u16))
             .or_insert_with(|| {
@@ -655,4 +659,502 @@ fn windowed_stream_keeps_piece_offsets_and_sticky_prompt() {
             assert_eq!(windowed.piece_span((turn.node_id, piece)), cold.piece_span((turn.node_id, piece)));
         }
     }
+}
+
+fn long_thought_body(lines: usize) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(lines * 68);
+    for i in 1..=lines {
+        writeln!(s, "ThoughtLine{i:05} analyzing state transition and verifying layout invariants.").unwrap();
+    }
+    s
+}
+
+#[test]
+fn pg8_long_thought_5000_lines_virtualized_and_cached() {
+    let body = long_thought_body(5_000);
+    let snapshot: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "thought5k", "branch": "main"},
+        "head": 3, "rev": 1, "last_seq": 1, "title": "Long thought",
+        "nodes": [
+            {"id": 1, "session_uid": "thought5k", "parent_id": null, "kind": "user", "body": "Explain deeply.", "created_ms": 1000},
+            {"id": 2, "session_uid": "thought5k", "parent_id": 1, "kind": "reasoning", "body": body, "created_ms": 2000, "meta": {"duration_ms": 6000}},
+            {"id": 3, "session_uid": "thought5k", "parent_id": 2, "kind": "assistant", "body": "Done.", "created_ms": 3000}
+        ]
+    }))
+    .expect("valid snapshot");
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(snapshot);
+
+    // 1. Collapsed state: 0 string clone, 0 thought measure_width calls
+    let collapsed_turns = vf_web::bridge::build_stream_turns(&app.state, 3_000);
+    let Some(TurnBlock::Thought { detail, .. }) = collapsed_turns[0].blocks.first() else {
+        panic!("missing thought block");
+    };
+    assert!(detail.as_str().is_empty() && !detail.is_empty(), "collapsed thought must not clone body");
+
+    let measure = CountingMeasurer::default();
+    let mut fold = StreamFold::default();
+    let mut scene0 = SceneBuilder::new(1440.0, 900.0, 2.0);
+    render_work_stream(
+        &mut scene0, &Palette2026::for_mode(ThemeMode::Light), &measure, LONG_STAGE, 0.0,
+        &collapsed_turns, Some(1), None, &mut fold, &mut Vec::new(), 3_500, false, LONG_BOTTOM_PAD, false,
+        false, Keycaps::default(), true, None,
+    );
+    assert_eq!(measure.thought_measures.get(), 0, "collapsed thought must do 0 measure_width calls");
+
+    // 2. Open state: warm 1 frame, then steady + inner scroll = 0 thought measures & <= 13 draws
+    app.state.open_thought_nodes.insert(2);
+    let turns = vf_web::bridge::build_stream_turns(&app.state, 3_000);
+    fold.toggle_step(2, 3_600);
+    let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+    render_work_stream(
+        &mut scene, &Palette2026::for_mode(ThemeMode::Light), &measure, LONG_STAGE, 0.0,
+        &turns, None, None, &mut fold, &mut Vec::new(), 4_000, false, LONG_BOTTOM_PAD, false,
+        false, Keycaps::default(), true, None,
+    );
+    let open_frame = scene.finish();
+    let thought_draws = open_frame.commands.iter().filter(|cmd| {
+        matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("ThoughtLine"))
+    }).count();
+    assert!(thought_draws > 0 && thought_draws <= 13, "expected <= 13 virtualized thought draws, got {thought_draws}");
+    assert!(!open_frame.commands.iter().any(|cmd| {
+        matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("more lines"))
+    }), "thought must not render 'more lines'");
+
+    // Steady open frame must do 0 new width measurements and 0 thought measures
+    measure.new_widths.set(0);
+    measure.thought_measures.set(0);
+    let mut scene2 = SceneBuilder::new(1440.0, 900.0, 2.0);
+    render_work_stream(
+        &mut scene2, &Palette2026::for_mode(ThemeMode::Light), &measure, LONG_STAGE, 0.0,
+        &turns, None, None, &mut fold, &mut Vec::new(), 4_016, false, LONG_BOTTOM_PAD, false,
+        false, Keycaps::default(), true, None,
+    );
+    assert_eq!(measure.new_widths.get(), 0, "steady open thought frame measured new widths");
+    assert_eq!(measure.thought_measures.get(), 0, "steady open thought frame re-measured thought");
+
+    // 3. Closing spring transition frame: 0 thought measures & <= 13 draws
+    fold.toggle_step(2, 4_032);
+    measure.thought_measures.set(0);
+    let mut closing_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+    render_work_stream(
+        &mut closing_scene, &Palette2026::for_mode(ThemeMode::Light), &measure, LONG_STAGE, 0.0,
+        &turns, None, None, &mut fold, &mut Vec::new(), 4_080, false, LONG_BOTTOM_PAD, false,
+        false, Keycaps::default(), true, None,
+    );
+    let closing_frame = closing_scene.finish();
+    let closing_draws = closing_frame.commands.iter().filter(|cmd| {
+        matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("ThoughtLine"))
+    }).count();
+    assert_eq!(measure.thought_measures.get(), 0, "closing spring must do 0 thought measure_width calls");
+    assert!(closing_draws <= 13, "closing spring drew {closing_draws} thought lines");
+
+    // 4. Streaming append 80B: only measures tail paragraph (<= 4 lines) & draws <= 13 lines
+    let mut live_turns = turns.clone();
+    if let TurnBlock::Thought { node_id, detail, live, .. } = &mut live_turns[0].blocks[0] {
+        *node_id = 0;
+        *live = true;
+        let base = format!("{}TailLineStart ", body);
+        *detail = vf_web::stream::ThoughtText::open(base);
+    }
+    let mut live_fold = StreamFold::default();
+    live_fold.steps.insert(0);
+    let mut warm_live = SceneBuilder::new(1440.0, 900.0, 2.0);
+    render_work_stream(
+        &mut warm_live, &Palette2026::for_mode(ThemeMode::Light), &measure, LONG_STAGE, 0.0,
+        &live_turns, None, None, &mut live_fold, &mut Vec::new(), 5_000, false, LONG_BOTTOM_PAD, false,
+        false, Keycaps::default(), true, None,
+    );
+    if let TurnBlock::Thought { detail, .. } = &mut live_turns[0].blocks[0] {
+        let mut appended = detail.as_str().to_owned();
+        appended.push_str("appending eighty bytes of streaming reasoning delta to verify incremental wrap!!");
+        *detail = vf_web::stream::ThoughtText::open(appended);
+    }
+    measure.thought_measures.set(0);
+    let mut delta_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+    render_work_stream(
+        &mut delta_scene, &Palette2026::for_mode(ThemeMode::Light), &measure, LONG_STAGE, 0.0,
+        &live_turns, None, None, &mut live_fold, &mut Vec::new(), 5_016, false, LONG_BOTTOM_PAD, false,
+        false, Keycaps::default(), true, None,
+    );
+    let delta_frame = delta_scene.finish();
+    let delta_draws = delta_frame.commands.iter().filter(|cmd| {
+        matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("ThoughtLine") || text.starts_with("TailLineStart"))
+    }).count();
+    assert_eq!(measure.thought_measures.get(), 0, "streaming append must not re-measure earlier ThoughtLine paragraphs");
+    assert!(delta_draws > 0 && delta_draws <= 13, "streaming append drew {delta_draws} thought lines");
+
+    // 5. Coarse pointer: no nested scroll hit region, shows bottom tail
+    let mut coarse_app = VfWebApp::new(ThemeMode::Light, false);
+    coarse_app.set_input_modality(InputModality { coarse_pointer: true, can_hover: false, ..InputModality::default() });
+    coarse_app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "thought5k", "branch": "main"},
+        "head": 3, "rev": 1, "last_seq": 1, "title": "Long thought",
+        "nodes": [
+            {"id": 1, "session_uid": "thought5k", "parent_id": null, "kind": "user", "body": "Explain deeply.", "created_ms": 1000},
+            {"id": 2, "session_uid": "thought5k", "parent_id": 1, "kind": "reasoning", "body": body, "created_ms": 2000, "meta": {"duration_ms": 6000}},
+            {"id": 3, "session_uid": "thought5k", "parent_id": 2, "kind": "assistant", "body": "Done.", "created_ms": 3000}
+        ]
+    })).unwrap());
+    coarse_app.fold.toggle_step(2, 6_000);
+    let coarse_frame = frame(&mut coarse_app, 6_200);
+    assert!(!coarse_frame.scene.hit_regions.iter().any(|h| h.action == "thought:scroll"), "coarse pointer must not register nested thought scroll");
+    assert!(coarse_frame.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("ThoughtLine05000"))), "coarse pointer must show bottom tail");
+}
+
+#[test]
+fn pg9_fast_bash_under_400ms_and_600ms_hold_state_machine() {
+    let snapshot: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "fastbash", "branch": "main"},
+        "head": 2, "rev": 1, "last_seq": 1, "title": "Fast bash",
+        "nodes": [
+            {"id": 1, "session_uid": "fastbash", "parent_id": null, "kind": "user", "body": "Run quick command.", "created_ms": 1000},
+            {"id": 2, "session_uid": "fastbash", "parent_id": 1, "kind": "tool_call", "body": "", "created_ms": 1000,
+             "meta": {"tool": "bash", "args": {"command": "echo hi"}}}
+        ]
+    }))
+    .expect("valid snapshot");
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_path_snapshot(snapshot);
+    stream_event(&mut app, json!({
+        "type": "run_state", "session_uid": "fastbash", "branch_id": "main",
+        "run_id": 1, "epoch": 1, "phase": "running"
+    }));
+    stream_event(&mut app, json!({
+        "type": "tool_call_updated", "session_uid": "fastbash", "branch_id": "main",
+        "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "intent"
+    }));
+    stream_event(&mut app, json!({
+        "type": "exec_output_delta", "session_uid": "fastbash", "branch_id": "main",
+        "call_node_id": 2, "chunk": "LIVE_BASH_LINE\n"
+    }));
+
+    let has_tail = |f: &RenderedAppFrame| {
+        f.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("LIVE_BASH_LINE")))
+    };
+
+    // 0ms & 399ms: stays TurnBlock::Tool, 0 tail shown, timer scheduled for 400ms
+    let turns = vf_web::bridge::build_stream_turns(&app.state, 1_399);
+    assert!(turns[0].blocks.iter().any(|b| matches!(b, TurnBlock::Tool(_))));
+    let f0 = frame(&mut app, 1_000);
+    assert!(!has_tail(&f0), "0ms must not show live tail");
+    assert!(f0.next_timer_ms.is_some(), "0ms must schedule wake for 400ms threshold");
+    let f399 = frame(&mut app, 1_399);
+    assert!(!has_tail(&f399), "399ms must not show live tail");
+    assert_eq!(f399.next_timer_ms, Some(1), "399ms must schedule 1ms wake to 400ms");
+
+    // 400ms: tail opens!
+    let f400 = frame(&mut app, 1_400);
+    assert!(has_tail(&f400), "400ms must expand live tail");
+
+    // Tool completes at 1_500ms (< 1_400 + 600 = 2_000ms): must hold until 2_000ms!
+    stream_event(&mut app, json!({
+        "type": "tool_call_updated", "session_uid": "fastbash", "branch_id": "main",
+        "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "done"
+    }));
+    let f_done = frame(&mut app, 1_500);
+    assert!(has_tail(&f_done), "done at 500ms must hold tail until t_open + 600ms");
+    let f599 = frame(&mut app, 1_999);
+    assert!(has_tail(&f599), "t_open + 599ms must still hold tail");
+    assert_eq!(f599.next_timer_ms, Some(1), "t_open + 599ms must schedule 1ms wake");
+
+    // t_open + 600ms (2_000ms): collapses cleanly (instant with reduced_motion)
+    let f600 = frame(&mut app, 2_000);
+    assert!(!has_tail(&f600), "t_open + 600ms must close live tail");
+
+    // Fast command finishing at 350ms (< 400ms) never expands at all
+    let mut fast = VfWebApp::new(ThemeMode::Light, false);
+    fast.set_reduced_motion(true);
+    fast.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "fast2", "branch": "main"},
+        "head": 2, "rev": 1, "last_seq": 1, "title": "Fast 2",
+        "nodes": [
+            {"id": 1, "session_uid": "fast2", "parent_id": null, "kind": "user", "body": "Quick.", "created_ms": 1000},
+            {"id": 2, "session_uid": "fast2", "parent_id": 1, "kind": "tool_call", "body": "", "created_ms": 1000,
+             "meta": {"tool": "bash", "args": {"command": "true"}}}
+        ]
+    })).unwrap());
+    stream_event(&mut fast, json!({"type": "run_state", "session_uid": "fast2", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "running"}));
+    stream_event(&mut fast, json!({"type": "tool_call_updated", "session_uid": "fast2", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "intent"}));
+    stream_event(&mut fast, json!({"type": "exec_output_delta", "session_uid": "fast2", "branch_id": "main", "call_node_id": 2, "chunk": "LIVE_BASH_LINE\n"}));
+    assert!(!has_tail(&frame(&mut fast, 1_200)));
+    stream_event(&mut fast, json!({"type": "tool_call_updated", "session_uid": "fast2", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "done"}));
+    assert!(!has_tail(&frame(&mut fast, 1_350)));
+    assert!(!has_tail(&frame(&mut fast, 1_500)));
+
+    // Manual expand stays open after tool completion and shows up to 14 lines
+    let fourteen_lines: String = (1..=16).map(|i| format!("MANUAL_LINE_{i:02}\n")).collect();
+    fast.fold.toggle_step(2, 1_600);
+    stream_event(&mut fast, json!({
+        "type": "node_committed", "session_uid": "fast2", "branch_id": "main",
+        "node": {"id": 3, "session_uid": "fast2", "parent_id": 2, "kind": "tool_result", "call_node_id": 2,
+                 "body": fourteen_lines, "created_ms": 1650, "meta": {"tool": "bash", "status": "done", "is_error": false, "duration_ms": 50}}
+    }));
+    let manual = frame(&mut fast, 2_500);
+    assert!(fast.fold.steps.contains(&2), "manually opened step must remain open after completion");
+    let manual_lines = manual.scene.commands.iter().filter(|cmd| {
+        matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("MANUAL_LINE_"))
+    }).count();
+    assert_eq!(manual_lines, 14, "manual expand must show 14 tail lines, got {manual_lines}");
+
+    // Auto live tail caps at 5 lines, shows >=1s running elapsed time, and leaves 0 timers at rest
+    // across both multi-step Work folding (bash -> read) and final-step bash -> Exposed transitions.
+    let mut elapsed_app = VfWebApp::new(ThemeMode::Light, false);
+    elapsed_app.set_reduced_motion(true);
+    elapsed_app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "elap", "branch": "main"},
+        "head": 2, "rev": 1, "last_seq": 1, "title": "Elapsed",
+        "nodes": [
+            {"id": 1, "session_uid": "elap", "parent_id": null, "kind": "user", "body": "Run.", "created_ms": 1000},
+            {"id": 2, "session_uid": "elap", "parent_id": 1, "kind": "tool_call", "body": "", "created_ms": 1000,
+             "meta": {"tool": "bash", "args": {"command": "cargo test"}}}
+        ]
+    })).unwrap());
+    let ten_lines: String = (1..=10).map(|i| format!("TAIL_LINE_{i:02}\n")).collect();
+    stream_event(&mut elapsed_app, json!({"type": "run_state", "session_uid": "elap", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "running"}));
+    stream_event(&mut elapsed_app, json!({"type": "tool_call_updated", "session_uid": "elap", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "intent"}));
+    stream_event(&mut elapsed_app, json!({"type": "exec_output_delta", "session_uid": "elap", "branch_id": "main", "call_node_id": 2, "chunk": ten_lines}));
+    let f900 = frame(&mut elapsed_app, 1_900);
+    let auto_tail_lines = f900.scene.commands.iter().filter(|cmd| {
+        matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.starts_with("TAIL_LINE_"))
+    }).count();
+    assert_eq!(auto_tail_lines, 5, "auto live tail must cap at 5 lines, got {auto_tail_lines}");
+    assert!(!f900.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "1s")), "<1000ms must not display running elapsed time");
+    let f1000 = frame(&mut elapsed_app, 2_000);
+    assert!(f1000.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "1s")), ">=1000ms running bash must display 1s");
+
+    // Multi-step Work transition: bash finishes and a read step starts so bash folds into Work.
+    stream_event(&mut elapsed_app, json!({"type": "tool_call_updated", "session_uid": "elap", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "done"}));
+    stream_event(&mut elapsed_app, json!({
+        "type": "node_committed", "session_uid": "elap", "branch_id": "main",
+        "node": {"id": 3, "session_uid": "elap", "parent_id": 2, "kind": "tool_result", "call_node_id": 2,
+                 "body": "ok", "created_ms": 2100, "meta": {"tool": "bash", "status": "done", "is_error": false, "duration_ms": 1100}}
+    }));
+    stream_event(&mut elapsed_app, json!({
+        "type": "node_committed", "session_uid": "elap", "branch_id": "main",
+        "node": {"id": 4, "session_uid": "elap", "parent_id": 3, "kind": "tool_call", "body": "", "created_ms": 2150,
+                 "meta": {"tool": "read", "args": {"path": "README.md"}}}
+    }));
+    stream_event(&mut elapsed_app, json!({
+        "type": "node_committed", "session_uid": "elap", "branch_id": "main",
+        "node": {"id": 5, "session_uid": "elap", "parent_id": 4, "kind": "tool_result", "call_node_id": 4,
+                 "body": "hi", "created_ms": 2200, "meta": {"tool": "read", "status": "done", "is_error": false, "duration_ms": 50}}
+    }));
+    stream_event(&mut elapsed_app, json!({"type": "run_state", "session_uid": "elap", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "done"}));
+    let work_settled = frame(&mut elapsed_app, 3_000);
+    assert_eq!(work_settled.next_timer_ms, None, "multi-step Work settled state must have no orphan timers");
+    assert_eq!(elapsed_app.compute_next_timer_ms(), None, "compute_next_timer_ms must be None after Work folds bash");
+
+    // Final-step bash -> Exposed transition: turn ends right after bash so it becomes an Exposed card.
+    let mut exp_app = VfWebApp::new(ThemeMode::Light, false);
+    exp_app.set_reduced_motion(true);
+    exp_app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "exp", "branch": "main"},
+        "head": 2, "rev": 1, "last_seq": 1, "title": "Exposed",
+        "nodes": [
+            {"id": 1, "session_uid": "exp", "parent_id": null, "kind": "user", "body": "Run.", "created_ms": 1000},
+            {"id": 2, "session_uid": "exp", "parent_id": 1, "kind": "tool_call", "body": "", "created_ms": 1000,
+             "meta": {"tool": "bash", "args": {"command": "echo done"}}}
+        ]
+    })).unwrap());
+    stream_event(&mut exp_app, json!({"type": "run_state", "session_uid": "exp", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "running"}));
+    stream_event(&mut exp_app, json!({"type": "tool_call_updated", "session_uid": "exp", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "intent"}));
+    stream_event(&mut exp_app, json!({"type": "exec_output_delta", "session_uid": "exp", "branch_id": "main", "call_node_id": 2, "chunk": "done\n"}));
+    frame(&mut exp_app, 1_500);
+    stream_event(&mut exp_app, json!({"type": "tool_call_updated", "session_uid": "exp", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "done"}));
+    stream_event(&mut exp_app, json!({
+        "type": "node_committed", "session_uid": "exp", "branch_id": "main",
+        "node": {"id": 3, "session_uid": "exp", "parent_id": 2, "kind": "tool_result", "call_node_id": 2,
+                 "body": "done\n", "created_ms": 1600, "meta": {"tool": "bash", "status": "done", "is_error": false, "duration_ms": 600}}
+    }));
+    stream_event(&mut exp_app, json!({"type": "run_state", "session_uid": "exp", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "done"}));
+    let exp_settled = frame(&mut exp_app, 2_500);
+    assert_eq!(exp_settled.next_timer_ms, None, "bash -> Exposed settled frame must have no orphan timers");
+    assert_eq!(exp_app.compute_next_timer_ms(), None, "compute_next_timer_ms must be None after bash -> Exposed");
+}
+
+#[test]
+fn pg8b_thought_wheel_gesture_lock_and_commit_migration() {
+    let body = long_thought_body(400);
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    let mut nodes = Vec::new();
+    for i in 1..=20 {
+        let u = (i - 1) * 2 + 1;
+        let a = u + 1;
+        nodes.push(json!({"id": u, "session_uid": "lock", "parent_id": (u > 1).then_some(u - 1), "kind": "user", "body": format!("Prompt {i}"), "created_ms": u * 100}));
+        nodes.push(json!({"id": a, "session_uid": "lock", "parent_id": u, "kind": "assistant", "body": format!("Reply {i}\n\nMore text for turn {i}."), "created_ms": a * 100}));
+    }
+    nodes.push(json!({"id": 41, "session_uid": "lock", "parent_id": 40, "kind": "user", "body": "Long thought turn", "created_ms": 4100}));
+    nodes.push(json!({"id": 42, "session_uid": "lock", "parent_id": 41, "kind": "reasoning", "body": body, "created_ms": 4200, "meta": {"duration_ms": 2000}}));
+    nodes.push(json!({"id": 43, "session_uid": "lock", "parent_id": 42, "kind": "assistant", "body": "Final answer.", "created_ms": 4300}));
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "lock", "branch": "main"},
+        "head": 43, "rev": 1, "last_seq": 1, "title": "Wheel lock", "nodes": nodes,
+    })).unwrap());
+    app.fold.toggle_step(42, 1_000);
+    frame(&mut app, 1_000);
+    let open = frame(&mut app, 1_016);
+    let box_rect = hit_rect(&open, "thought:scroll");
+    let cx = box_rect.x + box_rect.w * 0.5;
+    let cy = box_rect.y + box_rect.h * 0.5;
+
+    // Starts at bottom: new gesture (>150ms) scrolling UP scrolls the thought box, not timeline
+    let tl_before = app.transcript_scroll.scroll_y;
+    app.set_now_ms(1_300);
+    app.dispatch_ui_event(UiEvent::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y: -80.0, delta_mode: 0 });
+    assert_eq!(app.transcript_scroll.scroll_y, tl_before, "thought box must consume upward scroll");
+
+    // Scroll back to bottom within the same gesture (<150ms), then extra downward delta must NOT chain to timeline
+    app.set_now_ms(1_350);
+    app.dispatch_ui_event(UiEvent::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y: 200.0, delta_mode: 0 });
+    app.set_now_ms(1_400);
+    app.dispatch_ui_event(UiEvent::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y: 200.0, delta_mode: 0 });
+    assert_eq!(app.transcript_scroll.scroll_y, tl_before, "same gesture hitting bottom edge must not chain to timeline");
+
+    // Start a gesture on timeline outside the thought box, then move over the thought box within 150ms: timeline keeps it
+    app.set_now_ms(1_700);
+    app.dispatch_ui_event(UiEvent::Wheel { x: cx, y: 100.0, delta_x: 0.0, delta_y: -60.0, delta_mode: 0 });
+    let tl_after_first = app.transcript_scroll.scroll_y;
+    assert!(tl_after_first < tl_before, "timeline scrolled up");
+    app.set_now_ms(1_750);
+    app.dispatch_ui_event(UiEvent::Wheel { x: cx, y: cy, delta_x: 0.0, delta_y: -60.0, delta_mode: 0 });
+    assert!(app.transcript_scroll.scroll_y < tl_after_first, "latched timeline gesture crossing thought box must stay on timeline");
+
+    // Dragging inside the expanded thought:scroll viewport selects reasoning text
+    app.set_now_ms(1_900);
+    app.dispatch_ui_event(UiEvent::PointerDown { x: box_rect.x + 8.0, y: box_rect.y + 12.0, button: 0, clicks: 1, shift: false, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerMove { x: box_rect.x + 220.0, y: box_rect.y + 36.0 });
+    app.dispatch_ui_event(UiEvent::PointerUp { x: box_rect.x + 220.0, y: box_rect.y + 36.0 });
+    assert!(!app.selected_text().trim().is_empty(), "dragging inside thought:scroll must produce a non-empty text selection");
+
+    // Streaming reasoning (sentinel 0) migrates open state to committed node id on NodeCommitted(Reasoning)
+    let mut live_app = VfWebApp::new(ThemeMode::Light, false);
+    live_app.set_reduced_motion(true);
+    live_app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "mig", "branch": "main"},
+        "head": 1, "rev": 1, "last_seq": 1, "title": "Migrate",
+        "nodes": [{"id": 1, "session_uid": "mig", "parent_id": null, "kind": "user", "body": "Think.", "created_ms": 1000}]
+    })).unwrap());
+    stream_event(&mut live_app, json!({"type": "run_state", "session_uid": "mig", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "running"}));
+    stream_event(&mut live_app, json!({"type": "reasoning_delta", "session_uid": "mig", "branch_id": "main", "run_id": 1, "epoch": 1, "delta": "Step 1\nStep 2"}));
+    live_app.fold.toggle_step(0, 1_100);
+    frame(&mut live_app, 1_100);
+    assert!(live_app.fold.steps.contains(&0));
+    stream_event(&mut live_app, json!({
+        "type": "node_committed", "session_uid": "mig", "branch_id": "main",
+        "node": {"id": 2, "session_uid": "mig", "parent_id": 1, "kind": "reasoning", "body": "Step 1\nStep 2", "created_ms": 1200}
+    }));
+    assert!(!live_app.fold.steps.contains(&0) && live_app.fold.steps.contains(&2), "NodeCommitted(Reasoning) must migrate sentinel 0 to node id 2");
+}
+
+#[test]
+fn pg9b_non_sticky_live_tail_collapse_anchors_viewport() {
+    let mut nodes = Vec::new();
+    // Put a bash tool call in turn 1, followed by 15 turns so the viewport can scroll below it.
+    nodes.push(json!({"id": 1, "session_uid": "anchor", "parent_id": null, "kind": "user", "body": "Run build.", "created_ms": 1000}));
+    nodes.push(json!({"id": 2, "session_uid": "anchor", "parent_id": 1, "kind": "tool_call", "body": "", "created_ms": 1000,
+        "meta": {"tool": "bash", "args": {"command": "cargo check"}}}));
+    let mut prev = 2;
+    for i in 2..=18 {
+        let u = prev + 1;
+        let a = u + 1;
+        nodes.push(json!({"id": u, "session_uid": "anchor", "parent_id": prev, "kind": "user", "body": format!("Turn {i}"), "created_ms": i * 1000}));
+        nodes.push(json!({"id": a, "session_uid": "anchor", "parent_id": u, "kind": "assistant", "body": format!("ANCHOR_MARKER_{i}\n\nParagraph text for turn {i}."), "created_ms": i * 1000 + 100}));
+        prev = a;
+    }
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "anchor", "branch": "main"},
+        "head": prev, "rev": 1, "last_seq": 1, "title": "Anchor", "nodes": nodes,
+    })).unwrap());
+    stream_event(&mut app, json!({"type": "run_state", "session_uid": "anchor", "branch_id": "main", "run_id": 1, "epoch": 1, "phase": "running"}));
+    stream_event(&mut app, json!({"type": "tool_call_updated", "session_uid": "anchor", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "intent"}));
+    stream_event(&mut app, json!({"type": "exec_output_delta", "session_uid": "anchor", "branch_id": "main", "call_node_id": 2, "chunk": "line1\nline2\nline3\nline4\nline5\nline6\n"}));
+    // Open live tail at 1400ms
+    frame(&mut app, 1_400);
+    // Scroll down into the middle of the stream (unpinned from bottom, above tail)
+    app.transcript_scroll.follow_tail = false;
+    app.transcript_scroll.scroll_y = 600.0;
+    let before = frame(&mut app, 1_450);
+    let marker_y = |f: &RenderedAppFrame| {
+        f.scene.commands.iter().find_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, y, .. }
+                if text.starts_with("ANCHOR_MARKER_") && *y >= 150.0 && *y <= 600.0 =>
+            {
+                Some((text.clone(), *y))
+            }
+            _ => None,
+        })
+    };
+    let (m_text, y_before) = marker_y(&before).expect("visible anchor marker");
+    // Complete tool and advance past 600ms hold so live tail collapses above viewport
+    stream_event(&mut app, json!({"type": "tool_call_updated", "session_uid": "anchor", "branch_id": "main", "run_id": 1, "call_node_id": 2, "tool": "bash", "status": "done"}));
+    let after = frame(&mut app, 2_050);
+    let y_after = after.scene.commands.iter().find_map(|cmd| match cmd {
+        vf_gpui::scene::DrawCommand::Text { text, y, .. } if *text == m_text => Some(*y),
+        _ => None,
+    }).expect("marker still visible after collapse");
+    assert!((y_after - y_before).abs() <= 0.5, "non-sticky collapse drifted viewport: before={y_before} after={y_after}");
+}
+
+#[test]
+fn pg8c_member_peek_open_thought_renders_and_scrolls_without_polluting_lead() {
+    use vf_harness_proto::team::TeamSnapshot;
+    use vf_web::inspector::RightStageMode;
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    let team_snap: TeamSnapshot = serde_json::from_value(json!({
+        "team": 7,
+        "name": "Audit",
+        "lead": "lead-1",
+        "preset": "workspace_write",
+        "allow_full_preset": true,
+        "archived": false,
+        "last_seq": 1,
+        "members": [
+            {"session": "lead-1", "name": "Lead", "lead": true, "status": "active", "role": "lead"},
+            {"session": "worker-1", "name": "Worker", "lead": false, "status": "active", "role": "worker"}
+        ]
+    })).expect("valid team snapshot");
+    app.load_team_snapshot(team_snap);
+    app.right_stage = RightStageMode::MemberPeek { session_uid: "worker-1".to_owned() };
+    let worker_body = long_thought_body(60);
+    app.load_peek_stream(
+        "worker-1",
+        serde_json::from_value(json!({
+            "addr": {"session": "worker-1", "branch": "main"},
+            "head": 3, "rev": 1, "last_seq": 1, "title": "Worker",
+            "nodes": [
+                {"id": 1, "session_uid": "worker-1", "parent_id": null, "kind": "user", "body": "Inspect.", "created_ms": 1000},
+                {"id": 2, "session_uid": "worker-1", "parent_id": 1, "kind": "reasoning", "body": worker_body, "created_ms": 1200, "meta": {"duration_ms": 1200}},
+                {"id": 3, "session_uid": "worker-1", "parent_id": 2, "kind": "assistant", "body": "Checked.", "created_ms": 2000}
+            ]
+        })).unwrap(),
+    );
+    let closed = frame(&mut app, 2_000);
+    let toggle = hit_rect(&closed, "team:peek_step");
+    let tx = toggle.x + toggle.w * 0.5;
+    let ty = toggle.y + toggle.h * 0.5;
+    app.dispatch_ui_event(UiEvent::PointerDown { x: tx, y: ty, button: 0, clicks: 1, shift: false, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerUp { x: tx, y: ty });
+    let opened = frame(&mut app, 2_100);
+    assert!(
+        opened.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("ThoughtLine00060"))),
+        "MemberPeek expanded thought must render reasoning lines instead of blank body"
+    );
+    assert!(!app.state.open_thought_nodes.contains(&2), "MemberPeek open thought must not pollute lead open_thought_nodes");
+    let scroll_r = hit_rect(&opened, "team:peek_thought_scroll");
+    app.set_now_ms(2_400);
+    app.dispatch_ui_event(UiEvent::Wheel { x: scroll_r.x + 12.0, y: scroll_r.y + 12.0, delta_x: 0.0, delta_y: -120.0, delta_mode: 0 });
+    let scrolled = frame(&mut app, 2_416);
+    assert!(
+        !scrolled.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("ThoughtLine00060"))),
+        "wheel inside team:peek_thought_scroll must scroll the peek thought viewport upward"
+    );
 }

@@ -189,8 +189,12 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
         }
     }
     let live_stage = lead_live_stage(team, lead, turns.last(), wall_ms);
+    let wave_active = team.wave_start_ms().is_some() || live_stage.is_some();
     let turn_count = turns.len();
     for (index, mut turn) in turns.into_iter().enumerate() {
+        if wave_active || index + 1 != turn_count {
+            turn.allow_exposed = false;
+        }
         let message = lead.nodes.get(&turn.node_id).and_then(|node| node.meta.as_ref())
             .and_then(|meta| meta.get("message"))
             .and_then(serde_json::Value::as_i64);
@@ -235,6 +239,7 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
                 prefix.ends_ms = Vec::new();
                 prefix.receipt = None;
                 prefix.is_live = false;
+                prefix.allow_exposed = false;
                 if begin != 0 { prefix.node_id = continuation_id(turn.node_id, begin); }
                 if prefix.hide_prompt { prefix.prompt.clear(); }
                 rows.push(FeedRow::Lead { turn: Box::new(prefix), post: post.take() });
@@ -261,6 +266,7 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
         let block = TurnBlock::LiveStage { label, elapsed_ms };
         if let Some(FeedRow::Lead { turn, .. }) = rows.last_mut() {
             turn.is_live = true;
+            turn.allow_exposed = false;
             turn.receipt = None;
             turn.blocks.push(block);
         } else {
@@ -291,6 +297,7 @@ fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedR
                     show_caret: false,
                     caret_alpha: 0.0,
                     receipt: None,
+                    allow_exposed: false,
                 }),
                 post: published.map(|post| post.message),
             });
@@ -391,7 +398,7 @@ pub(crate) fn render(
                 if historical { fold.receipt_in = receipt_in; }
                 scene.retain_hits_from(first_hit, |hit| matches!(hit.action.as_str(),
                     "turn:toggle_step" | "turn:toggle_work" | "viewer:open"
-                    | "prose:link" | "prose:copy_code" | "topbar:changes"));
+                    | "prose:link" | "prose:copy_code" | "topbar:changes" | "thought:scroll"));
                 y += layout.total_h;
                 after_lead = true;
                 previous = None;

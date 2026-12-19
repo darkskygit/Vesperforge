@@ -2466,9 +2466,7 @@ impl VfWebApp {
             self.close_turn_detail();
             self.selection.set_spans(Vec::new());
             self.selection_pointer = None;
-            self.fold.commands.clear();
-            self.fold.expanded_previews.clear();
-            self.fold.split_menu_for = None;
+            self.fold.clear_for_navigation(session_changed);
         }
         self.sync_job_count();
         if let Some(row) = session.as_deref().and_then(|uid| self.sessions.row(uid)) {
@@ -2777,6 +2775,16 @@ impl VfWebApp {
             } => Some((session_uid.clone(), branch_id.clone(), *phase, *run_id)),
             _ => None,
         };
+        let committed_reasoning_id = match &env.event {
+            vf_harness_proto::events::ServerEvent::NodeCommitted {
+                session_uid,
+                branch_id,
+                node,
+            } if node.kind == NodeKind::Reasoning && self.is_active_branch(session_uid, branch_id) => {
+                Some(node.id)
+            }
+            _ => None,
+        };
         let injected_user_node = match &env.event {
             vf_harness_proto::events::ServerEvent::NodeCommitted {
                 session_uid,
@@ -2793,6 +2801,9 @@ impl VfWebApp {
         } if self.is_active_branch(session_uid, branch_id));
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
+        if let Some(node_id) = committed_reasoning_id {
+            self.fold.migrate_streaming_thought(node_id);
+        }
         if branch_moved { self.drop_orphaned_viewer(); }
         if self.page_frame.receipts && run_state_event.as_ref().is_some_and(|(session, branch, phase, _)|
             *phase == RunPhase::Done && self.is_active_branch(session, branch))
@@ -3404,6 +3415,13 @@ impl VfWebApp {
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
         self.reconcile_loaded_draft();
         self.prepare_plugin_frame();
+        self.fold.collect_open_steps(&mut self.state.open_thought_nodes);
+        if !self.state.live_output.is_empty() || !self.fold.live_tool_tails.is_empty() {
+            let wall = self.job_wall_ms();
+            self.fold.wall_ms = if wall > 0 { wall } else { self.now_ms };
+        } else {
+            self.fold.wall_ms = 0;
+        }
         if self.team.is_none() { self.sync_pause_cards_before_render(); }
         #[cfg(feature = "visual-fixture")]
         {
@@ -3414,12 +3432,15 @@ impl VfWebApp {
                 self.transcript_scroll.scroll_y = 146.5;
             }
         }
+        self.fold.begin_frame();
+        self.peek_activity.fold.begin_frame();
         let mut frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
+        let pruned_tails = self.fold.end_frame() | self.peek_activity.fold.end_frame();
         self.finish_plugin_frame();
         frame.intents.append(&mut self.frame_intents);
         // A pause card that left or entered the view changes the Pulse Bar, so the browser asks for
         // one more frame even when this frame had nothing else to animate.
-        if self.team.is_none() && self.sync_pause_cards_after_render(viewport_h) {
+        if (self.team.is_none() && self.sync_pause_cards_after_render(viewport_h)) || pruned_tails {
             frame.next_timer_ms = self.compute_next_timer_ms();
         }
         frame
@@ -3710,10 +3731,15 @@ impl VfWebApp {
             if let Some(timer) = team.next_timer(self.now_ms, self.reduced_motion) {
                 at(timer);
             }
-            if self.active_member_peek().is_some() && !self.peek_activity.changes
-                && self.peek_activity.fold.paint_is_time_dependent(self.now_ms)
-            {
-                at(16);
+            if self.active_member_peek().is_some() && !self.peek_activity.changes {
+                if let Some(d) = self.peek_activity.fold.next_timer_ms(self.now_ms) {
+                    at(d);
+                }
+                if self.peek_activity.fold.is_animating(self.now_ms)
+                    || self.peek_activity.fold.is_scrollbar_fading(self.now_ms)
+                {
+                    at(16);
+                }
             }
             if self.reduced_motion && team.running_count() > 0 {
                 at(1000 - self.job_wall_ms() % 1000);
@@ -3761,6 +3787,7 @@ impl VfWebApp {
             self.message_search.next_timer_ms(self.now_ms),
             self.locate_next_timer_ms(),
             self.btw.next_timer_ms(self.now_ms),
+            self.fold.next_timer_ms(self.now_ms),
         ]
         .into_iter()
         .flatten()
@@ -3863,7 +3890,7 @@ impl VfWebApp {
     }
 
     fn can_start_selection_at(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
-        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output" | "detail:well" | "detail:files" | "detail:diff" | "diff:scroll" | "inspector:bg"))
+        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output" | "thought:scroll" | "team:peek_thought_scroll" | "detail:well" | "detail:files" | "detail:diff" | "diff:scroll" | "inspector:bg"))
             && [self.selection_bounds, self.detail_selection_bounds].iter()
                 .any(|b| b.w > 0.0 && b.h > 0.0 && b.contains(x, y))
     }
@@ -3993,6 +4020,12 @@ impl VfWebApp {
                     let (offset, max) = tail.scroll_bounds();
                     content.push(scroll_region(&hit.id, hit.rect, ScrollAxes::Vertical, offset, max, false)
                         .with_chain_parent(ScrollId::new("timeline")));
+                } else if !self.modality.coarse_pointer
+                    && hit.action == "thought:scroll"
+                    && let Some((offset, max)) = hit.payload.parse().ok().and_then(|node| self.fold.thought_scroll_bounds(node))
+                {
+                    content.push(scroll_region(&hit.id, hit.rect, ScrollAxes::Vertical, offset, max, false)
+                        .with_chain_parent(ScrollId::new("timeline")));
                 }
             }
             self.scroll_router_regions.splice(position + 1..position + 1, content);
@@ -4007,7 +4040,7 @@ impl VfWebApp {
         drop(attachments);
         if let Some(parent_idx) = self.scroll_router_regions.iter().position(|r| r.id.as_str() == "right_stage") {
             let detail = self.turn_detail_target().is_some();
-            let children = frame.hit_regions.iter().filter_map(|hit| {
+            let mut children = frame.hit_regions.iter().filter_map(|hit| {
                 let file = hit.id.strip_prefix("diff:scroll:")?;
                 let max = *self.right_stage_metrics.diff_max_scroll_x.get(file)?;
                 let offsets = if detail { &self.turn_detail.scroll_x } else { &self.diff_scroll_x };
@@ -4015,6 +4048,16 @@ impl VfWebApp {
                     offsets.get(file).copied().unwrap_or_default(), max, false)
                     .with_chain_parent(ScrollId::new("right_stage")))
             }).collect::<Vec<_>>();
+            if !self.modality.coarse_pointer {
+                for hit in &frame.hit_regions {
+                    if hit.action == "team:peek_thought_scroll"
+                        && let Some((offset, max)) = hit.payload.parse().ok().and_then(|node| self.peek_activity.fold.thought_scroll_bounds(node))
+                    {
+                        children.push(scroll_region(&hit.id, hit.rect, ScrollAxes::Vertical, offset, max, false)
+                            .with_chain_parent(ScrollId::new("right_stage")));
+                    }
+                }
+            }
             self.scroll_router_regions.splice(parent_idx + 1..parent_idx + 1, children);
         }
         if let Some(d) = &self.rollback {
@@ -4151,6 +4194,10 @@ impl VfWebApp {
                     && let Some(tail) = self.fold.commands.get_mut(&node)
                 {
                     tail.scroll(dy);
+                } else if let Some(node) = id.strip_prefix("thought:scroll:").and_then(|s| s.parse().ok()) {
+                    self.fold.scroll_thought(node, dy, self.now_ms);
+                } else if let Some(node) = id.strip_prefix("team:peek_thought_scroll:").and_then(|s| s.parse().ok()) {
+                    self.peek_activity.fold.scroll_thought(node, dy, self.now_ms);
                 }
             }
         }

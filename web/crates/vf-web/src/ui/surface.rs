@@ -246,6 +246,28 @@ pub(crate) fn raised_control(scene: &mut SceneBuilder, pal: &Palette2026, rect: 
     scene.fill_rect(rect, fill, radius);
 }
 
+/// Vertical capsule scrollbar thumb drawn on the right edge of `track` while scrolling.
+pub(crate) fn vertical_scrollbar(
+    scene: &mut SceneBuilder,
+    track: Rect,
+    offset_px: f32,
+    max_scroll: f32,
+    total_h: f32,
+    color: Color,
+) {
+    if max_scroll <= 0.5 || track.h <= 0.0 || total_h <= track.h {
+        return;
+    }
+    let thumb_h = ((track.h / total_h) * track.h).clamp(24.0, track.h);
+    let ratio = (offset_px / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track.y + ratio * (track.h - thumb_h);
+    scene.fill_rect(
+        Rect::new(track.right() - 4.0, thumb_y, 4.0, thumb_h),
+        color,
+        crate::tokens::capsule_radius(4.0),
+    );
+}
+
 pub(crate) fn dialog_shell(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, plates: &mut Plates) {
     plates.dialog_bounds = Some(rect);
     float(scene, pal, rect, FloatKind::Dialog, FloatDepth::Base, plates);

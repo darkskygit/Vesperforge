@@ -1518,7 +1518,7 @@ fn craft_ratchet_raw_text_positioning() {
             ("plan_row.rs", 4),
             ("review_card.rs", 4),
             ("ring0.rs", 13),
-            ("stream.rs", 11),
+            ("stream.rs", 10),
             ("tooltip.rs", 1),
             ("tray_attachments.rs", 1),
             ("tray_queue.rs", 3),

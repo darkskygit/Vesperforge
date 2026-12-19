@@ -751,6 +751,7 @@ fn render_member_activity(
         hit.action = match hit.action.as_str() {
             "turn:toggle_step" => "team:peek_step",
             "turn:toggle_work" => "team:peek_work",
+            "thought:scroll" => "team:peek_thought_scroll",
             "prose:link" | "prose:copy_code" | "viewer:open" => return true,
             _ => return false,
         }.to_owned();

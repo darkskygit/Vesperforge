@@ -405,7 +405,7 @@ impl FixturePath {
                 TurnBlock::Prose(_) | TurnBlock::Images(_) | TurnBlock::LiveStage { .. } => {}
                 TurnBlock::Thought { node_id, duration_ms, detail, .. } => {
                     self.node(Some(*node_id).filter(|id| *id != turn.node_id), NodeKind::Reasoning,
-                        detail, json!({"duration_ms": duration_ms}), ms);
+                        detail.as_str(), json!({"duration_ms": duration_ms}), ms);
                 }
                 TurnBlock::Tool(step) => {
                     let args = step.changed.as_ref().map(|f| file_args(&f.path, f.added, f.removed))
@@ -899,6 +899,8 @@ fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str,
         }),
         request_preview: None,
         plugin_page: None,
+        live_tail: None,
+        started_ms: 0,
     })
 }
 
@@ -922,13 +924,14 @@ fn work_turns() -> Vec<StreamTurn> {
         show_caret: false,
         caret_alpha: 0.0,
         receipt: None,
+        allow_exposed: true,
     };
     vec![
         turn(
             1,
             "Add a retry with backoff to fetch() and keep the tests green.",
             vec![
-                TurnBlock::Thought { node_id: 2, duration_ms: Some(3_400), detail: String::new(), live: false },
+                TurnBlock::Thought { node_id: 2, duration_ms: Some(3_400), detail: crate::stream::ThoughtText::collapsed(false), live: false },
                 tool(3, "read", "src/net.rs", 180, None),
                 tool(4, "read", "tests/net.rs", 140, None),
                 tool(5, "edit", "src/net.rs", 260, Some(("src/net.rs", 8, 1))),
@@ -2249,6 +2252,8 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         policy_blocked: false,
                         request_preview: None,
                         plugin_page: None,
+                        live_tail: None,
+                        started_ms: 0,
                     }),
                 );
             }
@@ -3034,6 +3039,7 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
         show_caret: false,
         caret_alpha: 0.0,
         receipt: None,
+        allow_exposed: !is_live && !is_approval,
     };
 
     let base_shell = |turns: Vec<StreamTurn>, pulse: Option<PulseState>| DemoOverride {
@@ -3103,6 +3109,8 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 policy_blocked: true,
                 request_preview: None,
                 plugin_page: None,
+                live_tail: None,
+                started_ms: 0,
             });
             let blocked_bash = TurnBlock::Tool(ToolStep {
                 node_id: 12,
@@ -3116,6 +3124,8 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 policy_blocked: true,
                 request_preview: None,
                 plugin_page: None,
+                live_tail: None,
+                started_ms: 0,
             });
             let t = mk_turn(
                 1,
@@ -3742,7 +3752,7 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
                 blocks.push(TurnBlock::Thought {
                     node_id: step.node_id,
                     duration_ms: step.thought_s.map(|s| u64::from(s) * 1000),
-                    detail: step.detail,
+                    detail: crate::stream::ThoughtText::open(step.detail),
                     live: false,
                 });
             }
@@ -3771,6 +3781,7 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
                 show_caret: t.show_caret,
                 caret_alpha: t.caret_alpha,
                 receipt: t.receipt,
+                allow_exposed: !t.is_live && !t.is_approval,
             }
         })
         .collect()

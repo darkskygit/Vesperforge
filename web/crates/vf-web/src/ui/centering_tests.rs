@@ -35,17 +35,17 @@ fn text_part<'a>(cmd: &'a DrawCommand, measurer: &dyn TextMeasurer) -> Option<(&
 }
 
 /// Single line faces: pills, buttons, badges, keycaps and fixed strips.
-fn faces(frame: &SceneFrame) -> Vec<Rect> {
-    frame.all_commands().filter_map(|cmd| match cmd {
+fn faces_in(commands: &[DrawCommand]) -> Vec<Rect> {
+    commands.iter().filter_map(|cmd| match cmd {
         DrawCommand::FillRect { rect, .. } | DrawCommand::StrokeRect { rect, .. }
             if (13.5..=40.0).contains(&rect.h) => Some(*rect),
         _ => None,
     }).collect()
 }
 
-fn parts(frame: &SceneFrame, measurer: &dyn TextMeasurer, face: Rect) -> Vec<Part> {
+fn parts_in(commands: &[DrawCommand], measurer: &dyn TextMeasurer, face: Rect) -> Vec<Part> {
     let inside = |p: Part| p.left >= face.x - 0.01 && p.right <= face.right() + 0.01 && p.cy > face.y && p.cy < face.bottom();
-    frame.all_commands().filter_map(|cmd| match cmd {
+    commands.iter().filter_map(|cmd| match cmd {
         DrawCommand::Text { .. } => text_part(cmd, measurer).map(|(_, p)| p),
         DrawCommand::Icon { rect, .. } => Some(Part { left: rect.x, right: rect.right(), cy: rect.center_y() }),
         DrawCommand::Dot { cx, cy, radius, .. } | DrawCommand::Spinner { cx, cy, radius, .. } => {
@@ -62,11 +62,15 @@ fn parts(frame: &SceneFrame, measurer: &dyn TextMeasurer, face: Rect) -> Vec<Par
     }).filter(|p| inside(*p)).collect()
 }
 
-/// The smallest face that holds the part.
-pub(crate) fn face_of(frame: &SceneFrame, part: Part) -> Option<Rect> {
-    faces(frame).into_iter()
+fn face_of_in(commands: &[DrawCommand], part: Part) -> Option<Rect> {
+    faces_in(commands).into_iter()
         .filter(|f| part.left >= f.x - 0.01 && part.right <= f.right() + 0.01 && part.cy > f.y && part.cy < f.bottom())
         .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+}
+
+/// The smallest face that holds the part.
+pub(crate) fn face_of(frame: &SceneFrame, part: Part) -> Option<Rect> {
+    face_of_in(&frame.overlay, part).or_else(|| face_of_in(&frame.commands, part))
 }
 
 /// Text parts painted with `label`.
@@ -97,17 +101,22 @@ fn check_centered(frame: &SceneFrame, labels_to_check: &[&str], min_face_h: f32,
     let measurer = CachedTextMeasurer::new();
     let v_tol = if dpr >= 2.0 { 0.25 } else { 0.5 };
     for label in labels_to_check {
-        let found: Vec<_> = labels(frame, label).into_iter()
-            .map(|part| (part, face_of(frame, part)))
-            .filter(|(_, face)| if every_copy { face.is_none_or(|f| f.h >= min_face_h) } else { face.is_some_and(|f| f.h >= min_face_h) })
-            .collect();
+        let mut found = Vec::new();
+        for layer in [&frame.commands, &frame.overlay] {
+            for (_, part) in layer.iter().filter_map(|cmd| text_part(cmd, &measurer)).filter(|(text, _)| *text == *label) {
+                let face = face_of_in(layer, part);
+                if if every_copy { face.is_none_or(|f| f.h >= min_face_h) } else { face.is_some_and(|f| f.h >= min_face_h) } {
+                    found.push((layer, part, face));
+                }
+            }
+        }
         assert!(!found.is_empty(), "{case} @{dpr}x: no {label:?} on a face");
-        for (part, face) in found {
+        for (layer, part, face) in found {
             let face = face.unwrap_or_else(|| panic!("{case} @{dpr}x: {label:?} has no face"));
             let dy = part.cy - face.center_y();
             assert!(dy.abs() <= v_tol, "{case} @{dpr}x: {label:?} is {dy:+.2}px off the center of {face:?}");
             if symmetric {
-                let content = parts(frame, &measurer, face);
+                let content = parts_in(layer, &measurer, face);
                 let left = content.iter().map(|p| p.left).fold(f32::MAX, f32::min);
                 let right = content.iter().map(|p| p.right).fold(f32::MIN, f32::max);
                 let skew = (left - face.x) - (face.right() - right);

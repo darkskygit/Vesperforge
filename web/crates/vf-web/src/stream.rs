@@ -1,7 +1,9 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::{InlineRow, Rect};
@@ -92,6 +94,8 @@ pub struct StreamTurn {
     pub caret_alpha: f32,
     /// What the turn measured. It shows as one faint line under a finished turn.
     pub receipt: Option<TurnReceipt>,
+    /// Whether the final step of this turn may expand into an `Exposed` card when no prose follows.
+    pub allow_exposed: bool,
 }
 
 /// The measured figures of one turn. A missing figure is left out of the line.
@@ -362,6 +366,60 @@ impl CommandCardHead {
     }
 }
 
+/// Text payload for a reasoning step. Collapsed rows carry only `has_text` so building
+/// turns never clones the underlying reasoning string.
+#[derive(Clone, Debug)]
+pub enum ThoughtText {
+    Collapsed { has_text: bool },
+    Open { text: Arc<str>, rev: u64 },
+}
+
+impl ThoughtText {
+    pub fn collapsed(has_text: bool) -> Self {
+        Self::Collapsed { has_text }
+    }
+
+    pub fn open(text: impl Into<Arc<str>>) -> Self {
+        Self::Open { text: text.into(), rev: 0 }
+    }
+
+    pub fn open_with_rev(text: Arc<str>, rev: u64) -> Self {
+        Self::Open { text, rev }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Collapsed { has_text } => !*has_text,
+            Self::Open { text, .. } => text.is_empty(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Collapsed { .. } => "",
+            Self::Open { text, .. } => text,
+        }
+    }
+}
+
+impl PartialEq for ThoughtText {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Collapsed { has_text: a }, Self::Collapsed { has_text: b }) => a == b,
+            (Self::Open { text: a, rev: ra }, Self::Open { text: b, rev: rb }) => {
+                if Arc::ptr_eq(a, b) && ra == rb {
+                    return true;
+                }
+                if *ra != 0 && *ra == *rb && a.len() == b.len() {
+                    return true;
+                }
+                a.as_ref() == b.as_ref()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// One piece of a reply.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TurnBlock {
@@ -370,7 +428,7 @@ pub enum TurnBlock {
     Thought {
         node_id: i64,
         duration_ms: Option<u64>,
-        detail: String,
+        detail: ThoughtText,
         live: bool,
     },
     LiveStage { label: &'static str, elapsed_ms: Option<u64> },
@@ -463,6 +521,10 @@ pub struct ToolStep {
     /// Structured request preview shown above the result when expanded (`memory_write` and MCP/plugins).
     pub request_preview: Option<ApprovalPreview>,
     pub plugin_page: Option<String>,
+    /// Live streaming tail for a running `bash` step.
+    pub live_tail: Option<Arc<str>>,
+    /// Wall clock timestamp when this tool call started, in ms.
+    pub started_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -637,6 +699,20 @@ pub struct StreamFold {
     anchor: Option<(PieceKey, f32)>,
     piece_tops: Vec<(PieceKey, f32)>,
     turn_layouts: Rc<BTreeMap<i64, TurnLayoutEntry>>,
+    /// Incremental paragraph wrap cache for expanded reasoning steps (sentinel `0` for live).
+    pub(crate) thought_wraps: HashMap<i64, ThoughtWrapCache>,
+    /// Inner scroll state for expanded reasoning steps.
+    pub(crate) thought_scrolls: HashMap<i64, ThoughtScroll>,
+    /// Live output tail state machine for running/holding `bash` steps.
+    pub(crate) live_tool_tails: BTreeMap<i64, LiveToolTail>,
+    /// Effective wall clock in ms for the current frame (for `bash` 400 ms tail threshold).
+    pub(crate) wall_ms: u64,
+    /// Steps seen while their turn was live, so `Exposed` animates only on live-to-done transitions.
+    live_seen_steps: BTreeSet<i64>,
+    /// `Exposed` steps whose one-time entrance reveal has already started.
+    exposed_started: BTreeSet<i64>,
+    /// Frame generation counter for pruning orphaned `live_tool_tails` entries.
+    frame_gen: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -699,8 +775,192 @@ impl Default for StreamFold {
             anchor: None,
             piece_tops: Vec::new(),
             turn_layouts: Rc::default(),
+            thought_wraps: HashMap::new(),
+            thought_scrolls: HashMap::new(),
+            live_tool_tails: BTreeMap::new(),
+            wall_ms: 0,
+            live_seen_steps: BTreeSet::new(),
+            exposed_started: BTreeSet::new(),
+            frame_gen: 0,
         }
     }
+}
+
+/// Delay before a running `bash` step expands its live output tail.
+pub const LIVE_TOOL_OPEN_DELAY_MS: u64 = 400;
+/// Minimum time a live `bash` output tail stays open once shown.
+pub const LIVE_TOOL_MIN_HOLD_MS: u64 = 600;
+/// Time an inner thought scrollbar stays visible after the last wheel scroll.
+const THOUGHT_SCROLLBAR_HOLD_MS: u64 = 600;
+/// Fade out duration for the inner thought scrollbar.
+const THOUGHT_SCROLLBAR_FADE_MS: u64 = 200;
+
+pub(crate) fn sample_hash(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    if bytes.len() <= 192 {
+        bytes.hash(&mut h);
+    } else {
+        bytes[..64].hash(&mut h);
+        let mid = bytes.len() / 2;
+        bytes[mid - 32..mid + 32].hash(&mut h);
+        bytes[bytes.len() - 64..].hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Append-only incremental paragraph wrap cache storing byte ranges into the source text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ThoughtWrapCache {
+    width_bits: u32,
+    font_size_bits: u32,
+    measurer_rev: u64,
+    committed_bytes: usize,
+    committed_lines: usize,
+    total_bytes: usize,
+    committed_hash: u64,
+    tail_hash: u64,
+    pub(crate) lines: Vec<Range<usize>>,
+    pub(crate) breaks: Vec<SpanBreak>,
+    pub(crate) widths: Vec<f32>,
+}
+
+/// Supplies a pre-measured line width to `SceneBuilder::selectable_text` without re-invoking
+/// the host text measurer on steady or scrolling frames.
+pub(crate) struct FixedWidthMeasurer(pub(crate) f32);
+
+impl TextMeasurer for FixedWidthMeasurer {
+    fn measure_width(&self, _text: &str, _size_px: f32, _mono: bool, _weight: FontWeight) -> f32 {
+        self.0
+    }
+}
+
+impl ThoughtWrapCache {
+    pub(crate) fn update(
+        &mut self,
+        text: &str,
+        max_w: f32,
+        tm: vf_gpui::text::TypeMetrics,
+        measurer: &dyn TextMeasurer,
+    ) {
+        let w_bits = max_w.to_bits();
+        let fs_bits = tm.size.to_bits();
+        let m_rev = measurer.measurement_revision();
+        let same_metrics = self.width_bits == w_bits
+            && self.font_size_bits == fs_bits
+            && self.measurer_rev == m_rev;
+        let bytes = text.as_bytes();
+        let prefix_matches = same_metrics
+            && self.committed_bytes <= bytes.len()
+            && text.is_char_boundary(self.committed_bytes)
+            && sample_hash(&bytes[..self.committed_bytes]) == self.committed_hash;
+
+        if prefix_matches
+            && self.total_bytes == bytes.len()
+            && hash_bytes(&bytes[self.committed_bytes..]) == self.tail_hash
+        {
+            return;
+        }
+
+        let base_offset = if prefix_matches && bytes.len() >= self.total_bytes {
+            self.lines.truncate(self.committed_lines);
+            self.breaks.truncate(self.committed_lines);
+            self.widths.truncate(self.committed_lines);
+            self.committed_bytes
+        } else {
+            self.lines.clear();
+            self.breaks.clear();
+            self.widths.clear();
+            self.width_bits = w_bits;
+            self.font_size_bits = fs_bits;
+            self.measurer_rev = m_rev;
+            self.committed_bytes = 0;
+            self.committed_lines = 0;
+            0
+        };
+
+        let tail = &text[base_offset..];
+        let tail_ptr = tail.as_ptr() as usize;
+        for (line_str, after_str) in
+            wrap_text_lines_with_breaks(measurer, tail, max_w, tm.size, false, FontWeight::Regular)
+        {
+            let rel_start = line_str.as_ptr() as usize - tail_ptr;
+            let abs_start = base_offset + rel_start;
+            let abs_end = abs_start + line_str.len();
+            self.lines.push(abs_start..abs_end);
+            self.breaks.push(SpanBreak::from_whitespace(after_str));
+            let line_w = if line_str.is_empty() {
+                0.0
+            } else {
+                measurer.measure_width(line_str, tm.size, false, FontWeight::Regular)
+            };
+            self.widths.push(line_w);
+        }
+
+        if let Some(rel_nl) = tail.rfind('\n') {
+            let new_committed = base_offset + rel_nl + 1;
+            let new_lines = self.lines.iter().take_while(|r| r.start < new_committed).count();
+            self.committed_bytes = new_committed;
+            self.committed_lines = new_lines;
+        }
+        self.total_bytes = bytes.len();
+        self.committed_hash = sample_hash(&bytes[..self.committed_bytes]);
+        self.tail_hash = hash_bytes(&bytes[self.committed_bytes..]);
+    }
+}
+
+/// Inner scroll state of an expanded reasoning viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ThoughtScroll {
+    pub offset_px: f32,
+    pub stick_bottom: bool,
+    pub max_scroll: f32,
+    pub last_scroll_ms: Option<u64>,
+}
+
+impl ThoughtScroll {
+    fn at_bottom(max_scroll: f32) -> Self {
+        Self {
+            offset_px: max_scroll,
+            stick_bottom: true,
+            max_scroll,
+            last_scroll_ms: None,
+        }
+    }
+
+    fn scrollbar_alpha(&self, now_ms: u64, reduced_motion: bool) -> f32 {
+        let Some(at) = self.last_scroll_ms else {
+            return 0.0;
+        };
+        let elapsed = now_ms.saturating_sub(at);
+        if elapsed < THOUGHT_SCROLLBAR_HOLD_MS {
+            1.0
+        } else if reduced_motion {
+            0.0
+        } else {
+            let fade = elapsed - THOUGHT_SCROLLBAR_HOLD_MS;
+            (1.0 - fade as f32 / THOUGHT_SCROLLBAR_FADE_MS as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// State machine for a foreground `bash` step's live output tail.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveToolTail {
+    pub first_seen_now_ms: u64,
+    pub opened_at_ms: Option<u64>,
+    pub hold_until_ms: Option<u64>,
+    pub text: Arc<str>,
+    pub open: bool,
+    pub pending_open: bool,
+    pub next_deadline_ms: Option<u64>,
+    pub last_seen_gen: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -745,6 +1005,8 @@ pub enum FoldKey {
     Step(i64),
     Plan(i64),
     Ask(i64),
+    LiveTail(i64),
+    Exposed(i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -848,7 +1110,7 @@ pub fn layout_turn(turn: &StreamTurn) -> Vec<TurnPiece> {
     let has_error = blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. })));
     // A turn waiting for approval has not ended, even when no run streams.
     let active = turn.is_live || turn.is_approval;
-    let exposed = (!active && !has_error)
+    let exposed = (turn.allow_exposed && !active && !has_error)
         .then(|| blocks.iter().rposition(|b| !is_pinned(b)))
         .flatten()
         .filter(|&i| is_step(&blocks[i]));
@@ -1089,7 +1351,14 @@ pub fn render_work_stream(
             && !(fold.newest_turn == Some(turn.node_id) && fold.receipt_in.is_some())
             && !fold.anims.keys().any(|anim| match *anim {
                 FoldKey::Work(id, _) => id == turn.node_id,
-                FoldKey::Step(id) => turn.blocks.iter().any(|b| step_id(b) == Some(id)),
+                FoldKey::Step(id) | FoldKey::LiveTail(id) | FoldKey::Exposed(id) => {
+                    turn.blocks.iter().any(|b| step_id(b) == Some(id))
+                }
+                _ => false,
+            })
+            && !turn.blocks.iter().any(|b| match b {
+                TurnBlock::Thought { node_id, .. } => fold.steps.contains(node_id),
+                TurnBlock::Tool(step) => fold.live_tool_tails.contains_key(&step.node_id),
                 _ => false,
             })
             && !turn.cards().any(|card| !matches!(card, StreamCard::Diff { .. } | StreamCard::ErrorRecovery { .. } | StreamCard::Command { job: None, running: false, .. })))
@@ -1163,6 +1432,13 @@ pub fn render_work_stream(
         };
         y = prompt_bottom;
 
+        if turn.is_live {
+            for b in &turn.blocks {
+                if let Some(id) = step_id(b) {
+                    fold.live_seen_steps.insert(id);
+                }
+            }
+        }
         // 2. Reply pieces in the order the run produced them. Steps fold into work rows.
         let mut first_card_top: Option<f32> = None;
         let last_prose = turn.blocks.iter().rposition(|b| matches!(b, TurnBlock::Prose(_)));
@@ -1259,19 +1535,38 @@ pub fn render_work_stream(
                         if settle {
                             fold.settle(fkey);
                         }
-                    } else if let Some(t) = seg.tail
-                        && let TurnBlock::Prose(text) = &turn.blocks[t]
-                    {
-                        y += gap(PieceKind::Prose);
-                        scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                        y = render_reply(scene, pal, measurer, (turn.node_id, t), text, axis_x, y, prose_w, None);
+                    } else {
+                        if let Some(TurnBlock::Tool(step)) = seg.items.iter().rev().find_map(|&bi| {
+                            matches!(&turn.blocks[bi], TurnBlock::Tool(_)).then_some(&turn.blocks[bi])
+                        }) {
+                            y = render_live_tool_tail(scene, pal, measurer, turn, step, axis_x, y, axis_w, fold, now_ms, stage);
+                        }
+                        if let Some(t) = seg.tail
+                            && let TurnBlock::Prose(text) = &turn.blocks[t]
+                        {
+                            y += gap(PieceKind::Prose);
+                            scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
+                            y = render_reply(scene, pal, measurer, (turn.node_id, t), text, axis_x, y, prose_w, None);
+                        }
                     }
                 }
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
                     Some(card) => {
                         scene.set_selectable_owner(turn.node_id, (bi + 1) as u32);
                         y += gap(PieceKind::Card);
-                        y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow, keys);
+                        let id = step_id(&turn.blocks[bi]).unwrap_or(0);
+                        if id != 0 && fold.live_seen_steps.contains(&id) && fold.exposed_started.insert(id) {
+                            fold.start_fold(FoldKey::Exposed(id), true, now_ms);
+                        }
+                        let shown = if id != 0 { fold.revealed(FoldKey::Exposed(id), true, now_ms) } else { 1.0 };
+                        let top = y;
+                        let (bottom, settle) = reveal_body(scene, stage, top, shown, true, |scene| {
+                            render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, top, axis_w, fold, now_ms, narrow, keys)
+                        });
+                        y = bottom;
+                        if settle && id != 0 {
+                            fold.settle(FoldKey::Exposed(id));
+                        }
                     }
                     None => {
                         y += gap(PieceKind::Row);
@@ -2002,10 +2297,309 @@ impl StreamFold {
     /// Opens or closes a step row and starts its reveal.
     pub fn toggle_step(&mut self, node_id: i64, now_ms: u64) {
         let opening = self.steps.insert(node_id);
-        if !opening {
+        if opening {
+            // Every expand starts fresh at the bottom of a reasoning viewport.
+            self.thought_scrolls.remove(&node_id);
+            self.live_tool_tails.remove(&node_id);
+            self.anims.remove(&FoldKey::LiveTail(node_id));
+        } else {
             self.steps.remove(&node_id);
         }
         self.start_fold(FoldKey::Step(node_id), opening, now_ms);
+    }
+
+    /// Collects step node ids whose body is currently open or animating closed.
+    pub(crate) fn collect_open_steps(&self, out: &mut BTreeSet<i64>) {
+        out.clear();
+        out.extend(self.steps.iter().copied());
+        for key in self.anims.keys() {
+            if let FoldKey::Step(id) = *key {
+                out.insert(id);
+            }
+        }
+    }
+
+    /// Migrates streaming reasoning state from sentinel `0` to the committed reasoning `node_id`.
+    pub(crate) fn migrate_streaming_thought(&mut self, committed_node_id: i64) {
+        if committed_node_id == 0 {
+            return;
+        }
+        if self.steps.remove(&0) {
+            self.steps.insert(committed_node_id);
+        }
+        if let Some(cache) = self.thought_wraps.remove(&0) {
+            self.thought_wraps.insert(committed_node_id, cache);
+        }
+        if let Some(scroll) = self.thought_scrolls.remove(&0) {
+            self.thought_scrolls.insert(committed_node_id, scroll);
+        }
+        if let Some(anim) = self.anims.remove(&FoldKey::Step(0)) {
+            self.anims.insert(FoldKey::Step(committed_node_id), anim);
+        }
+    }
+
+    /// Scrolls an expanded reasoning viewport by `dy` pixels and updates stick-to-bottom tracking.
+    pub(crate) fn scroll_thought(&mut self, node_id: i64, dy: f32, now_ms: u64) -> bool {
+        let Some(scroll) = self.thought_scrolls.get_mut(&node_id) else {
+            return false;
+        };
+        let line_h = TypeRole::Ui.metrics().line_height;
+        let before = scroll.offset_px;
+        scroll.offset_px = (scroll.offset_px + dy).clamp(0.0, scroll.max_scroll);
+        let dist = (scroll.max_scroll - scroll.offset_px).max(0.0);
+        if dy < 0.0 && dist >= line_h {
+            scroll.stick_bottom = false;
+        } else if dy > 0.0 && dist < line_h {
+            scroll.stick_bottom = true;
+        }
+        scroll.last_scroll_ms = Some(now_ms);
+        (scroll.offset_px - before).abs() > 0.001
+    }
+
+    /// Returns `(offset_px, max_scroll)` for an expanded reasoning viewport that overflows.
+    pub(crate) fn thought_scroll_bounds(&self, node_id: i64) -> Option<(f32, f32)> {
+        let s = self.thought_scrolls.get(&node_id)?;
+        (s.max_scroll > 0.5).then_some((s.offset_px, s.max_scroll))
+    }
+
+    /// Starts a Workbench frame so unvisited `live_tool_tails` can be pruned in `end_frame`.
+    pub(crate) fn begin_frame(&mut self) {
+        if !self.live_tool_tails.is_empty() {
+            self.frame_gen = self.frame_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Drops `live_tool_tails` entries that were not rendered during the current frame.
+    /// Returns `true` if any orphaned entry was removed.
+    pub(crate) fn end_frame(&mut self) -> bool {
+        if self.live_tool_tails.is_empty() {
+            self.frame_gen = 0;
+            return false;
+        }
+        let fgen = self.frame_gen;
+        let mut removed = Vec::new();
+        self.live_tool_tails.retain(|&id, tail| {
+            let keep = tail.last_seen_gen == fgen;
+            if !keep {
+                removed.push(id);
+            }
+            keep
+        });
+        for id in &removed {
+            self.anims.remove(&FoldKey::LiveTail(*id));
+        }
+        if self.live_tool_tails.is_empty() {
+            self.frame_gen = 0;
+        }
+        !removed.is_empty()
+    }
+
+    /// Clears transient stream fold caches when switching sessions or branches.
+    pub(crate) fn clear_for_navigation(&mut self, session_changed: bool) {
+        self.commands.clear();
+        self.expanded_previews.clear();
+        self.split_menu_for = None;
+        self.live_tool_tails.clear();
+        self.thought_wraps.clear();
+        self.thought_scrolls.clear();
+        self.live_seen_steps.clear();
+        self.exposed_started.clear();
+        self.frame_gen = 0;
+        self.anims.retain(|k, _| !matches!(k, FoldKey::LiveTail(_) | FoldKey::Exposed(_)));
+        if session_changed {
+            self.steps.clear();
+            self.work.clear();
+            self.turn_layouts = Rc::default();
+            self.anims.clear();
+        }
+    }
+
+    /// Returns whether any expanded reasoning scrollbar is currently in its 200 ms fade-out window.
+    pub(crate) fn is_scrollbar_fading(&self, now_ms: u64) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
+        self.thought_scrolls.values().any(|scroll| {
+            scroll.last_scroll_ms.is_some_and(|started| {
+                let elapsed = now_ms.saturating_sub(started);
+                elapsed >= THOUGHT_SCROLLBAR_HOLD_MS
+                    && elapsed < THOUGHT_SCROLLBAR_HOLD_MS + THOUGHT_SCROLLBAR_FADE_MS
+            })
+        })
+    }
+
+    /// Computes reliable elapsed ms for a running `bash` step and schedules its whole-second wake.
+    fn bash_running_elapsed_ms(&mut self, step: &ToolStep, now_ms: u64) -> Option<u64> {
+        if step.tool != "bash" || step.status != ToolStatus::Running {
+            return None;
+        }
+        let fgen = self.frame_gen;
+        let entry = self.live_tool_tails.entry(step.node_id).or_insert_with(|| LiveToolTail {
+            first_seen_now_ms: now_ms,
+            opened_at_ms: None,
+            hold_until_ms: None,
+            text: Arc::from(""),
+            open: false,
+            pending_open: false,
+            next_deadline_ms: None,
+            last_seen_gen: fgen,
+        });
+        entry.last_seen_gen = fgen;
+        let wall_elapsed = if step.started_ms > 0 && self.wall_ms >= step.started_ms {
+            self.wall_ms - step.started_ms
+        } else {
+            0
+        };
+        let elapsed = wall_elapsed.max(now_ms.saturating_sub(entry.first_seen_now_ms));
+        let next_sec_due = now_ms.saturating_add(1000 - (elapsed % 1000));
+        entry.next_deadline_ms = Some(next_sec_due);
+        (elapsed >= 1000).then_some(elapsed)
+    }
+
+    /// Next timer delay in ms for live `bash` tail deadlines and thought scrollbar fade-outs.
+    pub(crate) fn next_timer_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        let mut at = |d: u64| {
+            next = Some(next.map_or(d, |cur| cur.min(d)));
+        };
+        for tail in self.live_tool_tails.values() {
+            if let Some(due) = tail.next_deadline_ms {
+                at(due.saturating_sub(now_ms).max(1));
+            }
+        }
+        for scroll in self.thought_scrolls.values() {
+            if let Some(started) = scroll.last_scroll_ms {
+                let elapsed = now_ms.saturating_sub(started);
+                if elapsed < THOUGHT_SCROLLBAR_HOLD_MS {
+                    at((THOUGHT_SCROLLBAR_HOLD_MS - elapsed).max(1));
+                } else if !self.reduced_motion && elapsed < THOUGHT_SCROLLBAR_HOLD_MS + THOUGHT_SCROLLBAR_FADE_MS {
+                    at(16);
+                }
+            }
+        }
+        next
+    }
+
+    fn update_live_tool_tail(
+        &mut self,
+        step: &ToolStep,
+        now_ms: u64,
+    ) -> Option<(Arc<str>, f32, bool)> {
+        if self.steps.contains(&step.node_id) {
+            if step.status != ToolStatus::Running {
+                self.live_tool_tails.remove(&step.node_id);
+            }
+            self.anims.remove(&FoldKey::LiveTail(step.node_id));
+            return None;
+        }
+        if step.tool != "bash" {
+            return None;
+        }
+        let fgen = self.frame_gen;
+        if step.status == ToolStatus::Running {
+            let first_seen = self
+                .live_tool_tails
+                .get(&step.node_id)
+                .map_or(now_ms, |e| e.first_seen_now_ms);
+            let wall_elapsed = if step.started_ms > 0 && self.wall_ms >= step.started_ms {
+                self.wall_ms - step.started_ms
+            } else {
+                0
+            };
+            let elapsed = wall_elapsed.max(now_ms.saturating_sub(first_seen));
+            let next_sec_due = now_ms.saturating_add(1000 - (elapsed % 1000));
+            if let Some(tail) = step.live_tail.as_ref().filter(|t| !t.trim().is_empty()) {
+                if elapsed >= LIVE_TOOL_OPEN_DELAY_MS {
+                    let prev_pending = self
+                        .live_tool_tails
+                        .get(&step.node_id)
+                        .is_some_and(|e| e.pending_open);
+                    let first_open = self
+                        .live_tool_tails
+                        .get(&step.node_id)
+                        .is_none_or(|e| e.opened_at_ms.is_none());
+                    if first_open {
+                        self.live_tool_tails.insert(
+                            step.node_id,
+                            LiveToolTail {
+                                first_seen_now_ms: first_seen,
+                                opened_at_ms: Some(now_ms),
+                                hold_until_ms: Some(now_ms.saturating_add(LIVE_TOOL_MIN_HOLD_MS)),
+                                text: tail.clone(),
+                                open: true,
+                                pending_open: false,
+                                next_deadline_ms: Some(next_sec_due),
+                                last_seen_gen: fgen,
+                            },
+                        );
+                        // Animate open when crossing the 400 ms threshold live. A restored run
+                        // already well past the threshold opens immediately without re-animating.
+                        if prev_pending || elapsed < LIVE_TOOL_OPEN_DELAY_MS + FOLD_OPEN_MS {
+                            self.start_fold(FoldKey::LiveTail(step.node_id), true, now_ms);
+                        }
+                    } else if let Some(entry) = self.live_tool_tails.get_mut(&step.node_id) {
+                        entry.text = tail.clone();
+                        entry.open = true;
+                        entry.pending_open = false;
+                        entry.next_deadline_ms = Some(next_sec_due);
+                        entry.last_seen_gen = fgen;
+                    }
+                } else {
+                    let open_due = now_ms.saturating_add(LIVE_TOOL_OPEN_DELAY_MS - elapsed);
+                    let due = open_due.min(next_sec_due);
+                    let entry = self.live_tool_tails.entry(step.node_id).or_insert_with(|| {
+                        LiveToolTail {
+                            first_seen_now_ms: first_seen,
+                            opened_at_ms: None,
+                            hold_until_ms: None,
+                            text: tail.clone(),
+                            open: false,
+                            pending_open: true,
+                            next_deadline_ms: Some(due),
+                            last_seen_gen: fgen,
+                        }
+                    });
+                    entry.last_seen_gen = fgen;
+                    if entry.opened_at_ms.is_none() {
+                        entry.text = tail.clone();
+                        entry.pending_open = true;
+                        entry.next_deadline_ms = Some(due);
+                        return None;
+                    }
+                }
+            }
+        } else if let Some(entry) = self.live_tool_tails.get_mut(&step.node_id) {
+            entry.last_seen_gen = fgen;
+            if entry.opened_at_ms.is_none() {
+                self.live_tool_tails.remove(&step.node_id);
+                return None;
+            }
+            let hold_until = entry.hold_until_ms.unwrap_or(0);
+            if now_ms < hold_until {
+                entry.open = true;
+                entry.next_deadline_ms = Some(hold_until);
+            } else if entry.open {
+                entry.open = false;
+                entry.next_deadline_ms = None;
+                self.start_fold(FoldKey::LiveTail(step.node_id), false, now_ms);
+            } else {
+                entry.next_deadline_ms = None;
+            }
+        }
+
+        let (text, open) = match self.live_tool_tails.get(&step.node_id) {
+            Some(entry) if entry.opened_at_ms.is_some() => (entry.text.clone(), entry.open),
+            _ => return None,
+        };
+        let shown = self.revealed(FoldKey::LiveTail(step.node_id), open, now_ms);
+        if shown > 0.0 {
+            Some((text, shown, open))
+        } else {
+            if !open {
+                self.live_tool_tails.remove(&step.node_id);
+            }
+            None
+        }
     }
 
     /// Opens or closes a Plan row and starts its reveal.
@@ -2064,6 +2658,8 @@ impl StreamFold {
             || self.approval_collapse.is_animating(now_ms)
             || self.pause_collapse.is_animating(now_ms)
             || self.commands.values().any(|tail| tail.animating(now_ms))
+            || self.live_tool_tails.values().any(|tail| tail.next_deadline_ms.is_some())
+            || self.thought_scrolls.values().any(|scroll| scroll.last_scroll_ms.is_some())
     }
 
     /// Whether a fold, a copy check or a relay fade still needs frames.
@@ -2099,6 +2695,31 @@ impl StreamFold {
             .is_some_and(|(_, at)| now_ms >= at.saturating_add(COPIED_MS))
         {
             self.copied = None;
+        }
+        let bar_end = if self.reduced_motion {
+            THOUGHT_SCROLLBAR_HOLD_MS
+        } else {
+            THOUGHT_SCROLLBAR_HOLD_MS + THOUGHT_SCROLLBAR_FADE_MS
+        };
+        for scroll in self.thought_scrolls.values_mut() {
+            if scroll.last_scroll_ms.is_some_and(|at| now_ms >= at.saturating_add(bar_end)) {
+                scroll.last_scroll_ms = None;
+            }
+        }
+        let fgen = self.frame_gen;
+        let mut expired = Vec::new();
+        self.live_tool_tails.retain(|&id, tail| {
+            let orphan_expired = tail.last_seen_gen != fgen
+                && tail.next_deadline_ms.is_some_and(|due| now_ms >= due);
+            if orphan_expired {
+                expired.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in expired {
+            self.anims.remove(&FoldKey::LiveTail(id));
         }
     }
 
@@ -2242,23 +2863,119 @@ fn render_step(
             y = render_thought_row(scene, pal, measurer, *node_id, *duration_ms, *live, expandable, x, y, w, opened, row_h);
             let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
             if shown > 0.0 {
+                let text = detail.as_str();
+                let tm = TypeRole::Ui.metrics();
+                let line_h = tm.line_height;
+                let max_lines = ((stage.h * 0.40) / line_h).floor().clamp(4.0, 12.0) as usize;
+                let text_w = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W).max(120.0);
+                let (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha) = if !text.is_empty() {
+                    let cache = fold.thought_wraps.entry(*node_id).or_default();
+                    cache.update(text, text_w, tm, measurer);
+                    let total_lines = cache.lines.len();
+                    let visible_lines = total_lines.min(max_lines);
+                    let view_h = visible_lines as f32 * line_h;
+                    let total_h = total_lines as f32 * line_h;
+                    let max_scroll = (total_h - view_h).max(0.0);
+                    let scroll = fold
+                        .thought_scrolls
+                        .entry(*node_id)
+                        .or_insert_with(|| ThoughtScroll::at_bottom(max_scroll));
+                    scroll.max_scroll = max_scroll;
+                    if fold.coarse_pointer || scroll.stick_bottom {
+                        scroll.offset_px = max_scroll;
+                    } else {
+                        scroll.offset_px = scroll.offset_px.clamp(0.0, max_scroll);
+                    }
+                    let offset_px = scroll.offset_px;
+                    let scrollbar_alpha = if fold.coarse_pointer || max_scroll <= 0.5 {
+                        0.0
+                    } else {
+                        scroll.scrollbar_alpha(now_ms, fold.reduced_motion)
+                    };
+                    (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha)
+                } else {
+                    (0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                let cache = fold.thought_wraps.get(node_id);
+                let coarse = fold.coarse_pointer;
                 let top = y;
                 y = reveal_body(scene, stage, top, shown, opened, |scene| {
                     let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
-                    if !detail.is_empty() {
+                    if let Some(cache) = cache
+                        && !text.is_empty()
+                        && total_lines > 0
+                    {
                         scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                         detail_key(scene, y, *node_id);
-                        let width = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W);
-                        let tm = TypeRole::Ui.metrics();
-                        let hidden = wrap_text_lines_with_breaks(measurer, detail, width.max(120.0), tm.size, false, FontWeight::Regular).count().saturating_sub(40);
-                        y = render_step_detail(scene, pal, measurer, detail, x + STEP_CHEVRON_SLOT, y, width);
-                        if hidden > 0 {
-                            let meta_tm = TypeRole::Meta.metrics();
-                            let h = key_size.max(20.0);
-                            scene.text(x + STEP_CHEVRON_SLOT, y + (h - meta_tm.line_height) * 0.5, format!("{hidden} more lines"), pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-                            hit(scene, Rect::new(x + STEP_CHEVRON_SLOT, y, width, h), "turn:details", format!("{}:{node_id}", turn.node_id));
-                            y += h;
+                        let view_rect = Rect::new(x + STEP_CHEVRON_SLOT, y, text_w, view_h);
+                        scene.push_clip(view_rect);
+                        let first = (offset_px / line_h).floor().max(0.0) as usize;
+                        let last = ((offset_px + view_h) / line_h)
+                            .ceil()
+                            .max(0.0)
+                            .min(total_lines as f32) as usize;
+                        let start = scene.selectable_len();
+                        for i in first..last {
+                            let line_str = text.get(cache.lines[i].clone()).unwrap_or("");
+                            let ly = view_rect.y + i as f32 * line_h - offset_px;
+                            let line_start = scene.selectable_len();
+                            let line_w = cache.widths.get(i).copied().unwrap_or(0.0);
+                            let fixed = FixedWidthMeasurer(line_w);
+                            scene.selectable_text(
+                                Rect::new(view_rect.x, ly, 0.0, line_h),
+                                line_str,
+                                pal.fg2,
+                                &fixed,
+                                tm,
+                                FontWeight::Regular,
+                                false,
+                                None,
+                            );
+                            if let Some(br) = cache.breaks.get(i) {
+                                scene.selectable_break(line_start, br.clone());
+                            }
                         }
+                        scene.selectable_break(start, SpanBreak::Block);
+                        let fade_h = 16.0_f32.min(view_h);
+                        if offset_px > 0.5 && fade_h > 0.0 {
+                            scene.gradient_fill(
+                                Rect::new(view_rect.x, view_rect.y, view_rect.w, fade_h),
+                                pal.bg1,
+                                pal.bg1.faded(0.0),
+                            );
+                        }
+                        if !coarse && offset_px + view_h < total_h - 0.5 && fade_h > 0.0 {
+                            scene.gradient_fill(
+                                Rect::new(view_rect.x, view_rect.bottom() - fade_h, view_rect.w, fade_h),
+                                pal.bg1.faded(0.0),
+                                pal.bg1,
+                            );
+                        }
+                        if scrollbar_alpha > 0.01 && max_scroll > 0.5 {
+                            crate::ui::surface::vertical_scrollbar(
+                                scene,
+                                view_rect,
+                                offset_px,
+                                max_scroll,
+                                total_h,
+                                pal.line2.faded(scrollbar_alpha),
+                            );
+                        }
+                        scene.pop_clip();
+                        if coarse {
+                            hit(scene, view_rect, "turn:details", format!("{}:{node_id}", turn.node_id));
+                        } else if max_scroll > 0.5 {
+                            let hit_id = format!("thought:scroll:{node_id}");
+                            scene.set_hit_hover(&hit_id, vf_gpui::scene::HitHoverStyle::None);
+                            scene.push_hit(HitRegion {
+                                id: hit_id,
+                                rect: view_rect,
+                                cursor: CursorKind::Text,
+                                action: "thought:scroll".to_owned(),
+                                payload: node_id.to_string(),
+                            });
+                        }
+                        y = view_rect.bottom() + 6.0;
                     }
                     y
                 })
@@ -2273,17 +2990,21 @@ fn render_step(
                 0.0
             };
             let expandable = step.changed.is_none()
-                && (step.request_preview.is_some() || !step.output.is_empty() || !narration.is_empty());
+                && (step.request_preview.is_some()
+                    || !step.output.is_empty()
+                    || step.live_tail.as_ref().is_some_and(|t| !t.trim().is_empty())
+                    || !narration.is_empty());
+            let running_elapsed = fold.bash_running_elapsed_ms(step, now_ms);
             if collapse_t > 0.001 {
                 let h = row_h + (122.0 - row_h) * collapse_t;
-                let _ = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms, row_h);
+                let _ = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms, row_h, running_elapsed);
                 let overlay_r = Rect::new(x, y, w, h);
                 scene.with_hits_inert(|scene| {
                     scene.fill_rect(overlay_r, pal.amber_bg.faded(collapse_t), R_CARD);
                 });
                 y += h;
             } else {
-                y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms, row_h);
+                y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms, row_h, running_elapsed);
                 let shown = if step.changed.is_none() {
                     fold.revealed(FoldKey::Step(step.node_id), opened, now_ms)
                 } else {
@@ -2294,7 +3015,12 @@ fn render_step(
                     let narrow = scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT;
                     y = reveal_body(scene, stage, top, shown, opened, |scene| {
                         let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
-                        let has_body = step.request_preview.is_some() || !step.output.is_empty();
+                        let body_text = if !step.output.is_empty() {
+                            step.output.as_str()
+                        } else {
+                            step.live_tail.as_deref().unwrap_or("")
+                        };
+                        let has_body = step.request_preview.is_some() || !body_text.is_empty();
                         if has_body {
                             scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                             detail_key(scene, y, step.node_id);
@@ -2306,14 +3032,16 @@ fn render_step(
                             let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
                             y = render_preview_box(scene, pal, measurer, &layout, pal.well, x + STEP_CHEVRON_SLOT, y + 2.0, box_w, &expand_key, narrow) + 6.0;
                         }
-                        if !step.output.is_empty() {
+                        if !body_text.is_empty() {
                             let detail = format!("{}:{}", turn.node_id, step.node_id);
-                            y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash",
-                                x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size, Some(&detail), key_size.max(20.0));
+                            y = render_tool_output(scene, pal, measurer, body_text, step.tool == "bash",
+                                x + STEP_CHEVRON_SLOT, y, w - STEP_CHEVRON_SLOT - key_size, Some(&detail), key_size.max(20.0), 14);
                         }
                         y
                     })
                     .0;
+                } else if step.changed.is_none() {
+                    y = render_live_tool_tail(scene, pal, measurer, turn, step, x, y, w, fold, now_ms, stage);
                 }
             }
         }
@@ -2693,11 +3421,13 @@ fn render_tool_row(
     expandable: bool,
     now_ms: u64,
     row_h: f32,
+    running_elapsed_ms: Option<u64>,
 ) -> f32 {
     let mut line = StepRow::new(axis_x, y, axis_w, row_h);
     let row = line.row;
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
     line.chevron(scene, pal, expandable.then_some(expanded));
     let icon_col = if step.status == ToolStatus::Failed { pal.red } else { pal.fg2 };
     line.icon(scene, tool_icon(&step.tool), STEP_ICON, icon_col);
@@ -2714,7 +3444,7 @@ fn render_tool_row(
         } else {
             format_duration_ms(ms)
         };
-        line.right_text(scene, measurer, &elapsed, pal.fg3, TypeRole::mono_meta());
+        line.right_text(scene, measurer, &elapsed, pal.fg3, meta_tm);
     }
     let status_mark = |line: &mut StepRow, scene: &mut SceneBuilder, id: IconId| {
         let r = line.take_right(STATUS_MARK).centered(STATUS_MARK, STATUS_MARK);
@@ -2735,6 +3465,10 @@ fn render_tool_row(
             let slot = line.take_right(STATUS_MARK);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             scene.spinner(slot.x + slot.w * 0.5, line.cy, 4.5, pal.activity, phase);
+            if let Some(ms) = running_elapsed_ms {
+                let elapsed = crate::proc_popover::elapsed_text(ms);
+                line.right_text(scene, measurer, &elapsed, pal.fg3, meta_tm);
+            }
         }
         ToolStatus::Failed => {
             let r = line.take_right(FAIL_MARK).centered(FAIL_MARK, FAIL_MARK);
@@ -2787,11 +3521,11 @@ fn render_tool_output(
     w: f32,
     detail: Option<&str>,
     note_h: f32,
+    max_lines: usize,
 ) -> f32 {
-    const MAX_LINES: usize = 14;
     let mono_tm = TypeRole::Mono.metrics();
     let lines: Vec<&str> = output.lines().collect();
-    let hidden = lines.len().saturating_sub(MAX_LINES);
+    let hidden = lines.len().saturating_sub(max_lines);
     let shown: &[&str] = if tail { &lines[hidden..] } else { &lines[..lines.len() - hidden] };
     let note = (hidden > 0).then(|| if tail { format!("{hidden} earlier lines") } else { format!("{hidden} more lines") });
     let note_h = if note.is_some() { note_h } else { 0.0 };
@@ -2826,17 +3560,45 @@ fn render_tool_output(
     card.bottom() + 6.0
 }
 
-fn render_step_detail(
+#[allow(clippy::too_many_arguments)]
+fn render_live_tool_tail(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
-    detail: &str,
+    turn: &StreamTurn,
+    step: &ToolStep,
     x: f32,
-    mut y: f32,
+    y: f32,
     w: f32,
+    fold: &mut StreamFold,
+    now_ms: u64,
+    stage: Rect,
 ) -> f32 {
-    y = render_selectable_lines(scene, pal, measurer, detail, x, y, w.max(120.0), 40);
-    y + 6.0
+    let Some((tail_text, shown, open)) = fold.update_live_tool_tail(step, now_ms) else {
+        return y;
+    };
+    let key_size = if fold.coarse_pointer { 44.0 } else { 20.0 };
+    let detail = format!("{}:{}", turn.node_id, step.node_id);
+    let top = y;
+    let (bottom, settle) = reveal_body(scene, stage, top, shown, open, |scene| {
+        render_tool_output(
+            scene,
+            pal,
+            measurer,
+            &tail_text,
+            true,
+            x + STEP_CHEVRON_SLOT,
+            top,
+            w - STEP_CHEVRON_SLOT - key_size,
+            Some(&detail),
+            key_size.max(20.0),
+            5,
+        )
+    });
+    if settle {
+        fold.settle(FoldKey::LiveTail(step.node_id));
+    }
+    bottom
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3730,7 +4492,7 @@ mod tests {
             .map(|(i, b)| {
                 let id = i as i64 + 10;
                 match b {
-                    B::T | B::Live => TurnBlock::Thought { node_id: id, duration_ms: Some(100), detail: "why".to_owned(), live: matches!(b, B::Live) },
+                    B::T | B::Live => TurnBlock::Thought { node_id: id, duration_ms: Some(100), detail: ThoughtText::open("why"), live: matches!(b, B::Live) },
                     B::Text(text) => TurnBlock::Prose((*text).to_owned()),
                     B::Tool(tool, status, edits) => TurnBlock::Tool(ToolStep {
                         node_id: id,
@@ -3744,6 +4506,8 @@ mod tests {
                         policy_blocked: false,
                         request_preview: None,
                         plugin_page: None,
+                        live_tail: None,
+                        started_ms: 0,
                     }),
                     B::Approval => TurnBlock::Card(StreamCard::Approval {
                         reason: None,
@@ -3776,6 +4540,7 @@ mod tests {
             show_caret: false,
             caret_alpha: 0.0,
             receipt: None,
+            allow_exposed: !is_live,
         }
     }
 
@@ -4538,6 +5303,8 @@ mod tests {
             policy_blocked: false,
             request_preview: None,
             plugin_page: None,
+            live_tail: None,
+            started_ms: 0,
         }
     }
 
@@ -4565,12 +5332,12 @@ mod tests {
                 ("read", "src/main.rs", STEP_GAP), ("room:src/main.rs", "pill", STEP_GAP), ("pill+", "+3", CHANGE_PILL_PAD_X),
                 ("+3", "−1", CHANGE_COUNT_GAP), ("pill", "X", STEP_GAP), ("X", "2", STEP_PAIR_GAP), ("2", "end", 0.0)]),
             ("tool row with every status item", Box::new(move |scene, pal, x, w, h, _| {
-                render_tool_row(scene, pal, &Grid, &failed_tool(), x, 0.0, w, false, false, 0, h)
+                render_tool_row(scene, pal, &Grid, &failed_tool(), x, 0.0, w, false, false, 0, h, None)
             }), vec![("edit", "src/lib.rs", STEP_GAP), ("room:src/lib.rs", "X", STEP_GAP), ("X", "+3", STEP_GAP),
                 ("+3", "−1", CHANGE_COUNT_GAP), ("−1", "ShieldCheck", STEP_GAP), ("ShieldCheck", "Eye", STEP_GAP),
                 ("Eye", "1.2s", STEP_GAP), ("1.2s", "key", STEP_GAP), ("key", "end", 0.0)]),
             ("running tool row", Box::new(|scene, pal, x, w, h, _| {
-                render_tool_row(scene, pal, &Grid, &tool_step("grep", ToolStatus::Running), x, 0.0, w, false, true, 0, h)
+                render_tool_row(scene, pal, &Grid, &tool_step("grep", ToolStatus::Running), x, 0.0, w, false, true, 0, h, None)
             }), vec![("ChevRight", "Box", STEP_CHEVRON_SLOT - STEP_CHEVRON_ICON), ("grep", "src/lib.rs", STEP_GAP),
                 ("room:src/lib.rs", "spinner", STEP_GAP), ("spinner", "1.2s", STEP_GAP), ("1.2s", "end", 0.0)]),
             ("summary row", Box::new(|scene, pal, x, w, h, _| {

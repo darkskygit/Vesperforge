@@ -1409,6 +1409,9 @@ pub struct ClientState {
     pub(crate) jobs: BTreeMap<String, vf_harness_proto::jobs::JobView>,
     pub(crate) job_revision: u64,
     pub(crate) live_output: BTreeMap<i64, crate::proc_popover::OutputTail>,
+    /// Reasoning step node ids whose body is currently open or closing, so `bridge/stream.rs`
+    /// only materializes `ThoughtText::Open` for those nodes and avoids cloning collapsed text.
+    pub open_thought_nodes: BTreeSet<i64>,
     pub active_runs: BTreeMap<String, ActiveRunState>,
     /// Wait edges of the run the last snapshot showed, by run id.
     pub wait_for: Option<(i64, Vec<WaitFor>)>,
@@ -1552,6 +1555,7 @@ impl ClientState {
             jobs: BTreeMap::new(),
             job_revision: 0,
             live_output: BTreeMap::new(),
+            open_thought_nodes: BTreeSet::new(),
             external_approval_call: None,
             active_runs: BTreeMap::new(),
             wait_for: None,

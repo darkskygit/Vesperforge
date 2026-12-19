@@ -14,7 +14,7 @@ pub use models::{
 pub use sessions::{
     build_launchpad_starters, build_palette_items, build_session_details,
 };
-pub use stream::build_stream_turns;
+pub use stream::{build_stream_turns, build_stream_turns_with_open};
 pub(crate) use stream::{prompt_attachments, search_summary, turn_wall_ms, typed_prompt};
 pub(crate) use team::build_bento_agents;
 pub use team::build_member_peek;

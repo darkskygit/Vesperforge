@@ -1016,13 +1016,15 @@ fn tool_session() -> VfWebApp {
 #[test]
 fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
     use crate::stream::{ToolStatus, TurnBlock};
-    let app = tool_session();
+    let mut app = tool_session();
+    let ids: Vec<i64> = app.state.nodes.keys().copied().collect();
+    app.state.open_thought_nodes.extend(ids);
     let turns = crate::bridge::build_stream_turns(&app.state, 0);
     let blocks = &turns[0].blocks;
     let kinds: Vec<String> = blocks
         .iter()
         .map(|b| match b {
-            TurnBlock::Thought { duration_ms, detail, .. } => format!("thought {duration_ms:?} {detail}"),
+            TurnBlock::Thought { duration_ms, detail, .. } => format!("thought {duration_ms:?} {}", detail.as_str()),
             TurnBlock::Prose(text) => format!("prose {text}"),
             TurnBlock::Tool(step) => format!("tool {} {} {:?}", step.tool, step.summary, step.status),
             other => format!("{other:?}"),

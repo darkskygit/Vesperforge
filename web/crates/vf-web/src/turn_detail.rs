@@ -312,7 +312,50 @@ impl Draw<'_> {
     fn step_body(&mut self, rect: Rect, Step(id, _, content): &Step<'_>) -> f32 {
         let (x, mut y, w) = (rect.x, rect.y, rect.w);
         match content {
-            Content::Thought(text) => y = self.wrapped(y, text, x, w, usize::MAX, self.pal.fg2).0,
+            Content::Thought(text) => {
+                let tm = TypeRole::Ui.metrics();
+                let line_h = tm.line_height;
+                let mut wraps = self.ui.thought_wraps.borrow_mut();
+                let cache = wraps.entry(*id).or_default();
+                cache.update(text, w.max(120.0), tm, self.measure);
+                let total_lines = cache.lines.len();
+                let total_h = total_lines as f32 * line_h;
+                let overscan = 240.0;
+                let window = Rect::new(
+                    self.bounds.x,
+                    self.bounds.y - overscan,
+                    self.bounds.w,
+                    self.bounds.h + overscan * 2.0,
+                );
+                let view = window.intersect(Rect::new(x, y, w, total_h));
+                if view.h > 0.0 && total_lines > 0 {
+                    let first = ((view.y - y) / line_h).floor().max(0.0) as usize;
+                    let last = ((view.bottom() - y) / line_h).ceil().max(0.0).min(total_lines as f32) as usize;
+                    let start = self.scene.selectable_len();
+                    for i in first..last {
+                        let line_str = text.get(cache.lines[i].clone()).unwrap_or("");
+                        let ly = y + i as f32 * line_h;
+                        let line_start = self.scene.selectable_len();
+                        let line_w = cache.widths.get(i).copied().unwrap_or(0.0);
+                        let fixed = crate::stream::FixedWidthMeasurer(line_w);
+                        self.scene.selectable_text(
+                            Rect::new(x, ly, 0.0, line_h),
+                            line_str,
+                            self.pal.fg2,
+                            &fixed,
+                            tm,
+                            FontWeight::Regular,
+                            false,
+                            None,
+                        );
+                        if let Some(br) = cache.breaks.get(i) {
+                            self.scene.selectable_break(line_start, br.clone());
+                        }
+                    }
+                    self.scene.selectable_break(start, SpanBreak::Block);
+                }
+                y += total_h;
+            }
             Content::Reply(text) => y = crate::prose::render(self.scene, self.pal, self.measure, text, x, y, w, None, crate::prose::Surface::Stream),
             Content::Tool(tool) => {
                 y = self.well(Rect::new(x, y, w, 0.0), *id, tool, true);
