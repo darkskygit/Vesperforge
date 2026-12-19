@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use vf_harness_proto::events::Envelope;
 use vf_harness_proto::ext::SandboxMode;
-use vf_harness_proto::models::ModelSelection;
+use vf_harness_proto::models::{Effort, ModelSelection, ModelState};
 use vf_harness_proto::tree::SessionAddr;
 
 use super::{KernelError, SessionKernel, db};
@@ -392,21 +392,167 @@ fn set_initial_selection(
     Ok(())
 }
 
+const TEAM_MODELS_PLUGIN: &str = "team.models";
+const TEAM_MODELS_KEY: &str = "snapshot";
+
+fn fmt_gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn render_team_model_catalog(
+    options: &[vf_harness_proto::session::ModelOption],
+    wired_limit_bytes: Option<u64>,
+) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    let loaded_bytes: u64 = options
+        .iter()
+        .filter(|option| option.status.state.is_some_and(ModelState::is_resident))
+        .filter_map(|option| option.status.resident_wired_bytes)
+        .sum();
+    let header = match wired_limit_bytes {
+        Some(limit) => format!(
+            "Team model catalog (wired limit {}, currently loaded {}): ",
+            fmt_gib(limit),
+            fmt_gib(loaded_bytes)
+        ),
+        None => "Team model catalog: ".to_owned(),
+    };
+    let entries: Vec<String> = options
+        .iter()
+        .map(|option| {
+            let mut details = Vec::new();
+            if option.status.state.is_some_and(ModelState::is_resident) {
+                match option.status.resident_wired_bytes.filter(|&bytes| bytes > 0) {
+                    Some(bytes) => details.push(format!("loaded {}", fmt_gib(bytes))),
+                    None => details.push("loaded".to_owned()),
+                }
+            } else if let Some(bytes) = option.status.estimated_wired_bytes.filter(|&bytes| bytes > 0) {
+                details.push(format!("cold ~{}", fmt_gib(bytes)));
+            } else if option.status.state == Some(ModelState::Cold) {
+                details.push("cold".to_owned());
+            }
+            if !option.efforts.is_empty() {
+                let efforts: Vec<&str> = std::iter::once("auto")
+                    .chain(option.efforts.iter().map(|effort| effort.as_str()))
+                    .collect();
+                details.push(format!("efforts: {}", efforts.join("/")));
+            }
+            if option.status.reads_images() == Some(true) {
+                details.push("vision".to_owned());
+            }
+            if details.is_empty() {
+                sanitize_reminder_tag(&option.id)
+            } else {
+                format!(
+                    "{} [{}]",
+                    sanitize_reminder_tag(&option.id),
+                    details.join(", ")
+                )
+            }
+        })
+        .collect();
+    Some(format!("{header}{}.", entries.join(", ")))
+}
+
 impl SessionKernel {
+    pub(crate) async fn freeze_team_models_snapshot(&self, session_id: i64) -> Result<(), KernelError> {
+        let should_freeze = self.with_db(|conn| {
+            if !leads(conn, session_id)? {
+                return Ok(false);
+            }
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM session_kv WHERE session_id = ?1 AND plugin_id = ?2 AND state_key = ?3",
+                    params![session_id, TEAM_MODELS_PLUGIN, TEAM_MODELS_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_none())
+        })?;
+        if !should_freeze {
+            return Ok(());
+        }
+        if !self.model_catalog().is_some_and(super::model::ModelCatalog::is_public) {
+            return Ok(());
+        }
+        let (options, wired_limit) = if self.cached_model_windows().is_none() {
+            let view = self.refresh_models().await;
+            (view.models, view.wired_limit_bytes)
+        } else {
+            (self.model_options(), self.wired_limit_bytes())
+        };
+        let Some(snapshot) = render_team_model_catalog(&options, wired_limit) else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(&snapshot)
+            .map_err(|err| KernelError::Invalid(err.to_string()))?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO session_kv (session_id, plugin_id, state_key, value_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, TEAM_MODELS_PLUGIN, TEAM_MODELS_KEY, json],
+            )?;
+            Ok(())
+        })
+    }
+
     pub(in crate::kernel) fn validate_team_selection(
         &self,
         selection: Option<&ModelSelection>,
-    ) -> Result<(), KernelError> {
-        if let Some(selection) = selection
-            && !self
-                .model_catalog()
-                .is_some_and(|catalog| catalog.is_public() && catalog.accepts(selection))
-        {
+    ) -> Result<Option<ModelSelection>, KernelError> {
+        let Some(selection) = selection else {
+            return Ok(None);
+        };
+        let Some(catalog) = self.model_catalog().filter(|catalog| catalog.is_public()) else {
             return Err(KernelError::Invalid(
                 "the model or reasoning effort is unavailable".into(),
             ));
+        };
+        let options = catalog.options();
+        let Some(option) = options.iter().find(|option| option.id == selection.model) else {
+            let available: Vec<String> = options
+                .iter()
+                .map(|option| {
+                    if option.efforts.is_empty() {
+                        option.id.clone()
+                    } else {
+                        let efforts: Vec<&str> = std::iter::once("auto")
+                            .chain(option.efforts.iter().map(|effort| effort.as_str()))
+                            .collect();
+                        format!("{} (efforts: {})", option.id, efforts.join("/"))
+                    }
+                })
+                .collect();
+            return Err(KernelError::Invalid(format!(
+                "model {} is unavailable. Available models: {}",
+                selection.model,
+                if available.is_empty() {
+                    "none".to_owned()
+                } else {
+                    available.join(", ")
+                }
+            )));
+        };
+        if option.efforts.is_empty() {
+            return Ok(Some(ModelSelection {
+                model: option.id.clone(),
+                effort: Effort::Auto,
+            }));
         }
-        Ok(())
+        if selection.effort == Effort::Auto || option.efforts.contains(&selection.effort) {
+            return Ok(Some(selection.clone()));
+        }
+        let efforts: Vec<&str> = std::iter::once("auto")
+            .chain(option.efforts.iter().map(|effort| effort.as_str()))
+            .collect();
+        Err(KernelError::Invalid(format!(
+            "effort {} is unavailable for model {}. Available efforts: {}",
+            selection.effort.as_str(),
+            option.id,
+            efforts.join(", ")
+        )))
     }
 }
 
@@ -421,7 +567,7 @@ const WORKER_TEAM_PROTOCOL: &str = concat!(
 #[derive(Default)]
 pub(super) struct RoleNotes {
     pub system: Vec<String>,
-    pub member_identity: Option<String>,
+    pub user_prefix: Option<String>,
 }
 
 pub(super) fn sanitize_reminder_tag(raw: &str) -> String {
@@ -467,38 +613,52 @@ pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<RoleNotes, K
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(role.map_or_else(RoleNotes::default, |(lead, name, role)| {
-        if lead {
-            const LEAD_ROLE_PROTOCOL: &str = concat!(
-                "Team role: lead. Ordinary assistant text is invisible to the user. ",
-                "Use send with to: \"user\" for every user-facing report or question. ",
-                "For a question, set needs_reply and call wait_for on its message id. ",
-                "Split independent work and start members in parallel with start_member and copy: true. ",
-                "Use member_diff to inspect a member's patch and its merge_check status. ",
-                "When the user asked for changes in the workspace, apply each accepted patch with retire_member and apply_first set to true. ",
-                "When the user asked only for analysis or a review, leave the copies in place. ",
-                "Call retire_member without apply_first only to discard work you reject. ",
-                "Send the final report to the user. ",
-                "To wait for a member's report, call wait_for on the message id that start_member returned. ",
-                "Project memory is read-only during team runs, so if the user asks to remember something, tell them to save it in a single-agent chat. ",
-                "Do not send the same task again. ",
-                "A line \"Message #N from <name> (<id>)\" is a post from your team, not a new request from the user. ",
-                "Once a report sent without needs_reply returns delivered and no tool work is left, ",
-                "end the turn with one short plain text reply and no tool calls."
-            );
-            RoleNotes { system: vec![LEAD_ROLE_PROTOCOL.to_owned()], member_identity: None }
-        } else {
-            let responsibilities = role.as_deref().unwrap_or("the scope assigned in your brief");
-            RoleNotes {
-                system: vec![WORKER_TEAM_PROTOCOL.to_owned()],
-                member_identity: Some(format!(
-                    "Team member identity: {}. Your responsibilities: {}.",
-                    sanitize_reminder_tag(&name),
-                    sanitize_reminder_tag(responsibilities),
-                )),
-            }
-        }
-    }))
+    let Some((lead, name, role)) = role else {
+        return Ok(RoleNotes::default());
+    };
+    if lead {
+        const LEAD_ROLE_PROTOCOL: &str = concat!(
+            "Team role: lead. Ordinary assistant text is invisible to the user. ",
+            "Use send with to: \"user\" for every user-facing report or question. ",
+            "For a question, set needs_reply and call wait_for on its message id. ",
+            "Split independent work and start members in parallel with start_member and copy: true. ",
+            "When another model in your team catalog better fits a member's task and fits within the wired memory budget, pass selection: { model, effort } to start_member, or omit selection to inherit yours. ",
+            "Use member_diff to inspect a member's patch and its merge_check status. ",
+            "When the user asked for changes in the workspace, apply each accepted patch with retire_member and apply_first set to true. ",
+            "When the user asked only for analysis or a review, leave the copies in place. ",
+            "Call retire_member without apply_first only to discard work you reject. ",
+            "Send the final report to the user. ",
+            "To wait for a member's report, call wait_for on the message id that start_member returned. ",
+            "Project memory is read-only during team runs, so if the user asks to remember something, tell them to save it in a single-agent chat. ",
+            "Do not send the same task again. ",
+            "A line \"Message #N from <name> (<id>)\" is a post from your team, not a new request from the user. ",
+            "Once a report sent without needs_reply returns delivered and no tool work is left, ",
+            "end the turn with one short plain text reply and no tool calls."
+        );
+        let catalog_snapshot = conn
+            .query_row(
+                "SELECT value_json FROM session_kv WHERE session_id = ?1 AND plugin_id = ?2 AND state_key = ?3",
+                params![session, TEAM_MODELS_PLUGIN, TEAM_MODELS_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+            .filter(|text| !text.is_empty());
+        Ok(RoleNotes {
+            system: vec![LEAD_ROLE_PROTOCOL.to_owned()],
+            user_prefix: catalog_snapshot,
+        })
+    } else {
+        let responsibilities = role.as_deref().unwrap_or("the scope assigned in your brief");
+        Ok(RoleNotes {
+            system: vec![WORKER_TEAM_PROTOCOL.to_owned()],
+            user_prefix: Some(format!(
+                "Team member identity: {}. Your responsibilities: {}.",
+                sanitize_reminder_tag(&name),
+                sanitize_reminder_tag(responsibilities),
+            )),
+        })
+    }
 }
 
 impl SessionKernel {

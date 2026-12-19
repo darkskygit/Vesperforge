@@ -2,7 +2,7 @@
 
 `GET /v1/models` lists the configured model IDs with their
 `max_position_embeddings`, `kind`, `family`, `state`, `residency_tier`,
-`pinned`, byte counts (`resident_wired_bytes`, `resident_peak_bytes`, `measurement`), and `load_count`,
+`pinned`, byte counts (`resident_wired_bytes`, `resident_peak_bytes`, `estimated_wired_bytes` for the load-envelope estimate rather than steady-state resident memory, `measurement`), and `load_count`,
 alongside the top-level `wired_limit_bytes` matching `vf_arbiter_wired_limit_bytes` on `/metrics`.
 The token window comes from the checkpoint configuration. `GET /v1/models/{id}` returns one model object.
 `created` records the server start time. Use `capabilities.chat` to select

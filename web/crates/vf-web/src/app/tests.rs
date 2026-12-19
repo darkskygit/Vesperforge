@@ -2438,6 +2438,7 @@ fn the_run_spinner_requests_frames_only_while_running() {
             run_id: 7,
             epoch: 1,
             phase,
+            turn_key: None,
             resume_turn_key: None,
         },
     };
@@ -2908,6 +2909,7 @@ fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
             run_id: 7,
             epoch: 1,
             phase: RunPhase::Running,
+            turn_key: None,
             resume_turn_key: None,
         },
     });
@@ -3474,6 +3476,7 @@ fn late_deltas_never_revive_a_finished_run() {
             run_id: 7,
             epoch: 1,
             phase: RunPhase::Done,
+            turn_key: None,
             resume_turn_key: None,
         },
     ));
@@ -3922,6 +3925,7 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
         run_id: 1,
         epoch: 1,
         phase: RunPhase::Done,
+        turn_key: None,
         resume_turn_key: None,
     }));
     assert!(!VfWebApp::should_refresh_diff(&ServerEvent::RunState {
@@ -3930,6 +3934,7 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
         run_id: 1,
         epoch: 1,
         phase: RunPhase::Running,
+        turn_key: None,
         resume_turn_key: None,
     }));
     assert!(VfWebApp::should_refresh_diff(&ServerEvent::FileRollbackSettled {
@@ -9528,7 +9533,7 @@ fn a_branch_summary_run_has_the_right_first_frame_before_navigation_replies() {
     })).unwrap();
     let running = |id, seq| ServerEventEnvelope { seq, event: ServerEvent::RunState {
         session_uid: "sum".to_owned(), branch_id: "main".to_owned(), run_id: id, epoch: id as u64,
-        phase: RunPhase::Running, resume_turn_key: None,
+        phase: RunPhase::Running, turn_key: None, resume_turn_key: None,
     }};
     for settlement in ["sse", "failed", "discarded", "closed", "closed_then_failed", "address", "snapshot"] {
         let mut app = summary_session(4, nodes.clone(), json!(null), json!([]));
@@ -9597,7 +9602,7 @@ fn a_new_run_times_from_zero_however_long_the_page_was_open() {
     assert_eq!(pulse_of(&app), PulseState::Idle);
     app.ingest_server_event(ServerEventEnvelope { seq: 5, event: ServerEvent::RunState {
         session_uid: "sum".to_owned(), branch_id: "main".to_owned(), run_id: 8, epoch: 1,
-        phase: RunPhase::Running, resume_turn_key: None,
+        phase: RunPhase::Running, turn_key: None, resume_turn_key: None,
     }});
     let elapsed = |app: &VfWebApp| match pulse_of(app) {
         PulseState::Prefilling { elapsed_s, .. } => elapsed_s,
@@ -9853,7 +9858,7 @@ fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
         let mut app = phase_two_app();
         app.ingest_server_event(ServerEventEnvelope { seq: 10, event: ServerEvent::RunState {
             session_uid: "s2".into(), branch_id: "main".into(), run_id: 7, epoch: 1,
-            phase: RunPhase::Running, resume_turn_key: None,
+            phase: RunPhase::Running, turn_key: None, resume_turn_key: None,
         } });
         if reconnect {
             prefix(&mut app, "A thought", "Some text");

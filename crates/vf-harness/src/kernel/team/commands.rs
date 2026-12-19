@@ -109,7 +109,7 @@ impl SessionKernel {
                 };
                 return Ok((ack, envs, lead, None));
             }
-            self.validate_team_selection(selection)?;
+            let selection = self.validate_team_selection(selection)?;
             let convertible = if let Some(uid) = session_uid {
                 let id: Option<i64> = tx.query_row(
                     "SELECT s.id FROM session s WHERE s.uid = ?1 AND s.archived = 0
@@ -146,7 +146,7 @@ impl SessionKernel {
                 )?;
                 (lead, uid)
             };
-            super::set_initial_selection(tx, lead, &uid, selection, &mut envs)?;
+            super::set_initial_selection(tx, lead, &uid, selection.as_ref(), &mut envs)?;
             // The team names its lead and the lead row names the team. The foreign key that
             // ties them is checked at commit.
             tx.execute(
@@ -224,6 +224,7 @@ impl SessionKernel {
             Ok((ack, envs, lead))
         })?;
         self.emit(envs);
+        self.wake_live_human_inbound()?;
         self.wake_team(lead);
         Ok(ack)
     }

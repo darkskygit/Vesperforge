@@ -384,8 +384,10 @@ async fn automatic_handoff_preserves_pending_input() {
     std::fs::write(f.data.path().join("workspace/notes.txt"), &notes).unwrap();
     f.read_step("c1", 4_000);
 
-    // A steer arrives while the first step works, so it waits for the step after the tools.
+    // A limit set during the first step lands before the checkpoint, and a steer that
+    // arrives during the handoff waits for the step after the checkpoint.
     f.model.hold_step.store(true, Ordering::SeqCst);
+    f.model.hold.store(true, Ordering::SeqCst);
     let prompt = KernelCommand::Prompt {
         addr: addr.clone(),
         op: f.op(),
@@ -398,6 +400,16 @@ async fn automatic_handoff_preserves_pending_input() {
     };
     f.kernel.dispatch(prompt).await.unwrap();
     f.model.held.notified().await;
+    // A limit set meanwhile lands at the same safe step, before the checkpoint.
+    let config = KernelCommand::SetConfig {
+        addr: addr.clone(),
+        op: f.op(),
+        key: "context".into(),
+        value: json!({ "ratio": 50 }),
+    };
+    f.kernel.dispatch(config).await.unwrap();
+    f.model.release.notify_one();
+    f.model.held.notified().await;
     let steer = KernelCommand::Steer {
         addr: addr.clone(),
         op: f.op(),
@@ -407,14 +419,6 @@ async fn automatic_handoff_preserves_pending_input() {
         }],
     };
     f.kernel.dispatch(steer).await.unwrap();
-    // A limit set meanwhile lands at the same safe step, before the checkpoint.
-    let config = KernelCommand::SetConfig {
-        addr: addr.clone(),
-        op: f.op(),
-        key: "context".into(),
-        value: json!({ "ratio": 50 }),
-    };
-    f.kernel.dispatch(config).await.unwrap();
     f.model.release.notify_one();
     f.done().await;
 

@@ -93,7 +93,7 @@ const TEAM_ASKS: &str = "EXISTS (SELECT 1 FROM message q JOIN node n ON n.id = q
      WHERE x.team_id = t.id AND x.status = 'active' AND q.target = 'user' AND q.needs_reply
      AND NOT EXISTS (SELECT 1 FROM message a WHERE a.reply_to = q.id AND a.source_node IS NULL))";
 
-fn summary_sql(filter: &str) -> String {
+pub(super) fn summary_sql(filter: &str) -> String {
     format!(
         "SELECT * FROM (
              SELECT s.id, s.uid, s.workspace_root, s.title, s.archived, s.meta_rev,
@@ -130,7 +130,7 @@ fn summary_sql(filter: &str) -> String {
 }
 
 /// Posts of the main view of `team`: from a person, or from a member to the person.
-const MAIN_POSTS: &str =
+pub(super) const MAIN_POSTS: &str =
     "SELECT m.body, s.uid FROM message m LEFT JOIN node n ON n.id = m.source_node
      LEFT JOIN session s ON s.id = n.session_id
      WHERE ((m.target = 'user' AND EXISTS (SELECT 1 FROM member x
@@ -165,7 +165,7 @@ fn team_brief(conn: &Connection, team: i64) -> Result<String, KernelError> {
 }
 
 /// Collapses whitespace and keeps the first `EXCERPT_CHARS` characters.
-fn excerpt(text: &str) -> String {
+pub(super) fn excerpt(text: &str) -> String {
     let mut out = String::new();
     for (count, word) in text.split_whitespace().enumerate() {
         if out.chars().count() >= EXCERPT_CHARS {
@@ -222,7 +222,7 @@ fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelErro
 }
 
 /// Reads the rows `sql` selects, with its parameters, as summaries and their session IDs.
-fn summaries(
+pub(super) fn summaries(
     kernel: &SessionKernel,
     conn: &Connection,
     sql: &str,
@@ -328,11 +328,11 @@ fn summaries(
         .collect()
 }
 
-fn cursor(updated_ms: i64, id: i64) -> String {
+pub(super) fn cursor(updated_ms: i64, id: i64) -> String {
     format!("{updated_ms}.{id}")
 }
 
-fn parse_cursor(raw: &str) -> Result<(i64, i64), KernelError> {
+pub(super) fn parse_cursor(raw: &str) -> Result<(i64, i64), KernelError> {
     raw.split_once('.')
         .and_then(|(time, id)| Some((time.parse().ok()?, id.parse().ok()?)))
         .ok_or_else(|| KernelError::Invalid("invalid session list cursor".into()))

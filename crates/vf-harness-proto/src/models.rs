@@ -50,6 +50,8 @@ pub struct ModelStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_wired_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_wired_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lanes: Option<u64>,
     /// Load progress in percent, only while the server reports one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,11 +126,10 @@ mod tests {
 }
 
 /// A reasoning setting the backend can encode without translating it to a budget.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     #[default]
-    #[serde(alias = "")]
     Auto,
     None,
     Off,
@@ -138,6 +139,21 @@ pub enum Effort {
     High,
     Xhigh,
     Max,
+}
+
+impl<'de> Deserialize<'de> for Effort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Auto);
+        }
+        Self::parse(&trimmed.to_ascii_lowercase()).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown effort `{raw}`, expected one of: auto, none, off, minimal, low, medium, high, xhigh, max"
+            ))
+        })
+    }
 }
 
 impl Effort {

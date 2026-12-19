@@ -1174,7 +1174,7 @@ impl Model for TeamContractModel {
                 assert!(system.iter().any(|text| text.contains("do not rewrite") && text.contains("reply_to")));
             }
             Ok(match request.messages.last() {
-                Some(Message::User { text: input, .. }) if input == "Coordinate the release" => {
+                Some(Message::User { text: input, .. }) if input.ends_with("Coordinate the release") => {
                     call(
                         "start",
                         "start_member",

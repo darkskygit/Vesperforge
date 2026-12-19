@@ -648,6 +648,10 @@ impl AdmissionEngine {
                 } else {
                     slot.state.residency_tier_name().to_owned()
                 };
+                let estimated_wired = slot
+                    .spec
+                    .min_wired_bytes
+                    .max(self.load_envelope(&slot.spec).wired);
                 ModelSnapshot {
                     id: slot.spec.id.clone(),
                     kind: slot.spec.kind,
@@ -658,6 +662,7 @@ impl AdmissionEngine {
                     draining_for_evict: draining,
                     resident_wired_bytes: resident_wired,
                     resident_peak_bytes: resident_peak,
+                    estimated_wired_bytes: Some(estimated_wired),
                     measurement,
                     active_lanes: slot.active_lanes + slot.admitted_inflight,
                     queued_requests: self.queues.get(&slot.spec.id).map_or(0, VecDeque::len),
@@ -2903,5 +2908,41 @@ mod tests {
         let loaded = &engine.snapshots()[0];
         assert_eq!(loaded.load_progress_pct, None);
         assert!(serde_json::to_value(loaded).unwrap().get("load_progress_pct").is_none());
+    }
+
+    #[test]
+    fn snapshots_report_estimated_wired_bytes_from_load_envelope() {
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            lane_wired_bytes = 1048576
+            "#,
+        )
+        .unwrap();
+        let engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 2 << 30,
+                    policy_cap_bytes: 2 << 30,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 4,
+                max_queue_bytes: 1024,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let spec = &engine.slots["alpha"].spec;
+        let expected = spec.min_wired_bytes.max(engine.load_envelope(spec).wired);
+        let snap = &engine.snapshots()[0];
+        assert_eq!(snap.estimated_wired_bytes, Some(expected));
+        assert_eq!(
+            serde_json::to_value(snap).unwrap()["estimated_wired_bytes"],
+            expected
+        );
     }
 }

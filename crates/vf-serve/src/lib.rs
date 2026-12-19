@@ -504,6 +504,9 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
                 if let Some(pct) = snap.load_progress_pct {
                     obj["load_progress_pct"] = json!(pct);
                 }
+                if let Some(bytes) = snap.estimated_wired_bytes {
+                    obj["estimated_wired_bytes"] = json!(bytes);
+                }
                 obj
             })
             .collect();

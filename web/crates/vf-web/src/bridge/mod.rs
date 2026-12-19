@@ -148,6 +148,7 @@ pub(crate) fn show_step_request_preview(tool: &str) -> bool {
         "bash" | "job_start" | "job_wait" | "job_stop" | "job_list" | "edit" | "write" | "read"
             | "glob" | "grep" | "memory_read" | "ask_user" | "update_plan" | "history"
             | "send" | "start_member" | "retire_member" | "member_diff" | "wait_for" | "set_title"
+            | "session_list" | "session_read"
     )
 }
 

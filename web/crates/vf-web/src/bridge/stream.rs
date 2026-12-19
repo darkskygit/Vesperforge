@@ -1009,6 +1009,7 @@ mod tests {
                     run_id: 1,
                     epoch: 1,
                     phase,
+                    turn_key: None,
                     resume_turn_key: None,
                 },
             });

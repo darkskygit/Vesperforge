@@ -258,7 +258,7 @@ fn run_state(app: &mut VfWebApp, seq: u64, phase: vf_harness_proto::events::RunP
         event: ServerEvent::RunState {
             session_uid: "motion".into(), branch_id: "main".into(),
             run_id: if seq < 20 { 7 } else { 8 }, epoch: if seq < 20 { 1 } else { 2 },
-            phase, resume_turn_key: None,
+            phase, turn_key: None, resume_turn_key: None,
         },
     });
 }

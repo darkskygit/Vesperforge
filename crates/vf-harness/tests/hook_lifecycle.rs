@@ -1124,16 +1124,24 @@ async fn replacing_an_inflight_hook_drops_its_reply_without_invoking_its_namesak
 #[tokio::test]
 async fn continuing_after_yield_refreshes_hooks_and_applies_steer_before_the_next_request() {
     let yielded = std::sync::atomic::AtomicBool::new(false);
-    let more = hook("more", 0, "on_yield", move |_| {
-        if yielded.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            json!({})
-        } else {
-            json!({"flow":"continue"})
-        }
-    });
+    let yield_wait = Arc::new(Notify::new());
+    let yield_resume = Arc::new(Notify::new());
+    let wait_clone = yield_wait.clone();
+    let resume_clone = yield_resume.clone();
+    let more = Contribution {
+        origin: Origin::UserGlobal,
+        plugin_id: "more".into(),
+        order: 0,
+        item: Item::Hook(Arc::new(BlockingHook {
+            point: HookPoint::OnYield,
+            yielded,
+            wait: wait_clone,
+            resume: resume_clone,
+        })),
+    };
     let mut f = Fixture::new(vec![more.clone()], false).await;
-    f.prompt("pause model").await;
-    tokio::time::timeout(Duration::from_secs(10), f.script.waiting.notified())
+    f.prompt("first").await;
+    tokio::time::timeout(Duration::from_secs(10), yield_wait.notified())
         .await
         .unwrap();
     f.registry
@@ -1149,20 +1157,48 @@ async fn continuing_after_yield_refreshes_hooks_and_applies_steer_before_the_nex
         .dispatch(KernelCommand::Steer {
             addr: f.addr.clone(),
             op: OpId("next".into()),
-            turn_key: "pause model".into(),
+            turn_key: "first".into(),
             content: vec![ContentPart::Text {
                 text: "queued".into(),
             }],
         })
         .await
         .unwrap();
-    f.script.resume.notify_one();
+    yield_resume.notify_one();
     f.phase(RunPhase::Done).await;
     let requests = f.script.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(
         matches!(requests[1].messages.last(), Some(Message::User{text,steered:true,..}) if text=="updated")
     );
+}
+
+struct BlockingHook {
+    point: HookPoint,
+    yielded: std::sync::atomic::AtomicBool,
+    wait: Arc<Notify>,
+    resume: Arc<Notify>,
+}
+
+impl LifecycleHook for BlockingHook {
+    fn point(&self) -> HookPoint {
+        self.point
+    }
+    fn call<'a>(
+        &'a self,
+        _: Value,
+        _: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, Result<Value, HookFailure>> {
+        Box::pin(async move {
+            if self.yielded.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Ok(json!({}))
+            } else {
+                self.wait.notify_one();
+                self.resume.notified().await;
+                Ok(json!({"flow": "continue"}))
+            }
+        })
+    }
 }
 
 #[tokio::test]

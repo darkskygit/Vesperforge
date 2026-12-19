@@ -2432,6 +2432,7 @@ impl ClientState {
                 run_id,
                 epoch,
                 phase,
+                turn_key,
                 resume_turn_key,
             } => {
                 if !self.matches_session(&session_uid) {
@@ -2458,6 +2459,11 @@ impl ClientState {
                 let mut cleared_wait = false;
                 if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
                     active.phase = phase;
+                    if matches!(phase, RunPhase::Running | RunPhase::Parked)
+                        && let Some(key) = turn_key
+                    {
+                        active.turn_key = Some(key);
+                    }
                     active.resume_turn_key = if phase == RunPhase::Parked {
                         resume_turn_key
                     } else {
@@ -2470,8 +2476,10 @@ impl ClientState {
                     } else if matches!(phase, RunPhase::Aborted | RunPhase::Interrupted) {
                         active.streaming_reasoning.clear();
                     }
-                    if pending_summary && active.turn_key.is_none() {
-                        active.turn_key = Some(BRANCH_SUMMARY_TURN_KEY.to_owned());
+                    if pending_summary {
+                        if active.turn_key.is_none() {
+                            active.turn_key = Some(BRANCH_SUMMARY_TURN_KEY.to_owned());
+                        }
                         self.pending_summary_branch = None;
                     }
                 }
@@ -4653,6 +4661,7 @@ mod tests {
             run_id: 10,
             epoch,
             phase: RunPhase::Running,
+            turn_key: None,
             resume_turn_key: None,
         };
         let token = |epoch, delta: &str| ServerEvent::TokenDelta {
@@ -5049,6 +5058,7 @@ mod tests {
                 run_id: 7,
                 epoch: 2,
                 phase: RunPhase::Fenced,
+                turn_key: None,
                 resume_turn_key: None,
             },
         });
@@ -5264,6 +5274,7 @@ mod tests {
                 run_id: 7,
                 epoch: 1,
                 phase: RunPhase::Aborted,
+                turn_key: None,
                 resume_turn_key: None,
             },
         });

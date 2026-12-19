@@ -40,7 +40,7 @@ use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
 use crate::kernel::memory::{MEMORY_TOOLS, MEMORY_WRITE};
 use crate::builtin::job_tools::{JOB_LIST, JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
-use crate::builtin::session::SET_TITLE;
+use crate::builtin::session::{SESSION_LIST, SESSION_READ, SESSION_TOOLS, SET_TITLE};
 use crate::builtin::team::{
     MEMBER_DIFF, MemberDiffArgs, RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire,
 };
@@ -73,6 +73,7 @@ pub(crate) struct RunStart {
     pub run_id: i64,
     pub epoch: i64,
     pub session_id: i64,
+    pub turn_key: Option<String>,
     pub workspace: PathBuf,
     pub selection: Option<ModelSelection>,
     pub capabilities: super::HostCapabilities,
@@ -266,6 +267,7 @@ pub(crate) async fn drive(
     let mut start = start;
     let outcome = async {
         kernel.freeze_memory_snapshot(start.session_id).await?;
+        kernel.freeze_team_models_snapshot(start.session_id).await?;
         let mut driver = pin_driver(&kernel, &addr, &start, None).await?;
         let principal = Principal::root(start.run_id);
         step_loop(&kernel, &addr, &mut start, &mut cancel, principal, &mut driver).await
@@ -499,6 +501,53 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) {
         }
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
+        }
+    }
+}
+
+enum ModelInterrupt {
+    Cancelled,
+    Preempted,
+}
+
+async fn wait_model_interrupt(
+    rx: &mut watch::Receiver<bool>,
+    kernel: &SessionKernel,
+    run_id: i64,
+    session_id: i64,
+) -> Result<ModelInterrupt, KernelError> {
+    loop {
+        if *rx.borrow_and_update() {
+            return Ok(ModelInterrupt::Cancelled);
+        }
+        if kernel.has_pending_human_inbound(run_id, session_id)? {
+            return Ok(ModelInterrupt::Preempted);
+        }
+        if rx.changed().await.is_err() {
+            return Ok(ModelInterrupt::Cancelled);
+        }
+    }
+}
+
+enum ApprovalInterrupt {
+    Cancelled,
+    Steered,
+}
+
+async fn wait_approval_interrupt(
+    rx: &mut watch::Receiver<bool>,
+    kernel: &SessionKernel,
+    run_id: i64,
+) -> Result<ApprovalInterrupt, KernelError> {
+    loop {
+        if *rx.borrow_and_update() {
+            return Ok(ApprovalInterrupt::Cancelled);
+        }
+        if kernel.has_queued_steer(run_id)? {
+            return Ok(ApprovalInterrupt::Steered);
+        }
+        if rx.changed().await.is_err() {
+            return Ok(ApprovalInterrupt::Cancelled);
         }
     }
 }
@@ -743,7 +792,7 @@ async fn step_loop(
             .pin_workspace(addr)?
             .with_session_guards(&start.inherited_guards),
     )?;
-    loop {
+    'driver: loop {
         if *cancel.borrow() {
             return Ok(End::Cancelled);
         }
@@ -981,31 +1030,26 @@ async fn step_loop(
                     kernel.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Prefilling));
                     let result = tokio::select! {
                         biased;
-                        () = cancelled(cancel) => return Ok(End::Cancelled),
+                        interrupt = wait_model_interrupt(cancel, kernel, start.run_id, start.session_id) => {
+                            match interrupt? {
+                                ModelInterrupt::Cancelled => return Ok(End::Cancelled),
+                                ModelInterrupt::Preempted => {
+                                    if !kernel.bump_run_epoch(addr, start).await? {
+                                        return Ok(End::Fenced);
+                                    }
+                                    continue 'driver;
+                                }
+                            }
+                        }
                         turn = kernel.inner.model.complete(req, &sink) => turn,
                     };
                     match result {
                         Ok(turn) => break (turn, draft),
                         Err(_) if *cancel.borrow() => return Ok(End::Cancelled),
                         Err(err) if err.kind == "output_parse_error" && attempt < MAX_OUTPUT_PARSE_RETRIES => {
-                            let (owner, retry_addr, retry_start) = (kernel.owner().to_owned(), addr.clone(), start.clone());
-                            let Some((epoch, event)) = kernel.write_async(move |tx| {
-                                let (addr, start) = (&retry_addr, &retry_start);
-                                if !owns_head(tx, &owner, addr, start)? { return Ok(None); }
-                                let epoch: i64 = tx.query_row(
-                                    "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
-                                    params![start.session_id, addr.branch], |row| row.get(0),
-                                )?;
-                                if tx.execute(
-                                    "UPDATE run SET epoch = ?1, draft_json = '', updated_ms = ?2 WHERE id = ?3 AND epoch = ?4 AND status = 'running'",
-                                    params![epoch, db::now_ms(), start.run_id, start.epoch],
-                                )? == 0 { return Ok(None); }
-                                let event = run_state(addr, start.run_id, epoch, "running");
-                                Ok(Some((epoch, tree::log(tx, start.session_id, None, addr, Some(start.run_id), event)?)))
-                            }).await? else { return Ok(End::Fenced); };
-                            kernel.remove_live_draft(start.run_id, start.epoch);
-                            start.epoch = epoch;
-                            kernel.emit(vec![event]);
+                            if !kernel.bump_run_epoch(addr, start).await? {
+                                return Ok(End::Fenced);
+                            }
                             parse_retry_hint = Some(err.message);
                             attempt += 1;
                         }
@@ -1036,6 +1080,15 @@ async fn step_loop(
                     return Ok(End::Fenced);
                 }
                 calls = committed;
+                if !calls.is_empty()
+                    && kernel.has_pending_human_inbound(start.run_id, start.session_id)?
+                {
+                    if kernel.skip_superseded_calls(addr, start, std::mem::take(&mut calls)).await? {
+                        return Ok(End::Fenced);
+                    }
+                    phase = DriverPhase::Ready;
+                    continue 'driver;
+                }
                 if calls.is_empty() {
                     phase = DriverPhase::ModelComplete;
                     let input = json!({"text":turn.text});
@@ -1424,7 +1477,9 @@ impl SessionKernel {
             let event = tree::log(tx,start.session_id,None,addr,Some(start.run_id),ServerEvent::RunState {
                 session_uid:addr.session.clone(), branch_id:addr.branch.clone(),
                 run_id:start.run_id, epoch:start.epoch.max(0) as u64,
-                phase:vf_harness_proto::events::RunPhase::Parked, resume_turn_key:Some(key.clone()),
+                phase:vf_harness_proto::events::RunPhase::Parked,
+                turn_key:Some(key.clone()),
+                resume_turn_key:Some(key.clone()),
             })?;
             Ok(Some((key,event)))
         })?;
@@ -1568,6 +1623,14 @@ async fn run_tool(
         MEMORY_WRITE if origin == Origin::Core && tool_id == MEMORY_TOOLS
             && (team.is_some() || kernel.is_member(start.session_id)?) =>
             Some("project memory is read-only in team sessions"),
+        SESSION_LIST | SESSION_READ
+            if origin == Origin::Core
+                && tool_id == SESSION_TOOLS
+                && kernel.is_member(start.session_id)?
+                && !kernel.with_db(|conn| team::leads(conn, start.session_id))? =>
+        {
+            Some("only a single-agent session or a team lead can inspect other sessions")
+        }
         _ => None,
     };
     if let Some(reason) = refused {
@@ -1767,7 +1830,7 @@ async fn run_tool(
             ).await;
         }
         ToolDecision::AskHuman => {
-            let (tx, rx) = oneshot::channel();
+            let (tx, mut rx) = oneshot::channel();
             let _slot = ApprovalSlot::register(&kernel, call_node, tx);
             if !kernel.request_approval(
                 &addr, &start, call_node, &call, origin, class, tool_id, &args, &fp, &principal,
@@ -1777,9 +1840,33 @@ async fn run_tool(
             }
             let decision = tokio::select! {
                 biased;
-                () = cancelled(&mut cancel) => return Ok(false),
+                interrupt = wait_approval_interrupt(&mut cancel, &kernel, start.run_id) => {
+                    match interrupt? {
+                        ApprovalInterrupt::Cancelled => return Ok(false),
+                        ApprovalInterrupt::Steered => {
+                            if kernel.deny_awaiting_approval(call_node)? {
+                                drop(_slot);
+                                kernel.unpark(&addr, &start)?;
+                                return kernel.commit_result(
+                                    &addr,
+                                    &start,
+                                    call_node,
+                                    &call,
+                                    ToolOutput::error("Denied: superseded by user steer"),
+                                    Some(Denial::Rejected),
+                                ).await;
+                            }
+                            tokio::select! {
+                                biased;
+                                () = cancelled(&mut cancel) => return Ok(false),
+                                lost = kernel.lost_head(&addr, &start) => { lost?; return Ok(true); },
+                                decision = &mut rx => decision.unwrap_or(ApprovalDecision::Deny),
+                            }
+                        }
+                    }
+                }
                 lost = kernel.lost_head(&addr, &start) => { lost?; return Ok(true); },
-                decision = rx => decision.unwrap_or(ApprovalDecision::Deny),
+                decision = &mut rx => decision.unwrap_or(ApprovalDecision::Deny),
             };
             kernel.unpark(&addr, &start)?;
             // A person may switch the session while the call waits. In plan mode only a core
@@ -1833,19 +1920,26 @@ async fn run_tool(
     if commits {
         // The kernel writes what the call does in the transaction of its receipt, so the call
         // needs no lease, no intent and no tool body.
-        let committed = KernelCall::parse(&call.name, &args).map_err(KernelError::Invalid)?;
-        let prepared_copies = match &committed {
+        let mut committed = KernelCall::parse(&call.name, &args).map_err(KernelError::Invalid)?;
+        let prepared_copies = match &mut committed {
             KernelCall::StartMember(request) => {
-                for member in request.members() {
-                    if let Err(err) = kernel.validate_team_selection(member.selection.as_ref()) {
-                        return kernel.commit_result(
-                            &addr,
-                            &start,
-                            call_node,
-                            &call,
-                            ToolOutput::error(err.to_string()),
-                            None,
-                        ).await;
+                let members = match request {
+                    crate::builtin::team::StartRequest::Single(member) => std::slice::from_mut(member),
+                    crate::builtin::team::StartRequest::Batch(batch) => batch.members.as_mut_slice(),
+                };
+                for member in members {
+                    match kernel.validate_team_selection(member.selection.as_ref()) {
+                        Ok(normalized) => member.selection = normalized,
+                        Err(err) => {
+                            return kernel.commit_result(
+                                &addr,
+                                &start,
+                                call_node,
+                                &call,
+                                ToolOutput::error(err.to_string()),
+                                None,
+                            ).await;
+                        }
                     }
                 }
                 let copies = request.members().iter().map(|member| async {
@@ -2035,6 +2129,18 @@ async fn run_tool(
         // Only the kernel knows the path of the call, so it reads the page itself.
         let out = kernel.history(&addr.session, call_node, &args)?;
         (out, StatePatch::default())
+    } else if origin == Origin::Core && tool_id == SESSION_TOOLS {
+        let (k, a, s, t, v) = (
+            kernel.clone(),
+            addr.clone(),
+            start.clone(),
+            call.name.clone(),
+            args.clone(),
+        );
+        let out = tokio::task::spawn_blocking(move || k.run_session_tool(&a, &s, &t, &v))
+            .await
+            .map_err(|err| KernelError::HostActionFailed(format!("session tool failed: {err}")))??;
+        (out, StatePatch::default())
     } else if origin == Origin::Core && tool_id == MEMORY_TOOLS {
         let (k, a, t, s) = (kernel.clone(), args.clone(), call.name.clone(), start.session_id);
         let out = tokio::task::spawn_blocking(move || k.run_memory_tool(s, &t, &a))
@@ -2210,7 +2316,7 @@ async fn run_tool(
         &start,
         &policy_revision,
     );
-    let (answer, response) = oneshot::channel();
+    let (answer, mut response) = oneshot::channel();
     lock(&kernel.inner.sandbox_offers).insert(
         call_node,
         Offer {
@@ -2246,10 +2352,27 @@ async fn run_tool(
     }
     let allow = tokio::select! {
         biased;
-        () = cancelled(&mut cancel) => return Ok(false),
+        interrupt = wait_approval_interrupt(&mut cancel, &kernel, start.run_id) => {
+            match interrupt? {
+                ApprovalInterrupt::Cancelled => return Ok(false),
+                ApprovalInterrupt::Steered => {
+                    if lock(&kernel.inner.sandbox_offers).remove(&call_node).is_some() {
+                        false
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = cancelled(&mut cancel) => return Ok(false),
+                            lost = kernel.lost_head(&addr, &start) => { lost?; return Ok(true); },
+                            response = &mut response => response.unwrap_or(false),
+                        }
+                    }
+                }
+            }
+        }
         lost = kernel.lost_head(&addr, &start) => { lost?; return Ok(true); },
-        response = response => response.unwrap_or(false),
+        response = &mut response => response.unwrap_or(false),
     };
+    drop(_slot);
     if !kernel.current_run(&addr, &start)? {
         return Ok(true);
     }
@@ -2566,7 +2689,7 @@ impl SessionKernel {
                     None,
                     addr,
                     Some(start.run_id),
-                    run_state(addr, start.run_id, start.epoch, "parked"),
+                    run_state(addr, start.run_id, start.epoch, "parked", start.turn_key.as_deref()),
                 )?);
             }
             Ok(Some(envs))
@@ -2904,6 +3027,141 @@ impl SessionKernel {
 
     /// Moves queued steer entries into the run as `User(steered = true)` nodes. Runs only at a
     /// step boundary: after a tool batch committed and before the next model call.
+    fn has_queued_steer(&self, run_id: i64) -> Result<bool, KernelError> {
+        self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM steer_queue WHERE run_id = ?1 AND status = 'queued')",
+                [run_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    fn has_pending_human_inbound(&self, run_id: i64, session_id: i64) -> Result<bool, KernelError> {
+        self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM steer_queue WHERE run_id = ?1 AND status = 'queued')
+                     OR EXISTS(
+                         SELECT 1 FROM delivery d
+                         JOIN message m ON m.id = d.message_id
+                         WHERE d.recipient = ?2
+                           AND d.status = 'delivered'
+                           AND m.source_node IS NULL
+                     )",
+                params![run_id, session_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub(in crate::kernel) fn wake_live_human_inbound(&self) -> Result<(), KernelError> {
+        let live_ids: Vec<i64> = lock(&self.inner.live).keys().copied().collect();
+        if live_ids.is_empty() {
+            return Ok(());
+        }
+        let ready: Vec<i64> = self.with_db(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT r.id FROM run r
+                 WHERE r.id = ?1 AND r.status IN ('running', 'parked')
+                   AND EXISTS (
+                       SELECT 1 FROM delivery d
+                       JOIN message m ON m.id = d.message_id
+                       WHERE d.recipient = r.session_id
+                         AND d.status = 'delivered'
+                         AND m.source_node IS NULL
+                   )",
+            )?;
+            let mut out = Vec::new();
+            for id in live_ids {
+                if stmt.query_row([id], |row| row.get::<_, i64>(0)).optional()?.is_some() {
+                    out.push(id);
+                }
+            }
+            Ok(out)
+        })?;
+        let live = lock(&self.inner.live);
+        for run_id in ready {
+            if let Some(wake) = live.get(&run_id) {
+                wake.send_modify(|_| {});
+            }
+        }
+        Ok(())
+    }
+
+    async fn bump_run_epoch(&self, addr: &SessionAddr, start: &mut RunStart) -> Result<bool, KernelError> {
+        let (owner, retry_addr, retry_start) = (self.owner().to_owned(), addr.clone(), start.clone());
+        let Some((epoch, event)) = self.write_async(move |tx| {
+            let (addr, start) = (&retry_addr, &retry_start);
+            if !owns_head(tx, &owner, addr, start)? {
+                return Ok(None);
+            }
+            let epoch: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
+                params![start.session_id, addr.branch],
+                |row| row.get(0),
+            )?;
+            if tx.execute(
+                "UPDATE run SET epoch = ?1, draft_json = '', updated_ms = ?2 WHERE id = ?3 AND epoch = ?4 AND status = 'running'",
+                params![epoch, db::now_ms(), start.run_id, start.epoch],
+            )? == 0 {
+                return Ok(None);
+            }
+            let event = run_state(addr, start.run_id, epoch, "running", start.turn_key.as_deref());
+            Ok(Some((epoch, tree::log(tx, start.session_id, None, addr, Some(start.run_id), event)?)))
+        }).await? else {
+            return Ok(false);
+        };
+        self.remove_live_draft(start.run_id, start.epoch);
+        start.epoch = epoch;
+        self.emit(vec![event]);
+        Ok(true)
+    }
+
+    async fn skip_superseded_calls(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        calls: Vec<(i64, ToolCallReq)>,
+    ) -> Result<bool, KernelError> {
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        let (owner, addr, start) = (self.owner().to_owned(), addr.clone(), start.clone());
+        let (fenced, envs) = self.write_async(move |tx| {
+            if !owns_head(tx, &owner, &addr, &start)? {
+                return Ok((true, Vec::new()));
+            }
+            let mut envs = Vec::new();
+            let nodes: Vec<ChainNode> = calls
+                .iter()
+                .map(|(call_node, call)| {
+                    (
+                        NodeKind::SkippedToolResult,
+                        None,
+                        Some(*call_node),
+                        Some(call.call_id.clone()),
+                        "Superseded by user steer".to_owned(),
+                        Some(json!({ "is_error": true, "reason": "superseded_by_steer" })),
+                    )
+                })
+                .collect();
+            append_chain(tx, &addr, &start, nodes, &[], &mut envs)?;
+            Ok((false, envs))
+        }).await?;
+        self.emit(envs);
+        Ok(fenced)
+    }
+
+    fn deny_awaiting_approval(&self, call_node: i64) -> Result<bool, KernelError> {
+        self.write(|tx| {
+            let changed = tx.execute(
+                "UPDATE exec SET state = 'denied' WHERE call_node_id = ?1 AND state = 'awaiting'",
+                [call_node],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
     async fn consume_steer(&self, addr: &SessionAddr, start: &RunStart) -> Result<Vec<i64>, KernelError> {
         let (owner, addr, start) = (self.owner().to_owned(), addr.clone(), start.clone());
         let (ids, envs) = self.write_async(move |tx| {
@@ -3438,7 +3696,7 @@ impl SessionKernel {
             if start.capabilities.interactive_approvals
                 && tx.execute("UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'", [start.run_id])? == 1
             {
-                envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), run_state(addr, start.run_id, start.epoch, "parked"))?);
+                envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), run_state(addr, start.run_id, start.epoch, "parked", start.turn_key.as_deref()))?);
             }
             Ok(Some(envs))
         })?;
@@ -3604,7 +3862,7 @@ impl SessionKernel {
                     None,
                     addr,
                     Some(start.run_id),
-                    run_state(addr, start.run_id, start.epoch, "running"),
+                    run_state(addr, start.run_id, start.epoch, "running", start.turn_key.as_deref()),
                 )?]);
             }
             Ok(Vec::new())
@@ -3902,7 +4160,7 @@ impl SessionKernel {
                 if parked == 1 {
                     envs.push(tree::log(
                         tx, start.session_id, None, addr, Some(start.run_id),
-                        run_state(addr, start.run_id, start.epoch, "parked"),
+                        run_state(addr, start.run_id, start.epoch, "parked", start.turn_key.as_deref()),
                     )?);
                 }
             }
@@ -3965,6 +4223,7 @@ pub(super) fn retain_session_tools(
         SEND | WAIT_FOR => member,
         START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF => leads,
         SET_TITLE => names,
+        SESSION_LIST | SESSION_READ => !member || leads,
         MEMORY_WRITE => !member && !leads,
         _ => (tool.class != ExecClass::Mcp || mcp)
             && !snap.tool_with_origin(&tool.name).and_then(|(id, _, _)| snap.plugin_tool(id, &tool.name))
@@ -4300,6 +4559,7 @@ mod tests {
             run_id: 0,
             epoch: 0,
             session_id: session,
+            turn_key: None,
             workspace,
             selection: None,
             capabilities: crate::kernel::HostCapabilities::WEB,

@@ -1477,7 +1477,7 @@ mod tests {
         lock(&kernel.inner.jobs.entries).insert(entry.job_id.clone(), entry.clone());
 
         let start = RunStart {
-            run_id, epoch: 1, session_id,
+            run_id, epoch: 1, session_id, turn_key: None,
             workspace: dir.path().join("workspace"),
             selection: None, capabilities: super::super::HostCapabilities::HEADLESS_CLI, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
@@ -1609,7 +1609,7 @@ mod tests {
             Ok((session, call, tx.last_insert_rowid()))
         }).unwrap();
         let start = RunStart {
-            run_id, epoch: 1, session_id,
+            run_id, epoch: 1, session_id, turn_key: None,
             workspace: workspace.clone(),
             selection: None, capabilities: super::super::HostCapabilities::HEADLESS_CLI, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };

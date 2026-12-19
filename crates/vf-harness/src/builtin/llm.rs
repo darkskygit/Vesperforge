@@ -656,6 +656,7 @@ fn parse_model_status(entry: &Value) -> ModelStatus {
         residency_tier: entry["residency_tier"].as_str().map(str::to_owned),
         pinned: entry["pinned"].as_bool(),
         resident_wired_bytes: entry["resident_wired_bytes"].as_u64(),
+        estimated_wired_bytes: entry["estimated_wired_bytes"].as_u64(),
         active_lanes: entry["active_lanes"].as_u64(),
         load_progress_pct: load_percent(entry),
         input_modalities: entry["input_modalities"].as_array().map(|kinds| {

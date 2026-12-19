@@ -192,7 +192,7 @@ impl StartMember {
                         "model": { "type": "string" },
                         "effort": { "type": "string" }
                     },
-                    "required": ["model", "effort"],
+                    "required": ["model"],
                     "additionalProperties": false
                 }
             },

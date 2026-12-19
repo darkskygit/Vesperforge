@@ -145,6 +145,17 @@ fn contributions(guard: Arc<guard::CoreGuard>, memory: bool) -> Vec<Contribution
         order: 0,
         item: Item::Tool(Arc::new(session::SetTitle::new())),
     });
+    for tool in [
+        Arc::new(session::SessionList::new()) as Arc<dyn crate::ext::Tool>,
+        Arc::new(session::SessionRead::new()),
+    ] {
+        out.push(Contribution {
+            origin: Origin::Core,
+            plugin_id: session::SESSION_TOOLS.to_owned(),
+            order: 0,
+            item: Item::Tool(tool),
+        });
+    }
     out.push(Contribution {
         origin: Origin::Core,
         plugin_id: plan_tools::PLAN_TOOLS.to_owned(),

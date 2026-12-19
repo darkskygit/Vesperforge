@@ -99,7 +99,7 @@ pub(in crate::kernel) fn interrupt(
                 None,
                 &target,
                 Some(id),
-                run_state(&target, id, epoch, "fenced"),
+                run_state(&target, id, epoch, "fenced", None),
             )?);
         } else {
             envs.extend(kernel.close_run(tx, &target, id, epoch, "interrupted", Some("forked"))?);
@@ -405,7 +405,7 @@ fn spawn(
         }
         let join = ids[0];
         envs.push(tree::log(tx, parent.session_id, None, addr, Some(parent.run_id),
-            run_state(addr, parent.run_id, parent.epoch, "parked"))?);
+            run_state(addr, parent.run_id, parent.epoch, "parked", parent.turn_key.as_deref()))?);
         tx.execute(
             "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms)
              VALUES (?1, ?2, 'Subtask ' || ?2, ?3, 0, ?4)",
@@ -425,6 +425,7 @@ fn spawn(
             run_id: tx.last_insert_rowid(),
             epoch: 1,
             session_id: parent.session_id,
+            turn_key: None,
             workspace: parent.workspace.clone(),
             selection: parent.selection.clone(),
             capabilities: parent.capabilities.for_subtask(),
@@ -435,7 +436,7 @@ fn spawn(
         let input = (NodeKind::Inject, None, None, None, prompt, None);
         append_chain(tx, &child, &start, vec![input], &[], &mut envs)?;
         envs.push(tree::log(tx, start.session_id, None, &child, Some(start.run_id),
-            run_state(&child, start.run_id, start.epoch, "running"))?);
+            run_state(&child, start.run_id, start.epoch, "running", start.turn_key.as_deref()))?);
         Ok(Some((Child { addr: child, start, join }, envs)))
     })
 }
@@ -529,7 +530,7 @@ impl Child {
                 return Err(KernelError::Stale("parent moved during subtask settlement".to_owned()));
             }
             envs.push(tree::log(tx, parent.session_id, None, addr, Some(parent.run_id),
-                run_state(addr, parent.run_id, parent.epoch, "running"))?);
+                run_state(addr, parent.run_id, parent.epoch, "running", parent.turn_key.as_deref()))?);
             Ok((None, envs))
         })?;
         kernel.emit(envs);

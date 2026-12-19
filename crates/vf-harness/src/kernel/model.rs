@@ -872,7 +872,7 @@ impl SessionKernel {
             images: &images,
             tool_images: &tool_images,
             rules: &rules,
-            user_prefix: role_notes.member_identity.as_deref(),
+            user_prefix: role_notes.user_prefix.as_deref(),
         }))
     }
 

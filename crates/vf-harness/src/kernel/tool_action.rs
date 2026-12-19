@@ -337,6 +337,7 @@ impl SessionKernel {
                     run_id,
                     epoch,
                     session_id: session,
+                    turn_key: None,
                     workspace,
                     selection,
                     capabilities: self.capabilities.for_tool_retry(),
@@ -362,7 +363,7 @@ impl SessionKernel {
                 None,
                 addr,
                 Some(run_id),
-                run_state(addr, run_id, epoch, "running"),
+                run_state(addr, run_id, epoch, "running", None),
             )?);
         }
         let head = parent

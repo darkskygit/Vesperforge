@@ -33,6 +33,7 @@ mod sandbox_action;
 mod search;
 pub mod secret;
 pub mod sessions;
+mod session_tools;
 mod team;
 pub use team::TeamStream;
 mod tool_action;
@@ -766,13 +767,20 @@ fn phase(status: &str) -> RunPhase {
     }
 }
 
-fn run_state(addr: &SessionAddr, run_id: i64, epoch: i64, status: &str) -> ServerEvent {
+fn run_state(
+    addr: &SessionAddr,
+    run_id: i64,
+    epoch: i64,
+    status: &str,
+    turn_key: Option<&str>,
+) -> ServerEvent {
     ServerEvent::RunState {
         session_uid: addr.session.clone(),
         branch_id: addr.branch.clone(),
         run_id,
         epoch: epoch.max(0) as u64,
         phase: phase(status),
+        turn_key: turn_key.map(str::to_owned),
         resume_turn_key: None,
     }
 }
@@ -2018,7 +2026,7 @@ impl SessionKernel {
                         None,
                         &addr,
                         Some(run.id),
-                        run_state(&addr, run.id, run.epoch, "fenced"),
+                        run_state(&addr, run.id, run.epoch, "fenced", run.turn_key.as_deref()),
                     )?);
                     fenced_summary_run = Some(run.id);
                 } else {
@@ -2183,10 +2191,14 @@ impl SessionKernel {
             params![s.id, addr.branch],
             |row| row.get(0),
         )?;
+        let resolved_turn_key = match turn_key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(key) => Some(key.to_owned()),
+            None => Some(format!("run-{}", uuid::Uuid::now_v7())),
+        };
         tx.execute(
             "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, started_ms, updated_ms, lock_protocol)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?7, ?8)",
-            params![s.id, addr.branch, self.inner.owner, turn_key, epoch, tail, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
+            params![s.id, addr.branch, self.inner.owner, resolved_turn_key.as_deref(), epoch, tail, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
         )?;
         let run_id = tx.last_insert_rowid();
         if !tree::cas_head(tx, s.id, &addr.branch, b.head, tail)? {
@@ -2240,12 +2252,13 @@ impl SessionKernel {
             None,
             addr,
             Some(run_id),
-            run_state(addr, run_id, epoch, "running"),
+            run_state(addr, run_id, epoch, "running", resolved_turn_key.as_deref()),
         )?);
         let start = driver::RunStart {
             run_id,
             epoch,
             session_id: s.id,
+            turn_key: resolved_turn_key,
             workspace,
             selection,
             capabilities: team::run_policy(tx, s.id)?
@@ -3024,7 +3037,7 @@ impl SessionKernel {
                 } else {
                     fenced = Some(run.id);
                     tx.execute("UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2", params![db::now_ms(), run.id])?;
-                    envs.push(tree::log(tx, s.id, None, addr, Some(run.id), run_state(addr, run.id, run.epoch, "fenced"))?);
+                    envs.push(tree::log(tx, s.id, None, addr, Some(run.id), run_state(addr, run.id, run.epoch, "fenced", run.turn_key.as_deref()))?);
                 }
             }
             let ack = Ack { seq: moved_seq, node: Some(to), branch: Some(addr.branch.clone()), ..Ack::default() };
@@ -3512,7 +3525,7 @@ impl SessionKernel {
                     None,
                     &dest_addr,
                     Some(run_id),
-                    run_state(&dest_addr, run_id, epoch, "running"),
+                    run_state(&dest_addr, run_id, epoch, "running", Some(BRANCH_SUMMARY_TURN_KEY)),
                 )?);
                 Some(SummaryLaunch {
                     session_id: s.id,
@@ -3718,7 +3731,7 @@ impl SessionKernel {
                     None,
                     &addr,
                     Some(run_id),
-                    run_state(&addr, run_id, epoch, "fenced"),
+                    run_state(&addr, run_id, epoch, "fenced", Some(BRANCH_SUMMARY_TURN_KEY)),
                 )?);
                 return Ok(envs);
             }
@@ -3734,7 +3747,7 @@ impl SessionKernel {
                         None,
                         &addr,
                         Some(run_id),
-                        run_state(&addr, run_id, epoch, "aborted"),
+                        run_state(&addr, run_id, epoch, "aborted", Some(BRANCH_SUMMARY_TURN_KEY)),
                     )?);
                 }
                 Some(Ok((turn, gen_id)))
@@ -3810,7 +3823,7 @@ impl SessionKernel {
                         None,
                         &addr,
                         Some(run_id),
-                        run_state(&addr, run_id, epoch, "done"),
+                        run_state(&addr, run_id, epoch, "done", Some(BRANCH_SUMMARY_TURN_KEY)),
                     )?);
                 }
                 Some(Ok(_)) | Some(Err(_)) => {
@@ -3825,7 +3838,7 @@ impl SessionKernel {
                         None,
                         &addr,
                         Some(run_id),
-                        run_state(&addr, run_id, epoch, "failed"),
+                        run_state(&addr, run_id, epoch, "failed", Some(BRANCH_SUMMARY_TURN_KEY)),
                     )?);
                 }
             }
@@ -4505,10 +4518,10 @@ impl SessionKernel {
         steer_reason: Option<&str>,
     ) -> Result<Vec<Envelope>, KernelError> {
         let s = tree::session(tx, &addr.session)?;
-        let (tail, current): (Option<i64>, String) = tx.query_row(
-            "SELECT tail_node_id, status FROM run WHERE id = ?1",
+        let (tail, current, turn_key): (Option<i64>, String, Option<String>) = tx.query_row(
+            "SELECT tail_node_id, status, turn_key FROM run WHERE id = ?1",
             [run_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         if !matches!(current.as_str(), "running" | "parked" | "fenced") {
             // Someone already closed it, for example a `MoveHead` on a parked run.
@@ -4599,7 +4612,7 @@ impl SessionKernel {
             None,
             addr,
             Some(run_id),
-            run_state(addr, run_id, epoch, status),
+            run_state(addr, run_id, epoch, status, turn_key.as_deref()),
         )?);
         if let Some(team) = team::member_for(tx, s.id)? {
             team::mail::run_closed_in_tx(tx, team, s.id, addr, run_id, status, &mut envs)?;
@@ -5522,7 +5535,7 @@ mod tests {
                         None,
                         &addr,
                         Some(1),
-                        run_state(&addr, 1, 1, "done"),
+                        run_state(&addr, 1, 1, "done", None),
                     )?,
                 ))
             })
@@ -5599,7 +5612,7 @@ mod tests {
                         None,
                         &addr,
                         Some(1),
-                        run_state(&addr, 1, 1, "running"),
+                        run_state(&addr, 1, 1, "running", None),
                     )?,
                     tree::log(
                         tx,
@@ -5607,7 +5620,7 @@ mod tests {
                         None,
                         &addr,
                         Some(1),
-                        run_state(&addr, 1, 1, "fenced"),
+                        run_state(&addr, 1, 1, "fenced", None),
                     )?,
                 ))
             })
@@ -5640,7 +5653,7 @@ mod tests {
                     None,
                     &addr,
                     Some(2),
-                    run_state(&addr, 2, 2, "running"),
+                    run_state(&addr, 2, 2, "running", None),
                 )
             })
             .unwrap();

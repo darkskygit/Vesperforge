@@ -877,6 +877,8 @@ pub struct ModelSnapshot {
     pub draining_for_evict: bool,
     pub resident_wired_bytes: u64,
     pub resident_peak_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_wired_bytes: Option<u64>,
     pub measurement: MeasurementKind,
     pub active_lanes: usize,
     pub queued_requests: usize,

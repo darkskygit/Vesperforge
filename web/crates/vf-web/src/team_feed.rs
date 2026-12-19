@@ -1217,7 +1217,7 @@ mod tests {
         }
         lead.apply_server_event(ServerEventEnvelope { seq: 4, event: ServerEvent::RunState {
             session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
-            phase: RunPhase::Done, resume_turn_key: None,
+            phase: RunPhase::Done, turn_key: None, resume_turn_key: None,
         } });
         let rows = weave(&team, &lead, 14_001);
         assert!(matches!(rows.as_slice(), [FeedRow::Lead { turn, post: Some(42) }] if turn.blocks.is_empty() && !turn.is_live));

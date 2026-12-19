@@ -447,6 +447,7 @@ mod tests {
             run_id: run,
             epoch,
             phase,
+            turn_key: None,
             resume_turn_key: None,
         };
         let delta = |epoch, delta: &str| ServerEvent::TokenDelta {
