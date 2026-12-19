@@ -2191,7 +2191,7 @@ impl VfWebApp {
         self.page_frame.actions.iter().find(|action| action.id == id).cloned()
     }
 
-    fn open_plugin_page(&mut self, plugin_id: &str, view_id: &str, param: Option<String>) {
+    pub(super) fn open_plugin_page(&mut self, plugin_id: &str, view_id: &str, param: Option<String>) {
         if !self.state.plugin_pages().any(|(plugin, view)| {
             plugin.plugin_id == plugin_id && view.id == view_id && view.param.is_some() == param.is_some()
         }) { return; }
@@ -2289,7 +2289,7 @@ impl VfWebApp {
                 };
                 if let Some(value) = value { self.state.set_local_value(&act.instance_id, &key, value); }
             }
-            ViewAction::Invoke { tool, args } if (self.global.catalog_loaded && self.global.route.is_some()
+            ViewAction::Invoke { tool, args, then_open } if (self.global.catalog_loaded && self.global.route.is_some()
                 || !session.is_empty() && !self.state.is_read_only_member())
                 && self.state.connection == crate::state::ConnectionStatus::Connected
                 && self.state.plugin_enabled(&act.plugin_id) && (self.plugin_views.pending.is_none() || coalesce) => {
@@ -2298,12 +2298,18 @@ impl VfWebApp {
                     None => Some(json!({})),
                 };
                 if let Some(args) = args {
+                    let then_open = match then_open {
+                        Some(OpenTarget::Page { id, param: None }) => Some((id, None)),
+                        Some(OpenTarget::Page { id, param: Some(expr) }) => view_text(&expr, &ctx).map(|p| (id, Some(p))),
+                        _ => None,
+                    };
                     let label = act.button_label.as_deref().unwrap_or("Confirm").to_owned();
                     let verb = act.button_label.as_deref().unwrap_or("Change");
                     let session = if self.global.route.is_some() { String::new() } else { session };
                     let call = super::plugin_pages::Invocation { session, plugin_title: act.plugin_title,
                         plugin: act.plugin_id, op: self.state.next_op_id(), tool, args, label,
-                        title: format!("{verb} {}?", act.target_title), action: act.id, instance: act.instance_id };
+                        title: format!("{verb} {}?", act.target_title), action: act.id, instance: act.instance_id,
+                        then_open };
                     if self.plugin_views.pending.is_some() || (coalesce && self.plugin_views.confirmation.is_some()) {
                         self.plugin_views.coalesced_next = Some(call);
                     } else {

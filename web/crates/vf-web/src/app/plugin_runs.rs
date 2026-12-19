@@ -432,7 +432,7 @@ mod tests {
             serde_json::from_value(json!({"id":"review","title":"Review","data":{"mix":"state.mix"},
                 "spec":{"sections":[{"kind":"section"}]}})).unwrap());
         let (field, run) = editor_actions(
-            ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()) }, "$doc.mix");
+            ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()), then_open: None }, "$doc.mix");
         app.page_frame.actions = vec![field, run];
         app.handle_hit_action("view:edit", "field", &mut Vec::new());
         app.dispatch_ui_event(UiEvent::EphemeralInput {
@@ -535,7 +535,7 @@ mod tests {
                 serde_json::from_value(json!({"id":"review","title":"Review","data":{"mix":"state.mix","ready":"state.ready"},
                     "spec":{"sections":[{"kind":"section"}]}})).unwrap());
             let (field, mut run) = editor_actions(
-                ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()) }, "$doc.mix");
+                ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()), then_open: None }, "$doc.mix");
             run.disabled = Some("$doc.ready == false".into());
             app.page_frame.actions = vec![field, run];
             app.handle_hit_action("view:edit", "field", &mut Vec::new());
@@ -567,7 +567,7 @@ mod tests {
             let mut app = app();
             if session { pin(&mut app, "review", false); }
             let (mut field, _) = editor_actions(
-                ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()) }, "$doc.mix");
+                ViewAction::Invoke { tool: "set_mix".into(), args: Some("object(\"mix\", $local.value)".into()), then_open: None }, "$doc.mix");
             field.value = json!("new mix");
             let mut intents = Vec::new();
             app.activate_view_action(field, &mut intents);

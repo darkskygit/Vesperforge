@@ -471,7 +471,10 @@ entry exists in the same content snapshot the sandbox can serve. The browser loa
 through the session scoped surface route.
 
 View actions can invoke a declared tool, set local state, open a target or fill the composer.
-A node target can carry templated session and branch identifiers. A viewer target binds
+An `invoke` action can declare an optional `then_open` target that navigates after the call
+succeeds. A `compose` action can declare an optional `attachments` expression that resolves to a
+stored blob hash or an array of up to four blob hashes to attach to the chat draft alongside its
+text. A node target can carry templated session and branch identifiers. A viewer target binds
 a hash or hash array, optional labels and an optional index, and can request comparison.
 The browser sends invocations to `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`.
 A button or item can also declare `kind = "run"` for a costly tool with `confirm = false`.
@@ -622,7 +625,10 @@ Use live state for current values, records for recent history, documents for set
 
 A process plugin that declares `tasks = ["vf.image"]` can return a `backend_task` with the
 image job path, an idempotency key and 1 to 16 items. Each item carries a request and can carry
-a label, an input blob and provenance. The host uses the configured image service and reads
+a label, an input blob, provenance and an optional `display` JSON object of at most 1 KiB. While
+an item is still queued or running, the host exposes `display` verbatim (or `{}` when omitted) as
+the pending item's `meta.provenance` without hardcoding plugin-specific fields. The host uses the
+configured image service and reads
 input images directly from the plugin's stored attachments. It runs items in order, scopes
 their retry keys to the plugin and workspace or user, and keeps generated seeds within 53 bits.
 Jobs report per-item progress and forward cancellation to the active remote job. The host
@@ -636,8 +642,10 @@ result. A recovered task commits the same result as a live one. Every committed 
 receipt records `summary.task = {total, done, cancelled, error?}` (`error` is set only on
 non-cancelled failures), while regular plugin tool calls omit `summary.task`.
 
-The same capability allows `vf.image.catalog` for image and upscale models and their adapters,
-`vf.image.plan` for request planning, and `blobs.pin` for the plugin's own attachments.
+The same capability allows `vf.image.catalog` for image and upscale models and their adapters
+(including a boolean `loras_complete` flag so plugins can pause missing-adapter checks when the
+catalog scan is partial), `vf.image.plan` for request planning, and `blobs.pin` for the plugin's
+own attachments.
 Attachment receipts include saved arguments, the session title and archive state, and image
 dimensions when known. Filtering with `with_attachments=true` happens before pagination.
 With `pinned_only=true`, every returned attachment must be pinned by the caller.

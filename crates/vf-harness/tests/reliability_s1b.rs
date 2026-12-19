@@ -160,7 +160,7 @@ impl Tool for FixtureImageTool {
                     idempotency_key: "fixture-image".into(),
                     endpoint_path: IMAGE_JOBS_PATH.into(),
                     items: vec![vf_harness_proto::jobs::VfImageItem {
-                        label: None, request: json!({"prompt": "image fixture"}), input_blob: None, provenance: Value::Null,
+                        label: None, request: json!({"prompt": "image fixture"}), input_blob: None, provenance: Value::Null, display: None,
                     }],
                     summary_header: None,
                 }),

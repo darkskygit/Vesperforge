@@ -1717,10 +1717,15 @@ mod tests {
                     request: json!({"size": {"mode": "exact", "width": width, "height": height}}),
                     // The second item leaves its pixels to the request.
                     provenance: if slot == 0 {
-                        json!({"width": width, "height": height, "group": "Pier", "cell_label": null,
+                        json!({"width": width, "height": height, "title": "Pier",
                             "frozen_request": {"prompt": "a pier"}, "picks": [1, 2]})
                     } else {
-                        json!({"group": "Pier", "recipe_name": "Coast"})
+                        json!({"title": "Pier", "subtitle": "Coast"})
+                    },
+                    display: if slot == 0 {
+                        Some(json!({"title": "Pier"}))
+                    } else {
+                        Some(json!({"title": "Pier", "subtitle": "Coast"}))
                     },
                 }).collect(),
                 summary_header: None, outputs: Vec::new(), global: true,
@@ -1750,9 +1755,9 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].items, vec![
             json!({"call_node_id": 7, "slot": 0, "pending": true, "width": 832, "height": 1216,
-                "meta": {"provenance": {"group": "Pier"}}}),
+                "meta": {"provenance": {"title": "Pier"}}}),
             json!({"call_node_id": 7, "slot": 1, "pending": true, "width": 1024, "height": 1024,
-                "meta": {"provenance": {"group": "Pier", "recipe_name": "Coast"}}}),
+                "meta": {"provenance": {"title": "Pier", "subtitle": "Coast"}}}),
         ]);
         assert!(started.media_receipts.is_empty());
 
@@ -1920,15 +1925,6 @@ impl Drop for ActiveTaskGuard<'_> {
     }
 }
 
-/// Display fields a pending tile shows. Progress patches resend every task, so they skip the rest.
-const PENDING_PROVENANCE: [&str; 5] = ["group", "group_meta", "cell_label", "recipe_name", "derivation"];
-
-fn pending_provenance(provenance: &Value) -> Value {
-    Value::Object(PENDING_PROVENANCE.iter()
-        .filter_map(|key| provenance.get(*key).filter(|value| !value.is_null()).map(|value| ((*key).to_owned(), value.clone())))
-        .collect())
-}
-
 /// A finished backend task. `active` keeps the task listed until its receipt is published.
 pub(super) struct BackendOutcome<'a> {
     pub output: ToolOutput,
@@ -1966,7 +1962,7 @@ impl ImageBatch {
     fn read(value: &str) -> rusqlite::Result<Self> {
         match serde_json::from_str::<Value>(value) {
             Ok(request) if request.get("items").is_none() => Ok(Self {
-                items: vec![VfImageItem { label: None, request, input_blob: None, provenance: Value::Null }],
+                items: vec![VfImageItem { label: None, request, input_blob: None, provenance: Value::Null, display: None }],
                 summary_header: None,
                 outputs: Vec::new(),
                 global: false,
@@ -2068,6 +2064,17 @@ impl SessionKernel {
         let Some(backend) = self.inner.model.image_backend() else {
             return Ok(BackendOutcome::error("local image service is unavailable", requested));
         };
+        let BackendTaskSpec::VfImage { items, .. } = &spec;
+        for item in items {
+            if let Some(display) = &item.display {
+                if !display.is_object() {
+                    return Ok(BackendOutcome::error("image display metadata must be a JSON object", requested));
+                }
+                if display.to_string().len() > vf_harness_proto::jobs::MAX_IMAGE_DISPLAY_BYTES {
+                    return Ok(BackendOutcome::error("image display metadata exceeds 1 KiB", requested));
+                }
+            }
+        }
         if !spec.valid() {
             return Ok(BackendOutcome::error("invalid image task", requested));
         }
@@ -2127,7 +2134,7 @@ impl SessionKernel {
                 json!({
                     "call_node_id": task.call, "slot": slot, "pending": true,
                     "width": size("width"), "height": size("height"),
-                    "meta": {"provenance": pending_provenance(&item.provenance)},
+                    "meta": {"provenance": item.display.clone().unwrap_or_else(|| json!({}))},
                 })
             }).collect(),
         };

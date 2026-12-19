@@ -33,6 +33,7 @@ pub(crate) struct Invocation {
     pub plugin_title: String,
     pub action: String,
     pub instance: String,
+    pub then_open: Option<(String, Option<String>)>,
 }
 
 impl Invocation {
@@ -359,6 +360,27 @@ impl VfWebApp {
                     };
                     self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
                 } else {
+                    if let Some((view_id, param)) = call.then_open {
+                        let current = match &self.global.route {
+                            Some(crate::global_stage::GlobalRoute::Page { plugin: active, view, param })
+                                if *active == call.plugin => Some((view, param)),
+                            None => match &self.right_stage {
+                                RightStageMode::PluginPanel { plugin_id, view_id, param }
+                                    if *plugin_id == call.plugin => Some((view_id, param)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if call.session.is_empty() == self.global.route.is_some()
+                            && current.is_some_and(|(v, p)| instance(&call.plugin, v, p.as_deref()) == call.instance)
+                        {
+                            if self.global.route.is_some() {
+                                self.open_global_plugin(&call.plugin, Some(&view_id), param, intents);
+                            } else {
+                                self.open_plugin_page(&call.plugin, &view_id, param);
+                            }
+                        }
+                    }
                     self.dispatch_coalesced_plugin_call(intents);
                     let has_run = self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == call.plugin);
                     if self.plugin_views.pending.is_none()

@@ -906,7 +906,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(global["manifest"]["views"].as_array().unwrap().iter().filter(|view| view["param"].is_null())
         .map(|view| view["id"].as_str().unwrap()).collect::<Vec<_>>(), ["create", "library", "gallery"]);
     let declarations = global["manifest"]["capabilities"]["tools"].as_array().unwrap();
-    assert_eq!(declarations.len(), 8);
+    assert_eq!(declarations.len(), 9);
+    assert!(declarations.iter().any(|tool| tool["name"] == "studio.look" && tool["class"] == "read"));
     assert!(declarations.iter().any(|tool| tool["name"] == "studio.workbench" && tool["ui_only"] == true));
     for name in ["studio.delete", "studio.delete_images"] {
         assert!(declarations.iter().any(|tool| tool["name"] == name && tool["confirm"] == true));

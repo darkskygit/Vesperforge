@@ -2031,7 +2031,15 @@ impl ClientState {
             let receipts = &mut data["recent_media_receipts"];
             let mut by_call: BTreeMap<_, _> = std::mem::take(receipts).as_array().into_iter().flatten()
                 .filter_map(|row| Some((row["call_node_id"].as_i64()?, row.clone()))).collect();
-            by_call.extend(patch.media_receipts.into_iter().map(|receipt| (receipt.call_node_id, json!(receipt))));
+            for receipt in patch.media_receipts {
+                let keep_task = receipt.summary.get("task")
+                    .is_some_and(|t| t["cancelled"] == true || t["error"].is_string());
+                if receipt.attachments.is_empty() && !keep_task {
+                    by_call.remove(&receipt.call_node_id);
+                } else {
+                    by_call.insert(receipt.call_node_id, json!(receipt));
+                }
+            }
             let mut rows: Vec<_> = by_call.into_values().collect();
             rows.sort_unstable_by_key(|row| std::cmp::Reverse((row["created_ms"].as_i64(), row["call_node_id"].as_i64())));
             rows.truncate(64);
@@ -4488,7 +4496,8 @@ mod tests {
         state.plugin_view_data.insert("audio".into(), json!({"recent_ui_calls":[{"call_node_id":17}]}));
         let receipt = |call_node_id, created_ms, status: &str| PluginReceipt {
             call_node_id, created_ms, status: status.into(), session_uid: "review".into(),
-            branch_id: "main".into(), tool_name: "analyze".into(), summary: Value::Null, attachments: Vec::new(),
+            branch_id: "main".into(), tool_name: "analyze".into(), summary: Value::Null,
+            attachments: vec![serde_json::from_value(json!({"blob_hash": "aa", "mime": "image/png", "byte_len": 1, "pinned": false})).unwrap()],
         };
         for media_receipts in [vec![receipt(1, 1, "queued"), receipt(2, 3, "succeeded")],
             vec![receipt(1, 2, "succeeded")]]

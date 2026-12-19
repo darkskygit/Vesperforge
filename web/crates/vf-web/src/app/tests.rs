@@ -8053,6 +8053,7 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
                     session: "session".into(), plugin: "studio".into(), op: "op".into(), tool: "delete".into(),
                     args: json!({}), title: "Delete recipe?".into(), label: "Delete".into(),
                     plugin_title: "Image Studio".into(), action: "delete".into(), instance: "studio/recipe/".into(),
+                    then_open: None,
                 },
                 reason: "this action cannot be undone".into(), confirm_focused: false,
             });
@@ -11185,4 +11186,127 @@ fn solo_session_send_opens_own_turn_detail_and_tree_before_placement() {
     let inject_row = rows.iter().find(|r| r.id == 3).expect("inject row in /tree");
     assert_eq!(inject_row.placement(), vf_harness_proto::tree::TreeNavigatePlacement::Before);
     assert_eq!(inject_row.text, "From Release Triage  Check deploy logs");
+}
+
+#[test]
+fn empty_media_receipt_patch_removes_entry_from_recent_media_receipts() {
+    let mut app = rich_app(false);
+    app.state.plugin_registrations.insert(
+        "image-studio".into(),
+        crate::state::PluginRegistration {
+            plugin_id: "image-studio".into(),
+            ..Default::default()
+        },
+    );
+    app.state.plugin_view_data.insert(
+        "image-studio".into(),
+        json!({
+            "recent_media_receipts": [{
+                "call_node_id": 42,
+                "created_ms": 100,
+                "session_uid": "rich",
+                "attachments": [{"blob_hash": "aa", "mime": "image/png"}]
+            }]
+        }),
+    );
+    let patch: vf_harness_proto::events::PluginViewPatch = serde_json::from_value(json!({
+        "plugin_id": "image-studio",
+        "media_receipts": [{
+            "call_node_id": 42,
+            "session_uid": "rich",
+            "branch_id": "main",
+            "tool_name": "studio.generate",
+            "status": "done",
+            "summary": null,
+            "created_ms": 100,
+            "attachments": []
+        }]
+    }))
+    .unwrap();
+    app.state.apply_plugin_view_patch(patch);
+    let rows = app.state.plugin_view_data["image-studio"]["recent_media_receipts"]
+        .as_array()
+        .expect("recent_media_receipts array");
+    assert!(rows.is_empty(), "empty media receipt patch must remove stale entry: {rows:?}");
+}
+
+#[test]
+fn invoke_then_open_ignores_stale_navigation_after_leaving_page() {
+    use crate::inspector::RightStageMode;
+    let mut app = rich_app(false);
+    app.state.plugin_registrations.insert(
+        "image-studio".into(),
+        crate::state::PluginRegistration {
+            plugin_id: "image-studio".into(),
+            views: serde_json::from_value(json!([
+                {"id": "create", "title": "Create", "kind": "spec"},
+                {"id": "library", "title": "Library", "kind": "spec"},
+                {"id": "gallery", "title": "Gallery", "kind": "spec"}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        },
+    );
+    let mut intents = Vec::new();
+    // Global call started on image-studio/library, user left global view before reply arrives.
+    app.global.route = None;
+    app.right_stage = RightStageMode::Closed;
+    let call = super::plugin_pages::Invocation {
+        session: String::new(),
+        plugin_title: "Image Studio".into(),
+        plugin: "image-studio".into(),
+        op: "op-stale-global".into(),
+        tool: "studio.workbench".into(),
+        args: json!({"op": "compare_adapter", "id": "mix.safetensors"}),
+        label: "Compare strengths".into(),
+        title: "Compare strengths?".into(),
+        action: "s0/a0".into(),
+        instance: "image-studio/library/".into(),
+        then_open: Some(("create".into(), None)),
+    };
+    app.plugin_views.pending = Some((call, false));
+    app.plugin_reply(
+        super::plugin_pages::PluginRequest::UiCall,
+        "image-studio".into(),
+        "op-stale-global".into(),
+        200,
+        json!({"is_error": false, "content": "ok"}),
+        &mut intents,
+    );
+    assert!(app.global.route.is_none(), "stale global then_open must not re-enter global stage");
+    assert!(matches!(app.right_stage, RightStageMode::Closed), "stale global then_open must not open right PluginPanel");
+
+    // Global call started on image-studio/library, user switched to image-studio/gallery before reply arrives.
+    app.global.route = Some(crate::global_stage::GlobalRoute::Page {
+        plugin: "image-studio".into(),
+        view: "gallery".into(),
+        param: None,
+    });
+    let call2 = super::plugin_pages::Invocation {
+        session: String::new(),
+        plugin_title: "Image Studio".into(),
+        plugin: "image-studio".into(),
+        op: "op-stale-tab".into(),
+        tool: "studio.workbench".into(),
+        args: json!({"op": "compare_adapter", "id": "mix.safetensors"}),
+        label: "Compare strengths".into(),
+        title: "Compare strengths?".into(),
+        action: "s0/a0".into(),
+        instance: "image-studio/library/".into(),
+        then_open: Some(("create".into(), None)),
+    };
+    app.plugin_views.pending = Some((call2, false));
+    app.plugin_reply(
+        super::plugin_pages::PluginRequest::UiCall,
+        "image-studio".into(),
+        "op-stale-tab".into(),
+        200,
+        json!({"is_error": false, "content": "ok"}),
+        &mut intents,
+    );
+    assert!(matches!(
+        &app.global.route,
+        Some(crate::global_stage::GlobalRoute::Page { plugin, view, .. })
+            if plugin == "image-studio" && view == "gallery"
+    ), "stale tab then_open must not hijack gallery route");
 }

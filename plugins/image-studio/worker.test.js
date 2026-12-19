@@ -67,7 +67,7 @@ function reset() {
   selectedChange = false
   autoSelect = true
   olderGallery = null
-  galleryFilters = { kept: false, recipe: "", model: "" }
+  galleryFilters = { kept: false, recipe: "", model: "", query: "", adapter: "" }
   gallerySelection.clear()
   galleryDismissed.clear()
   fixture.catalog = { models: [
@@ -143,12 +143,14 @@ function mock(method, params) {
       estimated_memory: { peak_bytes: 1200000000 }, issues: [] }
   }
   if (method === "receipts.lookup") {
-    const receipt = fixture.media.find(row => row.attachments.some(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash))
+    const receipt = fixture.media.find(row => (!params.session_uid || row.session_uid === params.session_uid)
+      && row.attachments.some(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash))
     const attachment = receipt?.attachments.find(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash)
     return { found: Boolean(attachment), receipt, attachment, meta: attachment?.meta }
   }
   if (method === "receipts.list") return { receipts: fixture.media.filter(row =>
-    row.call_node_id < (params.before_node_id ?? Infinity)).map(row => ({ ...row,
+    row.call_node_id < (params.before_node_id ?? Infinity)
+    && (!params.session_uid || row.session_uid === params.session_uid)).map(row => ({ ...row,
       attachments: row.attachments.filter(item => !params.pinned_only || item.pinned),
     })).filter(row => row.attachments.length).slice(0, params.limit) }
   if (method === "receipts.delete_attachments") {
@@ -191,24 +193,24 @@ function drain() {
   }
   return responses
 }
-function start(tool, args = {}, caller = "agent") {
+function start(tool, args = {}, caller = "agent", sessionUid = null) {
   const id = ++testCallId
-  exports.service({ id, method: "tool.call", params: { name: `studio.${tool}`, args, caller } })
+  exports.service({ id, method: "tool.call", params: { name: `studio.${tool}`, args, caller, session_uid: sessionUid } })
   return id
 }
-function call(tool, args = {}, caller = "agent") {
-  const id = start(tool, args, caller)
+function call(tool, args = {}, caller = "agent", sessionUid = null) {
+  const id = start(tool, args, caller, sessionUid)
   const result = drain()[id]
   assert(result, `Missing result from ${tool}`)
   return result
 }
-function ok(tool, args, caller) {
-  const result = call(tool, args, caller)
+function ok(tool, args, caller, sessionUid = null) {
+  const result = call(tool, args, caller, sessionUid)
   assert(!result.is_error, result.content)
   return result
 }
-function bad(tool, args, pattern, caller) {
-  const result = call(tool, args, caller)
+function bad(tool, args, pattern, caller, sessionUid = null) {
+  const result = call(tool, args, caller, sessionUid)
   assert(result.is_error, `Expected error, got ${JSON.stringify(result)}`)
   assert(pattern.test(result.content), result.content)
 }
@@ -1257,6 +1259,230 @@ test("Gallery dismiss persists in workbench docs across restarts and respects su
   eq(canRetry(explicitFail), true)
   eq(isVisibleFailure(partialFail, "|99|"), true)
   eq(canRetry(partialFail), false)
+})
+test("studio.look enforces same-session fence, dedupes up to 4 images and omits meta", () => {
+  reset()
+  const gen1 = ok("generate", { prompt: "harbor" })
+  const gen2 = ok("generate", { prompt: "lighthouse" })
+  const genOther = ok("generate", { prompt: "secret forest" })
+  const h1 = receiptFrom(gen1.backend_task.items[0], 11)
+  fixture.media[0].session_uid = "sess-a"
+  const h2 = receiptFrom(gen2.backend_task.items[0], 12)
+  fixture.media[0].session_uid = "sess-a"
+  receiptFrom(genOther.backend_task.items[0], 13)
+  fixture.media[0].session_uid = "sess-b"
+  bad("look", { images: ["#11"] }, /active chat session/)
+  bad("look", { images: ["#13"] }, /unavailable in this chat/, "agent", "sess-a")
+  bad("look", { images: ["#11", "#12", "#11", "#12", "#11"] }, /1 to 4/, "agent", "sess-a")
+  const looked = ok("look", { images: ["#11", "#12", "#11"] }, "agent", "sess-a")
+  eq(looked.attachments, [
+    { blob_hash: h1, mime: "image/png", audience: "model_only" },
+    { blob_hash: h2, mime: "image/png", audience: "model_only" },
+  ])
+  assert(!owns(looked.attachments[0], "meta"))
+  assert(looked.content.includes("#11") && looked.content.includes("#12"))
+})
+test("studio.read images supports cross-session lookup, 2 to 4 image diff and session-scoped search", () => {
+  reset()
+  const g1 = ok("generate", { prompt: "harbor dawn", params: { steps: 20, cfg: 4, seed: 101 } })
+  const g2 = ok("generate", { prompt: "harbor dusk", params: { steps: 28, cfg: 4, seed: 202 } })
+  const g3 = ok("generate", { prompt: "mountain snow", params: { steps: 20, cfg: 4, seed: 303 } })
+  receiptFrom(g1.backend_task.items[0], 21, { effective: { model: "image-a", steps: 20, cfg: 4, sampler: "euler" } })
+  fixture.media[0].session_uid = "sess-a"
+  receiptFrom(g2.backend_task.items[0], 22, { effective: { model: "image-a", steps: 28, cfg: 4, sampler: "euler" } })
+  fixture.media[0].session_uid = "sess-b"
+  receiptFrom(g3.backend_task.items[0], 23, { effective: { model: "image-a", steps: 20, cfg: 4, sampler: "euler" } })
+  fixture.media[0].session_uid = "sess-a"
+  // Single image lookup works cross-session by explicit ordinal.
+  const single = ok("read", { section: "images", path: "#22" }, "agent", "sess-a")
+  assert(single.content.includes("#22") && single.content.includes("harbor dusk") && single.content.includes("steps 28"))
+  // Parameter diff shows only differing fields and collapses shared fields into Same.
+  const diff = ok("read", { section: "images", images: ["#21", "#22"] }, "agent", "sess-a")
+  assert(diff.content.includes("steps: #21=20 | #22=28"))
+  assert(diff.content.includes("prompt: #21=harbor dawn | #22=harbor dusk"))
+  assert(diff.content.includes("Same:") && diff.content.includes("cfg=4"))
+  assert(!diff.content.includes("cfg: #21"))
+  // Listing and keyword search require session_uid and stay within the active session.
+  bad("read", { section: "images" }, /active chat session/)
+  const listed = ok("read", { section: "images" }, "agent", "sess-a")
+  assert(listed.content.includes("#21") && listed.content.includes("#23") && !listed.content.includes("#22"))
+  const searched = ok("read", { section: "images", query: "mountain" }, "agent", "sess-a")
+  assert(searched.content.includes("#23") && !searched.content.includes("#21"))
+})
+test("modify_of inherits frozen request with overrides, new seed, conflict checks and digest checks", () => {
+  reset()
+  const g1 = ok("generate", { prompt: "harbor dawn", params: { steps: 20, cfg: 4, seed: 777 }, adapters: [{ file: "mix.safetensors", scale: 0.7 }] })
+  receiptFrom(g1.backend_task.items[0], 31)
+  bad("generate", { modify_of: "#31", replay_of: "#31" }, /only one of/)
+  bad("generate", { modify_of: "#31", recipe: "portraits" }, /cannot take recipe/)
+  const planned = ok("plan", { modify_of: "#31", prompt: "harbor dusk", params: { steps: 30 } })
+  assert(planned.content.includes("Ready") && planned.content.includes("Seed: random"))
+  const gen = ok("generate", { modify_of: "#31", prompt: "harbor dusk", params: { steps: 30 } })
+  const item = gen.backend_task.items[0]
+  eq(item.request.prompt, "harbor dusk")
+  eq(item.request.steps, 30)
+  eq(item.request.cfg, 4)
+  assert(item.request.seed !== 777)
+  eq(item.provenance.derivation, "modify")
+  eq(item.provenance.source_ordinal, 31)
+  // Pending display metadata is attached and bounded.
+  assert(item.display && typeof item.display === "object" && !Array.isArray(item.display))
+  assert(utf8Size(JSON.stringify(item.display)) <= 1024)
+  eq(item.display.derivation, "modify")
+  // Sweep with modify_of.
+  const sweep = ok("generate", { modify_of: "#31", vary: { target: "cfg", values: [3, 5, 7] } })
+  eq(sweep.backend_task.items.length, 3)
+  eq(sweep.backend_task.items.map(row => row.request.cfg), [3, 5, 7])
+  // Digest blocker enforced like vary_of.
+  fixture.catalog.loras[0].sha256 = "lora-changed"
+  bad("generate", { modify_of: "#31", prompt: "harbor dusk" }, /has changed since #31/)
+})
+test("Gallery query and adapter filters and selection ordinals_text work together", () => {
+  reset()
+  const g1 = ok("generate", { prompt: "red lantern", adapters: [{ file: "mix.safetensors", scale: 0.8 }] })
+  const g2 = ok("generate", { prompt: "blue ocean" })
+  const h1 = receiptFrom(g1.backend_task.items[0], 41)
+  const h2 = receiptFrom(g2.backend_task.items[0], 42)
+  wb("gallery_filter", { field: "query", value: "lantern" })
+  eq(fixture.state.gallery.images.map(row => row.meta.ordinal), [41])
+  wb("gallery_filter", { field: "query", value: "" })
+  wb("gallery_filter", { field: "adapter", value: "mix.safetensors" })
+  eq(fixture.state.gallery.images.map(row => row.meta.ordinal), [41])
+  wb("gallery_filter", { field: "adapter", value: "" })
+  wb("gallery_select", { value: 41 })
+  wb("gallery_select", { value: 42 })
+  eq(fixture.state.gallery_selection.ordinals_text, "#41 #42")
+  eq(fixture.state.gallery_selection.hashes, [h1, h2])
+})
+test("compare_adapter prepares strength sweep and Save as creates a new recipe", () => {
+  composition()
+  wb("compare_adapter", { id: "mix.safetensors" })
+  eq(fixture.state.workbench.draft.mode, "compare")
+  eq(fixture.state.workbench.draft.vary.target, "adapter:mix.safetensors")
+  eq(fixture.state.workbench.draft.vary.values, [0, 0.4, 0.8, 1])
+  // Save as on a named recipe creates a separate recipe instead of overwriting.
+  ok("workbench", { op: "switch", value: "portraits" }, "ui")
+  ok("workbench", { op: "save", value: "Portraits Copy" }, "ui")
+  assert(owns(fixture.collections.recipes, "portraits"))
+  assert(owns(fixture.collections.recipes, "portraits-copy"))
+  eq(fixture.state.workbench.recipe_id, "portraits-copy")
+})
+test("multi-model same-filename adapters stay distinct and loras_complete false pauses missing checks", () => {
+  reset()
+  fixture.catalog.models[1].image_capabilities.supports_loras = true
+  fixture.catalog.loras = [
+    { model: "image-a", name: "shared.safetensors", sha256: "sha-a", trigger_words: ["alpha"] },
+    { model: "image-b", name: "shared.safetensors", sha256: "sha-b", trigger_words: ["beta"] },
+  ]
+  wb("refresh")
+  const files = fixture.state.library.files.filter(row => row.file === "shared.safetensors")
+  eq(files.length, 2)
+  eq(files.map(row => row.route), ["adapter:image-a:shared.safetensors", "adapter:image-b:shared.safetensors"])
+  const data = liveData()
+  eq(profileFor(data, fixture.catalog, "shared.safetensors", "image-a").adapter.sha256, "sha-a")
+  eq(profileFor(data, fixture.catalog, "shared.safetensors", "image-b").adapter.sha256, "sha-b")
+  // When loras_complete is false, missing checks and relink are paused and warning flag is exposed.
+  put("adapters", "ghost", { schema: 1, id: "ghost", file: "gone.safetensors", label: "Ghost", default_scale: 0.8,
+    default_sets: [], prompt_sets: [], last_seen_sha256: "sha-a" })
+  fixture.catalog.loras_complete = false
+  wb("refresh")
+  eq(fixture.state.workbench.catalog_incomplete, true)
+  eq(fixture.state.library.catalog_incomplete, true)
+  const ghost = fixture.state.library.adapters.find(row => row.file === "gone.safetensors")
+  eq(ghost.missing, false)
+  eq(ghost.relink, null)
+  const plan = ok("plan", { prompt: "coast", adapters: [{ file: "gone.safetensors", scale: 0.8 }] })
+  assert(plan.content.startsWith("Ready"))
+  bad("save", { target: "adapter", path: "ghost", adapter: { relink_to: "shared.safetensors" } }, /paused/)
+})
+test("multi-model @<model> adapter keys support acknowledge and narrow-screen default_scale edits", () => {
+  reset()
+  fixture.catalog.models[1].image_capabilities.supports_loras = true
+  fixture.catalog.loras = [
+    { model: "image-a", name: "shared.safetensors", sha256: "sha-a-new", trigger_words: ["alpha"] },
+    { model: "image-b", name: "shared.safetensors", sha256: "sha-b-new", trigger_words: ["beta"] },
+  ]
+  put("adapters", "shared", { schema: 1, id: "shared", file: "shared.safetensors", label: "Shared", default_scale: 0.7,
+    default_sets: [], prompt_sets: [], last_seen_sha256: "sha-old" })
+  wb("refresh")
+  const rows = fixture.state.library.adapters.filter(row => row.file === "shared.safetensors")
+  eq(rows.map(row => row.key), ["shared@image-a", "shared@image-b"])
+  // Acknowledge on image-b composite key writes image-b's sha256 without throwing Unknown adapter.
+  ok("workbench", { op: "acknowledge", id: "shared@image-b" }, "ui")
+  eq(fixture.collections.adapters.shared.value.last_seen_sha256, "sha-b-new")
+  // Narrow-screen default_scale edit passes composite key + file and updates existing profile.
+  ok("save", { target: "adapter", path: "shared@image-a", adapter: { file: "shared.safetensors", default_scale: 0.55 } }, "ui")
+  eq(fixture.collections.adapters.shared.value.default_scale, 0.55)
+})
+test("agent studio.delete_images enforces calling session fence while ui gallery deletes globally", () => {
+  composition()
+  const gen = ok("generate", { recipe: "portraits", params: { seed: 91 } }).backend_task.items[0]
+  const h1 = receiptFrom(gen, 51)
+  const h2 = receiptFrom(gen, 52)
+  assert(h1 && h2)
+  // Agent in session-51 cannot delete session-52's image.
+  bad("delete_images", { ordinals: [52] }, /unavailable in this chat/, "agent", "session-51")
+  // Agent in session-51 can delete session-51's own image.
+  ok("delete_images", { ordinals: [51] }, "agent", "session-51")
+  // UI caller can still delete session-52's image globally.
+  ok("delete_images", { ordinals: [52] }, "ui", "session-51")
+})
+test("Save as and save_as_recipe reject duplicate recipe names", () => {
+  composition()
+  ok("workbench", { op: "switch", value: "portraits" }, "ui")
+  bad("workbench", { op: "save", value: "Portraits" }, /already exists/, "ui")
+  const gen = ok("generate", { recipe: "portraits", params: { seed: 92 } }).backend_task.items[0]
+  receiptFrom(gen, 61)
+  bad("workbench", { op: "save_as_recipe", image: "#61", value: "Portraits" }, /already exists/, "ui")
+})
+test("adapter detail preserves label without title override, exposes profile_label and per-file on_disk", () => {
+  reset()
+  fixture.catalog.models[1].image_capabilities.supports_loras = true
+  fixture.catalog.loras = [
+    { model: "image-a", name: "cinematic.safetensors", sha256: "sha-a", trigger_words: ["film"] },
+    { model: "image-b", name: "cinematic.safetensors", sha256: "sha-b", trigger_words: ["film"] },
+  ]
+  put("adapters", "cinematic", { schema: 1, id: "cinematic", file: "cinematic.safetensors", label: "Cinematic Light", default_scale: 0.75, default_sets: [], prompt_sets: [] })
+  put("adapters", "ghost", { schema: 1, id: "ghost", file: "gone.safetensors", label: "Ghost", default_scale: 0.5, default_sets: [], prompt_sets: [] })
+  fixture.catalog.loras_complete = false
+  wb("refresh")
+  ok("workbench", { op: "open", value: { target: "adapter", path: "cinematic@image-a" } }, "ui")
+  eq(fixture.state.detail.title, undefined)
+  eq(fixture.state.detail.label, "Cinematic Light (image-a)")
+  eq(fixture.state.detail.profile_label, "Cinematic Light")
+  eq(fixture.state.detail.file_title, "cinematic.safetensors (image-a)")
+  eq(fixture.state.detail.on_disk, true)
+  eq(fixture.state.detail.missing, false)
+  ok("workbench", { op: "open", value: { target: "adapter", path: "ghost" } }, "ui")
+  eq(fixture.state.detail.title, undefined)
+  eq(fixture.state.detail.label, "Ghost")
+  eq(fixture.state.detail.on_disk, false)
+  eq(fixture.state.detail.missing, false)
+})
+test("loras_complete false emits Create warning issue for enabled unverified adapter", () => {
+  reset()
+  fixture.catalog.loras = [{ model: "image-a", name: "present.safetensors", sha256: "sha-p" }]
+  put("adapters", "ghost", { schema: 1, id: "ghost", file: "gone.safetensors", label: "Ghost", default_scale: 0.8, default_sets: [], prompt_sets: [] })
+  ok("workbench", { op: "set_adapter", file: "gone.safetensors", value: { enabled: true, scale: 0.8 } }, "ui")
+  fixture.catalog.loras_complete = false
+  wb("refresh")
+  const warnings = fixture.state.workbench.issues.filter(row => row.severity === "warning")
+  eq(warnings.length, 1)
+  eq(warnings[0].message, "Some adapter files could not be read. gone.safetensors could not be verified.")
+  eq(warnings[0].action, null)
+})
+test("studio.read routes #image path and images array automatically when section is omitted or overview", () => {
+  composition()
+  const gen1 = ok("generate", { recipe: "portraits", params: { seed: 101 } }).backend_task.items[0]
+  const gen2 = ok("generate", { recipe: "portraits", params: { seed: 102, cfg: 9 } }).backend_task.items[0]
+  receiptFrom(gen1, 71)
+  receiptFrom(gen2, 72)
+  const single = ok("read", { path: "#71" })
+  assert(single.content.includes("#71"))
+  const diff = ok("read", { images: ["#71", "#72"] })
+  assert(diff.content.includes("#71") && diff.content.includes("#72"))
+  const overviewSingle = ok("read", { section: "overview", path: "#71" })
+  assert(overviewSingle.content.includes("#71"))
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

@@ -43,15 +43,33 @@ where
 #[derive(Default)]
 struct StubState {
     requests: Mutex<Vec<(String, String)>>,
+    model_images: Mutex<Vec<Vec<u8>>>,
     check_arrived: tokio::sync::Notify,
     release_check: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
-struct Stub(Router);
+struct Stub {
+    router: Router,
+    state: Arc<StubState>,
+    catalog: Arc<vf_harness::kernel::model::ModelCatalog>,
+}
 
 fn stub() -> (Stub, Arc<StubState>) {
     let state = Arc::new(StubState::default());
+    let catalog = vf_harness::kernel::model::ModelCatalog::dynamic();
+    catalog.update_dynamic(
+        vec![vf_harness_proto::session::ModelOption {
+            id: "vision-a".into(),
+            efforts: Vec::new(),
+            status: vf_harness_proto::models::ModelStatus {
+                input_modalities: Some(vec!["text".into(), "image".into()]),
+                ..Default::default()
+            },
+        }],
+        Some("vision-a".into()),
+    );
+    let catalog = Arc::new(catalog);
     let router = Router::new()
         .route(IMAGE_JOBS_PATH, post(|State(state): State<Arc<StubState>>, Json(body): Json<Value>| async move {
             let key = body["idempotency_key"].as_str().unwrap();
@@ -97,7 +115,7 @@ fn stub() -> (Stub, Arc<StubState>) {
         }))
         .route("/vf/v1/assets/{id}", get(|| async { ([("content-type", "image/png")], "image bytes") }))
         .with_state(state.clone());
-    (Stub(router), state)
+    (Stub { router, state: state.clone(), catalog }, state)
 }
 
 impl ImageBackend for Stub {
@@ -125,7 +143,7 @@ impl ImageBackend for Stub {
                 .header("content-type", "application/json")
                 .body(body)
                 .unwrap();
-            let response = route(self.0.clone(), request).await;
+            let response = route(self.router.clone(), request).await;
             if response.status().is_server_error() {
                 return Err(BackendError::Retry);
             }
@@ -140,7 +158,7 @@ impl ImageBackend for Stub {
                 .uri(format!("/vf/v1/assets/{id}"))
                 .body(Body::empty())
                 .unwrap();
-            let response = route(self.0.clone(), request).await;
+            let response = route(self.router.clone(), request).await;
             Ok(BackendImage {
                 mime: response.headers()["content-type"].to_str().unwrap().into(),
                 bytes: to_bytes(response.into_body(), 16_384)
@@ -156,6 +174,38 @@ impl Model for Stub {
     fn family(&self) -> &str {
         "fixture"
     }
+    fn catalog(&self) -> Option<&vf_harness::kernel::model::ModelCatalog> {
+        Some(self.catalog.as_ref())
+    }
+    fn model_metadata(&self) -> BoxFuture<'_, Option<vf_harness::kernel::model::ModelMetadata>> {
+        Box::pin(async {
+            let mut models = std::collections::BTreeMap::new();
+            models.insert(
+                "vision-a".into(),
+                vf_harness_proto::models::ModelStatus {
+                    input_modalities: Some(vec!["text".into(), "image".into()]),
+                    ..Default::default()
+                },
+            );
+            Some(vf_harness::kernel::model::ModelMetadata {
+                windows: std::collections::BTreeMap::from([("vision-a".into(), Some(128_000))]),
+                status: vf_harness_proto::models::ModelCatalogStatus {
+                    models,
+                    ..Default::default()
+                },
+            })
+        })
+    }
+    fn identity(
+        &self,
+        _: Option<&vf_harness_proto::models::ModelSelection>,
+    ) -> Option<vf_harness::kernel::model::ModelIdentity> {
+        Some(vf_harness::kernel::model::ModelIdentity {
+            provider: "fixture".into(),
+            protocol: "fixture".into(),
+            model: "vision-a".into(),
+        })
+    }
     fn image_backend(&self) -> Option<Box<dyn ImageBackend + '_>> {
         Some(Box::new(self.clone()))
     }
@@ -166,7 +216,36 @@ impl Model for Stub {
         _: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(async move {
-            if request.messages.iter().any(|message| {
+            for message in &request.messages {
+                if let vf_harness::kernel::model::Message::User { images, .. } = message {
+                    for image in images {
+                        self.state.model_images.lock().unwrap().push(image.data.to_vec());
+                    }
+                }
+            }
+            let text = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    vf_harness::kernel::model::Message::User { text, images, .. } if images.is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            let last_user_pos = request
+                .messages
+                .iter()
+                .rposition(|message| matches!(
+                    message,
+                    vf_harness::kernel::model::Message::User { images, .. } if images.is_empty()
+                ))
+                .unwrap_or(0);
+            let done_slice = if text.starts_with("look:") {
+                &request.messages[last_user_pos..]
+            } else {
+                &request.messages[..]
+            };
+            if done_slice.iter().any(|message| {
                 matches!(
                     message,
                     vf_harness::kernel::model::Message::ToolResult { .. }
@@ -177,15 +256,17 @@ impl Model for Stub {
                     ..Default::default()
                 });
             }
-            let text = request
-                .messages
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    vf_harness::kernel::model::Message::User { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .unwrap();
+            if let Some(blob_hash) = text.strip_prefix("look:") {
+                return Ok(ModelTurn {
+                    tool_calls: vec![ToolCallReq {
+                        call_id: "look-call".into(),
+                        name: "look_image".into(),
+                        args: json!({"blob_hash": blob_hash}),
+                        thought: None,
+                    }],
+                    ..Default::default()
+                });
+            }
             Ok(ModelTurn {
                 tool_calls: vec![ToolCallReq {
                     call_id: "image-call".into(),
@@ -221,13 +302,21 @@ impl Tool for ImageTool {
                 return (ToolOutput::error("invalid prompt"), StatePatch::default(), ToolExtras::default());
             }
             let item = |label: Option<&str>, prompt: &str, provenance| vf_harness_proto::jobs::VfImageItem {
-                label: label.map(Into::into), request: json!({"prompt": prompt}), input_blob: None, provenance,
+                label: label.map(Into::into), request: json!({"prompt": prompt}), input_blob: None, provenance, display: None,
             };
             let items = match args["prompt"].as_str() {
                 Some("partial") => vec![item(Some("Cell 1"), "completed", Value::Null), item(Some("Cell 2"), "restarted", Value::Null)],
                 Some("large") => vec![item(None, "large", json!({"text": "p".repeat(11 * 1024)}))],
+                Some("display-non-object") => vec![vf_harness_proto::jobs::VfImageItem {
+                    label: None, request: json!({"prompt": "completed"}), input_blob: None, provenance: Value::Null,
+                    display: Some(json!("not-an-object")),
+                }],
+                Some("display-too-large") => vec![vf_harness_proto::jobs::VfImageItem {
+                    label: None, request: json!({"prompt": "completed"}), input_blob: None, provenance: Value::Null,
+                    display: Some(json!({"pad": "x".repeat(1025)})),
+                }],
                 _ => vec![vf_harness_proto::jobs::VfImageItem {
-                    label: None, request: args, input_blob: None, provenance: Value::Null,
+                    label: None, request: args, input_blob: None, provenance: Value::Null, display: None,
                 }],
             };
             (
@@ -247,12 +336,55 @@ impl Tool for ImageTool {
     }
 }
 
+struct LookTool(ToolSpec);
+
+impl Tool for LookTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::ok("looked") })
+    }
+
+    fn call_with_extras<'a>(
+        &'a self,
+        args: Value,
+        _: &'a ToolCtx,
+        _: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
+        Box::pin(async move {
+            let blob_hash = args["blob_hash"].as_str().unwrap_or_default().to_string();
+            (
+                ToolOutput::ok("Inspected #1"),
+                StatePatch::default(),
+                ToolExtras {
+                    attachments: vec![vf_harness_proto::tree::ToolAttachment {
+                        blob_hash,
+                        mime: "image/png".into(),
+                        audience: vf_harness_proto::tree::AttachmentAudience::ModelOnly,
+                        meta: None,
+                    }],
+                    backend_task: None,
+                },
+            )
+        })
+    }
+}
+
 fn start(path: &Path, stub: Stub) -> SessionKernel {
     let mut items = builtin::core_contributions_with_memory(PermissionMode::FullAccess, false);
     items.push(Contribution { origin: Origin::UserGlobal, plugin_id: "image".into(), order: 0,
         item: Item::Tool(Arc::new(ImageTool(ToolSpec { name: "generate_image".into(),
             description: "Generate an image".into(),
             parameters: json!({"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}),
+            class: ExecClass::Plugin,
+        }))),
+    });
+    items.push(Contribution { origin: Origin::UserGlobal, plugin_id: "image".into(), order: 1,
+        item: Item::Tool(Arc::new(LookTool(ToolSpec { name: "look_image".into(),
+            description: "Inspect an image".into(),
+            parameters: json!({"type": "object", "properties": {"blob_hash": {"type": "string"}}, "required": ["blob_hash"]}),
             class: ExecClass::Plugin,
         }))),
     });
@@ -279,7 +411,7 @@ async fn begin(kernel: &SessionKernel, addr: &SessionAddr, prompt: &str) -> Even
     kernel
         .dispatch(KernelCommand::Prompt {
             addr: addr.clone(),
-            op: OpId("image-test".into()),
+            op: OpId(format!("image-test-{prompt}")),
             content: vec![ContentPart::Text {
                 text: prompt.into(),
             }],
@@ -860,4 +992,73 @@ async fn image_metadata_fits_the_result_and_provenance_limits_without_spending_o
     assert_eq!(meta["provenance"]["text"].as_str().unwrap().len(), 11 * 1024);
     assert_eq!(meta["result"]["note"].as_str().unwrap().len(), 6 * 1024);
     assert!(meta.to_string().len() > 16 * 1024);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_display_metadata_is_rejected_before_running_backend_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+
+    let bad_type = new_session(&kernel, &dir.path().join("bad-type")).await;
+    run_to_done(&kernel, &bad_type, "display-non-object").await;
+    let result = image_result(&kernel, &bad_type, "image-call");
+    assert_eq!(result.meta.as_ref().unwrap()["is_error"], true);
+    assert!(result.body.contains("JSON object"), "{}", result.body);
+
+    let too_large = new_session(&kernel, &dir.path().join("too-large")).await;
+    run_to_done(&kernel, &too_large, "display-too-large").await;
+    let result = image_result(&kernel, &too_large, "image-call");
+    assert_eq!(result.meta.as_ref().unwrap()["is_error"], true);
+    assert!(result.body.contains("1 KiB"), "{}", result.body);
+
+    assert!(state.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_only_tool_attachment_stays_out_of_media_receipts_and_user_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+    let addr = new_session(&kernel, &dir.path().join("workspace")).await;
+
+    run_to_done(&kernel, &addr, "completed").await;
+    let media_query = ReceiptQuery { with_attachments: true, tool_name: None, ..query() };
+    let receipts_before = kernel.plugin_receipts("image", &media_query).unwrap();
+    assert_eq!(receipts_before.len(), 1);
+    assert_eq!(receipts_before[0].attachments.len(), 1);
+    let blob_hash = receipts_before[0].attachments[0].blob_hash.clone();
+    assert_eq!(receipts_before[0].attachments[0].meta.as_ref().unwrap()["ordinal"], 1);
+
+    let mut look_events = begin(&kernel, &addr, &format!("look:{blob_hash}")).await;
+    let mut media_patches = Vec::new();
+    loop {
+        let ev = look_events.next().await.expect("event stream open").ev;
+        if let ServerEvent::PluginViewPatch(patch) = &ev
+            && !patch.media_receipts.is_empty()
+        {
+            media_patches.push(patch.media_receipts.clone());
+        }
+        if matches!(ev, ServerEvent::RunState { phase: RunPhase::Done, .. }) {
+            break;
+        }
+    }
+    assert!(media_patches.is_empty(), "ModelOnly attachment must not broadcast media_receipts patches");
+
+    // 1. receipts.media count, attachment count and #1 ownership stay unchanged.
+    let receipts_after = kernel.plugin_receipts("image", &media_query).unwrap();
+    assert_eq!(receipts_after.len(), receipts_before.len());
+    assert_eq!(receipts_after[0].attachments.len(), 1);
+    assert_eq!(receipts_after[0].attachments[0].blob_hash, blob_hash);
+    assert_eq!(receipts_after[0].attachments[0].meta.as_ref().unwrap()["ordinal"], 1);
+
+    // 2. User-facing snapshot (include_model_only=false) hides the ModelOnly attachment.
+    let look_result = image_result(&kernel, &addr, "look-call");
+    assert_eq!(look_result.meta.as_ref().unwrap()["is_error"], false, "{}", look_result.body);
+    assert!(look_result.blobs.is_empty());
+
+    // 3. The model path receives the ModelOnly image bytes.
+    let seen = state.model_images.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0], b"image bytes");
 }

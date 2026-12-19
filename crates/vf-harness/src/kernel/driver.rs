@@ -4076,7 +4076,11 @@ impl SessionKernel {
             }
         };
         let media_plugin = match &outcome {
-            Outcome::Plugin(_, _, plugin, attachments, _) if !attachments.is_empty() => Some(plugin.clone()),
+            Outcome::Plugin(_, _, plugin, attachments, _)
+                if attachments.iter().any(|a| a.audience != vf_harness_proto::tree::AttachmentAudience::ModelOnly) =>
+            {
+                Some(plugin.clone())
+            }
             _ => None,
         };
         let (kernel, branch, run, request) = (self.clone(), addr.clone(), start.clone(), call.clone());

@@ -125,6 +125,19 @@ pub struct VfImageItem {
     pub input_blob: Option<String>,
     #[serde(default)]
     pub provenance: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<serde_json::Value>,
+}
+
+pub const MAX_IMAGE_DISPLAY_BYTES: usize = 1024;
+
+impl VfImageItem {
+    /// Checks that optional pending display metadata is a JSON object within 1 KiB.
+    pub fn display_valid(&self) -> bool {
+        self.display.as_ref().is_none_or(|value| {
+            value.is_object() && value.to_string().len() <= MAX_IMAGE_DISPLAY_BYTES
+        })
+    }
 }
 
 /// Work a plugin delegates to a configured host service.
@@ -164,7 +177,7 @@ impl<'de> Deserialize<'de> for BackendTaskSpec {
             (Some(items), None) => items,
             // Installed workers and persisted jobs can still carry a single request.
             (None, Some(request)) => vec![VfImageItem {
-                label: None, request, input_blob: None, provenance: serde_json::Value::Null,
+                label: None, request, input_blob: None, provenance: serde_json::Value::Null, display: None,
             }],
             _ => return Err(serde::de::Error::custom("provide image items or a single request")),
         };
@@ -177,7 +190,7 @@ impl BackendTaskSpec {
         let Self::VfImage { idempotency_key, endpoint_path, items, .. } = self;
         endpoint_path == IMAGE_JOBS_PATH
             && (1..=16).contains(&items.len())
-            && items.iter().all(|item| item.request.is_object())
+            && items.iter().all(|item| item.request.is_object() && item.display_valid())
             && (1..=128).contains(&idempotency_key.len())
             && idempotency_key.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
     }
@@ -210,6 +223,15 @@ mod image_task_tests {
         wire.as_object_mut().unwrap().remove("request");
         for (count, valid) in [(0, false), (1, true), (16, true), (17, false)] {
             wire["items"] = json!(vec![item.clone(); count]);
+            assert_eq!(serde_json::from_value::<BackendTaskSpec>(wire.clone()).unwrap().valid(), valid);
+        }
+        for (display, valid) in [
+            (json!({"title": "Batch", "subtitle": "A"}), true),
+            (json!([1, 2, 3]), false),
+            (json!("plain"), false),
+            (json!({"pad": "x".repeat(MAX_IMAGE_DISPLAY_BYTES)}), false),
+        ] {
+            wire["items"] = json!([{"request": {"prompt": "fixture"}, "display": display}]);
             assert_eq!(serde_json::from_value::<BackendTaskSpec>(wire.clone()).unwrap().valid(), valid);
         }
     }

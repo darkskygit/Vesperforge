@@ -296,5 +296,50 @@ impl SessionKernel {
         if let Some(call) = call { self.patch_media_receipt(plugin, call, None); }
         Ok(())
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_harness_proto::tree::AttachmentAudience;
+
+    #[test]
+    fn model_only_attachment_is_visible_only_when_audiences_include_it() {
+        let hash = "aa".repeat(32);
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(super::super::db::SCHEMA).unwrap();
+        let look_result = super::super::db::write_tx(&mut conn, |tx| -> Result<i64, KernelError> {
+            tx.execute("INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (1, 's1', '/tmp', 1)", [])?;
+            let call = super::super::tree::insert_node(tx, 1, super::super::tree::NewNode {
+                parent: None, gen_id: None, kind: vf_harness_proto::tree::NodeKind::ToolCall,
+                call_node_id: None, call_id: Some("look-1"), body: "", meta: Some(json!({"tool": "studio.look"})),
+            })?;
+            let result = super::super::tree::insert_node(tx, 1, super::super::tree::NewNode {
+                parent: Some(call), gen_id: None, kind: vf_harness_proto::tree::NodeKind::ToolResult,
+                call_node_id: Some(call), call_id: Some("look-1"), body: "Inspected #1",
+                meta: Some(json!({"tool": "studio.look", "is_error": false, "plugin_id": "image-studio"})),
+            })?;
+            let raw_hash = super::super::blob::parse_hash(&hash)?;
+            tx.execute(
+                "INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len, audience)
+                 VALUES (?1, 'attachment:000', ?2, ?2, 'image/png', 16, 'model_only')",
+                params![result, raw_hash.as_bytes().as_slice()],
+            )?;
+            index(tx, call, "image-studio", "studio.look", 1, "main", "done", result, None)?;
+            Ok(result)
+        }).unwrap();
+
+        let hidden = super::super::tree::node(&conn, "s1", look_result).unwrap();
+        assert!(hidden.blobs.is_empty());
+
+        let shown = super::super::tree::node_with_audiences(&conn, "s1", look_result, true).unwrap();
+        assert_eq!(shown.blobs.len(), 1);
+        assert_eq!(shown.blobs[0].content_hash, hash);
+        assert_eq!(shown.blobs[0].audience, Some(AttachmentAudience::ModelOnly));
+
+        let media = SessionKernel::query_plugin_receipts(
+            &conn, "image-studio", &ReceiptQuery { with_attachments: true, ..MEDIA_RECEIPT }, None, None, None,
+        ).unwrap();
+        assert!(media.is_empty());
+    }
 }

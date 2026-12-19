@@ -186,6 +186,12 @@ fn is_tile_list(node: &ViewNode) -> bool {
     matches!(node, ViewNode::List { layout, .. } if layout.is_tiles())
 }
 
+fn is_canvas_filter(node: &ViewNode) -> bool {
+    matches!(node, ViewNode::Input { .. })
+        || matches!(node, ViewNode::Field { label, control, .. }
+            if label.is_empty() && matches!(control.as_ref(), ViewNode::Input { .. }))
+}
+
 fn is_notice_only(node: &ViewNode) -> bool {
     match node {
         ViewNode::Notice { .. } => true,
@@ -730,7 +736,7 @@ impl Draw<'_, '_> {
             let children = if let ViewNode::Section { children, .. } = node { children.as_slice() }
                 else { std::slice::from_ref(node) };
             for child in children.iter().filter(|child| self.visible(child, None)) {
-                if is_notice_only(child) { continue; }
+                if is_notice_only(child) || is_canvas_filter(child) { continue; }
                 if !is_tile_list(child) && !matches!(child, ViewNode::Image { .. }) { return false; }
                 content = true;
             }
@@ -835,6 +841,7 @@ impl Draw<'_, '_> {
                             _ => 0.0,
                         };
                         right -= width;
+                        if (right - x).abs() < 0.01 { right = x; }
                         self.control(control, Rect::new(right + dx, actions_y, width, action_h), &format!("{id}/a{j}"), None);
                         right -= 6.0;
                     }
@@ -861,7 +868,9 @@ impl Draw<'_, '_> {
                 }
                 if !closed && !shown.is_empty() {
                     let content_y = y;
-                    let pad = if self.canvas || single { 0.0 }
+                    let canvas_filter = self.canvas && shown.iter().all(|(_, child)| is_canvas_filter(child));
+                    let pad = if canvas_filter { 8.0 }
+                        else if self.canvas || single { 0.0 }
                         else if prefix == "side" && !has_bar && !touch { 4.0 }
                         else { 8.0 };
                     y += pad;
@@ -870,7 +879,7 @@ impl Draw<'_, '_> {
                     y = self.section_rows(&shown, Rect { y, ..row }, &id, metrics);
                     y = if y == rows_y { content_y } else if single {
                         y.max(top + if touch { 44.0 } else { 36.0 })
-                    } else { y + pad };
+                    } else if canvas_filter { y } else { y + pad };
                 }
                 if y > top + inset {
                     if let Some(start) = card_start {
@@ -3633,5 +3642,55 @@ mod tests {
 
         let (notice_only, _) = render_view(&notice_only_view, true);
         assert!(!has_canvas_bg(&notice_only, &pal), "notice-only page without tiles or images must not be a canvas");
+
+        let filter_view: PluginView = serde_json::from_value(json!({
+            "id": "gallery",
+            "title": "Gallery",
+            "data": { "tiles": "state.tiles" },
+            "spec": {
+                "sections": [
+                    {
+                        "kind": "section",
+                        "lead": {
+                            "kind": "choice",
+                            "value": "\"all\"",
+                            "on_change": { "kind": "set_local", "key": "kept" },
+                            "options": [{ "value": "all", "label": "All" }]
+                        },
+                        "children": [
+                            {
+                                "kind": "input",
+                                "value": "\"\"",
+                                "placeholder": "Search prompts",
+                                "on_submit": { "kind": "set_local", "key": "q" }
+                            }
+                        ]
+                    },
+                    {
+                        "kind": "section",
+                        "children": [
+                            {
+                                "kind": "list",
+                                "source": "$doc.tiles",
+                                "key": "$item.id",
+                                "layout": "tiles",
+                                "template": { "kind": "item", "title": "{$item.title}", "aspect": "1:1" }
+                            }
+                        ]
+                    }
+                ]
+            }
+        })).unwrap();
+        let (with_filter, _) = render_view(&filter_view, false);
+        assert!(has_canvas_bg(&with_filter, &pal), "canvas with filter input must keep bg0");
+        let divider_y = with_filter.commands.iter().find_map(|cmd| match cmd {
+            DrawCommand::Line { y1, y2, .. } if (y1 - y2).abs() < 0.01 => Some(*y1),
+            _ => None,
+        }).expect("lead divider line");
+        let input_y = with_filter.commands.iter().find_map(|cmd| match cmd {
+            DrawCommand::Text { text, y, .. } if text == "Search prompts" => Some(*y),
+            _ => None,
+        }).expect("filter placeholder text");
+        assert!(input_y - divider_y >= 8.0, "canvas filter input must sit at least 8px below lead divider: input_y={input_y}, divider_y={divider_y}");
     }
 }

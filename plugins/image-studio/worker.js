@@ -5,9 +5,9 @@ const {
   MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
   owns, same, dict, utf8Size, draftKey, draftFor, activeRecipe,
   idOf, slug, freshId, text, choose, documents, recipeByName,
-  mountId, selection, defaultsFor, fileName, models, profileFor, profileOf, payloadOf,
-  splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
-  normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
+  mountId, selection, defaultsFor, fileName, models, findCatalogLora, profileFor, profileOf, payloadOf,
+  splitClauses, issue, integer, seed, count, imageSize, resolveGeneration, assignFields,
+  normalizedPath, normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
   checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
   SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage,
 } = (() => {
@@ -123,9 +123,35 @@ const {
   function models(catalog, kind = "image") {
     return catalog.models.filter(model => (model.kind ?? model.type ?? "image") === kind)
   }
+  function indexLoras(catalog) {
+    const byModelFile = new Map()
+    const byFile = new Map()
+    for (const item of catalog.loras ?? []) {
+      const file = fileName(item.name ?? item.file)
+      const key = `${item.model ?? ""}\0${file}`
+      if (!byModelFile.has(key)) byModelFile.set(key, item)
+      const list = byFile.get(file)
+      if (list) list.push(item)
+      else byFile.set(file, [item])
+    }
+    return { byModelFile, byFile }
+  }
+  function findCatalogLora(catalog, file, model) {
+    const { byModelFile, byFile } = indexLoras(catalog)
+    if (model) {
+      const exact = byModelFile.get(`${model}\0${file}`)
+      if (exact) return exact
+    }
+    const shared = byModelFile.get(`\0${file}`)
+    if (shared) return shared
+    const entries = byFile.get(file)
+    if (!entries?.length) return undefined
+    if (entries.length === 1 || !model) return entries[0]
+    return undefined
+  }
   function profileFor(data, catalog, file, model) {
     const entry = Object.values(data.adapters).find(doc => doc.value.file === file)?.value
-    const adapter = catalog.loras.find(item => (!model || !item.model || item.model === model) && fileName(item.name ?? item.file) === file)
+    const adapter = findCatalogLora(catalog, file, model)
     return profileOf(file, entry, adapter)
   }
   // A file without a profile reads as one with its own name, scale 1 and the file's trigger words.
@@ -241,12 +267,17 @@ const {
           sources: [], active_sets: [], prompt_sets: entry.prompt_sets ?? [],
           enabled: override?.enabled !== false && override?.scale !== 0, modified: Boolean(override),
         })
+        const incomplete = catalog.loras_complete === false
         if (!adapter && adapterMap.get(file).enabled) {
-          const relink = entry.last_seen_sha256 && catalog.loras.find(candidate => candidate.sha256 === entry.last_seen_sha256)
-          issues.push(issue(`Adapter '${file}' is missing`, "/loras", "error", {
-            op: "set_adapter", file, value: { enabled: false }, label: "Turn off",
-          }))
-          if (relink) adapterMap.get(file).relink_to = relink.name ?? relink.file
+          if (!incomplete) {
+            const relink = entry.last_seen_sha256 && catalog.loras.find(candidate => candidate.sha256 === entry.last_seen_sha256)
+            issues.push(issue(`Adapter '${file}' is missing`, "/loras", "error", {
+              op: "set_adapter", file, value: { enabled: false }, label: "Turn off",
+            }))
+            if (relink) adapterMap.get(file).relink_to = relink.name ?? relink.file
+          } else {
+            issues.push(issue(`Some adapter files could not be read. ${file} could not be verified.`, "/loras", "warning"))
+          }
         } else if (adapter && entry.last_seen_sha256 && adapter.sha256 && entry.last_seen_sha256 !== adapter.sha256) {
           issues.push(issue(`Checksum updated on disk for '${file}'`, "/loras", "warning", {
             op: "acknowledge", id: entry.id, label: "OK",
@@ -773,10 +804,16 @@ const {
     if (model && result.weights_digest && digest !== result.weights_digest) {
       issues.push(issue(`Weights for '${modelId}' have changed since ${image.label}`, "/model", "error"))
     }
+    const incomplete = catalog.loras_complete === false
     for (const lora of result.loras ?? []) {
-      if (!catalog.loras.some(file => (!file.model || file.model === modelId)
-        && (file.name ?? file.file) === (lora.name ?? lora.path) && file.sha256 === lora.sha256)) {
-        issues.push(issue(`Adapter '${lora.name ?? lora.path}' has changed since ${image.label}`, "/loras", "error"))
+      const name = fileName(lora.name ?? lora.path)
+      const found = findCatalogLora(catalog, name, modelId)
+      if (found) {
+        if (lora.sha256 && found.sha256 && found.sha256 !== lora.sha256) {
+          issues.push(issue(`Adapter '${name}' has changed since ${image.label}`, "/loras", "error"))
+        }
+      } else if (!incomplete) {
+        issues.push(issue(`Adapter '${name}' has changed since ${image.label}`, "/loras", "error"))
       }
     }
     return issues
@@ -839,9 +876,9 @@ const {
     MAX_SLOT_DEPTH, MAX_IMAGES, NONE, COLLECTIONS, EMPTY_RECIPE, fail, clone,
     owns, same, dict, utf8Size, draftKey, draftFor, activeRecipe,
     idOf, slug, freshId, text, choose, documents, recipeByName,
-    mountId, selection, defaultsFor, fileName, models, profileFor, profileOf, payloadOf,
-    splitClauses, issue, integer, seed, count, resolveGeneration, assignFields,
-    normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
+    mountId, selection, defaultsFor, fileName, models, findCatalogLora, profileFor, profileOf, payloadOf,
+    splitClauses, issue, integer, seed, count, imageSize, resolveGeneration, assignFields,
+    normalizedPath, normalizedPayload, mountFrom, itemPaths, targetPaths, assetPath, findOrCreate, checkGraph,
     checkDocBatch, changeRecords, checkUndoSnapshot, randomSeed, draftWithPicks, adapterOptions, choiceTree,
     SWEEP_PARAMETERS, varyTarget, generationItems, frozenRequest, replayBlockers, settingsFromImage,
   }
@@ -1106,15 +1143,25 @@ const {
     })
     return count
   }
+  function splitAdapterPath(catalog, rawPath) {
+    if (typeof rawPath !== "string") return { path: rawPath, model: null }
+    const at = rawPath.lastIndexOf("@")
+    if (at <= 0 || at === rawPath.length - 1) return { path: rawPath, model: null }
+    const model = rawPath.slice(at + 1)
+    const known = (catalog.loras ?? []).some(item => item.model === model)
+      || (catalog.models ?? []).some(item => item.id === model)
+    return known ? { path: rawPath.slice(0, at), model } : { path: rawPath, model: null }
+  }
   function saveAdapter(mutation, catalog, args) {
     const input = args.adapter ?? {}
-    const row = findOrCreate(mutation.data, args.path, "adapters", input.file)
+    const { path: basePath, model: pathModel } = splitAdapterPath(catalog, args.path)
+    const row = findOrCreate(mutation.data, basePath, "adapters", input.file)
     const current = row.doc?.value
     const file = fileName(input.file ?? current?.file)
     if (current && file !== current.file) fail("Use Relink to change the adapter file")
     if (Object.values(mutation.data.adapters).some(doc => doc.value.id !== row.id && doc.value.file === file)) fail("This file already has an adapter profile")
-    const disk = catalog.loras.find(item => (item.name ?? item.file) === file)
-    const initial = profileFor(mutation.data, catalog, file).entry
+    const disk = findCatalogLora(catalog, file, pathModel) ?? catalog.loras.find(item => (item.name ?? item.file) === file)
+    const initial = profileFor(mutation.data, catalog, file, pathModel).entry
     const adapter = assignFields(current ? { ...current } : {
       ...initial, schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
     }, input, ["label", "default_scale"])
@@ -1147,6 +1194,7 @@ const {
       adapter.last_seen_sha256 = disk.sha256
     }
     if (input.relink_to) {
+      if (catalog.loras_complete === false) fail("Adapter relink is paused while adapter files are incomplete")
       const to = fileName(input.relink_to)
       if (to === file) fail("Choose a different file")
       if (disk) fail("The original adapter is still on disk")
@@ -1409,18 +1457,22 @@ const {
       if (owns(recipe.defaults, orphan.path)) defaults[orphan.path] = recipe.defaults[orphan.path]
       else delete defaults[orphan.path]
     }
-    const name = args.name ?? recipe.name
-    saveRecipe(mutation, { path: recipe.id ?? slug(name), recipe: { name, model, defaults, params,
+    const saveAs = args.name != null
+    const name = saveAs ? text(args.name, "Recipe name") : recipe.name
+    if (saveAs && Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
+      fail("A recipe with that name already exists. Choose another name.")
+    }
+    const targetId = saveAs ? freshId(slug(name), id => owns(mutation.data.recipes, id)) : (recipe.id ?? slug(name))
+    saveRecipe(mutation, { path: targetId, recipe: { name, model, defaults, params,
       prefix: recipe.prefix, slots: recipe.slots, suffix_positive: recipe.suffix_positive,
     } })
-    const saved = recipe.id ? mutation.data.recipes[recipe.id].value
-      : choose(name, documents(mutation.data, "recipes"), "recipe").doc.value
+    const saved = mutation.data.recipes[targetId].value
     mutation.set("workbench", "active", { schema: 1, recipe_id: saved.id })
     mutation.set("workbench", draftKey(saved.id), {
       ...draft, recipe_id: saved.id, picks: {}, param_overrides: {}, orphaned_picks: [],
       frozen_word_overrides: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
     })
-    if (saved.id !== recipe.id) mutation.set("workbench", draftKey(recipe.id), null)
+    if (saved.id !== recipe.id && recipe.id == null) mutation.set("workbench", draftKey(recipe.id), null)
     return { path: saved.name, lines: [`+ Defaults for ${saved.name}`] }
   }
 
@@ -1560,26 +1612,52 @@ function* undoChange(data, changeId, caller) {
 function* imageCatalog(optional = false) {
   try {
     const catalog = yield rpc("vf.image.catalog", {})
-    return { models: catalog.models ?? [], loras: catalog.loras ?? [] }
+    return { models: catalog.models ?? [], loras: catalog.loras ?? [], loras_complete: catalog.loras_complete !== false }
   } catch (error) {
     if (!optional) throw error
-    return { models: [], loras: [], error: error.message }
+    return { models: [], loras: [], loras_complete: true, error: error.message }
   }
 }
-function* lookupImageOptional(image) {
-  if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`)
+function* lookupImageOptional(image, sessionUid = null) {
+  if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`, sessionUid)
   if (typeof image !== "string") fail("Enter an image number or blob hash")
   const ordinal = /^#([1-9]\d*)$/.exec(image)
   if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
-  const reply = yield rpc("receipts.lookup", ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() })
+  const selector = ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() }
+  if (sessionUid) selector.session_uid = sessionUid
+  const reply = yield rpc("receipts.lookup", selector)
   if (!reply.found || !reply.attachment) return null
   const meta = reply.meta ?? reply.attachment.meta
   return { ...reply.attachment, ...meta, receipt: reply.receipt, label: meta?.ordinal ? `#${meta.ordinal}` : image }
 }
-function* lookupImage(image) {
-  const found = yield* lookupImageOptional(image)
-  if (!found) fail(`Image '${image}' is unavailable`)
+function* lookupImage(image, sessionUid = null) {
+  const found = yield* lookupImageOptional(image, sessionUid)
+  if (!found) fail(sessionUid ? `Image '${image}' is unavailable in this chat` : `Image '${image}' is unavailable`)
   return found
+}
+function* lookImages(args, sessionUid) {
+  if (typeof sessionUid !== "string" || !sessionUid.trim()) fail("studio.look requires an active chat session")
+  if (!Array.isArray(args.images) || !args.images.length || args.images.length > 4) fail("Inspect 1 to 4 images")
+  const seen = new Set()
+  const attachments = []
+  const lines = []
+  for (const ref of args.images) {
+    const image = yield* lookupImageOptional(ref, sessionUid)
+    if (!image) fail(`Image '${ref}' is unavailable in this chat`)
+    if (!image.mime?.startsWith("image/")) fail(`'${ref}' is not an image`)
+    const key = image.ordinal != null ? `#${image.ordinal}` : image.blob_hash
+    if (seen.has(key)) continue
+    seen.add(key)
+    attachments.push({ blob_hash: image.blob_hash, mime: image.mime || "image/png", audience: "model_only" })
+    const effective = image.result?.effective ?? {}
+    const saved = image.provenance?.frozen_request ?? {}
+    const width = image.width ?? effective.width ?? image.result?.width
+    const height = image.height ?? effective.height ?? image.result?.height
+    const model = effective.model ?? saved.model
+    const recipe = image.provenance?.recipe_name
+    lines.push([image.label, width && height ? `${width}x${height}` : null, model, recipe].filter(Boolean).join(" · "))
+  }
+  return { content: lines.join("\n"), attachments }
 }
 // An upscale names its direct parent and the first generated image up its chain. A deleted link resolves to null.
 function* resolveUpscaleLineage(image) {
@@ -1619,9 +1697,38 @@ function* imageCount() {
   }
 }
 let olderGallery = null
-let galleryFilters = { kept: false, recipe: "", model: "" }
+let galleryFilters = { kept: false, recipe: "", model: "", query: "", adapter: "" }
 const gallerySelection = new Map()
 const galleryDismissed = new Set()
+
+function galleryFiltersActive(filters) {
+  return Boolean(filters.kept || filters.recipe || filters.model || filters.query || filters.adapter)
+}
+function imageAdapters(image) {
+  const meta = image.meta ?? image
+  const result = meta?.result ?? {}
+  const prov = meta?.provenance ?? {}
+  const list = prov.adapters?.length ? prov.adapters : (result.loras?.length ? result.loras : (prov.frozen_request?.loras ?? []))
+  return list.map(item => ({ file: item.path ?? item.name ?? item.file ?? "", name: item.name ?? item.path ?? item.file ?? "" }))
+}
+function imageMatchesAdapter(image, adapter) {
+  if (!adapter) return true
+  return imageAdapters(image).some(item => item.file === adapter || item.name === adapter)
+}
+function imageMatchesQuery(image, query) {
+  const q = (query ?? "").trim().toLowerCase()
+  if (!q) return true
+  const meta = image.meta ?? image
+  const prov = meta?.provenance ?? {}
+  const effective = meta?.result?.effective ?? {}
+  const saved = prov.frozen_request ?? {}
+  const haystack = [
+    effective.prompt, saved.prompt, effective.negative_prompt, saved.negative_prompt,
+    prov.recipe_name, prov.cell_label, effective.model, saved.model,
+    ...imageAdapters(image).flatMap(item => [item.file, item.name]),
+  ].filter(Boolean).join("\n").toLowerCase()
+  return haystack.includes(q)
+}
 
 function dismissedIdsFrom(data) {
   const ids = data?.workbench?.gallery_dismissed?.value?.ids
@@ -1640,6 +1747,7 @@ function* publishGallerySelection() {
   yield rpc("state.publish", { entity_id: "gallery_selection", state: {
     ordinals: images.map(image => image.ordinal),
     ordinal_keys: `|${images.map(image => image.ordinal).join("|")}|`,
+    ordinals_text: images.map(image => `#${image.ordinal}`).join(" "),
     hashes: images.map(image => image.blob_hash),
     labels: images.map(image => image.provenance?.cell_label ? `${image.label} / ${image.provenance.cell_label}` : image.label),
     protected: images.some(image => image.pinned),
@@ -1675,7 +1783,8 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
   if (cursor && (!Number.isSafeInteger(cursor.before_ms) || !Number.isSafeInteger(cursor.before_node_id))) {
     fail("The gallery cursor is unavailable")
   }
-  const { kept, recipe, model } = filters
+  const { kept, recipe, model, query, adapter } = filters
+  const active = galleryFiltersActive(filters)
   let state = { ...filters, images: [], next: null }
   // Search a bounded window even when a filter matches no recent receipts.
   scan: for (let page = 0; page < 16; page++) {
@@ -1686,7 +1795,9 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
       const next = { before_ms: row.created_ms, before_node_id: row.call_node_id }
       const matches = row.attachments.filter(image => image.mime.startsWith("image/") &&
         (!recipe || image.meta?.provenance?.recipe_id === recipe) &&
-        (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model))
+        (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model) &&
+        imageMatchesAdapter(image, adapter) &&
+        imageMatchesQuery(image, query))
       const images = matches.map(image => galleryAttachment(image, row))
       let batch = [...state.images, ...images]
       if (utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) {
@@ -1701,7 +1812,7 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
       state.next = null
       break
     }
-    if (state.images.length || !recipe && !model) break
+    if (state.images.length || !active || (kept && !recipe && !model && !query && !adapter)) break
   }
   if (liveCount != null) {
     state.live_count = liveCount
@@ -1739,10 +1850,10 @@ function* editGallery(args, caller = "ui") {
   }
   if (args.op === "gallery_filter") {
     if (!(args.field === "kept" && typeof args.value === "boolean"
-      || ["recipe", "model"].includes(args.field) && typeof args.value === "string")) fail("Choose a gallery filter")
+      || ["recipe", "model", "query", "adapter"].includes(args.field) && typeof args.value === "string")) fail("Choose a gallery filter")
     const filters = { ...galleryFilters, [args.field]: args.value }
     let reply
-    if (filters.kept || filters.recipe || filters.model) reply = yield* galleryPage(null, filters)
+    if (galleryFiltersActive(filters)) reply = yield* galleryPage(null, filters)
     else {
       yield rpc("state.publish", { entity_id: "gallery", state: withDismissed(filters) })
       olderGallery = null
@@ -1769,16 +1880,16 @@ function* editGallery(args, caller = "ui") {
   return { content: `${gallerySelection.size} selected` }
 }
 
-function* deleteImages(args) {
+function* deleteImages(args, sessionUid = null) {
   if (!Array.isArray(args.ordinals) || !args.ordinals.length || args.ordinals.length > 64) fail("Select 1 to 64 images")
   const ordinals = [...new Set(args.ordinals.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
   const selectors = []
   const hashes = new Set()
   for (const ordinal of ordinals) {
-    const image = yield* lookupImage(`#${ordinal}`)
+    const image = yield* lookupImage(`#${ordinal}`, sessionUid)
     if (!image.mime.startsWith("image/")) fail("Select an image")
     if (image.pinned) fail("Kept images cannot be deleted. Unkeep them first.")
-    selectors.push({ ordinal })
+    selectors.push(sessionUid ? { ordinal, session_uid: sessionUid } : { ordinal })
     hashes.add(image.blob_hash)
   }
   const deletedOrdinals = new Set(ordinals)
@@ -1872,11 +1983,110 @@ function* planItems(generation) {
   const peak = Math.max(0, ...reports.map(report => report.estimated_memory?.peak_bytes ?? 0))
   return { valid: !unique.some(note => note.severity === "error"), issues: unique, peak_bytes: peak, reports }
 }
+const MODIFY_CONFLICTS = ["recipe", "picks", "from_workbench"]
+function* modifyItems(data, catalog, args, preview) {
+  const conflicts = MODIFY_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
+  if (conflicts.length) {
+    fail(`modify_of edits the image's settings, so it cannot take ${conflicts.join(", ")}. Leave ${conflicts.length === 1 ? "it" : "them"} out, or generate without modify_of.`)
+  }
+  const image = yield* lookupImage(args.modify_of)
+  const base = frozenRequest(image)
+  if (base.operation !== "generate") fail("Modify a generated image")
+  const issues = replayBlockers(image, catalog)
+  const params = args.params ?? {}
+  const targetModelId = params.model ?? base.model
+  const targetModel = models(catalog).find(model => model.id === targetModelId)
+  const request = { ...base }
+  delete request.seed
+  if (owns(args, "prompt") && args.prompt != null) request.prompt = args.prompt
+  if (owns(args, "negative_prompt")) request.negative_prompt = args.negative_prompt ?? undefined
+  if (params.model != null) request.model = params.model
+  if (params.size_mode != null || params.aspect != null || params.width != null || params.height != null || params.max_side != null) {
+    request.size = imageSize(params, targetModel)
+  }
+  if (owns(params, "steps")) request.steps = params.steps == null ? undefined : integer(params.steps, 1, 0xffffffff, "Steps")
+  if (owns(params, "cfg")) {
+    if (params.cfg != null && !Number.isFinite(params.cfg)) fail("CFG must be a number")
+    request.cfg = params.cfg ?? undefined
+  }
+  if (owns(params, "sampler")) request.sampler = params.sampler ?? undefined
+  if (owns(params, "upscale")) {
+    if (params.upscale) request.post_processors = [{ type: "upscale", weights: params.upscale }]
+    else delete request.post_processors
+  }
+  if (Array.isArray(args.adapters)) {
+    const loraMap = new Map((request.loras ?? []).map(layer => [fileName(layer.path), layer.scale]))
+    for (const override of args.adapters) {
+      const file = fileName(override.file)
+      if (override.enabled === false || override.scale === 0) loraMap.delete(file)
+      else {
+        const defaultScale = profileFor(data, catalog, file, targetModelId).entry.default_scale ?? 1
+        const scale = override.scale ?? loraMap.get(file) ?? defaultScale
+        if (!Number.isFinite(scale)) fail(`Invalid scale for '${file}'`)
+        loraMap.set(file, scale)
+      }
+    }
+    request.loras = [...loraMap.entries()].map(([path, scale]) => ({ path, scale }))
+  }
+  const explicitSeed = params.seed != null ? seed(params.seed) : undefined
+  const provBase = {
+    ...image.provenance, parent_blob_hash: image.blob_hash,
+    parent_ordinal: image.ordinal ?? null, source_ordinal: image.ordinal ?? null, derivation: "modify",
+  }
+  let cells
+  let summary = `Modify ${image.label}\n${choiceTree({ name: image.provenance?.recipe_name }, image.provenance?.picks ?? [])}`
+  if (args.vary) {
+    const vary = args.vary
+    if (!Array.isArray(vary.values) || vary.values.length < 2 || vary.values.length > MAX_IMAGES) fail("Compare needs 2 to 16 values")
+    if (new Set(vary.values.map(value => JSON.stringify(value))).size !== vary.values.length) fail("Compare values must be distinct")
+    const target = vary.target
+    const isAdapter = typeof target === "string" && target.startsWith("adapter:")
+    if (!isAdapter && !SWEEP_PARAMETERS.includes(target)) fail(`modify_of can vary ${SWEEP_PARAMETERS.join(", ")} or adapter:<file>`)
+    const shared = target === "seed" ? undefined : explicitSeed ?? (preview ? undefined : randomSeed())
+    const adapterFile = isAdapter ? fileName(target.slice(8)) : null
+    cells = vary.values.map(value => {
+      const cellReq = clone(request)
+      if (shared != null) cellReq.seed = shared
+      if (isAdapter) {
+        if (!Number.isFinite(value)) fail("Adapter scale must be a number")
+        const loras = (cellReq.loras ?? []).filter(layer => fileName(layer.path) !== adapterFile)
+        if (value !== 0) loras.push({ path: adapterFile, scale: value })
+        cellReq.loras = loras
+      } else {
+        if (target === "seed") cellReq.seed = seed(value)
+        else if (target === "steps") cellReq.steps = integer(value, 1, 0xffffffff, "Steps")
+        else if (target === "cfg") {
+          if (!Number.isFinite(value)) fail("CFG must be a number")
+          cellReq.cfg = value
+        } else {
+          cellReq[target] = text(value, target)
+        }
+      }
+      const label = String(value)
+      return { item: { request: cellReq, label, provenance: { ...provBase, frozen_request: cellReq, cell_label: label } } }
+    })
+    const seedNote = target === "seed" ? "" : shared == null ? " (seed random)" : ` (seed ${shared})`
+    summary = `Modify ${image.label} · ${target === "cfg" ? "CFG" : target} × ${cells.length}${seedNote}`
+  } else {
+    const images = count(params.count ?? 1)
+    cells = Array.from({ length: images }, (_, index) => {
+      const value = explicitSeed == null
+        ? (preview ? undefined : randomSeed())
+        : (explicitSeed + index <= Number.MAX_SAFE_INTEGER ? explicitSeed + index : index - (Number.MAX_SAFE_INTEGER - explicitSeed) - 1)
+      const cellReq = { ...request, seed: value }
+      return { item: { request: cellReq, provenance: { ...provBase, frozen_request: cellReq, cell_label: image.provenance?.cell_label ?? null } } }
+    })
+  }
+  return { cells, issues, summary }
+}
 function* generateOrPlan(data, catalog, args, planOnly) {
-  if (args.replay_of && args.vary_of) fail("Choose either replay or vary")
+  const modes = ["replay_of", "vary_of", "modify_of"].filter(key => Boolean(args[key]))
+  if (modes.length > 1) fail("Choose only one of replay_of, vary_of or modify_of")
   let generation
   if (args.replay_of || args.vary_of) {
     generation = yield* historicalItems(args, catalog, planOnly)
+  } else if (args.modify_of) {
+    generation = yield* modifyItems(data, catalog, args, planOnly)
   } else {
     const recipe = args.from_workbench ? activeRecipe(data) : recipeByName(data, args.recipe)
     let draft = args.from_workbench ? draftFor(data, recipe.id) : draftFor({ workbench: {} }, recipe.id)
@@ -1927,7 +2137,21 @@ function backendTask(items, summary) {
     derivation === "upscale" ? `${items[0].provenance.upscale_scale ?? items[0].request.scale ?? 2}×`
       : sharedSeed != null && (count === 1 || items.every(item => item.request.seed === sharedSeed)) ? `seed ${sharedSeed}` : "",
   ]
-  for (const item of items) item.provenance = { ...item.provenance, group: groupTitle, group_meta: groupMeta }
+  const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation"]
+  for (const item of items) {
+    item.provenance = { ...item.provenance, group: groupTitle, group_meta: groupMeta }
+    const display = {}
+    for (const field of DISPLAY_FIELDS) {
+      if (item.provenance[field] != null) display[field] = item.provenance[field]
+    }
+    if (utf8Size(JSON.stringify(display)) > 1024) {
+      for (const field of ["cell_label", "group", "recipe_name"]) {
+        if (typeof display[field] === "string" && display[field].length > 120) display[field] = display[field].slice(0, 120)
+      }
+      if (utf8Size(JSON.stringify(display)) > 1024) delete display.group_meta
+    }
+    item.display = display
+  }
   return { content: summary, backend_task: {
     service: "vf.image", endpoint_path: "/vf/v1/image-jobs",
     idempotency_key: key, items, summary_header: summary,
@@ -1956,7 +2180,7 @@ function* upscaleImage(args) {
 
 function issueActions(note) {
   if (note.action) return note
-  if (note.pointer === "/loras") return { ...note, action: { op: "disable_adapters", label: "Turn off adapters" } }
+  if (note.pointer === "/loras" && note.severity === "error") return { ...note, action: { op: "disable_adapters", label: "Turn off adapters" } }
   if (note.pointer === "/steps" || note.pointer === "/cfg" || note.pointer === "/sampler") {
     return { ...note, action: { op: "reset_param", field: note.pointer.slice(1), label: "Use model default" } }
   }
@@ -1969,38 +2193,63 @@ function byText(a, b) { return a < b ? -1 : a > b ? 1 : 0 }
 let adapterFilesMemo = null
 function adapterFiles(data, catalog) {
   if (adapterFilesMemo?.data === data && adapterFilesMemo.catalog === catalog) return adapterFilesMemo.files
+  const incomplete = catalog.loras_complete === false
   const counts = new Map()
   for (const collection of ["slots", "recipes", "workbench"]) for (const doc of Object.values(data[collection])) {
     eachBinding(doc.value, collection, file => counts.set(file, (counts.get(file) ?? 0) + 1))
   }
   const profiles = new Map(Object.values(data.adapters).map(doc => [doc.value.file, doc.value]))
-  const disk = new Map()
+  const byFile = new Map()
   for (const row of catalog.loras) {
     const file = fileName(row.name ?? row.file)
-    if (!disk.has(file)) disk.set(file, row)
+    const list = byFile.get(file)
+    if (list) list.push(row)
+    else byFile.set(file, [row])
   }
-  const files = [...new Set([
-    ...catalog.loras.map(row => row.name ?? row.file), ...Object.values(data.adapters).map(doc => doc.value.file),
-  ])].map(file => {
-    const { entry, adapter } = profileOf(file, profiles.get(file), disk.get(file))
-    const references = counts.get(file) ?? 0
-    const relink = !adapter && entry.last_seen_sha256 && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
-    return {
-      file, key: entry.id ?? file, route: `adapter:${file}`, label: entry.label, references,
-      uses: usesLabel(references), registered: entry.id != null, missing: !adapter,
-      scale: entry.default_scale ?? 1, groups: entry.prompt_sets.map(set => set.label).join(", "),
-      checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
-      relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
-      bytes: adapter?.bytes, model: adapter?.model, trigger_words: adapter?.trigger_words?.join(", "),
+  const allFiles = [...new Set([
+    ...byFile.keys(), ...Object.values(data.adapters).map(doc => doc.value.file),
+  ])]
+  const files = []
+  for (const file of allFiles) {
+    const rows = byFile.get(file) ?? []
+    const multi = rows.length > 1 && new Set(rows.map(row => row.model ?? "")).size > 1
+    const entries = multi ? rows : [rows[0] ?? null]
+    for (const adapter of entries) {
+      const { entry } = profileOf(file, profiles.get(file), adapter)
+      const references = counts.get(file) ?? 0
+      const relink = !adapter && !incomplete && entry.last_seen_sha256
+        && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
+      const model = adapter?.model ?? null
+      const baseKey = entry.id ?? file
+      const key = multi && model ? `${baseKey}@${model}` : baseKey
+      const route = multi && model ? `adapter:${model}:${file}` : `adapter:${file}`
+      const label = multi && model ? `${entry.label} (${model})` : entry.label
+      const file_title = multi && model ? `${file} (${model})` : file
+      files.push({
+        file, key, route, label, profile_label: entry.label, file_title, on_disk: Boolean(adapter), references,
+        uses: usesLabel(references), registered: entry.id != null, missing: !adapter && !incomplete,
+        scale: entry.default_scale ?? 1, groups: entry.prompt_sets.map(set => set.label).join(", "),
+        checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
+        relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
+        bytes: adapter?.bytes, model, trigger_words: adapter?.trigger_words?.join(", "),
+      })
     }
-  }).sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file))
+  }
+  files.sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file) || byText(a.model ?? "", b.model ?? ""))
   adapterFilesMemo = { data, catalog, files }
   return files
 }
 // The choice menu searches label, value and badge, so one list serves every adapter picker.
 function adapterChoices(files, catalog, model) {
-  const usable = new Set(catalog.loras.filter(row => !model || !row.model || row.model === model).map(row => row.name ?? row.file))
-  return files.filter(row => usable.has(row.file)).map(row => ({ value: row.file, label: row.label, badge: row.uses ?? undefined }))
+  const usable = new Set(catalog.loras.filter(row => !model || !row.model || row.model === model).map(row => fileName(row.name ?? row.file)))
+  const seen = new Set()
+  const out = []
+  for (const row of files) {
+    if (!usable.has(row.file) || seen.has(row.file)) continue
+    seen.add(row.file)
+    out.push({ value: row.file, label: row.profile_label ?? row.label, badge: row.uses ?? undefined })
+  }
+  return out
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
@@ -2119,6 +2368,8 @@ function* workbenchProjection(data, catalog) {
     controls, adapter_rows: adapterRows,
     gallery_recipes: [{ value: "", label: "All recipes" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
     gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
+    gallery_adapters: [{ value: "", label: "All adapters" }, ...[...new Map(adapterFiles(data, catalog).map(row => [row.file, { value: row.file, label: row.profile_label ?? row.label }])).values()]],
+    catalog_incomplete: catalog.loras_complete === false,
     recipes: [{ value: "-untitled", label: "Untitled" }, ...documents(data, "recipes").map(row => ({ value: row.id, label: row.label }))],
     adapter_options: adapterChoices(adapterFiles(data, catalog), catalog, resolved.request.model),
     slot_rows: resolved.slot_rows, build: resolved.build.map((row, index) => ({
@@ -2157,8 +2408,11 @@ function libraryProjection(data, catalog) {
     }))),
     // The sidebar lists the adapters this library uses or has a profile for. All files lists the rest.
     adapters: files.filter(row => row.references > 0 || row.registered),
-    files: [...files].sort((a, b) => byText(a.file, b.file)).map(({ file, route, uses }) => ({ file, route, uses })),
+    files: [...files].sort((a, b) => byText(a.file_title, b.file_title)).map(({ file, key, route, uses, file_title }) => (
+      file_title !== file ? { file, key, route, uses, file_title } : { file, route, uses }
+    )),
     adapter_total: files.length,
+    catalog_incomplete: catalog.loras_complete === false,
   }
 }
 function changeText(payload) {
@@ -2246,8 +2500,113 @@ function* saveTool(data, args, caller, options = {}) {
   change.lines = diffLines(mutation, change)
   return yield* commit(mutation, change, caller)
 }
-function* readTool(data, args) {
+function imageSummaryFields(image) {
+  const result = image.result ?? {}
+  const effective = result.effective ?? {}
+  const saved = image.provenance?.frozen_request ?? {}
+  const width = image.width ?? effective.width ?? result.width
+  const height = image.height ?? effective.height ?? result.height
+  const loras = image.provenance?.adapters?.length
+    ? image.provenance.adapters.map(layer => `${layer.name ?? layer.path} × ${layer.scale}`)
+    : (result.loras?.length ? result.loras : (saved.loras ?? [])).map(layer => `${layer.name ?? layer.path} × ${layer.scale}`)
+  return {
+    model: effective.model ?? saved.model ?? null,
+    size: width && height ? `${width}x${height}` : null,
+    seed: result.seed ?? effective.seed ?? saved.seed ?? null,
+    steps: effective.steps ?? saved.steps ?? null,
+    cfg: effective.cfg ?? saved.cfg ?? null,
+    sampler: effective.sampler ?? saved.sampler ?? null,
+    prompt: effective.prompt ?? saved.prompt ?? "",
+    negative_prompt: effective.negative_prompt ?? saved.negative_prompt ?? "",
+    adapters: loras.length ? loras.join(", ") : "none",
+    recipe: image.provenance?.recipe_name ?? "Untitled",
+    derivation: image.provenance?.derivation ?? "single",
+    kept: Boolean(image.pinned),
+  }
+}
+const DIFF_FIELDS = ["model", "size", "seed", "steps", "cfg", "sampler", "prompt", "negative_prompt", "adapters", "recipe"]
+function* readImages(args, sessionUid) {
+  let compareRefs = Array.isArray(args.images) ? args.images : null
+  if (!compareRefs && typeof args.path === "string" && /[\s,]/.test(args.path.trim())) {
+    const parts = args.path.trim().split(/[\s,]+/).filter(Boolean)
+    if (parts.length >= 2) compareRefs = parts
+  }
+  if (compareRefs) {
+    if (compareRefs.length < 2 || compareRefs.length > 4) fail("Compare 2 to 4 images")
+    const images = []
+    for (const ref of compareRefs) images.push(yield* lookupImage(ref))
+    const rows = images.map(image => ({ label: image.label, fields: imageSummaryFields(image) }))
+    const lines = [`Compare ${rows.map(row => row.label).join(" vs ")}`]
+    const sameFields = []
+    let diffCount = 0
+    for (const field of DIFF_FIELDS) {
+      const values = rows.map(row => row.fields[field] == null || row.fields[field] === "" ? "none" : String(row.fields[field]))
+      if (values.every(value => value === values[0])) {
+        if (values[0] !== "none") sameFields.push(`${field}=${values[0]}`)
+      } else {
+        diffCount++
+        lines.push(`${field}: ${rows.map((row, i) => `${row.label}=${values[i]}`).join(" | ")}`)
+      }
+    }
+    if (!diffCount) lines.push("No parameter differences")
+    if (sameFields.length) lines.push(`Same: ${sameFields.join(", ")}`)
+    return { content: lines.join("\n") }
+  }
+  if (args.path) {
+    const image = yield* lookupImage(args.path.trim())
+    const fields = imageSummaryFields(image)
+    const lines = [
+      `${image.label} · ${fields.recipe}${fields.model ? ` · ${fields.model}` : ""}${fields.size ? ` · ${fields.size}` : ""}`,
+      `derivation: ${fields.derivation} · kept: ${fields.kept ? "yes" : "no"}`,
+    ]
+    const sampling = [
+      fields.seed != null ? `seed ${fields.seed}` : null,
+      fields.steps != null ? `steps ${fields.steps}` : null,
+      fields.cfg != null ? `cfg ${fields.cfg}` : null,
+      fields.sampler ? `sampler ${fields.sampler}` : null,
+    ].filter(Boolean)
+    if (sampling.length) lines.push(sampling.join(" · "))
+    if (fields.adapters !== "none") lines.push(`adapters: ${fields.adapters}`)
+    if (fields.prompt) lines.push(`prompt: ${fields.prompt}`)
+    if (fields.negative_prompt) lines.push(`negative_prompt: ${fields.negative_prompt}`)
+    return { content: lines.join("\n") }
+  }
+  if (typeof sessionUid !== "string" || !sessionUid.trim()) fail("Listing images requires an active chat session")
+  const limit = 20
+  let cursor = {}
+  const lines = []
+  scan: for (let page = 0; page < 4; page++) {
+    const { receipts } = yield rpc("receipts.list", { ...cursor, with_attachments: true, session_uid: sessionUid, limit: 64 })
+    for (const row of receipts) {
+      for (const item of row.attachments) {
+        if (!item.mime?.startsWith("image/")) continue
+        if (!imageMatchesQuery(item, args.query)) continue
+        const meta = item.meta ?? {}
+        const effective = meta.result?.effective ?? {}
+        const saved = meta.provenance?.frozen_request ?? {}
+        const seedVal = meta.result?.seed ?? effective.seed ?? saved.seed
+        const parts = [
+          meta.ordinal != null ? `#${meta.ordinal}` : item.blob_hash.slice(0, 8),
+          meta.provenance?.recipe_name ?? "Untitled",
+          effective.model ?? saved.model,
+          seedVal != null ? `seed ${seedVal}` : null,
+          item.pinned ? "kept" : null,
+        ].filter(Boolean)
+        lines.push(parts.join(" · "))
+        if (lines.length >= limit) break scan
+      }
+      cursor = { before_ms: row.created_ms, before_node_id: row.call_node_id }
+    }
+    if (receipts.length < 64) break
+  }
+  return { content: lines.join("\n") || "No images found" }
+}
+function* readTool(data, args, sessionUid = null) {
   const section = args.section ?? "overview"
+  if (section === "images" || (section === "overview" && (Array.isArray(args.images)
+    || (typeof args.path === "string" && args.path.trim().startsWith("#"))))) {
+    return yield* readImages(args, sessionUid)
+  }
   if (section === "delete_preview") {
     const mutation = new Mutation(data)
     const target = args.path
@@ -2398,15 +2757,22 @@ function* detail(data, args, catalog) {
     value = { target, path, label: `New item in ${slot.label}` }
   } else if (target === "adapter") {
     catalog ??= yield* imageCatalog(true)
-    let row
-    try { row = assetPath(data, path, "adapter") } catch (error) {
-      if (error.message.startsWith("Ambiguous")) throw error
+    const files = adapterFiles(data, catalog)
+    let library = files.find(item => item.key === path || item.route === `adapter:${path}`)
+    let file = library?.file
+    if (!file) {
+      let row
+      try { row = assetPath(data, path, "adapter") } catch (error) {
+        if (error.message.startsWith("Ambiguous")) throw error
+      }
+      file = row?.doc.value.file ?? path
+      library = files.find(item => item.file === file)
     }
-    const file = row?.doc.value.file ?? path
-    const library = adapterFiles(data, catalog).find(row => row.file === file)
-    const asset = profileFor(data, catalog, file).entry
-    value = { ...asset, ...library, target, path, asset, label: asset.label,
+    const asset = profileFor(data, catalog, file, library?.model).entry
+    value = { ...asset, ...library, target, path: asset.id ?? file, asset, label: library?.label ?? asset.label,
+      profile_label: library?.profile_label ?? asset.label,
       groups: asset.prompt_sets.map(group => ({ value: group.id, label: group.label })),
+      catalog_incomplete: catalog.loras_complete === false,
     }
   } else {
     const row = assetPath(data, path, target, activeRecipe(data))
@@ -2509,6 +2875,9 @@ function* editWorkbench(data, args, caller) {
     if (args.op === "save_as_recipe") {
       const request = frozenRequest(image)
       const name = text(args.value, "Recipe name")
+      if (Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
+        fail("A recipe with that name already exists. Choose another name.")
+      }
       const recipeId = freshId(slug(name), id => owns(data.recipes, id))
       const params = { ...draft.param_overrides }
       delete params.model
@@ -2589,6 +2958,38 @@ function* editWorkbench(data, args, caller) {
       if (recipe.params?.[args.field] != null) draft.param_overrides[args.field] = null
       break
     case "set_adapter": draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file: args.file, ...args.value }]); break
+    case "compare_adapter": {
+      const catalog = yield* imageCatalog(true)
+      const file = fileName(args.id ?? args.file)
+      const activeModel = draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model
+      const { entry } = profileFor(data, catalog, file, activeModel)
+      const defaultScale = Number.isFinite(entry.default_scale) && entry.default_scale > 0 ? entry.default_scale : 1
+      const round2 = value => Math.round(value * 100) / 100
+      const base = [0, 0.4, 0.7, 1]
+      let values
+      if (base.includes(round2(defaultScale))) {
+        values = base
+      } else if (defaultScale > 1) {
+        values = [...new Set([0, round2(defaultScale * 0.4), round2(defaultScale * 0.7), round2(defaultScale)])].sort((a, b) => a - b)
+      } else {
+        const scaled = round2(defaultScale)
+        const nonZero = [0.4, 0.7, 1]
+        let dropIndex = 0
+        for (let i = 1; i < nonZero.length; i++) {
+          if (Math.abs(nonZero[i] - scaled) < Math.abs(nonZero[dropIndex] - scaled)) dropIndex = i
+        }
+        nonZero.splice(dropIndex, 1, scaled)
+        values = [...new Set([0, ...nonZero])].sort((a, b) => a - b)
+      }
+      draft.mode = "compare"
+      draft.compare_seed ??= randomSeed()
+      draft.adapter_overrides = {
+        ...draft.adapter_overrides,
+        [file]: { ...draft.adapter_overrides?.[file], enabled: true, scale: defaultScale },
+      }
+      draft.vary = { target: `adapter:${file}`, values }
+      break
+    }
     case "reset_adapter": delete draft.adapter_overrides[args.file]; break
     case "disable_adapters": {
       const catalog = yield* imageCatalog(true)
@@ -2783,14 +3184,15 @@ function* withCasRetry(run) {
   }
 }
 
-function* toolCall(name, args, caller) {
+function* toolCall(name, args, caller, sessionUid = null) {
   if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
   if (name === "studio.upscale") return yield* upscaleImage(args)
-  if (name === "studio.delete_images") return yield* deleteImages(args)
+  if (name === "studio.delete_images") return yield* deleteImages(args, caller === "agent" ? sessionUid : null)
+  if (name === "studio.look") return yield* lookImages(args, sessionUid)
   if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
   if (name === "studio.save" && args.target === "keep") return yield* keepImages(args)
   switch (name) {
-    case "studio.read": return yield* readTool(yield* assets(), args)
+    case "studio.read": return yield* readTool(yield* assets(), args, sessionUid)
     case "studio.save":
       if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
       return yield* withCasRetry(data => saveTool(data, args, caller))
@@ -2830,7 +3232,7 @@ function runNext() {
     return
   }
   const task = queue.shift()
-  drive(toolCall(task.name, task.args, task.caller), result => {
+  drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if (changedTools.has(task.name) && !result.is_error &&
@@ -2853,7 +3255,7 @@ exports.service = ({ id, method, params, result, error }) => {
     return
   }
   if (method !== "tool.call") return
-  const { name, args, caller = "agent" } = params
-  queue.push({ id, name, args, caller })
+  const { name, args, caller = "agent", session_uid = null } = params
+  queue.push({ id, name, args, caller, session_uid })
   runNext()
 }

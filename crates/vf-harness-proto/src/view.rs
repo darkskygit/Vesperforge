@@ -157,7 +157,12 @@ pub enum OpenTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewAction {
-    Invoke { tool: String, args: Option<String> },
+    Invoke {
+        tool: String,
+        args: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then_open: Option<OpenTarget>,
+    },
     Run { tool: String, args: RunArgs, summary: String },
     SetLocal { key: String, value: Option<String> },
     Open { target: OpenTarget },
@@ -469,8 +474,13 @@ fn check_binding(value: &str, path: &str) -> Check {
 
 fn check_controls(controls: &[ViewNode], path: &str, allowed: &[&str], depth: usize,
     counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
-    if controls.len() > 3 {
-        return Err(invalid(path, "expected at most three actions"));
+    check_controls_limit(controls, 3, path, allowed, depth, counts, tools)
+}
+
+fn check_controls_limit(controls: &[ViewNode], max: usize, path: &str, allowed: &[&str], depth: usize,
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    if controls.len() > max {
+        return Err(invalid(path, format!("expected at most {max} actions")));
     }
     for (i, control) in controls.iter().enumerate() {
         check_node(control, &format!("{path}/{i}"), allowed, depth, counts, tools)?;
@@ -524,7 +534,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             text(title.as_deref(), "title")?;
             text(summary.as_deref(), "summary")?;
             if let Some(modified) = modified { binding(modified, "modified")?; }
-            check_controls(actions, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
+            check_controls_limit(actions, 4, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
                 child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption"], counts)?;
@@ -680,11 +690,18 @@ fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool,
     let text = |value: &str, field: &str| compile_view_text(value)
         .map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e));
     match action {
-        ViewAction::Invoke { tool, args } => {
+        ViewAction::Invoke { tool, args, then_open } => {
             if tool.is_empty() || tools(tool).0 {
                 return Err(invalid(&format!("{path}/tool"), "expected a tool that can run from a page"));
             }
-            args.as_deref().map_or(Ok(()), |s| expr(s, "args"))
+            args.as_deref().map_or(Ok(()), |s| expr(s, "args"))?;
+            if let Some(target) = then_open {
+                if !matches!(target, OpenTarget::Page { .. }) {
+                    return Err(invalid(&format!("{path}/then_open"), "expected a page target"));
+                }
+                check_action(&ViewAction::Open { target: target.clone() }, &format!("{path}/then_open"), tools)?;
+            }
+            Ok(())
         }
         ViewAction::Run { tool, args, summary } => {
             if tool.trim().is_empty() || !tools(tool).1 {
@@ -920,7 +937,7 @@ mod tests {
             (json!({"kind":"section","children":[{"kind":"list","source":"$doc.items","template":list}]}), "/sections/0/children/0/template"),
             (json!({"kind":"section","children":[{"kind":"list","source":"$doc.items","template":{"kind":"item","title":"Static"}}]}),
                 "/sections/0/children/0/template/title"),
-            (json!({"kind":"section","actions":[button,button,button,button]}), "/sections/0/actions"),
+            (json!({"kind":"section","actions":[button,button,button,button,button]}), "/sections/0/actions"),
             (json!({"kind":"section","actions":[button,button]}), "/sections/0/actions/1/primary"),
         ] {
             let spec = serde_json::from_value(json!({"sections":[section]})).unwrap();
@@ -1010,5 +1027,22 @@ mod tests {
         view.title = "{recipe.name}".into();
         assert_eq!(view.resolved_title(&missing), "recipe");
         assert!(validate_view_title(&view.title, false).is_err());
+    }
+
+    #[test]
+    fn invoke_then_open_accepts_only_page_targets() {
+        let ok_spec: ViewSpec = serde_json::from_value(json!({"sections":[{"kind":"section","actions":[
+            {"kind":"button","label":"Go","action":{"kind":"invoke","tool":"studio.workbench",
+                "then_open":{"kind":"page","id":"create"}}}
+        ]}]})).unwrap();
+        validate_view_spec(&ok_spec).unwrap();
+
+        let bad_spec: ViewSpec = serde_json::from_value(json!({"sections":[{"kind":"section","actions":[
+            {"kind":"button","label":"Go","action":{"kind":"invoke","tool":"studio.workbench",
+                "then_open":{"kind":"url","href":"https://example.com"}}}
+        ]}]})).unwrap();
+        let err = validate_view_spec(&bad_spec).unwrap_err();
+        assert_eq!(err.pointer, "/sections/0/actions/0/action/then_open");
+        assert!(err.message.contains("page target"), "{}", err.message);
     }
 }
