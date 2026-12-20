@@ -1468,8 +1468,15 @@ test("loras_complete false emits Create warning issue for enabled unverified ada
   wb("refresh")
   const warnings = fixture.state.workbench.issues.filter(row => row.severity === "warning")
   eq(warnings.length, 1)
-  eq(warnings[0].message, "Some adapter files could not be read. gone.safetensors could not be verified.")
+  eq(warnings[0].message, "'gone.safetensors' could not be verified because some adapter files could not be read.")
   eq(warnings[0].action, null)
+  // Real backend /loras warnings still get the Turn off adapters action.
+  wb("prompt", { value: "portrait" })
+  fixture.planIssues = [{ severity: "warning", pointer: "/loras", message: "Adapter scale exceeds recommended range" }]
+  wb("refresh")
+  fixture.planIssues = null
+  const backendWarn = fixture.state.workbench.issues.find(row => row.message.includes("recommended range"))
+  eq(backendWarn.action, { op: "disable_adapters", label: "Turn off adapters" })
 })
 test("studio.read routes #image path and images array automatically when section is omitted or overview", () => {
   composition()
@@ -1483,6 +1490,111 @@ test("studio.read routes #image path and images array automatically when section
   assert(diff.content.includes("#71") && diff.content.includes("#72"))
   const overviewSingle = ok("read", { section: "overview", path: "#71" })
   assert(overviewSingle.content.includes("#71"))
+})
+test("batch studio.upscale plans once per unique source, preserves lineage and validates inputs", () => {
+  composition()
+  const gen1 = ok("generate", { recipe: "portraits", picks: { outfit: "cape" }, params: { seed: 201 } }).backend_task.items[0]
+  const gen2 = ok("generate", { recipe: "portraits", picks: { outfit: "coat" }, params: { seed: 202 } }).backend_task.items[0]
+  const h1 = receiptFrom(gen1, 81)
+  const h2 = receiptFrom(gen2, 82)
+  bad("upscale", {}, /at least one image/)
+  bad("upscale", { image: "#81", images: ["#81"] }, /not both/)
+  bad("upscale", { images: [] }, /1 to 16/)
+  bad("upscale", { images: Array.from({ length: 17 }, () => "#81") }, /up to 16/)
+  bad("upscale", { images: ["#81", "#999"] }, /unavailable/)
+  const batch = ok("upscale", { images: ["#81", "#82"], scale: 4 })
+  eq(batch.backend_task.items.length, 2)
+  eq(batch.backend_task.summary_header, "Upscale 2 images 4×")
+  eq(batch.backend_task.items.map(item => item.input_blob), [h1, h2])
+  eq(batch.backend_task.items.map(item => item.provenance.origin_ordinal), [81, 82])
+  eq(batch.backend_task.items.map(item => item.provenance.derivation), ["upscale", "upscale"])
+  eq(batch.backend_task.items.map(item => item.provenance.upscale_scale), [4, 4])
+  eq(batch.backend_task.items.map(item => item.provenance.cell_label), ["4× of #81 / Cape", "4× of #82"])
+  // Duplicate source images deduplicate vf.image.plan calls.
+  const beforePlans = fixture.calls.filter(frame => frame.method === "vf.image.plan").length
+  const deduped = ok("upscale", { images: ["#81", "#81"], scale: 2 })
+  const afterPlans = fixture.calls.filter(frame => frame.method === "vf.image.plan").length
+  eq(deduped.backend_task.items.length, 2)
+  eq(afterPlans - beforePlans, 1)
+  // Gallery selection exposes #refs and >16 upscale hint.
+  for (let n = 83; n <= 98; n++) receiptFrom(gen1, n)
+  for (let n = 81; n <= 97; n++) wb("gallery_select", { value: n })
+  eq(fixture.state.gallery_selection.refs.slice(0, 2), ["#81", "#82"])
+  assert(fixture.state.gallery_selection.note.includes("Upscale takes up to 16 images."))
+})
+test("vary.target prompt compares prompts while keeping recipe, picks, adapters and honest seeds", () => {
+  composition()
+  const planned = ok("plan", {
+    recipe: "portraits", picks: { outfit: "cape" }, negative_prompt: "blurry",
+    params: { cfg: 6.5 }, vary: { target: "prompt", values: ["at dusk", "in rain"] },
+  })
+  assert(planned.content.includes("Prompt × 2 (seed random)"))
+  assert(planned.content.includes("at dusk") && planned.content.includes("in rain"))
+  const gen = ok("generate", {
+    recipe: "portraits", picks: { outfit: "cape" }, negative_prompt: "blurry",
+    params: { cfg: 6.5 }, vary: { target: "prompt", values: ["at dusk", "in rain"] },
+  })
+  eq(gen.backend_task.items.length, 2)
+  const [a, b] = gen.backend_task.items
+  eq(a.request.seed, b.request.seed)
+  eq(a.request.cfg, 6.5)
+  eq(b.request.cfg, 6.5)
+  assert(a.request.prompt.includes("at dusk") && a.request.prompt.includes("velvet cape"))
+  assert(b.request.prompt.includes("in rain") && b.request.prompt.includes("velvet cape"))
+  assert(a.request.negative_prompt.includes("blurry") && b.request.negative_prompt.includes("blurry"))
+  eq(a.request.loras, b.request.loras)
+  eq([a.provenance.cell_label, b.provenance.cell_label], ["at dusk", "in rain"])
+  bad("plan", { vary: { target: "prompt", values: ["valid", ""] } }, /Prompt is required/)
+  bad("plan", { vary: { target: "prompt", values: ["valid", 123] } }, /Prompt is required/)
+  bad("plan", { vary: { target: "prompt", values: ["only one"] } }, /2 to 16/)
+  // UI Compare axis capitalizes parameter labels, uses | for Prompt, and collapses Prompt to Varies.
+  wb("mode", { value: "compare" })
+  const paramLabels = fixture.state.workbench.vary_targets
+    .filter(row => ["prompt", "cfg", "steps", "sampler", "model", "seed"].includes(row.value))
+    .map(row => row.label)
+  eq(paramLabels, ["Prompt", "CFG", "Steps", "Sampler", "Model", "Seed"])
+  wb("vary_target", { value: "cfg" })
+  eq(fixture.state.workbench.controls.vary_placeholder, "2 to 16 comma-separated values")
+  eq(fixture.state.workbench.slot_rows.find(row => row.row_kind === "prompt").varies, false)
+  wb("vary_target", { value: "prompt" })
+  eq(fixture.state.workbench.controls.vary_placeholder, "2 to 16 prompts separated by |")
+  eq(fixture.state.workbench.slot_rows.find(row => row.row_kind === "prompt").varies, true)
+  wb("vary_values", { value: "a cat, on sofa | a dog, in park" })
+  eq(fixture.state.workbench.draft.vary.values, ["a cat, on sofa", "a dog, in park"])
+  eq(fixture.state.workbench.vary_text, "a cat, on sofa | a dog, in park")
+  // Round-tripping vary_text keeps 2 comma-containing prompts intact.
+  wb("vary_values", { value: fixture.state.workbench.vary_text })
+  eq(fixture.state.workbench.draft.vary.values, ["a cat, on sofa", "a dog, in park"])
+  wb("mode", { value: "single" })
+  eq(fixture.state.workbench.slot_rows.find(row => row.row_kind === "prompt").varies, false)
+})
+test("findCatalogLora does not cross-bind a single file belonging to another explicit model", () => {
+  reset()
+  fixture.catalog.models[1].image_capabilities.supports_loras = true
+  fixture.catalog.loras = [{ model: "image-b", name: "only-b.safetensors", sha256: "sha-b" }]
+  put("adapters", "only-b", { schema: 1, id: "only-b", file: "only-b.safetensors", label: "Only B", default_scale: 0.7, default_sets: [], prompt_sets: [] })
+  ok("workbench", { op: "set_param", field: "model", value: "image-a" }, "ui")
+  ok("workbench", { op: "set_adapter", file: "only-b.safetensors", value: { enabled: true, scale: 0.7 } }, "ui")
+  const missing = fixture.state.workbench.issues.find(row => row.severity === "error" && row.message.includes("only-b.safetensors"))
+  assert(missing, "image-a must report only-b.safetensors missing instead of binding image-b's entry")
+  ok("workbench", { op: "set_param", field: "model", value: "image-b" }, "ui")
+  const missingOnB = fixture.state.workbench.issues.find(row => row.severity === "error" && row.message.includes("only-b.safetensors"))
+  eq(missingOnB, undefined)
+})
+test("Gallery adapter filter normalizes prefixed historical paths through fileName", () => {
+  composition()
+  const gen = ok("generate", { recipe: "portraits", params: { seed: 210 } }).backend_task.items[0]
+  const legacy = {
+    ...gen,
+    provenance: {
+      ...gen.provenance,
+      adapters: [{ path: "./sub\\mira.safetensors", name: "./sub\\mira.safetensors", scale: 0.8 }],
+      frozen_request: { ...gen.request, loras: [{ path: "./sub\\mira.safetensors", scale: 0.8 }] },
+    },
+  }
+  receiptFrom(legacy, 120)
+  wb("gallery_filter", { field: "adapter", value: "sub/mira.safetensors" })
+  eq(fixture.state.gallery.images.map(row => row.meta.ordinal), [120])
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "5afe6c86381c8d0ee0e24d1ecd86e27f413de8ffd99fc1644d035835a2de498b",
+      "content_hash": "a745eee0bd930b62aebb2b4e69e314e6060f8ef621c22263480da6d624810e6e",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -286,7 +286,7 @@
                     "additionalProperties": false,
                     "properties": {
                       "target": {
-                        "description": "Slot, adapter:<file>, cfg, steps, sampler, model or seed.",
+                        "description": "Slot, adapter:<file>, prompt, cfg, steps, sampler, model or seed.",
                         "type": "string"
                       },
                       "values": {
@@ -312,13 +312,21 @@
             {
               "class": "write",
               "costly": true,
-              "description": "Upscale by image number (#12) or hash.",
+              "description": "Upscale 1 to 16 images by #number or hash.",
               "name": "studio.upscale",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
                   "image": {
                     "type": "string"
+                  },
+                  "images": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "minItems": 1,
+                    "type": "array"
                   },
                   "model": {
                     "type": "string"
@@ -331,9 +339,6 @@
                     "type": "integer"
                   }
                 },
-                "required": [
-                  "image"
-                ],
                 "type": "object"
               }
             },
@@ -737,7 +742,7 @@
                           "kind": "invoke",
                           "tool": "studio.workbench"
                         },
-                        "placeholder": "2 to 16 comma-separated values",
+                        "placeholder": "{$doc.workbench.controls.vary_placeholder}",
                         "value": "$doc.workbench.vary_text"
                       },
                       "kind": "field",
@@ -1056,7 +1061,7 @@
                           },
                           "kind": "field",
                           "label": "",
-                          "when": "$item.row_kind == \"prompt\""
+                          "when": "$item.row_kind == \"prompt\" && !$item.varies"
                         }
                       ]
                     }
@@ -4033,10 +4038,24 @@
                       },
                       "disabled": "len($doc.selection.ordinals) < 2 || len($doc.selection.ordinals) > 4",
                       "kind": "button",
-                      "label": "Compare selected",
+                      "label": "Compare",
                       "primary": false,
                       "variant": "ghost",
                       "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
+                    },
+                    {
+                      "action": {
+                        "args": "object(\"images\", $doc.selection.refs)",
+                        "kind": "run",
+                        "summary": "Upscale selected images",
+                        "tool": "studio.upscale"
+                      },
+                      "disabled": "len($doc.selection.ordinals) > 16",
+                      "kind": "button",
+                      "label": "Upscale",
+                      "primary": false,
+                      "variant": "ghost",
+                      "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 && len($doc.workbench.controls.upscale_options) > 1"
                     },
                     {
                       "action": {
@@ -4046,25 +4065,21 @@
                       },
                       "disabled": "$doc.selection.protected",
                       "kind": "button",
-                      "label": "Delete selected",
-                      "primary": false,
-                      "variant": "ghost",
-                      "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
-                    },
-                    {
-                      "action": {
-                        "args": "object(\"op\", \"gallery_clear\")",
-                        "kind": "invoke",
-                        "tool": "studio.workbench"
-                      },
-                      "kind": "button",
-                      "label": "Clear selection",
+                      "label": "Delete",
                       "primary": false,
                       "variant": "ghost",
                       "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
                     }
                   ],
                   "children": [
+                    {
+                      "actions": [],
+                      "detail": null,
+                      "kind": "notice",
+                      "text": "{$doc.selection.note}",
+                      "tone": "info",
+                      "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 && $doc.selection.note != null && $doc.selection.note != \"\""
+                    },
                     {
                       "actions": [
                         {
@@ -4162,7 +4177,19 @@
                   ],
                   "collapsible": false,
                   "kind": "section",
-                  "summary": "{$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 ? (len($doc.selection.ordinals) > 4 && $doc.selection.protected ? \"Discuss and compare take up to 4 images. Kept images cannot be deleted. Unkeep them first.\" : (len($doc.selection.ordinals) > 4 ? \"Discuss and compare take up to 4 images.\" : ($doc.selection.protected ? \"Kept images cannot be deleted. Unkeep them first.\" : \"\"))) : \"\"}",
+                  "lead": {
+                    "action": {
+                      "args": "object(\"op\", \"gallery_clear\")",
+                      "kind": "invoke",
+                      "tool": "studio.workbench"
+                    },
+                    "icon": "x",
+                    "kind": "button",
+                    "label": "Clear selection",
+                    "primary": false,
+                    "variant": "ghost",
+                    "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
+                  },
                   "title": "{$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 ? `${len($doc.selection.ordinals)} selected` : \"\"}",
                   "when": "($doc.selection.ordinals != null && len($doc.selection.ordinals) > 0) || ($doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) > 0)"
                 },
@@ -4321,7 +4348,8 @@
             "data": {
               "image": "state.image",
               "media": "receipts.media",
-              "older": "state.gallery"
+              "older": "state.gallery",
+              "workbench": "state.workbench"
             },
             "id": "image",
             "kind": "spec",
@@ -4365,7 +4393,8 @@
                     "kind": "button",
                     "label": "Upscale",
                     "primary": false,
-                    "variant": "ghost"
+                    "variant": "ghost",
+                    "when": "len($doc.workbench.controls.upscale_options) > 1"
                   }
                 ],
                 "summary": "{concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.derivation == \"upscale\" && !(($doc.image.ordinal != null && `#${$doc.image.ordinal}` == $doc.ref) || $doc.image.blob_hash == $doc.ref ? ($doc.image.parent_available == true && $doc.image.settings_available == true) : (contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`) && contains(`${flat_map(take(concat($doc.media != null ? flat_map($doc.media, $item.attachments) : null, $doc.older.images), 200), object(\"h\", $item.blob_hash))}`, `\"h\":\"${concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash != null ? concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.origin_blob_hash : concat($doc.media != null ? filter(flat_map($doc.media, $item.attachments), ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null, $doc.older.images != null ? filter($doc.older.images, ($item.meta.ordinal != null && `#${$item.meta.ordinal}` == $doc.ref) || $item.blob_hash == $doc.ref) : null)[0].meta.provenance.parent_blob_hash}\"`))) ? \"Original image unavailable\" : \"\"}"
@@ -5413,7 +5442,7 @@
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1",
+                  "group": "Upscale #1 2×",
                   "group_meta": [
                     "",
                     "2×"
@@ -6379,7 +6408,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [],
           "draft": {
@@ -6453,30 +6483,36 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             }
           ],
           "summary": "Enter a prompt or choose a slot with words",
           "vary_options": [],
           "vary_targets": [
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -7055,10 +7091,12 @@
         "gallery_selection": {
           "hashes": [],
           "labels": [],
+          "note": "",
           "ordinal_keys": "||",
           "ordinals": [],
           "ordinals_text": "",
-          "protected": false
+          "protected": false,
+          "refs": []
         }
       },
       "recent_media_receipts": [
@@ -7622,7 +7660,7 @@
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1",
+                  "group": "Upscale #1 2×",
                   "group_meta": [
                     "",
                     "2×"
@@ -8502,7 +8540,7 @@
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1",
+                  "group": "Upscale #1 2×",
                   "group_meta": [
                     "",
                     "2×"
@@ -9330,13 +9368,18 @@
             "#1 / Night market",
             "#4 / Beret"
           ],
+          "note": "Kept images cannot be deleted. Unkeep them first.",
           "ordinal_keys": "|1|4|",
           "ordinals": [
             1,
             4
           ],
           "ordinals_text": "#1 #4",
-          "protected": true
+          "protected": true,
+          "refs": [
+            "#1",
+            "#4"
+          ]
         }
       },
       "recent_media_receipts": [
@@ -9900,7 +9943,7 @@
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1",
+                  "group": "Upscale #1 2×",
                   "group_meta": [
                     "",
                     "2×"
@@ -11060,7 +11103,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [],
           "draft": {
@@ -11313,7 +11357,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             },
             {
               "allow_none": true,
@@ -11373,23 +11419,27 @@
               "value": "adapter:fixture.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -11689,7 +11739,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "896 × 1152",
@@ -11931,7 +11982,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             },
             {
               "allow_none": true,
@@ -12001,23 +12054,27 @@
               "value": "adapter:fixture.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -12589,7 +12646,7 @@
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1",
+                  "group": "Upscale #1 2×",
                   "group_meta": [
                     "",
                     "2×"
@@ -13726,7 +13783,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "896 × 1152",
@@ -13955,7 +14013,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             },
             {
               "allow_none": true,
@@ -14015,23 +14075,27 @@
               "value": "adapter:fixture.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -17049,7 +17113,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "896 × 1152",
@@ -17184,7 +17249,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             }
           ],
           "summary": "1 image",
@@ -17195,23 +17262,27 @@
               "value": "accessory"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -17511,7 +17582,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "896 × 1152",
@@ -17746,7 +17818,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             },
             {
               "allow_none": true,
@@ -17806,23 +17880,27 @@
               "value": "adapter:fixture.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -18122,7 +18200,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "896 × 1152",
@@ -18392,7 +18471,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             },
             {
               "allow_none": true,
@@ -18465,23 +18546,27 @@
               "value": "adapter:fixture.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -22220,7 +22305,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "1024 × 1024",
@@ -23357,7 +23443,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             }
           ],
           "summary": "4 images",
@@ -23372,23 +23460,27 @@
               "value": "adapter:r12-style.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -26045,7 +26137,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "1000 × 1400",
@@ -27186,7 +27279,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             }
           ],
           "summary": "1 image",
@@ -27201,23 +27296,27 @@
               "value": "adapter:r12-style.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -30082,7 +30181,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "1024 × 1024",
@@ -31206,30 +31306,36 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             }
           ],
           "summary": "2 images",
           "vary_options": [],
           "vary_targets": [
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -34517,7 +34623,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "768 × 1024",
@@ -35656,7 +35763,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             }
           ],
           "summary": "1 image",
@@ -35671,23 +35780,27 @@
               "value": "adapter:r12-style.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],
@@ -39919,7 +40032,8 @@
                 "label": "upscale-model",
                 "value": "upscale-model"
               }
-            ]
+            ],
+            "vary_placeholder": "2 to 16 comma-separated values"
           },
           "detail": [
             "896 × 1152",
@@ -40165,7 +40279,9 @@
             {
               "depth": 0,
               "key": "prompt",
-              "row_kind": "prompt"
+              "label": "Prompt",
+              "row_kind": "prompt",
+              "varies": false
             },
             {
               "allow_none": true,
@@ -40233,23 +40349,27 @@
               "value": "adapter:fixture.safetensors"
             },
             {
+              "label": "Prompt",
+              "value": "prompt"
+            },
+            {
               "label": "CFG",
               "value": "cfg"
             },
             {
-              "label": "steps",
+              "label": "Steps",
               "value": "steps"
             },
             {
-              "label": "sampler",
+              "label": "Sampler",
               "value": "sampler"
             },
             {
-              "label": "model",
+              "label": "Model",
               "value": "model"
             },
             {
-              "label": "seed",
+              "label": "Seed",
               "value": "seed"
             }
           ],

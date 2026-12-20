@@ -146,7 +146,7 @@ const {
     if (shared) return shared
     const entries = byFile.get(file)
     if (!entries?.length) return undefined
-    if (entries.length === 1 || !model) return entries[0]
+    if (!model || !entries[0].model) return entries[0]
     return undefined
   }
   function profileFor(data, catalog, file, model) {
@@ -276,7 +276,7 @@ const {
             }))
             if (relink) adapterMap.get(file).relink_to = relink.name ?? relink.file
           } else {
-            issues.push(issue(`Some adapter files could not be read. ${file} could not be verified.`, "/loras", "warning"))
+            issues.push(issue(`'${file}' could not be verified because some adapter files could not be read.`, "/loras", "warning", false))
           }
         } else if (adapter && entry.last_seen_sha256 && adapter.sha256 && entry.last_seen_sha256 !== adapter.sha256) {
           issues.push(issue(`Checksum updated on disk for '${file}'`, "/loras", "warning", {
@@ -427,7 +427,7 @@ const {
       if (orphan.path.includes("/") || recipe.slots?.some(mount => mountId(mount) === orphan.path && !mount.after_prompt)) continue
       if (!recipe.slots?.some(mount => mountId(mount) === orphan.path)) slotRows.push(...takeOrphanRows(orphan.path, orphan.depth))
     }
-    slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0 })
+    slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
     payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run" })
     for (const mount of (recipe.slots ?? []).filter(mount => mount.after_prompt)) visit(mount, mountId(mount), [], 0, 0, new Set())
     slotRows.push(...takeOrphanRows(null, 0))
@@ -702,9 +702,9 @@ const {
       },
     }
   }
-  const SWEEP_PARAMETERS = ["cfg", "steps", "sampler", "model", "seed"]
+  const SWEEP_PARAMETERS = ["prompt", "cfg", "steps", "sampler", "model", "seed"]
   function varyTarget(resolved, target) {
-    if (SWEEP_PARAMETERS.includes(target)) return { key: target, label: target === "cfg" ? "CFG" : target }
+    if (SWEEP_PARAMETERS.includes(target)) return { key: target, label: target === "cfg" ? "CFG" : target === "prompt" ? "Prompt" : target }
     if (target.startsWith("adapter:")) {
       const file = fileName(target.slice(8))
       const adapter = resolved.adapters.find(adapter => adapter.file === file && adapter.enabled && adapter.scale !== 0)
@@ -731,6 +731,10 @@ const {
       return { draft: { ...draft, param_overrides: params, adapter_overrides: {
         ...draft.adapter_overrides, [target.file]: { ...draft.adapter_overrides?.[target.file], scale: value },
       } }, label }
+    }
+    if (target.key === "prompt") {
+      const prompt = text(value, "Prompt")
+      return { draft: { ...draft, run_positive: prompt, param_overrides: params }, label: prompt }
     }
     if (target.key === "seed") seed(value)
     if (target.key === "steps") integer(value, 1, 0xffffffff, "Steps")
@@ -1704,16 +1708,24 @@ const galleryDismissed = new Set()
 function galleryFiltersActive(filters) {
   return Boolean(filters.kept || filters.recipe || filters.model || filters.query || filters.adapter)
 }
+function safeFileName(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return ""
+  try { return fileName(raw) } catch { return raw.trim() }
+}
 function imageAdapters(image) {
   const meta = image.meta ?? image
   const result = meta?.result ?? {}
   const prov = meta?.provenance ?? {}
   const list = prov.adapters?.length ? prov.adapters : (result.loras?.length ? result.loras : (prov.frozen_request?.loras ?? []))
-  return list.map(item => ({ file: item.path ?? item.name ?? item.file ?? "", name: item.name ?? item.path ?? item.file ?? "" }))
+  return list.map(item => ({
+    file: safeFileName(item.path ?? item.name ?? item.file ?? ""),
+    name: safeFileName(item.name ?? item.path ?? item.file ?? ""),
+  }))
 }
 function imageMatchesAdapter(image, adapter) {
   if (!adapter) return true
-  return imageAdapters(image).some(item => item.file === adapter || item.name === adapter)
+  const target = safeFileName(adapter)
+  return imageAdapters(image).some(item => item.file === target || item.name === target)
 }
 function imageMatchesQuery(image, query) {
   const q = (query ?? "").trim().toLowerCase()
@@ -1744,13 +1756,20 @@ function withDismissed(state) {
 
 function* publishGallerySelection() {
   const images = [...gallerySelection.values()]
+  const isProtected = images.some(image => image.pinned)
+  const hints = []
+  if (images.length > 4) hints.push("Discuss and compare take up to 4 images.")
+  if (images.length > MAX_IMAGES) hints.push("Upscale takes up to 16 images.")
+  if (isProtected) hints.push("Kept images cannot be deleted. Unkeep them first.")
   yield rpc("state.publish", { entity_id: "gallery_selection", state: {
     ordinals: images.map(image => image.ordinal),
+    refs: images.map(image => `#${image.ordinal}`),
     ordinal_keys: `|${images.map(image => image.ordinal).join("|")}|`,
     ordinals_text: images.map(image => `#${image.ordinal}`).join(" "),
     hashes: images.map(image => image.blob_hash),
     labels: images.map(image => image.provenance?.cell_label ? `${image.label} / ${image.provenance.cell_label}` : image.label),
-    protected: images.some(image => image.pinned),
+    protected: isProtected,
+    note: hints.join(" "),
   } })
 }
 
@@ -2158,29 +2177,53 @@ function backendTask(items, summary) {
   } }
 }
 function* upscaleImage(args) {
-  const image = yield* lookupImage(args.image)
+  const hasSingle = owns(args, "image") && args.image != null
+  const hasBatch = owns(args, "images") && args.images != null
+  if (hasSingle && hasBatch) fail("Pass either image or images, not both")
+  if (!hasSingle && !hasBatch) fail("Choose at least one image to upscale")
+  if (hasBatch) {
+    if (!Array.isArray(args.images) || !args.images.length) fail("Choose 1 to 16 images to upscale")
+    if (args.images.length > MAX_IMAGES) fail("Upscale up to 16 images at a time")
+  }
+  const refs = hasBatch ? args.images : [args.image]
   if (args.scale != null && ![2, 4].includes(args.scale)) fail("Choose 2× or 4×")
-  const request = { operation: "upscale", model: args.model, scale: args.scale }
-  const source = image.provenance ?? {}
-  const generated = source.frozen_request?.operation !== "upscale"
-    && Boolean(image.result?.effective?.prompt ?? source.frozen_request?.prompt)
-  const item = { request, input_blob: image.blob_hash, provenance: {
-    ...source, frozen_request: request, parent_blob_hash: image.blob_hash, parent_ordinal: image.ordinal ?? null,
-    origin_blob_hash: source.derivation === "upscale" ? source.origin_blob_hash ?? null : image.blob_hash,
-    origin_ordinal: source.derivation === "upscale" ? source.origin_ordinal ?? null : image.ordinal ?? null,
-    derivation: "upscale", origin_request: source.origin_request ?? (generated ? frozenRequest(image) : null),
-  } }
-  const report = yield* planItems({ cells: [{ item }], issues: [] })
+  const images = []
+  for (const ref of refs) {
+    const image = yield* lookupImage(ref)
+    if (!image.mime?.startsWith("image/")) fail(`'${ref}' is not an image`)
+    images.push(image)
+  }
+  const items = images.map(image => {
+    const request = { operation: "upscale", model: args.model, scale: args.scale }
+    const source = image.provenance ?? {}
+    const generated = source.frozen_request?.operation !== "upscale"
+      && Boolean(image.result?.effective?.prompt ?? source.frozen_request?.prompt)
+    return { request, input_blob: image.blob_hash, provenance: {
+      ...source, frozen_request: request, parent_blob_hash: image.blob_hash, parent_ordinal: image.ordinal ?? null,
+      origin_blob_hash: source.derivation === "upscale" ? source.origin_blob_hash ?? null : image.blob_hash,
+      origin_ordinal: source.derivation === "upscale" ? source.origin_ordinal ?? null : image.ordinal ?? null,
+      derivation: "upscale", origin_request: source.origin_request ?? (generated ? frozenRequest(image) : null),
+    } }
+  })
+  const report = yield* planItems({ cells: items.map(item => ({ item })), issues: [] })
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
-  const scale = args.scale ?? report.reports[0]?.effective?.scale ?? 2
-  const base = source.cell_label?.replace(/^[24]×(?: \/ )?/, "") || null
-  item.provenance = { ...item.provenance, upscale_scale: scale, cell_label: base ? `${scale}× / ${base}` : `${scale}×` }
-  return backendTask([item], `Upscale ${image.label}${args.scale ? ` ×${args.scale}` : ""}`)
+  for (let index = 0; index < items.length; index++) {
+    const scale = args.scale ?? report.reports[index]?.effective?.scale ?? 2
+    const originOrdinal = items[index].provenance.origin_ordinal
+    const tag = images.length > 1 && originOrdinal != null ? `${scale}× of #${originOrdinal}` : `${scale}×`
+    const base = images[index].provenance?.cell_label?.replace(/^[24]×(?: of #\d+)?(?: \/ )?/, "") || null
+    items[index].provenance = { ...items[index].provenance, upscale_scale: scale, cell_label: base ? `${tag} / ${base}` : tag }
+  }
+  const title = images.length === 1
+    ? `Upscale ${images[0].label}${args.scale ? ` ${args.scale}×` : ""}`
+    : `Upscale ${images.length} images${args.scale ? ` ${args.scale}×` : ""}`
+  return backendTask(items, title)
 }
 
 function issueActions(note) {
+  if (note.action === false) return { ...note, action: null }
   if (note.action) return note
-  if (note.pointer === "/loras" && note.severity === "error") return { ...note, action: { op: "disable_adapters", label: "Turn off adapters" } }
+  if (note.pointer === "/loras") return { ...note, action: { op: "disable_adapters", label: "Turn off adapters" } }
   if (note.pointer === "/steps" || note.pointer === "/cfg" || note.pointer === "/sampler") {
     return { ...note, action: { op: "reset_param", field: note.pointer.slice(1), label: "Use model default" } }
   }
@@ -2327,9 +2370,12 @@ function* workbenchProjection(data, catalog) {
     ...resolved.active.filter(slot => !slot.pinned).map(slot => ({ value: slot.key, label: slot.path })),
     ...resolved.adapters.filter(adapter => adapter.enabled && adapter.scale !== 0)
       .map(adapter => ({ value: `adapter:${adapter.file}`, label: adapter.label })),
-    ...SWEEP_PARAMETERS.map(parameter => ({ value: parameter, label: parameter === "cfg" ? "CFG" : parameter })),
+    ...SWEEP_PARAMETERS.map(parameter => ({ value: parameter, label: parameter === "cfg" ? "CFG" : parameter[0].toUpperCase() + parameter.slice(1) })),
   ]
   const selectedTarget = draft.vary?.target
+  controls.vary_placeholder = selectedTarget === "prompt"
+    ? "2 to 16 prompts separated by |"
+    : "2 to 16 comma-separated values"
   const varyOptions = resolved.active.find(slot => slot.key === selectedTarget)?.options
     ?? (selectedTarget === "model" ? models(catalog).map(model => choice(model.id))
       : selectedTarget === "sampler" ? controls.sampler_options : [])
@@ -2377,7 +2423,7 @@ function* workbenchProjection(data, catalog) {
     })),
     positive: resolved.request.prompt, negative: resolved.request.negative_prompt,
     vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
-    vary_text: draft.vary?.values?.join(", ") ?? "",
+    vary_text: draft.vary?.values?.join(selectedTarget === "prompt" ? " | " : ", ") ?? "",
     compare_count: draft.vary?.values?.length ? `${draft.vary.values.length} images` : "",
     compare_seed: selectedTarget !== "seed" ? resolved.request.seed ?? draft.compare_seed : null,
     build_summary: [effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
@@ -3007,9 +3053,11 @@ function* editWorkbench(data, args, caller) {
     }
     case "vary_values": {
       if (!draft.vary) fail("Choose what to vary")
-      const values = typeof args.value === "string" ? splitClauses(args.value) : args.value
-      if (!Array.isArray(values) || values.length > MAX_IMAGES) fail("Compare supports up to 16 values")
       const target = draft.vary.target
+      const values = typeof args.value === "string"
+        ? (target === "prompt" ? args.value.split("|").map(part => part.trim()).filter(Boolean) : splitClauses(args.value))
+        : args.value
+      if (!Array.isArray(values) || values.length > MAX_IMAGES) fail("Compare supports up to 16 values")
       const numeric = ["seed", "cfg", "steps"].includes(target) || target.startsWith("adapter:")
       draft.vary.values = numeric ? values.map(value => {
         const number = Number(value)
