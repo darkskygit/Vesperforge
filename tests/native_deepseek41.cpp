@@ -5704,15 +5704,14 @@ void test_single_row_cohort_kv_append_zero_ulp() {
                 auto x = synth_array({width, cfg.hidden_size}, mx::bfloat16,
                                      7000u + static_cast<uint32_t>(width * 7 + mode), 0.35f);
                 mx::eval(x);
-                std::vector<int32_t> pos_i32(starts.begin(), starts.end());
-                Array positions(pos_i32.data(), {width}, mx::int32);
+                const std::vector<int> lengths(static_cast<size_t>(width), 1);
 
                 for (const int layer : owner_layers) {
                     const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
                     const auto& inv = rope_freqs.for_ratio(cfg.compress_ratio(layer));
-                    append_owner_projection_cohort(x, starts, positions, layer, stock_ptrs, weights, ap,
+                    append_owner_projection_cohort(x, starts, lengths, layer, stock_ptrs, weights, ap,
                                                    true, inv, nullptr, false);
-                    append_owner_projection_cohort(x, starts, positions, layer, batch_ptrs, weights, ap,
+                    append_owner_projection_cohort(x, starts, lengths, layer, batch_ptrs, weights, ap,
                                                    true, inv, nullptr, true);
                 }
 
@@ -5784,13 +5783,12 @@ void test_single_row_cohort_kv_append_zero_ulp() {
                 err_s[0].ratio2_pending[0] = init_pend[0];
                 err_s[1].ratio2_pending[0] = init_pend[1];
                 std::vector<Session*> ptrs{&err_s[0], &err_s[1]};
-                std::vector<int32_t> pos_v(err_starts.begin(), err_starts.end());
-                Array pos(pos_v.data(), {2}, mx::int32);
+                const std::vector<int> lengths{1, 1};
                 auto x = synth_array({2, cfg.hidden_size}, mx::bfloat16, 8103u, 0.2f);
                 for (const bool batched : {false, true}) {
                     bool threw = false;
                     try {
-                        append_owner_projection_cohort(x, err_starts, pos, 1, ptrs, weights,
+                        append_owner_projection_cohort(x, err_starts, lengths, 1, ptrs, weights,
                                                        "language_model.layers.1.attn", true,
                                                        rope_freqs.for_ratio(2), nullptr, batched);
                     } catch (const std::logic_error&) {
@@ -5954,12 +5952,10 @@ void bench_kv_append_cohort() {
     mx::eval(x_layers);
 
     std::vector<int> starts(width);
-    std::vector<int32_t> pos_i32(width);
     for (int i = 0; i < width; ++i) {
         starts[i] = 128 + (i % 2);  // 16 even (128), 16 odd (129)
-        pos_i32[i] = starts[i];
     }
-    Array positions(pos_i32.data(), {width}, mx::int32);
+    const std::vector<int> lengths(static_cast<size_t>(width), 1);
 
     std::vector<Session> sessions;
     sessions.reserve(width);
@@ -6005,7 +6001,7 @@ void bench_kv_append_cohort() {
         for (size_t li = 0; li < owner_layers.size(); ++li) {
             const int layer = owner_layers[li];
             const std::string ap = "language_model.layers." + std::to_string(layer) + ".attn";
-            append_owner_projection_cohort(x_layers[li], starts, positions, layer, ptrs, weights, ap,
+            append_owner_projection_cohort(x_layers[li], starts, lengths, layer, ptrs, weights, ap,
                                            true, rope_freqs.for_ratio(cfg.compress_ratio(layer)),
                                            nullptr, batched);
         }

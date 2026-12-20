@@ -549,7 +549,7 @@ Array attention_single_row_cohort(const Model& model,
                                   const std::string& attn_prefix,
                                   const Array& x,
                                   const Array& q,
-                                  const Array& wkv,
+                                  const Array& wkv_raw,
                                   const std::optional<Array>& iq,
                                   const std::optional<Array>& iw,
                                   const std::vector<int>& starts,
@@ -565,14 +565,15 @@ Array attention_single_row_cohort(const Model& model,
     const auto rotate = [&](const Array& rows, bool inverse = false) {
         return rope::apply_partial_traditional_gpu(rows, inv_freqs, positions, cfg.rope_head_dim, inverse);
     };
-    const Array q_rot = rotate(q);
+    const Array q_rot = rope::apply_q_tail_rope_gpu(q, cfg.num_heads, inv_freqs, positions, cfg.rope_head_dim);
     std::vector<PagedSwaRing*> swa_rings;
     swa_rings.reserve(static_cast<size_t>(width));
     for (int i = 0; i < width; ++i) {
         swa_rings.push_back(&sessions[static_cast<size_t>(i)]->swa_rings[static_cast<size_t>(layer)]);
     }
+    const SwaKvNorm kv_norm{weights.get(attn_prefix + ".kv_norm.weight"), cfg.norm_eps};
     std::vector<Array> swa_sources = swa_write_cohort_gpu(
-        wkv, inv_freqs, starts, swa_rings, cfg.rope_head_dim, cfg.swa_main_group_size);
+        wkv_raw, inv_freqs, starts, swa_rings, cfg.rope_head_dim, cfg.swa_main_group_size, &kv_norm);
 
     std::vector<Array> roots;
     auto* profile_roots = active_profile ? &roots : nullptr;
@@ -585,8 +586,8 @@ Array attention_single_row_cohort(const Model& model,
     }
 
     if (ratio > 0 && cfg.is_kv_source(layer)) {
-        append_owner_projection_cohort(x, starts, positions, layer, sessions, weights, attn_prefix,
-                                       true, inv_freqs, profile_roots);
+        append_owner_projection_cohort(x, starts, std::vector<int>(starts.size(), 1), layer, sessions, weights,
+                                       attn_prefix, true, inv_freqs, profile_roots);
         if (profile_roots && !roots.empty()) {
             profile_eval(ProfilePhase::kv_append, roots);
             roots.clear();
@@ -697,12 +698,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     };
     auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-    auto q_all = mx::reshape(project_attn_dense(qr_all, ap + ".wq_b"),
-                             {total_n, cfg.num_heads, cfg.head_dim});
-    auto wkv_all = rms_norm(project_attn_dense(x_attn, ap + ".wkv"),
-                            model.weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
-
-    profile_eval(ProfilePhase::attn_dense, q_all, wkv_all);
+    auto q_flat = project_attn_dense(qr_all, ap + ".wq_b");
+    const auto wkv_raw = project_attn_dense(x_attn, ap + ".wkv");
 
     const int ratio = cfg.compress_ratio(layer);
     const bool verify_split =
@@ -733,6 +730,15 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }
         return sum == total_n;
     }();
+    // The SWA write applies `kv_norm` itself on the batched routes, where it is the only reader of `wkv`.
+    const SwaKvNorm kv_norm{model.weights.get(ap + ".kv_norm.weight"), cfg.norm_eps};
+    const bool fused_kv_norm = batch_single_rows || batch_ragged_swa;
+    const auto wkv_all = fused_kv_norm ? wkv_raw : rms_norm(wkv_raw, kv_norm.weight, kv_norm.eps);
+    profile_eval(ProfilePhase::attn_dense, q_flat, wkv_all);
+    // The batched routes rotate the projection itself so that its buffer can be donated.
+    std::optional<Array> q_all;
+    if (!fused_kv_norm) q_all = mx::reshape(q_flat, {total_n, cfg.num_heads, cfg.head_dim});
+
     // Without the NAX Indexer, reuse the single-stream dequantized keys across rows.
     const bool batch_ragged_cohort = ragged_split && !skip_owner_compress && batch_ragged_swa &&
         (sessions.size() > 1 || (!stock_indexer_control() &&
@@ -769,7 +775,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 
     const Array o_all = [&] {
         if (batch_single_rows) {
-            return attention_single_row_cohort(model, layer, ap, x_attn, q_all, wkv_all, iq_all, iw_all,
+            return attention_single_row_cohort(model, layer, ap, x_attn, q_flat, wkv_all, iq_all, iw_all,
                                                start_positions, *batch_positions, inv_freqs, sessions,
                                                shared_attns, swa_valid_start,
                                                shard_prefill, wide_nax);
@@ -793,7 +799,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 local_positions.emplace(pos_vals.data(), mx::Shape{total_n}, mx::int32);
                 pos_ptr = &*local_positions;
             }
-            q_all_rot = rope::apply_partial_traditional_gpu(q_all, inv_freqs, *pos_ptr, cfg.rope_head_dim, false);
+            q_all_rot = rope::apply_q_tail_rope_gpu(q_flat, cfg.num_heads, inv_freqs, *pos_ptr, cfg.rope_head_dim);
             std::vector<PagedSwaRing*> swa_rings;
             swa_rings.reserve(sessions.size());
             for (Session* session : sessions) {
@@ -801,7 +807,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             }
             batched_swa_sources = swa_write_cohort_gpu(
                 wkv_all, inv_freqs, start_positions, lane_lengths, swa_rings,
-                cfg.rope_head_dim, cfg.swa_main_group_size);
+                cfg.rope_head_dim, cfg.swa_main_group_size, &kv_norm);
             if (active_profile) {
                 std::vector<Array> roots;
                 roots.reserve(sessions.size() + 1u);
@@ -814,45 +820,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             std::vector<Array> roots;
             auto* profile_roots = active_profile ? &roots : nullptr;
             if (ratio > 0 && cfg.is_kv_source(layer)) {
-                std::vector<int> single_lanes;
-                std::vector<int32_t> single_rows_idx;
-                std::vector<int> single_starts;
-                std::vector<Session*> single_sessions;
-                single_lanes.reserve(sessions.size());
-                int offset = 0;
-                for (size_t i = 0; i < sessions.size(); ++i) {
-                    const int len = lane_lengths[i];
-                    if (len == 1) {
-                        single_lanes.push_back(static_cast<int>(i));
-                        single_rows_idx.push_back(offset);
-                        single_starts.push_back(start_positions[i]);
-                        single_sessions.push_back(sessions[i]);
-                    } else {
-                        auto x_lane = mx::slice(x_attn, {offset, 0}, {offset + len, cfg.hidden_size});
-                        compress_and_append_owner(x_lane, start_positions[i], layer, *sessions[i],
-                                                  model.weights, ap, true, inv_freqs);
-                    }
-                    offset += len;
-                }
-                if (!single_lanes.empty()) {
-                    if (single_lanes.size() == 1) {
-                        const int i = single_lanes[0];
-                        const int off = single_rows_idx[0];
-                        auto x_lane = mx::slice(x_attn, {off, 0}, {off + 1, cfg.hidden_size});
-                        compress_and_append_owner(x_lane, start_positions[static_cast<size_t>(i)], layer,
-                                                  *sessions[static_cast<size_t>(i)], model.weights, ap,
-                                                  true, inv_freqs);
-                    } else {
-                        Array idx_arr(single_rows_idx.data(),
-                                      {static_cast<int>(single_rows_idx.size())}, mx::int32);
-                        Array x_single = mx::take(x_attn, idx_arr, 0);
-                        Array pos_single(single_starts.data(),
-                                         {static_cast<int>(single_starts.size())}, mx::int32);
-                        append_owner_projection_cohort(x_single, single_starts, pos_single, layer,
-                                                       single_sessions, model.weights, ap, true, inv_freqs,
-                                                       profile_roots);
-                    }
-                }
+                append_owner_projection_cohort(x_attn, start_positions, lane_lengths, layer, sessions,
+                                               model.weights, ap, true, inv_freqs, profile_roots);
                 if (profile_roots && !roots.empty()) {
                     profile_eval(ProfilePhase::kv_append, roots);
                     roots.clear();
@@ -903,7 +872,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 &*q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
                 &inv_freqs, cfg.rope_head_dim, wide_nax);
         }
-        const Array& q_src = q_all_rot ? *q_all_rot : q_all;
+        const Array& q_src = q_all_rot ? *q_all_rot : *q_all;
         std::vector<Array> o_parts;
         o_parts.reserve(sessions.size());
         std::vector<SparseAttnLane> split_lanes;
@@ -1976,6 +1945,9 @@ VerifyStepResult forward_verify_step(const Model& model,
             verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
         const rope::LayerInvFreqs rope_freqs(cfg);
+        std::vector<int32_t> row_positions(static_cast<size_t>(rows));
+        std::iota(row_positions.begin(), row_positions.end(), start_pos);
+        const Array batch_positions(row_positions.data(), {rows}, mx::int32);
         if (engram_inputs && engram_inputs->prefetch_decode) engram_inputs->prefetch_decode();
         for (int l = 0; l < cfg.num_layers; ++l) {
             Array* tap_ptr = nullptr;
@@ -1991,7 +1963,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                                                        route_masks.lane_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
-                                                       false, false, nullptr, verify_nax, nullptr,
+                                                       false, false, nullptr, verify_nax, &batch_positions,
                                                        route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);

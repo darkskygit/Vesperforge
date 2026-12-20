@@ -820,6 +820,173 @@ inline Array apply_partial_traditional_gpu(const Array& x,
     return mx::reshape(std::move(out), cont.shape());
 }
 
+// Forward partial RoPE of query rows that writes only the last `rope_dim` channels of each head
+// in place when the input buffer is donatable. Otherwise it copies the NOPE channels first and
+// reads strided inputs through their strides. The input is [N, H, D] or the [N, H * D]
+// projection itself, which a reshape view would keep from being donated. Each rotated value
+// matches `vf_dsv41_partial_rope_pos_vec4` bit for bit.
+class QTailRopePrimitive : public mx::Primitive {
+public:
+    QTailRopePrimitive(mx::Stream stream, int heads, int dim, int nope_dim)
+        : Primitive(stream), heads_(heads), dim_(dim), nope_dim_(nope_dim) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("QTailRopePrimitive requires Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        auto& out = outputs[0];
+        const auto& q = inputs[0];
+        const bool donate = q.flags().row_contiguous && q.is_donatable();
+        if (donate) {
+            // A flat [N, H * D] input carries 2D strides and flags, so give the 3D output its own.
+            const int64_t row = int64_t(heads_) * dim_;
+            auto flags = q.flags();
+            const int max_dim = std::max({q.shape(0), heads_, dim_});
+            flags.col_contiguous = out.size() <= 1 || out.size() == static_cast<size_t>(max_dim);
+            out.copy_shared_buffer(q, {row, int64_t(dim_), 1}, flags, q.data_size());
+        } else {
+            out.set_data(mx::allocator::malloc(out.nbytes()));
+        }
+        const int rows = q.shape(0);
+        const int quads_per_head = (donate ? dim_ - nope_dim_ : dim_) / 4;
+        const uint32_t total = static_cast<uint32_t>(rows) * static_cast<uint32_t>(heads_) *
+                               static_cast<uint32_t>(quads_per_head);
+        if (total == 0u) return;
+        const auto& st = q.strides();
+        const std::array<int64_t, 3> strides = q.ndim() == 3
+            ? std::array<int64_t, 3>{st[0], st[1], st[2]}
+            : std::array<int64_t, 3>{st[0], st[1] * dim_, st[1]};
+        auto& d = mx::metal::device(stream().device);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+        auto* lib = library(d, heads_, dim_, nope_dim_);
+        if (donate) {
+            // The donated buffer binds once as a read-write argument.
+            encoder.set_compute_pipeline_state(d.get_kernel("q_tail_rope", lib));
+            encoder.set_output_array(out, 0);
+            encoder.set_input_array(inputs[1], 1);
+            encoder.set_input_array(inputs[2], 2);
+            encoder.set_bytes(total, 3);
+        } else {
+            encoder.set_compute_pipeline_state(d.get_kernel("q_rope_copy", lib));
+            encoder.set_input_array(q, 0);
+            encoder.set_input_array(inputs[1], 1);
+            encoder.set_input_array(inputs[2], 2);
+            encoder.set_output_array(out, 3);
+            encoder.set_bytes(total, 4);
+            encoder.set_bytes(strides.data(), strides.size(), 5);
+        }
+        encoder.dispatch_threads(MTL::Size(total, 1, 1), MTL::Size(128, 1, 1));
+    }
+
+    DEFINE_NAME(Dsv41QTailRope)
+
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
+        return {{inputs[0].shape(0), heads_, dim_}};
+    }
+
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const QTailRopePrimitive&>(other);
+        return heads_ == rhs.heads_ && dim_ == rhs.dim_ && nope_dim_ == rhs.nope_dim_;
+    }
+
+private:
+    static MTL::Library* library(mx::metal::Device& device, int heads, int dim, int nope_dim) {
+        const std::string name = "vf_dsv41_q_tail_rope_" + std::to_string(heads) + "_" + std::to_string(dim) +
+                                 "_" + std::to_string(nope_dim);
+        return device.get_library(name, [&] {
+            std::string src = "#include <metal_stdlib>\nusing namespace metal;\n";
+            src += "constant constexpr uint DIM = " + std::to_string(dim) + "u;\n";
+            src += "constant constexpr uint NOPE_DIM = " + std::to_string(nope_dim) + "u;\n";
+            src += "constant constexpr uint HEADS = " + std::to_string(heads) + "u;\n";
+            src += R"metal(
+inline packed_bfloat4 q_rope_quad(const packed_bfloat4 v, const device float* inv_freqs, float pos,
+                                  uint quad_in_head) {
+    const uint rp0 = (quad_in_head - NOPE_DIM / 4) * 2u;
+    const float a0 = pos * inv_freqs[rp0];
+    const float c0 = cos(a0);
+    const float s0 = sin(a0);
+    const float a1 = pos * inv_freqs[rp0 + 1u];
+    const float c1 = cos(a1);
+    const float s1 = sin(a1);
+    const float re0 = float(v.x);
+    const float im0 = float(v.y);
+    const float re1 = float(v.z);
+    const float im1 = float(v.w);
+    return packed_bfloat4(
+        bfloat(re0 * c0 - im0 * s0),
+        bfloat(re0 * s0 + im0 * c0),
+        bfloat(re1 * c1 - im1 * s1),
+        bfloat(re1 * s1 + im1 * c1));
+}
+
+kernel void q_tail_rope(
+    device bfloat* q [[buffer(0)]],
+    const device float* inv_freqs [[buffer(1)]],
+    const device int* positions [[buffer(2)]],
+    const constant uint& total [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= total) return;
+    constexpr uint tail_quads = (DIM - NOPE_DIM) / 4;
+    const uint quad_in_head = NOPE_DIM / 4 + gid % tail_quads;
+    const uint head_row = gid / tail_quads;
+    const size_t elem = size_t(head_row) * DIM + quad_in_head * 4;
+    *(device packed_bfloat4*)(q + elem) = q_rope_quad(
+        *(const device packed_bfloat4*)(q + elem), inv_freqs, float(positions[head_row / HEADS]), quad_in_head);
+}
+
+kernel void q_rope_copy(
+    const device bfloat* x [[buffer(0)]],
+    const device float* inv_freqs [[buffer(1)]],
+    const device int* positions [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    const constant uint& total [[buffer(4)]],
+    const constant int64_t* strides [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= total) return;
+    const uint quad_in_head = gid % (DIM / 4);
+    const uint head_row = gid / (DIM / 4);
+    const uint t = head_row / HEADS;
+    const int64_t src = int64_t(t) * strides[0] + int64_t(head_row % HEADS) * strides[1] +
+                        int64_t(quad_in_head * 4) * strides[2];
+    const packed_bfloat4 v(x[src], x[src + strides[2]], x[src + 2 * strides[2]], x[src + 3 * strides[2]]);
+    *(device packed_bfloat4*)(out + size_t(gid) * 4) =
+        quad_in_head < NOPE_DIM / 4 ? v : q_rope_quad(v, inv_freqs, float(positions[t]), quad_in_head);
+}
+)metal";
+            return src;
+        });
+    }
+
+    int heads_;
+    int dim_;
+    int nope_dim_;
+};
+
+// Forward partial RoPE of query rows [N, H, D], or of their [N, H * D] projection, with one
+// position per row. The result is [N, H, D]. A donatable input is rotated in place, so only the
+// `rope_dim` tail of each head moves through memory.
+inline Array apply_q_tail_rope_gpu(const Array& q, int heads, const Array& inv_freqs, const Array& positions,
+                                   int rope_dim) {
+    if (heads <= 0) throw std::invalid_argument("apply_q_tail_rope_gpu needs a positive head count");
+    const int dim = q.ndim() == 3 ? q.shape(2) : q.ndim() == 2 ? q.shape(1) / heads : 0;
+    const int nope_dim = dim - rope_dim;
+    const bool shape_ok = (q.ndim() == 3 && q.shape(1) == heads) ||
+                          (q.ndim() == 2 && dim * heads == q.shape(1));
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_available() || !shape_ok ||
+        q.dtype() != mx::bfloat16 || (dim % 4) != 0 || nope_dim < 0 || (nope_dim % 4) != 0 ||
+        (rope_dim % 4) != 0 || rope_dim <= 0 || positions.ndim() != 1 || positions.shape(0) != q.shape(0) ||
+        positions.dtype() != mx::int32 || inv_freqs.ndim() != 1 || inv_freqs.shape(0) < rope_dim / 2 ||
+        inv_freqs.dtype() != mx::float32 || q.size() / 4 > std::numeric_limits<uint32_t>::max()) {
+        return apply_partial_traditional_gpu(mx::reshape(q, {q.shape(0), heads, dim}), inv_freqs, positions,
+                                             rope_dim, false);
+    }
+    const auto stream = mx::default_stream(mx::Device::gpu);
+    return Array({q.shape(0), heads, dim}, mx::bfloat16,
+                 std::make_shared<QTailRopePrimitive>(stream, heads, dim, nope_dim),
+                 {q, mx::contiguous(inv_freqs), mx::contiguous(positions)});
+}
+
 inline Array apply_partial_traditional(const Array& x,
                                        const std::vector<int>& positions,
                                        const std::vector<float>& inv_freqs,
@@ -958,7 +1125,8 @@ inline bool rms_norm_row_reduction(const Array& x) {
         return rms_norm_row_reduction(x.inputs()[0]);
     }
     return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Reduce";
+           op == "CustomKernel" || op == "Concatenate" || op == "Reduce" ||
+           op == "TrellisNaxRowsSplit";
 }
 
 // Match the MLX 0.32.5 reduce_row FP32 accumulation and SIMD reduction order.
@@ -1030,6 +1198,12 @@ inline Array rms_norm(const Array& x, const Array& weight, float eps) {
     return rms_norm_gpu(x, weight, eps);
 }
 
+// Rows that `vf_dsv41_rms_norm` reduces in one simdgroup. A fused kernel that repeats its
+// per-thread loop and `simd_sum` keeps the same bits.
+inline bool rms_norm_one_simdgroup(int dim) {
+    return dim > 64 && dim <= 512 && (dim % 4) == 0;
+}
+
 // Quantized-aware FP32 linear projection for ratio-2 Compressor (wkv / wgate) and Router.
 // Never casts packed uint32 weights directly to float32: dequantizes MXFP8/affine first.
 // FP32 transposed weight [in, out] of an FP32 linear, dequantized once so every lane of a
@@ -1059,10 +1233,13 @@ inline Array linear_f32_rows(const Array& x_f32, const Array& wt, bool exact_lan
 
 inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
                                     const std::string& prefix, bool exact_lanes) {
-    auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     if (const auto* tr = weights.trellis_linear(prefix)) {
-        return trellis::project_linear(*tr, x_f32);
+        // Trellis projects BF16 rows, so a BF16 input skips the round trip through FP32.
+        const bool direct = x.dtype() == mx::bfloat16 || x.dtype() == mx::float32;
+        auto y = trellis::project_linear(*tr, direct ? x : mx::astype(x, mx::float32));
+        return y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32);
     }
+    auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     return linear_f32_rows(x_f32, linear_f32_weight_t(weights, prefix), exact_lanes);
 }
 
@@ -1200,10 +1377,225 @@ inline bool batch_kv_append_enabled() {
     return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
-// Batched single-row owner KV append. Strict 0-ULP requires exact_lanes == true.
+// Ratio-2 pooling of row pairs into the compressor latent. `pairs` [M, 2] holds the rows of
+// `kv` and `scores` [S, D] FP32 that form each pair. Each value matches the stock MLX graph
+// `rms_norm(astype(sum(kv_pair * softmax(score_pair, 1), 1), bfloat16))` bit for bit.
+inline bool norm_weight_fits(const Array& weight, int dim) {
+    return weight.ndim() == 1 && weight.shape(0) == dim &&
+           (weight.dtype() == mx::bfloat16 || weight.dtype() == mx::float32);
+}
+
+inline bool ratio2_pool_norm_fusable(const Array& kv, const Array& scores, const Array& pairs,
+                                     const Array& norm_weight) {
+    const int dim = kv.ndim() == 2 ? kv.shape(1) : 0;
+    return mx::default_device() == mx::Device::gpu && mx::metal::is_available() && rms_norm_one_simdgroup(dim) &&
+           kv.dtype() == mx::float32 && scores.dtype() == mx::float32 && scores.shape() == kv.shape() &&
+           pairs.ndim() == 2 && pairs.shape(0) > 0 && pairs.shape(1) == 2 && pairs.dtype() == mx::int32 &&
+           norm_weight_fits(norm_weight, dim);
+}
+
+inline Array ratio2_pool_norm_gpu(const Array& kv, const Array& scores, const Array& pairs,
+                                  const Array& norm_weight, float eps) {
+    const int dim = kv.shape(1);
+    const int rows = pairs.shape(0);
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_ratio2_pool_norm", {"kv", "scores", "pairs", "weight", "eps"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint row = threadgroup_position_in_grid.y;
+        const size_t a = size_t(pairs[row * 2]) * (VECTORS * 4);
+        const size_t b = size_t(pairs[row * 2 + 1]) * (VECTORS * 4);
+        bfloat4 pooled[(VECTORS + 31) / 32];
+        float sum = 0.0f;
+        for (uint k = 0, v = tid; v < VECTORS; ++k, v += 32) {
+            float4 acc4;
+            for (uint i = 0; i < 4; ++i) {
+                const size_t c = v * 4 + i;
+                const float s0 = scores[a + c];
+                const float s1 = scores[b + c];
+                const float m = max(s1, max(s0, -INFINITY));
+                const float e0 = metal::precise::exp(s0 - m);
+                const float e1 = metal::precise::exp(s1 - m);
+                const float den = e1 + (e0 + 0.0f);
+                const float p0 = kv[a + c] * (e0 / den);
+                const float p1 = kv[b + c] * (e1 / den);
+                acc4[i] = p1 + (p0 + 0.0f);
+            }
+            pooled[k] = bfloat4(acc4);
+            const float4 values = float4(pooled[k]);
+            for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+        }
+        sum = simd_sum(sum);
+        const float inv_rms = metal::precise::rsqrt(sum * (1.0f / float(VECTORS * 4)) + eps);
+        auto output = (device bfloat4*)out + size_t(row) * VECTORS;
+        for (uint k = 0, v = tid; v < VECTORS; ++k, v += 32) {
+            const float4 values = float4(pooled[k]);
+            const float4 scales = float4(weight[v * 4], weight[v * 4 + 1],
+                                         weight[v * 4 + 2], weight[v * 4 + 3]);
+            output[v] = bfloat4((values * inv_rms) * scales);
+        }
+        )metal");
+    return kernel({kv, scores, pairs, norm_weight, Array(eps, mx::float32)}, {{rows, dim}}, {mx::bfloat16},
+                  {32, rows, 1}, {32, 1, 1}, {{"VECTORS", dim / 4}}, std::nullopt, false, {})[0];
+}
+
+inline Array ratio2_pool_norm_stock(const Array& kv, const Array& scores, const Array& pairs,
+                                    const Array& norm_weight, float eps) {
+    const auto pick = [&](const Array& src, int col) {
+        return mx::take(src, mx::reshape(mx::slice(pairs, {0, col}, {pairs.shape(0), col + 1}), {-1}), 0);
+    };
+    auto kv_pairs = mx::stack({pick(kv, 0), pick(kv, 1)}, 1);
+    auto sc_pairs = mx::stack({pick(scores, 0), pick(scores, 1)}, 1);
+    auto pooled = mx::sum(mx::multiply(kv_pairs, mx::softmax(sc_pairs, 1)), 1);
+    return rms_norm(mx::astype(pooled, mx::bfloat16), norm_weight, eps);
+}
+
+struct OwnerPacked {
+    Array main;
+    Array index;
+};
+
+// Indexer key RMSNorm, then partial RoPE and FP4 packing of the indexer key (UE8M0 scales)
+// and of the main latent (E4M3 scales) at one position per row. Each byte matches the stock
+// `rms_norm`, `apply_partial_traditional_gpu`, `pack_fp4_ue8m0_gpu` and `pack_fp4_e4m3_gpu` chain.
+inline bool owner_rope_pack_fusable(int dim, int idx_dim, int rope_dim, int main_gs, int idx_gs) {
+    const auto pack_ok = [](int d, int gs) {
+        return gs > 0 && (gs % 2) == 0 && (d % gs) == 0 && d / gs <= 32;
+    };
+    return mx::default_device() == mx::Device::gpu && mx::metal::is_available() &&
+           dim <= 512 && (dim % 4) == 0 && rms_norm_one_simdgroup(idx_dim) && rope_dim > 0 &&
+           (rope_dim % 4) == 0 && rope_dim <= dim && rope_dim <= idx_dim &&
+           pack_ok(dim, main_gs) && pack_ok(idx_dim, idx_gs);
+}
+
+inline OwnerPacked owner_rope_pack_fp4_gpu(const Array& latent, const Array& idx_raw, const Array& k_norm_weight,
+                                           float eps, const Array& inv_freqs, const Array& positions,
+                                           int rope_dim, int main_gs, int idx_gs) {
+    const int rows = latent.shape(0);
+    const int dim = latent.shape(1);
+    const int idx_dim = idx_raw.shape(1);
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_owner_rope_pack_fp4",
+        {"latent", "idx_raw", "weight", "eps", "inv_freqs", "positions"}, {"main_out", "idx_out"},
+        R"metal(
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint row = threadgroup_position_in_grid.y;
+        threadgroup bfloat4 idx_rot[IDX_DIM / 4];
+        threadgroup bfloat4 main_rot[DIM / 4];
+        {
+            #pragma clang fp reassociate(off) contract(off)
+            const auto input = (const device packed_bfloat4*)idx_raw + size_t(row) * (IDX_DIM / 4);
+            float sum = 0.0f;
+            for (uint v = tid; v < IDX_DIM / 4; v += 32) {
+                const float4 values = float4(input[v]);
+                for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+            }
+            sum = simd_sum(sum);
+            const float inv_rms = metal::precise::rsqrt(sum * (1.0f / float(IDX_DIM)) + eps);
+            for (uint v = tid; v < IDX_DIM / 4; v += 32) {
+                const float4 values = float4(input[v]);
+                const float4 scales = float4(weight[v * 4], weight[v * 4 + 1],
+                                             weight[v * 4 + 2], weight[v * 4 + 3]);
+                idx_rot[v] = bfloat4((values * inv_rms) * scales);
+            }
+        }
+        const auto latent_row = (const device packed_bfloat4*)latent + size_t(row) * (DIM / 4);
+        for (uint v = tid; v < DIM / 4; v += 32) main_rot[v] = bfloat4(latent_row[v]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float pos = float(positions[row]);
+        for (uint q = tid; q < ROPE / 4; q += 32) {
+            const uint rp0 = q * 2u;
+            const float a0 = pos * inv_freqs[rp0];
+            const float c0 = cos(a0);
+            const float s0 = sin(a0);
+            const float a1 = pos * inv_freqs[rp0 + 1u];
+            const float c1 = cos(a1);
+            const float s1 = sin(a1);
+            {
+                const float4 v = float4(idx_rot[(IDX_DIM - ROPE) / 4 + q]);
+                idx_rot[(IDX_DIM - ROPE) / 4 + q] = bfloat4(
+                    bfloat(v.x * c0 - v.y * s0), bfloat(v.x * s0 + v.y * c0),
+                    bfloat(v.z * c1 - v.w * s1), bfloat(v.z * s1 + v.w * c1));
+            }
+            {
+                const float4 v = float4(main_rot[(DIM - ROPE) / 4 + q]);
+                main_rot[(DIM - ROPE) / 4 + q] = bfloat4(
+                    bfloat(v.x * c0 - v.y * s0), bfloat(v.x * s0 + v.y * c0),
+                    bfloat(v.z * c1 - v.w * s1), bfloat(v.z * s1 + v.w * c1));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const auto idx_vals = (const threadgroup bfloat*)idx_rot;
+        if (tid < IDX_DIM / IDX_GS) {
+            const uint g = tid;
+            device uchar* dst = idx_out + size_t(row) * (IDX_DIM / 2 + IDX_DIM / IDX_GS);
+            float amax = 6.0f * ldexp(1.0f, -126);
+            for (uint j = 0; j < IDX_GS; ++j) amax = max(amax, fabs(float(idx_vals[g * IDX_GS + j])));
+            const uchar sc_u8 = dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 6.0f));
+            const float sc = dsv41_ue8m0_to_f32(sc_u8);
+            dst[IDX_DIM / 2 + g] = sc_u8;
+            for (uint j = 0; j < IDX_GS; j += 2) {
+                const uchar n0 = dsv41_f32_to_e2m1fn(clamp(float(idx_vals[g * IDX_GS + j]) / sc, -6.0f, 6.0f));
+                const uchar n1 = dsv41_f32_to_e2m1fn(clamp(float(idx_vals[g * IDX_GS + j + 1]) / sc, -6.0f, 6.0f));
+                dst[(g * IDX_GS + j) / 2] = uchar((n0 & 0xFu) | ((n1 & 0xFu) << 4));
+            }
+        }
+        const auto main_vals = (const threadgroup bfloat*)main_rot;
+        if (tid < DIM / MAIN_GS) {
+            const uint g = tid;
+            device uchar* dst = main_out + size_t(row) * (DIM / 2 + DIM / MAIN_GS);
+            float amax = 6.0f * ldexp(1.0f, -9);
+            for (uint j = 0; j < MAIN_GS; ++j) amax = max(amax, fabs(float(main_vals[g * MAIN_GS + j])));
+            const uchar sc_u8 = dsv41_f32_to_e4m3fn(amax / 6.0f);
+            const float sc = dsv41_e4m3fn_to_f32(sc_u8);
+            dst[DIM / 2 + g] = sc_u8;
+            for (uint j = 0; j < MAIN_GS; j += 2) {
+                const uchar n0 = dsv41_f32_to_e2m1fn(clamp(float(main_vals[g * MAIN_GS + j]) / sc, -6.0f, 6.0f));
+                const uchar n1 = dsv41_f32_to_e2m1fn(clamp(float(main_vals[g * MAIN_GS + j + 1]) / sc, -6.0f, 6.0f));
+                dst[(g * MAIN_GS + j) / 2] = uchar((n0 & 0xFu) | ((n1 & 0xFu) << 4));
+            }
+        }
+        )metal",
+        quant::kQuantMetalHeader);
+    auto outs = kernel({latent, idx_raw, k_norm_weight, Array(eps, mx::float32), inv_freqs, positions},
+                       {{rows, dim / 2 + dim / main_gs}, {rows, idx_dim / 2 + idx_dim / idx_gs}},
+                       {mx::uint8, mx::uint8}, {32, rows, 1}, {32, 1, 1},
+                       {{"DIM", dim}, {"IDX_DIM", idx_dim}, {"ROPE", rope_dim},
+                        {"MAIN_GS", main_gs}, {"IDX_GS", idx_gs}},
+                       std::nullopt, false, {});
+    return {std::move(outs[0]), std::move(outs[1])};
+}
+
+inline OwnerPacked owner_rope_pack_fp4(const Config& cfg, const Array& latent, const Array& idx_raw,
+                                       const Array& k_norm_weight, const Array& inv_freqs,
+                                       const Array& positions) {
+    const int rows = latent.ndim() == 2 ? latent.shape(0) : 0;
+    if (rows > 0 && latent.dtype() == mx::bfloat16 && idx_raw.ndim() == 2 && idx_raw.shape(0) == rows &&
+        idx_raw.dtype() == mx::bfloat16 && rms_norm_row_reduction(idx_raw) &&
+        norm_weight_fits(k_norm_weight, idx_raw.shape(1)) && positions.ndim() == 1 &&
+        positions.shape(0) == rows && positions.dtype() == mx::int32 && inv_freqs.ndim() == 1 &&
+        inv_freqs.shape(0) >= cfg.rope_head_dim / 2 && inv_freqs.dtype() == mx::float32 &&
+        owner_rope_pack_fusable(latent.shape(1), idx_raw.shape(1), cfg.rope_head_dim,
+                                cfg.global_kv_group_size, cfg.index_k_group_size)) {
+        return owner_rope_pack_fp4_gpu(latent, idx_raw, k_norm_weight, cfg.norm_eps, inv_freqs, positions,
+                                       cfg.rope_head_dim, cfg.global_kv_group_size, cfg.index_k_group_size);
+    }
+    auto idx_k = rope::apply_partial_traditional_gpu(rms_norm(idx_raw, k_norm_weight, cfg.norm_eps), inv_freqs,
+                                                     positions, cfg.rope_head_dim, false);
+    auto main_kv = rope::apply_partial_traditional_gpu(latent, inv_freqs, positions, cfg.rope_head_dim, false);
+    return {quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size),
+            quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size)};
+}
+
+// Owner KV append for a ragged cohort. Lane `i` owns rows [sum(lengths[0..i)), +lengths[i]) of `x`.
+// The batched path projects all rows once, pools every completed ratio-2 pair in one kernel and
+// packs every compressed row in one kernel. Strict 0-ULP requires exact_lanes == true.
 inline void append_owner_projection_cohort(const Array& x,
                                            const std::vector<int>& starts,
-                                           const Array& positions,
+                                           const std::vector<int>& lengths,
                                            int layer,
                                            const std::vector<Session*>& sessions,
                                            const Weights& weights,
@@ -1212,184 +1604,197 @@ inline void append_owner_projection_cohort(const Array& x,
                                            const Array& inv_freqs,
                                            std::vector<Array>* profile_roots = nullptr,
                                            bool batch_append = batch_kv_append_enabled()) {
-    const int width = x.shape(0);
+    const int width = static_cast<int>(sessions.size());
     if (width <= 0) return;
+    if (starts.size() != sessions.size() || lengths.size() != sessions.size()) {
+        throw std::invalid_argument("owner append starts/lengths/sessions size mismatch");
+    }
     const Config& cfg = sessions[0]->config;
     const int owner_idx = cfg.kv_source_index(layer);
     const int ratio = cfg.compress_ratio(layer);
     const std::string comp = attn_prefix + ".compressor";
     const std::string idx_p = attn_prefix + ".indexer";
+    std::vector<int> offsets(static_cast<size_t>(width));
+    int total_rows = 0;
+    for (int i = 0; i < width; ++i) {
+        if (lengths[static_cast<size_t>(i)] < 1) throw std::invalid_argument("owner append empty lane");
+        offsets[static_cast<size_t>(i)] = total_rows;
+        total_rows += lengths[static_cast<size_t>(i)];
+    }
+    if (x.ndim() != 2 || x.shape(0) != total_rows) {
+        throw std::invalid_argument("owner append rows do not match lane lengths");
+    }
 
     if (ratio == 2) {
         for (int i = 0; i < width; ++i) {
             const auto& pend = sessions[static_cast<size_t>(i)]->ratio2_pending[static_cast<size_t>(owner_idx)];
-            validate_ratio2_pending(pend, starts[i]);
+            validate_ratio2_pending(pend, starts[static_cast<size_t>(i)]);
         }
     }
 
-    std::optional<Array> kv, scores;
+    Array kv(0.0f);
+    std::optional<Array> scores;
     if (ratio == 1) {
         // The decode companion is selected for up to four rows.
-        if (width <= 4 || !weights.has_fast(comp + ".wkv")) {
+        if (total_rows <= 4 || !weights.has_fast(comp + ".wkv")) {
             kv = decode_linear(weights, x, comp + ".wkv", exact_lanes);
+        } else {
+            std::vector<Array> rows;
+            rows.reserve(static_cast<size_t>(total_rows));
+            for (int r = 0; r < total_rows; ++r) {
+                rows.push_back(decode_linear(weights, mx::slice(x, {r, 0}, {r + 1, cfg.hidden_size}),
+                                             comp + ".wkv", exact_lanes));
+            }
+            kv = mx::concatenate(rows, 0);
         }
     } else if (ratio == 2) {
-        const auto x_f32 = mx::astype(x, mx::float32);
-        kv = linear_f32_quant_aware(x_f32, weights, comp + ".wkv", exact_lanes);
-        scores = linear_f32_quant_aware(x_f32, weights, comp + ".wgate", exact_lanes);
+        kv = linear_f32_quant_aware(x, weights, comp + ".wkv", exact_lanes);
+        scores = linear_f32_quant_aware(x, weights, comp + ".wgate", exact_lanes);
     } else {
         throw std::invalid_argument("unsupported compress_ratio");
     }
 
-    if (!batch_append || !exact_lanes || width == 1) {
+    if (!batch_append || !exact_lanes) {
         for (int i = 0; i < width; ++i) {
-            const bool detach_even = scores && (starts[i] % 2) == 0;
-            auto [kv_row, score_row] = [&]() -> std::pair<Array, std::optional<Array>> {
-                if (detach_even) return gather_owner_row(*kv, *scores, i);
-                auto row = kv
-                    ? mx::slice(*kv, {i, 0}, {i + 1, cfg.head_dim})
-                    : decode_linear(weights, mx::slice(x, {i, 0}, {i + 1, cfg.hidden_size}),
-                                    comp + ".wkv", exact_lanes);
+            const int off = offsets[static_cast<size_t>(i)];
+            const int len = lengths[static_cast<size_t>(i)];
+            const bool detach_even = scores && len == 1 && (starts[static_cast<size_t>(i)] % 2) == 0;
+            auto [kv_lane, score_lane] = [&]() -> std::pair<Array, std::optional<Array>> {
+                if (detach_even) return gather_owner_row(kv, *scores, off);
                 std::optional<Array> score;
-                if (scores) score = mx::slice(*scores, {i, 0}, {i + 1, cfg.head_dim});
-                return {std::move(row), std::move(score)};
+                if (scores) score = mx::slice(*scores, {off, 0}, {off + len, cfg.head_dim});
+                return {mx::slice(kv, {off, 0}, {off + len, cfg.head_dim}), std::move(score)};
             }();
-            append_owner_projection(kv_row, score_row ? &*score_row : nullptr, starts[i], layer,
-                                    *sessions[static_cast<size_t>(i)], weights, attn_prefix,
+            append_owner_projection(kv_lane, score_lane ? &*score_lane : nullptr, starts[static_cast<size_t>(i)],
+                                    layer, *sessions[static_cast<size_t>(i)], weights, attn_prefix,
                                     exact_lanes, inv_freqs, profile_roots);
         }
         return;
     }
 
-    struct PendingUpdate {
-        int lane;
-        int start_pos;
-        Array kv_row;
-        Array score_row;
+    struct LaneUpdate {
+        int completed = 0;
+        std::optional<std::pair<Array, Array>> pending;
+        int pending_pos = -1;
+        std::vector<std::pair<int, std::pair<Array, Array>>> tape;
     };
-    std::vector<PendingUpdate> pending_updates;
-    std::vector<int> completed_lanes;
+    std::vector<LaneUpdate> updates(static_cast<size_t>(width));
+    std::vector<int32_t> group_pos_vals;
     std::optional<Array> latent;
-    Array group_positions(0);
+    const Array& norm_weight = weights.get(comp + ".norm.weight");
 
     if (ratio == 1) {
-        if (!kv.has_value()) {
-            std::vector<Array> rows;
-            rows.reserve(static_cast<size_t>(width));
-            for (int i = 0; i < width; ++i) {
-                rows.push_back(decode_linear(weights, mx::slice(x, {i, 0}, {i + 1, cfg.hidden_size}),
-                                             comp + ".wkv", exact_lanes));
+        group_pos_vals.reserve(static_cast<size_t>(total_rows));
+        for (int i = 0; i < width; ++i) {
+            updates[static_cast<size_t>(i)].completed = lengths[static_cast<size_t>(i)];
+            for (int r = 0; r < lengths[static_cast<size_t>(i)]; ++r) {
+                group_pos_vals.push_back(static_cast<int32_t>(starts[static_cast<size_t>(i)] + r));
             }
-            kv = mx::concatenate(rows, 0);
         }
-        completed_lanes.resize(static_cast<size_t>(width));
-        for (int i = 0; i < width; ++i) completed_lanes[static_cast<size_t>(i)] = i;
-        latent = rms_norm(*kv, weights.get(comp + ".norm.weight"), cfg.norm_eps);
-        group_positions = positions;
+        latent = rms_norm(kv, norm_weight, cfg.norm_eps);
     } else {
-        std::vector<Array> old_kvs, old_scs;
-        std::vector<int32_t> group_pos_vals;
-        completed_lanes.reserve(static_cast<size_t>(width));
-        pending_updates.reserve(static_cast<size_t>(width));
-        old_kvs.reserve(static_cast<size_t>(width));
-        old_scs.reserve(static_cast<size_t>(width));
-        group_pos_vals.reserve(static_cast<size_t>(width));
-
+        // Pending rows of odd lanes come first in the pooled source, then the new rows.
+        std::vector<Array> pending_kv, pending_sc;
+        std::vector<int32_t> pair_rows;
         for (int i = 0; i < width; ++i) {
             const auto& pend = sessions[static_cast<size_t>(i)]->ratio2_pending[static_cast<size_t>(owner_idx)];
-            const int start_pos = starts[i];
-            if ((start_pos % 2) != 0) {
-                completed_lanes.push_back(i);
-                old_kvs.push_back(*pend.kv_f32);
-                old_scs.push_back(*pend.score_f32);
-                group_pos_vals.push_back(static_cast<int32_t>(start_pos - 1));
-            } else {
-                auto [kv_row, sc_row] = gather_owner_row(*kv, *scores, i);
-                pending_updates.push_back({i, start_pos, std::move(kv_row), std::move(sc_row)});
+            if (pend.has_pending) {
+                pending_kv.push_back(*pend.kv_f32);
+                pending_sc.push_back(*pend.score_f32);
             }
         }
-
-        const int completed = static_cast<int>(completed_lanes.size());
-        if (completed > 0) {
-            Array old_kv = (completed == 1) ? old_kvs[0] : mx::concatenate(old_kvs, 0);
-            Array old_sc = (completed == 1) ? old_scs[0] : mx::concatenate(old_scs, 0);
-            Array new_kv(0.0f), new_sc(0.0f);
-            if (completed == width) {
-                new_kv = *kv;
-                new_sc = *scores;
-            } else if (completed == 1) {
-                const int lane = completed_lanes[0];
-                new_kv = mx::slice(*kv, {lane, 0}, {lane + 1, cfg.head_dim});
-                new_sc = mx::slice(*scores, {lane, 0}, {lane + 1, cfg.head_dim});
-            } else {
-                const Array idx(completed_lanes.data(), {completed}, mx::int32);
-                new_kv = mx::take(*kv, idx, 0);
-                new_sc = mx::take(*scores, idx, 0);
+        const int n_pending = static_cast<int>(pending_kv.size());
+        int pending_slot = 0;
+        for (int i = 0; i < width; ++i) {
+            auto& upd = updates[static_cast<size_t>(i)];
+            const int start = starts[static_cast<size_t>(i)];
+            const int len = lengths[static_cast<size_t>(i)];
+            const int off = offsets[static_cast<size_t>(i)];
+            const int had = (start % 2) != 0 ? 1 : 0;
+            const int pairs = (len + had) / 2;
+            for (int g = 0; g < pairs; ++g) {
+                const int first = 2 * g - had;
+                pair_rows.push_back(first < 0 ? pending_slot : n_pending + off + first);
+                pair_rows.push_back(n_pending + off + first + 1);
+                group_pos_vals.push_back(static_cast<int32_t>(start - had + 2 * g));
             }
-            auto kv_pairs = mx::stack({old_kv, new_kv}, 1);
-            auto sc_pairs = mx::stack({old_sc, new_sc}, 1);
-            auto weights_sm = mx::softmax(sc_pairs, 1);
-            auto pooled_f32 = mx::sum(mx::multiply(kv_pairs, weights_sm), 1);
-            latent = rms_norm(mx::astype(pooled_f32, mx::bfloat16),
-                              weights.get(comp + ".norm.weight"), cfg.norm_eps);
-            group_positions = Array(group_pos_vals.data(), {completed}, mx::int32);
+            pending_slot += had;
+            upd.completed = pairs;
+            if (((len + had) % 2) != 0) {
+                upd.pending = gather_owner_row(kv, *scores, off + len - 1);
+                upd.pending_pos = start + len - 1;
+            }
+            for (int r = 0; r < len; ++r) {
+                if (((start + r) % 2) != 0) continue;
+                if (upd.pending && r == len - 1) {
+                    upd.tape.emplace_back(start + r, *upd.pending);
+                } else {
+                    upd.tape.emplace_back(start + r, gather_owner_row(kv, *scores, off + r));
+                }
+            }
+        }
+        const int completed = static_cast<int>(group_pos_vals.size());
+        if (completed > 0) {
+            Array kv_src = kv;
+            Array sc_src = *scores;
+            if (n_pending > 0) {
+                pending_kv.push_back(kv);
+                pending_sc.push_back(*scores);
+                kv_src = mx::concatenate(pending_kv, 0);
+                sc_src = mx::concatenate(pending_sc, 0);
+            }
+            const Array pairs(pair_rows.data(), {completed, 2}, mx::int32);
+            latent = ratio2_pool_norm_fusable(kv_src, sc_src, pairs, norm_weight)
+                         ? ratio2_pool_norm_gpu(kv_src, sc_src, pairs, norm_weight, cfg.norm_eps)
+                         : ratio2_pool_norm_stock(kv_src, sc_src, pairs, norm_weight, cfg.norm_eps);
         }
     }
 
-    std::optional<Array> idx_packed;
-    std::optional<Array> main_packed;
+    std::optional<OwnerPacked> packed;
     if (latent.has_value()) {
-        // 1. Indexer K from unrotated unquantized BF16 latent -> RoPE at g*ratio -> FP4 (gs=32 UE8M0).
-        auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
-                              weights.get(idx_p + ".k_norm.weight"), cfg.norm_eps);
-        idx_k = rope::apply_partial_traditional_gpu(idx_k, inv_freqs, group_positions, cfg.rope_head_dim, false);
-        idx_packed = quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size);
-
-        // 2. Main global KV -> RoPE at g*ratio -> FP4 (gs=16 E4M3).
-        auto main_kv = rope::apply_partial_traditional_gpu(*latent, inv_freqs, group_positions, cfg.rope_head_dim, false);
-        main_packed = quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size);
+        const Array group_positions(group_pos_vals.data(), {static_cast<int>(group_pos_vals.size())}, mx::int32);
+        packed = owner_rope_pack_fp4(cfg, *latent, decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
+                                     weights.get(idx_p + ".k_norm.weight"), inv_freqs, group_positions);
     }
 
     // Publish lane state only after all validation and compute graphs succeed.
-    for (auto& upd : pending_updates) {
-        auto& session = *sessions[static_cast<size_t>(upd.lane)];
+    const int completed_total = static_cast<int>(group_pos_vals.size());
+    int row = 0;
+    for (int i = 0; i < width; ++i) {
+        auto& session = *sessions[static_cast<size_t>(i)];
+        auto& upd = updates[static_cast<size_t>(i)];
+        if (upd.completed > 0) {
+            auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
+            if (upd.completed == completed_total) {
+                pool.append_gpu(packed->main, packed->index);
+            } else {
+                pool.append_gpu(mx::slice(packed->main, {row, 0}, {row + upd.completed, packed->main.shape(1)}),
+                                mx::slice(packed->index, {row, 0}, {row + upd.completed, packed->index.shape(1)}));
+            }
+            row += upd.completed;
+            if (active_profile) {
+                const auto* slab = pool.page_ptr(0);
+                profile_lane_roots(ProfilePhase::kv_append, profile_roots, slab->main_bytes, slab->index_bytes);
+            }
+        }
+        if (ratio != 2) continue;
         auto& pend = session.ratio2_pending[static_cast<size_t>(owner_idx)];
-        pend.has_pending = true;
-        pend.pending_pos = upd.start_pos;
-        pend.kv_f32 = upd.kv_row;
-        pend.score_f32 = upd.score_row;
-        if (session.active_step) {
-            session.record_ratio2_tape_gpu(static_cast<size_t>(owner_idx), upd.start_pos, upd.kv_row, upd.score_row);
-        }
-        if (active_profile) {
-            profile_lane_roots(ProfilePhase::kv_append, profile_roots, *pend.kv_f32, *pend.score_f32);
-        }
-    }
-
-    if (!main_packed.has_value()) return;
-    const int completed = static_cast<int>(completed_lanes.size());
-    const int main_stride = main_packed->shape(1);
-    const int idx_stride = idx_packed->shape(1);
-    for (int k = 0; k < completed; ++k) {
-        auto& session = *sessions[static_cast<size_t>(completed_lanes[static_cast<size_t>(k)])];
-        auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
-        const Array main_row = (completed == 1)
-            ? *main_packed
-            : mx::slice(*main_packed, {k, 0}, {k + 1, main_stride});
-        const Array idx_row = (completed == 1)
-            ? *idx_packed
-            : mx::slice(*idx_packed, {k, 0}, {k + 1, idx_stride});
-        pool.append_gpu(main_row, idx_row);
-        if (ratio == 2) {
-            auto& pend = session.ratio2_pending[static_cast<size_t>(owner_idx)];
-            pend.has_pending = false;
-            pend.pending_pos = -1;
+        pend.has_pending = upd.pending.has_value();
+        pend.pending_pos = upd.pending_pos;
+        if (upd.pending) {
+            pend.kv_f32 = upd.pending->first;
+            pend.score_f32 = upd.pending->second;
+        } else {
             pend.kv_f32.reset();
             pend.score_f32.reset();
         }
-        if (active_profile) {
-            const auto* slab = pool.page_ptr(0);
-            profile_lane_roots(ProfilePhase::kv_append, profile_roots, slab->main_bytes, slab->index_bytes);
+        if (session.active_step) {
+            for (const auto& [pos, rows] : upd.tape) {
+                session.record_ratio2_tape_gpu(static_cast<size_t>(owner_idx), pos, rows.first, rows.second);
+            }
+        }
+        if (active_profile && pend.has_pending) {
+            profile_lane_roots(ProfilePhase::kv_append, profile_roots, *pend.kv_f32, *pend.score_f32);
         }
     }
 }
@@ -6111,10 +6516,16 @@ inline std::string swa_write_select_ptr(const char* prefix, const char* type_dec
     return std::string("    ") + type_decl + " " + prefix + " = " + expr + ";\n";
 }
 
+// RMSNorm weight and epsilon that the SWA write applies to raw `wkv` rows before RoPE.
+struct SwaKvNorm {
+    Array weight;
+    float eps;
+};
+
 // Custom MLX primitive that donates each SWA ring buffer in place (zero copy, zero allocation)
-// and fuses partial traditional RoPE + FP8-UE8M0 packing + direct slot writes for up to 28 lanes
-// in one Metal compute dispatch. Falls back to an internal byte copy per lane when a COW mark
-// prevents buffer donation.
+// and fuses optional `kv_norm` RMSNorm + partial traditional RoPE + FP8-UE8M0 packing + direct
+// slot writes for up to 28 lanes in one Metal compute dispatch. Falls back to an internal byte
+// copy per lane when a COW mark prevents buffer donation.
 class SwaRingWriteBatchPrimitive : public mx::Primitive {
 public:
     SwaRingWriteBatchPrimitive(mx::Stream stream,
@@ -6122,13 +6533,15 @@ public:
                                int nope_dim,
                                int swa_gs,
                                std::vector<int32_t> params,
-                               uint32_t donatable_mask)
+                               uint32_t donatable_mask,
+                               std::optional<float> norm_eps = std::nullopt)
         : Primitive(stream),
           dim_(dim),
           nope_dim_(nope_dim),
           swa_gs_(swa_gs),
           params_(std::move(params)),
-          donatable_mask_(donatable_mask) {}
+          donatable_mask_(donatable_mask),
+          norm_eps_(norm_eps) {}
 
     void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
         throw std::runtime_error("SwaRingWriteBatchPrimitive requires Metal");
@@ -6137,15 +6550,17 @@ public:
     void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
         const int n_rings = static_cast<int>(outputs.size());
         const int n_rows = static_cast<int>(params_.size() / 4u);
+        const int ring_base = ring_input_base();
         const auto& wkv = inputs[0];
         const auto& inv_freqs = inputs[1];
         auto& d = mx::metal::device(stream().device);
         auto& encoder = mx::metal::get_command_encoder(stream());
-        auto* lib = library(d, n_rings, dim_, nope_dim_, swa_gs_);
+        auto* lib = library(d, n_rings, dim_, nope_dim_, swa_gs_, norm_eps_,
+                            norm_eps_ ? inputs[2].dtype() : mx::float32);
 
         bool copied_any = false;
         for (int k = 0; k < n_rings; ++k) {
-            const auto& in = inputs[static_cast<size_t>(2 + k)];
+            const auto& in = inputs[static_cast<size_t>(ring_base + k)];
             auto& out = outputs[static_cast<size_t>(k)];
             const bool can_donate =
                 in.flags().row_contiguous &&
@@ -6181,25 +6596,29 @@ public:
             encoder.barrier();
         }
 
-        const int groups = dim_ / swa_gs_;
-        const int threads = std::min(128, ((groups + 31) / 32) * 32);
+        const int ring_slot = norm_eps_ ? 4 : 3;
         auto* write_k = d.get_kernel("swa_write_batch", lib);
         encoder.set_compute_pipeline_state(write_k);
         encoder.set_input_array(wkv, 0);
         encoder.set_input_array(inv_freqs, 1);
         encoder.set_bytes(params_.data(), params_.size(), 2);
-        for (int k = 0; k < n_rings; ++k) {
-            encoder.set_output_array(outputs[static_cast<size_t>(k)], 3 + k);
+        if (norm_eps_) {
+            encoder.set_input_array(inputs[2], 3);
         }
-        encoder.dispatch_threadgroups(MTL::Size(1, 1, n_rows), MTL::Size(threads, 1, 1));
+        for (int k = 0; k < n_rings; ++k) {
+            encoder.set_output_array(outputs[static_cast<size_t>(k)], ring_slot + k);
+        }
+        encoder.dispatch_threadgroups(MTL::Size(1, 1, n_rows),
+                                      MTL::Size(threads(dim_, swa_gs_, norm_eps_.has_value()), 1, 1));
     }
 
     DEFINE_NAME(Dsv41SwaRingWriteBatch)
 
     std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
         std::vector<mx::Shape> shapes;
-        shapes.reserve(inputs.size() - 2u);
-        for (size_t i = 2; i < inputs.size(); ++i) {
+        const size_t base = static_cast<size_t>(ring_input_base());
+        shapes.reserve(inputs.size() - base);
+        for (size_t i = base; i < inputs.size(); ++i) {
             shapes.push_back(inputs[i].shape());
         }
         return shapes;
@@ -6209,17 +6628,30 @@ public:
         const auto& rhs = static_cast<const SwaRingWriteBatchPrimitive&>(other);
         return dim_ == rhs.dim_ && nope_dim_ == rhs.nope_dim_ &&
                swa_gs_ == rhs.swa_gs_ && donatable_mask_ == rhs.donatable_mask_ &&
-               params_ == rhs.params_;
+               params_ == rhs.params_ && norm_eps_ == rhs.norm_eps_;
     }
 
 private:
-    static MTL::Library* library(mx::metal::Device& device, int n_lanes, int dim, int nope_dim, int swa_gs) {
+    int ring_input_base() const { return norm_eps_ ? 3 : 2; }
+
+    // A fused RMSNorm reduces each row in exactly one simdgroup.
+    static int threads(int dim, int swa_gs, bool norm) {
+        const int groups = dim / swa_gs;
+        return norm ? 32 : std::min(128, ((groups + 31) / 32) * 32);
+    }
+
+    static MTL::Library* library(mx::metal::Device& device, int n_lanes, int dim, int nope_dim, int swa_gs,
+                                 std::optional<float> norm_eps, mx::Dtype weight_dtype) {
         const int groups = dim / swa_gs;
         const int stride = dim + groups;
-        const int threads = std::min(128, ((groups + 31) / 32) * 32);
+        const bool norm = norm_eps.has_value();
+        const bool weight_bf16 = weight_dtype == mx::bfloat16;
+        const uint32_t eps_bits = norm ? std::bit_cast<uint32_t>(*norm_eps) : 0u;
         const std::string lib_name = "vf_dsv41_swa_write_batch_" + std::to_string(n_lanes) + "_" +
                                      std::to_string(dim) + "_" + std::to_string(nope_dim) + "_" +
-                                     std::to_string(swa_gs);
+                                     std::to_string(swa_gs) +
+                                     (norm ? std::string(weight_bf16 ? "_nb" : "_nf") + std::to_string(eps_bits)
+                                           : std::string());
         return device.get_library(lib_name, [&] {
             std::string src = "#include <metal_stdlib>\nusing namespace metal;\n";
             src += quant::kQuantMetalHeader;
@@ -6228,7 +6660,16 @@ private:
             src += "constant constexpr uint GS = " + std::to_string(swa_gs) + "u;\n";
             src += "constant constexpr uint GROUPS = " + std::to_string(groups) + "u;\n";
             src += "constant constexpr uint STRIDE = " + std::to_string(stride) + "u;\n";
-            src += "constant constexpr uint THREADS = " + std::to_string(threads) + "u;\n";
+            src += "constant constexpr uint THREADS = " + std::to_string(threads(dim, swa_gs, norm)) + "u;\n";
+            if (norm) {
+                src += "constant constexpr uint VECTORS = " + std::to_string(dim / 4) + "u;\n";
+                src += "constant constexpr uint EPS_BITS = " + std::to_string(eps_bits) + "u;\n";
+                src += "#define SWA_SRC4(o) packed_bfloat4(normed[(o) / 4u])\n";
+                src += "#define SWA_SRC(o) ((const threadgroup bfloat*)normed)[(o)]\n";
+            } else {
+                src += "#define SWA_SRC4(o) (*(const device packed_bfloat4*)(wkv + src_row * DIM + (o)))\n";
+                src += "#define SWA_SRC(o) wkv[src_row * DIM + (o)]\n";
+            }
             src += R"metal(
 kernel void swa_copy_u16(
     const device uint4* src [[buffer(0)]],
@@ -6255,9 +6696,14 @@ kernel void swa_write_batch(
     const device float* inv_freqs [[buffer(1)]],
     const constant int* params [[buffer(2)]],
 )metal";
+            const int ring_slot = norm ? 4 : 3;
+            if (norm) {
+                src += std::string("    const device ") + (weight_bf16 ? "bfloat" : "float") +
+                       "* norm_w [[buffer(3)]],\n";
+            }
             for (int k = 0; k < n_lanes; ++k) {
                 src += "    device uchar* ring_out" + std::to_string(k) + " [[buffer(" +
-                       std::to_string(3 + k) + ")]],\n";
+                       std::to_string(ring_slot + k) + ")]],\n";
             }
             src += R"metal(    uint3 tgid [[threadgroup_position_in_grid]],
     uint3 tid3 [[thread_position_in_threadgroup]]) {
@@ -6269,14 +6715,37 @@ kernel void swa_write_batch(
     const uint vf_lane = uint(params[row_idx * 4u + 3u]);
 )metal";
             src += swa_write_select_ptr("ring_out", "device uchar*", n_lanes);
+            if (norm) {
+                // Same reduction and rounding order as `vf_dsv41_rms_norm` with THREADS == 32.
+                src += R"metal(    threadgroup bfloat4 normed[VECTORS];
+    {
+        #pragma clang fp reassociate(off) contract(off)
+        const auto input = (const device packed_bfloat4*)wkv + size_t(src_row) * VECTORS;
+        float sum = 0.0f;
+        for (uint v = tid; v < VECTORS; v += THREADS) {
+            const float4 values = float4(input[v]);
+            for (uint i = 0; i < 4; ++i) sum += values[i] * values[i];
+        }
+        sum = simd_sum(sum);
+        const float inv_rms =
+            metal::precise::rsqrt(sum * (1.0f / float(VECTORS * 4)) + as_type<float>(EPS_BITS));
+        for (uint v = tid; v < VECTORS; v += THREADS) {
+            const float4 values = float4(input[v]);
+            const float4 scales = float4(norm_w[v * 4], norm_w[v * 4 + 1],
+                                         norm_w[v * 4 + 2], norm_w[v * 4 + 3]);
+            normed[v] = bfloat4((values * inv_rms) * scales);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+)metal";
+            }
             src += R"metal(    device uchar* dst_row = ring_out + size_t(slot) * size_t(STRIDE);
     for (uint g = tid; g < GROUPS; g += THREADS) {
         float vals[GS];
         const uint col_base = g * GS;
-        const uint src_base = src_row * DIM + col_base;
         if (col_base + GS <= NOPE_DIM && (GS % 4u) == 0u) {
             for (uint j = 0u; j < GS; j += 4u) {
-                const packed_bfloat4 v = *(const device packed_bfloat4*)(wkv + src_base + j);
+                const packed_bfloat4 v = SWA_SRC4(col_base + j);
                 vals[j] = float(v.x);
                 vals[j + 1u] = float(v.y);
                 vals[j + 2u] = float(v.z);
@@ -6285,8 +6754,8 @@ kernel void swa_write_batch(
         } else {
             for (uint j = 0u; j < GS; j += 2u) {
                 const uint col = col_base + j;
-                const float re = float(wkv[src_base + j]);
-                const float im = float(wkv[src_base + j + 1u]);
+                const float re = float(SWA_SRC(col));
+                const float im = float(SWA_SRC(col + 1u));
                 if (col < NOPE_DIM) {
                     vals[j] = re;
                     vals[j + 1u] = im;
@@ -6325,18 +6794,21 @@ kernel void swa_write_batch(
     int swa_gs_;
     std::vector<int32_t> params_;
     uint32_t donatable_mask_ = 0u;
+    std::optional<float> norm_eps_;
 };
 
 // Batched 0-ULP partial RoPE + FP8-UE8M0 packing + in-place SWA ring write across ragged cohort lanes.
 // Binds up to 28 distinct ring buffers and 256 rows per Metal dispatch and falls back safely on CPU
 // or non-standard shapes.
+// With `kv_norm`, `wkv` holds raw projection rows and the write applies `kv_norm` first.
 inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
                                                const Array& inv_freqs,
                                                const std::vector<int>& starts,
                                                const std::vector<int>& lengths,
                                                const std::vector<PagedSwaRing*>& rings,
                                                int rope_dim,
-                                               int swa_gs) {
+                                               int swa_gs,
+                                               const SwaKvNorm* kv_norm = nullptr) {
     const int width = static_cast<int>(rings.size());
     if (starts.size() != rings.size() || lengths.size() != rings.size()) {
         throw std::invalid_argument("swa_write_cohort_gpu starts/lengths/rings size mismatch");
@@ -6395,7 +6867,15 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
         throw std::invalid_argument("swa_write_cohort_gpu invalid wkv shape");
     }
 
-    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_available()) {
+    const bool gpu = mx::default_device() == mx::Device::gpu && mx::metal::is_available();
+    // The fused RMSNorm repeats the row reduction of `vf_dsv41_rms_norm`, so `wkv` must qualify for it.
+    if (kv_norm && (!gpu || swa_gs > 64 || wkv.dtype() != mx::bfloat16 || !rms_norm_one_simdgroup(dim) ||
+                    !rms_norm_row_reduction(wkv) || kv_norm->weight.ndim() != 1 || kv_norm->weight.shape(0) != dim ||
+                    (kv_norm->weight.dtype() != mx::bfloat16 && kv_norm->weight.dtype() != mx::float32))) {
+        return swa_write_cohort_gpu(rms_norm(wkv, kv_norm->weight, kv_norm->eps), inv_freqs, starts, lengths,
+                                    rings, rope_dim, swa_gs);
+    }
+    if (!gpu) {
         return swa_write_cohort_cpu(wkv, inv_freqs, starts, lengths, rings, rope_dim, swa_gs);
     }
     if (swa_gs > 64) {
@@ -6405,6 +6885,14 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
     auto wkv_cont = mx::contiguous(wkv.dtype() == mx::bfloat16 ? wkv : mx::astype(wkv, mx::bfloat16));
     auto inv_cont = mx::contiguous(inv_freqs.dtype() == mx::float32 ? inv_freqs : mx::astype(inv_freqs, mx::float32));
     const auto stream = mx::default_stream(mx::Device::gpu);
+    const std::optional<float> norm_eps = kv_norm ? std::optional<float>(kv_norm->eps) : std::nullopt;
+    // The norm weight takes one of the 31 Metal buffer slots.
+    const int max_lanes = kSwaWriteMaxLanesPerChunk - (kv_norm ? 1 : 0);
+    const auto fixed_inputs = [&] {
+        std::vector<Array> inputs{wkv_cont, inv_cont};
+        if (kv_norm) inputs.push_back(mx::contiguous(kv_norm->weight));
+        return inputs;
+    };
 
     std::vector<Array> swa_sources;
     swa_sources.reserve(static_cast<size_t>(width));
@@ -6433,11 +6921,12 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
                 if (!arr.flags().row_contiguous) {
                     arr = mx::contiguous(arr);
                 }
-                std::vector<Array> inputs{wkv_cont, inv_cont, std::move(arr)};
+                std::vector<Array> inputs = fixed_inputs();
+                inputs.push_back(std::move(arr));
                 auto outs = Array::make_arrays(
                     {{ring_size, swa_stride}}, {mx::uint8},
                     std::make_shared<SwaRingWriteBatchPrimitive>(stream, dim, nope_dim, swa_gs,
-                                                                 std::move(pvals), donatable_mask),
+                                                                 std::move(pvals), donatable_mask, norm_eps),
                     std::move(inputs));
                 ring.replace_ring_gpu(std::move(outs[0]), start + written, take);
                 written += take;
@@ -6449,10 +6938,10 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
         }
 
         std::vector<const PagedSwaRing*> seen;
-        seen.reserve(kSwaWriteMaxLanesPerChunk);
+        seen.reserve(static_cast<size_t>(max_lanes));
         int end = base;
         int chunk_rows = 0;
-        while (end < width && (end - base) < kSwaWriteMaxLanesPerChunk) {
+        while (end < width && (end - base) < max_lanes) {
             const int len = lengths[static_cast<size_t>(end)];
             if (chunk_rows + len > kSwaWriteMaxRowsPerChunk) {
                 break;
@@ -6469,15 +6958,13 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
         const int chunk_n = end - base;
         std::vector<int32_t> pvals;
         pvals.reserve(static_cast<size_t>(chunk_rows) * 4u);
-        std::vector<Array> inputs;
+        std::vector<Array> inputs = fixed_inputs();
         std::vector<mx::Shape> out_shapes;
         std::vector<mx::Dtype> out_dtypes;
-        inputs.reserve(static_cast<size_t>(2 + chunk_n));
+        inputs.reserve(inputs.size() + static_cast<size_t>(chunk_n));
         out_shapes.reserve(static_cast<size_t>(chunk_n));
         out_dtypes.reserve(static_cast<size_t>(chunk_n));
 
-        inputs.push_back(wkv_cont);
-        inputs.push_back(inv_cont);
         uint32_t donatable_mask = 0u;
         int cur_row = row_offset;
         for (int k = 0; k < chunk_n; ++k) {
@@ -6509,7 +6996,7 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
         auto outs = Array::make_arrays(
             std::move(out_shapes), std::move(out_dtypes),
             std::make_shared<SwaRingWriteBatchPrimitive>(stream, dim, nope_dim, swa_gs, std::move(pvals),
-                                                         donatable_mask),
+                                                         donatable_mask, norm_eps),
             std::move(inputs));
 
         for (int k = 0; k < chunk_n; ++k) {
@@ -6531,8 +7018,10 @@ inline std::vector<Array> swa_write_cohort_gpu(const Array& wkv,
                                                const std::vector<int>& starts,
                                                const std::vector<PagedSwaRing*>& rings,
                                                int rope_dim,
-                                               int swa_gs) {
-    return swa_write_cohort_gpu(wkv, inv_freqs, starts, std::vector<int>(rings.size(), 1), rings, rope_dim, swa_gs);
+                                               int swa_gs,
+                                               const SwaKvNorm* kv_norm = nullptr) {
+    return swa_write_cohort_gpu(wkv, inv_freqs, starts, std::vector<int>(rings.size(), 1), rings, rope_dim, swa_gs,
+                                kv_norm);
 }
 
 // Post-SWA-write lane preparation: CSA2 compressor, indexer and global slot selection.
