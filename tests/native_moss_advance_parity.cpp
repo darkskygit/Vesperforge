@@ -2,6 +2,7 @@
 //   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
 //     tests/native_moss_advance_parity.cpp native/moss_dit.cpp native/moss_vae.cpp \
+//     native/image_projection.cpp \
 //     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //     -framework Metal -framework Foundation -framework Accelerate \
 //     -o target/native_moss_advance_parity

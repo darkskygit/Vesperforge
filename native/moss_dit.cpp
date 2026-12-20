@@ -1,5 +1,6 @@
 #include "stream_sync.hpp"
 #include "moss_dit.hpp"
+#include "image_projection.hpp"
 #include "metal_kernel.hpp"
 #include "moss_cache.hpp"
 #include "moss_nax_proj.hpp"
@@ -298,19 +299,63 @@ std::pair<Array, Array> rope(int height, int width, int text, const DitConfig& c
     return {mx::cos(theta), mx::sin(theta)};
 }
 
+Array dit_linear(const Weights& w, const Array& x, const std::string& prefix) {
+    if (vf::image_proj::is_int8_convrot_layer(w, prefix)) {
+        return vf::image_proj::linear_auto(x, w, prefix);
+    }
+    return linear(w, x, prefix);
+}
+
+bool has_int8_convrot_weights(const Weights& w) {
+    if (!w.validated_convrot_prefixes.empty()) {
+        return true;
+    }
+    for (const auto& [name, tensor] : w.tensors) {
+        if (tensor.dtype() == mx::int8 && name.size() > 7
+            && name.compare(name.size() - 7, 7, ".weight") == 0
+            && w.has(name.substr(0, name.size() - 7) + ".comfy_quant")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void validate_and_prepare_dit_weights(Weights& w) {
+    for (const auto& [name, tensor] : w.tensors) {
+        if (tensor.dtype() == mx::uint8 && !name.ends_with(".comfy_quant")) {
+            throw std::runtime_error(
+                "Unsupported uint8 MOSS DiT tensor " + name
+                + " (only .comfy_quant metadata may be uint8)");
+        }
+    }
+    vf::image_proj::prepare_convrot_weights(w);
+}
+
 Array text_projection(const Weights& w, const Array& encoded, const Array& cos, const Array& sin,
                       const DitConfig& cfg) {
-    auto x = linear(w, encoded, "text_embedder.proj");
+    auto x = dit_linear(w, encoded, "text_embedder.proj");
     for (int i = 0; i < 2; ++i) {
         const auto name = "text_embedder.blocks." + std::to_string(i);
         if (!w.has(name + ".qkv.weight")) {
             break;
         }
-        const auto qkv = linear(w, rms(w, x, name + ".norm1"), name + ".qkv");
-        x = x + linear(w, self_attention(w, qkv, name, cos, sin, cfg), name + ".proj");
+        const auto qkv = dit_linear(w, rms(w, x, name + ".norm1"), name + ".qkv");
+        x = x + dit_linear(w, self_attention(w, qkv, name, cos, sin, cfg), name + ".proj");
         const auto y = rms(w, x, name + ".norm2");
-        x = x + linear(w, situ(linear(w, y, name + ".ffn_up"), linear(w, y, name + ".ffn_gate")),
-                       name + ".ffn_down");
+        const auto up_key = name + ".ffn_up";
+        const auto gate_key = name + ".ffn_gate";
+        std::optional<vf::image_proj::RotatedQuantActivation> y_qx;
+        if (vf::image_proj::is_int8_convrot_layer(w, up_key)
+            && vf::image_proj::is_int8_convrot_layer(w, gate_key)) {
+            y_qx = vf::image_proj::rotate_quantize_h256(y);
+        }
+        const auto ffn_up = y_qx
+            ? vf::image_proj::linear_auto_shared(y, &*y_qx, w, up_key)
+            : dit_linear(w, y, up_key);
+        const auto ffn_gate = y_qx
+            ? vf::image_proj::linear_auto_shared(y, &*y_qx, w, gate_key)
+            : dit_linear(w, y, gate_key);
+        x = x + dit_linear(w, situ(ffn_up, ffn_gate), name + ".ffn_down");
     }
     return x;
 }
@@ -322,8 +367,8 @@ Modulation compute_modulation(const Weights& w, float sigma, mx::Dtype dtype, co
     const auto encoding = mx::astype(
         mx::reshape(mx::concatenate({mx::cos(phases), mx::sin(phases)}), {1, cfg.time_in_dim}),
         dtype);
-    auto time = linear(w, silu(linear(w, encoding, "time_embedding.0")), "time_embedding.2");
-    const auto mod = linear(w, time, "shared_block_modulation");
+    auto time = dit_linear(w, silu(dit_linear(w, encoding, "time_embedding.0")), "time_embedding.2");
+    const auto mod = dit_linear(w, time, "shared_block_modulation");
     const auto part = [&](int i) { return interval(mod, i * cfg.hidden, (i + 1) * cfg.hidden); };
     return {std::move(time), part(0), part(1), part(2), part(3), part(4), part(5)};
 }
@@ -331,7 +376,7 @@ Modulation compute_modulation(const Weights& w, float sigma, mx::Dtype dtype, co
 Array image_projection(const Weights& w, const Array& latent, int pixels, mx::Dtype dtype,
                        bool bf16, const DitConfig& cfg) {
     const auto x0 = trunk(mx::astype(latent, dtype), bf16);
-    return trunk(linear(w, mx::reshape(x0, {pixels, cfg.latent_channels}), "video_embedder"), bf16);
+    return trunk(dit_linear(w, mx::reshape(x0, {pixels, cfg.latent_channels}), "video_embedder"), bf16);
 }
 
 Array block_projection(const Weights& w, const Array& x, const std::string& name,
@@ -340,6 +385,9 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
                        const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
                        std::vector<Array>* proj_status_flags = nullptr,
                        const fp16_nax::PrescaledTensor* activation = nullptr) {
+    if (vf::image_proj::is_int8_convrot_layer(w, name)) {
+        return vf::image_proj::linear_auto(x, w, name);
+    }
     if (mode == ProjectionMode::fp32
         || (mode == ProjectionMode::nax_f32 && options.nax_keep_o_fp32 && is_o_proj)
         || (mode == ProjectionMode::fp16_nax && options.fp16_keep_o_fp32 && is_o_proj)) {
@@ -460,11 +508,11 @@ std::pair<Array, std::optional<DitNormInput>> block(
 
 Array output_projection(const Weights& w, const DitConfig& cfg, const Array& image, const Modulation& m,
                         const DenoiseOptions& options, bool bf16) {
-    const auto out_mod = linear(w, m.time, "video_head_modulation");
+    const auto out_mod = dit_linear(w, m.time, "video_head_modulation");
     const auto out = detach_gain(w, image, "final_norm_video",
                                  interval(out_mod, 0, cfg.hidden), interval(out_mod, cfg.hidden, 2 * cfg.hidden),
                                  options);
-    return linear(w, trunk(out, bf16), "final_linear_video");
+    return dit_linear(w, trunk(out, bf16), "final_linear_video");
 }
 
 double percentile_sorted(std::span<const double> sorted, double fraction) {
@@ -970,7 +1018,9 @@ Array run_predicted_residual_step(
 Denoiser::Denoiser(const Weights& weights, const Array& encoded, int height, int width, DenoiseOptions options)
     : w_(weights), pixels_(height * width), options_(options), cos_(0.0f), sin_(0.0f), text_(0.0f) {
     const auto cfg = DitConfig::from_weights(w_);
-    const auto input = options_.bf16_fused ? mx::astype(encoded, mx::float32) : encoded;
+    const bool upcast_text = options_.bf16_fused
+        || (!options_.bf16_trunk && has_int8_convrot_weights(w_));
+    const auto input = upcast_text ? mx::astype(encoded, mx::float32) : encoded;
     auto ctx = build_denoiser_context(w_, cfg, input, height, width);
     cos_ = std::move(ctx.cos);
     sin_ = std::move(ctx.sin);
@@ -1127,19 +1177,40 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
 Array array_from_bytes_on_gpu(const NativeTensorBytes& bytes) {
     static_assert(sizeof(mx::bfloat16_t) == 2);
     static_assert(sizeof(mx::float16_t) == 2);
-    if (!bytes.ptr || !bytes.shape || bytes.ndim == 0) {
+    if (!bytes.ptr || (bytes.ndim > 0 && !bytes.shape)) {
         throw std::invalid_argument("invalid tensor bytes descriptor");
     }
-    mx::Shape shape(bytes.shape, bytes.shape + bytes.ndim);
+    mx::Shape shape = bytes.ndim > 0
+        ? mx::Shape(bytes.shape, bytes.shape + bytes.ndim)
+        : mx::Shape{};
     size_t elems = 1;
     for (int dim : shape) {
         if (dim <= 0) {
             throw std::invalid_argument("tensor dimension must be positive");
         }
-        elems *= static_cast<size_t>(dim);
+        const size_t dim_sz = static_cast<size_t>(dim);
+        if (dim_sz > std::numeric_limits<size_t>::max() / elems) {
+            throw std::invalid_argument("tensor element count overflow");
+        }
+        elems *= dim_sz;
     }
-    const size_t elem_size = (bytes.dtype == NativeDType::f32) ? 4 : 2;
-    if (bytes.byte_len != elems * elem_size) {
+    size_t elem_size = 0;
+    switch (bytes.dtype) {
+    case NativeDType::f32:
+        elem_size = 4;
+        break;
+    case NativeDType::bf16:
+    case NativeDType::f16:
+        elem_size = 2;
+        break;
+    case NativeDType::i8:
+    case NativeDType::u8:
+        elem_size = 1;
+        break;
+    default:
+        throw std::invalid_argument("unsupported NativeDType");
+    }
+    if (elems > std::numeric_limits<size_t>::max() / elem_size || bytes.byte_len != elems * elem_size) {
         throw std::invalid_argument("tensor byte_len mismatch");
     }
     switch (bytes.dtype) {
@@ -1149,6 +1220,10 @@ Array array_from_bytes_on_gpu(const NativeTensorBytes& bytes) {
         return Array(reinterpret_cast<const mx::bfloat16_t*>(bytes.ptr), std::move(shape), mx::bfloat16);
     case NativeDType::f16:
         return Array(reinterpret_cast<const mx::float16_t*>(bytes.ptr), std::move(shape), mx::float16);
+    case NativeDType::i8:
+        return Array(reinterpret_cast<const int8_t*>(bytes.ptr), std::move(shape), mx::int8);
+    case NativeDType::u8:
+        return Array(reinterpret_cast<const uint8_t*>(bytes.ptr), std::move(shape), mx::uint8);
     }
     throw std::invalid_argument("unsupported NativeDType");
 }
@@ -1235,6 +1310,9 @@ MossModel::MossModel(
       exact_block_fp32_(precast_f32 && !options.bf16_fused && supports_bf16),
       resident_block_fp32_(exact_block_fp32_ && !options.fp16_proj),
       supports_bf16_(supports_bf16) {
+    options_.fp16_proj = options_.fp16_proj && supports_bf16_;
+    validate_and_prepare_dit_weights(dit_weights_);
+    has_int8_convrot_ = has_int8_convrot_weights(dit_weights_);
     prescale_block_weights();
 }
 
@@ -1262,11 +1340,14 @@ void MossModel::insert_pristine_tensor(const std::string& name, const NativeTens
 void MossModel::compute_config() {
     cfg_ = DitConfig::from_weights(dit_weights_);
     supports_bf16_ = supports_bf16_projections_for_config(dit_weights_, cfg_);
+    has_int8_convrot_ = has_int8_convrot_weights(dit_weights_);
 }
 
 void MossModel::finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing) {
+    validate_and_prepare_dit_weights(dit_weights_);
     compute_config();
     options_.bf16_fused = options_.bf16_fused && supports_bf16_;
+    options_.fp16_proj = options_.fp16_proj && supports_bf16_;
     exact_block_fp32_ = precast_f32_ && !options_.bf16_fused && !use_d1c && !use_nax_f32_out && supports_bf16_;
     resident_block_fp32_ = exact_block_fp32_ && !options_.fp16_proj;
     if (resident_block_fp32_) {
@@ -1285,7 +1366,7 @@ void MossModel::prescale_block_weight(const std::string& name) {
         return;
     }
     const auto it = dit_weights_.tensors.find(name);
-    if (it == dit_weights_.tensors.end()) {
+    if (it == dit_weights_.tensors.end() || it->second.dtype() == mx::int8) {
         return;
     }
     auto prescaled = fp16_nax::prescale_2d(it->second);
@@ -1349,11 +1430,17 @@ void MossModel::begin_exact_restore() {
     blocks_prescaled_ = false;
 }
 
+void MossModel::finish_exact_restore() {
+    validate_and_prepare_dit_weights(dit_weights_);
+    has_int8_convrot_ = has_int8_convrot_weights(dit_weights_);
+}
+
 void MossModel::restore_exact_weights(Weights loaded) {
     begin_exact_restore();
     for (auto& [name, tensor] : loaded.tensors) {
         dit_weights_.tensors.insert_or_assign(name, std::move(tensor));
     }
+    finish_exact_restore();
     if (keep_exact_blocks_fp32()) {
         materialize_dit_weights_for_config(dit_weights_, cfg_, false);
     }
@@ -1415,6 +1502,9 @@ void MossModel::apply_lora_to_tensor(
     const NativeLoraTensorOp* ops,
     size_t op_count,
     bool is_block) {
+    if (pristine_bytes.dtype == NativeDType::i8 || pristine_bytes.dtype == NativeDType::u8) {
+        throw std::runtime_error("LoRA fusion on quantized MOSS weight " + name + " is not supported");
+    }
     fp16_weight_cache_.erase(name);
     Array base = array_from_bytes_on_gpu(pristine_bytes);
     // The BF16 path replays with the resident checkpoint dtype. The prescaled FP16 path uses
@@ -1469,7 +1559,10 @@ MossRun::MossRun(
       timing_(timing),
       pos_ctx_(build_denoiser_context(
           model.dit_weights(), model.config(),
-          use_bf16_fused_ ? mx::astype(positive_encoded, mx::float32) : positive_encoded, height_lat, width_lat)),
+          (use_bf16_fused_ || (!model.options().bf16_trunk && model.has_int8_convrot()))
+              ? mx::astype(positive_encoded, mx::float32)
+              : positive_encoded,
+          height_lat, width_lat)),
       initial_noise_nchw_(initial_noise_nchw),
       latent_(mx::transpose(initial_noise_nchw, {0, 2, 3, 1})),
       prev_latent_(latent_),
@@ -1482,7 +1575,9 @@ MossRun::MossRun(
             "MOSS FP16 projections keep only the FP16 block weights and cannot run FP32 edge steps");
     }
     if (negative_encoded != nullptr) {
-        const auto input = use_bf16_fused_ ? mx::astype(*negative_encoded, mx::float32) : *negative_encoded;
+        const bool upcast_text = use_bf16_fused_
+            || (!model.options().bf16_trunk && model.has_int8_convrot());
+        const auto input = upcast_text ? mx::astype(*negative_encoded, mx::float32) : *negative_encoded;
         neg_ctx_.emplace(build_denoiser_context(model.dit_weights(), model.config(), input, height_lat, width_lat));
     }
     step_seconds_.reserve(total_steps_);

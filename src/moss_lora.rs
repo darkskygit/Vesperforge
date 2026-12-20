@@ -322,6 +322,8 @@ pub enum SafetensorsDType {
     BF16,
     F16,
     F64,
+    I8,
+    U8,
     Other,
 }
 
@@ -332,10 +334,12 @@ impl SafetensorsDType {
             "BF16" => (Self::BF16, 2),
             "F16" => (Self::F16, 2),
             "F64" => (Self::F64, 8),
+            "I8" => (Self::I8, 1),
+            "U8" => (Self::U8, 1),
             "I64" | "U64" => (Self::Other, 8),
             "I32" | "U32" => (Self::Other, 4),
             "I16" | "U16" => (Self::Other, 2),
-            "I8" | "U8" | "BOOL" | "F8_E4M3" | "F8_E5M2" => (Self::Other, 1),
+            "BOOL" | "F8_E4M3" | "F8_E5M2" => (Self::Other, 1),
             _ => (Self::Other, 0),
         }
     }
@@ -348,12 +352,18 @@ impl SafetensorsDType {
         matches!(self, Self::F32 | Self::BF16 | Self::F16)
     }
 
+    pub fn is_dit_loadable(self) -> bool {
+        matches!(self, Self::F32 | Self::BF16 | Self::F16 | Self::I8 | Self::U8)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "F32",
             Self::BF16 => "BF16",
             Self::F16 => "F16",
             Self::F64 => "F64",
+            Self::I8 => "I8",
+            Self::U8 => "U8",
             Self::Other => "OTHER",
         }
     }
@@ -853,13 +863,19 @@ struct TargetEntry {
 pub struct TargetModel {
     dotted: HashMap<String, TargetEntry>,
     underscore: HashMap<String, String>,
+    non_float_tensors: HashMap<String, String>,
 }
 
 impl TargetModel {
     pub fn from_header(header: &SafetensorsHeader) -> Result<Self, LoraError> {
         let mut modules: BTreeMap<String, (&SafetensorsTensorMeta, Option<&SafetensorsTensorMeta>)> =
             BTreeMap::new();
+        let mut non_float_tensors = HashMap::new();
         for (name, meta) in &header.tensors {
+            if (name.ends_with(".weight") || name.ends_with(".bias")) && !meta.dtype.is_lora_float()
+            {
+                non_float_tensors.insert(name.clone(), meta.raw_dtype.clone());
+            }
             if let Some(stem) = name.strip_suffix(".weight") {
                 modules.entry(stem.to_string()).or_insert((meta, None)).0 = meta;
             } else if let Some(stem) = name.strip_suffix(".bias") {
@@ -885,7 +901,9 @@ impl TargetModel {
             let bias_out = b_meta.and_then(|b| (b.shape.len() == 1).then_some(b.shape[0] as u32));
             specs.push((stem.clone(), out_dim, in_dim, is_1d, bias_out));
         }
-        Self::build_from_specs(&specs)
+        let mut model = Self::build_from_specs(&specs)?;
+        model.non_float_tensors = non_float_tensors;
+        Ok(model)
     }
 
     /// Default 42-layer MOSS-Image DiT vocabulary for dry-run / unit tests.
@@ -1326,7 +1344,11 @@ impl TargetModel {
                 });
             }
         }
-        Ok(Self { dotted, underscore })
+        Ok(Self {
+            dotted,
+            underscore,
+            non_float_tensors: HashMap::new(),
+        })
     }
 
     pub fn underscore_vocab_len(&self) -> usize {
@@ -1866,6 +1888,16 @@ pub fn normalize_lora_layers(
                     alpha_sources.push(alpha_src);
                 }
                 for slice in &entry.weight_slices {
+                    if let Some(dtype) = target.non_float_tensors.get(&slice.tensor_name) {
+                        return Err(LoraError::UnsupportedTensorKey {
+                            path: path.clone(),
+                            key: down_key.clone(),
+                            reason: format!(
+                                "static LoRA fusion does not support non-float base tensor `{}` ({dtype})",
+                                slice.tensor_name
+                            ),
+                        });
+                    }
                     touched_tensors.insert(slice.tensor_name.clone());
                     ops.push(LoraOp {
                         file_index,
@@ -1907,6 +1939,16 @@ pub fn normalize_lora_layers(
                     alpha_sources.push(AlphaSource::Diff);
                 }
                 for slice in &entry.weight_slices {
+                    if let Some(dtype) = target.non_float_tensors.get(&slice.tensor_name) {
+                        return Err(LoraError::UnsupportedTensorKey {
+                            path: path.clone(),
+                            key: diff_key.clone(),
+                            reason: format!(
+                                "static LoRA fusion does not support non-float base tensor `{}` ({dtype})",
+                                slice.tensor_name
+                            ),
+                        });
+                    }
                     touched_tensors.insert(slice.tensor_name.clone());
                     ops.push(LoraOp {
                         file_index,
@@ -1952,6 +1994,16 @@ pub fn normalize_lora_layers(
                 file_adapters += 1;
                 if !alpha_sources.contains(&AlphaSource::Diff) {
                     alpha_sources.push(AlphaSource::Diff);
+                }
+                if let Some(dtype) = target.non_float_tensors.get(&bias_slice.tensor_name) {
+                    return Err(LoraError::UnsupportedTensorKey {
+                        path: path.clone(),
+                        key: diffb_key.clone(),
+                        reason: format!(
+                            "static LoRA fusion does not support non-float base tensor `{}` ({dtype})",
+                            bias_slice.tensor_name
+                        ),
+                    });
                 }
                 touched_tensors.insert(bias_slice.tensor_name.clone());
                 ops.push(LoraOp {

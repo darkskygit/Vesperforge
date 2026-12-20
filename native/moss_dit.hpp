@@ -166,6 +166,8 @@ enum class NativeDType : int32_t {
     f32 = 0,
     bf16 = 1,
     f16 = 2,
+    i8 = 3,
+    u8 = 4,
 };
 
 enum class NativeLoraOpKind : int32_t {
@@ -241,6 +243,7 @@ public:
     bool precast_f32() const { return precast_f32_; }
     bool resident_block_fp32() const { return resident_block_fp32_; }
     bool supports_bf16() const { return supports_bf16_; }
+    bool has_int8_convrot() const { return has_int8_convrot_; }
     bool has_vae_loaded() const { return vae_weights_.has_value(); }
 
     void set_vae_weights(Weights vae_weights);
@@ -256,6 +259,7 @@ public:
     // Drop the FP16 copies and keep the block weights restored after this call in their exact form until
     // the next FP16 step prescales them again. The owner then restores every DiT tensor from disk.
     void begin_exact_restore();
+    void finish_exact_restore();
     void restore_exact_weights(Weights loaded);
     void acquire_exact_replay() { ++active_exact_replays_; }
     void release_exact_replay() {
@@ -291,6 +295,7 @@ private:
     bool exact_block_fp32_;
     bool resident_block_fp32_;
     bool supports_bf16_;
+    bool has_int8_convrot_ = false;
     bool exact_blocks_pinned_ = false;
     bool blocks_prescaled_ = false;
     size_t active_exact_replays_ = 0;

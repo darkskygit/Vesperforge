@@ -285,6 +285,8 @@ enum NativeDType {
     F32 = 0,
     BF16 = 1,
     F16 = 2,
+    I8 = 3,
+    U8 = 4,
 }
 
 impl NativeDType {
@@ -293,6 +295,8 @@ impl NativeDType {
             SafetensorsDType::F32 => Ok(Self::F32),
             SafetensorsDType::BF16 => Ok(Self::BF16),
             SafetensorsDType::F16 => Ok(Self::F16),
+            SafetensorsDType::I8 => Ok(Self::I8),
+            SafetensorsDType::U8 => Ok(Self::U8),
             other => Err(format!("unsupported GPU tensor dtype {}", other.as_str()).into()),
         }
     }
@@ -362,6 +366,11 @@ unsafe extern "C" {
     fn vf_moss_model_destroy(model: *mut c_void);
     fn vf_moss_model_gpu_fence(model: *mut c_void);
     fn vf_moss_model_begin_exact_restore(model: *mut c_void);
+    fn vf_moss_model_finish_exact_restore(
+        model: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_moss_model_restore_tensor(
         model: *mut c_void,
         name: *const c_char,
@@ -707,17 +716,10 @@ impl MossModel {
             paired: false,
             dit_released: false,
         };
-        let tensor_names: Vec<String> = model
-            .pristine
-            .header()
-            .tensors
-            .iter()
-            .filter(|(_, meta)| meta.dtype.is_lora_float())
-            .map(|(name, _)| name.clone())
-            .collect();
+        let tensor_names = collect_dit_loadable_tensors(model.pristine.header())?;
         for name in tensor_names {
             let t = model.pristine.read_tensor(&name)?;
-            let shape: Vec<i32> = t.shape.iter().map(|&d| d as i32).collect();
+            let shape = shape_to_i32(&t.shape, &name)?;
             let desc = NativeTensorBytes {
                 ptr: t.data.as_ptr(),
                 byte_len: t.data.len(),
@@ -842,20 +844,24 @@ impl MossModel {
         }
         let ops_by_target = group_ops_by_target(&self.active_plan);
         let lora_sources = open_lora_sources(&self.active_plan)?;
-        let tensor_names: Vec<String> = self
-            .pristine
-            .header()
-            .tensors
-            .iter()
-            .filter(|(_, meta)| meta.dtype.is_lora_float())
-            .map(|(name, _)| name.clone())
-            .collect();
+        let tensor_names = collect_dit_loadable_tensors(self.pristine.header())?;
         for name in &tensor_names {
             let target_ops = ops_by_target
                 .get(name.as_str())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             self.load_dit_tensor(name, target_ops, &lora_sources)?;
+        }
+        let mut error = [0u8; 2048];
+        let fin_rc = unsafe {
+            vf_moss_model_finish_exact_restore(
+                self.ptr.as_ptr(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if fin_rc != 0 {
+            return Err(c_error_string(&error).into());
         }
         Ok(())
     }
@@ -869,7 +875,7 @@ impl MossModel {
         lora_sources: &HashMap<PathBuf, PristineSource>,
     ) -> Result<()> {
         let pristine = self.pristine.read_tensor(tensor_name)?;
-        let p_shape: Vec<i32> = pristine.shape.iter().map(|&d| d as i32).collect();
+        let p_shape = shape_to_i32(&pristine.shape, tensor_name)?;
         let p_desc = NativeTensorBytes {
             ptr: pristine.data.as_ptr(),
             byte_len: pristine.data.len(),
@@ -916,9 +922,10 @@ impl MossModel {
                     return Ok(None);
                 };
                 let t = src.read_tensor(k)?;
+                let shape = shape_to_i32(&t.shape, k)?;
                 owned_buffers.push(OwnedTensor {
                     dtype: NativeDType::from_safetensors(t.dtype)?,
-                    shape: t.shape.iter().map(|&d| d as i32).collect(),
+                    shape,
                     data: t.data,
                 });
                 Ok(Some(owned_buffers.len() - 1))
@@ -1006,6 +1013,8 @@ impl MossModel {
             0 => Ok(SafetensorsDType::F32),
             1 => Ok(SafetensorsDType::BF16),
             2 => Ok(SafetensorsDType::F16),
+            3 => Ok(SafetensorsDType::I8),
+            4 => Ok(SafetensorsDType::U8),
             other => Err(format!("unexpected native dtype code {other}").into()),
         }
     }
@@ -1582,9 +1591,166 @@ pub fn generate_with_options_and_loras(
     Ok(receipts)
 }
 
+fn shape_to_i32(shape: &[usize], name: &str) -> Result<Vec<i32>> {
+    shape
+        .iter()
+        .map(|&d| {
+            i32::try_from(d)
+                .map_err(|_| format!("MOSS tensor `{name}` dimension {d} exceeds i32::MAX").into())
+        })
+        .collect()
+}
+
+fn collect_dit_loadable_tensors(header: &crate::moss_lora::SafetensorsHeader) -> Result<Vec<String>> {
+    let mut names = Vec::with_capacity(header.tensors.len());
+    for (name, meta) in &header.tensors {
+        if meta.dtype == SafetensorsDType::U8 && !name.ends_with(".comfy_quant") {
+            return Err(format!(
+                "MOSS DiT rejects unsupported U8 tensor `{name}` (only .comfy_quant metadata may use U8)"
+            )
+            .into());
+        }
+        if meta.dtype.is_dit_loadable() {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+        let mut header_map = serde_json::Map::new();
+        let mut data = Vec::new();
+        for &(name, dtype, shape, bytes) in tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            header_map.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&header_map).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn make_synthetic_header(entries: &[(&str, &str, &[usize])]) -> crate::moss_lora::SafetensorsHeader {
+        let mut tensors = std::collections::BTreeMap::new();
+        let mut offset = 0u64;
+        for &(name, raw_dtype, shape) in entries {
+            let (dtype, elem_bytes) = SafetensorsDType::from_raw(raw_dtype);
+            let elems: usize = shape.iter().product::<usize>().max(1);
+            let byte_len = (elems * elem_bytes.max(1)) as u64;
+            tensors.insert(
+                name.to_string(),
+                crate::moss_lora::SafetensorsTensorMeta {
+                    dtype,
+                    raw_dtype: raw_dtype.to_string(),
+                    shape: shape.to_vec(),
+                    file_offset_start: offset,
+                    file_offset_end: offset + byte_len,
+                },
+            );
+            offset += byte_len;
+        }
+        crate::moss_lora::SafetensorsHeader {
+            data_start: 0,
+            file_len: offset,
+            metadata: std::collections::BTreeMap::new(),
+            tensors,
+        }
+    }
+
+    #[test]
+    fn mixed_lora_targeting_quantized_weight_fails_closed_before_mutation() {
+        let header = make_synthetic_header(&[
+            ("video_embedder.weight", "F32", &[16, 8]),
+            ("layers.0.proj.qkv.weight", "I8", &[48, 16]),
+            ("layers.0.proj.qkv.weight_scale", "F32", &[48, 1]),
+            ("layers.0.proj.qkv.comfy_quant", "U8", &[16]),
+        ]);
+        let target = TargetModel::from_header(&header).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("vf_moss_lora_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mixed_path = dir.join("mixed.safetensors");
+        let float_path = dir.join("float_only.safetensors");
+
+        let zeros_f32 = |n: usize| vec![0u8; n * 4];
+        write_test_safetensors(
+            &mixed_path,
+            &[
+                ("video_embedder.lora_down.weight", "F32", &[2, 8], &zeros_f32(16)),
+                ("video_embedder.lora_up.weight", "F32", &[16, 2], &zeros_f32(32)),
+                ("layers.0.proj.qkv.lora_down.weight", "F32", &[2, 16], &zeros_f32(32)),
+                ("layers.0.proj.qkv.lora_up.weight", "F32", &[48, 2], &zeros_f32(96)),
+            ],
+        );
+        write_test_safetensors(
+            &float_path,
+            &[
+                ("video_embedder.lora_down.weight", "F32", &[2, 8], &zeros_f32(16)),
+                ("video_embedder.lora_up.weight", "F32", &[16, 2], &zeros_f32(32)),
+            ],
+        );
+
+        let leases = VariantLeaseManager::default();
+        let err = normalize_lora_layers(
+            &[MossLoraLayer {
+                path: mixed_path.to_string_lossy().into_owned(),
+                scale: 1.0,
+            }],
+            &target,
+        )
+        .expect_err("mixed float + I8 LoRA must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("layers.0.proj.qkv.weight"), "unexpected error: {msg}");
+        assert!(msg.contains("I8"), "unexpected error: {msg}");
+        assert_eq!(leases.current_variant(), Some(VariantKey::base()));
+
+        let ok_plan = normalize_lora_layers(
+            &[MossLoraLayer {
+                path: float_path.to_string_lossy().into_owned(),
+                scale: 1.0,
+            }],
+            &target,
+        )
+        .expect("float-only LoRA should still normalize");
+        assert_eq!(ok_plan.ops.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dit_loadable_tensors_rejects_non_comfy_quant_u8_weights() {
+        let valid = make_synthetic_header(&[
+            ("video_embedder.weight", "BF16", &[16, 8]),
+            ("layers.0.proj.qkv.weight", "I8", &[48, 16]),
+            ("layers.0.proj.qkv.weight_scale", "F32", &[48, 1]),
+            ("layers.0.proj.qkv.comfy_quant", "U8", &[16]),
+        ]);
+        let names = collect_dit_loadable_tensors(&valid).unwrap();
+        assert_eq!(names.len(), 4);
+
+        let invalid = make_synthetic_header(&[
+            ("layers.0.proj.qkv.weight", "U8", &[48, 8]),
+            ("layers.0.proj.qkv.comfy_quant", "U8", &[16]),
+        ]);
+        let err = collect_dit_loadable_tensors(&invalid)
+            .expect_err("non-.comfy_quant U8 tensor must be rejected");
+        assert!(err.to_string().contains("layers.0.proj.qkv.weight"));
+    }
 
     #[test]
     fn sampler_parsing_normalizes_case_and_rejects_unknown_names() {

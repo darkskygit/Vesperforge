@@ -419,7 +419,8 @@ void generate(const Request& r) {
             cfg.use_d1c = cfg.use_d1c && supports_bf16;
             cfg.use_nax_f32_out = cfg.use_nax_f32_out && supports_bf16
                 && nax_proj::available(mx::default_device());
-            cfg.options.fp16_proj = cfg.options.fp16_proj && fp16_nax::available(mx::default_device());
+            cfg.options.fp16_proj = cfg.options.fp16_proj && supports_bf16
+                && fp16_nax::available(mx::default_device());
             cfg.options.fp16_sdpa = cfg.options.fp16_sdpa && fp16_nax::sdpa_available(mx::default_device());
             if (cfg.timing) {
                 std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d fp16_proj=%d fp16_sdpa=%d bf16_fused=%d\n",
@@ -643,6 +644,24 @@ extern "C" void vf_moss_model_begin_exact_restore(void* model) noexcept {
     }
 }
 
+extern "C" int vf_moss_model_finish_exact_restore(
+    void* model,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        if (!model) {
+            throw std::invalid_argument("null MOSS model handle");
+        }
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.finish_exact_restore();
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error finishing MOSS exact restore");
+    }
+    return 1;
+}
+
 extern "C" void vf_moss_model_gpu_fence(void* model) noexcept {
     if (model) {
         static_cast<vf::moss::NativeMossModelHandle*>(model)->model.gpu_fence();
@@ -713,6 +732,10 @@ extern "C" int vf_moss_model_weight_dtype(
                 *out_dtype = static_cast<int32_t>(NativeDType::bf16);
             } else if (w.dtype() == mx::float16) {
                 *out_dtype = static_cast<int32_t>(NativeDType::f16);
+            } else if (w.dtype() == mx::int8) {
+                *out_dtype = static_cast<int32_t>(NativeDType::i8);
+            } else if (w.dtype() == mx::uint8) {
+                *out_dtype = static_cast<int32_t>(NativeDType::u8);
             } else {
                 throw std::runtime_error("unexpected resident tensor dtype");
             }
