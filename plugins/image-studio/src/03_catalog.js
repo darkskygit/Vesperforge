@@ -107,7 +107,6 @@ function adapterFiles(data, catalog) {
   for (const collection of ["slots", "recipes", "blocks", "workbench"]) for (const doc of Object.values(data[collection])) {
     eachBinding(doc.value, collection, file => counts.set(file, (counts.get(file) ?? 0) + 1))
   }
-  const profiles = new Map(Object.values(data.adapters).map(doc => [doc.value.file, doc.value]))
   const byFile = new Map()
   for (const row of catalog.loras) {
     const file = fileName(row.name ?? row.file)
@@ -115,33 +114,49 @@ function adapterFiles(data, catalog) {
     if (list) list.push(row)
     else byFile.set(file, [row])
   }
-  const allFiles = [...new Set([
-    ...byFile.keys(), ...Object.values(data.adapters).map(doc => doc.value.file),
-  ])]
+  const coveredAll = new Set()
+  const coveredModel = new Set()
   const files = []
-  for (const file of allFiles) {
-    const rows = byFile.get(file) ?? []
-    const multi = rows.length > 1 && new Set(rows.map(row => row.model ?? "")).size > 1
-    const entries = multi ? rows : [rows[0] ?? null]
-    for (const adapter of entries) {
-      const { entry } = profileOf(file, profiles.get(file), adapter)
-      const references = counts.get(file) ?? 0
-      const relink = !adapter && !incomplete && entry.last_seen_sha256
-        && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
-      const model = adapter?.model ?? null
-      const baseKey = entry.id ?? file
-      const key = multi && model ? `${baseKey}@${model}` : baseKey
-      const route = multi && model ? `adapter:${model}:${file}` : `adapter:${file}`
-      const label = multi && model ? `${entry.label} (${model})` : entry.label
-      const file_title = multi && model ? `${file} (${model})` : file
-      files.push({
-        file, key, route, label, profile_label: entry.label, file_title, on_disk: Boolean(adapter), references,
-        uses: usesLabel(references), registered: entry.id != null, missing: !adapter && !incomplete,
-        scale: entry.default_scale ?? 1, groups: entry.prompt_sets.map(set => set.label).join(", "),
-        checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
-        relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
-        bytes: adapter?.bytes, model, trigger_words: adapter?.trigger_words?.join(", "),
-      })
+  const pushRow = (file, entry, adapter, multi) => {
+    const references = counts.get(file) ?? (entry.id ? counts.get(entry.id) ?? 0 : 0)
+    const relink = !adapter && !incomplete && entry.last_seen_sha256
+      && catalog.loras.find(row => row.sha256 === entry.last_seen_sha256)
+    const model = adapter?.model ?? entry.model ?? null
+    const baseKey = entry.id ?? file
+    const key = multi && model ? `${baseKey}@${model}` : baseKey
+    const route = entry.id != null ? `adapter:${entry.id}` : (multi && model ? `adapter:${model}:${file}` : `adapter:${file}`)
+    const label = multi && model ? `${entry.label} (${model})` : entry.label
+    const file_title = multi && model ? `${file} (${model})` : (file || entry.label)
+    files.push({
+      file, key, route, label, profile_id: entry.id ?? null, profile_label: entry.label, file_title,
+      on_disk: Boolean(adapter), references, uses: usesLabel(references), registered: entry.id != null,
+      missing: !adapter && !incomplete, scale: entry.default_scale ?? 1,
+      recommended_scale: entry.recommended_scale ?? null, aliases: entry.aliases ?? [],
+      subject_ids: entry.subject_ids ?? [], groups: entry.prompt_sets.map(set => set.label).join(", "),
+      checksum_changed: Boolean(adapter && entry.last_seen_sha256 && entry.last_seen_sha256 !== adapter.sha256),
+      relink: relink ? relink.name ?? relink.file : null, checksum: adapter?.sha256,
+      bytes: adapter?.bytes, model, trigger_words: adapter?.trigger_words?.join(", "),
+    })
+  }
+  for (const doc of Object.values(data.adapters)) {
+    const entry = doc.value
+    const file = entry.file ?? ""
+    if (file) {
+      if (entry.model) coveredModel.add(`${file}\0${entry.model}`)
+      else coveredAll.add(file)
+    }
+    const rows = file ? (byFile.get(file) ?? []) : []
+    const matching = entry.model ? rows.filter(r => !r.model || r.model === entry.model) : rows
+    const multi = matching.length > 1 && new Set(matching.map(r => r.model ?? "")).size > 1
+    for (const adapter of (multi ? matching : [matching[0] ?? null])) pushRow(file, entry, adapter, multi)
+  }
+  for (const [file, rows] of byFile.entries()) {
+    if (coveredAll.has(file)) continue
+    const uncovered = rows.filter(r => !r.model || !coveredModel.has(`${file}\0${r.model}`))
+    if (!uncovered.length) continue
+    const multi = rows.length > 1 && new Set(rows.map(r => r.model ?? "")).size > 1
+    for (const adapter of (multi ? uncovered : [uncovered[0] ?? null])) {
+      pushRow(file, profileOf(file, null, adapter).entry, adapter, multi)
     }
   }
   files.sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file) || byText(a.model ?? "", b.model ?? ""))
@@ -167,26 +182,34 @@ function searchAdapters(files, catalog, query = "", model = null, scope = "creat
     pool = [...files].sort((a, b) => byText(a.file_title, b.file_title))
   } else {
     const usable = new Set(catalog.loras.filter(row => !model || !row.model || row.model === model).map(row => fileName(row.name ?? row.file)))
-    const seen = new Set()
-    pool = []
+    const picked = new Map()
     for (const row of files) {
-      if (!usable.has(row.file) || seen.has(row.file)) continue
-      seen.add(row.file)
-      pool.push(row)
+      const modelOk = !model || !row.model || row.model === model
+      const okDisk = row.file && usable.has(row.file) && modelOk
+      const okOffline = row.registered && modelOk
+      if (!okDisk && !okOffline) continue
+      const dedupeKey = row.file || row.key
+      const prev = picked.get(dedupeKey)
+      if (!prev || (model && row.model === model && prev.model !== model)) picked.set(dedupeKey, row)
     }
+    pool = [...picked.values()]
   }
   const matched = q ? pool.filter(row =>
-    [row.label, row.profile_label, row.file, row.file_title, row.model, row.trigger_words]
+    [row.label, row.profile_label, row.file, row.file_title, row.model, row.trigger_words, ...(row.aliases ?? [])]
       .some(field => typeof field === "string" && field.toLowerCase().includes(q)))
     : pool
   const items = matched.slice(0, 50).map(row => {
-    const item = { value: row.file, file: row.file, route: row.route, label: row.profile_label ?? row.label }
+    const item = {
+      file: row.file, route: row.route, label: row.profile_label ?? row.label,
+      on_disk: row.on_disk, model: row.model ?? null,
+    }
     if (row.key !== row.file) item.key = row.key
     if (row.file_title !== row.file) item.file_title = row.file_title
     if (row.uses != null) item.uses = row.uses
     return item
   })
-  return { query: typeof query === "string" ? query : "", scope, total: matched.length, truncated: matched.length > 50, items }
+  const more = matched.length > 50
+  return { query: typeof query === "string" ? query : "", scope, total: matched.length, truncated: more, more, items, results: items }
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
@@ -347,19 +370,20 @@ function parseCivitaiResponse(response) {
 }
 function resolveAdapterLibrary(data, catalog, path) {
   const files = adapterFiles(data, catalog)
-  let library = files.find(item => item.key === path || item.route === `adapter:${path}`)
+  let library = files.find(item => item.profile_id === path || item.key === path || item.route === `adapter:${path}`)
   let file = library?.file
-  if (!file) {
+  if (!library) {
     const { path: basePath, model: pathModel } = splitAdapterPath(catalog, path)
     let row
     try { row = assetPath(data, basePath, "adapter") } catch (error) {
       if (error.message.startsWith("Ambiguous")) throw error
     }
     file = row?.doc.value.file ?? basePath
-    library = files.find(item => item.file === file && (!pathModel || item.model === pathModel))
+    library = (row?.id ? files.find(item => item.profile_id === row.id) : null)
+      ?? files.find(item => item.file === file && (!pathModel || item.model === pathModel))
       ?? files.find(item => item.file === file)
   }
-  return { library, file }
+  return { library, file: file ?? "" }
 }
 function lookupMatchesAdapter(library, sha256) {
   return Boolean(adapterLookup && library && sha256

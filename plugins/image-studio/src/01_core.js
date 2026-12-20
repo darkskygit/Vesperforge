@@ -3,7 +3,7 @@ const EMPTY_PROMPT_MESSAGE = "Enter a prompt or choose a slot with words"
 const MAX_SLOT_DEPTH = 4
 const MAX_IMAGES = 16
 const NONE = ""
-const COLLECTIONS = ["slots", "adapters", "blocks", "recipes", "workbench"]
+const COLLECTIONS = ["slots", "adapters", "blocks", "recipes", "subjects", "workbench"]
 const EMPTY_RECIPE = { id: null, name: "Untitled", slots: [], defaults: {}, params: {} }
 
 function fail(message) { throw new Error(message) }
@@ -73,9 +73,12 @@ function choose(path, candidates, kind) {
   fail(`${hits.length ? "Ambiguous" : "Unknown"} ${kind} '${path}'${options.length ? `: choose ${options.join(" or ")}` : ""}`)
 }
 function documents(data, collection) {
-  return Object.entries(data[collection]).map(([id, doc]) => {
+  return Object.entries(data[collection] ?? {}).map(([id, doc]) => {
     const label = doc.value.name ?? doc.value.label ?? id
-    return { id, key: id, label, path: label, doc, aliases: [doc.value.file] }
+    const path = collection === "subjects" ? subjectDisplay(doc.value) : label
+    const aliases = [doc.value.file, ...(doc.value.aliases ?? [])].filter(Boolean)
+    if (collection === "subjects" && doc.value.series) aliases.push(path)
+    return { id, key: id, label, path, doc, aliases }
   })
 }
 function recipeByName(data, name) {
@@ -126,9 +129,10 @@ function findCatalogLora(catalog, file, model) {
   return undefined
 }
 function profileFor(data, catalog, file, model) {
-  const entry = Object.values(data.adapters).find(doc => doc.value.file === file)?.value
-  const adapter = findCatalogLora(catalog, file, model)
-  return profileOf(file, entry, adapter)
+  const entry = resolveAdapterEntry(data, file, model)
+  const resolvedFile = entry ? (entry.file || entry.id) : file
+  const adapter = resolvedFile ? findCatalogLora(catalog, resolvedFile, model) : undefined
+  return profileOf(resolvedFile, entry, adapter)
 }
 // A file without a profile reads as one with its own name, scale 1 and the file's trigger words.
 function profileOf(file, entry, adapter) {
@@ -137,7 +141,8 @@ function profileOf(file, entry, adapter) {
   return {
     adapter,
     entry: {
-      file, label: file, default_scale: 1, default_sets: words.length ? ["default"] : [],
+      file, label: file, default_scale: 1, recommended_scale: null, aliases: [], subject_ids: [],
+      default_sets: words.length ? ["default"] : [],
       prompt_sets: words.length ? [{ id: "default", label: "File triggers", positive: words.join(", ") }] : [],
     },
   }
@@ -214,7 +219,10 @@ function normalizeBindings(bindings = []) {
     if (binding.use_sets != null && (!Array.isArray(binding.use_sets) || binding.use_sets.some(id => typeof id !== "string"))) {
       fail("Adapter word groups must be a list of names")
     }
-    return { file: fileName(binding.file), scale: binding.scale ?? null, use_sets: binding.use_sets ?? null }
+    const out = { file: fileName(binding.file), scale: binding.scale ?? null, use_sets: binding.use_sets ?? null }
+    if (binding.weights != null) out.weights = Boolean(binding.weights)
+    else if (binding.enabled != null) out.enabled = Boolean(binding.enabled)
+    return out
   })
 }
 function normalizedPayload(current, patch) {
@@ -289,6 +297,7 @@ function assetPath(data, path, target, recipe) {
   if (target === "recipe") return choose(path, documents(data, "recipes"), "recipe")
   if (target === "adapter") return choose(path, documents(data, "adapters"), "adapter")
   if (target === "block") return choose(path, documents(data, "blocks"), "part")
+  if (target === "subject") return choose(path, documents(data, "subjects"), "subject")
   if (target === "slot" && data.slots[path]) {
     const doc = data.slots[path]
     return { id: path, key: path, label: doc.value.label, path: doc.value.label, doc }
@@ -377,6 +386,7 @@ function checkGraph(data) {
       selection(entry.doc.value, entry.mount, selected, path, data)
     }
   }
+  checkSubjectGraph(data)
 }
 
 const MAX_BATCH_BYTES = 1024 * 1024
@@ -459,17 +469,30 @@ function* assets(collections = COLLECTIONS) {
   return result
 }
 
+function checkBatchedOps(ops, action = "Change", chunked = false) {
+  if (chunked && ops.length > 64) {
+    for (let i = 0; i < ops.length; i += 64) checkDocBatch(ops.slice(i, i + 64), action)
+    return
+  }
+  checkDocBatch(ops, action)
+}
 function* commit(mutation, change, caller, log = true) {
   const ops = mutation.operations()
   if (!ops.length) return { content: "No changes" }
-  checkDocBatch(ops, change.relink ? "Relink" : "Change")
+  checkBatchedOps(ops, change.relink ? "Relink" : "Change", Boolean(change.chunked))
   const now = Date.now()
   const batchId = `${now}-${nextSerial()}-${Math.floor(Math.random() * 0x100000000)}`
   const makeRecords = result => changeRecords(batchId, change.path, change.lines, caller, mutation.undoOps(result), now)
   // Prepare with the longest safe revision before writing. A recreated document
   // may have a tombstone revision that the read interface does not return.
   if (log) checkUndoSnapshot(mutation, change)
-  const result = yield documentRpc("batch", { ops })
+  let result
+  if (change.chunked && ops.length > 64) {
+    result = []
+    for (let i = 0; i < ops.length; i += 64) result.push(...(yield documentRpc("batch", { ops: ops.slice(i, i + 64) })))
+  } else {
+    result = yield documentRpc("batch", { ops })
+  }
   const lines = [...change.lines]
   if (log) {
     try {
@@ -528,9 +551,17 @@ function* undoChange(data, changeId, caller) {
     }
   })
   checkGraph(data)
-  checkDocBatch(ops, "Undo")
+  const ordered = ops.length > 64
+    ? [...ops.filter(op => op.collection === "subjects" && op.op === "put"),
+      ...ops.filter(op => !(op.collection === "subjects" && op.op === "put"))]
+    : ops
+  checkBatchedOps(ordered, "Undo", ordered.length > 64)
   try {
-    yield documentRpc("batch", { ops })
+    if (ordered.length > 64) {
+      for (let i = 0; i < ordered.length; i += 64) yield documentRpc("batch", { ops: ordered.slice(i, i + 64) })
+    } else {
+      yield documentRpc("batch", { ops: ordered })
+    }
   } catch (error) {
     if (error.message.includes("revision changed")) fail("Changed again since then. Inspect its page.")
     throw error

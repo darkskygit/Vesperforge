@@ -607,7 +607,7 @@ test("Relink acknowledges checksums, atomically rewrites references and rejects 
   eq(fixture.collections.adapters.mix.value.last_seen_sha256,"lora-retrained")
   fixture.catalog.loras[0].name = "renamed.safetensors"
   const relink = {target:"adapter",path:"mix",adapter:{relink_to:"renamed.safetensors"}}
-  assert(resolve().issues.some(note => note.message.includes("missing")))
+  assert(resolve().issues.some(note => note.message.includes("is not on disk.")))
   fixture.conflict = true
   bad("save",relink,/Another edit just saved/)
   eq(fixture.collections.slots.character.value.items[0].loras[0].file,"mix.safetensors")
@@ -912,8 +912,8 @@ test("Library lists only adapters in use or with a profile and searches all file
   wb("search_adapters", { target: "files", value: "catalog-031" })
   eq(fixture.state.adapter_search.files.items[0].route, route)
   ok("save", { target: "adapter", adapter: { file: "catalog-031.safetensors", default_scale: 0.6 } })
-  eq(fixture.state.library.adapters.find(row => row.file === "catalog-031.safetensors").route, route)
-  eq(fixture.state.library.adapters.find(row => row.label === "Soft light").route, "adapter:catalog-007.safetensors")
+  eq(fixture.state.library.adapters.find(row => row.file === "catalog-031.safetensors").route, "adapter:catalog-031-safetensors")
+  eq(fixture.state.library.adapters.find(row => row.label === "Soft light").route, "adapter:soft")
   reset()
   fixture.catalog.loras = fixture.catalog.loras.slice(0, 1)
   wb("refresh")
@@ -1935,10 +1935,10 @@ test("Narrow-screen detail stays pinned after save, supports route open, and exp
   eq(fixture.state.detail.route, "slot:character")
   eq(fixture.state.detail.label, "Cast")
   wb("open", { value: { target: "adapter", path: "mix.safetensors" } })
-  eq(fixture.state.detail.route, "adapter:mix.safetensors")
+  eq(fixture.state.detail.route, "adapter:mix")
   ok("save", { target: "adapter", path: "mix", adapter: { label: "Mix Renamed" } })
   eq(fixture.state.detail.target, "adapter")
-  eq(fixture.state.detail.route, "adapter:mix.safetensors")
+  eq(fixture.state.detail.route, "adapter:mix")
   eq(fixture.state.detail.label, "Mix Renamed")
   wb("delete_preview", { target: "adapter", path: "mix" })
   eq(fixture.state.delete_preview.target, "adapter")
@@ -2650,6 +2650,366 @@ test("R3: removing a slot from an embedded part prunes stale recipe defaults aut
   // Edit part to remove mood slot -> save must succeed and prune stale @scene-part/mood default from recipe
   ok("save", { target: "block", path: "scene-part", block: { slots: [], sequence: [{ kind: "inline", positive: "street" }] } })
   eq(fixture.collections.recipes["street-rec"].value.defaults, {})
+})
+
+test("subjects CRUD, same-name series disambiguation, aliases, lookup and delete undo", () => {
+  reset()
+  ok("save", { target: "subject", subject: { name: "Jia", series: "Starport Chronicle", aliases: ["甲", "Jia v2"] } })
+  ok("save", { target: "subject", subject: { name: "Jia", series: "Harbor Nights", aliases: ["Harbor Jia"] } })
+  const subjList = ok("read", { section: "subjects" })
+  assert(subjList.content.includes("Jia · Starport Chronicle (jia)"))
+  assert(subjList.content.includes("Jia · Harbor Nights (jia-2)"))
+  bad("read", { section: "subjects", path: "Jia" }, /Ambiguous subject 'Jia'/)
+  const one = ok("read", { section: "subjects", path: "Jia · Starport Chronicle" })
+  assert(one.content.includes("aliases: 甲, Jia v2"))
+  ok("save", { target: "block", block: { id: "jia-look", name: "Jia Appearance", positive: "short dark hair", subject_ids: ["jia"] } })
+  ok("save", { target: "slot", slot: { id: "jia-outfits", label: "Outfits · Jia", shared: true, subject_ids: ["jia"], items: [{ id: "coat", label: "Cruise coat", positive: "navy cruise coat" }] } })
+  ok("save", { target: "adapter", path: "jia-anima", adapter: { file: "characters/jia_v2.safetensors", label: "Jia (Anima v2)", subject_ids: ["jia"], aliases: ["jia_lora"] } })
+  ok("save", { target: "recipe", recipe: { id: "jia-moss", name: "Jia · MOSS", model: "image-a", subject_ids: ["jia"], sequence: [{ kind: "block", block_id: "jia-look" }, { kind: "slot", slot_id: "jia-outfits" }] } })
+  bad("save", { target: "block", block: { name: "Bad Part", positive: "x", subject_ids: ["nonexistent"] } }, /Subject 'nonexistent' does not exist/)
+  const byAlias = ok("read", { section: "lookup", query: "甲" })
+  assert(byAlias.content.includes("Jia · Starport Chronicle (jia)"))
+  assert(byAlias.content.includes("Recipes: Jia · MOSS"))
+  assert(byAlias.content.includes("Parts: Jia Appearance"))
+  assert(byAlias.content.includes("Shared slots: Outfits · Jia"))
+  assert(byAlias.content.includes("Adapters: Jia (Anima v2) (Not on disk)"))
+  const bySharedName = ok("read", { section: "lookup", path: "Jia" })
+  assert(bySharedName.content.includes("Jia · Starport Chronicle (jia)"))
+  assert(bySharedName.content.includes("Jia · Harbor Nights (jia-2)"))
+  const preview = ok("read", { section: "delete_preview", target: "subject", path: "jia" })
+  assert(preview.content.includes("~ Unlinked recipe Jia · MOSS"))
+  assert(preview.content.includes("~ Unlinked part Jia Appearance"))
+  assert(preview.content.includes("~ Unlinked slot Outfits · Jia"))
+  assert(preview.content.includes("~ Unlinked adapter Jia (Anima v2)"))
+  ok("delete", { target: "subject", path: "jia" })
+  eq(fixture.collections.subjects.jia.value, null)
+  eq(fixture.collections.recipes["jia-moss"].value.subject_ids, [])
+  eq(fixture.collections.blocks["jia-look"].value.subject_ids, [])
+  eq(fixture.collections.slots["jia-outfits"].value.subject_ids, [])
+  eq(fixture.collections.adapters["jia-anima"].value.subject_ids, [])
+  const delChangeId = fixture.records.filter(r => r.payload.type === "change").at(-1).id
+  ok("save", { target: "undo", change_id: delChangeId })
+  eq(fixture.collections.subjects.jia.value.name, "Jia")
+  eq(fixture.collections.recipes["jia-moss"].value.subject_ids, ["jia"])
+  eq(fixture.collections.blocks["jia-look"].value.subject_ids, ["jia"])
+  eq(fixture.collections.slots["jia-outfits"].value.subject_ids, ["jia"])
+  eq(fixture.collections.adapters["jia-anima"].value.subject_ids, ["jia"])
+})
+
+test("offline adapters, recommended_scale, aliases, weights/use_sets decoupling and summary states", () => {
+  reset()
+  fixture.catalogError = true
+  ok("save", { target: "adapter", path: "jia-off", adapter: {
+    file: "characters/jia_v2.safetensors", label: "Jia (Anima v2)", model: "image-a",
+    default_scale: 0.8, recommended_scale: 0.7, aliases: ["JiaAnima", "jia-v2"],
+    prompt_sets: [{ id: "uniform", label: "Uniform", positive: "sailor uniform, pleated skirt" }],
+    default_sets: ["uniform"],
+  } })
+  ok("save", { target: "adapter", path: "jia-alt", adapter: {
+    file: "characters/jia_v2.safetensors", label: "Jia Alt", model: "image-b",
+    default_scale: 0.9, recommended_scale: 0.65, aliases: ["shared-alias"],
+  } })
+  fixture.catalogError = false
+  eq(fixture.collections.adapters["jia-off"].value.default_scale, 0.8)
+  eq(fixture.collections.adapters["jia-off"].value.recommended_scale, 0.7)
+  ok("save", { target: "adapter", path: "JiaAnima", adapter: { recommended_scale: 0.6 } })
+  eq(fixture.collections.adapters["jia-off"].value.default_scale, 0.8)
+  eq(fixture.collections.adapters["jia-off"].value.recommended_scale, 0.6)
+  ok("save", { target: "adapter", path: "jia-off", adapter: { aliases: ["JiaAnima", "shared-alias"] } })
+  bad("plan", { prompt: "portrait", adapters: [{ file: "shared-alias", weights: false, use_sets: ["uniform"] }] }, /Ambiguous adapter 'shared-alias'/)
+  const borrowed = ok("plan", {
+    prompt: "portrait",
+    adapters: [{ file: "JiaAnima", weights: false, use_sets: ["uniform"] }],
+  })
+  assert(borrowed.content.startsWith("Ready"), borrowed.content)
+  assert(borrowed.content.includes("sailor uniform, pleated skirt"))
+  assert(!borrowed.content.includes("characters/jia_v2.safetensors"))
+  ok("save", { target: "recipe", recipe: {
+    id: "r-mix", name: "Mix Recipe", model: "image-a",
+    prefix: { positive: "studio portrait", loras: [
+      { file: "mix.safetensors", scale: 0.8 },
+      { file: "characters/jia_v2.safetensors", weights: false, use_sets: ["uniform"] },
+      { file: "missing-style.safetensors", scale: 0.6 },
+    ] },
+  } })
+  wb("switch", { value: "r-mix" })
+  eq(fixture.state.workbench.ready, false)
+  eq(fixture.state.workbench.adapters_summary, "1 on · 1 words only · 1 missing")
+  const missIssue = fixture.state.workbench.issues.find(i => i.message === "missing-style.safetensors is not on disk.")
+  assert(missIssue && missIssue.severity === "error")
+  eq(missIssue.action, { op: "set_adapter", file: "missing-style.safetensors", value: { weights: false }, label: "Turn off weights" })
+  const offRow = fixture.state.workbench.adapter_rows.find(r => r.file === "characters/jia_v2.safetensors" && r.row_kind === "controls")
+  eq(offRow.weights, false)
+  eq(offRow.subtitle, "Not on disk")
+  eq(offRow.on_disk, false)
+  eq(offRow.missing, false)
+  eq(offRow.recommended_scale, 0.6)
+  wb("set_adapter", { file: missIssue.action.file, value: missIssue.action.value })
+  eq(fixture.state.workbench.ready, true)
+  eq(fixture.state.workbench.adapters_summary, "1 on · 1 words only")
+})
+
+test("subject and adapter projections: pickers, library subjects, detail links, adapter_search.more and gallery query", () => {
+  reset()
+  ok("save", { target: "subject", subject: { id: "jia", name: "Jia", series: "Starport Chronicle", aliases: ["甲", "Jia v2", "Extra"] } })
+  ok("save", { target: "block", block: { id: "rain-stop", name: "Rain Stop", overlayable: true, positive: "rainy bus stop", subject_ids: ["jia"] } })
+  ok("save", { target: "block", block: { id: "win-layout", name: "Two at Window", overlayable: true, positive: "window", subject_ids: ["jia"], layout: { regions: [] } } })
+  ok("save", { target: "adapter", path: "jia-off", adapter: { file: "characters/jia_v2.safetensors", label: "Jia (Anima v2)", recommended_scale: 0.7, aliases: ["甲"], subject_ids: ["jia"] } })
+  ok("save", { target: "recipe", recipe: { id: "jia-moss", name: "Jia · MOSS", model: "image-a", subject_ids: ["jia"], prefix: { positive: "portrait" } } })
+  ok("save", { target: "recipe", recipe: { id: "plain-rec", name: "Plain", model: "image-a", prefix: { positive: "landscape" } } })
+  eq(fixture.state.pickers.subjects, [{ value: "jia", label: "Jia · Starport Chronicle", badge: "甲, Jia v2" }])
+  eq(fixture.state.pickers.recipes.find(r => r.value === "jia-moss").badge, "Starport Chronicle · 甲, Jia v2")
+  eq(fixture.state.pickers.recipes.find(r => r.value === "plain-rec").badge, undefined)
+  eq(fixture.state.pickers.parts.find(p => p.value === "rain-stop").badge, "Jia")
+  eq(fixture.state.pickers.parts.find(p => p.value === "win-layout").badge, "regions")
+  eq(fixture.state.library.subjects, [{ key: "jia", route: "subject:jia", label: "Jia · Starport Chronicle", count: "4 assets" }])
+  wb("open", { value: { route: "subject:jia" } })
+  eq(fixture.state.detail.target, "subject")
+  eq(fixture.state.detail.profile_label, "Jia")
+  eq(fixture.state.detail.fields, { name: "Jia", series: "Starport Chronicle", aliases: ["甲", "Jia v2", "Extra"] })
+  eq(fixture.state.detail.links.recipes.map(x => x.label), ["Jia · MOSS"])
+  eq(fixture.state.detail.links.parts.map(x => x.label), ["Rain Stop", "Two at Window"])
+  eq(fixture.state.detail.links.adapters, [{ label: "Jia (Anima v2)", route: "adapter:jia-off", note: "Not on disk" }])
+  wb("open", { value: { target: "adapter", path: "jia-off" } })
+  eq(fixture.state.detail.fields, { file: "characters/jia_v2.safetensors", on_disk: false, aliases: ["甲"], default_scale: 1, recommended_scale: 0.7 })
+  eq(fixture.state.detail.subjects, ["jia"])
+  for (let i = 0; i < 55; i++) {
+    fixture.catalog.loras.push({ model: "image-a", name: `extra-${String(i).padStart(2, "0")}.safetensors`, sha256: `s-${i}` })
+  }
+  wb("search_adapters", { target: "create", value: "" })
+  eq(fixture.state.adapter_search.create.more, true)
+  eq(fixture.state.adapter_search.create.items.length, 50)
+  assert("on_disk" in fixture.state.adapter_search.create.items[0])
+  assert("model" in fixture.state.adapter_search.create.items[0])
+  wb("search_adapters", { target: "create", value: "甲" })
+  eq(fixture.state.adapter_search.create.more, false)
+  eq(fixture.state.adapter_search.create.items[0].file, "characters/jia_v2.safetensors")
+  eq(fixture.state.adapter_search.create.items[0].on_disk, false)
+  wb("switch", { value: "jia-moss" })
+  wb("add_part", { value: "rain-stop" })
+  const gen = ok("generate", { from_workbench: true })
+  receiptFrom(gen.backend_task.items[0], 3101)
+  wb("gallery_filter", { field: "query", value: "Rain Stop" })
+  eq(fixture.state.gallery.images.length, 1)
+  wb("gallery_filter", { field: "query", value: "甲" })
+  eq(fixture.state.gallery.images.length, 1)
+  wb("gallery_filter", { field: "query", value: "Starport Chronicle" })
+  eq(fixture.state.gallery.images.length, 1)
+  wb("gallery_filter", { field: "query", value: "nonexistent-subject-xyz" })
+  eq(fixture.state.gallery.images.length, 0)
+})
+
+test("Full scale 219 recipes, 1118 offline adapters, 35 parts, 1023 slot items and 153 subjects stay under 60 KB", () => {
+  reset()
+  fixture.catalog.loras = []
+  for (let sub = 0; sub < 153; sub++) {
+    put("subjects", `subj-${String(sub).padStart(3, "0")}`, {
+      schema: 1, id: `subj-${String(sub).padStart(3, "0")}`, name: `Hero ${sub}`,
+      series: `Series ${sub % 12}`, aliases: [`H${sub}`, `Alias${sub}`],
+    })
+  }
+  for (let b = 0; b < 35; b++) {
+    put("blocks", `part-${String(b).padStart(2, "0")}`, {
+      schema: 1, id: `part-${String(b).padStart(2, "0")}`, name: `Scene Part ${b}`,
+      overlayable: b < 25, positive: `cinematic scene ${b}`, negative: "",
+      adapters: [], slots: [], defaults: {}, sequence: null, subject_ids: [`subj-${String(b % 153).padStart(3, "0")}`],
+      model_families: [], layout: b === 0 ? { regions: [] } : null,
+    })
+  }
+  for (let s = 0; s < 35; s++) {
+    const cnt = s < 8 ? 30 : 29
+    const items = Array.from({ length: cnt }, (_, j) => ({
+      id: `item-${s}-${j}`, label: `Option ${s}-${j}`,
+      positive: `prompt clause ${s} ${j}`, negative: "", loras: [], slots: [],
+    }))
+    put("slots", `slot-${String(s).padStart(2, "0")}`, {
+      schema: 1, id: `slot-${String(s).padStart(2, "0")}`, label: `Slot ${s}`, shared: true,
+      selection: "single", allow_none: true, none_label: "None", default: [], items,
+      subject_ids: [`subj-${String(s % 153).padStart(3, "0")}`],
+    })
+  }
+  for (let r = 0; r < 219; r++) {
+    put("recipes", `recipe-${String(r).padStart(3, "0")}`, {
+      schema: 1, id: `recipe-${String(r).padStart(3, "0")}`, name: `Character Preset ${r}`,
+      model: "image-a", subject_ids: [`subj-${String(r % 153).padStart(3, "0")}`],
+      prefix: { positive: `portrait preset ${r}`, loras: [] },
+      slots: [{ slot_id: `slot-${String(r % 35).padStart(2, "0")}` }],
+      defaults: {}, suffix_positive: "", params: {},
+    })
+  }
+  for (let a = 0; a < 1118; a++) {
+    put("adapters", `prof-${String(a).padStart(4, "0")}`, {
+      schema: 1, id: `prof-${String(a).padStart(4, "0")}`,
+      file: `offline-${String(a).padStart(4, "0")}.safetensors`,
+      label: `Offline Adapter ${a}`, model: "image-a", default_scale: 0.8, recommended_scale: 0.7,
+      aliases: [`oa-${a}`], subject_ids: [`subj-${String(a % 153).padStart(3, "0")}`],
+      default_sets: ["main"], prompt_sets: [{ id: "main", label: "Main", positive: `trigger ${a}`, negative: "" }],
+    })
+  }
+  wb("refresh")
+  wb("open", { value: { route: "subject:subj-000" } })
+  wb("search_adapters", { target: "create", value: "offline-00" })
+  wb("search_adapters", { target: "files", value: "offline-01" })
+  const sizes = {}
+  for (const [entity, payload] of Object.entries(fixture.state)) {
+    const bytes = utf8Size(JSON.stringify(payload))
+    sizes[entity] = bytes
+    assert(bytes <= 60_000, `state.${entity} is ${bytes} bytes (limit 60000)`)
+  }
+  eq(fixture.state.library.subjects.length, 153)
+  eq(fixture.state.pickers.subjects.length, 153)
+  eq(fixture.state.adapter_search.create.more, true)
+  print(`# full-scale 153-subjects state bytes: ${JSON.stringify(sizes)}`)
+})
+
+test("R2: gallery query and studio.read images handle shared aliases and multi-model adapters without throwing", () => {
+  reset()
+  fixture.catalog.models.push({ id: "image-c", kind: "image", display_name: "Image C", image_capabilities: { supports_loras: true } })
+  fixture.catalog.loras = [
+    { model: "image-a", name: "shared.safetensors", sha256: "sha-a" },
+    { model: "image-c", name: "shared.safetensors", sha256: "sha-c" },
+  ]
+  ok("save", { target: "subject", subject: { id: "s-alpha", name: "Alpha", series: "World A", aliases: ["AA"] } })
+  ok("save", { target: "subject", subject: { id: "s-beta", name: "Beta", series: "World B", aliases: ["BB"] } })
+  ok("save", { target: "adapter", path: "prof-a", adapter: {
+    file: "shared.safetensors", label: "Twin", model: "image-a", aliases: ["twin-alias"], subject_ids: ["s-alpha"],
+  } })
+  ok("save", { target: "adapter", path: "prof-c", adapter: {
+    file: "shared.safetensors", label: "Twin", model: "image-c", aliases: ["twin-alias"], subject_ids: ["s-beta"],
+  } })
+  const genA = ok("generate", { prompt: "scene a", params: { model: "image-a" }, adapters: [{ file: "shared.safetensors", scale: 0.7 }] })
+  receiptFrom(genA.backend_task.items[0], 4101)
+  fixture.media[0].session_uid = "session-1"
+  const genC = ok("generate", { prompt: "scene c", params: { model: "image-c" }, adapters: [{ file: "shared.safetensors", scale: 0.7 }] })
+  receiptFrom(genC.backend_task.items[0], 4102, { effective: { model: "image-c", steps: 24, cfg: 4, sampler: "euler" } })
+  fixture.media[0].session_uid = "session-1"
+  wb("gallery_filter", { field: "query", value: "World A" })
+  eq(fixture.state.gallery.images.map(img => img.meta.ordinal), [4101])
+  wb("gallery_filter", { field: "query", value: "World B" })
+  eq(fixture.state.gallery.images.map(img => img.meta.ordinal), [4102])
+  const readA = ok("read", { section: "images", query: "World A" }, "agent", "session-1")
+  assert(readA.content.includes("#4101") && !readA.content.includes("#4102"), readA.content)
+  const readB = ok("read", { section: "images", query: "World B" }, "agent", "session-1")
+  assert(readB.content.includes("#4102") && !readB.content.includes("#4101"), readB.content)
+})
+
+test("R2: Turn off weights keeps default trigger words offline while legacy enabled false drops words", () => {
+  reset()
+  fixture.catalog.loras = []
+  ok("save", { target: "adapter", path: "off-trig", adapter: {
+    file: "offline-hero.safetensors", label: "Offline Hero", default_scale: 0.8,
+    prompt_sets: [{ id: "def", label: "Default", positive: "hero emblem, silver cape" }],
+    default_sets: ["def"],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "r-off", name: "Hero Recipe", model: "image-a",
+    prefix: { positive: "portrait", loras: [{ file: "offline-hero.safetensors" }] },
+  } })
+  wb("switch", { value: "r-off" })
+  eq(fixture.state.workbench.ready, false)
+  eq(fixture.state.workbench.adapters_summary, "1 missing")
+  const issue = fixture.state.workbench.issues.find(i => i.message === "offline-hero.safetensors is not on disk.")
+  eq(issue.action, { op: "set_adapter", file: "offline-hero.safetensors", value: { weights: false }, label: "Turn off weights" })
+  wb("set_adapter", { file: issue.action.file, value: issue.action.value })
+  eq(fixture.state.workbench.ready, true)
+  eq(fixture.state.workbench.adapters_summary, "1 words only")
+  assert(fixture.state.workbench.positive.includes("hero emblem, silver cape"))
+  const row = fixture.state.workbench.adapter_rows.find(r => r.file === "offline-hero.safetensors" && r.row_kind === "controls")
+  eq(row.missing, false)
+  eq(row.on_disk, false)
+  eq(row.subtitle, "Not on disk")
+  eq(row.weights, false)
+  wb("set_adapter", { file: "offline-hero.safetensors", value: { enabled: false } })
+  assert(!fixture.state.workbench.positive.includes("hero emblem, silver cape"))
+  eq(fixture.state.workbench.adapters_summary, "")
+})
+
+test("R2: same-file multi-model profiles isolate routes, disk siblings, search dedupe and relink_to", () => {
+  reset()
+  fixture.catalog.models[1].image_capabilities.supports_loras = true
+  fixture.catalog.loras = [
+    { model: "image-a", name: "dual.safetensors", sha256: "sha-da", trigger_words: ["trig-a"] },
+    { model: "image-b", name: "dual.safetensors", sha256: "sha-db", trigger_words: ["trig-b"] },
+  ]
+  ok("save", { target: "adapter", path: "dual-a", adapter: {
+    file: "dual.safetensors", label: "Dual A", model: "image-a", default_scale: 0.7,
+    prompt_sets: [{ id: "pa", label: "PA", positive: "word-a" }], default_sets: ["pa"],
+  } })
+  // Unprofiled disk sibling image-b must not be swallowed when image-a is profiled.
+  wb("search_adapters", { target: "files", value: "dual" })
+  const fileItems = fixture.state.adapter_search.files.items
+  eq(fileItems.length, 2)
+  assert(fileItems.some(i => i.route === "adapter:dual-a" && i.model === "image-a"))
+  assert(fileItems.some(i => i.route === "adapter:image-b:dual.safetensors" && i.model === "image-b"))
+  // Duplicate (file, model) must be rejected.
+  bad("save", { target: "adapter", path: "dual-a-dup", adapter: { file: "dual.safetensors", label: "Dup", model: "image-a" } }, /already has a profile/)
+  // Saving second model profile creates a distinct profile without overwriting dual-a.
+  ok("save", { target: "adapter", path: "dual-b", adapter: {
+    file: "dual.safetensors", label: "Dual B", model: "image-b", default_scale: 0.9,
+    prompt_sets: [{ id: "pb", label: "PB", positive: "word-b" }], default_sets: ["pb"],
+  } })
+  eq(fixture.collections.adapters["dual-a"].value.label, "Dual A")
+  eq(fixture.collections.adapters["dual-b"].value.label, "Dual B")
+  wb("open", { value: { route: "adapter:dual-a" } })
+  eq(fixture.state.detail.label, "Dual A")
+  eq(fixture.state.detail.sets.length, 1)
+  wb("open", { value: { route: "adapter:dual-b" } })
+  eq(fixture.state.detail.label, "Dual B")
+  eq(fixture.state.detail.sets[0].id, "pb")
+  // Create search prefers active model and exposes results alongside items; pickers.models present.
+  ok("save", { target: "recipe", recipe: { id: "ra", name: "Rec A", model: "image-a", prefix: { positive: "a", loras: [{ file: "dual.safetensors" }] } } })
+  ok("save", { target: "recipe", recipe: { id: "rb", name: "Rec B", model: "image-b", prefix: { positive: "b", loras: [{ file: "dual.safetensors" }] } } })
+  wb("switch", { value: "rb" })
+  wb("search_adapters", { target: "create", value: "dual" })
+  eq(fixture.state.adapter_search.create.items[0].label, "Dual B")
+  eq(fixture.state.adapter_search.create.results, fixture.state.adapter_search.create.items)
+  assert(fixture.state.pickers.models.some(m => m.value === "image-a"))
+  // Relink image-a profile only rewrites image-a recipe and image-a block, leaving image-b recipe and block untouched.
+  ok("save", { target: "block", block: { id: "blk-a", name: "Part A", positive: "pa", model_families: ["image-a"], adapters: [{ file: "dual.safetensors" }] } })
+  ok("save", { target: "block", block: { id: "blk-b", name: "Part B", positive: "pb", model_families: ["image-b"], adapters: [{ file: "dual.safetensors" }] } })
+  fixture.catalog.loras = [
+    { model: "image-a", name: "dual-v2.safetensors", sha256: "sha-da" },
+    { model: "image-b", name: "dual.safetensors", sha256: "sha-db" },
+  ]
+  ok("save", { target: "adapter", path: "dual-a", adapter: { relink_to: "dual-v2.safetensors" } })
+  eq(fixture.collections.recipes.ra.value.prefix.loras[0].file, "dual-v2.safetensors")
+  eq(fixture.collections.recipes.rb.value.prefix.loras[0].file, "dual.safetensors")
+  eq(fixture.collections.blocks["blk-a"].value.adapters[0].file, "dual-v2.safetensors")
+  eq(fixture.collections.blocks["blk-b"].value.adapters[0].file, "dual.safetensors")
+})
+
+test("R2: deleteSubject with 70 linked assets chunks commit and undo, Rename supports subject and block, saveSubject disambiguates", () => {
+  reset()
+  ok("save", { target: "subject", subject: { id: "mega", name: "Mega", series: "Saga", aliases: ["M"] } })
+  for (let i = 0; i < 70; i++) {
+    put("recipes", `rec-${i}`, {
+      schema: 1, id: `rec-${i}`, name: `Rec ${i}`, model: "image-a",
+      subject_ids: ["mega"], prefix: { positive: `p ${i}`, loras: [] }, slots: [], defaults: {}, params: {},
+    })
+  }
+  const preview = ok("read", { section: "delete_preview", target: "subject", path: "mega" })
+  assert(preview.content.includes("Undo available"), preview.content)
+  ok("delete", { target: "subject", path: "mega" })
+  eq(fixture.collections.subjects.mega?.value ?? null, null)
+  eq(fixture.collections.recipes["rec-0"].value.subject_ids, [])
+  eq(fixture.collections.recipes["rec-69"].value.subject_ids, [])
+  const delChangeId = fixture.records.at(-1).id
+  ok("save", { target: "undo", change_id: delChangeId })
+  eq(fixture.collections.subjects.mega.value.name, "Mega")
+  eq(fixture.collections.recipes["rec-0"].value.subject_ids, ["mega"])
+  eq(fixture.collections.recipes["rec-69"].value.subject_ids, ["mega"])
+  // Library Rename works for subject and block.
+  ok("save", { target: "block", block: { id: "blk-1", name: "Old Part", positive: "sky" } })
+  wb("edit_detail", { target: "subject", id: "mega", field: "label", value: "Mega Prime" })
+  eq(fixture.collections.subjects.mega.value.name, "Mega Prime")
+  wb("edit_detail", { target: "block", id: "blk-1", field: "label", value: "New Part" })
+  eq(fixture.collections.blocks["blk-1"].value.name, "New Part")
+  // saveSubject unique short name updates existing; duplicate (name, series) rejected; ambiguous short name rejected.
+  ok("save", { target: "subject", subject: { name: "Mega Prime", aliases: ["MP"] } })
+  eq(fixture.collections.subjects.mega.value.aliases, ["MP"])
+  bad("save", { target: "subject", path: "mega-dup", subject: { name: "Mega Prime", series: "Saga" } }, /already exists/)
+  ok("save", { target: "subject", subject: { name: "Mega Prime", series: "Other Saga" } })
+  bad("save", { target: "subject", subject: { name: "Mega Prime", aliases: ["X"] } }, /Ambiguous subject/)
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

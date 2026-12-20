@@ -25,6 +25,7 @@ function saveBlock(mutation, args, options = {}) {
   }, input, ["name", "overlayable", "positive", "negative", "subject_ids", "model_families", "layout"])
   block.name = text(block.name, "Part name")
   block.overlayable = Boolean(block.overlayable)
+  if (owns(input, "subject_ids")) block.subject_ids = normalizeSubjectIds(input.subject_ids)
   for (const key of ["positive", "negative"]) {
     if (block[key] != null && typeof block[key] !== "string") fail(`${key} must be text`)
   }
@@ -264,7 +265,7 @@ function everywhereProjection(data, recipe, catalog) {
   return rows
 }
 
-function detailFieldsProjection(target, asset) {
+function detailFieldsProjection(target, asset, extra = null) {
   if (target === "recipe") return { model: asset.model ?? null }
   if (target === "block") {
     return {
@@ -280,6 +281,16 @@ function detailFieldsProjection(target, asset) {
       works_with: asset.auto_attach?.model_families ?? asset.model_families ?? [],
       also_offers: asset.include_slots ?? [],
     }
+  }
+  if (target === "adapter") {
+    return {
+      file: asset.file ?? "", on_disk: Boolean(extra?.on_disk),
+      aliases: asset.aliases ?? [], default_scale: asset.default_scale ?? 1,
+      recommended_scale: asset.recommended_scale ?? null,
+    }
+  }
+  if (target === "subject") {
+    return { name: asset.name ?? "", series: asset.series ?? "", aliases: asset.aliases ?? [] }
   }
   return {}
 }
@@ -323,13 +334,15 @@ function pickersProjection(data, catalog) {
   }
   const partEntry = row => {
     const entry = { value: row.id, label: row.label }
-    if (row.doc.value.layout) entry.badge = "regions"
+    const badge = partSubjectBadge(data, row.doc.value)
+    if (badge) entry.badge = badge
     return entry
   }
   return {
     recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => {
       const entry = { value: row.id, label: row.label }
-      if (row.doc.value.model) entry.badge = row.doc.value.model
+      const badge = recipeSubjectBadge(data, row.doc.value)
+      if (badge) entry.badge = badge
       return entry
     })],
     parts: blockDocs.filter(row => row.doc.value.overlayable === true).map(partEntry),
@@ -339,6 +352,10 @@ function pickersProjection(data, catalog) {
       if (row.doc.value.auto_attach) entry.badge = "every recipe"
       return entry
     }),
+    subjects: documents(data, "subjects").map(row => ({
+      value: row.id, label: row.path, badge: (row.doc.value.aliases ?? []).slice(0, 2).join(", "),
+    })),
+    models: models(catalog).map(model => ({ value: model.id, label: modelLabel(model) })),
     gallery_recipes: [{ value: "", label: "All recipes" }, ...recipeDocs.map(row => ({ value: row.id, label: row.label }))],
     gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
     gallery_adapters: [{ value: "", label: "All adapters" }, ...galleryAdapters.values()],
@@ -364,6 +381,9 @@ function libraryProjection(data, catalog) {
       .map(({ key, file, route, label, uses, missing, relink }) => ({
         key, file, route, label, uses, missing, relink,
       })),
+    subjects: documents(data, "subjects").map(({ id, path }) => ({
+      key: id, route: `subject:${id}`, label: path, count: countLabel(subjectAssetCount(data, id), "asset"),
+    })),
     adapter_total: files.length,
     catalog_incomplete: catalog.loras_complete === false,
   }
@@ -386,7 +406,9 @@ function diffLines(mutation, change) {
     ["loras", "Adapters", adapters], ["adapters", "Adapters", adapters], ["slots", "Slots", slots],
     ["suffix_positive", "Suffix words"], ["overlayable", "Show in Create"],
     ["model", "Model"], ["selection", "Selection"], ["allow_none", "Allow none"], ["none_label", "None label"],
-    ["file", "File"], ["default_scale", "Default scale"], ["last_seen_sha256", "Checksum"],
+    ["file", "File"], ["default_scale", "Default scale"], ["recommended_scale", "Recommended scale"], ["last_seen_sha256", "Checksum"],
+    ["series", "Series"], ["aliases", "Aliases", list => (list ?? []).join(", ")],
+    ["subject_ids", "Subjects", list => (list ?? []).map(id => data.subjects?.[id]?.value?.name ?? id).join(", ")],
   ]
   const emit = (caption, before, after) => {
     if (same(before, after)) return

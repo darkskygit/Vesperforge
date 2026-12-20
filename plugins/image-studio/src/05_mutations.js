@@ -94,8 +94,9 @@ function writeSlot(mutation, id, input, current, owner = null) {
   const slot = assignFields(current ? { ...current } : {
     schema: 1, id, label: id, shared: owner == null, owner, selection: "single",
     allow_none: true, none_label: "None", model_families: [], default: [], items: [],
-    include_slots: [], auto_attach: null,
-  }, input, ["label", "shared", "selection", "allow_none", "none_label", "model_families", "default", "include_slots", "auto_attach"])
+    include_slots: [], auto_attach: null, subject_ids: [],
+  }, input, ["label", "shared", "selection", "allow_none", "none_label", "model_families", "default", "include_slots", "auto_attach", "subject_ids"])
+  if (owns(input, "subject_ids")) slot.subject_ids = normalizeSubjectIds(input.subject_ids)
   slot.label = text(slot.label, "Slot name")
   if (slot.shared) slot.owner = null
   if (owns(input, "items")) {
@@ -187,6 +188,7 @@ function saveRecipe(mutation, args, options = {}) {
     suffix_positive: "", params: {}, suppress_slots: [], subject_ids: [],
   }, input, ["name", "model", "suffix_positive", "subject_ids"])
   recipe.name = text(recipe.name, "Recipe name")
+  if (owns(input, "subject_ids")) recipe.subject_ids = normalizeSubjectIds(input.subject_ids)
   if (owns(input, "suppress_slots")) {
     if (!Array.isArray(input.suppress_slots)) fail("suppress_slots must be a list")
     recipe.suppress_slots = [...new Set(input.suppress_slots.map(idOf))]
@@ -283,17 +285,20 @@ function splitAdapterPath(catalog, rawPath) {
 }
 function saveAdapter(mutation, catalog, args) {
   const input = args.adapter ?? {}
-  const { path: basePath, model: pathModel } = splitAdapterPath(catalog, args.path)
-  const row = findOrCreate(mutation.data, basePath, "adapters", input.file)
+  const { path: basePath, model: pathModel } = splitAdapterPath(catalog, args.path ?? input.id)
+  const targetModel = owns(input, "model") ? (input.model?.trim() || null) : pathModel
+  const row = findOrCreateAdapter(mutation.data, basePath, input, targetModel)
   const current = row.doc?.value
-  const file = fileName(input.file ?? current?.file)
-  if (current && file !== current.file) fail("Use Relink to change the adapter file")
-  if (Object.values(mutation.data.adapters).some(doc => doc.value.id !== row.id && doc.value.file === file)) fail("This file already has an adapter profile")
-  const disk = findCatalogLora(catalog, file, pathModel) ?? catalog.loras.find(item => (item.name ?? item.file) === file)
-  const initial = profileFor(mutation.data, catalog, file, pathModel).entry
+  const rawFile = input.file ?? current?.file ?? ""
+  const file = rawFile ? fileName(rawFile) : ""
+  if (current && current.file && file !== current.file) fail("Use Relink to change the adapter file")
+  const effectiveModel = owns(input, "model") ? targetModel : (current?.model ?? targetModel ?? null)
+  const disk = file ? (findCatalogLora(catalog, file, effectiveModel) ?? (!effectiveModel ? catalog.loras.find(item => (item.name ?? item.file) === file) : null)) : null
+  const initial = file ? profileOf(file, null, disk).entry : profileOf("", null, null).entry
   const adapter = assignFields(current ? { ...current } : {
-    ...initial, schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
+    ...initial, file, label: input.label ?? (file || row.id), model: effectiveModel, schema: 1, id: row.id, last_seen_sha256: disk?.sha256 ?? null,
   }, input, ["label", "default_scale"])
+  applyAdapterMeta(adapter, input)
   if (owns(input, "prompt_sets")) {
     if (!Array.isArray(input.prompt_sets)) fail("Word groups must be lists")
     if (current) {
@@ -331,14 +336,10 @@ function saveAdapter(mutation, catalog, args) {
       (candidate.name ?? candidate.file) === to && candidate.sha256 === adapter.last_seen_sha256)) {
       fail("Choose a replacement with the same checksum")
     }
-    if (Object.values(mutation.data.adapters).some(doc => doc.value.file === to)) fail("The replacement already has an adapter profile")
-    let places = 0
-    for (const collection of ["slots", "recipes", "blocks", "workbench"]) for (const [key, doc] of Object.entries(mutation.data[collection])) {
-      const value = clone(doc.value)
-      const refs = bindingReferences(value, collection, file, to)
-      if (refs) mutation.set(collection, key, value)
-      places += refs
+    if (Object.values(mutation.data.adapters).some(doc => doc.value.id !== row.id && doc.value.file === to && (doc.value.model ?? null) === (adapter.model ?? null))) {
+      fail("The replacement already has an adapter profile")
     }
+    const places = relinkAdapterBindings(mutation, adapter, file, to)
     adapter.file = to
     mutation.set("adapters", row.id, adapter)
     return { path: adapter.label, lines: [`- ${file}`, `+ ${to} (${places} places)`], relink: true }
@@ -485,19 +486,14 @@ function deleteAsset(mutation, args) {
   if (args.target === "unmount_slot") unmountSlot(mutation, args, lines)
   else if (args.target === "adapter_set") deleteAdapterSet(mutation, args, lines)
   else {
-    if (!["recipe", "slot", "item", "adapter", "block"].includes(args.target)) fail("Choose a recipe, part, slot, item, adapter, word group or mount")
+    if (!["recipe", "slot", "item", "adapter", "block", "subject"].includes(args.target)) fail("Choose a recipe, part, slot, item, adapter, subject, word group or mount")
     const target = assetPath(data, args.path, args.target, activeRecipe(data))
     lines.push(`- ${target.path}`)
     switch (args.target) {
-      case "block":
-        deleteBlock(mutation, target, lines)
-        break
-      case "adapter":
-        deleteAdapter(mutation, target, lines)
-        break
-      case "item":
-        deleteItem(mutation, target, lines)
-        break
+      case "subject": deleteSubject(mutation, target, lines); break
+      case "block": deleteBlock(mutation, target, lines); break
+      case "adapter": deleteAdapter(mutation, target, lines); break
+      case "item": deleteItem(mutation, target, lines); break
       case "slot": {
         const references = mountedIn(data, target.id)
         if (references.length) fail(`'${target.path}' is still mounted by ${references.join(", ")}. Unmount it first.`)
@@ -519,7 +515,7 @@ function deleteAsset(mutation, args) {
     }
   }
   checkGraph(data)
-  return { path: lines[0]?.replace(/^[-+] /, "") ?? args.path, lines }
+  return { path: lines[0]?.replace(/^[-+] /, "") ?? args.path, lines, ...(args.target === "subject" ? { chunked: true } : {}) }
 }
 
 function pruneRemovedMountPaths(mutation, lines) {

@@ -25,7 +25,7 @@ function imageMatchesAdapter(image, adapter) {
   const target = safeFileName(adapter)
   return imageAdapters(image).some(item => item.file === target || item.name === target)
 }
-function imageMatchesQuery(image, query) {
+function imageMatchesQuery(image, query, data = null) {
   const q = (query ?? "").trim().toLowerCase()
   if (!q) return true
   const meta = image.meta ?? image
@@ -36,6 +36,7 @@ function imageMatchesQuery(image, query) {
     effective.prompt, saved.prompt, effective.negative_prompt, saved.negative_prompt,
     prov.recipe_name, prov.cell_label, effective.model, saved.model,
     ...imageAdapters(image).flatMap(item => [item.file, item.name]),
+    ...imageSubjectTokens(image, data),
   ].filter(Boolean).join("\n").toLowerCase()
   return haystack.includes(q)
 }
@@ -102,6 +103,7 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
   }
   const { kept, recipe, model, query, adapter } = filters
   const active = galleryFiltersActive(filters)
+  const queryData = query ? yield* assets(["recipes", "blocks", "slots", "adapters", "subjects"]) : null
   let state = { ...filters, images: [], next: null }
   // Search a bounded window even when a filter matches no recent receipts.
   scan: for (let page = 0; page < 16; page++) {
@@ -114,7 +116,7 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
         (!recipe || image.meta?.provenance?.recipe_id === recipe) &&
         (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model) &&
         imageMatchesAdapter(image, adapter) &&
-        imageMatchesQuery(image, query))
+        imageMatchesQuery(image, query, queryData))
       const images = matches.map(image => galleryAttachment(image, row))
       let batch = [...state.images, ...images]
       if (utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) {
@@ -248,8 +250,12 @@ function* workbenchProjection(data, catalog) {
   const modified = recipePicksModified || Object.keys(draft.param_overrides ?? {}).length > 0 || adaptersModified
   const sampling = samplingProjection(resolved, controls, draft, effective)
   const adapterRows = resolved.adapters.flatMap(row => {
-    const { file, label, enabled, scale, modified, sources, prompt_sets, active_sets } = row
-    const rows = [adapterRow(file, "controls", { label, enabled, scale, modified })]
+    const { file, label, enabled, weights, scale, modified, sources, prompt_sets, active_sets, subtitle, missing, on_disk, recommended_scale } = row
+    const rows = [adapterRow(file, "controls", {
+      label, enabled, weights: Boolean(weights ?? enabled), scale, modified,
+      subtitle: subtitle ?? (on_disk ? file : "Not on disk"), missing: Boolean(missing),
+      on_disk: Boolean(on_disk), recommended_scale: recommended_scale ?? null,
+    })]
     if (sources.length) rows.push(adapterRow(file, "sources", {
       source_summary: sources.map(source => source.label.replaceAll(" · ", " / ")).join(", "),
     }))
@@ -287,7 +293,7 @@ function* workbenchProjection(data, catalog) {
     compare_count: draft.vary?.values?.length ? `${draft.vary.values.length} images` : "",
     compare_seed: selectedTarget !== "seed" ? resolved.request.seed ?? draft.compare_seed : null,
     build_summary: `${sourceCount} ${sourceCount === 1 ? "source" : "sources"} · ${(resolved.request.prompt ?? "").length} chars`,
-    adapters_summary: resolved.adapters.filter(row => row.enabled).map(row => `${row.label}  ${row.scale}`).join(", "),
+    adapters_summary: adaptersSummary(resolved.adapters),
     fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
     summary, detail, issues, show_notes: showNotes, ready: report.valid && !catalog.error, length,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
@@ -459,10 +465,23 @@ function* detail(data, args, catalog) {
   } else if (target === "new_item") {
     const slot = assetPath(data, path, "slot")
     value = { target, path, label: `New item in ${slot.label}` }
+  } else if (target === "subject") {
+    catalog ??= yield* imageCatalog(true)
+    const row = assetPath(data, path, "subject")
+    const asset = row.doc.value
+    value = {
+      target, path: row.id, key: row.id, route: `subject:${row.id}`, label: row.path, title: row.path,
+      profile_label: asset.name, asset, can_open_in_create: false, fields: detailFieldsProjection("subject", asset),
+      subjects: [], links: subjectLinksProjection(data, catalog, row.id),
+    }
   } else if (target === "adapter") {
     catalog ??= yield* imageCatalog(true)
     const { library, file } = resolveAdapterLibrary(data, catalog, path)
-    const asset = profileFor(data, catalog, file, library?.model).entry
+    const asset = library?.profile_id && data.adapters[library.profile_id]
+      ? data.adapters[library.profile_id].value
+      : (library && !library.registered
+        ? profileOf(file, null, findCatalogLora(catalog, file, library.model)).entry
+        : profileFor(data, catalog, file, library?.model).entry)
     const sha256 = library?.on_disk ? validSha256(library.checksum) : null
     if (!lookupMatchesAdapter(library, sha256)) adapterLookup = null
     const civitai = adapterLookup
@@ -474,9 +493,13 @@ function* detail(data, args, catalog) {
         }
         : adapterLookup.state)
       : null
-    value = { ...asset, ...library, target, path: asset.id ?? file, route: library?.route ?? `adapter:${file}`,
-      asset, label: library?.label ?? asset.label,
-      profile_label: library?.profile_label ?? asset.label,
+    value = { ...asset, ...library, target, path: asset.id ?? file, key: library?.key ?? asset.id ?? file,
+      route: library?.route ?? `adapter:${asset.id ?? file}`, asset, label: library?.label ?? asset.label,
+      profile_label: library?.profile_label ?? asset.label, can_open_in_create: false,
+      fields: detailFieldsProjection("adapter", asset, library),
+      subjects: asset.subject_ids ?? [],
+      links: assetLinksProjection(data, catalog, "adapter", { id: asset.id ?? file }, asset),
+      sets: asset.prompt_sets,
       groups: asset.prompt_sets.map(group => ({ value: group.id, label: group.label })),
       catalog_incomplete: catalog.loras_complete === false,
       civitai_eligible: Boolean(sha256),
@@ -489,8 +512,9 @@ function* detail(data, args, catalog) {
     const attached = payload?.adapters ?? payload?.loras ?? []
     const attachable = target === "recipe" || target === "item" || target === "block"
     if (attached.length || attachable) catalog ??= yield* imageCatalog(true)
+    const detailModel = target === "recipe" ? (asset.params?.model ?? asset.model ?? null) : null
     const adapterRows = attached.flatMap(({ file, scale, use_sets }) => {
-      const { entry } = profileFor(data, catalog, file)
+      const { entry } = profileFor(data, catalog, file, detailModel)
       const wordsMode = use_sets == null ? "default" : use_sets.length ? "custom" : "weights"
       const rows = [
         adapterRow(file, "controls", { label: entry.label ?? file, scale: scale ?? null }),
@@ -523,6 +547,8 @@ function* detail(data, args, catalog) {
       target, path, route: `${target}:${row.key}`, label: row.label, asset, mounts, items, adapter_rows: adapterRows,
       key: row.key, can_open_in_create: target === "recipe" || target === "block",
       fields: detailFieldsProjection(target, asset),
+      subjects: asset.subject_ids ?? [],
+      links: assetLinksProjection(data, catalog, target, row, asset),
       order: target === "recipe" ? orderProjection(data, recipeSequence(asset), asset)
         : (target === "block" && Array.isArray(asset.sequence) ? orderProjection(data, asset.sequence, asset) : []),
       everywhere: target === "recipe" ? everywhereProjection(data, asset, catalog) : [],

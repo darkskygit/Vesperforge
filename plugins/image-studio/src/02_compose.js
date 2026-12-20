@@ -40,16 +40,19 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   }
 
   function binding(bind, source, recordSource = true, opts = {}) {
-    const file = fileName(bind.file)
-    const override = adapterOverrides[file]
+    const file = resolveAdapterKey(data, bind.file, modelId).file
+    const override = adapterOverrides[file] ?? (bind.file !== file ? adapterOverrides[bind.file] : undefined)
+    const ovW = override?.weights != null ? Boolean(override.weights) : override?.enabled
+    const bdW = bind.weights != null ? Boolean(bind.weights) : bind.enabled
     if (!adapterMap.has(file)) {
       const { entry } = profileFor(data, catalog, file, modelId)
       const defaultScale = entry.default_scale ?? 1
       const effectiveScale = override?.scale ?? bind.scale ?? defaultScale
+      const wOn = (ovW ?? bdW ?? true) !== false && effectiveScale !== 0
       adapterMap.set(file, {
         file, label: entry.label ?? file, profile_id: entry.id, scale: effectiveScale, default_scale: defaultScale,
-        sources: [], active_sets: [], prompt_sets: entry.prompt_sets ?? [],
-        enabled: override?.enabled !== false && effectiveScale !== 0, modified: Boolean(override),
+        recommended_scale: entry.recommended_scale ?? null, sources: [], active_sets: [], prompt_sets: entry.prompt_sets ?? [],
+        weights: wOn, enabled: wOn, modified: Boolean(override),
       })
     }
     const row = adapterMap.get(file)
@@ -57,15 +60,16 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     if (bind.scale != null) {
       if (!Number.isFinite(bind.scale)) fail(`Invalid scale for '${file}'`)
       row.scale = bind.scale
-      if (override?.enabled !== false && override?.scale == null) row.enabled = row.scale !== 0
+      if (ovW !== false && override?.scale == null) { row.weights = bdW !== false && row.scale !== 0; row.enabled = row.weights }
     }
     const entry = profileFor(data, catalog, file, modelId).entry
-    const borrowedSets = Array.isArray(override?.use_sets)
-      ? override.use_sets
-      : (bind.scale === 0 && Array.isArray(bind.use_sets) ? bind.use_sets : null)
-    const weightsOff = !row.enabled || row.scale === 0
-    if (weightsOff && !(borrowedSets && borrowedSets.length > 0)) return
-    const sets = weightsOff ? borrowedSets : (bind.use_sets ?? entry.default_sets ?? [])
+    const weightsOff = !row.weights || row.scale === 0
+    const keepWords = Boolean(override?.keep_words || (override?.keep_words !== false && bdW === false && !owns(bind, "enabled")))
+    const borrowed = Array.isArray(override?.use_sets) ? override.use_sets
+      : keepWords ? (bind.use_sets ?? entry.default_sets ?? [])
+      : ((bdW === false || bind.scale === 0) && Array.isArray(bind.use_sets) ? bind.use_sets : null)
+    if (weightsOff && !(borrowed && borrowed.length > 0)) return
+    const sets = weightsOff ? borrowed : (bind.use_sets ?? entry.default_sets ?? [])
     const allowed = override?.use_sets
     if (!seenSets.has(file)) seenSets.set(file, new Set())
     const seen = seenSets.get(file)
@@ -78,7 +82,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         continue
       }
       row.active_sets.push(id)
-      const origin = { ...source, label: `Adapter · ${row.label}`, badge: set.label, adapter: file, route: `adapter:${file}` }
+      const origin = { ...source, label: `Adapter · ${row.label}`, badge: set.label, adapter: file, route: `adapter:${entry.id ?? file}` }
       const originKey = `aset:${entry.id ?? file}:${id}`
       addSegment(set.positive ?? "", origin, "positive", { originKey, allowRepeat: opts.allowRepeat, pendingJoin: opts.pendingJoin })
       addSegment(set.negative ?? "", origin, "negative", { originKey, allowRepeat: opts.allowRepeat, pendingJoin: opts.pendingJoin })
@@ -397,11 +401,12 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   const incomplete = catalog.loras_complete === false
   for (const row of adapterMap.values()) {
     const { entry, adapter } = profileFor(data, catalog, row.file, modelId)
-    if (!adapter && row.enabled && row.scale !== 0) {
+    Object.assign(row, { on_disk: Boolean(adapter), missing: Boolean(!adapter && !incomplete && row.weights && row.scale !== 0), recommended_scale: entry.recommended_scale ?? null, subtitle: adapter ? row.file : "Not on disk" })
+    if (!adapter && row.weights && row.scale !== 0) {
       if (!incomplete) {
         const relink = entry.last_seen_sha256 && catalog.loras.find(candidate => candidate.sha256 === entry.last_seen_sha256)
-        issues.push(issue(`Adapter '${row.file}' is missing`, "/loras", "error", {
-          op: "set_adapter", file: row.file, value: { enabled: false }, label: "Turn off",
+        issues.push(issue(`${row.file} is not on disk.`, "/loras", "error", {
+          op: "set_adapter", file: row.file, value: { weights: false }, label: "Turn off weights",
         }))
         if (relink) row.relink_to = relink.name ?? relink.file
       } else {
@@ -470,12 +475,15 @@ function draftWithPicks(data, catalog, recipe, draft, input) {
   }
   return { ...draft, picks }
 }
-function adapterOptions(existing, input) {
+function adapterOptions(existing, input, data = null, model = null) {
   const overridden = dict(existing)
   if (input != null && !Array.isArray(input)) fail("Adapters must be a list")
   for (const adapter of input ?? []) {
-    const file = fileName(adapter.file)
-    overridden[file] = assignFields({ ...overridden[file] }, adapter, ["enabled", "scale", "use_sets"])
+    const file = data ? resolveAdapterKey(data, adapter.file ?? adapter.id ?? adapter.name, model).file : fileName(adapter.file)
+    const next = assignFields({ ...overridden[file] }, adapter, ["weights", "enabled", "scale", "use_sets"])
+    if (owns(adapter, "weights")) { next.weights = Boolean(adapter.weights); next.enabled = next.weights; next.keep_words = !next.weights }
+    else if (owns(adapter, "enabled")) { next.enabled = Boolean(adapter.enabled); next.weights = next.enabled; next.keep_words = false }
+    overridden[file] = next
   }
   return overridden
 }

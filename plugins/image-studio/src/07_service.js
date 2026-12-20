@@ -69,11 +69,11 @@ function* editWorkbench(data, args, caller) {
     }
     if (args.field === "label") {
       if (!adapterLookup.state.model_name) fail("No Civitai model name available")
-      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, label: adapterLookup.state.model_name } }, caller)
+      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, label: adapterLookup.state.model_name, ...(library.model ? { model: library.model } : {}) } }, caller)
     }
     if (args.field === "triggers") {
       if (!adapterLookup.state.trigger_words) fail("No Civitai trigger words available")
-      const adapter = profileFor(data, catalog, library.file, library.model).entry
+      const adapter = (library.profile_id && data.adapters[library.profile_id]?.value) ?? profileFor(data, catalog, library.file, library.model).entry
       if (adapter.prompt_sets.some(group => (group.positive ?? "").trim() === adapterLookup.state.trigger_words)) {
         yield* detail(data, { target: "adapter", path: library.key }, catalog)
         return { content: "Trigger words already added" }
@@ -81,7 +81,7 @@ function* editWorkbench(data, args, caller) {
       const groups = [...adapter.prompt_sets]
       const id = freshId(slug("Civitai triggers"), candidate => groups.some(group => group.id === candidate))
       groups.push({ id, label: "Civitai triggers", positive: adapterLookup.state.trigger_words, negative: "" })
-      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, prompt_sets: groups } }, caller)
+      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, prompt_sets: groups, ...(library.model ? { model: library.model } : {}) } }, caller)
     }
     fail("Choose a Civitai field to apply")
   }
@@ -91,7 +91,7 @@ function* editWorkbench(data, args, caller) {
       if (colon > 0) {
         const target = args.value.route.slice(0, colon)
         const path = args.value.route.slice(colon + 1)
-        if (["recipe", "block", "slot", "item", "adapter"].includes(target)) return yield* detail(data, { target, path })
+        if (["recipe", "block", "slot", "item", "adapter", "subject"].includes(target)) return yield* detail(data, { target, path })
       }
       fail(`Unknown asset route '${args.value.route}'`)
     }
@@ -211,7 +211,7 @@ function* editWorkbench(data, args, caller) {
       setDraftParam(draft, args.field, null)
       if (recipe.params?.[args.field] != null) draft.param_overrides[args.field] = null
       break
-    case "set_adapter": draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file: args.file, ...args.value }]); break
+    case "set_adapter": draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file: args.file, ...args.value }], data, draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null); break
     case "compare_adapter": {
       const catalog = yield* imageCatalog(true)
       const file = fileName(args.id ?? args.file)
@@ -248,7 +248,7 @@ function* editWorkbench(data, args, caller) {
     case "disable_adapters": {
       const catalog = yield* imageCatalog(true)
       const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
-      for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file], enabled: false }
+      for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file], weights: false, enabled: false, keep_words: false }
       break
     }
     case "vary_target": {
@@ -335,7 +335,7 @@ function* editLibrary(data, args, caller) {
   if (!target || !path) fail("Specify target and path for Library edits")
   if (args.op === "edit_detail") {
     if (args.field !== "label") fail("Choose an editable field")
-    return yield* applied(target, path, { [target === "recipe" ? "name" : "label"]: args.value })
+    return yield* applied(target, path, { [["recipe", "block", "subject"].includes(target) ? "name" : "label"]: args.value })
   }
   if (["new_group", "edit_group", "preview_set", "set_group_defaults"].includes(args.op)) {
     if (target !== "adapter") fail("Select an adapter first")
@@ -390,7 +390,8 @@ function* editLibrary(data, args, caller) {
       else if (args.field === "scale") loras[index] = { ...loras[index], scale: args.value }
       else if (args.field === "sets") loras[index] = { ...loras[index], use_sets: args.value }
       else if (args.field === "words_mode") {
-        const { entry } = profileFor(data, yield* imageCatalog(true), file)
+        const detailModel = target === "recipe" ? (asset.params?.model ?? asset.model ?? null) : null
+        const { entry } = profileFor(data, yield* imageCatalog(true), file, detailModel)
         const modes = { default: null, weights: [], custom: entry.default_sets?.length
           ? entry.default_sets : entry.prompt_sets.slice(0, 1).map(set => set.id) }
         if (!owns(modes, args.value)) fail("Choose an adapter word mode")

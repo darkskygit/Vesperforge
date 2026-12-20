@@ -136,8 +136,8 @@ function* modifyItems(data, catalog, args, preview) {
   if (Array.isArray(args.adapters)) {
     const loraMap = new Map((request.loras ?? []).map(layer => [fileName(layer.path), layer.scale]))
     for (const override of args.adapters) {
-      const file = fileName(override.file)
-      if (override.enabled === false || override.scale === 0) loraMap.delete(file)
+      const file = resolveAdapterKey(data, override.file ?? override.id ?? override.name, targetModelId).file
+      if (override.weights === false || override.enabled === false || override.scale === 0) loraMap.delete(file)
       else {
         const defaultScale = profileFor(data, catalog, file, targetModelId).entry.default_scale ?? 1
         const scale = override.scale ?? loraMap.get(file) ?? defaultScale
@@ -215,7 +215,7 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
       ...draft, mode: args.vary ? "compare" : draft.mode, vary: args.vary ?? draft.vary,
       run_positive: args.prompt ?? draft.run_positive, run_negative: args.negative_prompt ?? draft.run_negative,
       param_overrides: { ...draft.param_overrides, ...args.params },
-      adapter_overrides: adapterOptions(draft.adapter_overrides, args.adapters),
+      adapter_overrides: adapterOptions(draft.adapter_overrides, args.adapters, data, args.params?.model ?? draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null),
     }
     draft = draftWithPicks(data, catalog, recipe, draft, args.picks)
     generation = generationItems(data, catalog, recipe, draft, Math.random, planOnly)
@@ -330,7 +330,6 @@ function* upscaleImage(args, sessionUid = null) {
   return backendTask(items, title)
 }
 
-
 function* keepImages(args, sessionUid = null) {
   if (!Array.isArray(args.images) || !args.images.length) fail("Choose at least one image")
   if (typeof args.keep !== "boolean") fail("Keep must be true or false")
@@ -370,7 +369,8 @@ function* saveTool(data, args, caller, options = {}) {
       break
     }
     case "adapter": change = saveAdapter(mutation, yield* imageCatalog(true), args); break
-    default: fail("Choose a recipe, part, slot, item, adapter, image or change")
+    case "subject": change = saveSubject(mutation, args); break
+    default: fail("Choose a recipe, part, slot, item, adapter, subject, image or change")
   }
   if (args.target === "item" || args.target === "recipe" || args.target === "block") pruneRemovedMountPaths(mutation, change.lines)
   checkGraph(data)
@@ -402,7 +402,7 @@ function imageSummaryFields(image) {
   }
 }
 const DIFF_FIELDS = ["model", "size", "seed", "steps", "cfg", "sampler", "prompt", "negative_prompt", "adapters", "recipe"]
-function* readImages(args, sessionUid) {
+function* readImages(args, sessionUid, data = null) {
   let compareRefs = Array.isArray(args.images) ? args.images : null
   if (!compareRefs && typeof args.path === "string" && /[\s,]/.test(args.path.trim())) {
     const parts = args.path.trim().split(/[\s,]+/).filter(Boolean)
@@ -457,7 +457,7 @@ function* readImages(args, sessionUid) {
     for (const row of receipts) {
       for (const item of row.attachments) {
         if (!item.mime?.startsWith("image/")) continue
-        if (!imageMatchesQuery(item, args.query)) continue
+        if (!imageMatchesQuery(item, args.query, data)) continue
         const meta = item.meta ?? {}
         const effective = meta.result?.effective ?? {}
         const saved = meta.provenance?.frozen_request ?? {}
@@ -482,7 +482,7 @@ function* readTool(data, args, sessionUid = null) {
   const section = args.section ?? "overview"
   if (section === "images" || (section === "overview" && (Array.isArray(args.images)
     || (typeof args.path === "string" && args.path.trim().startsWith("#"))))) {
-    return yield* readImages(args, sessionUid)
+    return yield* readImages(args, sessionUid, data)
   }
   if (section === "delete_preview") {
     const mutation = new Mutation(data)
@@ -493,22 +493,25 @@ function* readTool(data, args, sessionUid = null) {
       ...documents(data, "recipes").map(row => ({ ...row, type: "recipe" })),
       ...documents(data, "blocks").map(row => ({ ...row, type: "block" })),
       ...documents(data, "adapters").map(row => ({ ...row, type: "adapter" })),
+      ...documents(data, "subjects").map(row => ({ ...row, type: "subject" })),
     ]
     const row = args.target ? { type: args.target } : choose(target, choices, "asset")
     const change = deleteAsset(mutation, { target: row.type, path: target })
     const count = yield* imageCount()
     let preflight = "Undo available"
     try {
-      checkDocBatch(mutation.operations(), "Deletion")
+      checkBatchedOps(mutation.operations(), "Deletion", Boolean(change.chunked))
       checkUndoSnapshot(mutation, change)
     } catch (error) {
       preflight = `Deletion blocked. ${error.message}`
     }
     return { content: [...change.lines, `${count} historical images unchanged`, preflight].join("\n") }
   }
-  const catalog = ["overview", "adapters", "models", "workbench"].includes(section) ? yield* imageCatalog(true) : null
+  const catalog = ["overview", "adapters", "lookup", "models", "workbench"].includes(section) ? yield* imageCatalog(true) : null
+  if (section === "lookup") return lookupSubjects(data, catalog, args)
   const depth = args.depth == null ? MAX_SLOT_DEPTH : integer(args.depth, 1, MAX_SLOT_DEPTH, "Depth")
   let lines = []
+  if (section === "subjects") lines = readSubjects(data, args)
   if (section === "overview") lines = [
     `${Object.keys(data.recipes).length} recipes`, `${Object.keys(data.blocks ?? {}).length} parts`,
     `${Object.keys(data.slots).length} slots`,
@@ -550,10 +553,11 @@ function* readTool(data, args, sessionUid = null) {
   }
   if (section === "adapters") {
     let rows = adapterFiles(data, catalog)
-    if (args.path) rows = [choose(args.path, rows.map(row => ({ ...row, id: row.key, path: row.label, aliases: [row.file] })), "adapter")]
+    if (args.path) rows = [choose(args.path, rows.map(row => ({ ...row, id: row.key, path: row.label, aliases: [row.file, ...(row.aliases ?? [])] })), "adapter")]
     for (const row of rows) {
       lines.push(`${row.label} (${row.file})${row.missing ? " · missing" : ""}`)
-      for (const group of profileFor(data, catalog, row.file).entry.prompt_sets) lines.push(`  ${group.label} · ${group.positive ?? ""}`)
+      const entry = (row.profile_id && data.adapters[row.profile_id]?.value) ?? profileFor(data, catalog, row.file || row.key, row.model).entry
+      for (const group of entry.prompt_sets) lines.push(`  ${group.label} · ${group.positive ?? ""}`)
     }
   }
   if (section === "models") lines = catalog.models.map(model => {

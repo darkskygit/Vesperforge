@@ -36,6 +36,7 @@ const BUILTIN_GLOBAL_PLUGINS: &[(&CStr, &[(&str, &str)])] = &[(
         ("src/07_service.js", include_str!("../../../../plugins/image-studio/src/07_service.js")),
         ("src/08_stage.js", include_str!("../../../../plugins/image-studio/src/08_stage.js")),
         ("src/09_blocks.js", include_str!("../../../../plugins/image-studio/src/09_blocks.js")),
+        ("src/10_subjects.js", include_str!("../../../../plugins/image-studio/src/10_subjects.js")),
     ],
 )];
 
