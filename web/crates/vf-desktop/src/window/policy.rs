@@ -161,8 +161,9 @@ fn sanitize_path_segment(raw: &str, max_chars: usize) -> String {
 }
 
 /// Formats a compact, sanitized directory label for deep link confirmation toasts.
-/// Multi-segment paths keep the top-level and final segments (`/<first>/.../<last>`) so users can
-/// distinguish mount points without echoing 4 KB raw paths, capped at 80 characters.
+/// Paths with four or more segments keep the first two segments (each up to 16 chars) and the
+/// final segment (`/<s0>/<s1>/.../<last>`) so users can distinguish volumes and user directories
+/// without echoing 4 KB raw paths, capped at 80 characters.
 pub fn sanitize_deep_link_dir_name(path: &str) -> String {
     let trimmed = normalize_workspace_path(path);
     let leading_slash = trimmed.starts_with('/');
@@ -187,13 +188,34 @@ pub fn sanitize_deep_link_dir_name(path: &str) -> String {
             let last_part: String = last.chars().take(last_cap).collect();
             format!("{prefix_slash}{first_part}/{last_part}")
         }
-        [first, .., last] => {
-            let first_cap = 24usize;
-            let first_part: String = first.chars().take(first_cap).collect();
-            let overhead = prefix_slash.len() + first_part.chars().count() + 5;
+        [first, second, last] => {
+            let full = format!("{prefix_slash}{first}/{second}/{last}");
+            if full.chars().count() <= MAX_DEEP_LINK_LABEL_CHARS {
+                full
+            } else {
+                let first_part: String = first.chars().take(16).collect();
+                let second_part: String = second.chars().take(16).collect();
+                let overhead = prefix_slash.len()
+                    + first_part.chars().count()
+                    + 1
+                    + second_part.chars().count()
+                    + 1;
+                let last_cap = MAX_DEEP_LINK_LABEL_CHARS.saturating_sub(overhead);
+                let last_part: String = last.chars().take(last_cap).collect();
+                format!("{prefix_slash}{first_part}/{second_part}/{last_part}")
+            }
+        }
+        [first, second, .., last] => {
+            let first_part: String = first.chars().take(16).collect();
+            let second_part: String = second.chars().take(16).collect();
+            let overhead = prefix_slash.len()
+                + first_part.chars().count()
+                + 1
+                + second_part.chars().count()
+                + 5;
             let last_cap = MAX_DEEP_LINK_LABEL_CHARS.saturating_sub(overhead);
             let last_part: String = last.chars().take(last_cap).collect();
-            format!("{prefix_slash}{first_part}/.../{last_part}")
+            format!("{prefix_slash}{first_part}/{second_part}/.../{last_part}")
         }
     };
     if label.is_empty() {
@@ -248,13 +270,15 @@ pub fn deep_link_requires_open_confirmation(
 }
 
 /// Clears an expired deep link confirmation pending state and its matching toast without touching
-/// unrelated toasts.
+/// unrelated toasts. Deferred cold-start prompts (`reapply_after_boot`) do not expire before display.
 pub fn expire_deep_link_open_confirm_if_needed(
     app: &mut VfWebApp,
     pending: &mut Option<PendingDeepLinkConfirm>,
     now_ms: u64,
 ) -> bool {
-    let is_expired = pending.as_ref().is_some_and(|p| now_ms >= p.expires_at_ms);
+    let is_expired = pending
+        .as_ref()
+        .is_some_and(|p| !p.reapply_after_boot && now_ms >= p.expires_at_ms);
     if !is_expired {
         return false;
     }

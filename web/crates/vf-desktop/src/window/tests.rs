@@ -507,10 +507,38 @@ fn deep_link_workspace_open_and_new_path_require_confirmation_and_bound_toast_te
         None
     );
 
-    // Top-level prefix disambiguates same-name directories under different mounts.
+    // First two segments disambiguate volumes and user directories for three or more segments.
     assert_eq!(
         format_deep_link_open_prompt("/Volumes/Evil/my-repo"),
-        "Open workspace \"/Volumes/.../my-repo\"?"
+        "Open workspace \"/Volumes/Evil/my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Volumes/MyDisk/my-repo"),
+        "Open workspace \"/Volumes/MyDisk/my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Volumes/Evil/nested/my-repo"),
+        "Open workspace \"/Volumes/Evil/.../my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Volumes/MyDisk/nested/my-repo"),
+        "Open workspace \"/Volumes/MyDisk/.../my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Users/Shared/my-repo"),
+        "Open workspace \"/Users/Shared/my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Users/me/my-repo"),
+        "Open workspace \"/Users/me/my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Users/Shared/nested/my-repo"),
+        "Open workspace \"/Users/Shared/.../my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/Users/me/nested/my-repo"),
+        "Open workspace \"/Users/me/.../my-repo\"?"
     );
     assert_eq!(
         format_deep_link_open_prompt("/Users/my-repo"),
@@ -519,6 +547,13 @@ fn deep_link_workspace_open_and_new_path_require_confirmation_and_bound_toast_te
     assert_eq!(
         format_deep_link_open_prompt("/my-repo"),
         "Open workspace \"/my-repo\"?"
+    );
+    let long_three_seg = format!("/Volumes/{}/{}", "d".repeat(30), "r".repeat(70));
+    assert!(
+        super::sanitize_deep_link_dir_name(&long_three_seg)
+            .chars()
+            .count()
+            <= MAX_DEEP_LINK_LABEL_CHARS
     );
 
     // Arming confirmation produces 0 ClientIntents and bounds toast text (no 4 KB path echo).
@@ -537,7 +572,7 @@ fn deep_link_workspace_open_and_new_path_require_confirmation_and_bound_toast_te
         "toast text must be bounded and never echo full 4 KB path: len={}",
         toast.text.chars().count()
     );
-    assert!(toast.text.contains("/Users/.../"));
+    assert!(toast.text.contains("/Users/dev/.../"));
     assert!(!toast.text.contains("seg/"));
     let action = app.state.toast_action.as_ref().expect("toast action armed");
     assert_eq!(action.label, "Open");
@@ -675,6 +710,43 @@ fn expire_deep_link_open_confirm_clears_matching_toast_and_preserves_others() {
         app.state.toast.as_ref().map(|t| t.text.as_str()),
         Some("Copied")
     );
+}
+
+#[test]
+fn deferred_cold_start_deep_link_confirm_does_not_expire_before_display() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let mut pending = Some(super::PendingDeepLinkConfirm {
+        cwd: "/Volumes/MyDisk/repo".to_owned(),
+        token: "dl-deferred".to_owned(),
+        expires_at_ms: 5_000 + DEEP_LINK_CONFIRM_TTL_MS,
+        reapply_after_boot: true,
+    });
+
+    // Even well past the initial deadline, a deferred prompt stays pending until shown.
+    assert!(!expire_deep_link_open_confirm_if_needed(
+        &mut app,
+        &mut pending,
+        5_000 + DEEP_LINK_CONFIRM_TTL_MS * 3
+    ));
+    assert!(pending.is_some());
+
+    // Once displayed and refreshed, it expires normally at the refreshed deadline.
+    let shown_at = 5_000 + DEEP_LINK_CONFIRM_TTL_MS * 3;
+    if let Some(p) = pending.as_mut() {
+        p.reapply_after_boot = false;
+        p.expires_at_ms = shown_at + DEEP_LINK_CONFIRM_TTL_MS;
+    }
+    assert!(!expire_deep_link_open_confirm_if_needed(
+        &mut app,
+        &mut pending,
+        shown_at + DEEP_LINK_CONFIRM_TTL_MS - 1
+    ));
+    assert!(expire_deep_link_open_confirm_if_needed(
+        &mut app,
+        &mut pending,
+        shown_at + DEEP_LINK_CONFIRM_TTL_MS
+    ));
+    assert!(pending.is_none());
 }
 
 #[test]

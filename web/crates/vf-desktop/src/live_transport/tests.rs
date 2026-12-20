@@ -2050,7 +2050,7 @@ fn shared_ui_state_preserves_drafts_and_preferences_across_windows() {
 }
 
 #[test]
-fn cold_start_new_session_failure_falls_back_to_default_session_with_toast() {
+fn new_session_failure_without_active_session_falls_back_to_default_session_with_toast() {
     let (base_url, _harness) = spawn_loopback_harness(false);
     let (tx, rx) = mpsc::channel();
     let mut transport = LiveTransport::new(
@@ -2061,16 +2061,16 @@ fn cold_start_new_session_failure_falls_back_to_default_session_with_toast() {
             let _ = tx.send(ev);
         }),
     );
+    transport.default_cwd = Some("/Users/dev/default-ws".to_owned());
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_now_ms(1000);
     app.set_local_clock_ms(1_735_689_600_000);
 
-    transport.boot_with_target(
+    transport.execute_intents(
         &mut app,
-        Some("/Users/dev/default-ws"),
-        Some(super::BootTarget::NewSession {
+        vec![ClientIntent::NewSession {
             cwd: "/nonexistent/bad".to_owned(),
-        }),
+        }],
     );
 
     pump_until(&rx, &mut transport, &mut app, |a, _| {
