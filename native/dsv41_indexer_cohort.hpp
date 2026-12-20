@@ -26,7 +26,75 @@ inline constexpr int kIndexerTopkShortThreshold = 32768;
 inline constexpr int kIndexerTopkSegmentedThreshold = 65536;
 inline constexpr int kIndexerTopkSegTarget = 6144;
 inline constexpr int kIndexerTopkMaxSegs = 32;
-inline constexpr int kIndexerTargetTotalTgs = 48;
+inline constexpr int kIndexerTargetTotalTgs = 64;
+
+struct IndexerCohortChunkItem {
+    const void* slab = nullptr;
+    int vis_len = 0;
+    bool compact = false;
+};
+
+// Partition eligible rows into chunks within lane, slab and element budgets while keeping
+// contiguous same-slab groups (up to kIndexerCohortMaxSlabGroup rows) from splitting across
+// chunk boundaries.
+inline size_t indexer_cohort_next_chunk_end(std::span<const IndexerCohortChunkItem> items,
+                                            size_t pos,
+                                            int compact_slots) {
+    if (pos >= items.size()) return pos;
+    const bool compact = items[pos].compact;
+    int chunk_max_kn = 0;
+    int uniq_slab_count = 0;
+    std::array<const void*, kIndexerCohortMaxSlabs> seen_slabs{};
+    auto has_slab = [&](const void* s) {
+        for (int i = 0; i < uniq_slab_count; ++i) {
+            if (seen_slabs[static_cast<size_t>(i)] == s) return true;
+        }
+        return false;
+    };
+
+    size_t end = pos;
+    while (end < items.size() &&
+           static_cast<int>(end - pos) < kIndexerCohortMaxChunkLanes) {
+        const auto& e = items[end];
+        if (e.compact != compact) break;
+        const bool known_slab = has_slab(e.slab);
+        if (!known_slab && uniq_slab_count >= kIndexerCohortMaxSlabs) {
+            break;
+        }
+        if (end > pos && !known_slab) {
+            size_t run_end = end + 1;
+            int run_max_kn = compact ? compact_slots : std::max(chunk_max_kn, e.vis_len);
+            while (run_end < items.size() &&
+                   static_cast<int>(run_end - end) < kIndexerCohortMaxSlabGroup &&
+                   items[run_end].slab == e.slab &&
+                   items[run_end].compact == compact) {
+                if (!compact) {
+                    run_max_kn = std::max(run_max_kn, items[run_end].vis_len);
+                }
+                ++run_end;
+            }
+            const int total_with_run = static_cast<int>(run_end - pos);
+            if (total_with_run > kIndexerCohortMaxChunkLanes ||
+                static_cast<int64_t>(total_with_run) * static_cast<int64_t>(run_max_kn) >
+                    kIndexerCohortBudgetElements) {
+                break;
+            }
+        }
+        const int next_max_kn = compact ? compact_slots : std::max(chunk_max_kn, e.vis_len);
+        const int next_count = static_cast<int>(end - pos) + 1;
+        if (next_count > 1 &&
+            static_cast<int64_t>(next_count) * static_cast<int64_t>(next_max_kn) >
+                kIndexerCohortBudgetElements) {
+            break;
+        }
+        if (!known_slab) {
+            seen_slabs[static_cast<size_t>(uniq_slab_count++)] = e.slab;
+        }
+        chunk_max_kn = next_max_kn;
+        ++end;
+    }
+    return end;
+}
 
 inline int indexer_choose_segments(int max_slots, int g_rows) {
     if (max_slots <= kIndexerTopkSegmentedThreshold || g_rows <= 0) {
@@ -547,7 +615,15 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
         };
         alignas(16) threadgroup bfloat bank[tile * bank_stride];
         alignas(16) threadgroup bfloat reduced[heads][dot_stride];
-        threadgroup uint tg_any_keep;
+        threadgroup float tg_iw[heads];
+        threadgroup int tg_g[tile];
+        threadgroup uint tg_keep_mask;
+
+        if (tid < heads) {
+            tg_iw[tid] = float(iw[q_row * heads + tid]);
+        }
+        const int red_c = sg * 8 + (lane >> 2);
+        const int red_sub = lane & 3;
 
         using Extents = metal::dextents<int32_t, 2>;
         using Strides = metal::array<int32_t, 2>;
@@ -567,8 +643,6 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             if (first >= max_kn) break;
             const int col = first + lane;
             const bool in_out = col < max_kn;
-            const int g = in_out ? global_row(col) : vis_len;
-            const bool in_vis = g >= 0 && g < vis_len;
             if (!COMPACT && first >= vis_len) {
                 if (sg == 0 && in_out) {
                     const size_t out_idx = size_t(l) * max_kn + col;
@@ -578,19 +652,23 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                 continue;
             }
 
-            bool keep = false;
             if (sg == 0) {
-                keep = in_vis;
+                const int g = in_out ? global_row(col) : vis_len;
+                tg_g[lane] = g;
+                bool keep = g >= 0 && g < vis_len;
                 if (keep && masked != 0) {
                     const int b = g / block_size;
                     keep = ((cand_mask[size_t(l) * mask_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
                 }
-                const bool any_keep = simd_any(keep);
-                if (lane == 0) tg_any_keep = any_keep ? 1u : 0u;
+                const uint km = uint(static_cast<simd_vote::vote_t>(simd_ballot(keep)));
+                if (lane == 0) tg_keep_mask = km;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tg_any_keep == 0u) {
+            const uint km = tg_keep_mask;
+            if (km == 0u) {
                 if (sg == 0 && in_out) {
+                    const int g = tg_g[lane];
+                    const bool in_vis = g >= 0 && g < vis_len;
                     const size_t out_idx = size_t(l) * max_kn + col;
                     DSV41_STORE_SCORE(out_idx, -INFINITY);
                     keys[out_idx] = (COMPACT || in_vis) ? dsv41_score_to_sort_key(-INFINITY, uint(g)) : ~0ul;
@@ -600,12 +678,12 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             }
 
             for (int i = tid; i < tile * (dim / 8); i += tg_threads) {
-                const int col = i / (dim / 8);
+                const int c = i / (dim / 8);
                 const int word = i % (dim / 8);
                 bfloat4 lo = bfloat4(0);
                 bfloat4 hi = bfloat4(0);
-                const int src = first + col < max_kn ? global_row(first + col) : vis_len;
-                if (src >= 0 && src < vis_len) {
+                if (((km >> c) & 1u) != 0u) {
+                    const int src = tg_g[c];
                     const device uchar* k_row = index_k + size_t(src) * IDX_STRIDE;
                     const uint packed = *reinterpret_cast<const device uint*>(k_row + word * 4);
                     const float sc = dsv41_ue8m0_to_f32(k_row[dim / 2 + (word * 8) / GS]);
@@ -622,7 +700,7 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
                         }
                     }
                 }
-                auto* dst = reinterpret_cast<threadgroup bfloat4*>(bank + col * bank_stride + word * 8);
+                auto* dst = reinterpret_cast<threadgroup bfloat4*>(bank + c * bank_stride + word * 8);
                 dst[0] = lo;
                 dst[1] = hi;
             }
@@ -654,21 +732,35 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             dots.store(target);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (sg == 0) {
-                float sum = 0.0f;
-                if (keep) {
-                    for (int h = 0; h < heads; ++h) {
-                        const float dot = float(reduced[h][lane]);
-                        const float relu = dot > 0.0f ? dot : 0.0f;
-                        sum += float(bfloat(relu * float(iw[q_row * heads + h])));
+            const bool red_keep = ((km >> red_c) & 1u) != 0u;
+            float sum = 0.0f;
+            if (red_keep) {
+                for (int j = 0; j < 8; ++j) {
+                    const int h = j * 4 + red_sub;
+                    const float dot = float(reduced[h][red_c]);
+                    const float relu = dot > 0.0f ? dot : 0.0f;
+                    const float term = float(bfloat(relu * tg_iw[h]));
+                    const float t1 = simd_shuffle_xor(term, 1);
+                    const float t2 = simd_shuffle_xor(term, 2);
+                    const float t3 = simd_shuffle_xor(term, 3);
+                    if (red_sub == 0) {
+                        sum += term;
+                        sum += t1;
+                        sum += t2;
+                        sum += t3;
                     }
                 }
-                if (in_out) {
-                    const size_t out_idx = size_t(l) * max_kn + col;
-                    if (COMPACT || in_vis) {
-                        const float score = keep ? float(bfloat(sum)) : -INFINITY;
+            }
+            if (red_sub == 0) {
+                const int out_col = first + red_c;
+                if (out_col < max_kn) {
+                    const int out_g = tg_g[red_c];
+                    const bool out_in_vis = out_g >= 0 && out_g < vis_len;
+                    const size_t out_idx = size_t(l) * max_kn + out_col;
+                    if (COMPACT || out_in_vis) {
+                        const float score = red_keep ? float(bfloat(sum)) : -INFINITY;
                         DSV41_STORE_SCORE(out_idx, score);
-                        keys[out_idx] = dsv41_score_to_sort_key(score, uint(g));
+                        keys[out_idx] = dsv41_score_to_sort_key(score, uint(out_g));
                     } else {
                         DSV41_STORE_SCORE(out_idx, -INFINITY);
                         keys[out_idx] = ~0ul;
@@ -2084,6 +2176,13 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         topk_vis_lens.reserve(eligible.size());
         topk_max_kns.reserve(eligible.size());
 
+        std::vector<IndexerCohortChunkItem> chunk_items;
+        chunk_items.reserve(eligible.size());
+        for (const auto& e : eligible) {
+            chunk_items.push_back({e.slab, e.vis_len, e.compact_blocks != nullptr});
+        }
+        const int compact_slots = cfg.candidate_topk_blocks * cfg.candidate_block_size;
+
         size_t pos = 0;
         while (pos < eligible.size()) {
             std::vector<Array> uniq_slabs;
@@ -2094,39 +2193,27 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             std::vector<size_t> chunk_elig_indices;
             std::vector<Array> block_rows;
             const bool compact = eligible[pos].compact_blocks != nullptr;
-            int chunk_max_kn = 0;
+            int chunk_max_kn = compact ? compact_slots : 0;
 
-            size_t end = pos;
-            while (end < eligible.size() &&
-                   static_cast<int>(end - pos) < kIndexerCohortMaxChunkLanes) {
-                const auto& e = eligible[end];
-                if ((e.compact_blocks != nullptr) != compact) break;
-                const int next_max_kn = compact ? cfg.candidate_topk_blocks * cfg.candidate_block_size
-                                                : std::max(chunk_max_kn, e.vis_len);
-                const int next_count = static_cast<int>(end - pos) + 1;
-                if (next_count > 1 &&
-                    static_cast<int64_t>(next_count) * static_cast<int64_t>(next_max_kn) >
-                        kIndexerCohortBudgetElements) {
-                    break;
-                }
+            const size_t end = indexer_cohort_next_chunk_end(chunk_items, pos, compact_slots);
+            for (size_t idx = pos; idx < end; ++idx) {
+                const auto& e = eligible[idx];
                 int32_t sid = 0;
                 if (auto it = slab_map.find(e.slab); it != slab_map.end()) {
                     sid = it->second;
                 } else {
-                    if (static_cast<int>(uniq_slabs.size()) >= kIndexerCohortMaxSlabs) {
-                        break;
-                    }
                     sid = static_cast<int32_t>(uniq_slabs.size());
                     slab_map.emplace(e.slab, sid);
                     uniq_slabs.push_back(e.slab->index_bytes);
                 }
-                chunk_max_kn = next_max_kn;
+                if (!compact) {
+                    chunk_max_kn = std::max(chunk_max_kn, e.vis_len);
+                }
                 vis_lens.push_back(e.vis_len);
                 slab_ids.push_back(sid);
                 src_rows.push_back(e.row_idx);
-                chunk_elig_indices.push_back(end);
+                chunk_elig_indices.push_back(idx);
                 if (compact) block_rows.push_back(*e.compact_blocks);
-                ++end;
             }
 
             const int c_lanes = static_cast<int>(chunk_elig_indices.size());

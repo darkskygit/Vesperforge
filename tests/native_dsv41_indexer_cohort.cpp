@@ -348,10 +348,54 @@ void test_dispatch_and_guards() {
     require_true(indexer_choose_segments(32768, 1) == 1, "32K must stay single-TG");
     require_true(indexer_choose_segments(65536, 1) == 1, "64K must use wide single-TG");
     require_true(indexer_choose_segments(200000, 32) == 1, "W=32 200K must fall back to wide single-TG");
-    require_true(indexer_choose_segments(200000, 24) == 1, "W=24 200K (segs<=2) must fall back to wide single-TG");
+    require_true(indexer_choose_segments(200000, 24) == 3, "W=24 200K must use 3 segments");
+    require_true(indexer_choose_segments(200000, 16) == 4, "W=16 200K must use 4 segments");
     require_true(indexer_choose_segments(200000, 1) == 32, "W=1 200K must use 32 segments");
-    require_true(indexer_choose_segments(200000, 4) == 12, "W=4 200K must use 12 segments");
+    require_true(indexer_choose_segments(200000, 4) == 16, "W=4 200K must use 16 segments");
     require_true(indexer_choose_segments(1048576, 1) == 32, "W=1 1M must cap at 32 segments");
+
+    auto chunk_sizes = [](const std::vector<IndexerCohortChunkItem>& items, int compact_slots) {
+        std::vector<int> out;
+        size_t pos = 0;
+        while (pos < items.size()) {
+            const size_t end = indexer_cohort_next_chunk_end(items, pos, compact_slots);
+            require_true(end > pos, "chunker must make progress");
+            out.push_back(static_cast<int>(end - pos));
+            pos = end;
+        }
+        return out;
+    };
+    const std::array<int, 4> fake_slabs{0, 1, 2, 3};
+    auto make_4x4 = [&](int vis, bool compact) {
+        std::vector<IndexerCohortChunkItem> items;
+        for (int s = 0; s < 4; ++s) {
+            for (int r = 0; r < 4; ++r) {
+                items.push_back({&fake_slabs[static_cast<size_t>(s)], vis + r, compact});
+            }
+        }
+        return items;
+    };
+    require_true(chunk_sizes(make_4x4(100000, false), 16384) == std::vector<int>({8, 8}),
+                 "4x4 100K must align chunks to {8, 8}");
+    require_true(chunk_sizes(make_4x4(200000, false), 16384) == std::vector<int>({4, 4, 4, 4}),
+                 "4x4 200K must align chunks to {4, 4, 4, 4}");
+    require_true(chunk_sizes(make_4x4(200000, true), 16384) == std::vector<int>({16}),
+                 "4x4 compact 16K must fit in single chunk {16}");
+    {
+        std::vector<IndexerCohortChunkItem> w4r1;
+        for (int s = 0; s < 4; ++s) w4r1.push_back({&fake_slabs[static_cast<size_t>(s)], 200000, false});
+        require_true(chunk_sizes(w4r1, 16384) == std::vector<int>({4}), "4x1 200K must stay single chunk {4}");
+    }
+    {
+        std::vector<IndexerCohortChunkItem> w1r5;
+        for (int r = 0; r < 5; ++r) w1r5.push_back({&fake_slabs[0], 200000 + r, false});
+        require_true(chunk_sizes(w1r5, 16384) == std::vector<int>({5}), "1x5 200K must stay single chunk {5}");
+    }
+    {
+        auto w4r4_1m = make_4x4(1000000, false);
+        require_true(chunk_sizes(w4r4_1m, 16384) == std::vector<int>(16, 1),
+                     "4x4 1M must still respect element budget");
+    }
 
     auto expect_invalid = [](auto&& fn, std::string_view label) {
         bool threw = false;
@@ -847,6 +891,413 @@ void test_sparse_attention_binds_one_global_slab() {
     std::puts("[dsv41 sparse attention] one slab ID across six queries, causal bounds, and prefix parity at 0 ULP");
 }
 
+// Baseline 4-SG single-SG-reduction compact cone kernel for 0-ULP parity and ABBA benchmarking.
+template <bool StoreScores>
+std::vector<Array> ref_indexer_score_nax_compact_4sg_gpu(
+    const Array& iq,
+    const Array& iw,
+    const Array& cand_mask,
+    std::span<const Array> unique_slabs,
+    std::span<const int32_t> vis_lens,
+    std::span<const int32_t> slab_ids,
+    std::span<const int32_t> src_rows,
+    int max_kn,
+    bool uses_cands,
+    int block_size,
+    int mask_words,
+    int idx_stride,
+    int gs,
+    const Array& compact_blocks) {
+    const int c_lanes = static_cast<int>(vis_lens.size());
+    static const auto kernel = [] {
+        std::vector<std::string> inputs{"iq", "iw", "cand_mask", "params", "compact_blocks"};
+        for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
+            inputs.push_back("slab" + std::to_string(s));
+        }
+        std::string body = R"metal(
+        constexpr int tile = 32;
+        constexpr int dim = 128;
+        constexpr int half_dim = 64;
+        constexpr int heads = 32;
+        constexpr int bank_stride = dim + 8;
+        constexpr int dot_stride = tile + 4;
+        constexpr int max_rows = 32;
+        constexpr int tg_threads = 128;
+        const int c_lanes = params[0];
+        const int max_kn = params[1];
+        const int masked = params[2];
+        const int block_size = params[3];
+        const int mask_words = params[4];
+        const int l = int(threadgroup_position_in_grid.y);
+        if (l >= c_lanes) return;
+        const int vis_len = params[6 + l];
+        const int slab_id = params[6 + max_rows + l];
+        const int q_row = params[6 + 2 * max_rows + l];
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lane = int(thread_index_in_simdgroup);
+        const int tid = int(thread_index_in_threadgroup);
+        const int span_first = int(threadgroup_position_in_grid.x) * TILES * tile;
+
+        const device uchar* index_k = slab0;
+        switch (slab_id) {
+        )metal";
+        for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
+            const auto id = std::to_string(s);
+            body += "case " + id + ": index_k = slab" + id + "; break;\n";
+        }
+        body += R"metal(
+        }
+
+        const auto e2m1 = [](uint n) {
+            const uint m = n & 7u;
+            const uint mag = m < 2u ? m * 0x3F000000u : ((126u + (m >> 1)) << 23) | ((m & 1u) << 22);
+            return as_type<float>(((n & 8u) << 28) | mag);
+        };
+        alignas(16) threadgroup bfloat bank[tile * bank_stride];
+        alignas(16) threadgroup bfloat reduced[heads][dot_stride];
+        threadgroup uint tg_any_keep;
+
+        using Extents = metal::dextents<int32_t, 2>;
+        using Strides = metal::array<int32_t, 2>;
+        using DeviceTile = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+        using SharedTile = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+
+        const auto global_row = [&](int col) {
+            const int block = compact_blocks[size_t(l) * (max_kn / block_size) + col / block_size];
+            if (block < 0) return vis_len;
+            const long row = long(block) * long(block_size) + long(col % block_size);
+            return row < long(vis_len) ? int(row) : vis_len;
+        };
+        for (int t = 0; t < TILES; ++t) {
+            const int first = span_first + t * tile;
+            if (first >= max_kn) break;
+            const int col = first + lane;
+            const bool in_out = col < max_kn;
+            const int g = in_out ? global_row(col) : vis_len;
+            const bool in_vis = g >= 0 && g < vis_len;
+
+            bool keep = false;
+            if (sg == 0) {
+                keep = in_vis;
+                if (keep && masked != 0) {
+                    const int b = g / block_size;
+                    keep = ((cand_mask[size_t(l) * mask_words + (b >> 5)] >> (b & 31)) & 1u) != 0u;
+                }
+                const bool any_keep = simd_any(keep);
+                if (lane == 0) tg_any_keep = any_keep ? 1u : 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_any_keep == 0u) {
+                if (sg == 0 && in_out) {
+                    const size_t out_idx = size_t(l) * max_kn + col;
+                    DSV41_STORE_SCORE(out_idx, -INFINITY);
+                    keys[out_idx] = dsv41_score_to_sort_key(-INFINITY, uint(g));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+
+            for (int i = tid; i < tile * (dim / 8); i += tg_threads) {
+                const int col = i / (dim / 8);
+                const int word = i % (dim / 8);
+                bfloat4 lo = bfloat4(0);
+                bfloat4 hi = bfloat4(0);
+                const int src = first + col < max_kn ? global_row(first + col) : vis_len;
+                if (src >= 0 && src < vis_len) {
+                    const device uchar* k_row = index_k + size_t(src) * IDX_STRIDE;
+                    const uint packed = *reinterpret_cast<const device uint*>(k_row + word * 4);
+                    const float sc = dsv41_ue8m0_to_f32(k_row[dim / 2 + (word * 8) / GS]);
+                    for (int j = 0; j < 4; ++j) {
+                        const uint pk = (packed >> (8 * j)) & 0xFFu;
+                        const bfloat even = bfloat(e2m1(pk & 0xFu) * sc);
+                        const bfloat odd = bfloat(e2m1(pk >> 4) * sc);
+                        if (j < 2) {
+                            lo[2 * j] = even;
+                            lo[2 * j + 1] = odd;
+                        } else {
+                            hi[2 * j - 4] = even;
+                            hi[2 * j - 3] = odd;
+                        }
+                    }
+                }
+                auto* dst = reinterpret_cast<threadgroup bfloat4*>(bank + col * bank_stride + word * 8);
+                dst[0] = lo;
+                dst[1] = hi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            DeviceTile query((device bfloat*)iq + size_t(q_row) * heads * dim, Extents(dim, heads), Strides{1, dim});
+            SharedTile key_tile(bank, Extents(dim, tile), Strides{1, bank_stride});
+            constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+                heads, tile, half_dim, false, true, true,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            using Left = decltype(query.template slice<half_dim, heads>(0, 0));
+            using Right = decltype(key_tile.template slice<half_dim, tile>(0, 0));
+            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+            auto lo = op.template get_destination_cooperative_tensor<Left, Right, float>();
+            auto hi = op.template get_destination_cooperative_tensor<Left, Right, float>();
+            for (uint16_t i = 0; i < lo.get_capacity(); ++i) {
+                lo[i] = 0.0f;
+                hi[i] = 0.0f;
+            }
+            auto q_lo = query.template slice<half_dim, heads>(0, 0);
+            auto key_lo = key_tile.template slice<half_dim, tile>(0, 0);
+            op.run(q_lo, key_lo, lo);
+            auto q_hi = query.template slice<half_dim, heads>(half_dim, 0);
+            auto key_hi = key_tile.template slice<half_dim, tile>(half_dim, 0);
+            op.run(q_hi, key_hi, hi);
+            auto dots = op.template get_destination_cooperative_tensor<Left, Right, bfloat>();
+            for (uint16_t i = 0; i < lo.get_capacity(); ++i) dots[i] = bfloat(lo[i] + hi[i]);
+            SharedTile target(&reduced[0][0], Extents(tile, heads), Strides{1, dot_stride});
+            dots.store(target);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0) {
+                float sum = 0.0f;
+                if (keep) {
+                    for (int h = 0; h < heads; ++h) {
+                        const float dot = float(reduced[h][lane]);
+                        const float relu = dot > 0.0f ? dot : 0.0f;
+                        sum += float(bfloat(relu * float(iw[q_row * heads + h])));
+                    }
+                }
+                if (in_out) {
+                    const size_t out_idx = size_t(l) * max_kn + col;
+                    const float score = keep ? float(bfloat(sum)) : -INFINITY;
+                    DSV41_STORE_SCORE(out_idx, score);
+                    keys[out_idx] = dsv41_score_to_sort_key(score, uint(g));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        )metal";
+        return vf::metal_kernel(
+            StoreScores ? "vf_ref_dsv41_indexer_compact_4sg_scores" : "vf_ref_dsv41_indexer_compact_4sg_keys",
+            inputs,
+            StoreScores ? std::vector<std::string>{"scores", "keys"} : std::vector<std::string>{"keys"},
+            body,
+            std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+                quant::kQuantMetalHeader +
+                (StoreScores ? "\n#define DSV41_STORE_SCORE(i, x) scores[i] = (x)\n"
+                             : "\n#define DSV41_STORE_SCORE(i, x) ((void)0)\n"));
+    }();
+
+    std::array<int32_t, 6 + 3 * kIndexerCohortMaxChunkLanes> pvals{};
+    pvals[0] = c_lanes;
+    pvals[1] = max_kn;
+    pvals[2] = uses_cands ? 1 : 0;
+    pvals[3] = block_size;
+    pvals[4] = mask_words;
+    pvals[5] = idx_stride;
+    for (int l = 0; l < c_lanes; ++l) {
+        pvals[6 + l] = vis_lens[static_cast<size_t>(l)];
+        pvals[6 + kIndexerCohortMaxChunkLanes + l] = slab_ids[static_cast<size_t>(l)];
+        pvals[6 + 2 * kIndexerCohortMaxChunkLanes + l] = src_rows[static_cast<size_t>(l)];
+    }
+    auto pbuf = mx::allocator::malloc(sizeof(pvals));
+    std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
+    Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
+
+    std::vector<Array> inputs;
+    inputs.reserve(5 + kIndexerCohortMaxSlabs);
+    inputs.push_back(mx::contiguous(iq));
+    inputs.push_back(mx::contiguous(iw));
+    inputs.push_back(mx::contiguous(cand_mask));
+    inputs.push_back(std::move(params));
+    inputs.push_back(mx::contiguous(compact_blocks));
+    for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
+        const size_t idx = static_cast<size_t>(s) < unique_slabs.size() ? static_cast<size_t>(s) : 0u;
+        inputs.push_back(mx::contiguous(unique_slabs[idx]));
+    }
+
+    const int spans = (max_kn + indexer_nax_tiles * 32 - 1) / (indexer_nax_tiles * 32);
+    const mx::Shape shape{c_lanes, max_kn};
+    auto shapes = StoreScores ? std::vector<mx::Shape>{shape, shape} : std::vector<mx::Shape>{shape};
+    auto dtypes = StoreScores ? std::vector<mx::Dtype>{mx::float32, mx::uint64}
+                              : std::vector<mx::Dtype>{mx::uint64};
+    return kernel(inputs, shapes, dtypes,
+                  {spans * 128, c_lanes, 1}, {128, 1, 1},
+                  {{"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride}},
+                  std::nullopt, false, {});
+}
+
+void test_compact_cone_4sg_and_w16_long_parity() {
+    if (!indexer_nax_route(mx::bfloat16, 32, 128, 32)) {
+        std::puts("[dsv41 compact cone 4sg-red] skipped (NAX unavailable)");
+        return;
+    }
+    constexpr int kHeads = 32;
+    constexpr int kDim = 128;
+    constexpr int kGs = 32;
+    constexpr int kBlock = 8;
+    constexpr int kIdxStride = kDim / 2 + kDim / kGs;
+
+    // 0. Cross-K=64 cancellation and non-associative head-sum adversarial check in compact mode.
+    {
+        constexpr int kS = 512;
+        constexpr int kBlocks = 32;
+        constexpr int kSlots = kBlocks * kBlock;
+        auto major = mx::ones({kS, 96}, mx::bfloat16);
+        auto minor = mx::zeros({kS, 32}, mx::bfloat16);
+        auto k_mat = mx::concatenate({major, minor}, 1);
+        std::array<float, kDim> cancel{};
+        cancel[0] = 1.0f;
+        cancel[64] = -1.0f;
+        cancel[96] = 0x1p-27f;
+        k_mat = mx::slice_update(k_mat, mx::astype(Array(cancel.data(), {1, kDim}), mx::bfloat16),
+                                 {kS - 1, 0}, {kS, kDim});
+        Array slab = quant::pack_fp4_ue8m0_gpu(k_mat, kGs);
+        Array iq = mx::ones({2, kHeads, kDim}, mx::bfloat16);
+        std::vector<float> iw_v(2 * kHeads, 0.0f);
+        for (int r = 0; r < 2; ++r) {
+            iw_v[static_cast<size_t>(r) * kHeads + 0] = 1.0f;
+            iw_v[static_cast<size_t>(r) * kHeads + 1] = 0x1p-24f;
+            iw_v[static_cast<size_t>(r) * kHeads + 2] = 0x1p-24f;
+            iw_v[static_cast<size_t>(r) * kHeads + 3] = 0x1p-24f;
+            iw_v[static_cast<size_t>(r) * kHeads + 4] = 0.5f;
+        }
+        Array iw = mx::astype(Array(iw_v.data(), {2, kHeads}, mx::float32), mx::bfloat16);
+        std::vector<int32_t> blks(2 * kBlocks);
+        for (int r = 0; r < 2; ++r) {
+            for (int j = 0; j < kBlocks; ++j) {
+                blks[static_cast<size_t>(r) * kBlocks + j] = (j == kBlocks - 1) ? (kS / kBlock - 1) : j * 2;
+            }
+        }
+        Array blocks(blks.data(), {2, kBlocks}, mx::int32);
+        Array zmask = make_host_zero_uint32_1x1();
+        mx::eval(slab, iq, iw, blocks, zmask);
+        std::array<Array, 1> slabs{slab};
+        const std::array<int32_t, 2> vis{kS, kS - 1};
+        const std::array<int32_t, 2> sids{0, 0};
+        const std::array<int32_t, 2> src{0, 1};
+        auto want = ref_indexer_score_nax_compact_4sg_gpu<true>(
+            iq, iw, zmask, slabs, vis, sids, src, kSlots, false, kBlock, 1, kIdxStride, kGs, blocks);
+        auto got = indexer_score_nax_cohort_chunk_gpu<true>(
+            iq, iw, zmask, slabs, vis, sids, src, kSlots, false, kBlock, 1, kIdxStride, kGs, &blocks);
+        mx::eval(want);
+        mx::eval(got);
+        require_equal_bits(want[0], got[0], "compact 4sg-red cancel scores");
+        require_equal_bits(want[1], got[1], "compact 4sg-red cancel keys");
+    }
+
+    // 1. W=16 (4 sessions x 4 rows), 200K table, compact_cone 2048 blocks (16,384 slots) bit-exact vs 4-SG ref.
+    {
+        constexpr int kSessions = 4;
+        constexpr int kRowsPerSession = 4;
+        constexpr int kC = kSessions * kRowsPerSession;
+        constexpr int kVis = 200000;
+        constexpr int kTopkBlocks = 2048;
+        constexpr int kCompactSlots = kTopkBlocks * kBlock;
+        const int num_blocks = (kVis + kBlock - 1) / kBlock;
+        const int mask_words = (num_blocks + 31) / 32;
+
+        Array iq = synth_bf16({kC, kHeads, kDim}, 12101u, 0.7f);
+        Array iw = synth_bf16({kC, kHeads}, 12102u, 0.7f);
+        std::vector<Array> slabs;
+        std::vector<int32_t> vis, sids, src;
+        slabs.reserve(kSessions);
+        for (int s = 0; s < kSessions; ++s) {
+            slabs.push_back(quant::pack_fp4_ue8m0_gpu(synth_bf16({kVis, kDim}, 12200u + s * 19u, 0.7f), kGs));
+            for (int r = 0; r < kRowsPerSession; ++r) {
+                vis.push_back(kVis - (kRowsPerSession - 1 - r) * 3);
+                sids.push_back(s);
+                src.push_back(s * kRowsPerSession + r);
+            }
+        }
+        std::vector<int32_t> blk_host(static_cast<size_t>(kC) * kTopkBlocks, -1);
+        std::vector<uint32_t> mask_host(static_cast<size_t>(kC) * mask_words, 0u);
+        for (int r = 0; r < kC; ++r) {
+            const int row_blocks = (vis[static_cast<size_t>(r)] + kBlock - 1) / kBlock;
+            for (int j = 0; j < kTopkBlocks; ++j) {
+                // Include negative pad blocks on row 0 tail and stride across the 200K range.
+                if (r == 0 && j >= kTopkBlocks - 12) {
+                    blk_host[static_cast<size_t>(r) * kTopkBlocks + j] = -1;
+                    continue;
+                }
+                const int b = (j * 11 + r * 3) % row_blocks;
+                blk_host[static_cast<size_t>(r) * kTopkBlocks + j] = b;
+                // Mask out every 9th block to exercise mixed active/masked tiles and all-masked tiles.
+                if ((j % 9) != 0 && !(r == 1 && j >= 64 && j < 96)) {
+                    mask_host[static_cast<size_t>(r) * mask_words + (b >> 5)] |= (1u << (b & 31));
+                }
+            }
+        }
+        Array blocks(blk_host.data(), {kC, kTopkBlocks}, mx::int32);
+        Array mask(mask_host.data(), {kC, mask_words}, mx::uint32);
+        mx::eval(iq, iw, blocks, mask);
+        mx::eval(slabs);
+
+        auto want_keys = ref_indexer_score_nax_compact_4sg_gpu<false>(
+            iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, blocks);
+        auto got_keys = indexer_score_nax_cohort_chunk_gpu<false>(
+            iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, &blocks);
+        mx::eval(want_keys);
+        mx::eval(got_keys);
+        require_equal_bits(want_keys[0], got_keys[0], "compact 4sg-red W=16 200K keys");
+
+        auto want_both = ref_indexer_score_nax_compact_4sg_gpu<true>(
+            iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, blocks);
+        auto got_both = indexer_score_nax_cohort_chunk_gpu<true>(
+            iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, &blocks);
+        mx::eval(want_both);
+        mx::eval(got_both);
+        require_equal_bits(want_both[0], got_both[0], "compact 4sg-red W=16 200K scores");
+        require_equal_bits(want_both[1], got_both[1], "compact 4sg-red W=16 200K both-keys");
+
+        // Also check end-to-end Top-K parity on compact 16,384 slots.
+        std::vector<int32_t> cvis(kC, kCompactSlots);
+        Array want_topk = ref_indexer_topk_256_gpu(want_keys[0], cvis, 512);
+        Array got_topk = indexer_topk_ragged_hist_gpu(got_keys[0], cvis, 512);
+        mx::eval(want_topk, got_topk);
+        require_equal_i32(want_topk, got_topk, "compact 4sg-red W=16 topk");
+
+        // 2. Session-aligned chunking {4, 4, 4, 4} vs unaligned {5, 5, 5, 1} on W=16 200K uncompacted table.
+        Array zmask = make_host_zero_uint32_1x1();
+        auto run_chunked = [&](std::span<const int> sizes) {
+            std::vector<Array> key_chunks;
+            std::vector<int32_t> cids, lrows, cv, cmk;
+            int off = 0;
+            for (size_t ci = 0; ci < sizes.size(); ++ci) {
+                const int cnt = sizes[ci];
+                std::vector<Array> u_slabs;
+                std::vector<int32_t> s_map(kSessions, -1);
+                std::vector<int32_t> v_sub, s_sub, q_sub;
+                int mk = 0;
+                for (int j = 0; j < cnt; ++j) {
+                    const int idx = off + j;
+                    const int sid_g = sids[static_cast<size_t>(idx)];
+                    if (s_map[static_cast<size_t>(sid_g)] < 0) {
+                        s_map[static_cast<size_t>(sid_g)] = static_cast<int32_t>(u_slabs.size());
+                        u_slabs.push_back(slabs[static_cast<size_t>(sid_g)]);
+                    }
+                    mk = std::max(mk, vis[static_cast<size_t>(idx)]);
+                    v_sub.push_back(vis[static_cast<size_t>(idx)]);
+                    s_sub.push_back(s_map[static_cast<size_t>(sid_g)]);
+                    q_sub.push_back(src[static_cast<size_t>(idx)]);
+                    cids.push_back(static_cast<int32_t>(ci));
+                    lrows.push_back(j);
+                    cv.push_back(vis[static_cast<size_t>(idx)]);
+                }
+                for (int j = 0; j < cnt; ++j) cmk.push_back(mk);
+                auto sc = indexer_score_nax_cohort_chunk_gpu<false>(
+                    iq, iw, zmask, u_slabs, v_sub, s_sub, q_sub, mk, false, kBlock, 1, kIdxStride, kGs);
+                key_chunks.push_back(std::move(sc[0]));
+                off += cnt;
+            }
+            return indexer_topk_ragged_hist_chunks_gpu(key_chunks, cids, lrows, cv, cmk, 512);
+        };
+        const std::array<int, 4> old_chunks{5, 5, 5, 1};
+        const std::array<int, 4> new_chunks{4, 4, 4, 4};
+        Array topk_old = run_chunked(old_chunks);
+        Array topk_new = run_chunked(new_chunks);
+        mx::eval(topk_old, topk_new);
+        require_equal_i32(topk_old, topk_new, "W=16 200K aligned {4,4,4,4} vs unaligned {5,5,5,1}");
+        mx::synchronize();
+    }
+
+    std::puts("[dsv41 compact cone 4sg-red & W=16 200K] 0-ULP parity passed");
+}
+
 struct TimingStats {
     double batch_wall_ms = 0.0;
     double wall_ms = 0.0;
@@ -900,7 +1351,7 @@ void run_bench(std::string_view single_mode) {
     constexpr int kReps = 11;
 
     const std::array<int, 5> sizes{16384, 32768, 65536, 131072, 200000};
-    const std::array<int, 3> widths{1, 4, 32};
+    const std::array<int, 4> widths{1, 4, 16, 32};
 
     if (single_mode.empty()) {
         std::puts("op,W,S,ref_batch_wall_ms,new_batch_wall_ms,batch_wall_speedup_pct,ref_wall_ms,new_wall_ms,wall_speedup_pct");
@@ -948,6 +1399,137 @@ void run_bench(std::string_view single_mode) {
             mx::synchronize();
         }
     }
+
+    if (single_mode.empty() && indexer_nax_route(mx::bfloat16, 32, 128, 32)) {
+        constexpr int kHeads = 32;
+        constexpr int kDim = 128;
+        constexpr int kGs = 32;
+        constexpr int kBlock = 8;
+        constexpr int kIdxStride = kDim / 2 + kDim / kGs;
+        constexpr int kSessions = 4;
+        constexpr int kRowsPerSession = 4;
+        constexpr int kC = kSessions * kRowsPerSession;
+        constexpr int kVis200 = 200000;
+        constexpr int kVis100 = 100000;
+        constexpr int kTopkBlocks = 2048;
+        constexpr int kCompactSlots = kTopkBlocks * kBlock;
+        const int num_blocks = (kVis200 + kBlock - 1) / kBlock;
+        const int mask_words = (num_blocks + 31) / 32;
+
+        Array iq = synth_bf16({kC, kHeads, kDim}, 22101u, 0.7f);
+        Array iw = synth_bf16({kC, kHeads}, 22102u, 0.7f);
+        std::vector<Array> slabs200;
+        std::vector<int32_t> vis200, vis100, sids, src;
+        for (int s = 0; s < kSessions; ++s) {
+            slabs200.push_back(quant::pack_fp4_ue8m0_gpu(synth_bf16({kVis200, kDim}, 22200u + s * 17u, 0.7f), kGs));
+            for (int r = 0; r < kRowsPerSession; ++r) {
+                vis200.push_back(kVis200 - (kRowsPerSession - 1 - r));
+                vis100.push_back(kVis100 - (kRowsPerSession - 1 - r));
+                sids.push_back(s);
+                src.push_back(s * kRowsPerSession + r);
+            }
+        }
+        std::vector<int32_t> blk_host(static_cast<size_t>(kC) * kTopkBlocks, 0);
+        std::vector<uint32_t> mask_host(static_cast<size_t>(kC) * mask_words, 0u);
+        for (int r = 0; r < kC; ++r) {
+            for (int j = 0; j < kTopkBlocks; ++j) {
+                const int b = (j * 11 + r * 3) % num_blocks;
+                blk_host[static_cast<size_t>(r) * kTopkBlocks + j] = b;
+                mask_host[static_cast<size_t>(r) * mask_words + (b >> 5)] |= (1u << (b & 31));
+            }
+        }
+        Array blocks(blk_host.data(), {kC, kTopkBlocks}, mx::int32);
+        Array mask(mask_host.data(), {kC, mask_words}, mx::uint32);
+        Array zmask = make_host_zero_uint32_1x1();
+        mx::eval(iq, iw, blocks, mask, zmask);
+        mx::eval(slabs200);
+        mx::synchronize();
+
+        auto print_abba = [&](const char* op, int w, int s, auto&& fn_ref, auto&& fn_new, int iters) {
+            auto a1 = measure_kernel(fn_ref, kWarmup, kReps, iters);
+            auto b1 = measure_kernel(fn_new, kWarmup, kReps, iters);
+            auto b2 = measure_kernel(fn_new, kWarmup, kReps, iters);
+            auto a2 = measure_kernel(fn_ref, kWarmup, kReps, iters);
+            const double ref_b = 0.5 * (a1.batch_wall_ms + a2.batch_wall_ms);
+            const double new_b = 0.5 * (b1.batch_wall_ms + b2.batch_wall_ms);
+            const double ref_w = 0.5 * (a1.wall_ms + a2.wall_ms);
+            const double new_w = 0.5 * (b1.wall_ms + b2.wall_ms);
+            const double sp_b = (ref_b - new_b) / ref_b * 100.0;
+            const double sp_w = (ref_w - new_w) / ref_w * 100.0;
+            std::printf("%s,%d,%d,%.4f,%.4f,%+.2f%%,%.4f,%.4f,%+.2f%%\n",
+                        op, w, s, ref_b, new_b, sp_b, ref_w, new_w, sp_w);
+            mx::synchronize();
+        };
+
+        // Compact cone 4-SG parallel reduction vs serial SG0 baseline ABBA (W=1, 4, 16).
+        for (int w : {1, 4, 16}) {
+            Array b_sub = mx::slice(blocks, {0, 0}, {w, kTopkBlocks});
+            Array m_sub = mx::slice(mask, {0, 0}, {w, mask_words});
+            std::span<const int32_t> v_sub(vis200.data(), static_cast<size_t>(w));
+            std::span<const int32_t> s_sub(sids.data(), static_cast<size_t>(w));
+            std::span<const int32_t> q_sub(src.data(), static_cast<size_t>(w));
+            mx::eval(b_sub, m_sub);
+            auto fn_ref = [&]() {
+                return ref_indexer_score_nax_compact_4sg_gpu<false>(
+                    iq, iw, m_sub, slabs200, v_sub, s_sub, q_sub, kCompactSlots, true,
+                    kBlock, mask_words, kIdxStride, kGs, b_sub)[0];
+            };
+            auto fn_new = [&]() {
+                return indexer_score_nax_cohort_chunk_gpu<false>(
+                    iq, iw, m_sub, slabs200, v_sub, s_sub, q_sub, kCompactSlots, true,
+                    kBlock, mask_words, kIdxStride, kGs, &b_sub)[0];
+            };
+            print_abba("compact_cone", w, kCompactSlots, fn_ref, fn_new, 4);
+        }
+
+        // Session-aligned chunking ABBA: 200K {5,5,5,1} vs {4,4,4,4} and 100K {10,6} vs {8,8}.
+        auto run_chunk_plan = [&](const std::vector<int32_t>& vis_vec, std::span<const int> plan, bool store_scores) {
+            std::vector<Array> key_chunks;
+            std::vector<int32_t> cids, lrows, cv, cmk;
+            int off = 0;
+            for (size_t ci = 0; ci < plan.size(); ++ci) {
+                const int cnt = plan[ci];
+                std::vector<Array> u_slabs;
+                std::vector<int32_t> s_map(kSessions, -1);
+                std::vector<int32_t> v_sub, s_sub, q_sub;
+                int mk = 0;
+                for (int j = 0; j < cnt; ++j) {
+                    const int idx = off + j;
+                    const int sg_id = sids[static_cast<size_t>(idx)];
+                    if (s_map[static_cast<size_t>(sg_id)] < 0) {
+                        s_map[static_cast<size_t>(sg_id)] = static_cast<int32_t>(u_slabs.size());
+                        u_slabs.push_back(slabs200[static_cast<size_t>(sg_id)]);
+                    }
+                    mk = std::max(mk, vis_vec[static_cast<size_t>(idx)]);
+                    v_sub.push_back(vis_vec[static_cast<size_t>(idx)]);
+                    s_sub.push_back(s_map[static_cast<size_t>(sg_id)]);
+                    q_sub.push_back(src[static_cast<size_t>(idx)]);
+                    cids.push_back(static_cast<int32_t>(ci));
+                    lrows.push_back(j);
+                    cv.push_back(vis_vec[static_cast<size_t>(idx)]);
+                }
+                for (int j = 0; j < cnt; ++j) cmk.push_back(mk);
+                auto sc = store_scores
+                    ? indexer_score_nax_cohort_chunk_gpu<true>(
+                          iq, iw, zmask, u_slabs, v_sub, s_sub, q_sub, mk, false, kBlock, 1, kIdxStride, kGs)
+                    : indexer_score_nax_cohort_chunk_gpu<false>(
+                          iq, iw, zmask, u_slabs, v_sub, s_sub, q_sub, mk, false, kBlock, 1, kIdxStride, kGs);
+                key_chunks.push_back(std::move(sc.back()));
+                off += cnt;
+            }
+            return indexer_topk_ragged_hist_chunks_gpu(key_chunks, cids, lrows, cv, cmk, kTopk);
+        };
+        const std::array<int, 4> p200_old{5, 5, 5, 1};
+        const std::array<int, 4> p200_new{4, 4, 4, 4};
+        print_abba("chunk_align_l20", kC, kVis200,
+                   [&]() { return run_chunk_plan(vis200, p200_old, true); },
+                   [&]() { return run_chunk_plan(vis200, p200_new, true); }, 2);
+        const std::array<int, 2> p100_old{10, 6};
+        const std::array<int, 2> p100_new{8, 8};
+        print_abba("chunk_align_100k", kC, kVis100,
+                   [&]() { return run_chunk_plan(vis100, p100_old, false); },
+                   [&]() { return run_chunk_plan(vis100, p100_new, false); }, 2);
+    }
 }
 
 }  // namespace
@@ -979,5 +1561,6 @@ int main(int argc, char** argv) {
     test_stock_mlx_parity();
     test_sparse_attention_binds_one_global_slab();
     test_grouped_slab_scorer_parity();
+    test_compact_cone_4sg_and_w16_long_parity();
     return 0;
 }
