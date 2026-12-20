@@ -136,8 +136,8 @@ void check_exact_cohort_gate() {
     require(same(dsv::moe_gate_cohort_logits(x, lengths, weights, gate, true), stock_logits),
             "batched cohort gate logits changed bits");
 
-    const std::vector<uint8_t> image{255};
-    const std::vector<uint8_t> trailing_image{0, 1};
+    const std::vector<uint8_t> image{dsv::kRouteRowImage};
+    const std::vector<uint8_t> trailing_image{dsv::kRouteRowDefault, dsv::kRouteRowImage};
     const std::vector<uint8_t> empty;
     std::vector<const std::vector<uint8_t>*> masks(rows, nullptr);
     for (const bool masked : {false, true}) {
@@ -146,8 +146,8 @@ void check_exact_cohort_gate() {
             masks.front() = masks[16] = masks.back() = &image;
             masks[15] = &trailing_image;
             masks[17] = &empty;
-            image_rows.resize(rows, 0);
-            image_rows.front() = image_rows[16] = image_rows.back() = 1;
+            image_rows.resize(rows, dsv::kRouteRowDefault);
+            image_rows.front() = image_rows[16] = image_rows.back() = dsv::kRouteRowImage;
         }
         const auto stock = dsv::moe_route(stock_logits, image_rows, weights, gate, cfg);
         const auto batched = dsv::moe_gate_cohort(x, lengths, masks, weights, gate, cfg, true);

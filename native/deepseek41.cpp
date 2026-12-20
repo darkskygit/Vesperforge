@@ -2460,11 +2460,11 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
     std::map<int, Array> union_tables;
     std::map<std::pair<int, int>, moe_fused::CompactRouteTable> compact_tables;
     std::map<std::tuple<int, int, int>, Array> wact_inputs;
-    std::vector<Array> hc_inputs;
+    std::vector<Array> held_inputs;
     std::vector<Array> roots;
     auto clear_temps = [&]() noexcept {
         roots.clear();
-        hc_inputs.clear();
+        held_inputs.clear();
         wact_inputs.clear();
         compact_tables.clear();
         union_tables.clear();
@@ -2883,19 +2883,19 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
         if (!hc_post_shapes.empty()) {
             using dsv41_prefill_seg::hc_post_streams;
-            hc_inputs.reserve(hc_post_shapes.size() * 4u + 4u);
+            held_inputs.reserve(hc_post_shapes.size() * 4u + 5u);
             for (const int rows : {1, 4}) {
                 Array hc_post_vec = mx::zeros({rows, hc_post_streams}, mx::float32);
                 Array hc_comb = mx::zeros({rows, hc_post_streams, hc_post_streams}, mx::float32);
-                hc_inputs.push_back(hc_post_vec);
-                hc_inputs.push_back(hc_comb);
+                held_inputs.push_back(hc_post_vec);
+                held_inputs.push_back(hc_comb);
                 for (const auto& shape : hc_post_shapes) {
                     const int topk = shape.first;
                     const int dim = shape.second;
                     Array down = mx::zeros({rows, topk, dim}, mx::bfloat16);
                     Array residual = mx::zeros({rows, hc_post_streams, dim}, mx::bfloat16);
-                    hc_inputs.push_back(down);
-                    hc_inputs.push_back(residual);
+                    held_inputs.push_back(down);
+                    held_inputs.push_back(residual);
                     if (auto out = moe_sum_routed_shared_hc_post(
                             down, zeros_for(rows, dim), residual, hc_post_vec, hc_comb)) {
                         roots.push_back(std::move(*out));
@@ -2903,6 +2903,89 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 }
             }
         }
+        if (cfg.hc_mult == 4 && cfg.hidden_size == 5120) {
+            const int streams = cfg.hc_mult;
+            const int dim = cfg.hidden_size;
+            const int k = streams * dim;
+            const Array fn = mx::zeros({24, k}, mx::float32);
+            const Array residual = mx::contiguous(mx::zeros({8, streams, dim}, mx::bfloat16));
+            for (int rows = 1; rows <= 8; ++rows) {
+                roots.push_back(detail::hc_proj_tiled_gpu(
+                    mx::slice(residual, {0, 0, 0}, {rows, streams, dim}), fn, rows, k));
+            }
+
+            // MLX specializes the mix buffers by address space at eight elements.
+            for (const int rows : {1, 2}) {
+                const Array h = mx::slice(residual, {0, 0, 0}, {rows, streams, dim});
+                const Array pre = make_identity_pre_mix(rows, streams);
+                const Array post = mx::zeros({rows, streams}, mx::float32);
+                const Array comb = mx::zeros({rows, streams, streams}, mx::float32);
+                for (const auto dtype : {mx::bfloat16, mx::float32}) {
+                    const Array weight = mx::ones({dim}, dtype);
+                    roots.push_back(detail::hc_pre_norm_rms_gpu(h, pre, weight, rows, cfg.norm_eps).first);
+                    roots.push_back(detail::hc_post_pre_norm_rms_gpu(
+                        zeros_for(rows, dim), h, post, comb, pre, weight, rows, cfg.norm_eps).x_out);
+                }
+            }
+        }
+        if (cfg.moe_experts == 384 && cfg.hidden_size == 5120) {
+            const Array gate = mx::zeros({cfg.moe_experts, cfg.hidden_size}, mx::float32);
+            for (const int rows : {1, 2, 3, 4}) {
+                roots.push_back(moe_gate_four_row_logits(zeros_for(rows, cfg.hidden_size), gate));
+            }
+        }
+
+        const auto packed_bf16_zeros = [](int rows, int cols) {
+            const size_t bytes = static_cast<size_t>(rows) * cols * mx::bfloat16.size();
+            auto buffer = mx::allocator::malloc(bytes);
+            std::memset(buffer.buffer().raw_ptr(), 0, bytes);
+            return Array(std::move(buffer), {rows, cols}, mx::bfloat16);
+        };
+        const Array inv_freqs = mx::zeros({cfg.rope_head_dim / 2}, mx::float32);
+        if (cfg.rope_head_dim > 0 && cfg.rope_head_dim % 4 == 0 && cfg.head_dim % 4 == 0) {
+            const Array positions({0}, {1}, mx::int32);
+            const int cols = cfg.num_heads * cfg.head_dim;
+            roots.push_back(rope::apply_q_tail_rope_gpu(
+                packed_bf16_zeros(1, cols), cfg.num_heads, inv_freqs, positions, cfg.rope_head_dim));
+            // Keep the second input alive through evaluation to warm the copy pipeline.
+            held_inputs.push_back(packed_bf16_zeros(1, cols));
+            roots.push_back(rope::apply_q_tail_rope_gpu(
+                held_inputs.back(), cfg.num_heads, inv_freqs, positions, cfg.rope_head_dim));
+        }
+        if (rms_norm_one_simdgroup(cfg.head_dim) && cfg.swa_main_group_size <= 64) {
+            for (const int width : {1, 4}) {
+                const Array raw = packed_bf16_zeros(width, cfg.head_dim);
+                const std::vector<int> starts(width, 0);
+                for (const auto dtype : {mx::bfloat16, mx::float32}) {
+                    const SwaKvNorm norm{mx::ones({cfg.head_dim}, dtype), cfg.norm_eps};
+                    std::vector<PagedSwaRing> rings;
+                    rings.reserve(width);
+                    for (int lane = 0; lane < width; ++lane) {
+                        rings.emplace_back(1, 1, cfg.packed_swa_bytes_per_row());
+                    }
+                    std::vector<PagedSwaRing*> ring_ptrs;
+                    for (auto& ring : rings) ring_ptrs.push_back(&ring);
+                    auto outputs = swa_write_cohort_gpu(
+                        raw, inv_freqs, starts, ring_ptrs, cfg.rope_head_dim, cfg.swa_main_group_size, &norm);
+                    roots.push_back(std::move(outputs.front()));
+                }
+            }
+        }
+        if (cfg.candidate_source_layer >= 0 && cfg.candidate_block_size == 8 &&
+            indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
+            const int block = cfg.candidate_block_size;
+            const Array keys = mx::zeros({block, cfg.packed_index_k_bytes_per_row()}, mx::uint8);
+            for (const int rows : {1, 2}) {
+                // Use device buffers as in decode and point every candidate at block zero.
+                const mx::Shape candidate_shape{rows, 8};
+                roots.push_back(indexer_cone_score_nax_gpu(
+                    mx::zeros({rows, cfg.index_n_heads, cfg.index_head_dim}, mx::bfloat16),
+                    zeros_for(rows, cfg.index_n_heads), keys,
+                    mx::zeros(candidate_shape, mx::int32), mx::ones(candidate_shape, mx::uint32),
+                    block - 1, 1, cfg.index_k_group_size));
+            }
+        }
+
         // Compile each Trellis geometry once. NAX GPUs run nax_rows (buckets
         // 1, 3, 6, 16) and dense_prefill_nax, skipping scalar dense_decode.
         // Non-NAX GPUs compile scalar dense_decode and dense_prefill_exact.

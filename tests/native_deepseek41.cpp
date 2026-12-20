@@ -8987,12 +8987,19 @@ void test_decode_kernel_prewarm() {
     const size_t expected_moe_dispatches =
         moe_fused::enabled() ? (moe_fused::batch_enabled() ? (3u * 2u + 2u + 2u * 3u) : 3u) : 0u;
     const size_t expected_hc_dispatches = 2u * 2u;
+    // Eight mHC projection row counts, two mHC norm kernels with two row counts and two weight types,
+    // four gate tails, two query RoPE paths, and two SWA widths per norm type.
+    const size_t expected_fused_dispatches = 8u + 2u * 2u * 2u + 4u + 2u + 2u * 2u;
+    const auto& geom = model.config;
+    const size_t expected_cone_dispatches =
+        indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;
     require_true(stats.affine_shapes == 7u, "expected 7 deduplicated affine shapes");
     require_true(stats.shared_shapes == 2u, "expected 2 deduplicated shared_ffn shapes");
     require_true(stats.dispatches ==
                      stats.affine_shapes * 3u + stats.shared_shapes +
-                         expected_moe_dispatches + expected_hc_dispatches,
-                 "expected affine, shared_ffn, routed moe, and hc_post prewarm dispatches");
+                         expected_moe_dispatches + expected_hc_dispatches +
+                         expected_fused_dispatches + expected_cone_dispatches,
+                 "expected one prewarm dispatch per decode kernel variant");
     require_true(affine_gemv::calls == 17u, "prewarm_decode must restore affine_gemv::calls");
     require_true(shared_ffn::calls == 23u, "prewarm_decode must restore shared_ffn::calls");
     require_true(moe_fused::calls == 31u, "prewarm_decode must restore moe_fused::calls");

@@ -267,13 +267,13 @@ void check_clock_and_rollback(const vf::Model& model, Store& store, const Array&
     store.restore(cold, 3, true);
     auto& cache = cold.layers[0].attention;
     auto& pool = *cache.paged;
-    const auto turn = cold.savepoint();
+    const auto turn = cold.savepoint(false);
     auto k = noise({2, 1, 256}, 81);
     auto v = noise({2, 1, 256}, 82);
     cache.paged->append(k, v, length);
     cache.kv_length = length + 1;
     const int dirty = pool.physical_page(length / 32);
-    const auto step = cold.savepoint();
+    const auto step = cold.savepoint(true);
     auto appended_k = noise({2, 32, 256}, 83);
     auto appended_v = noise({2, 32, 256}, 84);
     pool.append(appended_k, appended_v, length + 1);
