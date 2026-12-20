@@ -160,9 +160,9 @@ inline constexpr auto decode_union_source = R"metal(
     };
     threadgroup DecodeUnionStage stage;
     threadgroup half xh_blk[H_TILE][ROT];
-    threadgroup float xsum_blk[H_TILE][GROUPS];
 
-    auto rotate_block = [&](uint h_idx, uint src_row, int first_rot) {
+    // Lane g of each simdgroup returns group sum g for simd_broadcast.
+    auto rotate_block = [&](uint h_idx, uint src_row, int first_rot) -> float {
         constexpr int VPL = ROT / 128;
         constexpr int Q = ROT / 4;
         const auto in = x + size_t(src_row) * (DN ? 2 * K : K) + first_rot;
@@ -170,7 +170,8 @@ inline constexpr auto decode_union_source = R"metal(
             if constexpr (DN) return trellis_swiglu(float(in[i]), float(in[K + i]), limit);
             return float(in[i]);
         };
-        if (tid < GROUPS) {
+        float xsum = 0.0f;
+        if (lane < uint(GROUPS)) {
             float v[GROUPS];
             #pragma unroll
             for (int i = 0; i < GROUPS; ++i) {
@@ -185,7 +186,7 @@ inline constexpr auto decode_union_source = R"metal(
                     }
                 }
             }
-            xsum_blk[h_idx][tid] = float(XG) * v[tid];
+            xsum = float(XG) * v[lane];
         }
         if constexpr (SINGLE_ROW || VPL <= 4) {
             float u[VPL];
@@ -250,6 +251,7 @@ inline constexpr auto decode_union_source = R"metal(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        return xsum;
     };
 
     auto run_exact = [&](uint h0, auto h_tag) {
@@ -257,6 +259,7 @@ inline constexpr auto decode_union_source = R"metal(
         uint hits[H];
         uint src_rows[H];
         float total[H];
+        float xsum[H];
         #pragma unroll
         for (uint h = 0u; h < H; ++h) {
             hits[h] = get_hit(h0 + h);
@@ -268,7 +271,7 @@ inline constexpr auto decode_union_source = R"metal(
             if (first_rot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint h = 0u; h < H; ++h) {
-                rotate_block(h, src_rows[h], first_rot);
+                xsum[h] = rotate_block(h, src_rows[h], first_rot);
             }
             #pragma unroll
             for (int g = 0; g < GROUPS; ++g) {
@@ -315,7 +318,7 @@ inline constexpr auto decode_union_source = R"metal(
                 }
                 #pragma unroll
                 for (uint h = 0u; h < H; ++h) {
-                    const float offset = centre * xsum_blk[h][g];
+                    const float offset = centre * simd_broadcast(xsum[h], ushort(g));
                     total[h] += (acc[h] * 64.0f) - offset;
                 }
             }
@@ -365,21 +368,18 @@ inline constexpr auto decode_union_source = R"metal(
         }
     } else {
         auto run_general = [&](uint h0, uint n_hits) {
-            uint hits[H_TILE];
-            uint src_rows[H_TILE];
             float total[H_TILE];
+            float xsum[H_TILE];
             #pragma unroll
             for (uint h = 0u; h < uint(H_TILE); ++h) {
-                const uint idx = h < n_hits ? h : 0u;
-                hits[h] = get_hit(h0 + idx);
-                src_rows[h] = DN ? hits[h] : (hits[h] / uint(TOPK));
                 total[h] = 0.0f;
             }
             auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow_load, kc_load, grp_load);
             for (int first_rot = 0; first_rot < K; first_rot += ROT) {
                 if (first_rot > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint h = 0u; h < n_hits; ++h) {
-                    rotate_block(h, src_rows[h], first_rot);
+                    const uint hit = get_hit(h0 + h);
+                    xsum[h] = rotate_block(h, DN ? hit : (hit / uint(TOPK)), first_rot);
                 }
                 #pragma unroll
                 for (int g = 0; g < GROUPS; ++g) {
@@ -429,7 +429,7 @@ inline constexpr auto decode_union_source = R"metal(
                     #pragma unroll
                     for (uint h = 0u; h < uint(H_TILE); ++h) {
                         if (h < n_hits) {
-                            const float offset = centre * xsum_blk[h][g];
+                            const float offset = centre * simd_broadcast(xsum[h], ushort(g));
                             total[h] += (acc[h] * 64.0f) - offset;
                         }
                     }
@@ -446,7 +446,7 @@ inline constexpr auto decode_union_source = R"metal(
             for (uint h = sg; h < n_hits; h += 4u) {
                 float zz[4];
                 trellis_exact_fwht128_row(stage.epilogue[h], expert_rs, rs_scale, expert_osign, col, lane, zz);
-                const uint hit = hits[h];
+                const uint hit = get_hit(h0 + h);
                 if constexpr (DN) {
                     const float rw = route_w[hit];
                     device bfloat* dst = (device bfloat*)y + size_t(hit) * N + col + rb;

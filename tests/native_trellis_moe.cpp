@@ -568,7 +568,7 @@ void check_decode_union_fp32_rot_and_hits() {
             weights.finalize_trellis();
             const auto& bank = *weights.trellis_experts("rbank");
 
-            constexpr int max_m = 8;
+            constexpr int max_m = 16;
             std::vector<Bf> xs(size_t(max_m) * hidden);
             for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
             std::vector<float> ws(size_t(max_m) * k_topk);
@@ -576,11 +576,11 @@ void check_decode_union_fp32_rot_and_hits() {
             const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
             const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
 
-            // Cover M=1 (single row) and exact 4/5/8 same-expert hits on expert 0.
-            for (const int m : {1, 4, 5, 8}) {
+            // Cover M=1 (single row) and exact 2 to 16 same-expert hits on expert 0.
+            for (const int m : {1, 2, 3, 4, 5, 8, 16}) {
                 std::vector<uint32_t> ids(size_t(m) * k_topk);
                 for (int r = 0; r < m; ++r) {
-                    ids[size_t(r) * k_topk] = 0u; // exact m hits on expert 0 (1, 4, 5, 8)
+                    ids[size_t(r) * k_topk] = 0u; // exact m hits on expert 0
                     ids[size_t(r) * k_topk + 1] = uint32_t(1 + (r % (k_experts - 1)));
                 }
                 const Array x = mx::contiguous(mx::slice(x_all, {0, 0}, {m, hidden}));
@@ -620,7 +620,7 @@ void check_decode_union_fp32_rot_and_hits() {
             }
         }
     }
-    std::cout << "PASS decode_union FP32 gu 0-ULP, ROT={512,1024} M={1,4,5,8} exact 4/5/8 same-expert hits\n";
+    std::cout << "PASS decode_union FP32 gu 0-ULP, ROT={512,1024} M={1,2,3,4,5,8,16} exact same-expert hits\n";
 }
 
 void check_decode_union_poisoned_pool() {
