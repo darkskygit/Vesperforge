@@ -339,7 +339,8 @@ vector directly after checking source and trust at launch. CLI templates are exc
 ### Process and JavaScript carriers
 
 A command carrier declares `run = ["./worker", "fixed-argument"]` with an executable inside the
-plugin directory. A JavaScript carrier declares `entry = "plugin.js"`. The host starts a fresh
+plugin directory. A JavaScript carrier declares `entry = "plugin.js"` or an ordered static list
+`entries = ["src/01_core.js", "src/02_service.js"]` evaluated sequentially in one QuickJS context. The host starts a fresh
 child per RPC against a staged copy of the approved entry bytes. A command tool can request
 `sandbox = "workspace-write"` within host policy. JavaScript and probe, guard, hook and driver
 requests use a read-only, network-disabled policy.

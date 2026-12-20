@@ -365,7 +365,12 @@ impl Default for RecordsSpec {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginRunner {
     Declarative,
-    JsWorker { entry: String },
+    JsWorker {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        entry: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entries: Vec<String>,
+    },
     Command { argv: Vec<String> },
 }
 

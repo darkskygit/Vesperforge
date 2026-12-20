@@ -1,6 +1,7 @@
 //! Run classic JavaScript plugins through the supervisor's bounded stdio protocol.
 
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::io::{self, BufRead, Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub const DEFAULT_MAX_INTERRUPT_POLLS: u64 = 250_000;
 const LOG_LIMIT: usize = 8 * 1024;
 const ERROR_CHARS: usize = 1024;
 const BOOTSTRAP: &[u8] = b"const module = { exports: {} }; const exports = module.exports; module;";
+const ENTRY_FRAME_PREFIX: &[u8] = b"/*#vf-entry:";
 
 pub(crate) fn interrupt_budget(timeout: Duration) -> Duration {
     // Reserve time for spawn and response delivery without exceeding short host budgets.
@@ -232,15 +234,16 @@ fn execute(
     let (deadline, interrupted) = interrupt(&runtime, timeout, max_interrupt_polls);
     let compiler = Context::custom::<(Eval, RegExpCompiler)>(&runtime).map_err(|err| err.to_string())?;
     let result = context.with(|ctx| {
-        install_globals(&ctx, logs).map_err(|err| js_error(&ctx, err, deadline, &interrupted))?;
-        let module = run_script(&compiler, &ctx, BOOTSTRAP, deadline, &interrupted)?
+        install_globals(&ctx, logs)
+            .map_err(|err| js_error(&ctx, err, deadline, &interrupted, false))?;
+        let module = run_script(&compiler, &ctx, "bootstrap.js", BOOTSTRAP, deadline, &interrupted)?
             .into_object()
             .ok_or("cannot initialize the JavaScript module")?;
-        run_script(&compiler, &ctx, source, deadline, &interrupted)?;
+        run_entry(&compiler, &ctx, source, deadline, &interrupted)?;
         module
             .get("exports")
             .and_then(|exports| dispatch(&ctx, exports, call))
-            .map_err(|err| js_error(&ctx, err, deadline, &interrupted))
+            .map_err(|err| js_error(&ctx, err, deadline, &interrupted, false))
     });
     if interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return Err("JavaScript request timed out".into());
@@ -296,7 +299,7 @@ impl ServiceVm {
         let output = Rc::new(RefCell::new(String::new()));
         let logs = Rc::new(RefCell::new(Vec::new()));
         let handler = context.with(|ctx| {
-            let convert = |err| js_error(&ctx, err, deadline, &interrupted);
+            let convert = |err| js_error(&ctx, err, deadline, &interrupted, false);
             install_globals(&ctx, &logs).map_err(convert)?;
             let host = Object::new(ctx.clone()).map_err(convert)?;
             let out = output.clone();
@@ -310,9 +313,9 @@ impl ServiceVm {
                 Ok(())
             })).map_err(convert)?;
             ctx.globals().set("host", host).map_err(convert)?;
-            let module = run_script(&compiler, &ctx, BOOTSTRAP, deadline, &interrupted)?
+            let module = run_script(&compiler, &ctx, "bootstrap.js", BOOTSTRAP, deadline, &interrupted)?
                 .into_object().ok_or("cannot initialize the service module")?;
-            run_script(&compiler, &ctx, source, deadline, &interrupted)?;
+            run_entry(&compiler, &ctx, source, deadline, &interrupted)?;
             let exports: Object = module.get("exports").map_err(convert)?;
             let handler: Function = exports.get("service").map_err(convert)?;
             Ok::<_, String>(Persistent::save(&ctx, handler))
@@ -329,7 +332,7 @@ impl ServiceVm {
                 let handler = self.handler.clone().restore(&ctx)?;
                 handler.call::<_, ()>((ctx.json_parse(input.to_string())?,))
             };
-            call().map_err(|err| js_error(&ctx, err, deadline, &interrupted))
+            call().map_err(|err| js_error(&ctx, err, deadline, &interrupted, false))
         });
         let frames = self.output.take();
         let logs = self.logs.take();
@@ -378,13 +381,68 @@ fn install_globals(ctx: &Ctx<'_>, logs: &Rc<RefCell<Vec<u8>>>) -> rquickjs::Resu
     globals.set("console", console)
 }
 
-fn run_script<'js>(
+fn parse_framed_entries(source: &[u8]) -> Result<Option<Vec<(&str, &[u8])>>, String> {
+    fn parse_one(chunk: &[u8]) -> Option<(&str, &[u8], &[u8])> {
+        let after_prefix = chunk.strip_prefix(ENTRY_FRAME_PREFIX)?;
+        let end_header = after_prefix.windows(3).position(|window| window == b"*/\n")?;
+        let header = std::str::from_utf8(&after_prefix[..end_header]).ok()?;
+        let (len_str, path) = header.split_once(':')?;
+        let byte_len: usize = len_str.parse().ok()?;
+        if path.is_empty() || path.contains('\0') {
+            return None;
+        }
+        let body_start = end_header + 3;
+        if after_prefix.len() - body_start < byte_len {
+            return None;
+        }
+        let body = &after_prefix[body_start..body_start + byte_len];
+        let next = &after_prefix[body_start + byte_len..];
+        Some((path, body, next))
+    }
+    if !source.starts_with(ENTRY_FRAME_PREFIX) {
+        return Ok(None);
+    }
+    let mut entries = Vec::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        let Some((path, body, next)) = parse_one(rest) else {
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            return Err("corrupted framed entry".to_owned());
+        };
+        entries.push((path, body));
+        rest = next;
+    }
+    Ok(if entries.is_empty() { None } else { Some(entries) })
+}
+
+fn run_entry<'js>(
     compiler: &Context,
     ctx: &Ctx<'js>,
     source: &[u8],
     deadline: Instant,
     interrupted: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(entries) = parse_framed_entries(source)? {
+        for (path, body) in entries {
+            run_script(compiler, ctx, path, body, deadline, interrupted)?;
+        }
+    } else {
+        run_script(compiler, ctx, "entry.js", source, deadline, interrupted)?;
+    }
+    Ok(())
+}
+
+fn run_script<'js>(
+    compiler: &Context,
+    ctx: &Ctx<'js>,
+    filename: &str,
+    source: &[u8],
+    deadline: Instant,
+    interrupted: &AtomicBool,
 ) -> Result<JsValue<'js>, String> {
+    let filename = CString::new(filename).map_err(|_| "invalid JavaScript filename".to_owned())?;
     let mut source = source.to_vec();
     source.push(0);
     let target = ctx.as_raw().as_ptr();
@@ -398,28 +456,28 @@ fn run_script<'js>(
             raw,
             source.as_ptr().cast(),
             (source.len() - 1) as _,
-            c"entry.js".as_ptr(),
+            filename.as_ptr(),
             (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY | qjs::JS_EVAL_FLAG_STRICT)
                 as _,
         );
         if qjs::JS_IsException(compiled) {
-            return Err(js_error(&origin, Error::Exception, deadline, interrupted));
+            return Err(js_error(&origin, Error::Exception, deadline, interrupted, true));
         }
         let mut len = 0;
         let buffer = qjs::JS_WriteObject(raw, &mut len, compiled, qjs::JS_WRITE_OBJ_BYTECODE as _);
         qjs::JS_FreeValue(raw, compiled);
         if buffer.is_null() {
-            return Err(js_error(&origin, Error::Exception, deadline, interrupted));
+            return Err(js_error(&origin, Error::Exception, deadline, interrupted, true));
         }
         let program = qjs::JS_ReadObject(target, buffer, len, qjs::JS_READ_OBJ_BYTECODE as _);
         qjs::js_free(raw, buffer.cast());
         if qjs::JS_IsException(program) {
-            return Err(js_error(ctx, Error::Exception, deadline, interrupted));
+            return Err(js_error(ctx, Error::Exception, deadline, interrupted, true));
         }
         // JS_EvalFunction consumes program even when execution throws.
         let result = qjs::JS_EvalFunction(target, program);
         if qjs::JS_IsException(result) {
-            return Err(js_error(ctx, Error::Exception, deadline, interrupted));
+            return Err(js_error(ctx, Error::Exception, deadline, interrupted, true));
         }
         Ok(JsValue::from_raw(ctx.clone(), result))
     }
@@ -498,20 +556,34 @@ fn call_named<'js>(
     }
 }
 
-fn js_error(ctx: &Ctx<'_>, err: Error, deadline: Instant, interrupted: &AtomicBool) -> String {
+fn js_error(
+    ctx: &Ctx<'_>,
+    err: Error,
+    deadline: Instant,
+    interrupted: &AtomicBool,
+    include_frame: bool,
+) -> String {
     if interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return "JavaScript request timed out".into();
     }
     if matches!(err, Error::Exception) {
         let thrown = ctx.catch();
+        if let Some(exc) = thrown.as_exception() {
+            let message = exc.get::<_, String>("message").ok();
+            let stack = if include_frame { exc.get::<_, String>("stack").ok() } else { None };
+            if let Some(message) = message {
+                if let Some(frame) = stack
+                    .as_deref()
+                    .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+                {
+                    return format!("{message} ({})", frame.trim());
+                }
+                return message;
+            }
+        }
         return thrown
-            .as_exception()
-            .and_then(|err| err.get::<_, String>("message").ok())
-            .or_else(|| {
-                thrown
-                    .as_string()
-                    .and_then(|message| message.to_string().ok())
-            })
+            .as_string()
+            .and_then(|message| message.to_string().ok())
             .unwrap_or_else(|| "JavaScript exception".into());
     }
     err.to_string()
@@ -651,5 +723,54 @@ mod tests {
         assert_eq!(replies[0]["error"]["message"], "JavaScript request timed out");
         assert!(host_rpc_timeout(Duration::from_millis(1900)) >= Duration::from_millis(2900));
         assert!(host_rpc_timeout(Duration::from_millis(4000)) >= Duration::from_millis(6000));
+    }
+
+    #[test]
+    fn framed_entries_share_context_and_report_exact_file_and_line() {
+        let core = "const sharedPrefix = 'ok:';\nfunction helper(v) { return sharedPrefix + v; }\n";
+        let compose = "function failHere() {\n  throw new Error('boom');\n}\nexports.capabilities = { tools: ['demo.run'] };\nexports.tools = [{ name: 'demo.run', description: 'Run', parameters: { type: 'object' } }];\nexports.invoke = (name, input) => input.fail ? failHere() : { content: helper(input.v) };\n";
+        let framed = format!(
+            "/*#vf-entry:{}:src/01_core.js*/\n{core}/*#vf-entry:{}:src/02_compose.js*/\n{compose}",
+            core.len(),
+            compose.len(),
+        );
+        let ok_call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tool.invoke",
+            "params": { "name": "demo.run", "input": { "v": "hi" } }
+        });
+        let err_call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tool.invoke",
+            "params": { "name": "demo.run", "input": { "fail": true } }
+        });
+        let mut frames = Vec::new();
+        writeln!(frames, "{ok_call}").unwrap();
+        writeln!(frames, "{err_call}").unwrap();
+        let (replies, _) = exchange(&framed, &frames);
+        assert_eq!(replies[0]["result"]["content"], "ok:hi");
+        assert_eq!(replies[1]["error"]["code"], -32000);
+        // Tool call errors keep the original message without leaking stack frames.
+        assert_eq!(replies[1]["error"]["message"], "boom");
+
+        // Load-time exceptions carry exact filename and line number from the framed entry.
+        let bad_compose = "const x = 1;\nthrow new Error('load boom');\n";
+        let bad_framed = format!(
+            "/*#vf-entry:{}:src/01_core.js*/\n{core}/*#vf-entry:{}:src/02_compose.js*/\n{bad_compose}",
+            core.len(),
+            bad_compose.len(),
+        );
+        let (bad_replies, _) = exchange(&bad_framed, INIT);
+        let msg = bad_replies[0]["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("load boom"), "missing error message: {msg}");
+        assert!(
+            msg.contains("src/02_compose.js:2"),
+            "missing exact file and line in stack: {msg}"
+        );
+
+        // A single-file plugin whose comment begins with the frame marker falls back cleanly.
+        let single_with_prefix = "/*#vf-entry: not a frame */\nexports.capabilities = { tools: ['demo.run'] };\nexports.tools = [{ name: 'demo.run', description: 'Run', parameters: { type: 'object' } }];\nexports.invoke = () => ({ content: 'single' });\n";
+        let mut single_frames = Vec::new();
+        writeln!(single_frames, "{ok_call}").unwrap();
+        let (single_replies, _) = exchange(single_with_prefix, &single_frames);
+        assert_eq!(single_replies[0]["result"]["content"], "single");
     }
 }

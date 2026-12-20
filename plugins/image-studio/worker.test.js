@@ -6,8 +6,13 @@ if (typeof host === "undefined" && typeof require === "function") {
   Object.assign(globalThis, { host: {}, exports, print: console.log })
   let seed = 97
   Math.random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296
-  const filename = join(__dirname, "worker.js")
-  runInThisContext(readFileSync(filename, "utf8"), { filename })
+  const manifest = readFileSync(join(__dirname, "plugin.toml"), "utf8")
+  const match = manifest.match(/^entries\s*=\s*\[([\s\S]*?)\]/m)
+  const entries = match ? [...match[1].matchAll(/"([^"]+)"/g)].map(entry => entry[1]) : ["worker.js"]
+  for (const rel of entries) {
+    const filename = join(__dirname, rel)
+    runInThisContext(readFileSync(filename, "utf8"), { filename })
+  }
 }
 
 const fixture = {
@@ -62,10 +67,13 @@ function reset() {
   fixture.rejectRecords = false
   fixture.planIssues = null
   fixture.httpHandler = null
+  fixture.catalogError = false
   fixture.countBatches = 0
   shownDetail = null
   adapterLookup = null
   shownImage = []
+  shownImageState = null
+  adapterSearchState = { create: "", detail: "", files: "" }
   selectedChange = false
   autoSelect = true
   olderGallery = null
@@ -132,7 +140,10 @@ function mock(method, params) {
     return fixture.records.filter(record => record.id < (params.before_id ?? Infinity) &&
       (!params.entity_id || record.entity_id === params.entity_id)).reverse().slice(0, params.limit)
   }
-  if (method === "vf.image.catalog") return fixture.catalog
+  if (method === "vf.image.catalog") {
+    if (fixture.catalogError) throw new Error("image backend offline")
+    return fixture.catalog
+  }
   if (method === "vf.image.plan") {
     if (fixture.planIssues) return { valid: false, issues: fixture.planIssues }
     const request = params.request
@@ -793,7 +804,8 @@ test("Library edits and removes bindings on items and recipe prefixes", () => {
   // Editing mira by explicit target and id does not touch the open recipe.
   wb("attach_adapter", {...mira,value:file})
   eq(fixture.collections.slots.character.value.items[0].loras[0], {file,scale:null,use_sets:null})
-  eq(fixture.state.library.all_items.find(row => row.key === "character=mira").positive, "silver hair")
+  wb("open", {value:{target:"item",path:"character=mira"}})
+  eq(fixture.state.detail.asset.positive, "silver hair")
 })
 test("Unmount prunes dormant choices and deletes only private subtrees", () => {
   composition()
@@ -848,24 +860,28 @@ function realScaleLibrary() {
     suffix_positive: "", params: {},
   })
 }
-test("257 adapter files give every picker one full option list", () => {
+test("257 adapter files search top 50 on backend without bloating workbench or detail", () => {
   realScaleLibrary()
   wb("refresh")
-  const options = fixture.state.workbench.adapter_options
-  eq(options.length, 257)
-  eq(options[0], { value: "r12-style.safetensors", label: "r12-style.safetensors", badge: "1 use" })
-  assert(options.slice(1).every(option => option.badge === undefined))
-  eq(options[256].value, "catalog-255.safetensors")
-  eq(fixture.state.workbench.adapter_browse, undefined)
+  eq(fixture.state.workbench.adapter_options, undefined)
   eq(fixture.state.detail.key, "r12-harbor")
-  eq(fixture.state.detail.adapter_options, options)
+  eq(fixture.state.detail.adapter_options, undefined)
+  const search = fixture.state.adapter_search.create
+  eq(search.total, 257)
+  eq(search.items.length, 50)
+  eq(search.items[0].file, "r12-style.safetensors")
+  eq(search.items[0].uses, "1 use")
+  wb("search_adapters", { target: "create", value: "catalog-255" })
+  eq(fixture.state.adapter_search.create.total, 1)
+  eq(fixture.state.adapter_search.create.items[0].file, "catalog-255.safetensors")
   wb("set_param", { field: "model", value: "image-b" })
-  eq(fixture.state.workbench.adapter_options.length, 0)
-  for (const entity of ["workbench", "library", "detail"]) {
-    assert(utf8Size(JSON.stringify(fixture.state[entity])) < 64 * 1024, `${entity} exceeds a state publish`)
+  wb("search_adapters", { target: "create", value: "" })
+  eq(fixture.state.adapter_search.create.items.length, 0)
+  for (const entity of ["workbench", "library", "pickers", "detail", "adapter_search"]) {
+    assert(utf8Size(JSON.stringify(fixture.state[entity])) <= 60_000, `${entity} exceeds 60 KB`)
   }
 })
-test("Library lists only adapters in use or with a profile and counts every file under All files", () => {
+test("Library lists only adapters in use or with a profile and searches all files on backend", () => {
   realScaleLibrary()
   put("adapters", "soft", { schema: 1, id: "soft", file: "catalog-007.safetensors", label: "Soft light", default_scale: 1,
     default_sets: [], prompt_sets: [] })
@@ -874,27 +890,27 @@ test("Library lists only adapters in use or with a profile and counts every file
   eq(library.adapters.map(row => [row.label, row.uses]), [["r12-style.safetensors", "1 use"], ["Soft light", null]])
   assert(!JSON.stringify(library.adapters).includes("0 uses"))
   eq(library.adapter_total, 257)
-  eq(library.files.length, 257)
-  eq(library.files[0], { file: "catalog-000.safetensors", route: "adapter:catalog-000.safetensors", uses: null })
-  eq(library.files.filter(row => row.file.toLowerCase().includes("r12"))[0],
-    { file: "r12-style.safetensors", route: "adapter:r12-style.safetensors", uses: "1 use" })
-  eq(library.files.filter(row => row.uses != null).length, 1)
-  eq(library.adapter_browse, undefined)
+  eq(library.files, undefined)
+  wb("show_files")
+  eq(fixture.state.change, { files: true })
+  eq(fixture.state.detail, {})
+  eq(fixture.state.adapter_search.files.total, 257)
+  eq(fixture.state.adapter_search.files.items.length, 50)
+  wb("search_adapters", { target: "files", value: "r12" })
+  eq(fixture.state.adapter_search.files.items[0].file, "r12-style.safetensors")
+  eq(fixture.state.adapter_search.files.items[0].uses, "1 use")
   ok("save", { target: "recipe", path: "r12-harbor", recipe: { slots: [], prefix: { positive: "harbor", loras: [
     { file: "r12-style.safetensors", scale: 0.7 }, { file: "catalog-007.safetensors" } ] } } })
   ok("save", { target: "recipe", path: "second", recipe: { name: "Second", prefix: { loras: [{ file: "catalog-007.safetensors" }] } } })
   eq(fixture.state.library.adapters.map(row => [row.label, row.uses]), [["Soft light", "2 uses"], ["r12-style.safetensors", "1 use"]])
-  wb("show_files")
-  eq(fixture.state.change, { files: true })
-  eq(fixture.state.detail, {})
   wb("open", { value: { target: "adapter", path: "catalog-031.safetensors" } })
   eq(fixture.state.detail.file, "catalog-031.safetensors")
   eq(fixture.state.detail.auto, false)
   const route = "adapter:catalog-031.safetensors"
-  eq(fixture.state.library.files.find(row => row.file === "catalog-031.safetensors").route, route)
+  wb("search_adapters", { target: "files", value: "catalog-031" })
+  eq(fixture.state.adapter_search.files.items[0].route, route)
   ok("save", { target: "adapter", adapter: { file: "catalog-031.safetensors", default_scale: 0.6 } })
   eq(fixture.state.library.adapters.find(row => row.file === "catalog-031.safetensors").route, route)
-  eq(fixture.state.library.files.find(row => row.file === "catalog-031.safetensors").route, route)
   eq(fixture.state.library.adapters.find(row => row.label === "Soft light").route, "adapter:catalog-007.safetensors")
   reset()
   fixture.catalog.loras = fixture.catalog.loras.slice(0, 1)
@@ -1356,8 +1372,8 @@ test("multi-model same-filename adapters stay distinct and loras_complete false 
     { model: "image-a", name: "shared.safetensors", sha256: "sha-a", trigger_words: ["alpha"] },
     { model: "image-b", name: "shared.safetensors", sha256: "sha-b", trigger_words: ["beta"] },
   ]
-  wb("refresh")
-  const files = fixture.state.library.files.filter(row => row.file === "shared.safetensors")
+  wb("show_files")
+  const files = fixture.state.adapter_search.files.items.filter(row => row.file === "shared.safetensors")
   eq(files.length, 2)
   eq(files.map(row => row.route), ["adapter:image-a:shared.safetensors", "adapter:image-b:shared.safetensors"])
   const data = liveData()
@@ -1769,6 +1785,206 @@ test("Civitai UTF-8 decoder, sanitizer, multi-model apply and manifest TLS stay 
     const netSection = toml.match(/\[capabilities\.network\][\s\S]*?(?=\n\[|$)/)
     assert(netSection && netSection[0].includes('endpoints = ["civitai.com:443"]') && /\btls\s*=\s*true\b/.test(netSection[0]), "plugin.toml must pin civitai.com:443 with tls = true")
   }
+})
+test("Full scale 219 recipes, 1118 adapters and 1023 slot items keep every state publish under 60 KB", () => {
+  reset()
+  fixture.catalog.loras = Array.from({ length: 1118 }, (_, i) => ({
+    name: `lora-${String(i).padStart(4, "0")}.safetensors`,
+    model: "image-a",
+    sha256: `sha-${i}`,
+    trigger_words: [`trig_${i}`],
+  }))
+  for (let s = 0; s < 35; s++) {
+    const count = s < 8 ? 30 : 29
+    const items = Array.from({ length: count }, (_, j) => ({
+      id: `item-${s}-${j}`,
+      label: `Option ${s}-${j}`,
+      positive: `detailed prompt clause for slot ${s} option ${j} with cinematic lighting`,
+      negative: `bad quality artifact ${s} ${j}`,
+      loras: j === 0 ? [{ file: `lora-${String(s).padStart(4, "0")}.safetensors`, scale: 0.7 }] : [],
+      slots: [],
+    }))
+    put("slots", `slot-${String(s).padStart(2, "0")}`, {
+      schema: 1, id: `slot-${String(s).padStart(2, "0")}`, label: `Slot ${s}`, shared: true,
+      selection: "single", allow_none: true, none_label: "None", default: [], items,
+    })
+  }
+  for (let r = 0; r < 219; r++) {
+    put("recipes", `recipe-${String(r).padStart(3, "0")}`, {
+      schema: 1, id: `recipe-${String(r).padStart(3, "0")}`, name: `Character Preset ${r}`,
+      model: "image-a",
+      prefix: { positive: `masterpiece portrait preset ${r}, studio photography`, loras: [] },
+      slots: [{ slot_id: `slot-${String(r % 35).padStart(2, "0")}` }],
+      defaults: {}, suffix_positive: "high detail", params: {},
+    })
+  }
+  for (let a = 0; a < 1118; a++) {
+    put("adapters", `prof-${String(a).padStart(4, "0")}`, {
+      schema: 1, id: `prof-${String(a).padStart(4, "0")}`,
+      file: `lora-${String(a).padStart(4, "0")}.safetensors`,
+      label: `Adapter Profile ${a}`, default_scale: 0.8, default_sets: ["main"],
+      prompt_sets: [{ id: "main", label: "Main", positive: `style trigger ${a}`, negative: "" }],
+    })
+  }
+  const totalItems = Object.values(fixture.collections.slots).reduce((sum, doc) => sum + doc.value.items.length, 0)
+  eq(Object.keys(fixture.collections.recipes).length, 219)
+  eq(Object.keys(fixture.collections.adapters).length, 1118)
+  eq(fixture.catalog.loras.length, 1118)
+  eq(totalItems, 1023)
+  wb("refresh")
+  wb("show_files")
+  wb("search_adapters", { target: "files", value: "lora-00" })
+  wb("search_adapters", { target: "create", value: "lora-01" })
+  wb("gallery_filter", { field: "query", value: "preset" })
+  wb("open", { value: { target: "recipe", path: "recipe-000" } })
+  wb("search_adapters", { target: "detail", value: "lora-02" })
+  const sizes = {}
+  for (const [entity, payload] of Object.entries(fixture.state)) {
+    const bytes = utf8Size(JSON.stringify(payload))
+    sizes[entity] = bytes
+    assert(bytes <= 60_000, `state.${entity} is ${bytes} bytes (limit 60000)`)
+  }
+  assert(sizes.library < 24 * 1024, `state.library is ${sizes.library} bytes (limit 24576)`)
+  assert(sizes.pickers < 60_000, `state.pickers is ${sizes.pickers} bytes`)
+  assert(sizes.workbench < 60_000, `state.workbench is ${sizes.workbench} bytes`)
+  assert(sizes.detail < 60_000, `state.detail is ${sizes.detail} bytes`)
+  assert(sizes.adapter_search < 60_000, `state.adapter_search is ${sizes.adapter_search} bytes`)
+  assert(sizes.gallery < 60_000, `state.gallery is ${sizes.gallery} bytes`)
+  assert(fixture.state.library.adapters.length <= 40)
+  eq(fixture.state.library.adapter_total, 1118)
+  assert(fixture.state.pickers.gallery_adapters.length <= 200)
+  print(`# full-scale state bytes: ${JSON.stringify(sizes)}`)
+})
+test("Offline adapter save succeeds when vf.image.catalog is unavailable", () => {
+  reset()
+  const origMock = fixture.catalog
+  fixture.catalog = null
+  const savedMock = host.send
+  // Simulate vf.image.catalog throwing an offline error while saving an adapter profile
+  fixture.catalogError = true
+  const res = ok("save", { target: "adapter", adapter: {
+    file: "offline-style.safetensors", label: "Offline Style", default_scale: 0.75,
+    prompt_sets: [{ id: "base", label: "Base", positive: "painterly ink" }],
+  } })
+  assert(res.content.includes("Offline Style"))
+  const saved = Object.values(fixture.collections.adapters).find(doc => doc.value?.file === "offline-style.safetensors")
+  assert(saved, "adapter doc should be persisted offline")
+  eq(saved.value.label, "Offline Style")
+  fixture.catalogError = false
+  fixture.catalog = origMock
+  assert(savedMock === host.send)
+})
+test("Adapter with weights off keeps explicitly requested use_sets words without loading lora", () => {
+  composition()
+  const plan = ok("plan", {
+    recipe: "portraits",
+    adapters: [{ file: "mix.safetensors", enabled: false, use_sets: ["coat"] }],
+  })
+  assert(plan.content.includes("knit texture"))
+  assert(!plan.content.includes("mix.safetensors"))
+  const zeroScale = ok("plan", {
+    recipe: "portraits",
+    adapters: [{ file: "mix.safetensors", scale: 0, use_sets: ["coat"] }],
+  })
+  assert(zeroScale.content.includes("knit texture"))
+  const silent = ok("plan", {
+    recipe: "portraits",
+    adapters: [{ file: "mix.safetensors", enabled: false }],
+  })
+  assert(!silent.content.includes("knit texture"))
+})
+test("from_workbench true respects explicit args.recipe instead of swallowing it", () => {
+  composition()
+  ok("save", { target: "recipe", recipe: { name: "Landscapes", prefix: { positive: "misty mountains" } } })
+  wb("switch", { value: "portraits" })
+  const planned = ok("plan", { from_workbench: true, recipe: "landscapes" })
+  assert(planned.content.includes("misty mountains"), `expected landscapes prompt, got: ${planned.content}`)
+  assert(!planned.content.includes("editorial portrait"), `should not use active workbench recipe: ${planned.content}`)
+})
+test("studio.delete supports target adapter with delete_preview impact and undo", () => {
+  composition()
+  const preview = ok("read", { section: "delete_preview", target: "adapter", path: "mix" })
+  assert(preview.content.includes("- Mix"))
+  assert(preview.content.includes("references will fall back"))
+  const deleted = ok("delete", { target: "adapter", path: "mix" })
+  assert(deleted.content.includes("Deleted") || deleted.content.includes("- Mix"))
+  eq(fixture.collections.adapters.mix.value, null)
+  ok("save", { target: "undo", change_id: fixture.records.at(-1).id })
+  eq(fixture.collections.adapters.mix.value.file, "mix.safetensors")
+})
+test("Narrow-screen detail stays pinned after save, supports route open, and exposes image compare hashes", () => {
+  composition()
+  wb("open", { value: { target: "slot", path: "character" } })
+  eq(fixture.state.detail.auto, false)
+  eq(fixture.state.detail.route, "slot:character")
+  ok("save", { target: "slot", path: "character", slot: { label: "Cast" } })
+  eq(fixture.state.detail.target, "slot")
+  eq(fixture.state.detail.route, "slot:character")
+  eq(fixture.state.detail.label, "Cast")
+  wb("open", { value: { target: "adapter", path: "mix.safetensors" } })
+  eq(fixture.state.detail.route, "adapter:mix.safetensors")
+  ok("save", { target: "adapter", path: "mix", adapter: { label: "Mix Renamed" } })
+  eq(fixture.state.detail.target, "adapter")
+  eq(fixture.state.detail.route, "adapter:mix.safetensors")
+  eq(fixture.state.detail.label, "Mix Renamed")
+  wb("delete_preview", { target: "adapter", path: "mix" })
+  eq(fixture.state.delete_preview.target, "adapter")
+  eq(fixture.state.delete_preview.path, fixture.state.detail.path)
+  wb("open", { value: { route: "slot:character" } })
+  eq(fixture.state.detail.target, "slot")
+  eq(fixture.state.detail.key, "character")
+  const gen = ok("generate", { recipe: "portraits", params: { count: 2 } })
+  const hashA = receiptFrom(gen.backend_task.items[0], 2101)
+  const hashB = receiptFrom(gen.backend_task.items[1], 2102)
+  fixture.media[0].attachments.unshift(...fixture.media.pop().attachments)
+  wb("open", { value: { target: "image", path: hashA } })
+  eq(fixture.state.image.blob_hash, hashA)
+  eq(fixture.state.image.compare_hashes, [hashA, hashB])
+})
+test("Adapter search scopes create, detail and files stay independent", () => {
+  realScaleLibrary()
+  wb("refresh")
+  wb("open", { value: { target: "recipe", path: "r12-harbor" } })
+  wb("search_adapters", { target: "create", value: "catalog-001" })
+  wb("search_adapters", { target: "detail", value: "catalog-002" })
+  wb("search_adapters", { target: "files", value: "catalog-003" })
+  eq(fixture.state.adapter_search.create.query, "catalog-001")
+  eq(fixture.state.adapter_search.create.items[0].file, "catalog-001.safetensors")
+  eq(fixture.state.adapter_search.detail.query, "catalog-002")
+  eq(fixture.state.adapter_search.detail.items[0].file, "catalog-002.safetensors")
+  eq(fixture.state.adapter_search.files.query, "catalog-003")
+  eq(fixture.state.adapter_search.files.items[0].file, "catalog-003.safetensors")
+  wb("search_adapters", { target: "files", value: "r12" })
+  eq(fixture.state.adapter_search.create.query, "catalog-001")
+  eq(fixture.state.adapter_search.detail.query, "catalog-002")
+  eq(fixture.state.adapter_search.files.items[0].file, "r12-style.safetensors")
+})
+test("Persistent scale 0 adapter with use_sets borrows words offline without missing file error", () => {
+  composition()
+  put("adapters", "offline-borrow", {
+    schema: 1, id: "offline-borrow", file: "uninstalled.safetensors", label: "Offline Borrow",
+    default_scale: 0.8, default_sets: [],
+    prompt_sets: [{ id: "coat", label: "Coat", positive: "heavy wool coat", negative: "short sleeves" }],
+  })
+  ok("save", { target: "recipe", path: "portraits", recipe: {
+    prefix: { positive: "editorial portrait", loras: [{ file: "uninstalled.safetensors", scale: 0, use_sets: ["coat"] }] },
+  } })
+  const planned = ok("plan", { recipe: "portraits" })
+  assert(planned.content.startsWith("Ready"), `expected Ready plan, got: ${planned.content}`)
+  assert(planned.content.includes("heavy wool coat"), `expected borrowed words, got: ${planned.content}`)
+  assert(!planned.content.includes("uninstalled.safetensors"), `should not load uninstalled lora: ${planned.content}`)
+})
+test("from_workbench true with a different recipe uses a fresh empty draft instead of stale hidden draft", () => {
+  composition()
+  ok("save", { target: "recipe", recipe: { name: "Landscapes", prefix: { positive: "misty mountains" } } })
+  wb("switch", { value: "landscapes" })
+  wb("prompt", { value: "stale hidden landscape note" })
+  wb("set_param", { field: "steps", value: 33 })
+  wb("switch", { value: "portraits" })
+  const planned = ok("plan", { from_workbench: true, recipe: "landscapes" })
+  assert(planned.content.includes("misty mountains"), `expected landscapes prompt, got: ${planned.content}`)
+  assert(!planned.content.includes("stale hidden landscape note"), `leaked stale draft note: ${planned.content}`)
+  assert(!planned.content.includes("33 steps"), `leaked stale draft steps: ${planned.content}`)
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

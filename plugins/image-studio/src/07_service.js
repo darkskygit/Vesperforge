@@ -1,0 +1,497 @@
+function* editWorkbench(data, args, caller) {
+  if (caller !== "ui") fail("Workbench actions are available from Image Studio")
+  if (args.op === "open_change") {
+    const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
+    const content = changeText(payload)
+    shownDetail = null
+    adapterLookup = null
+    yield rpc("state.publish", { entity_id: "detail", state: {} })
+    selectedChange = true
+    autoSelect = false
+    yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, content } })
+    return { content: payload.path }
+  }
+  if (args.op === "show_changes" || args.op === "show_files") {
+    shownDetail = null
+    adapterLookup = null
+    selectedChange = true
+    autoSelect = false
+    yield rpc("state.publish", { entity_id: "detail", state: {} })
+    yield rpc("state.publish", { entity_id: "change", state: args.op === "show_files" ? { files: true } : { recent: true } })
+    if (args.op === "show_files") yield* publishAdapterSearch(data, yield* imageCatalog(true), { query: "", scope: "files" })
+    return { content: args.op === "show_files" ? "All files" : "Recent changes" }
+  }
+  if (args.op === "search_adapters") {
+    const res = yield* publishAdapterSearch(data, yield* imageCatalog(true), {
+      query: typeof args.value === "string" ? args.value : "",
+      scope: args.target ?? "create",
+    })
+    return { content: `${res.total} matching adapters` }
+  }
+  if (args.op === "civitai_dismiss") {
+    adapterLookup = null
+    if (shownDetail?.target === "adapter") yield* detail(data, shownDetail)
+    return { content: "Dismissed" }
+  }
+  if (args.op === "civitai_prepare" || args.op === "civitai_lookup" || args.op === "civitai_apply") {
+    const catalog = yield* imageCatalog(true)
+    const key = args.id ?? args.file
+    if (!key) fail("Select an adapter first")
+    const { library } = resolveAdapterLibrary(data, catalog, key)
+    const sha256 = library?.on_disk ? validSha256(library.checksum) : null
+    if (!sha256) fail("This adapter file has no valid SHA-256 checksum")
+    if (args.op === "civitai_prepare") {
+      adapterLookup = { file: library.file, model: library.model ?? null, sha256, state: { stage: "confirm" } }
+      yield* detail(data, { target: "adapter", path: library.key }, catalog)
+      return { content: "Confirm Civitai lookup" }
+    }
+    if (args.op === "civitai_lookup") {
+      if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "confirm") {
+        fail("Confirm the Civitai lookup before sending this checksum")
+      }
+      let state
+      try {
+        const response = yield rpc("net.http", {
+          url: `https://civitai.com/api/v1/model-versions/by-hash/${sha256}`,
+          method: "GET",
+          headers: [["Accept", "application/json"]],
+        })
+        state = parseCivitaiResponse(response)
+      } catch (error) {
+        state = { stage: "error", message: civitaiErrorMessage(error) }
+      }
+      adapterLookup = { file: library.file, model: library.model ?? null, sha256, state }
+      yield* detail(data, { target: "adapter", path: library.key }, catalog)
+      return { content: state.model_name ?? state.message ?? "Civitai lookup complete" }
+    }
+    if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "result") {
+      fail("Look up this adapter on Civitai first")
+    }
+    if (args.field === "label") {
+      if (!adapterLookup.state.model_name) fail("No Civitai model name available")
+      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, label: adapterLookup.state.model_name } }, caller)
+    }
+    if (args.field === "triggers") {
+      if (!adapterLookup.state.trigger_words) fail("No Civitai trigger words available")
+      const adapter = profileFor(data, catalog, library.file, library.model).entry
+      if (adapter.prompt_sets.some(group => (group.positive ?? "").trim() === adapterLookup.state.trigger_words)) {
+        yield* detail(data, { target: "adapter", path: library.key }, catalog)
+        return { content: "Trigger words already added" }
+      }
+      const groups = [...adapter.prompt_sets]
+      const id = freshId(slug("Civitai triggers"), candidate => groups.some(group => group.id === candidate))
+      groups.push({ id, label: "Civitai triggers", positive: adapterLookup.state.trigger_words, negative: "" })
+      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, prompt_sets: groups } }, caller)
+    }
+    fail("Choose a Civitai field to apply")
+  }
+  if (args.op === "open") {
+    if (args.value?.route && typeof args.value.route === "string") {
+      const colon = args.value.route.indexOf(":")
+      if (colon > 0) {
+        const target = args.value.route.slice(0, colon)
+        const path = args.value.route.slice(colon + 1)
+        if (["recipe", "slot", "item", "adapter"].includes(target)) return yield* detail(data, { target, path })
+      }
+      fail(`Unknown asset route '${args.value.route}'`)
+    }
+    return yield* detail(data, args.value)
+  }
+  if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
+  if (["edit_detail", "new_item", "edit_mount", "move_mount", "add_mount", "move_item", "new_group",
+    "preview_set", "edit_group", "set_group_defaults", "attach_adapter", "edit_attached_adapter",
+    "detach_adapter", "new_slot", "edit_prefix"].includes(args.op)) {
+    return yield* editLibrary(data, args, caller)
+  }
+  if (args.op === "refresh") {
+    yield* refreshViews()
+    return { content: "Refreshed" }
+  }
+  if (args.op === "acknowledge" || args.op === "relink") return yield* saveTool(data, {
+    target: "adapter", path: args.id, adapter: args.op === "relink" ? { relink_to: args.value } : { acknowledge_sha256: true },
+  }, caller)
+  const mutation = new Mutation(data)
+  if (args.op === "use_settings" || args.op === "save_as_recipe") {
+    const image = yield* lineageSource(yield* lookupImage(args.image))
+    const draft = settingsFromImage(data, image)
+    if (args.op === "save_as_recipe") {
+      const request = frozenRequest(image)
+      const name = text(args.value, "Recipe name")
+      if (Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
+        fail("A recipe with that name already exists. Choose another name.")
+      }
+      const recipeId = freshId(slug(name), id => owns(data.recipes, id))
+      const params = { ...draft.param_overrides }
+      delete params.model
+      saveRecipe(mutation, { path: recipeId, recipe: {
+        name, model: request.model, params, prefix: {
+          positive: request.prompt, negative: request.negative_prompt ?? "",
+          loras: request.loras?.map(layer => ({ file: layer.path, scale: layer.scale, use_sets: [] })) ?? [],
+        },
+      } })
+      checkGraph(data)
+      return yield* commit(mutation, { path: name, lines: [`+ ${name}`] }, caller)
+    }
+    mutation.set("workbench", "active", { schema: 1, recipe_id: draft.recipe_id })
+    mutation.set("workbench", draftKey(draft.recipe_id), draft)
+    return yield* commit(mutation, { lines: [`Loaded ${image.label}`] }, caller, false)
+  }
+  if (args.op === "switch") {
+    const recipe = recipeByName(data, args.value)
+    mutation.set("workbench", "active", { schema: 1, recipe_id: recipe.id })
+    return yield* commit(mutation, { lines: [recipe.name] }, caller, false)
+  }
+  const recipe = activeRecipe(data)
+  let draft = clone(draftFor(data, recipe.id))
+  switch (args.op) {
+    case "mode":
+      if (!["single", "compare"].includes(args.value)) fail("Choose Single or Compare")
+      draft.mode = args.value
+      if (draft.mode === "compare") draft.compare_seed ??= randomSeed()
+      break
+    case "prompt":
+    case "negative":
+      if (typeof args.value !== "string") fail("Enter text")
+      draft[args.op === "prompt" ? "run_positive" : "run_negative"] = args.value
+      break
+    case "set_pick": {
+      const catalog = yield* imageCatalog(true)
+      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const row = choose(args.path, resolved.active, "slot")
+      if (row.pinned) fail(`Slot '${row.path}' is pinned in this recipe`)
+      if (draft.mode === "compare" && draft.vary?.target === row.key) fail("Use Compare to change this slot")
+      const value = Array.isArray(args.value) && args.value.includes(NONE) ? [] : args.value
+      draft = draftWithPicks(data, catalog, recipe, draft, { [row.key]: value })
+      if (same(draft.picks[row.key], defaultsFor(recipe, row.slot, row.mount, row.key))) delete draft.picks[row.key]
+      delete draft.frozen_word_overrides?.[row.key]
+      break
+    }
+    case "reset_pick":
+      delete draft.picks[args.path]
+      delete draft.frozen_word_overrides?.[args.path]
+      break
+    case "set_size":
+      if (args.value === "Custom") {
+        // Custom starts from the pixels of the size in use.
+        const catalog = yield* imageCatalog(true)
+        const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+        const size = resolved.request.size
+        const preset = sizePresets(resolved.model?.image_capabilities ?? {}, resolved.params)
+          .find(row => row.value === (resolved.params.aspect ?? "1:1"))
+        if (resolved.params.width == null) draft.param_overrides.width = size?.mode === "exact" ? size.width : preset?.width
+        if (resolved.params.height == null) draft.param_overrides.height = size?.mode === "exact" ? size.height : preset?.height
+        setDraftParam(draft, "size_mode", "custom")
+      } else {
+        setDraftParam(draft, "size_mode", "aspect")
+        setDraftParam(draft, "aspect", args.value)
+      }
+      break
+    case "set_seed_mode":
+      if (!["random", "fixed"].includes(args.value)) fail("Choose Random or Fixed")
+      setDraftParam(draft, "seed_policy", args.value)
+      if (args.value === "random") draft.param_overrides.seed = null
+      break
+    case "set_param": setDraftParam(draft, args.field, args.value); break
+    case "reset_size":
+      for (const field of ["size_mode", "aspect", "width", "height"]) delete draft.param_overrides[field]
+      break
+    case "reset_param":
+      setDraftParam(draft, args.field, null)
+      if (recipe.params?.[args.field] != null) draft.param_overrides[args.field] = null
+      break
+    case "set_adapter": draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file: args.file, ...args.value }]); break
+    case "compare_adapter": {
+      const catalog = yield* imageCatalog(true)
+      const file = fileName(args.id ?? args.file)
+      const activeModel = draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model
+      const { entry } = profileFor(data, catalog, file, activeModel)
+      const defaultScale = Number.isFinite(entry.default_scale) && entry.default_scale > 0 ? entry.default_scale : 1
+      const round2 = value => Math.round(value * 100) / 100
+      const base = [0, 0.4, 0.7, 1]
+      let values
+      if (base.includes(round2(defaultScale))) {
+        values = base
+      } else if (defaultScale > 1) {
+        values = [...new Set([0, round2(defaultScale * 0.4), round2(defaultScale * 0.7), round2(defaultScale)])].sort((a, b) => a - b)
+      } else {
+        const scaled = round2(defaultScale)
+        const nonZero = [0.4, 0.7, 1]
+        let dropIndex = 0
+        for (let i = 1; i < nonZero.length; i++) {
+          if (Math.abs(nonZero[i] - scaled) < Math.abs(nonZero[dropIndex] - scaled)) dropIndex = i
+        }
+        nonZero.splice(dropIndex, 1, scaled)
+        values = [...new Set([0, ...nonZero])].sort((a, b) => a - b)
+      }
+      draft.mode = "compare"
+      draft.compare_seed ??= randomSeed()
+      draft.adapter_overrides = {
+        ...draft.adapter_overrides,
+        [file]: { ...draft.adapter_overrides?.[file], enabled: true, scale: defaultScale },
+      }
+      draft.vary = { target: `adapter:${file}`, values }
+      break
+    }
+    case "reset_adapter": delete draft.adapter_overrides[args.file]; break
+    case "disable_adapters": {
+      const catalog = yield* imageCatalog(true)
+      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file], enabled: false }
+      break
+    }
+    case "vary_target": {
+      const catalog = yield* imageCatalog(true)
+      const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const target = varyTarget(resolved, args.value)
+      draft.vary = { target: target.key, values: [] }
+      draft.compare_seed ??= randomSeed()
+      break
+    }
+    case "vary_values": {
+      if (!draft.vary) fail("Choose what to vary")
+      const target = draft.vary.target
+      const values = typeof args.value === "string"
+        ? (target === "prompt" ? args.value.split("|").map(part => part.trim()).filter(Boolean) : splitClauses(args.value))
+        : args.value
+      if (!Array.isArray(values) || values.length > MAX_IMAGES) fail("Compare supports up to 16 values")
+      const numeric = ["seed", "cfg", "steps"].includes(target) || target.startsWith("adapter:")
+      draft.vary.values = numeric ? values.map(value => {
+        const number = Number(value)
+        if (!Number.isFinite(number)) fail("Enter numeric Compare values")
+        return number
+      }) : values
+      break
+    }
+    case "use_old_words": {
+      const changed = draft.changed_picks?.[args.path]
+      if (!changed?.length) fail("No frozen words for this selection")
+      draft.frozen_word_overrides[args.path] = Object.fromEntries(changed.map(row => [row.id, row.payload]))
+      break
+    }
+    case "dismiss_orphan": draft.orphaned_picks = draft.orphaned_picks.filter(row => row.key !== args.path); break
+    case "recreate_item": {
+      const orphan = draft.orphaned_picks.find(row => row.key === args.path)
+      const slot = data.slots[orphan?.slot_id]?.value
+      if (!orphan || !slot) fail("The original slot no longer exists")
+      if (slot.items.some(item => item.id === orphan.item.id)) fail("An item already uses this id")
+      const item = { ...orphan.item.payload, id: orphan.item.id, label: orphan.item.label, slots: [] }
+      itemEdit(mutation, slot, item, slot.items.length, null, null)
+      draft.orphaned_picks = draft.orphaned_picks.filter(row => row.key !== args.path)
+      draft.picks[orphan.path] = slot.selection === "multi"
+        ? [...new Set([...(draft.picks[orphan.path] ?? []), item.id])] : [item.id]
+      break
+    }
+    case "save": {
+      const change = saveDraft(mutation, recipe, draft, { name: args.value })
+      checkGraph(data)
+      return yield* commit(mutation, change, caller)
+    }
+    case "delete_preview": {
+      const result = yield* readTool(data, { section: "delete_preview", path: args.path, target: args.target })
+      yield rpc("state.publish", { entity_id: "delete_preview", state: {
+        path: args.path, target: args.target, route: `${args.target}:${args.path}`,
+        content: result.content,
+      } })
+      return result
+    }
+    default: fail(`Unknown workbench action '${args.op}'`)
+  }
+  mutation.set("workbench", draftKey(recipe.id), draft)
+  return yield* commit(mutation, { lines: ["Updated workbench"] }, caller, args.op === "recreate_item")
+}
+
+function* editLibrary(data, args, caller) {
+  const applied = function* (target, path, value, options = {}) {
+    return yield* saveTool(data, { target, path, [target]: value }, caller, options)
+  }
+  if (args.op === "new_item") {
+    const row = assetPath(data, args.path, "slot", activeRecipe(data))
+    const label = text(typeof args.value === "string" ? args.value : args.value?.label, "Item name")
+    const value = typeof args.value === "object" ? args.value : {}
+    return yield* saveTool(data, { target: "item", path: `${row.path} / ${label}`, item: { ...value, label } }, caller)
+  }
+  if (args.op === "move_item") {
+    return yield* saveTool(data, { target: "item", path: args.path, item: { index: args.value } }, caller)
+  }
+  if (args.op === "edit_prefix" && args.target === "recipe" && !args.field) {
+    const row = assetPath(data, args.id ?? args.path, "recipe")
+    return yield* applied("recipe", row.id, { prefix: { ...row.doc.value.prefix, ...args.value } })
+  }
+  const target = args.target
+  const subItemOp = ["move_mount", "edit_mount", "preview_set", "edit_group"].includes(args.op)
+  const path = subItemOp ? args.id : (args.id ?? args.path)
+  if (!target || !path) fail("Specify target and path for Library edits")
+  if (args.op === "edit_detail") {
+    if (args.field !== "label") fail("Choose an editable field")
+    return yield* applied(target, path, { [target === "recipe" ? "name" : "label"]: args.value })
+  }
+  if (["new_group", "edit_group", "preview_set", "set_group_defaults"].includes(args.op)) {
+    if (target !== "adapter") fail("Select an adapter first")
+    let adapter
+    try { adapter = assetPath(data, path, "adapter").doc.value } catch (error) {
+      if (error.message.startsWith("Ambiguous")) throw error
+      adapter = profileFor(data, yield* imageCatalog(true), path).entry
+    }
+    const groups = [...adapter.prompt_sets]
+    if (args.op === "preview_set") {
+      const group = adapter.prompt_sets.find(group => group.id === args.path)
+      if (!group) fail("Choose a word group")
+      const row = { path: `${path}/${group.id}`, target: "adapter_set", content: `- ${adapter.label} / ${group.label}\nUndo available` }
+      yield rpc("state.publish", { entity_id: "delete_preview", state: row })
+      return { content: row.content }
+    }
+    if (args.op === "set_group_defaults") {
+      return yield* applied("adapter", path, { file: adapter.file, default_sets: args.value })
+    }
+    if (args.op === "new_group") {
+      const label = text(args.value, "Word group name")
+      const id = freshId(slug(label), id => groups.some(group => group.id === id))
+      groups.push({ id, label, positive: "", negative: "" })
+    } else {
+      const index = groups.findIndex(group => group.id === args.path)
+      if (index < 0) fail("Choose a word group")
+      groups[index] = assignFields({ ...groups[index] }, args.value, ["label", "positive", "negative"])
+    }
+    return yield* applied("adapter", path, { file: adapter.file, prompt_sets: groups })
+  }
+  const row = assetPath(data, path, target, activeRecipe(data))
+  const asset = row.item ?? row.doc.value
+  if (args.op === "edit_prefix" && target === "recipe") {
+    return yield* applied(target, path, { prefix: { ...asset.prefix, [args.field]: args.value } })
+  }
+  if (args.op === "new_slot" && target === "item") {
+    const label = text(args.value, "Slot name")
+    return yield* applied(target, path, { slots: [{ label, items: [] }] })
+  }
+  if (["attach_adapter", "edit_attached_adapter", "detach_adapter"].includes(args.op)) {
+    if (target !== "item" && target !== "recipe") fail("Select a recipe or item first")
+    const payload = target === "recipe" ? asset.prefix : asset
+    const loras = [...(payload.loras ?? [])]
+    const file = fileName(args.op === "attach_adapter" ? args.value : args.file)
+    const index = loras.findIndex(bind => bind.file === file)
+    if (args.op === "attach_adapter") {
+      if (index >= 0) return { content: "Adapter already attached" }
+      loras.push({ file, scale: null, use_sets: null })
+    } else {
+      if (index < 0) fail("Choose an attached adapter")
+      if (args.op === "detach_adapter") loras.splice(index, 1)
+      else if (args.field === "scale") loras[index] = { ...loras[index], scale: args.value }
+      else if (args.field === "sets") loras[index] = { ...loras[index], use_sets: args.value }
+      else if (args.field === "words_mode") {
+        const { entry } = profileFor(data, yield* imageCatalog(true), file)
+        const modes = { default: null, weights: [], custom: entry.default_sets?.length
+          ? entry.default_sets : entry.prompt_sets.slice(0, 1).map(set => set.id) }
+        if (!owns(modes, args.value)) fail("Choose an adapter word mode")
+        if (args.value === "custom" && !entry.prompt_sets.length) fail("This adapter has no word groups")
+        loras[index] = { ...loras[index], use_sets: modes[args.value] }
+      } else fail("Choose an editable adapter field")
+    }
+    return yield* applied(target, path, target === "recipe" ? { prefix: { ...payload, loras } } : { loras })
+  }
+  if (!["recipe", "item"].includes(target)) fail("Select a recipe or item first")
+  const mounts = [...(asset.slots ?? [])]
+  if (args.op === "add_mount") {
+    const slot = data.slots[args.value]?.value
+    if (!slot?.shared) fail("Choose a shared slot")
+    const mountIdValue = freshId(slot.id, id => mounts.some(mount => mountId(mount) === id))
+    mounts.push({ slot_id: slot.id, mount_id: mountIdValue })
+    return yield* applied(target, path, { slots: [{ slot_id: slot.id, mount_id: mountIdValue }] })
+  }
+  const index = mounts.findIndex(mount => mountId(mount) === args.path)
+  if (index < 0) fail("Choose a mounted slot")
+  const mount = mounts[index]
+  if (args.op === "move_mount") {
+    const to = Math.max(0, Math.min(mounts.length - 1, index + args.value))
+    mounts.splice(index, 1)
+    mounts.splice(to, 0, mount)
+    return yield* applied(target, path, { slots: mounts }, { replaceSlots: true })
+  }
+  mounts[index] = mountFrom({ ...mount, ...args.value })
+  return yield* applied(target, path, { slots: [mounts[index]] })
+}
+
+function* toolCall(name, args, caller, sessionUid = null) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
+  const activeSession = typeof sessionUid === "string" && sessionUid.trim() ? sessionUid.trim() : null
+  if (name === "studio.upscale") {
+    if (caller === "agent" && !activeSession) fail("Image upscale requires an active chat session")
+    return yield* upscaleImage(args, caller === "agent" ? activeSession : null)
+  }
+  if (name === "studio.delete_images") {
+    if (caller === "agent" && !activeSession) fail("Deleting images requires an active chat session")
+    return yield* deleteImages(args, caller === "agent" ? activeSession : null)
+  }
+  if (name === "studio.look") return yield* lookImages(args, activeSession)
+  if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
+  if (name === "studio.save" && args.target === "keep") {
+    if (caller === "agent" && !activeSession) fail("Keeping images requires an active chat session")
+    return yield* keepImages(args, caller === "agent" ? activeSession : null)
+  }
+  switch (name) {
+    case "studio.read": return yield* readTool(yield* assets(), args, activeSession)
+    case "studio.save":
+      if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
+      return yield* withCasRetry(data => saveTool(data, args, caller))
+    case "studio.delete":
+      return yield* withCasRetry(function* (data) {
+        const mutation = new Mutation(data)
+        const change = deleteAsset(mutation, args)
+        const result = yield* commit(mutation, change, caller)
+        yield rpc("state.publish", { entity_id: "delete_preview", state: {} })
+        return result
+      })
+    case "studio.plan":
+    case "studio.generate": return yield* generateOrPlan(yield* assets(), yield* imageCatalog(), args, name === "studio.plan")
+    case "studio.workbench":
+      return yield* withCasRetry(data => editWorkbench(data, args, caller))
+    default: fail(`Unknown Image Studio tool '${name}'`)
+  }
+}
+
+// Finish a document read before starting the next mutation. A batch can
+// update several collections, which the worker reads with separate RPCs.
+const queue = []
+const changedTools = new Set(["studio.save", "studio.delete", "studio.workbench"])
+let running = false
+let refreshQueued = false
+
+function runNext() {
+  if (running) return
+  if (!queue.length && !refreshQueued) return
+  running = true
+  if (!queue.length) {
+    refreshQueued = false
+    drive(refreshViews(), () => {
+      running = false
+      runNext()
+    })
+    return
+  }
+  const task = queue.shift()
+  drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
+    emit({ id: task.id, result: { is_error: false, ...result } })
+    running = false
+    if (changedTools.has(task.name) && !result.is_error &&
+      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
+    runNext()
+  })
+}
+
+exports.service = ({ id, method, params, result, error }) => {
+  if (!method) {
+    acceptReply(id, result, error)
+    return
+  }
+  if (method.startsWith("service.")) {
+    emit({ id, result: { ok: true } })
+    if (method === "service.init") {
+      refreshQueued = true
+      runNext()
+    }
+    return
+  }
+  if (method !== "tool.call") return
+  const { name, args, caller = "agent", session_uid = null } = params
+  queue.push({ id, name, args, caller, session_uid })
+  runNext()
+}

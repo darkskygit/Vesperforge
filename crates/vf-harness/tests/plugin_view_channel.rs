@@ -883,9 +883,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let studio = home.join("plugins").join(STUDIO);
     std::fs::create_dir_all(&studio).unwrap();
     let clock = "Date.now = () => 4102444800000; Math.random = () => 0.25;\n";
-    std::fs::write(studio.join("plugin.toml"), include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
-    std::fs::write(studio.join("worker.js"),
-        format!("{clock}{}", include_str!("../../../plugins/image-studio/worker.js"))).unwrap();
+    write_studio_plugin(&studio, clock);
     let ha_rel = PathBuf::from(".vf/plugins").join(HOME);
     let ha = root.join(&ha_rel);
     std::fs::create_dir_all(&ha).unwrap();
@@ -1279,8 +1277,31 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }
 }
 
-const STUDIO_SOURCES: [&str; 9] = ["workbench", "library", "changes", "detail", "change", "gallery", "gallery_selection",
-    "image", "delete_preview"];
+const STUDIO_MODULES: &[(&str, &str)] = &[
+    ("src/01_core.js", include_str!("../../../plugins/image-studio/src/01_core.js")),
+    ("src/02_compose.js", include_str!("../../../plugins/image-studio/src/02_compose.js")),
+    ("src/03_catalog.js", include_str!("../../../plugins/image-studio/src/03_catalog.js")),
+    ("src/04_projections.js", include_str!("../../../plugins/image-studio/src/04_projections.js")),
+    ("src/05_mutations.js", include_str!("../../../plugins/image-studio/src/05_mutations.js")),
+    ("src/06_tools.js", include_str!("../../../plugins/image-studio/src/06_tools.js")),
+    ("src/07_service.js", include_str!("../../../plugins/image-studio/src/07_service.js")),
+];
+
+fn write_studio_plugin(dir: &Path, prefix_first: &str) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("plugin.toml"), include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    for (index, (rel, body)) in STUDIO_MODULES.iter().enumerate() {
+        let text = if index == 0 && !prefix_first.is_empty() {
+            format!("{prefix_first}{body}")
+        } else {
+            (*body).to_owned()
+        };
+        std::fs::write(dir.join(rel), text).unwrap();
+    }
+}
+
+const STUDIO_SOURCES: [&str; 11] = ["workbench", "pickers", "library", "adapter_search", "changes", "detail",
+    "change", "gallery", "gallery_selection", "image", "delete_preview"];
 
 /// Ordinal `n` of a real-scale run shows the square demo image `f{n - 1}` (hex). A portrait run shows `e0`.
 /// The second model's images after the portrait show `d{n - 18}`.
@@ -1397,14 +1418,15 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let live = &full["live_state"];
     assert_eq!(live["workbench"]["controls"]["size_choice"], "1:1");
     assert_eq!(live["workbench"]["controls"]["single_model"], REAL_SCALE_MODEL);
-    assert_eq!(live["workbench"]["adapter_options"].as_array().unwrap().len(), 257);
+    assert_eq!(live["adapter_search"]["create"]["total"], 257);
+    assert_eq!(live["adapter_search"]["create"]["items"].as_array().unwrap().len(), 50);
     assert_eq!(live["library"]["adapters"].as_array().unwrap().len(), 1);
     assert_eq!(live["library"]["adapters"][0]["uses"], "1 use");
-    assert_eq!(live["library"]["files"].as_array().unwrap().len(), 257);
+    assert_eq!(live["library"]["adapter_total"], 257);
     assert_eq!(live["detail"]["auto"], true);
     assert_eq!(full["recent_media_receipts"].as_array().unwrap().iter()
         .map(|row| row["attachments"].as_array().unwrap().len()).sum::<usize>(), 16);
-    for source in ["workbench", "library", "detail"] {
+    for source in ["workbench", "pickers", "library", "detail", "adapter_search"] {
         assert!(live[source].to_string().len() < 64 * 1024, "{source} exceeds a state publish");
     }
     let image = four["recent_media_receipts"][0]["attachments"][0]["blob_hash"].as_str().unwrap().to_owned();
@@ -1442,7 +1464,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     }).await;
     assert_eq!(models["recent_media_receipts"][0]["attachments"][0]["meta"]["result"]["effective"]["model"],
         REAL_SCALE_SECOND_MODEL);
-    assert_eq!(models["live_state"]["workbench"]["gallery_models"].as_array().unwrap().len(), 3);
+    assert_eq!(models["live_state"]["pickers"]["gallery_models"].as_array().unwrap().len(), 3);
     kernel.shutdown().await;
 
     let overlay = |state: Value, sources: &[&str], media: bool| {
@@ -1454,7 +1476,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
         overlays.insert(name.into(), overlay(state, &[], true));
     }
     overlays.insert("studio_rs_image".into(), overlay(opened, &["image"], false));
-    overlays.insert("studio_rs_files".into(), overlay(files, &["change", "detail"], false));
+    overlays.insert("studio_rs_files".into(), overlay(files, &["change", "detail", "adapter_search"], false));
     overlays.insert("studio_rs_portrait".into(), overlay(portrait, &["workbench"], true));
     // The pending batch takes the ID its receipt gets: its first ordinal follows the four images before it.
     let mut tasks = generating["active_tasks"].clone();
@@ -1463,7 +1485,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     generating["active_tasks"] = tasks;
     overlays.insert("studio_rs_generating".into(), generating);
     overlays.insert("studio_rs_custom".into(), overlay(custom, &["workbench"], false));
-    overlays.insert("studio_rs_models".into(), overlay(models, &["workbench", "gallery"], true));
+    overlays.insert("studio_rs_models".into(), overlay(models, &["workbench", "pickers", "gallery"], true));
     overlays
 }
 
@@ -1561,6 +1583,9 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(&
         let image = &mut state["live_state"]["image"];
         image["receipt"] = json!({"call_node_id":100,"session_uid":"studio-fixture","branch_id":"main"});
         if image.get("call_node_id").is_some() { image["call_node_id"] = json!(100); }
+        if image.get("session_uid").is_some() { image["session_uid"] = json!("studio-fixture"); }
+        if image.get("branch_id").is_some() { image["branch_id"] = json!("main"); }
+        if image.get("session_title").is_some() { image["session_title"] = json!("Studio session"); }
     }
     state
 }
@@ -1578,7 +1603,7 @@ fn image_studio_worker_passes_the_domain_contract_in_quickjs() {
                 return () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296
             })()
         "#;
-        let worker = include_str!("../../../plugins/image-studio/worker.js");
+        let worker: String = STUDIO_MODULES.iter().map(|(_, body)| *body).collect::<Vec<_>>().join("\n");
         let tests = include_str!("../../../plugins/image-studio/worker.test.js");
         let result = ctx.eval::<(), _>(format!("{setup}\n{worker}\n{tests}"));
         let reports = ctx.eval::<String, _>("reportsOut.join('\\n')").unwrap();
@@ -1731,7 +1756,7 @@ async fn builtin_image_studio_loads_and_respects_installation_precedence() {
     assert_builtin_studio_running(&app, &registry).await;
 
     let dir = data.join("builtin-plugins/image-studio");
-    let worker = dir.join("worker.js");
+    let worker = dir.join("src/01_core.js");
     let stamp = |path: &Path| {
         let meta = fs::metadata(path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -1759,7 +1784,7 @@ async fn builtin_image_studio_loads_and_respects_installation_precedence() {
     kernel.ensure_global_plugins().await.unwrap();
     assert_eq!(builtin_studio_settings(&app).await["enabled"], false);
     assert_ne!(stamp(&worker).0, stale.metadata().unwrap().ino(), "replacement must be atomic");
-    assert_eq!(fs::read_to_string(&worker).unwrap(), include_str!("../../../plugins/image-studio/worker.js"));
+    assert_eq!(fs::read_to_string(&worker).unwrap(), include_str!("../../../plugins/image-studio/src/01_core.js"));
     assert_eq!(host_request(&app, "POST", "/v1/settings", json!({"plugin_id":STUDIO,"enabled":true})).await.0,
         StatusCode::NO_CONTENT);
     assert_builtin_studio_running(&app, &registry).await;
@@ -1769,15 +1794,14 @@ async fn builtin_image_studio_loads_and_respects_installation_precedence() {
     if let Some(home) = home {
         assert!(!home.join("plugins").exists());
         let user = home.join("plugins/image-studio");
-        fs::create_dir_all(&user).unwrap();
-        fs::copy(dir.join("plugin.toml"), user.join("plugin.toml")).unwrap();
+        write_studio_plugin(&user, "");
         let script = format!("// local version\n{}", fs::read_to_string(&worker).unwrap());
-        fs::write(user.join("worker.js"), &script).unwrap();
+        fs::write(user.join("src/01_core.js"), &script).unwrap();
         let user_plugin = builtin_studio_settings(&app).await;
         assert_ne!(user_plugin["content_hash"], hash);
         assert_builtin_studio_running(&app, &registry).await;
-        assert_eq!(fs::read_to_string(user.join("worker.js")).unwrap(), script);
-        fs::copy(&worker, user.join("worker.js")).unwrap();
+        assert_eq!(fs::read_to_string(user.join("src/01_core.js")).unwrap(), script);
+        fs::copy(&worker, user.join("src/01_core.js")).unwrap();
         assert_eq!(builtin_studio_settings(&app).await["content_hash"], hash);
         assert_builtin_studio_running(&app, &registry).await;
         fs::remove_dir_all(&user).unwrap();
@@ -2508,9 +2532,7 @@ async fn studio_upscale_fences_agent_across_sessions_while_direct_run_uses_ui_ca
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let studio = home.join("plugins").join(STUDIO);
-    std::fs::create_dir_all(&studio).unwrap();
-    std::fs::write(studio.join("plugin.toml"), include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
-    std::fs::write(studio.join("worker.js"), include_str!("../../../plugins/image-studio/worker.js")).unwrap();
+    write_studio_plugin(&studio, "");
 
     let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
     let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));

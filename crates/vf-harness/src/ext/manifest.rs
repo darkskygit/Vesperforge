@@ -17,6 +17,8 @@ use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, check_vie
 use super::decl::{CliTemplateArg, CliTemplateSpec};
 use super::hooks::HookPoint;
 
+const MAX_ENTRIES: usize = 64;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
@@ -154,6 +156,7 @@ impl ValidatedManifest {
 
         let argv: Option<Vec<String>> = root.optional("run")?;
         let entry: Option<String> = root.optional("entry")?;
+        let entries: Option<Vec<String>> = root.optional("entries")?;
         if let Some(service) = root.optional("service")? {
             if capabilities.service.replace(service).is_some() {
                 return Err(Diagnostic::new("/service", "declare the service once"));
@@ -171,14 +174,22 @@ impl ValidatedManifest {
                 return Err(Diagnostic::new(format!("/capabilities/tools/{i}/parameters"), "expected an object schema"));
             }
         }
-        if !capabilities.tasks.is_empty() && (argv.is_none() && entry.is_none() || capabilities.tools.is_empty()) {
+        if !capabilities.tasks.is_empty()
+            && (argv.is_none() && entry.is_none() && entries.is_none() || capabilities.tools.is_empty())
+        {
             return Err(Diagnostic::new("/capabilities/tasks", "backend tasks require a process tool"));
         }
-        let runner = match (argv, entry) {
-            (Some(_), Some(_)) => {
+        let runner = match (argv, entry, entries) {
+            (Some(_), Some(_), _) => {
                 return Err(Diagnostic::new("/entry", "run and entry are exclusive"));
             }
-            (Some(argv), None) => {
+            (Some(_), _, Some(_)) => {
+                return Err(Diagnostic::new("/entries", "run and entries are exclusive"));
+            }
+            (None, Some(_), Some(_)) => {
+                return Err(Diagnostic::new("/entries", "entry and entries are exclusive"));
+            }
+            (Some(argv), None, None) => {
                 let program = argv
                     .first()
                     .ok_or_else(|| Diagnostic::new("/run/0", "missing executable"))?;
@@ -193,11 +204,27 @@ impl ValidatedManifest {
                 }
                 PluginRunner::Command { argv }
             }
-            (None, Some(entry)) => {
+            (None, Some(entry), None) => {
                 check_entry("/entry", &entry)?;
-                PluginRunner::JsWorker { entry }
+                PluginRunner::JsWorker { entry, entries: Vec::new() }
             }
-            (None, None) => PluginRunner::Declarative,
+            (None, None, Some(entries)) => {
+                if entries.is_empty() {
+                    return Err(Diagnostic::new("/entries", "entries must be nonempty"));
+                }
+                if entries.len() > MAX_ENTRIES {
+                    return Err(Diagnostic::new("/entries", "too many entries"));
+                }
+                let mut seen = BTreeSet::new();
+                for (i, path) in entries.iter().enumerate() {
+                    check_entry(&format!("/entries/{i}"), path)?;
+                    if !seen.insert(path.as_str()) {
+                        return Err(Diagnostic::new(format!("/entries/{i}"), "duplicate entry"));
+                    }
+                }
+                PluginRunner::JsWorker { entry: String::new(), entries }
+            }
+            (None, None, None) => PluginRunner::Declarative,
         };
 
         let mut predicates = Vec::new();
@@ -585,14 +612,14 @@ fn validate_carrier(
             if !cli_tools.iter().any(|spec| spec.name == tool.name()) {
                 return Err(Diagnostic::new(
                     format!("/capabilities/tools/{index}"),
-                    "tool requires a CLI declaration, run or entry",
+                    "tool requires a CLI declaration, run, entry or entries",
                 ));
             }
         }
         if capabilities.state {
             return Err(Diagnostic::new(
                 "/capabilities/state",
-                "plugin state requires run or entry",
+                "plugin state requires run, entry or entries",
             ));
         }
     }
@@ -602,7 +629,7 @@ fn validate_carrier(
             return Err(Diagnostic::new(pointer, "unknown extension point"));
         }
         if !process && !rules.iter().any(|rule| &rule.point == point) {
-            return Err(Diagnostic::new(pointer, "point requires a rule, run or entry"));
+            return Err(Diagnostic::new(pointer, "point requires a rule, run, entry or entries"));
         }
     }
     Ok(())

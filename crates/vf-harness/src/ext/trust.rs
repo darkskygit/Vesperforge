@@ -68,12 +68,7 @@ impl PluginContent {
         let mut hasher = Sha256::new();
         hash_part(&mut hasher, b"vf-plugin-v1");
         hash_part(&mut hasher, &manifest);
-        let entry = match &validated.manifest.runner {
-            PluginRunner::Command { argv } => Some(("/run/0", argv[0].as_str())),
-            PluginRunner::JsWorker { entry } => Some(("/entry", entry.as_str())),
-            _ => None,
-        }
-        .map(|(pointer, path)| {
+        let read_entry = |pointer: &str, path: &str, limit: u64, observe: &mut dyn FnMut(&Path, bool)| {
             let mut entry_path = directory.clone();
             for part in Path::new(path).components() {
                 if let std::path::Component::Normal(name) = part {
@@ -81,13 +76,42 @@ impl PluginContent {
                     observe(&entry_path, false);
                 }
             }
-            let bytes = safe_files::read(&root, Path::new(path), ENTRY_LIMIT)
-                .map_err(|err| Diagnostic::new(pointer, err))?;
-            hash_part(&mut hasher, path.as_bytes());
-            hash_part(&mut hasher, &bytes);
-            Ok::<_, Diagnostic>(bytes)
-        })
-        .transpose()?;
+            safe_files::read(&root, Path::new(path), limit)
+                .map_err(|err| Diagnostic::new(pointer, err))
+        };
+        let entry = match &validated.manifest.runner {
+            PluginRunner::Command { argv } => {
+                let path = argv[0].as_str();
+                let bytes = read_entry("/run/0", path, ENTRY_LIMIT, observe)?;
+                hash_part(&mut hasher, path.as_bytes());
+                hash_part(&mut hasher, &bytes);
+                Some(bytes)
+            }
+            PluginRunner::JsWorker { entry, entries } if entries.is_empty() => {
+                let bytes = read_entry("/entry", entry.as_str(), ENTRY_LIMIT, observe)?;
+                hash_part(&mut hasher, entry.as_bytes());
+                hash_part(&mut hasher, &bytes);
+                Some(bytes)
+            }
+            PluginRunner::JsWorker { entries, .. } => {
+                let mut framed = Vec::new();
+                for (i, path) in entries.iter().enumerate() {
+                    let pointer = format!("/entries/{i}");
+                    let remaining = ENTRY_LIMIT.saturating_sub(framed.len() as u64);
+                    let bytes = read_entry(&pointer, path.as_str(), remaining, observe)?;
+                    hash_part(&mut hasher, path.as_bytes());
+                    hash_part(&mut hasher, &bytes);
+                    let header = format!("/*#vf-entry:{}:{path}*/\n", bytes.len());
+                    if (framed.len() + header.len() + bytes.len()) as u64 > ENTRY_LIMIT {
+                        return Err(Diagnostic::new(pointer, "entries exceed size limit"));
+                    }
+                    framed.extend_from_slice(header.as_bytes());
+                    framed.extend_from_slice(&bytes);
+                }
+                Some(framed)
+            }
+            PluginRunner::Declarative => None,
+        };
         let surfaces = read_surfaces(&root, &directory, observe)?;
         for (i, view) in validated.manifest.views.iter().enumerate() {
             if let Some(entry) = &view.entrypoint && !surfaces.contains_key(Path::new(entry)) {
@@ -560,5 +584,69 @@ mod safe_files {
             io::ErrorKind::Unsupported,
             "safe plugin file loading is unavailable",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext::manifest::Manifest;
+
+    #[test]
+    fn entries_hash_is_order_sensitive_and_framed() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin = root.path().join(".vf/plugins/multi");
+        fs::create_dir_all(plugin.join("src")).unwrap();
+        fs::write(plugin.join("src/a.js"), "const A = 1;\n").unwrap();
+        fs::write(plugin.join("src/b.js"), "const B = 2;\n").unwrap();
+
+        fs::write(
+            plugin.join("plugin.toml"),
+            "id = \"demo.multi\"\nversion = \"1\"\nentries = [\"src/a.js\", \"src/b.js\"]\n",
+        )
+        .unwrap();
+        let first = PluginContent::read(root.path(), &plugin).unwrap();
+
+        fs::write(
+            plugin.join("plugin.toml"),
+            "id = \"demo.multi\"\nversion = \"1\"\nentries = [\"src/b.js\", \"src/a.js\"]\n",
+        )
+        .unwrap();
+        let second = PluginContent::read(root.path(), &plugin).unwrap();
+
+        assert_ne!(first.hash, second.hash);
+        let framed = String::from_utf8(first.entry.unwrap()).unwrap();
+        assert_eq!(
+            framed,
+            "/*#vf-entry:13:src/a.js*/\nconst A = 1;\n/*#vf-entry:13:src/b.js*/\nconst B = 2;\n"
+        );
+    }
+
+    #[test]
+    fn entries_reject_path_escapes_and_conflicts() {
+        for bad in [
+            "id = \"demo.bad\"\nversion = \"1\"\nentries = [\"../escape.js\"]\n",
+            "id = \"demo.bad\"\nversion = \"1\"\nentries = [\"/etc/passwd\"]\n",
+            "id = \"demo.bad\"\nversion = \"1\"\nentries = []\n",
+            "id = \"demo.bad\"\nversion = \"1\"\nentry = \"a.js\"\nentries = [\"b.js\"]\n",
+            "id = \"demo.bad\"\nversion = \"1\"\nentries = [\"src/a.js\", \"src/a.js\"]\n",
+        ] {
+            assert!(Manifest::parse(bad).is_err(), "expected error for: {bad}");
+        }
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let outside = root.path().join("outside.js");
+            fs::write(&outside, "const X = 1;\n").unwrap();
+            let plugin = root.path().join(".vf/plugins/sym");
+            fs::create_dir_all(plugin.join("src")).unwrap();
+            std::os::unix::fs::symlink(&outside, plugin.join("src/link.js")).unwrap();
+            fs::write(
+                plugin.join("plugin.toml"),
+                "id = \"demo.sym\"\nversion = \"1\"\nentries = [\"src/link.js\"]\n",
+            )
+            .unwrap();
+            assert!(PluginContent::read(root.path(), &plugin).is_err());
+        }
     }
 }

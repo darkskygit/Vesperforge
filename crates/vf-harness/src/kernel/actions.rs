@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
@@ -23,11 +23,17 @@ use crate::ext::manifest::Manifest;
 use crate::ext::reload::{PluginPreview, ReloadAuthorization, ReloadRollback, ReloadStage};
 use crate::ext::trust::{PluginContent, surface_mime};
 
-const BUILTIN_GLOBAL_PLUGINS: &[(&CStr, &[(&CStr, &str)])] = &[(
+const BUILTIN_GLOBAL_PLUGINS: &[(&CStr, &[(&str, &str)])] = &[(
     c"image-studio",
     &[
-        (c"plugin.toml", include_str!("../../../../plugins/image-studio/plugin.toml")),
-        (c"worker.js", include_str!("../../../../plugins/image-studio/worker.js")),
+        ("plugin.toml", include_str!("../../../../plugins/image-studio/plugin.toml")),
+        ("src/01_core.js", include_str!("../../../../plugins/image-studio/src/01_core.js")),
+        ("src/02_compose.js", include_str!("../../../../plugins/image-studio/src/02_compose.js")),
+        ("src/03_catalog.js", include_str!("../../../../plugins/image-studio/src/03_catalog.js")),
+        ("src/04_projections.js", include_str!("../../../../plugins/image-studio/src/04_projections.js")),
+        ("src/05_mutations.js", include_str!("../../../../plugins/image-studio/src/05_mutations.js")),
+        ("src/06_tools.js", include_str!("../../../../plugins/image-studio/src/06_tools.js")),
+        ("src/07_service.js", include_str!("../../../../plugins/image-studio/src/07_service.js")),
     ],
 )];
 
@@ -39,7 +45,22 @@ fn builtin_subdir(dir: &fs::File, name: &CStr) -> io::Result<fs::File> {
     }
 }
 
-fn release_builtin_file(dir: &fs::File, name: &CStr, content: &str) -> io::Result<()> {
+fn release_builtin_file(dir: &fs::File, rel_path: &str, content: &str) -> io::Result<()> {
+    let mut parts = rel_path.split('/').peekable();
+    let mut current = dir.try_clone()?;
+    while let Some(part) = parts.next() {
+        let name = CString::new(part)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid built-in plugin path"))?;
+        if parts.peek().is_some() {
+            current = builtin_subdir(&current, &name)?;
+        } else {
+            return release_builtin_file_at(&current, &name, content);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "empty built-in plugin path"))
+}
+
+fn release_builtin_file_at(dir: &fs::File, name: &CStr, content: &str) -> io::Result<()> {
     use super::memory;
     match memory::open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK) {
         Ok(file) if file.metadata()?.is_file() => {
@@ -968,8 +989,13 @@ impl SessionKernel {
                 Some("Runs inside the OS sandbox. Read only. Network off.".to_owned()),
             ),
             PluginRunner::Declarative => (PluginTier::A, None),
-            PluginRunner::JsWorker { entry } => {
-                permission("Runs", run_detail(entry.clone()), PermissionRisk::Elevated);
+            PluginRunner::JsWorker { entry, entries } => {
+                let detail = if entries.is_empty() {
+                    entry.clone()
+                } else {
+                    entries.join(", ")
+                };
+                permission("Runs", run_detail(detail), PermissionRisk::Elevated);
                 (
                     PluginTier::B,
                     Some(crate::js_worker::sandbox_summary(
