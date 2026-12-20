@@ -8,6 +8,7 @@
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_indexer_nax
 //   /tmp/native_dsv41_indexer_nax                 # parity
 //   /tmp/native_dsv41_indexer_nax --bench         # stock and fused timing, CSV on stdout
+//   /tmp/native_dsv41_indexer_nax --bench-cone    # compact cone and u32 shard key timing
 
 #include "deepseek41.hpp"
 #include "dsv41_indexer_cohort.hpp"
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -87,6 +89,17 @@ void require_same(const Array& got, const Array& want, const std::string& label)
     }
 }
 
+// The u64 sort key of a u32 token key whose shard starts at token `first_id`.
+Array widen_token_keys(const Array& keys, int first_id) {
+    const auto u64 = [](uint64_t v) { return Array(v, mx::uint64); };
+    const auto k = mx::astype(keys, mx::uint64);
+    const auto rank = mx::right_shift(k, u64(16));
+    const auto positive = mx::equal(mx::bitwise_and(rank, u64(0x8000)), u64(0));
+    const auto fill = mx::where(positive, u64(0xffffull << 32), u64(0));
+    const auto id = mx::add(mx::bitwise_and(k, u64(0xffff)), u64(static_cast<uint64_t>(first_id)));
+    return mx::bitwise_or(mx::bitwise_or(mx::left_shift(rank, u64(48)), fill), id);
+}
+
 struct Case {
     int q_len;
     int max_vis;
@@ -136,7 +149,17 @@ void check_case(const Case& c, uint32_t seed) {
                                                   c.start, c.ratio, kBlock, words, c.masked, kGroup, nullptr);
     require_true(parts.scores.empty() && parts.keys.size() == stock_parts.keys.size(),
                  label + ": key only scorer changed the shard layout");
-    require_same(mx::concatenate(parts.keys, 1), stock_keys, label + " key only keys");
+    std::vector<Array> widened;
+    for (size_t shard = 0; shard < parts.keys.size(); ++shard) {
+        require_true(parts.keys[shard].dtype() == mx::uint32, label + ": key only scorer must emit u32 keys");
+        widened.push_back(widen_token_keys(parts.keys[shard], static_cast<int>(shard) * chunk));
+    }
+    require_same(mx::concatenate(widened, 1), stock_keys, label + " key only keys");
+    if (parts.keys.size() > 1) {
+        const int topk = std::min(512, c.max_vis - 1);
+        require_same(select_indexer_shards(parts.keys, topk), select_indexer_shards(stock_parts.keys, topk),
+                     label + " u32 shard selection");
+    }
 }
 
 void test_parity() {
@@ -249,6 +272,114 @@ void test_fused_candidate_block_selection() {
         }
     }
     std::puts("[indexer nax] fused candidate blocks match on ties, infinities, NaNs and partial blocks");
+}
+
+// Sorted unique candidate blocks per row, spread over the visible blocks.
+Array synth_cone_blocks(int rows, int num_blocks, int count, uint32_t seed) {
+    std::vector<int32_t> ids;
+    uint32_t x = seed;
+    for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < count; ++j) {
+            const int lo = static_cast<int>(static_cast<int64_t>(j) * num_blocks / count);
+            const int hi = static_cast<int>(static_cast<int64_t>(j + 1) * num_blocks / count);
+            x = x * 1664525u + 1013904223u;
+            ids.push_back(lo + static_cast<int>((x >> 8) % static_cast<uint32_t>(hi - lo)));
+        }
+    }
+    return Array(ids.begin(), {rows, count}, mx::int32);
+}
+
+Array select_cone(bool stock, const Array& iq, const Array& iw, const Array& packed, const Array& blocks,
+                  const Array& mask, int start, int ratio, int topk) {
+    use_stock(stock);
+    auto out = select_cone_index_gpu(iq, iw, packed, blocks, mask, start, ratio, kGroup, topk);
+    mx::eval(out);
+    use_stock(false);
+    return out;
+}
+
+// The fused cone scorer and its histogram selection match the gathered stock graph, including
+// masked and future blocks, tied scores, infinite and NaN weights and cancelling keys.
+void test_cone_parity() {
+    constexpr int count = 2048;
+    int cases = 0;
+    uint32_t seed = 7001u;
+    for (const int visible : {16392, 65539}) {
+        const int num_blocks = (visible + kBlock - 1) / kBlock;
+        const int words = (num_blocks + 31) / 32;
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, kDim}, mx::bfloat16, seed, 0.7f), kGroup);
+        for (const int q_len : {1, 2, 3, 4, 16, 17}) {
+            for (const int ratio : {1, 4}) {
+                for (const int variant : {0, 1, 2}) {
+                    // The newest rows see the whole cache. Older rows lose the newest blocks.
+                    const int start = visible * ratio - q_len - (variant == 1 ? 40 * ratio : 0);
+                    auto blocks = synth_cone_blocks(q_len, num_blocks, count, seed + 1);
+                    auto mask = synth_mask(q_len, words, seed + 2);
+                    auto iq = variant == 1 ? mx::zeros({q_len, kHeads, kDim}, mx::bfloat16)
+                                           : synth_array({q_len, kHeads, kDim}, mx::bfloat16, seed + 3, 0.7f);
+                    auto iw = synth_array({q_len, kHeads}, mx::bfloat16, seed + 4, 0.7f);
+                    if (variant == 2) {
+                        const float inf = std::numeric_limits<float>::infinity();
+                        const float nan = std::numeric_limits<float>::quiet_NaN();
+                        const std::array<float, 4> weights{1.0f, inf, -inf, nan};
+                        auto first = mx::reshape(mx::tile(Array(weights.data(), {4}, mx::float32), {(q_len + 3) / 4}),
+                                                 {((q_len + 3) / 4) * 4, 1});
+                        iw = mx::concatenate({mx::astype(mx::slice(first, {0, 0}, {q_len, 1}), mx::bfloat16),
+                                              mx::slice(iw, {0, 1}, {q_len, kHeads})}, 1);
+                    }
+                    mx::eval(blocks, mask, iq, iw);
+                    for (const int topk : {512, 2048}) {
+                        const auto label = "cone q_len=" + std::to_string(q_len) + " visible=" +
+                                           std::to_string(visible) + " ratio=" + std::to_string(ratio) +
+                                           " variant=" + std::to_string(variant) + " topk=" + std::to_string(topk);
+                        require_same(select_cone(false, iq, iw, packed, blocks, mask, start, ratio, topk),
+                                     select_cone(true, iq, iw, packed, blocks, mask, start, ratio, topk), label);
+                        ++cases;
+                    }
+                    seed += 11u;
+                }
+            }
+        }
+    }
+
+    // One row splits K and drops the cancelling key below the competitors. More rows keep it.
+    constexpr int visible = 32768;
+    constexpr int topk = 512;
+    constexpr int cancel_block = 100;
+    constexpr int first_competitor = 200;
+    std::vector<float> cancel(kDim, 0.0f), competitor(kDim, 0.0f);
+    cancel[0] = 1.0f;
+    cancel[64] = -1.0f;
+    cancel[96] = 0x1p-27f;
+    competitor[96] = 0x1p-28f;
+    std::vector<float> raw(static_cast<size_t>(visible) * kDim, 0.0f);
+    std::copy(cancel.begin(), cancel.end(), raw.begin() + static_cast<size_t>(cancel_block) * kBlock * kDim);
+    for (int i = 0; i < topk; ++i) {
+        const int token = (first_competitor + 2 * (i / kBlock)) * kBlock + i % kBlock;
+        std::copy(competitor.begin(), competitor.end(), raw.begin() + static_cast<size_t>(token) * kDim);
+    }
+    auto packed = quant::pack_fp4_ue8m0_gpu(mx::astype(Array(raw.begin(), {visible, kDim}, mx::float32),
+                                                       mx::bfloat16), kGroup);
+    const int words = visible / kBlock / 32;
+    for (const int q_len : {1, 3}) {
+        std::vector<int32_t> ids;
+        for (int r = 0; r < q_len; ++r) {
+            for (int j = 0; j < count; ++j) ids.push_back(2 * j);
+        }
+        auto blocks = Array(ids.begin(), {q_len, count}, mx::int32);
+        auto mask = mx::full({q_len, words}, 0x55555555u, mx::uint32);
+        auto iq = mx::ones({q_len, kHeads, kDim}, mx::bfloat16);
+        auto iw = mx::broadcast_to(mx::astype(mx::arange(kHeads) == 0, mx::bfloat16), {q_len, kHeads});
+        const int start = visible - q_len;
+        auto got = select_cone(false, iq, iw, packed, blocks, mask, start, 1, topk);
+        require_same(got, select_cone(true, iq, iw, packed, blocks, mask, start, 1, topk),
+                     "cone cancellation q_len=" + std::to_string(q_len));
+        const auto row = mx::slice(got, {0, 0}, {1, topk});
+        const bool kept = mx::any(mx::equal(row, Array(cancel_block * kBlock))).item<bool>();
+        require_true(kept == (q_len > 1), "cone cancellation must follow the split or serial K order");
+        cases += 1;
+    }
+    std::printf("[indexer nax] %d compact cone cases, selected token IDs exact\n", cases);
 }
 
 // The verify rows of a decode step take one fused launch that keeps each row's one-row order.
@@ -409,6 +540,113 @@ void bench_prefill_indexer_cell(std::string_view change, int rows, int visible) 
         std::fflush(stdout);
     }
     unsetenv("VESPERFORGE_DSV41_INDEXER_BM64");
+}
+
+// Interleaved stock and fused timing with the peak memory of each run, in CSV on stdout.
+template <class Run>
+void bench_pairs(const std::string& cell, int pairs, Run run) {
+    const auto once = [&](bool candidate) {
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const auto t0 = std::chrono::steady_clock::now();
+        run(candidate);
+        mx::synchronize();
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return std::pair{ms, mx::get_peak_memory() / 1048576.0};
+    };
+    once(false);
+    once(true);
+    std::vector<double> base, cand;
+    for (int p = 0; p < pairs; ++p) {
+        const bool ab = p % 2 == 0;
+        const auto first = once(!ab);
+        const auto second = once(ab);
+        const auto& b = ab ? first : second;
+        const auto& c = ab ? second : first;
+        base.push_back(b.first);
+        cand.push_back(c.first);
+        std::printf("%s,%d,%s,%.4f,%.4f,%.1f,%.1f\n", cell.c_str(), p, ab ? "AB" : "BA", b.first, c.first,
+                    b.second, c.second);
+        std::fflush(stdout);
+    }
+    std::sort(base.begin(), base.end());
+    std::sort(cand.begin(), cand.end());
+    const double mb = base[pairs / 2], mc = cand[pairs / 2];
+    std::printf("%s,median,,%.4f,%.4f,speedup=%.3fx\n", cell.c_str(), mb, mc, mb / mc);
+    std::fflush(stdout);
+}
+
+// The compact cone of one consumer layer: the stock gathered graph in the row tiles of the
+// previous selector against the fused scorer in whole query tiles. Then the u64 and u32 token
+// keys of the sharded long prefill selector.
+void bench_cone() {
+    constexpr int pairs = 6;
+    constexpr int visible = 262144;
+    const auto cfg = Config::production_40();
+    const int num_blocks = visible / kBlock;
+    const int words = num_blocks / 32;
+    auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, kDim}, mx::bfloat16, 91u, 0.7f), kGroup);
+    mx::eval(packed);
+    std::puts("cell,pair,order,baseline_ms,candidate_ms,baseline_peak_mib,candidate_peak_mib");
+    for (const int q_len : {1, 16, 128, 1024}) {
+        auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({q_len, kHeads, kDim}, mx::bfloat16, 92u, 0.7f), kGroup);
+        auto iw = synth_array({q_len, kHeads}, mx::bfloat16, 93u, 0.7f);
+        auto blocks = synth_cone_blocks(q_len, num_blocks, cfg.candidate_topk_blocks, 94u);
+        auto mask = synth_mask(q_len, words, 95u);
+        mx::eval(iq, iw, blocks, mask);
+        const int start = visible - q_len;
+        const auto run = [&](bool fused, std::vector<Array>* outs) {
+            const int tile = std::min(q_len, indexer_long_query_tile);
+            const int sub = fused ? tile : q_len >= 768 ? 16 : std::min(tile, 4);
+            use_stock(!fused);
+            std::vector<Array> roots, all;
+            for (int q0 = 0; q0 < q_len; q0 += sub) {
+                const int end = std::min(q0 + sub, q_len);
+                roots.push_back(select_cone_index_gpu(
+                    mx::slice(iq, {q0, 0, 0}, {end, kHeads, kDim}), mx::slice(iw, {q0, 0}, {end, kHeads}), packed,
+                    mx::slice(blocks, {q0, 0}, {end, blocks.shape(1)}), mx::slice(mask, {q0, 0}, {end, words}),
+                    start + q0, 1, kGroup, cfg.index_topk));
+                if (roots.size() >= 16 || end == q_len) {
+                    mx::eval(roots);
+                    if (outs) all.insert(all.end(), roots.begin(), roots.end());
+                    roots.clear();
+                }
+            }
+            use_stock(false);
+            if (outs) *outs = std::move(all);
+        };
+        std::vector<Array> want, got;
+        run(false, &want);
+        run(true, &got);
+        require_same(mx::concatenate(got, 0), mx::concatenate(want, 0), "bench cone q_len=" + std::to_string(q_len));
+        bench_pairs("cone_q" + std::to_string(q_len) + "_vis" + std::to_string(visible), pairs,
+                    [&](bool fused) { run(fused, nullptr); });
+    }
+    for (const int vis : {262144, 524288}) {
+        constexpr int rows = 16;
+        auto big = quant::pack_fp4_ue8m0_gpu(synth_array({vis, kDim}, mx::bfloat16, 96u, 0.7f), kGroup);
+        auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({rows, kHeads, kDim}, mx::bfloat16, 97u, 0.7f), kGroup);
+        auto iw = synth_array({rows, kHeads}, mx::bfloat16, 98u, 0.7f);
+        const int vis_words = (vis / kBlock + 31) / 32;
+        auto mask = synth_mask(rows, vis_words, 99u);
+        mx::eval(big, iq, iw, mask);
+        const int start = vis - rows;
+        const int chunk = indexer_shard_width(rows);
+        const auto select = [&](bool key_u32) {
+            std::vector<Array> keys;
+            for (int k0 = 0; k0 < vis; k0 += chunk) {
+                const int kn = std::min(chunk, vis - k0);
+                keys.push_back(indexer_score_nax_gpu<false>(iq, iw, big, mask, k0, kn, start, 1, kBlock, vis_words,
+                                                            true, kGroup, indexer_nax_split_k(rows, kn), key_u32)[0]);
+            }
+            auto out = select_indexer_shards(keys, cfg.index_topk);
+            mx::eval(out);
+            return out;
+        };
+        require_same(select(true), select(false), "bench shards vis=" + std::to_string(vis));
+        bench_pairs("shards_q16_vis" + std::to_string(vis), pairs, [&](bool key_u32) { select(key_u32); });
+    }
 }
 
 void bench() {
@@ -1290,12 +1528,13 @@ int main(int argc, char** argv) {
     const bool run_bench = argc == 2 && std::string_view(argv[1]) == "--bench";
     const bool run_bench_cohort = argc == 2 && std::string_view(argv[1]) == "--bench-cohort";
     const bool run_bench_cohort_mixed = argc == 2 && std::string_view(argv[1]) == "--bench-cohort-mixed";
-    if (argc != 1 && !run_bench && !run_bench_cohort && !run_bench_cohort_mixed) {
-        std::fprintf(stderr, "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed]\n", argv[0]);
+    const bool run_bench_cone = argc == 2 && std::string_view(argv[1]) == "--bench-cone";
+    if (argc != 1 && !run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone) {
+        std::fprintf(stderr, "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone]\n", argv[0]);
         return 2;
     }
     if (!mx::metal::is_available() || !mx::metal::is_nax_available()) {
-        if (!run_bench && !run_bench_cohort && !run_bench_cohort_mixed) {
+        if (!run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone) {
             std::puts("skip: this GPU does not support NAX");
             return 0;
         }
@@ -1316,9 +1555,14 @@ int main(int argc, char** argv) {
             bench_cohort_mixed();
             return 0;
         }
+        if (run_bench_cone) {
+            bench_cone();
+            return 0;
+        }
         test_split_order();
         test_fused_candidate_block_selection();
         test_shared_rows();
+        test_cone_parity();
         test_parity();
         test_query_rope_fp4_parity();
         test_cohort_nan_inf_and_store_scores();

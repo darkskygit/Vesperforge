@@ -6385,7 +6385,7 @@ void test_wide_indexer_scores() {
                 synth_array({rows, heads, dim}, mx::bfloat16, 818u, 0.7f), gs);
             auto iw = synth_array({rows, heads}, mx::bfloat16, 819u, 0.7f);
             auto got = indexer_score_nax_gpu<true>(iq, iw, packed, mask, 0, visible, start, ratio,
-                                                   block, words, true, gs, indexer_nax_split_k(rows, visible));
+                                                   block, words, true, gs, indexer_nax_split_k(rows, visible), false);
             auto [scores, keys] = indexer_score_and_keys_gpu(
                 mx::astype(iq, mx::float32), iw, packed, mask, start, ratio, block, words, true, gs);
             require_true(mx::array_equal(mx::view(got[0], mx::uint32), mx::view(scores, mx::uint32)).item<bool>() &&
@@ -6536,6 +6536,35 @@ void test_sharded_indexer_topk() {
         require_true(!use_sharded_indexer(rows, 65536, topk) &&
                      use_sharded_indexer(rows, 65537, topk) == (rows <= 16),
                      "sharded Indexer must use the long visibility and query tile");
+    }
+
+    // u32 shard keys hold the score rank and the shard position. The selector restores the
+    // full key, also past 16 shards where the groups merge twice.
+    const auto narrow = [](const IndexerScoreShards& parts) {
+        std::vector<Array> keys;
+        for (const auto& shard : parts.keys) {
+            auto wide = mx::contiguous(shard);
+            mx::eval(wide);
+            const auto* data = wide.data<uint64_t>();
+            const int n = shard.shape(1);
+            std::vector<uint32_t> out(wide.size());
+            for (size_t i = 0; i < out.size(); ++i) {
+                out[i] = static_cast<uint32_t>((data[i] >> 48) << 16) | static_cast<uint32_t>(i % n);
+            }
+            keys.emplace_back(out.data(), shard.shape(), mx::uint32);
+        }
+        return keys;
+    };
+    for (int rows : {1, 16}) {
+        const int chunk = indexer_shard_width(rows);
+        for (int width : {65537, 131072, 524288}) {
+            for (int pattern : {0, 1, 2}) {
+                const auto parts = make_parts(rows, width, chunk, pattern);
+                const auto wide = select_indexer_shards(parts.keys, topk);
+                require_true(same(stock(parts), wide) && same(wide, select_indexer_shards(narrow(parts), topk)),
+                             "u32 shard keys changed selected positions");
+            }
+        }
     }
 
     // Every full shard runs radix, including buffers 9 through 15.
