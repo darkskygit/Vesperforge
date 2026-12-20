@@ -680,6 +680,16 @@ pub fn current_wired_limit() -> u64 {
     unsafe { vf_text_wired_limit() }
 }
 
+/// Synchronize current-thread Metal streams and release idle MLX allocator buffers
+/// without purging thread-local readout or decoder caches held by active text lanes.
+pub fn sync_and_clear_device_cache() {
+    // SAFETY: `vf_mlx_synchronize_and_clear_cache` synchronizes current-thread streams
+    // and clears idle MLX allocator buffers without touching active TLS readout state.
+    unsafe {
+        vf_mlx_synchronize_and_clear_cache();
+    }
+}
+
 unsafe extern "C" {
     fn vf_text_wired_limit() -> u64;
     fn vf_text_wired_exchange(requested: u64, previous: *mut u64) -> bool;
@@ -688,6 +698,7 @@ unsafe extern "C" {
     fn vf_device_sync_all_streams() -> bool;
     fn vf_device_clear_cache() -> bool;
     fn vf_device_clear_thread_streams();
+    fn vf_mlx_synchronize_and_clear_cache();
     fn vf_mlx_memory(active: *mut u64, peak: *mut u64, cache: *mut u64);
 }
 

@@ -174,6 +174,14 @@ while a failure before any output returns the matching HTTP status on
 non-streaming calls (such as `400 context_length_exceeded` for over-context
 prompts, `503` for admission memory pressure, or `500` for internal execution
 errors) or an `error` chunk followed by `[DONE]` once streaming has started.
+HTTP `429` and `503` error objects, plus matching WebSocket error frames, carry
+`retryable`, `retry_after_seconds` and `stage` alongside `code`, `message` and
+`type`. Valid `stage` values are `admission_preflight`, `l3_exhausted`,
+`queue_wait`, `queue_full`, `model_load`, `unload_barrier`, `lane_growth`,
+`server_draining`, `device_fault` and `runtime_execution`. Retryable overload
+responses include the `Retry-After` HTTP header. Non-retryable `503` responses
+set `retryable` to `false`, set `retry_after_seconds` to `null` and omit
+`Retry-After`.
 Chat history is supplied through `messages` on each call. The synchronous
 `vesperforge` CLI continues to invoke checkpoint execution directly.
 

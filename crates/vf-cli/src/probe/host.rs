@@ -60,7 +60,6 @@ pub struct Counters {
     pub pressure_level: i64,
 }
 
-#[allow(deprecated)] // mach_host_self is stable libSystem ABI.
 pub fn counters() -> Counters {
     let mut out = Counters::default();
     let mut read = 0;
@@ -73,27 +72,12 @@ pub fn counters() -> Counters {
         out.swap_used_bytes = unsafe { swap.assume_init() }.xsu_used;
         read += 1;
     }
-    let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
-    let mut count = libc::HOST_VM_INFO64_COUNT;
-    // SAFETY: HOST_VM_INFO64 fills vm_statistics64 storage counted in integers.
-    let ok = unsafe {
-        libc::host_statistics64(
-            libc::mach_host_self(),
-            libc::HOST_VM_INFO64,
-            stats.as_mut_ptr().cast(),
-            &mut count,
-        ) == libc::KERN_SUCCESS
-    };
-    if ok {
-        // SAFETY: host_statistics64 succeeded.
-        let stats = unsafe { stats.assume_init() };
-        let page = sysctl_int("hw.pagesize").unwrap_or(16384) as u64;
+    if let Some(stats) = vesperforge::bench_memory::system_vm_stats() {
+        let page = vesperforge::bench_memory::kernel_page_bytes();
         out.swapout_pages = stats.swapouts;
         out.compressed_pages = u64::from(stats.compressor_page_count);
-        let free_and_inactive = u64::from(stats.free_count) + u64::from(stats.inactive_count);
-        let free_and_files = u64::from(stats.free_count.saturating_sub(stats.speculative_count))
-            + u64::from(stats.external_page_count);
-        out.available_bytes = free_and_inactive.max(free_and_files) * page;
+        out.available_bytes =
+            vesperforge::bench_memory::available_bytes_from_vm_stats(&stats, page);
         read += 1;
     }
     if let Some(level) = sysctl_int("kern.memorystatus_vm_pressure_level") {

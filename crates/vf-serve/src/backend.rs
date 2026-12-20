@@ -9,11 +9,29 @@ use vesperforge::{
     text_engine::{LaneSpec, Opened},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultStage {
+    AdmissionPreflight,
+    L3Exhausted,
+    QueueWait,
+    QueueFull,
+    ModelLoad,
+    UnloadBarrier,
+    LaneGrowth,
+    ServerDraining,
+    DeviceFault,
+    RuntimeExecution,
+}
+
 #[derive(Clone, Debug)]
 pub struct Fault {
     pub code: &'static str,
     pub message: String,
     pub(crate) pointer: String,
+    pub retryable: Option<bool>,
+    pub retry_after_seconds: Option<u64>,
+    pub stage: Option<FaultStage>,
 }
 
 impl Fault {
@@ -22,7 +40,22 @@ impl Fault {
             code,
             message: message.into(),
             pointer: String::new(),
+            retryable: None,
+            retry_after_seconds: None,
+            stage: None,
         }
+    }
+
+    pub fn with_retry(
+        mut self,
+        retryable: bool,
+        retry_after_seconds: Option<u64>,
+        stage: FaultStage,
+    ) -> Self {
+        self.retryable = Some(retryable);
+        self.retry_after_seconds = if retryable { retry_after_seconds } else { None };
+        self.stage = Some(stage);
+        self
     }
 
     pub(crate) fn at(mut self, pointer: impl Into<String>) -> Self {

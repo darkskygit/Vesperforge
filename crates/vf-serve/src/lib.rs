@@ -39,8 +39,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use admission::HandoffPool;
 use backend::{
-    ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, NoContextStore, Result,
-    TextEngineBackend,
+    ContextScope, ContextStoreBackend, Fault, FaultStage, ImageEngineBackend, NoContextStore,
+    Result, TextEngineBackend,
 };
 use config::Config;
 use coordinator::Coordinator;
@@ -231,7 +231,13 @@ impl App {
             biased;
             _ = cancel.cancelled() => Err(Fault::new("request_cancelled", "The request was cancelled")),
             permit = self.preparations.clone().acquire_owned() => {
-                permit.map_err(|_| Fault::new("device_unavailable", "The server is draining"))
+                permit.map_err(|_| {
+                    Fault::new("device_unavailable", "The server is draining").with_retry(
+                        true,
+                        Some(5),
+                        FaultStage::ServerDraining,
+                    )
+                })
             }
         }
     }
@@ -444,7 +450,9 @@ async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
         }
     }
     if app.draining.is_cancelled() {
-        return Fault::new("device_unavailable", "The server is draining").into_response();
+        return Fault::new("device_unavailable", "The server is draining")
+            .with_retry(true, Some(5), FaultStage::ServerDraining)
+            .into_response();
     }
     next.run(req).await
 }
@@ -760,26 +768,115 @@ fn fault_status(code: &str) -> Option<StatusCode> {
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        fault_response(self.code, &self.message, self.status())
+        fault_response(
+            self.code,
+            &self.message,
+            self.status(),
+            self.retryable,
+            self.retry_after_seconds,
+            self.stage,
+        )
     }
+}
+
+fn default_overload_metadata(code: &str) -> (bool, Option<u64>, FaultStage) {
+    match code {
+        "lane_limit" | "queue_full" => (true, Some(1), FaultStage::QueueFull),
+        "memory_pressure" | "storage_unavailable" => (true, Some(1), FaultStage::RuntimeExecution),
+        "queue_timeout" => (true, Some(5), FaultStage::QueueWait),
+        "load_timeout" => (true, Some(5), FaultStage::ModelLoad),
+        "device_unavailable" => (false, None, FaultStage::DeviceFault),
+        "estimate_unavailable" => (false, None, FaultStage::AdmissionPreflight),
+        "pinned_budget_exceeded" => (false, None, FaultStage::L3Exhausted),
+        "unload_failed" => (false, None, FaultStage::UnloadBarrier),
+        _ => (false, None, FaultStage::RuntimeExecution),
+    }
+}
+
+fn resolve_overload_metadata(
+    code: &str,
+    status: StatusCode,
+    retryable: Option<bool>,
+    retry_after_seconds: Option<u64>,
+    stage: Option<FaultStage>,
+) -> Option<(bool, Option<u64>, FaultStage)> {
+    if !matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return None;
+    }
+    let (default_retryable, default_retry_after, default_stage) = default_overload_metadata(code);
+    let retryable = retryable.unwrap_or(default_retryable);
+    let retry_after = if retryable {
+        retry_after_seconds.or(default_retry_after).or(Some(1))
+    } else {
+        None
+    };
+    let stage = stage.unwrap_or(default_stage);
+    Some((retryable, retry_after, stage))
+}
+
+pub(crate) fn fault_error_object(
+    code: &str,
+    message: &str,
+    status: StatusCode,
+    retryable: Option<bool>,
+    retry_after_seconds: Option<u64>,
+    stage: Option<FaultStage>,
+) -> (serde_json::Value, Option<u64>) {
+    let kind = if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    let mut error = json!({"code": code, "message": message, "type": kind});
+    let retry_after = if let Some((retryable, retry_after, stage)) =
+        resolve_overload_metadata(code, status, retryable, retry_after_seconds, stage)
+    {
+        let obj = error.as_object_mut().expect("error json is an object");
+        obj.insert("retryable".into(), json!(retryable));
+        obj.insert("retry_after_seconds".into(), json!(retry_after));
+        obj.insert("stage".into(), json!(stage));
+        retry_after
+    } else {
+        None
+    };
+    (error, retry_after)
 }
 
 fn terminal_fault_response(error: &serde_json::Value) -> Response {
     let code = error["code"].as_str().unwrap_or_default();
     let (code, status) = fault_status(code)
         .map_or(("internal_error", StatusCode::INTERNAL_SERVER_ERROR), |status| (code, status));
-    let message = error["message"].as_str().unwrap_or("The server could not complete the operation");
-    fault_response(code, message, status)
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("The server could not complete the operation");
+    let retryable = error.get("retryable").and_then(serde_json::Value::as_bool);
+    let retry_after_seconds = error
+        .get("retry_after_seconds")
+        .and_then(serde_json::Value::as_u64);
+    let stage = error
+        .get("stage")
+        .and_then(|value| serde_json::from_value::<FaultStage>(value.clone()).ok());
+    fault_response(code, message, status, retryable, retry_after_seconds, stage)
 }
 
-fn fault_response(code: &str, message: &str, status: StatusCode) -> Response {
-    let kind = if status.is_server_error() { "server_error" } else { "invalid_request_error" };
-    let mut response = (
-        status,
-        Json(json!({"error":{"code":code,"message":message,"type":kind}})),
-    ).into_response();
-    if matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
-        response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+fn fault_response(
+    code: &str,
+    message: &str,
+    status: StatusCode,
+    retryable: Option<bool>,
+    retry_after_seconds: Option<u64>,
+    stage: Option<FaultStage>,
+) -> Response {
+    let (error, retry_after) =
+        fault_error_object(code, message, status, retryable, retry_after_seconds, stage);
+    let mut response = (status, Json(json!({"error": error}))).into_response();
+    if let Some(secs) = retry_after
+        && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
 }

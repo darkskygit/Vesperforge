@@ -19,10 +19,11 @@ use crate::{
     governor::DualGateBudget,
     native::{
         NativeImages, NativeModelLoader, NativeMultiText, NativeText, NoImages,
-        NoText, host_available_bytes, host_total_bytes, open_context_store,
+        NoText, host_total_bytes, open_context_store,
     },
     registry::{ModelKind, ModelRegistry},
 };
+use vesperforge::bench_memory::host_available_bytes;
 
 const USAGE: &str = "Usage: vesperforge serve [--config PATH | --model PATH] [OPTIONS]
 

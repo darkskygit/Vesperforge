@@ -5623,36 +5623,6 @@ pub fn host_total_bytes() -> std::io::Result<u64> {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[allow(deprecated)]
-pub fn host_available_bytes() -> u64 {
-    unsafe extern "C" {
-        fn mach_port_deallocate(
-            task: libc::mach_port_t,
-            name: libc::mach_port_t,
-        ) -> libc::kern_return_t;
-    }
-    unsafe {
-        let host = libc::mach_host_self();
-        let mut info: libc::vm_statistics64 = std::mem::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        let status = libc::host_statistics64(
-            host,
-            libc::HOST_VM_INFO64,
-            (&mut info as *mut libc::vm_statistics64).cast(),
-            &mut count,
-        );
-        mach_port_deallocate(libc::mach_task_self(), host);
-        if status == 0 && count == libc::HOST_VM_INFO64_COUNT {
-            let pages = u64::from(info.free_count.saturating_sub(info.speculative_count))
-                + u64::from(info.external_page_count.min(info.inactive_count));
-            pages * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64
-        } else {
-            0
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "../../../tests/support/inkling2.rs"]
 mod inkling2_fixture;

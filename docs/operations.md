@@ -254,7 +254,10 @@ the native adapter also sets the MLX wired limit at device startup.
 `mlx_cache_limit_bytes` optionally sets the process-wide MLX allocator cache limit.
 Each MOSS-Image run may lower this limit and restores the prior limit when it ends.
 A value of zero disables the allocator cache. Set any process-wide TF32 environment choice before launch.
-Saturated lanes return 429. Memory pressure returns 503. Both carry
+Saturated lanes return 429. Memory pressure and other capacity faults return
+503. Both carry `retryable`, `retry_after_seconds` and `stage` in the error
+object. Retryable responses include `Retry-After`. Non-retryable 503 responses
+set `retryable` to `false`, `retry_after_seconds` to `null` and omit
 `Retry-After`. A request admitted at one fence can still fail if native
 execution returns an allocation or model error.
 

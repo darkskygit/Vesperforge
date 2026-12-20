@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     App,
-    backend::{Fault, Result},
+    backend::{Fault, FaultStage, Result},
     text_api::{self, Create, Ephemeral, Frame},
 };
 
@@ -54,9 +54,16 @@ async fn send(socket: &mut WebSocket, value: Value) -> bool {
 }
 
 fn error(fault: Fault) -> Value {
-    json!({"type":"error","status":fault.status().as_u16(),"error":{
-        "type":"invalid_request_error","code":fault.code,"message":fault.message
-    }})
+    let status = fault.status();
+    let (error, _) = crate::fault_error_object(
+        fault.code,
+        &fault.message,
+        status,
+        fault.retryable,
+        fault.retry_after_seconds,
+        fault.stage,
+    );
+    json!({"type":"error","status":status.as_u16(),"error":error})
 }
 
 enum Input {
@@ -155,7 +162,18 @@ async fn connection(app: Arc<App>, mut socket: WebSocket) {
     loop {
         if active.is_none() && app.draining.is_cancelled() {
             while queue.pop_front().is_some() {
-                if !send(&mut socket, error(Fault::new("device_unavailable", "The server is draining"))).await {
+                if !send(
+                    &mut socket,
+                    error(
+                        Fault::new("device_unavailable", "The server is draining").with_retry(
+                            true,
+                            Some(5),
+                            FaultStage::ServerDraining,
+                        ),
+                    ),
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -182,7 +200,17 @@ async fn connection(app: Arc<App>, mut socket: WebSocket) {
             message = socket.recv() => {
                 match parse(message) {
                     Input::Create(_) if app.draining.is_cancelled() => {
-                        if !send(&mut socket, error(Fault::new("device_unavailable", "The server is draining"))).await { break; }
+                        if !send(
+                            &mut socket,
+                            error(
+                                Fault::new("device_unavailable", "The server is draining")
+                                    .with_retry(true, Some(5), FaultStage::ServerDraining),
+                            ),
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     Input::Create(request) if queue.len() < 4 => queue.push_back(request),
                     Input::Create(_) => {

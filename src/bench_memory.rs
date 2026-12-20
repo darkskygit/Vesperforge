@@ -195,11 +195,37 @@ fn metal_size(selector: &std::ffi::CStr) -> Option<u64> {
         .then(|| unsafe { objc_msgSend(device, sel_registerName(selector.as_ptr())) })
 }
 
+/// Compute reclaimable host bytes from XNU VM statistics without double-counting
+/// speculative pages or over-counting purgeable external pages.
+pub fn available_bytes_from_vm_stats(system: &libc::vm_statistics64, page_bytes: u64) -> u64 {
+    let free_non_spec = u64::from(system.free_count.saturating_sub(system.speculative_count));
+    let file_backed = u64::from(system.external_page_count.max(system.speculative_count));
+    let purgeable = u64::from(system.purgeable_count.min(system.internal_page_count));
+    free_non_spec
+        .saturating_add(file_backed)
+        .saturating_add(purgeable)
+        .saturating_mul(page_bytes)
+}
+
+/// Read system VM statistics using the cached host port without opening Metal.
+pub fn system_vm_stats() -> Option<libc::vm_statistics64> {
+    system_vm(host())
+}
+
+/// Return the Darwin kernel VM page size in bytes.
+pub fn kernel_page_bytes() -> u64 {
+    page_size()
+}
+
+/// Return live reclaimable host bytes without opening Metal.
+pub fn host_available_bytes() -> u64 {
+    system_vm_stats()
+        .map(|system| available_bytes_from_vm_stats(&system, kernel_page_bytes()))
+        .unwrap_or(0)
+}
+
 fn available_bytes(system: &libc::vm_statistics64) -> u64 {
-    let free_and_inactive = u64::from(system.free_count) + u64::from(system.inactive_count);
-    let free_and_file_cache = u64::from(system.free_count.saturating_sub(system.speculative_count))
-        + u64::from(system.external_page_count);
-    free_and_inactive.max(free_and_file_cache) * page_size()
+    available_bytes_from_vm_stats(system, page_size())
 }
 
 /// Process physical footprint and active MLX bytes. Allocator cache bytes are reclaimable.
@@ -328,5 +354,52 @@ mod tests {
             assert_eq!(override_bytes % (1 << 20), 0);
             assert!(override_bytes <= (i32::MAX as u64) << 20);
         }
+    }
+
+    #[test]
+    fn vm_stats_available_bytes_counts_speculative_active_external_and_purgeable_once() {
+        let page = 16_384_u64;
+
+        // High active external + high speculative + low inactive:
+        // free_non_spec = 1000 - 400 = 600
+        // file_backed = max(5000, 400) = 5000 (speculative counted once, active external included)
+        // purgeable = min(300, 1200) = 300
+        let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        stats.free_count = 1_000;
+        stats.speculative_count = 400;
+        stats.inactive_count = 50;
+        stats.external_page_count = 5_000;
+        stats.internal_page_count = 1_200;
+        stats.purgeable_count = 300;
+        assert_eq!(
+            available_bytes_from_vm_stats(&stats, page),
+            (600 + 5_000 + 300) * page
+        );
+
+        // Purgeable count is capped by internal_page_count.
+        stats.purgeable_count = 2_500;
+        assert_eq!(
+            available_bytes_from_vm_stats(&stats, page),
+            (600 + 5_000 + 1_200) * page
+        );
+
+        // When external_page_count dips below speculative_count, free_count is preserved as floor.
+        stats.free_count = 1_000;
+        stats.speculative_count = 600;
+        stats.external_page_count = 200;
+        stats.internal_page_count = 0;
+        stats.purgeable_count = 100;
+        assert_eq!(available_bytes_from_vm_stats(&stats, page), 1_000 * page);
+
+        // Saturates cleanly when speculative_count exceeds free_count.
+        stats.free_count = 100;
+        stats.speculative_count = 300;
+        stats.external_page_count = 500;
+        stats.internal_page_count = 50;
+        stats.purgeable_count = 25;
+        assert_eq!(
+            available_bytes_from_vm_stats(&stats, page),
+            (500 + 25) * page
+        );
     }
 }

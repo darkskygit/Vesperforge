@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use vesperforge::governor::DualGateBudget;
 
-use crate::backend::{Fault, Memory, Result};
+use crate::backend::{Fault, FaultStage, Memory, Result};
 use crate::registry::{
     CalibrationEntry, MeasurementKind, ModelRegistry, ModelSnapshot, ModelSpec, ResidencyMode,
 };
@@ -17,6 +17,10 @@ pub const ORPHAN_GRACE_MS: u64 = 10_000;
 pub const DRAINING_STALL_CAP_MS: u64 = 5_000;
 /// Default retry backoff after a transient load failure.
 pub const TRANSIENT_BACKOFF_MS: u64 = 2_000;
+/// Minimum cooldown between L0a device allocator cache releases without a state change.
+pub const DEVICE_CACHE_RECLAIM_COOLDOWN_MS: u64 = 1_000;
+/// Observation window before fast-failing an unsolvable pure OS memory shortfall.
+pub const OS_UNSOLVABLE_SETTLE_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedTier {
@@ -229,6 +233,9 @@ pub enum Action {
         ticket_id: u64,
         code: &'static str,
         message: String,
+        retryable: bool,
+        retry_after_seconds: Option<u64>,
+        stage: FaultStage,
     },
     StartLoad {
         model_id: String,
@@ -317,10 +324,10 @@ pub trait HostMemory: Send {
     /// Release the device allocator's idle buffers and return a new sample of the OS
     /// available bytes, or `None` when there is no device cache to release.
     fn release_device_cache(&mut self) -> Option<u64>;
-    /// Free in-memory snapshots toward `need` bytes and return the bytes freed.
-    fn reclaim_snapshots(&mut self, need: u64) -> u64;
-    /// Free every in-memory snapshot and return the bytes freed.
-    fn clear_snapshots(&mut self) -> u64;
+    /// Free in-memory snapshots toward `need` bytes and return `(freed_bytes, live_os_sample)`.
+    fn reclaim_snapshots(&mut self, need: u64) -> (u64, Option<u64>);
+    /// Free every in-memory snapshot and return `(freed_bytes, live_os_sample)`.
+    fn clear_snapshots(&mut self) -> (u64, Option<u64>);
     /// Stop or resume capturing new in-memory snapshots.
     fn pause_snapshots(&mut self, paused: bool);
 }
@@ -333,12 +340,12 @@ impl HostMemory for Snapshots {
         None
     }
 
-    fn reclaim_snapshots(&mut self, need: u64) -> u64 {
-        vesperforge::context_store::memory::reclaim_all(need)
+    fn reclaim_snapshots(&mut self, need: u64) -> (u64, Option<u64>) {
+        (vesperforge::context_store::memory::reclaim_all(need), None)
     }
 
-    fn clear_snapshots(&mut self) -> u64 {
-        vesperforge::context_store::memory::clear_all()
+    fn clear_snapshots(&mut self) -> (u64, Option<u64>) {
+        (vesperforge::context_store::memory::clear_all(), None)
     }
 
     fn pause_snapshots(&mut self, paused: bool) {
@@ -430,6 +437,41 @@ impl HandoffPool {
 /// XNU memory pressure level of a critical shortage (`kVMPressureCritical`).
 const CRITICAL_PRESSURE: u64 = 4;
 
+#[derive(Clone, Copy, Debug)]
+struct OsBudget {
+    available: u64,
+    committed: u64,
+}
+
+impl OsBudget {
+    fn new(raw_available: u64) -> Self {
+        Self {
+            available: raw_available,
+            committed: 0,
+        }
+    }
+
+    fn commit(&mut self, bytes: u64) {
+        self.committed = self.committed.saturating_add(bytes);
+        self.available = self.available.saturating_sub(bytes);
+    }
+
+    fn apply_raw_sample(&mut self, raw_sample: u64) {
+        self.available = raw_sample.saturating_sub(self.committed);
+    }
+
+    fn add_logical(&mut self, freed: u64) {
+        self.available = self.available.saturating_add(freed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OsUnsolvableWatch {
+    head_ticket_id: u64,
+    started_at_ms: u64,
+    best_os_shortfall: u64,
+}
+
 pub struct AdmissionEngine {
     config: AdmissionConfig,
     registry: ModelRegistry,
@@ -452,9 +494,20 @@ pub struct AdmissionEngine {
     host: Box<dyn HostMemory>,
     os_available_bytes: u64,
     last_shortfall: Option<Shortfall>,
-    /// Device memory changed since the device cache was last released, so a release can
-    /// free something. Each idle period releases it at most once.
-    device_cache_dirty: bool,
+    last_device_cache_reclaim_ms: Option<u64>,
+    snapshots_paused: bool,
+    last_pressure_level: u64,
+    os_deficit_active: bool,
+    os_unsolvable_watch: BTreeMap<String, OsUnsolvableWatch>,
+}
+
+impl Drop for AdmissionEngine {
+    fn drop(&mut self) {
+        if self.snapshots_paused {
+            self.snapshots_paused = false;
+            self.host.pause_snapshots(false);
+        }
+    }
 }
 
 impl AdmissionEngine {
@@ -486,14 +539,22 @@ impl AdmissionEngine {
             host: Box::new(Snapshots),
             os_available_bytes: 0,
             last_shortfall: None,
-            device_cache_dirty: true,
+            last_device_cache_reclaim_ms: None,
+            snapshots_paused: false,
+            last_pressure_level: 0,
+            os_deficit_active: false,
+            os_unsolvable_watch: BTreeMap::new(),
         })
     }
 
     /// Free host memory through `host` instead of the snapshot stores alone.
     pub fn set_host_memory(&mut self, host: Box<dyn HostMemory>) {
+        if self.snapshots_paused {
+            self.snapshots_paused = false;
+            self.host.pause_snapshots(false);
+        }
         self.host = host;
-        self.device_cache_dirty = true;
+        self.last_device_cache_reclaim_ms = None;
     }
 
     pub fn registry(&self) -> &ModelRegistry {
@@ -511,8 +572,8 @@ impl AdmissionEngine {
     /// Synchronize concurrent non-multi-model work leases (image / upscale) so
     /// admission enforces `max_active_lanes` and memory caps bidirectionally.
     pub fn set_external_usage(&mut self, lanes: usize, wired: u64, peak: u64) {
-        if lanes > 0 || lanes != self.external_lanes {
-            self.device_cache_dirty = true;
+        if lanes < self.external_lanes {
+            self.last_device_cache_reclaim_ms = None;
         }
         self.external_lanes = lanes;
         self.external_wired = wired;
@@ -707,7 +768,6 @@ impl AdmissionEngine {
         now_ms: u64,
         unix_ms: u64,
     ) -> Result<u64> {
-        self.device_cache_dirty = true;
         let Some(slot) = self.slots.get_mut(model_id) else {
             return Err(Fault::new(
                 "model_not_found",
@@ -936,6 +996,9 @@ impl AdmissionEngine {
         }
         let mut actions = Vec::new();
         if let Some(model_id) = removed_model {
+            if self.queues.get(&model_id).is_none_or(VecDeque::is_empty) {
+                self.os_unsolvable_watch.remove(&model_id);
+            }
             self.check_orphan_load(&model_id, now_ms, &mut actions);
             self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         }
@@ -1008,7 +1071,7 @@ impl AdmissionEngine {
         grant_id: u64,
         more: Memory,
         now_ms: u64,
-        mut os_available_bytes: u64,
+        os_available_bytes: u64,
     ) -> (Result<()>, Vec<Action>) {
         let mut actions = Vec::new();
         if !self.grants.contains_key(&grant_id) {
@@ -1017,31 +1080,44 @@ impl AdmissionEngine {
                 actions,
             );
         }
-        if self.can_allocate_reclaiming(more.wired, more.peak, more.peak, &mut os_available_bytes) {
+        let mut os = OsBudget::new(os_available_bytes);
+        if self.can_allocate_reclaiming(
+            more.wired,
+            more.peak,
+            more.peak,
+            now_ms,
+            &mut os,
+        ) {
             self.commit_lane_growth(grant_id, more);
             return (Ok(()), actions);
         }
         // Trigger non-blocking L1 or idle L2 eviction so future ticks recover headroom,
         // without blocking this lane on other active lanes.
         let (need_w, need_p, need_os) =
-            self.shortfall(more.wired, more.peak, more.peak, os_available_bytes);
+            self.shortfall(more.wired, more.peak, more.peak, os.available);
         let owner_model = self.grants[&grant_id].model_id.clone();
-        if let Some((l1_ids, l2_ids)) =
-            self.plan_evictions(Some(&owner_model), need_w, need_p, need_os, now_ms, false)
-        {
+        let ignore_residency = self.waiter_aged_for(&owner_model, now_ms);
+        if let Some((l1_ids, l2_ids)) = self.plan_evictions(
+            Some(&owner_model),
+            need_w,
+            need_p,
+            need_os,
+            now_ms,
+            ignore_residency,
+        ) {
             self.dispatch_evictions(l1_ids, l2_ids, None, &mut actions);
         }
         (
             Err(Fault::new(
                 "memory_pressure",
                 "The lane growth request exceeds current memory headroom",
-            )),
+            )
+            .with_retry(true, Some(1), FaultStage::LaneGrowth)),
             actions,
         )
     }
 
     fn commit_lane_growth(&mut self, grant_id: u64, more: Memory) {
-        self.device_cache_dirty = true;
         if let Some(grant) = self.grants.get_mut(&grant_id) {
             grant.memory.wired = grant.memory.wired.saturating_add(more.wired);
             grant.memory.peak = grant.memory.peak.saturating_add(more.peak);
@@ -1062,7 +1138,7 @@ impl AdmissionEngine {
         let Some(grant) = self.grants.remove(&grant_id) else {
             return actions;
         };
-        self.device_cache_dirty = true;
+        self.last_device_cache_reclaim_ms = None;
         self.reserved_lane_wired = self.reserved_lane_wired.saturating_sub(grant.memory.wired);
         self.reserved_lane_peak = self.reserved_lane_peak.saturating_sub(grant.memory.peak);
         if let Some(slot) = self.slots.get_mut(&grant.model_id)
@@ -1136,7 +1212,12 @@ impl AdmissionEngine {
     }
 
     /// Preserve the reservation when a checkpoint changes after scheduling.
-    pub(crate) fn refresh_load_reservation(&mut self, model_id: &str, mut os_available: u64) -> Result<()> {
+    pub(crate) fn refresh_load_reservation(
+        &mut self,
+        model_id: &str,
+        now_ms: u64,
+        os_available: u64,
+    ) -> Result<()> {
         let env = self.load_envelope(&self.slots[model_id].spec);
         if env.wired > self.config.budget.metal_cap_bytes
             || env.peak > self.config.budget.policy_cap_bytes
@@ -1159,8 +1240,15 @@ impl AdmissionEngine {
         };
         let more_wired = env.wired.saturating_sub(reserved_wired);
         let more_peak = env.peak.saturating_sub(reserved_peak);
+        let mut os = OsBudget::new(os_available);
         if (more_wired > 0 || more_peak > 0)
-            && !self.can_allocate_reclaiming(more_wired, more_peak, more_peak, &mut os_available)
+            && !self.can_allocate_reclaiming(
+                more_wired,
+                more_peak,
+                more_peak,
+                now_ms,
+                &mut os,
+            )
         {
             return Err(Fault::new(
                 "memory_pressure",
@@ -1221,7 +1309,6 @@ impl AdmissionEngine {
         mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = self.poll_load_deadlines(now_ms, || os_available_bytes);
-        self.device_cache_dirty = true;
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1327,12 +1414,13 @@ impl AdmissionEngine {
         if self.directed_target.as_deref() == Some(model_id) {
             self.directed_target = None;
         }
-        let code = if permanent {
-            "model_too_large"
+        self.last_device_cache_reclaim_ms = None;
+        let (code, stage) = if permanent {
+            ("model_too_large", FaultStage::ModelLoad)
         } else {
-            "device_unavailable"
+            ("device_unavailable", FaultStage::DeviceFault)
         };
-        self.reject_model_queue(model_id, code, &reason, &mut actions);
+        self.reject_model_queue_with_retry(model_id, code, &reason, false, None, stage, &mut actions);
         self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
@@ -1375,6 +1463,7 @@ impl AdmissionEngine {
                 return (false, actions);
             }
         }
+        self.last_device_cache_reclaim_ms = None;
         self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
@@ -1389,7 +1478,7 @@ impl AdmissionEngine {
         mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
-        self.device_cache_dirty = true;
+        self.last_device_cache_reclaim_ms = None;
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1468,7 +1557,7 @@ impl AdmissionEngine {
         &mut self,
         model_id: &str,
         now_ms: u64,
-        mut os_available_bytes: u64,
+        os_available_bytes: u64,
     ) -> Result<Vec<Action>> {
         if let Some(error) = self.eviction_error(model_id) {
             return Err(error);
@@ -1498,7 +1587,8 @@ impl AdmissionEngine {
                 return Err(Fault::new("model_too_large", reason.clone()));
             }
         }
-        self.try_start_load(model_id, true, now_ms, &mut os_available_bytes, &mut actions)?;
+        let mut os = OsBudget::new(os_available_bytes);
+        self.try_start_load(model_id, true, now_ms, &mut os, &mut actions)?;
         Ok(actions)
     }
 
@@ -1678,10 +1768,13 @@ impl AdmissionEngine {
                         generation,
                         op_id,
                     });
-                    self.reject_model_queue(
+                    self.reject_model_queue_with_retry(
                         &model_id,
                         "load_timeout",
                         "Model load exceeded load_timeout_ms",
+                        true,
+                        Some(5),
+                        FaultStage::ModelLoad,
                         actions,
                     );
                     continue;
@@ -1705,11 +1798,17 @@ impl AdmissionEngine {
                             ticket_id: entry.ticket_id,
                             code: "queue_timeout",
                             message,
+                            retryable: true,
+                            retry_after_seconds: Some(5),
+                            stage: FaultStage::QueueWait,
                         });
                     } else {
                         i += 1;
                     }
                 }
+            }
+            if expired_waiter && self.queues[&model_id].is_empty() {
+                self.os_unsolvable_watch.remove(&model_id);
             }
             if expired_waiter
                 && self.queues[&model_id].is_empty()
@@ -1762,36 +1861,100 @@ impl AdmissionEngine {
         }
     }
 
-    /// Release the device allocator's idle buffers once per idle period: only while no lane
-    /// holds a grant and device memory changed since the last release. The new sample lands
-    /// in `os_available_bytes`. Returns whether it released.
-    fn release_idle_device_cache(&mut self, os_available_bytes: &mut u64) -> bool {
-        if !self.device_cache_dirty || !self.grants.is_empty() || self.external_lanes > 0 {
+    fn set_snapshots_paused(&mut self, paused: bool) {
+        if self.snapshots_paused != paused {
+            self.snapshots_paused = paused;
+            self.host.pause_snapshots(paused);
+        }
+    }
+
+    fn any_loading(&self) -> bool {
+        self.slots
+            .values()
+            .any(|slot| matches!(slot.state, SlotState::Loading { .. }))
+    }
+
+    /// Release the device allocator's idle buffers subject to cooldown (or unconditionally when
+    /// `force` is true). Active text lanes on the device thread do not block L0a reclamation,
+    /// while concurrent external lanes or background model loads skip L0a for cross-thread safety.
+    fn release_device_cache_if_cooled(
+        &mut self,
+        now_ms: u64,
+        os: &mut OsBudget,
+        force: bool,
+    ) -> bool {
+        if self.external_lanes > 0 || self.any_loading() {
             return false;
         }
-        self.device_cache_dirty = false;
+        if !force
+            && let Some(last_ms) = self.last_device_cache_reclaim_ms
+            && now_ms.saturating_sub(last_ms) < DEVICE_CACHE_RECLAIM_COOLDOWN_MS
+        {
+            return false;
+        }
+        self.last_device_cache_reclaim_ms = Some(now_ms);
         match self.host.release_device_cache() {
-            Some(sample) => {
-                *os_available_bytes = sample;
+            Some(raw_sample) => {
+                os.apply_raw_sample(raw_sample);
+                self.os_available_bytes = os.available;
                 true
             }
             None => false,
         }
     }
 
-    /// Free host memory until `target_os` bytes are available: the device allocator's idle
-    /// buffers first, then in-memory snapshots by what the new sample still lacks. The new
-    /// sample and the freed bytes land in `os_available_bytes`. Returns the bytes still
-    /// short of `target_os`.
-    fn free_host(&mut self, target_os: u64, os_available_bytes: &mut u64) -> u64 {
-        self.release_idle_device_cache(os_available_bytes);
-        let mut short = target_os.saturating_sub(*os_available_bytes);
+    /// Free host memory until `target_os` bytes are available: L0a device allocator cache first,
+    /// then pause and reclaim L0b in-memory snapshots. Prefers the live OS resample over logical
+    /// byte addition whenever `HostMemory` supplies one.
+    fn free_host(&mut self, target_os: u64, now_ms: u64, os: &mut OsBudget) -> u64 {
+        self.release_device_cache_if_cooled(now_ms, os, false);
+        let short = target_os.saturating_sub(os.available);
         if short > 0 {
-            let freed = self.host.reclaim_snapshots(short);
-            *os_available_bytes = os_available_bytes.saturating_add(freed);
-            short = short.saturating_sub(freed);
+            self.set_snapshots_paused(true);
+            let (freed, sample) = self.host.reclaim_snapshots(short);
+            match sample {
+                Some(raw_sample) => os.apply_raw_sample(raw_sample),
+                None => os.add_logical(freed),
+            }
+            self.os_available_bytes = os.available;
         }
-        short
+        target_os.saturating_sub(os.available)
+    }
+
+    fn any_waiter_blocked_on_os(&self, os_available_bytes: u64) -> bool {
+        for (model_id, slot) in &self.slots {
+            let has_waiter = self.queues.get(model_id).is_some_and(|q| !q.is_empty());
+            if !has_waiter && !slot.manual_load_pending {
+                continue;
+            }
+            let mem = match slot.state {
+                SlotState::Loaded {
+                    draining_for_evict: false,
+                    ..
+                } => {
+                    let Some(front) = self.queues.get(model_id).and_then(VecDeque::front) else {
+                        continue;
+                    };
+                    front.lane_memory
+                }
+                SlotState::Cold | SlotState::FailedTransient { .. } => {
+                    self.load_envelope(&slot.spec)
+                }
+                _ => continue,
+            };
+            if self.shortfall(mem.wired, mem.peak, mem.peak, os_available_bytes).2 > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn maybe_resume_snapshots(&mut self, os_available_bytes: u64) {
+        self.os_deficit_active = os_available_bytes < self.config.budget.os_reserve_bytes;
+        let os_admission_blocked = self.any_waiter_blocked_on_os(os_available_bytes);
+        if !self.os_deficit_active && self.last_pressure_level <= 1 && !os_admission_blocked {
+            self.set_snapshots_paused(false);
+        }
     }
 
     fn handle_passive_os_pressure(
@@ -1801,32 +1964,44 @@ impl AdmissionEngine {
         memory_pressure_level: u64,
         actions: &mut Vec<Action>,
     ) {
+        self.last_pressure_level = memory_pressure_level;
         let deficit = self
             .config
             .budget
             .os_reserve_bytes
             .saturating_sub(*os_available_bytes);
+        self.os_deficit_active = deficit > 0;
         if deficit == 0 && memory_pressure_level <= 1 {
-            // Pressure is over, so in-memory snapshots may capture again.
-            self.host.pause_snapshots(false);
             return;
         }
-        // In-memory snapshots stop capturing until the pressure ends, so a capture never
-        // refills memory that the next tick has to clear again.
-        self.host.pause_snapshots(true);
+        // In-memory snapshots stop capturing until the pressure and OS blocks end, so a capture
+        // never refills memory that the next tick has to clear again.
+        self.set_snapshots_paused(true);
+        let mut os = OsBudget::new(*os_available_bytes);
         let short = if deficit > 0 {
-            self.free_host(self.config.budget.os_reserve_bytes, os_available_bytes)
+            let remaining = self.free_host(
+                self.config.budget.os_reserve_bytes,
+                now_ms,
+                &mut os,
+            );
+            *os_available_bytes = os.available;
+            self.os_deficit_active = remaining > 0;
+            remaining
         } else if memory_pressure_level >= CRITICAL_PRESSURE {
             // Critical pressure with the reserve still free: every snapshot goes, then the
-            // idle device cache, before any model.
-            let freed = self.host.clear_snapshots();
-            *os_available_bytes = os_available_bytes.saturating_add(freed);
-            let before = *os_available_bytes;
-            if freed > 0 || (self.release_idle_device_cache(os_available_bytes) && *os_available_bytes > before) {
-                0
-            } else {
-                1
+            // device cache, before any model.
+            let (freed, sample) = self.host.clear_snapshots();
+            match sample {
+                Some(live) => os.apply_raw_sample(live),
+                None => os.add_logical(freed),
             }
+            self.os_available_bytes = os.available;
+            let before = os.available;
+            let relieved = freed > 0
+                || (self.release_device_cache_if_cooled(now_ms, &mut os, false)
+                    && os.available > before);
+            *os_available_bytes = os.available;
+            if relieved { 0 } else { 1 }
         } else {
             // A warning with the reserve free keeps the snapshots and only stops new ones.
             return;
@@ -1988,60 +2163,95 @@ impl AdmissionEngine {
     }
 
     fn schedule_ready(&mut self, now_ms: u64, os_available_bytes: &mut u64, actions: &mut Vec<Action>) {
-        self.os_available_bytes = *os_available_bytes;
+        let mut os = OsBudget::new(*os_available_bytes);
+        self.os_available_bytes = os.available;
         // Every round records again what memory blocks now.
         self.last_shortfall = None;
         for slot in self.slots.values_mut() {
             slot.blocked_shortfall = None;
         }
         // 0. If the starved model that triggered draining cancelled, unlatch warm drains.
-        self.unlatch_obsolete_drains(now_ms, *os_available_bytes, actions);
+        self.unlatch_obsolete_drains(now_ms, os.available, actions);
 
         // 1. Prioritize a directed reservation target BEFORE admitting unrelated warm queues
         //    so bystander warm models cannot hijack headroom freed by L2 eviction.
         if let Some(target) = self.directed_target.clone() {
-            let waiting = self.queues.get(&target).is_some_and(|q| !q.is_empty());
+            let head_info = self
+                .queues
+                .get(&target)
+                .and_then(VecDeque::front)
+                .map(|entry| (entry.ticket_id, entry.aging_at_ms));
+            let waiting = head_info.is_some();
             let manual = self
                 .slots
                 .get(&target)
                 .is_some_and(|slot| slot.manual_load_pending);
             if !waiting && !manual {
                 self.directed_target = None;
-                self.unlatch_obsolete_drains(now_ms, *os_available_bytes, actions);
+                self.unlatch_obsolete_drains(now_ms, os.available, actions);
             } else if matches!(
                 self.slots.get(&target).map(|s| &s.state),
                 Some(SlotState::Cold | SlotState::FailedTransient { .. })
             ) {
-                let _ = self.try_start_load(
+                let load_res = self.try_start_load(
                     &target,
                     manual && !waiting,
                     now_ms,
-                    os_available_bytes,
+                    &mut os,
                     actions,
                 );
+                if load_res.is_err() && !self.any_evicting() {
+                    if let Some((head_ticket_id, head_enqueued_ms)) = head_info {
+                        self.handle_blocked_cold_model(
+                            &target,
+                            head_ticket_id,
+                            head_enqueued_ms,
+                            now_ms,
+                            &mut os,
+                            actions,
+                        );
+                    }
+                    if !self.any_evicting() && !self.any_draining() {
+                        if !self.queues.get(&target).is_some_and(|q| !q.is_empty())
+                            && let Some(slot) = self.slots.get_mut(&target)
+                        {
+                            slot.manual_load_pending = false;
+                        }
+                        if self.directed_target.as_deref() == Some(target.as_str()) {
+                            self.directed_target = None;
+                        }
+                    }
+                }
             }
         }
 
         // 2. Admit queued requests for already-Loaded, non-draining models.
         //    When a directed target is still waiting to load, do not let other models grab
         //    fresh lane headroom until the directed handoff starts loading.
-        self.admit_ready_queues(now_ms, os_available_bytes, actions);
+        self.admit_ready_queues(now_ms, &mut os, actions);
 
+        if self.directed_target.is_some() && !self.any_evicting() && !self.any_draining() {
+            self.directed_target = None;
+        }
         if self.directed_target.is_some() {
+            self.maybe_resume_snapshots(os.available);
+            *os_available_bytes = os.available;
             return;
         }
 
         // 3. Consider Cold models with waiting requests (or pending manual load) in oldest-head order.
-        let mut waiting_cold: Vec<(u64, String, bool)> = self
+        let mut waiting_cold: Vec<(u64, Option<u64>, String, bool)> = self
             .queues
             .iter()
             .filter_map(|(model_id, queue)| {
                 let head = queue.front()?;
                 let slot = self.slots.get(model_id)?;
                 match slot.state {
-                    SlotState::Cold => Some((head.aging_at_ms, model_id.clone(), false)),
+                    SlotState::Cold => {
+                        Some((head.aging_at_ms, Some(head.ticket_id), model_id.clone(), false))
+                    }
                     SlotState::FailedTransient { retry_after_ms, .. } if now_ms >= retry_after_ms => {
-                        Some((head.aging_at_ms, model_id.clone(), false))
+                        Some((head.aging_at_ms, Some(head.ticket_id), model_id.clone(), false))
                     }
                     _ => None,
                 }
@@ -2049,31 +2259,97 @@ impl AdmissionEngine {
             .collect();
         for (model_id, slot) in &self.slots {
             if slot.manual_load_pending
-                && !waiting_cold.iter().any(|(_, id, _)| id == model_id)
+                && !waiting_cold.iter().any(|(_, _, id, _)| id == model_id)
                 && matches!(slot.state, SlotState::Cold | SlotState::FailedTransient { .. })
             {
-                waiting_cold.push((now_ms, model_id.clone(), true));
+                waiting_cold.push((now_ms, None, model_id.clone(), true));
             }
         }
-        waiting_cold.sort_by_key(|(ts, _, _)| *ts);
+        waiting_cold.sort_by_key(|(ts, _, _, _)| *ts);
 
-        for (head_enqueued_ms, model_id, is_manual) in waiting_cold {
+        for (head_enqueued_ms, head_ticket_id, model_id, is_manual) in waiting_cold {
             if self
-                .try_start_load(&model_id, is_manual, now_ms, os_available_bytes, actions)
+                .try_start_load(&model_id, is_manual, now_ms, &mut os, actions)
                 .is_ok()
             {
+                self.os_unsolvable_watch.remove(&model_id);
                 continue;
             }
             // If we cannot load immediately and no eviction is already in flight, check
-            // anti-starvation aging to put eligible warm models into draining_for_evict.
-            let aging = self.slots[&model_id].spec.switch_aging_ms;
-            if !is_manual && now_ms.saturating_sub(head_enqueued_ms) >= aging {
-                let need_mem = self.load_envelope(&self.slots[&model_id].spec);
-                self.trigger_draining_for_starved_model(
+            // anti-starvation aging and L3 fast-fail exhaustion.
+            if !is_manual
+                && let Some(ticket_id) = head_ticket_id
+            {
+                self.handle_blocked_cold_model(
                     &model_id,
-                    need_mem,
+                    ticket_id,
+                    head_enqueued_ms,
                     now_ms,
-                    *os_available_bytes,
+                    &mut os,
+                    actions,
+                );
+            }
+        }
+        self.maybe_resume_snapshots(os.available);
+        *os_available_bytes = os.available;
+    }
+
+    fn handle_blocked_cold_model(
+        &mut self,
+        model_id: &str,
+        head_ticket_id: u64,
+        head_enqueued_ms: u64,
+        now_ms: u64,
+        os: &mut OsBudget,
+        actions: &mut Vec<Action>,
+    ) {
+        let aging = self.slots[model_id].spec.switch_aging_ms;
+        let need_mem = self.load_envelope(&self.slots[model_id].spec);
+        if now_ms.saturating_sub(head_enqueued_ms) >= aging {
+            self.trigger_draining_for_starved_model(
+                model_id,
+                need_mem,
+                now_ms,
+                os.available,
+                actions,
+            );
+        }
+        if !self.any_evicting() && !self.any_draining() {
+            if let Some(shortfall) = self.check_l3_fast_fail_for(
+                model_id,
+                head_ticket_id,
+                need_mem,
+                now_ms,
+                os,
+                false,
+            ) {
+                self.reject_model_queue_with_retry(
+                    model_id,
+                    "memory_pressure",
+                    &format!(
+                        "Insufficient host memory after exhausting admission recovery ({shortfall})"
+                    ),
+                    false,
+                    None,
+                    FaultStage::L3Exhausted,
+                    actions,
+                );
+                if let Some(slot) = self.slots.get_mut(model_id) {
+                    slot.manual_load_pending = false;
+                }
+            } else if self.can_allocate(
+                need_mem.wired,
+                need_mem.peak,
+                need_mem.peak,
+                os.available,
+            ) {
+                self.os_unsolvable_watch.remove(model_id);
+                self.start_load_flight(
+                    model_id,
+                    need_mem,
+                    false,
+                    now_ms,
+                    os,
                     actions,
                 );
             }
@@ -2083,7 +2359,7 @@ impl AdmissionEngine {
     fn admit_ready_queues(
         &mut self,
         now_ms: u64,
-        os_available_bytes: &mut u64,
+        os: &mut OsBudget,
         actions: &mut Vec<Action>,
     ) {
         let ready_models: Vec<String> = self
@@ -2129,6 +2405,7 @@ impl AdmissionEngine {
             ) {
                 continue;
             }
+            let mut l3_cascading = false;
             loop {
                 if self.grants.len() + self.external_lanes >= self.config.budget.max_active_lanes {
                     break;
@@ -2136,19 +2413,38 @@ impl AdmissionEngine {
                 let Some(front) = self.queues.get(&model_id).and_then(VecDeque::front) else {
                     break;
                 };
+                let ticket_id = front.ticket_id;
                 let lane_mem = front.lane_memory;
                 let aging_at_ms = front.aging_at_ms;
-                if !self.can_allocate_reclaiming(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes) {
-                    self.record_shortfall(&model_id, lane_mem, *os_available_bytes);
+                if !self.can_allocate_reclaiming(
+                    lane_mem.wired,
+                    lane_mem.peak,
+                    lane_mem.peak,
+                    now_ms,
+                    os,
+                ) {
+                    self.record_shortfall(&model_id, lane_mem, os.available);
+                    let mut recovered_after_recheck = false;
                     if !self.any_evicting() {
                         // Try freeing idle models first, and if blocked by active warm lanes past
                         // aging threshold, enter directed draining for starved ready models such as
                         // `StagedStreaming` MOSS.
-                        let (nw, np, nos) =
-                            self.shortfall(lane_mem.wired, lane_mem.peak, lane_mem.peak, *os_available_bytes);
-                        if let Some((l1, l2)) =
-                            self.plan_evictions(Some(&model_id), nw, np, nos, now_ms, false)
-                        {
+                        let (nw, np, nos) = self.shortfall(
+                            lane_mem.wired,
+                            lane_mem.peak,
+                            lane_mem.peak,
+                            os.available,
+                        );
+                        let ignore_residency = self.waiter_aged_for(&model_id, now_ms);
+                        if let Some((l1, l2)) = self.plan_evictions(
+                            Some(&model_id),
+                            nw,
+                            np,
+                            nos,
+                            now_ms,
+                            ignore_residency,
+                        ) {
+                            self.os_unsolvable_watch.remove(&model_id);
                             self.directed_target = Some(model_id.clone());
                             self.dispatch_evictions(l1, l2, Some(model_id.clone()), actions);
                         } else {
@@ -2158,20 +2454,70 @@ impl AdmissionEngine {
                                     &model_id,
                                     lane_mem,
                                     now_ms,
-                                    *os_available_bytes,
+                                    os.available,
                                     actions,
                                 );
                             }
+                            if !self.any_evicting() && !self.any_draining() {
+                                if let Some(shortfall) = self.check_l3_fast_fail_for(
+                                    &model_id,
+                                    ticket_id,
+                                    lane_mem,
+                                    now_ms,
+                                    os,
+                                    l3_cascading,
+                                ) {
+                                    let entry = self
+                                        .queues
+                                        .get_mut(&model_id)
+                                        .unwrap()
+                                        .pop_front()
+                                        .unwrap();
+                                    self.queued_count -= 1;
+                                    self.queued_bytes =
+                                        self.queued_bytes.saturating_sub(entry.payload_bytes);
+                                    actions.push(Action::Reject {
+                                        ticket_id: entry.ticket_id,
+                                        code: "memory_pressure",
+                                        message: format!(
+                                            "Insufficient host memory after exhausting admission recovery ({shortfall})"
+                                        ),
+                                        retryable: false,
+                                        retry_after_seconds: None,
+                                        stage: FaultStage::L3Exhausted,
+                                    });
+                                    if shortfall.wired == 0
+                                        && shortfall.peak == 0
+                                        && shortfall.os > 0
+                                    {
+                                        l3_cascading = true;
+                                    }
+                                    continue;
+                                } else if self.can_allocate(
+                                    lane_mem.wired,
+                                    lane_mem.peak,
+                                    lane_mem.peak,
+                                    os.available,
+                                ) {
+                                    recovered_after_recheck = true;
+                                }
+                            }
                         }
                     }
-                    break;
+                    if !recovered_after_recheck {
+                        break;
+                    }
                 }
+                l3_cascading = false;
+                self.os_unsolvable_watch.remove(&model_id);
                 let entry = self.queues.get_mut(&model_id).unwrap().pop_front().unwrap();
                 if self.directed_target.as_deref() == Some(model_id.as_str()) {
                     self.directed_target = None;
                 }
                 self.queued_count -= 1;
                 self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                os.commit(entry.lane_memory.peak);
+                self.os_available_bytes = os.available;
                 let slot = self.slots.get_mut(&model_id).unwrap();
                 let generation = slot.generation;
                 slot.admitted_inflight += 1;
@@ -2182,7 +2528,6 @@ impl AdmissionEngine {
                 let grant_id = self.next_grant_id;
                 self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(entry.lane_memory.wired);
                 self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(entry.lane_memory.peak);
-                self.device_cache_dirty = true;
                 self.grants.insert(
                     grant_id,
                     ActiveGrant {
@@ -2235,26 +2580,42 @@ impl AdmissionEngine {
         model_id: &str,
         from_manual_load: bool,
         now_ms: u64,
-        os_available_bytes: &mut u64,
+        os: &mut OsBudget,
         actions: &mut Vec<Action>,
     ) -> Result<()> {
         let spec = self.slots[model_id].spec.clone();
         let env = self.load_envelope(&spec);
-        if self.can_allocate_reclaiming(env.wired, env.peak, env.peak, os_available_bytes) {
-            self.start_load_flight(model_id, env, from_manual_load, now_ms, actions);
+        if self.can_allocate_reclaiming(
+            env.wired,
+            env.peak,
+            env.peak,
+            now_ms,
+            os,
+        ) {
+            self.os_unsolvable_watch.remove(model_id);
+            self.start_load_flight(
+                model_id,
+                env,
+                from_manual_load,
+                now_ms,
+                os,
+                actions,
+            );
             return Ok(());
         }
         if !from_manual_load && self.queues.get(model_id).is_some_and(|queue| !queue.is_empty()) {
-            self.record_shortfall(model_id, env, *os_available_bytes);
+            self.record_shortfall(model_id, env, os.available);
         }
         // Only one set of evictions at a time to avoid over-eviction.
         if self.any_evicting() {
             return Err(Fault::new("memory_pressure", "Eviction already in progress"));
         }
-        let (nw, np, nos) = self.shortfall(env.wired, env.peak, env.peak, *os_available_bytes);
+        let (nw, np, nos) = self.shortfall(env.wired, env.peak, env.peak, os.available);
+        let ignore_residency = !from_manual_load && self.waiter_aged_for(model_id, now_ms);
         if let Some((l1_ids, l2_ids)) =
-            self.plan_evictions(Some(model_id), nw, np, nos, now_ms, false)
+            self.plan_evictions(Some(model_id), nw, np, nos, now_ms, ignore_residency)
         {
+            self.os_unsolvable_watch.remove(model_id);
             if from_manual_load
                 && let Some(slot) = self.slots.get_mut(model_id)
             {
@@ -2276,8 +2637,11 @@ impl AdmissionEngine {
         env: Memory,
         from_manual_load: bool,
         now_ms: u64,
+        os: &mut OsBudget,
         actions: &mut Vec<Action>,
     ) {
+        os.commit(env.peak);
+        self.os_available_bytes = os.available;
         let slot = self.slots.get_mut(model_id).unwrap();
         slot.manual_load_pending = false;
         slot.generation += 1;
@@ -2306,6 +2670,194 @@ impl AdmissionEngine {
         });
     }
 
+    fn waiter_aged_for(&self, model_id: &str, now_ms: u64) -> bool {
+        let Some(slot) = self.slots.get(model_id) else {
+            return false;
+        };
+        let Some(front) = self.queues.get(model_id).and_then(VecDeque::front) else {
+            return false;
+        };
+        now_ms.saturating_sub(front.aging_at_ms) >= slot.spec.switch_aging_ms
+    }
+
+    fn any_draining(&self) -> bool {
+        self.slots.values().any(|slot| {
+            matches!(
+                slot.state,
+                SlotState::Loaded {
+                    draining_for_evict: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn is_internally_exhausted_for(&self, model_id: &str, nw: u64, np: u64, nos: u64) -> bool {
+        // 1. Must have a memory shortfall.
+        if nw == 0 && np == 0 && nos == 0 {
+            return false;
+        }
+        // 2. Zero active grants and zero external lanes.
+        if !self.grants.is_empty() || self.external_lanes > 0 {
+            return false;
+        }
+        // 3. Zero in-flight evictions or loads.
+        if self.slots.values().any(|slot| {
+            matches!(slot.state, SlotState::Evicting { .. } | SlotState::Loading { .. })
+                || slot.pending_l1_op.is_some()
+        }) {
+            return false;
+        }
+        // 4. L0a + L0b already attempted in this round (can_allocate_reclaiming ran before this).
+        // When a hard wired or policy-cap shortfall exceeds the maximum globally reclaimable
+        // capacity across all L1 caches and all other non-pinned models (ignoring min_residency),
+        // the request is immediately unsolvable even if some L1 or non-pinned models remain.
+        if nw > 0 || np > 0 {
+            let mut max_reclaim_w = 0u64;
+            let mut max_reclaim_p = 0u64;
+            for (id, slot) in &self.slots {
+                if let SlotState::Loaded {
+                    tier,
+                    resident_wired,
+                    resident_peak,
+                    ..
+                } = slot.state
+                {
+                    let l1 = if tier == LoadedTier::Full && slot.pending_l1_op.is_none() {
+                        Self::reclaimable_l1_bytes(slot)
+                    } else {
+                        0
+                    };
+                    if id != model_id && !slot.spec.pinned {
+                        max_reclaim_w = max_reclaim_w.saturating_add(resident_wired.max(l1));
+                        max_reclaim_p = max_reclaim_p.saturating_add(resident_peak.max(l1));
+                    } else {
+                        max_reclaim_w = max_reclaim_w.saturating_add(l1);
+                        max_reclaim_p = max_reclaim_p.saturating_add(l1);
+                    }
+                }
+            }
+            if nw > max_reclaim_w || np > max_reclaim_p {
+                return true;
+            }
+        }
+        // 5. L1 completely empty across all loaded models.
+        let any_l1 = self.slots.values().any(|slot| {
+            matches!(
+                slot.state,
+                SlotState::Loaded {
+                    tier: LoadedTier::Full,
+                    ..
+                }
+            ) && slot.pending_l1_op.is_none()
+                && Self::reclaimable_l1_bytes(slot) > 0
+        });
+        if any_l1 {
+            return false;
+        }
+        // 6. Globally no other non-pinned unloadable model (regardless of min_residency).
+        let any_unloadable_other = self.slots.iter().any(|(id, slot)| {
+            id != model_id
+                && !slot.spec.pinned
+                && matches!(
+                    slot.state,
+                    SlotState::Loaded {
+                        resident_wired,
+                        resident_peak,
+                        ..
+                    } if resident_wired > 0 || resident_peak > 0
+                )
+        });
+        !any_unloadable_other
+    }
+
+    fn check_l3_fast_fail_for(
+        &mut self,
+        model_id: &str,
+        head_ticket_id: u64,
+        mem: Memory,
+        now_ms: u64,
+        os: &mut OsBudget,
+        cascade_l3: bool,
+    ) -> Option<Shortfall> {
+        let (nw, np, nos) = self.shortfall(mem.wired, mem.peak, mem.peak, os.available);
+        if !self.is_internally_exhausted_for(model_id, nw, np, nos) {
+            self.os_unsolvable_watch.remove(model_id);
+            return None;
+        }
+        // Internal hard deadlock (wired or policy cap): fast-fail immediately at 0ms.
+        if nw > 0 || np > 0 {
+            self.os_unsolvable_watch.remove(model_id);
+            return Some(Shortfall {
+                wired: nw,
+                peak: np,
+                os: nos,
+                os_available: os.available,
+            });
+        }
+        // Once the queue head's settle window expired and triggered L3 in this round,
+        // reject remaining unsolvable entries in the same queue immediately instead of
+        // restarting a fresh 5s timer per waiter.
+        if cascade_l3 {
+            self.os_unsolvable_watch.remove(model_id);
+            return Some(Shortfall {
+                wired: nw,
+                peak: np,
+                os: nos,
+                os_available: os.available,
+            });
+        }
+        // Pure OS shortfall: observe for OS_UNSOLVABLE_SETTLE_MS per queue head ticket,
+        // resetting when the queue head changes (e.g. cancellation) or shortfall drops
+        // by at least step = clamp(best / 4, 1 MiB, 64 MiB).
+        let watch = self
+            .os_unsolvable_watch
+            .entry(model_id.to_owned())
+            .or_insert(OsUnsolvableWatch {
+                head_ticket_id,
+                started_at_ms: now_ms,
+                best_os_shortfall: nos,
+            });
+        if watch.head_ticket_id != head_ticket_id {
+            watch.head_ticket_id = head_ticket_id;
+            watch.started_at_ms = now_ms;
+            watch.best_os_shortfall = nos;
+            return None;
+        }
+        let step = (watch.best_os_shortfall / 4).clamp(1 << 20, 64 << 20);
+        if watch.best_os_shortfall.saturating_sub(nos) >= step {
+            watch.started_at_ms = now_ms;
+            watch.best_os_shortfall = nos;
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(watch.started_at_ms);
+        let best_before = watch.best_os_shortfall;
+        if elapsed < OS_UNSOLVABLE_SETTLE_MS {
+            return None;
+        }
+        // Final L0a recheck before fast-failing.
+        self.release_device_cache_if_cooled(now_ms, os, true);
+        let (nw2, np2, nos2) = self.shortfall(mem.wired, mem.peak, mem.peak, os.available);
+        if nw2 == 0 && np2 == 0 && nos2 == 0 {
+            self.os_unsolvable_watch.remove(model_id);
+            return None;
+        }
+        if nw2 == 0 && np2 == 0 && best_before.saturating_sub(nos2) >= step {
+            if let Some(watch) = self.os_unsolvable_watch.get_mut(model_id) {
+                watch.started_at_ms = now_ms;
+                watch.best_os_shortfall = nos2;
+            }
+            return None;
+        }
+        self.os_unsolvable_watch.remove(model_id);
+        Some(Shortfall {
+            wired: nw2,
+            peak: np2,
+            os: nos2,
+            os_available: os.available,
+        })
+    }
+
     fn trigger_draining_for_starved_model(
         &mut self,
         target_model: &str,
@@ -2319,6 +2871,8 @@ impl AdmissionEngine {
         if need_w == 0 && need_p == 0 && need_os == 0 {
             return;
         }
+        let pure_os = need_w == 0 && need_p == 0 && need_os > 0;
+        let ignore_residency = self.waiter_aged_for(target_model, now_ms);
         // Check if already draining or evicting enough memory.
         let mut already_draining_w = 0u64;
         let mut already_draining_p = 0u64;
@@ -2345,14 +2899,16 @@ impl AdmissionEngine {
                 _ => {}
             }
         }
-        if already_draining_w >= need_w && already_draining_p >= need_p.max(need_os) {
+        if (pure_os && already_draining_p > 0)
+            || (!pure_os && already_draining_w >= need_w && already_draining_p >= need_p)
+        {
             if self.directed_target.is_none() {
                 self.directed_target = Some(target_model.to_owned());
             }
             return;
         }
-        // Pick active non-pinned warm models that satisfied their adaptive min_residency_ms
-        // and served at least one request since loading.
+        // Pick active non-pinned warm models that satisfied residency (unless aged)
+        // and preserve the zero-progress ping-pong guard (`served_since_load > 0 || !has_waiters`).
         let mut candidates: Vec<(u64, String, u64, u64)> = self
             .slots
             .iter()
@@ -2373,10 +2929,11 @@ impl AdmissionEngine {
                         return None;
                     }
                     let has_waiters = self.queues.get(id).is_some_and(|q| !q.is_empty());
+                    if slot.served_since_load == 0 && has_waiters {
+                        return None;
+                    }
                     let min_res = effective_min_residency_ms(&slot.spec, measured_load_ms);
-                    if now_ms.saturating_sub(loaded_at_ms) >= min_res
-                        && (slot.served_since_load > 0 || !has_waiters)
-                    {
+                    if ignore_residency || now_ms.saturating_sub(loaded_at_ms) >= min_res {
                         return Some((slot.last_used_ms, id.clone(), resident_wired, resident_peak));
                     }
                 }
@@ -2388,16 +2945,24 @@ impl AdmissionEngine {
         let mut gain_w = already_draining_w;
         let mut gain_p = already_draining_p;
         let mut to_drain = Vec::new();
-        for (_, id, w, p) in candidates {
-            if gain_w >= need_w && gain_p >= need_p.max(need_os) {
-                break;
+        if pure_os {
+            if let Some((_, id, _, _)) = candidates.into_iter().next() {
+                to_drain.push(id);
+            } else {
+                return;
             }
-            gain_w = gain_w.saturating_add(w);
-            gain_p = gain_p.saturating_add(p);
-            to_drain.push(id);
-        }
-        if gain_w < need_w || gain_p < need_p.max(need_os) {
-            return;
+        } else {
+            for (_, id, w, p) in candidates {
+                if gain_w >= need_w && gain_p >= need_p {
+                    break;
+                }
+                gain_w = gain_w.saturating_add(w);
+                gain_p = gain_p.saturating_add(p);
+                to_drain.push(id);
+            }
+            if gain_w < need_w || gain_p < need_p {
+                return;
+            }
         }
         self.directed_target = Some(target_model.to_owned());
         let stall_cap = self.config.max_stall_ms.min(DRAINING_STALL_CAP_MS);
@@ -2469,14 +3034,11 @@ impl AdmissionEngine {
         if need_wired == 0 && need_peak == 0 && need_os == 0 {
             return Some((Vec::new(), Vec::new()));
         }
-        // Step 1: L1 candidates (idle first, then last_used_ms ASC).
-        let mut l1_pool: Vec<(bool, u64, String, u64)> = self
+        // Step 1: L1 candidates (bystander idle -> bystander busy -> self, then last_used_ms ASC).
+        let mut l1_pool: Vec<(bool, bool, u64, String, u64)> = self
             .slots
             .iter()
             .filter_map(|(id, slot)| {
-                if exclude_model == Some(id.as_str()) {
-                    return None;
-                }
                 let l1_bytes = Self::reclaimable_l1_bytes(slot);
                 if let SlotState::Loaded {
                     tier: LoadedTier::Full,
@@ -2485,18 +3047,24 @@ impl AdmissionEngine {
                     && slot.pending_l1_op.is_none()
                     && l1_bytes > 0
                 {
-                    Some((!slot.is_idle(), slot.last_used_ms, id.clone(), l1_bytes))
+                    Some((
+                        exclude_model == Some(id.as_str()),
+                        !slot.is_idle(),
+                        slot.last_used_ms,
+                        id.clone(),
+                        l1_bytes,
+                    ))
                 } else {
                     None
                 }
             })
             .collect();
-        l1_pool.sort_by_key(|&(busy, last_used, _, _)| (busy, last_used));
+        l1_pool.sort_by_key(|&(is_self, busy, last_used, _, _)| (is_self, busy, last_used));
 
         let mut selected_l1 = Vec::new();
         let mut l1_gains: BTreeMap<String, u64> = BTreeMap::new();
         let mut l1_gain = 0u64;
-        for (_, _, id, bytes) in l1_pool {
+        for (_, _, _, id, bytes) in l1_pool {
             if l1_gain >= need_wired && l1_gain >= need_peak && l1_gain >= need_os {
                 break;
             }
@@ -2504,7 +3072,10 @@ impl AdmissionEngine {
             selected_l1.push(id);
             l1_gain = l1_gain.saturating_add(bytes);
         }
-        if l1_gain >= need_wired && l1_gain >= need_peak && l1_gain >= need_os {
+        if l1_gain >= need_wired
+            && l1_gain >= need_peak
+            && (l1_gain >= need_os || (need_os > 0 && !selected_l1.is_empty()))
+        {
             return Some((selected_l1, Vec::new()));
         }
 
@@ -2532,11 +3103,12 @@ impl AdmissionEngine {
                         return None;
                     }
                     let has_waiters = self.queues.get(id).is_some_and(|q| !q.is_empty());
+                    if slot.served_since_load == 0 && has_waiters {
+                        return None;
+                    }
                     if !ignore_residency {
                         let min_res = effective_min_residency_ms(&slot.spec, measured_load_ms);
-                        if now_ms.saturating_sub(loaded_at_ms) < min_res
-                            || (slot.served_since_load == 0 && has_waiters)
-                        {
+                        if now_ms.saturating_sub(loaded_at_ms) < min_res {
                             return None;
                         }
                     }
@@ -2551,6 +3123,16 @@ impl AdmissionEngine {
             .collect();
         l2_pool.sort_by_key(|&(has_waiters, last_used, _, _, _)| (has_waiters, last_used));
 
+        // Pure OS shortfall: evict one LRU idle non-pinned model at a time and resample.
+        if rem_w == 0 && rem_p == 0 && rem_os > 0 {
+            let Some((_, _, id, _, _)) = l2_pool.into_iter().next() else {
+                return None;
+            };
+            let pruned = vec![id];
+            selected_l1.retain(|l1_id| !pruned.contains(l1_id));
+            return Some((selected_l1, pruned));
+        }
+
         let mut chosen: Vec<(String, u64, u64)> = Vec::new();
         let mut sum_w = 0u64;
         let mut sum_p = 0u64;
@@ -2558,24 +3140,25 @@ impl AdmissionEngine {
             chosen.push((id, w, p));
             sum_w = sum_w.saturating_add(w);
             sum_p = sum_p.saturating_add(p);
-            if sum_w >= rem_w && sum_p >= rem_p && sum_p >= rem_os {
+            if sum_w >= rem_w && sum_p >= rem_p {
                 break;
             }
         }
-        // All-or-Nothing: if even all idle candidates cannot cover the shortfall, evict zero.
-        if sum_w < rem_w || sum_p < rem_p || sum_p < rem_os {
+        // Mixed shortfall: satisfy wired and peak caps minimally, leaving any remaining
+        // OS shortfall for post-resample progressive single-model eviction.
+        if sum_w < rem_w || sum_p < rem_p {
             return None;
         }
 
         // Linear redundancy pruning: walk accumulated candidates and drop any earlier item
-        // whose removal still satisfies all three gates (wired, physical peak, OS).
+        // whose removal still satisfies wired and peak caps.
         let mut pruned = Vec::with_capacity(chosen.len());
         let mut kept_w = sum_w;
         let mut kept_p = sum_p;
         for (id, w, p) in chosen {
             let next_w = kept_w.saturating_sub(w);
             let next_p = kept_p.saturating_sub(p);
-            if next_w >= rem_w && next_p >= rem_p && next_p >= rem_os {
+            if next_w >= rem_w && next_p >= rem_p {
                 kept_w = next_w;
                 kept_p = next_p;
             } else {
@@ -2638,13 +3221,17 @@ impl AdmissionEngine {
         }
     }
 
-    fn reject_model_queue(
+    fn reject_model_queue_with_retry(
         &mut self,
         model_id: &str,
         code: &'static str,
         message: &str,
+        retryable: bool,
+        retry_after_seconds: Option<u64>,
+        stage: FaultStage,
         actions: &mut Vec<Action>,
     ) {
+        self.os_unsolvable_watch.remove(model_id);
         if let Some(queue) = self.queues.get_mut(model_id) {
             while let Some(entry) = queue.pop_front() {
                 self.queued_count -= 1;
@@ -2653,6 +3240,9 @@ impl AdmissionEngine {
                     ticket_id: entry.ticket_id,
                     code,
                     message: message.to_owned(),
+                    retryable,
+                    retry_after_seconds,
+                    stage,
                 });
             }
         }
@@ -2698,21 +3288,29 @@ impl AdmissionEngine {
     }
 
     /// [`Self::can_allocate`], after freeing host memory by the shortfall when only host
-    /// memory is short: the device allocator's idle buffers while no lane runs, then
+    /// memory is short: the device allocator's idle buffers (subject to cooldown), then
     /// in-memory snapshots. Both are cheaper than any model eviction or `memory_pressure`
     /// reply. The new sample and the freed bytes count as available.
-    fn can_allocate_reclaiming(&mut self, add_wired: u64, add_peak: u64, add_os: u64, os_available_bytes: &mut u64) -> bool {
-        if self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes) {
+    fn can_allocate_reclaiming(
+        &mut self,
+        add_wired: u64,
+        add_peak: u64,
+        add_os: u64,
+        now_ms: u64,
+        os: &mut OsBudget,
+    ) -> bool {
+        if self.can_allocate(add_wired, add_peak, add_os, os.available) {
             return true;
         }
-        let (need_wired, need_peak, need_os) = self.shortfall(add_wired, add_peak, add_os, *os_available_bytes);
+        let (need_wired, need_peak, need_os) =
+            self.shortfall(add_wired, add_peak, add_os, os.available);
         if need_wired > 0 || need_peak > 0 || need_os == 0 {
             return false;
         }
         // The freed bytes stay available to every later check of this sample.
         let target_os = self.config.budget.os_reserve_bytes.saturating_add(add_os);
-        self.free_host(target_os, os_available_bytes) == 0
-            && self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes)
+        self.free_host(target_os, now_ms, os) == 0
+            && self.can_allocate(add_wired, add_peak, add_os, os.available)
     }
 
     fn shortfall(

@@ -13,7 +13,7 @@
 use super::key::{BlockKey, RecordId};
 use super::segment::{BlockLease, MAX_PAYLOAD_BYTES, PAGE_BYTES, Payload, padded, valid_layout};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// The scope of the records every durable request reads and writes.
@@ -134,7 +134,11 @@ impl MemoryStore {
     /// [`clear_all`], [`clear_weights_all`] and [`set_paused_all`]) reach while it lives.
     pub fn process(limit_bytes: u64) -> Arc<Self> {
         let store = Self::new(limit_bytes);
-        registry().lock().unwrap().push(Arc::downgrade(&store));
+        let mut list = registry().lock().unwrap();
+        if PAUSED_HOLDERS.load(Acquire) > 0 {
+            store.set_paused(true);
+        }
+        list.push(Arc::downgrade(&store));
         store
     }
 
@@ -381,6 +385,23 @@ fn each_store(mut visit: impl FnMut(&MemoryStore)) {
     }
 }
 
+/// Ask the platform allocator to return unused pages to the OS immediately.
+pub fn relief_host_allocator() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        // SAFETY: Passing a null zone asks libmalloc to relieve pressure across all zones.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 /// Free at least `bytes` from every live memory store in the process, oldest records first.
 /// Return the bytes freed.
 pub fn reclaim_all(bytes: u64) -> u64 {
@@ -390,6 +411,9 @@ pub fn reclaim_all(bytes: u64) -> u64 {
             freed += store.reclaim(bytes - freed);
         }
     });
+    if freed > 0 {
+        relief_host_allocator();
+    }
     freed
 }
 
@@ -397,6 +421,9 @@ pub fn reclaim_all(bytes: u64) -> u64 {
 pub fn clear_all() -> u64 {
     let mut freed = 0;
     each_store(|store| freed += store.clear());
+    if freed > 0 {
+        relief_host_allocator();
+    }
     freed
 }
 
@@ -407,9 +434,29 @@ pub fn clear_weights_all(weights: [u8; 32]) -> u64 {
     freed
 }
 
-/// Stop or resume captures in every live memory store.
+static PAUSED_HOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Stop or resume captures in every live memory store using a process-wide holder count.
 pub fn set_paused_all(paused: bool) {
-    each_store(|store| store.set_paused(paused));
+    let stores = {
+        let mut list = registry().lock().unwrap();
+        let count = if paused {
+            PAUSED_HOLDERS.fetch_add(1, AcqRel) + 1
+        } else {
+            PAUSED_HOLDERS
+                .fetch_update(AcqRel, Acquire, |n| Some(n.saturating_sub(1)))
+                .map(|prev| prev.saturating_sub(1))
+                .unwrap_or(0)
+        };
+        let active = count > 0;
+        list.retain(|store| store.strong_count() > 0);
+        let stores: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
+        for store in &stores {
+            store.set_paused(active);
+        }
+        stores
+    };
+    drop(stores);
 }
 
 /// The summed counters of every live memory store.

@@ -279,10 +279,13 @@ mod admission {
     }
 
     fn fill(store: &MemoryStore, records: &[usize]) {
+        let was_paused = store.paused();
+        store.set_paused(false);
         for (index, &bytes) in records.iter().enumerate() {
             let id = RecordId { key: BlockKey([index as u8 + 1; 32]), kind: PayloadKind::Attention, end: 256 };
             assert!(store.insert(memory::SHARED_SCOPE, id, &vec![1; bytes], 0, [0; 32]));
         }
+        store.set_paused(was_paused);
     }
 
     fn admitted(actions: &[Action]) -> usize {
@@ -377,14 +380,14 @@ mod admission {
             self.device
         }
 
-        fn reclaim_snapshots(&mut self, need: u64) -> u64 {
+        fn reclaim_snapshots(&mut self, need: u64) -> (u64, Option<u64>) {
             self.calls.lock().unwrap().push(format!("snapshots {need}"));
-            memory::reclaim_all(need)
+            (memory::reclaim_all(need), None)
         }
 
-        fn clear_snapshots(&mut self) -> u64 {
+        fn clear_snapshots(&mut self) -> (u64, Option<u64>) {
             self.calls.lock().unwrap().push("clear".into());
-            memory::clear_all()
+            (memory::clear_all(), None)
         }
 
         fn pause_snapshots(&mut self, paused: bool) {
@@ -436,7 +439,7 @@ mod admission {
     }
 
     #[test]
-    fn the_device_cache_goes_once_per_idle_period_and_never_under_a_lane() {
+    fn the_device_cache_respects_cooldown_and_resets_on_grant_release() {
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let mut engine = engine(0);
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -446,22 +449,24 @@ mod admission {
         let (_, actions) = engine.enqueue(request(5), 5, RESERVE).unwrap();
         assert_eq!(admitted(&actions), 0);
         assert_eq!(take(&calls), ["device", "snapshots 4194304"]);
-        // The next rounds of the same idle period skip the release.
-        for now in [10, 20] {
+        // Within the 1s cooldown window, subsequent ticks skip the device cache release.
+        for now in [10, 500] {
             assert_eq!(admitted(&engine.tick(now, RESERVE, 0)), 0);
             assert_eq!(take(&calls), ["snapshots 4194304"]);
         }
-        // A lane runs: while it holds its grant, a blocked lane never releases the cache.
-        let first = grant(&engine.tick(30, RESERVE + 8 * MIB, 0));
+        // A lane runs: active text lanes still respect cooldown, and once cooldown expires L0a fires.
+        let first = grant(&engine.tick(600, RESERVE + 8 * MIB, 0));
         take(&calls);
-        let (_, actions) = engine.enqueue(request(31), 31, RESERVE).unwrap();
+        let (_, actions) = engine.enqueue(request(601), 601, RESERVE).unwrap();
         assert_eq!(admitted(&actions), 0);
         assert_eq!(take(&calls), ["snapshots 4194304"]);
-        // Its release opens a new idle period, which releases the cache once.
-        let actions = engine.release_grant(first, 40, 40, RESERVE);
+        assert_eq!(admitted(&engine.tick(1_100, RESERVE, 0)), 0);
+        assert_eq!(take(&calls), ["device", "snapshots 4194304"]);
+        // Releasing the grant resets cooldown immediately, allowing L0a again right away.
+        let actions = engine.release_grant(first, 1_110, 1_110, RESERVE);
         assert_eq!(admitted(&actions), 0);
         assert_eq!(take(&calls), ["device", "snapshots 4194304"]);
-        assert_eq!(admitted(&engine.tick(50, RESERVE, 0)), 0);
+        assert_eq!(admitted(&engine.tick(1_150, RESERVE, 0)), 0);
         assert_eq!(take(&calls), ["snapshots 4194304"]);
         memory::set_paused_all(false);
     }

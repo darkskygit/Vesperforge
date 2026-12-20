@@ -25,9 +25,9 @@ use vesperforge::{
 use vf_serve::{
     App,
     backend::{
-        Asset, ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, ImageJob, ImageRun,
-        LaneBudget, Memory, Model, Prepared, PreparedText, Result, TextEngineBackend, TextRequest,
-        TextRun, TextStep,
+        Asset, ContextScope, ContextStoreBackend, Fault, FaultStage, ImageEngineBackend, ImageJob,
+        ImageRun, LaneBudget, Memory, Model, Prepared, PreparedText, Result, TextEngineBackend,
+        TextRequest, TextRun, TextStep,
     },
     config::Config,
     coordinator::{Coordinator, TextOptions},
@@ -52,6 +52,7 @@ struct Mock {
     image_seeds: Mutex<Vec<Option<u64>>>,
     image_sizes: Mutex<Vec<vesperforge::protocol::ImageSizeSpec>>,
     terminal_fault: Mutex<Option<Fault>>,
+    prepare_fault: Mutex<Option<Fault>>,
     numeric_effort: AtomicBool,
     generation_defaults: Mutex<vesperforge::chat::GenerationDefaults>,
 }
@@ -102,6 +103,9 @@ impl TextEngineBackend for Backend {
     }
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        if let Some(fault) = self.0.prepare_fault.lock().unwrap().take() {
+            return Err(fault);
+        }
         self.0.sampling_requests.lock().unwrap().push((
             request.sampling.seed,
             request.sampling.top_k,
@@ -1455,21 +1459,242 @@ async fn websocket_drain_rejects_the_waiting_request_after_the_active_turn() {
 async fn non_streaming_chat_failure_uses_http_status_and_preserves_the_backend_message() {
     let h = Harness::start(true, 1000).await;
     let request = json!({"model":"fixture","messages":[{"role":"user","content":"test"}]});
-    for (backend_code, code, status, kind, retry) in [
-        ("memory_pressure", "memory_pressure", StatusCode::SERVICE_UNAVAILABLE, "server_error", Some("1")),
-        ("context_length_exceeded", "context_length_exceeded", StatusCode::BAD_REQUEST, "invalid_request_error", None),
-        ("output_parse_error", "output_parse_error", StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
-        ("fixture_unknown", "internal_error", StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
+    for (fault, code, status, kind, retry, overload) in [
+        (
+            Fault::new("memory_pressure", "The fixture failed before generating a token"),
+            "memory_pressure",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("1"),
+            Some((true, Some(1_u64), "runtime_execution")),
+        ),
+        (
+            Fault::new("memory_pressure", "The fixture failed before generating a token")
+                .with_retry(false, None, FaultStage::L3Exhausted),
+            "memory_pressure",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            None,
+            Some((false, None, "l3_exhausted")),
+        ),
+        (
+            Fault::new("context_length_exceeded", "The fixture failed before generating a token"),
+            "context_length_exceeded",
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
+            None,
+        ),
+        (
+            Fault::new("output_parse_error", "The fixture failed before generating a token"),
+            "output_parse_error",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+            None,
+        ),
+        (
+            Fault::new("fixture_unknown", "The fixture failed before generating a token"),
+            "internal_error",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+            None,
+        ),
     ] {
-        let message = "The fixture failed before generating a token";
-        *h.mock.terminal_fault.lock().unwrap() = Some(Fault::new(backend_code, message));
+        let message = fault.message.clone();
+        let backend_code = fault.code;
+        *h.mock.terminal_fault.lock().unwrap() = Some(fault);
         let response = h.post("/v1/chat/completions").json(&request).send().await.unwrap();
         assert_eq!(response.status(), status, "{backend_code}");
         assert_eq!(response.headers().get("retry-after").map(|value| value.to_str().unwrap()), retry);
-        assert_eq!(response.json::<Value>().await.unwrap(), json!({
-            "error":{"code":code,"message":message,"type":kind}
-        }));
+        let expected = match overload {
+            Some((retryable, retry_after_seconds, stage)) => json!({
+                "error":{
+                    "code":code,
+                    "message":message,
+                    "type":kind,
+                    "retryable":retryable,
+                    "retry_after_seconds":retry_after_seconds,
+                    "stage":stage
+                }
+            }),
+            None => json!({"error":{"code":code,"message":message,"type":kind}}),
+        };
+        assert_eq!(response.json::<Value>().await.unwrap(), expected);
     }
+}
+
+#[tokio::test]
+async fn structured_503_contract_sets_retry_after_iff_retryable_across_routes() {
+    let h = Harness::start(true, 1000).await;
+    let chat_req = json!({"model":"fixture","messages":[{"role":"user","content":"test"}]});
+    let resp_req = json!({"model":"fixture","input":"test"});
+
+    let cases: Vec<(Fault, StatusCode, &'static str, bool, Option<u64>, &'static str)> = vec![
+        (
+            Fault::new("memory_pressure", "Transient memory pressure"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            true,
+            Some(1),
+            "runtime_execution",
+        ),
+        (
+            Fault::new("memory_pressure", "Insufficient host memory after exhausting admission recovery")
+                .with_retry(false, None, FaultStage::L3Exhausted),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            false,
+            None,
+            "l3_exhausted",
+        ),
+        (
+            Fault::new("queue_timeout", "Request waited too long in queue"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            true,
+            Some(5),
+            "queue_wait",
+        ),
+        (
+            Fault::new("load_timeout", "Model load timed out"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            true,
+            Some(5),
+            "model_load",
+        ),
+        (
+            Fault::new("device_unavailable", "The server is draining").with_retry(
+                true,
+                Some(5),
+                FaultStage::ServerDraining,
+            ),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            true,
+            Some(5),
+            "server_draining",
+        ),
+        (
+            Fault::new("device_unavailable", "Metal command buffer failed"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            false,
+            None,
+            "device_fault",
+        ),
+        (
+            Fault::new("storage_unavailable", "Metadata storage is unavailable"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            true,
+            Some(1),
+            "runtime_execution",
+        ),
+        (
+            Fault::new("estimate_unavailable", "Estimate missing"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            false,
+            None,
+            "admission_preflight",
+        ),
+        (
+            Fault::new("pinned_budget_exceeded", "Pinned models exceed budget"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            false,
+            None,
+            "l3_exhausted",
+        ),
+        (
+            Fault::new("unload_failed", "Unload barrier failed"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            false,
+            None,
+            "unload_barrier",
+        ),
+        (
+            Fault::new("queue_full", "The waiting queue is full"),
+            StatusCode::TOO_MANY_REQUESTS,
+            "invalid_request_error",
+            true,
+            Some(1),
+            "queue_full",
+        ),
+        (
+            Fault::new("lane_limit", "All execution lanes are occupied"),
+            StatusCode::TOO_MANY_REQUESTS,
+            "invalid_request_error",
+            true,
+            Some(1),
+            "queue_full",
+        ),
+    ];
+
+    for (fault, status, kind, retryable, retry_after, stage) in &cases {
+        for (path, body) in [("/v1/responses", &resp_req), ("/v1/chat/completions", &chat_req)] {
+            *h.mock.prepare_fault.lock().unwrap() = Some(fault.clone());
+            let response = h.post(path).json(body).send().await.unwrap();
+            assert_eq!(response.status(), *status, "{path} {}", fault.code);
+            let header_val = response
+                .headers()
+                .get("retry-after")
+                .map(|v| v.to_str().unwrap().to_owned());
+            if *retryable {
+                assert_eq!(
+                    header_val.as_deref(),
+                    Some(retry_after.unwrap().to_string().as_str()),
+                    "{path} {} retry-after header",
+                    fault.code
+                );
+            } else {
+                assert_eq!(header_val, None, "{path} {} must omit Retry-After", fault.code);
+            }
+            let payload: Value = response.json().await.unwrap();
+            assert_eq!(payload["error"]["code"], fault.code);
+            assert_eq!(payload["error"]["type"], *kind);
+            assert_eq!(payload["error"]["retryable"], *retryable);
+            assert_eq!(payload["error"]["retry_after_seconds"], json!(*retry_after));
+            assert_eq!(payload["error"]["stage"], *stage);
+        }
+    }
+
+    // WebSocket route uses the same structured error contract and reports `server_error` for 503.
+    let mut socket = h.ws().await;
+    *h.mock.prepare_fault.lock().unwrap() = Some(
+        Fault::new("memory_pressure", "Insufficient host memory after exhausting admission recovery")
+            .with_retry(false, None, FaultStage::L3Exhausted),
+    );
+    ws_send(&mut socket, json!({
+        "type":"response.create","model":"fixture","store":false,"input":"ws-503"
+    })).await;
+    let frame = ws_terminal(&mut socket).await;
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["status"], 503);
+    assert_eq!(frame["error"]["type"], "server_error");
+    assert_eq!(frame["error"]["code"], "memory_pressure");
+    assert_eq!(frame["error"]["retryable"], false);
+    assert_eq!(frame["error"]["retry_after_seconds"], Value::Null);
+    assert_eq!(frame["error"]["stage"], "l3_exhausted");
+
+    // Draining middleware returns retryable 503 with server_draining stage and Retry-After: 5.
+    h.app.begin_shutdown();
+    let draining = h.post("/v1/responses").json(&resp_req).send().await.unwrap();
+    assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        draining.headers().get("retry-after").map(|v| v.to_str().unwrap()),
+        Some("5")
+    );
+    let draining_body: Value = draining.json().await.unwrap();
+    assert_eq!(draining_body["error"]["code"], "device_unavailable");
+    assert_eq!(draining_body["error"]["type"], "server_error");
+    assert_eq!(draining_body["error"]["retryable"], true);
+    assert_eq!(draining_body["error"]["retry_after_seconds"], 5);
+    assert_eq!(draining_body["error"]["stage"], "server_draining");
 }
 
 #[tokio::test]

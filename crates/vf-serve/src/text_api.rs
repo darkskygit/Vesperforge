@@ -268,6 +268,7 @@ type Credited = (SemanticEvent, OwnedSemaphorePermit);
 
 struct Terminal {
     event: SemanticEvent,
+    fault: Option<Fault>,
     reasoning_tokens: u64,
     timings: Option<Timings>,
 }
@@ -343,9 +344,20 @@ impl Link {
         }
     }
 
-    fn finish(&mut self, event: SemanticEvent, reasoning_tokens: u64, timings: Option<Timings>) {
+    fn finish(
+        &mut self,
+        event: SemanticEvent,
+        fault: Option<Fault>,
+        reasoning_tokens: u64,
+        timings: Option<Timings>,
+    ) {
         if let Some(tx) = self.terminal.take() {
-            let _ = tx.send(Terminal { event, reasoning_tokens, timings });
+            let _ = tx.send(Terminal {
+                event,
+                fault,
+                reasoning_tokens,
+                timings,
+            });
         }
     }
 
@@ -396,7 +408,8 @@ pub(crate) struct TextLane {
 
 impl TextLane {
     pub(crate) fn reject(mut self, fault: Fault) {
-        self.link.finish(failed(fault), 0, None);
+        let event = failed(&fault);
+        self.link.finish(event, Some(fault), 0, None);
     }
 }
 
@@ -518,7 +531,11 @@ impl TextBatch {
                 };
                 self.hosts.insert(id, host);
             }
-            Err(error) => link.finish(failed(text_fault(error)), 0, None),
+            Err(error) => {
+                let fault = text_fault(error);
+                let event = failed(&fault);
+                link.finish(event, Some(fault), 0, None);
+            }
         }
         evicted
     }
@@ -560,7 +577,7 @@ impl TextBatch {
                         let pushed = host.link.push(vec![SemanticEvent::PrefillProgress { completed, total }]);
                         if let Err(fault) = pushed {
                             host.run.interrupt();
-                            self.end(lane, failed(fault));
+                            self.end_fault(lane, fault);
                         }
                     }
                 }
@@ -595,7 +612,9 @@ impl TextBatch {
                     eprintln!("vesperforge serve: text lane failed: {error}");
                     if let Some(mut host) = self.hosts.remove(&lane) {
                         host.run.interrupt();
-                        host.link.finish(failed(text_fault(error)), 0, None);
+                        let fault = text_fault(error);
+                        let event = failed(&fault);
+                        host.link.finish(event, Some(fault), 0, None);
                         if let Some(cohort) = self.engine.take_retained_cohort(lane).or(host.retained_cohort) {
                             self.retained_leases.entry(cohort).or_default().push(host.lease);
                         } else if self.engine.take_retired(lane) || host.retired_state {
@@ -608,6 +627,11 @@ impl TextBatch {
         self.release_drained_cohorts();
         self.engine.settle();
         self.drop_retired_leases();
+    }
+
+    /// Whether the underlying device still retains retired lane state.
+    pub(crate) fn holds_retired(&self) -> bool {
+        self.engine.holds_retired()
     }
 
     /// Free the device state of lanes that ended. Call before other work uses the device.
@@ -648,7 +672,10 @@ impl TextBatch {
             host.stalled_since = None;
         } else if now.duration_since(*host.stalled_since.get_or_insert(now)) >= self.stall_limit {
             host.run.interrupt();
-            return self.end(id, failed(Fault::new("client_stalled", "The client stopped reading events")));
+            return self.end_fault(
+                id,
+                Fault::new("client_stalled", "The client stopped reading events"),
+            );
         }
         self.engine.set_stalled(id, stalled);
         if let Err(fault) = self.grow(id, on_event) {
@@ -727,7 +754,7 @@ impl TextBatch {
             Ok(TextStep::Finished { events, terminal }) => (events, Some(terminal)),
             Err(fault) => {
                 host.run.interrupt();
-                return self.end(id, failed(fault));
+                return self.end_fault(id, fault);
             }
         };
         if let Some(stop) = &mut host.link.stop {
@@ -751,7 +778,7 @@ impl TextBatch {
         }
         if let Err(fault) = host.link.push(events) {
             host.run.interrupt();
-            return self.end(id, failed(fault));
+            return self.end_fault(id, fault);
         }
         if !host.link.pending.is_empty() {
             host.stalled_since.get_or_insert_with(Instant::now);
@@ -778,7 +805,16 @@ impl TextBatch {
         }
     }
 
+    fn end_fault(&mut self, id: LaneId, fault: Fault) {
+        let terminal = failed(&fault);
+        self.end_with_fault(id, terminal, Some(fault));
+    }
+
     fn end(&mut self, id: LaneId, terminal: SemanticEvent) {
+        self.end_with_fault(id, terminal, None);
+    }
+
+    fn end_with_fault(&mut self, id: LaneId, terminal: SemanticEvent, fault: Option<Fault>) {
         let retained = self.engine.release(id);
         let retired = self.engine.take_retired(id);
         if let Some(mut host) = self.hosts.remove(&id) {
@@ -788,7 +824,7 @@ impl TextBatch {
                 }
                 _ => (0, None),
             };
-            host.link.finish(terminal, reasoning_tokens, timings);
+            host.link.finish(terminal, fault, reasoning_tokens, timings);
             if let Some(cohort) = retained.or(host.retained_cohort) {
                 self.retained_leases.entry(cohort).or_default().push(host.lease);
             } else if retired || host.retired_state {
@@ -853,10 +889,10 @@ fn append_text(value: &mut Value, delta: &str) {
     *value = Value::String(text);
 }
 
-fn failed(fault: Fault) -> SemanticEvent {
+fn failed(fault: &Fault) -> SemanticEvent {
     SemanticEvent::Failed {
         code: fault.code.into(),
-        message: fault.message,
+        message: fault.message.clone(),
     }
 }
 
@@ -1352,10 +1388,20 @@ impl Execution {
                 }
                 drop(credit);
             }
-            let Terminal { event: mut terminal, reasoning_tokens, timings } = terminal.await.unwrap_or_else(|_| Terminal {
-                event: failed(Fault::internal()),
-                reasoning_tokens: 0,
-                timings: None,
+            let Terminal {
+                event: mut terminal,
+                mut fault,
+                reasoning_tokens,
+                timings,
+            } = terminal.await.unwrap_or_else(|_| {
+                let internal = Fault::internal();
+                let event = failed(&internal);
+                Terminal {
+                    event,
+                    fault: Some(internal),
+                    reasoning_tokens: 0,
+                    timings: None,
+                }
             });
             let mut ephemeral = None;
             let mut saved_frames = None;
@@ -1371,7 +1417,7 @@ impl Execution {
                     Err(history_limit())
                 } else if request.store {
                     let mut completed = output.clone();
-                    let frames = completed.finish(terminal.clone(), reasoning_tokens, timings);
+                    let frames = completed.finish(terminal.clone(), None, reasoning_tokens, timings);
                     let response = frames.last().expect("terminal frame")["response"].clone();
                     let result = app.store.put_turn(id.clone(), StoredTurn {
                         model: request.model.clone().expect("resolved text model"),
@@ -1401,13 +1447,16 @@ impl Execution {
                     }
                     Ok(())
                 };
-                if let Err(error) = result { terminal = failed(error); }
+                if let Err(error) = result {
+                    terminal = failed(&error);
+                    fault = Some(error);
+                }
             }
             let stop_reason = match &terminal {
                 SemanticEvent::Completed { stop_reason, .. } => Some(*stop_reason),
                 _ => None,
             };
-            for wire in saved_frames.unwrap_or_else(|| output.finish(terminal, reasoning_tokens, timings)) {
+            for wire in saved_frames.unwrap_or_else(|| output.finish(terminal, fault, reasoning_tokens, timings)) {
                 let is_terminal = wire.get("response").is_some();
                 yield Frame {
                     wire,
@@ -1456,7 +1505,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
     drop(send);
     let stored = matches!(terminal, SemanticEvent::Completed { .. });
     let (send_terminal, terminal_rx) = oneshot::channel();
-    assert!(send_terminal.send(Terminal { event: terminal, reasoning_tokens: 0, timings: None }).is_ok());
+    assert!(send_terminal.send(Terminal { event: terminal, fault: None, reasoning_tokens: 0, timings: None }).is_ok());
     let response = responses_sse(Execution {
         app: app.clone(),
         request,
@@ -1713,7 +1762,13 @@ impl Projection {
             .collect()
     }
 
-    fn finish(&mut self, terminal: SemanticEvent, reasoning_tokens: u64, timings: Option<Timings>) -> Vec<Value> {
+    fn finish(
+        &mut self,
+        terminal: SemanticEvent,
+        fault: Option<Fault>,
+        reasoning_tokens: u64,
+        timings: Option<Timings>,
+    ) -> Vec<Value> {
         let mut frames = Vec::new();
         let (status, item_status, output, discard) = match terminal {
             SemanticEvent::Completed {
@@ -1736,7 +1791,18 @@ impl Projection {
                 ("incomplete", "incomplete", output_tokens, true)
             }
             SemanticEvent::Failed { code, message } => {
-                self.response["error"] = json!({"code":code,"message":message});
+                let mut err = json!({"code": code, "message": message});
+                if let Some(fault) = fault {
+                    if let Some(retryable) = fault.retryable {
+                        err["retryable"] = json!(retryable);
+                        err["retry_after_seconds"] =
+                            json!(if retryable { fault.retry_after_seconds } else { None });
+                    }
+                    if let Some(stage) = fault.stage {
+                        err["stage"] = json!(stage);
+                    }
+                }
+                self.response["error"] = err;
                 ("failed", "incomplete", 0, true)
             }
             _ => {
@@ -2345,12 +2411,12 @@ mod tests {
             replay_segments: Vec::new(),
             tip_block_key: None,
         };
-        let usage = projection.clone().finish(completed.clone(), 0, Some(timings)).pop().unwrap()["response"]["usage"].clone();
+        let usage = projection.clone().finish(completed.clone(), None, 0, Some(timings)).pop().unwrap()["response"]["usage"].clone();
         assert_eq!(usage["input_tokens"], 500);
         assert_eq!(usage["vf_timings"], timings.usage(400, 41));
         assert_eq!(chat_usage(&usage)["vf_timings"], usage["vf_timings"]);
         assert_eq!(chat_usage(&usage)["prompt_tokens"], 500);
-        let plain = projection.finish(completed, 0, None).pop().unwrap()["response"]["usage"].clone();
+        let plain = projection.finish(completed, None, 0, None).pop().unwrap()["response"]["usage"].clone();
         assert!(plain.get("vf_timings").is_none());
         assert!(chat_usage(&plain).get("vf_timings").is_none());
     }
@@ -2501,7 +2567,7 @@ mod tests {
             Err(fault)
         }
         fn interrupt(&mut self) -> SemanticEvent {
-            failed(Fault::new("cancelled", "interrupted"))
+            failed(&Fault::new("cancelled", "interrupted"))
         }
     }
 

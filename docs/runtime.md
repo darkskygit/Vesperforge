@@ -131,9 +131,10 @@ tokens in one `copy_step` within the existing lease. `copy_batch` can
 advance up to four Inkling-2-Mini lanes or 32 DeepSeek-V4.1-Flash lanes
 within their existing leases.
 The device and process caps use the full projections. The live OS check
-counts queued and unspent
-reservations because OS headroom already reflects process memory in use.
-Tables streamed from the start reduce the initial resident baseline. The
+counts queued and unspent reservations because OS headroom already reflects
+process memory in use. Host available memory sums non-speculative free pages,
+file-backed pages (floored at speculative pages) and purgeable internal pages
+once. Tables streamed from the start reduce the initial resident baseline. The
 coordinator also deducts tables released by forwards at device fences. If a
 growth reservation fails, the scheduler evicts streamable tables and retries
 with the revised baseline. A lane that has generated tokens keeps its partial
