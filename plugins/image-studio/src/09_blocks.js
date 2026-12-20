@@ -1,0 +1,434 @@
+function blockMountedIn(data, blockId) {
+  const refs = []
+  for (const { value: recipe } of Object.values(data.recipes ?? {})) {
+    if ((recipe.sequence ?? []).some(node => node.kind === "block" && node.block_id === blockId)) {
+      refs.push(recipe.name)
+    }
+  }
+  for (const { value: block } of Object.values(data.blocks ?? {})) {
+    if (block.id === blockId) continue
+    if ((block.sequence ?? []).some(node => node.kind === "block" && node.block_id === blockId)) {
+      refs.push(block.name)
+    }
+  }
+  return refs
+}
+
+function saveBlock(mutation, args, options = {}) {
+  const input = args.block ?? {}
+  const row = findOrCreate(mutation.data, args.path ?? input.id, "blocks", input.name)
+  const current = row.doc?.value
+  const block = assignFields(current ? { ...current } : {
+    schema: 1, id: row.id, name: input.name, overlayable: false,
+    positive: "", negative: "", adapters: [], slots: [], defaults: {},
+    sequence: null, subject_ids: [], model_families: [], layout: null,
+  }, input, ["name", "overlayable", "positive", "negative", "subject_ids", "model_families", "layout"])
+  block.name = text(block.name, "Part name")
+  block.overlayable = Boolean(block.overlayable)
+  for (const key of ["positive", "negative"]) {
+    if (block[key] != null && typeof block[key] !== "string") fail(`${key} must be text`)
+  }
+  if (owns(input, "adapters") || owns(input, "loras")) {
+    block.adapters = normalizeBindings(owns(input, "adapters") ? input.adapters : input.loras)
+  } else {
+    block.adapters = normalizeBindings(block.adapters ?? [])
+  }
+  if (owns(input, "defaults")) {
+    block.defaults = current ? mergeObject(current.defaults, input.defaults) : mergeObject({}, input.defaults)
+  }
+  if (owns(input, "slots")) {
+    if (!Array.isArray(input.slots)) fail("Slots must be a list")
+    block.slots = current && !options.replaceSlots
+      ? mergeMounts(current.slots, input.slots, definition => {
+        const key = mountId(definition)
+        const existing = (current.slots ?? []).find(mount => mountId(mount) === key)
+        return mountFrom({ ...existing, ...definition })
+      })
+      : input.slots.map(mountFrom)
+  } else {
+    block.slots = (block.slots ?? []).map(mountFrom)
+  }
+  if (owns(input, "sequence")) {
+    if (input.sequence == null) block.sequence = null
+    else {
+      if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
+      block.sequence = input.sequence.map(node => normalizeSequenceNode(node, true))
+    }
+  }
+  mutation.set("blocks", block.id, block)
+  return { path: block.name, lines: [`${current ? "~" : "+"} ${block.name}`] }
+}
+
+function deleteBlock(mutation, target, lines) {
+  const data = mutation.data
+  const refs = blockMountedIn(data, target.id)
+  if (refs.length) fail(`'${target.path}' is still used by ${refs.join(", ")}. Remove it first.`)
+  mutation.set("blocks", target.id, null)
+  const stage = data.workbench?.stage?.value
+  if (stage && ((stage.overlays ?? []).includes(target.id) || owns(stage.overlay_memory ?? {}, target.id))) {
+    const next = clone(stage)
+    next.overlays = (next.overlays ?? []).filter(id => id !== target.id)
+    delete next.overlay_memory?.[target.id]
+    for (const key of Object.keys(next.picks ?? {})) {
+      if (key.startsWith(`@${target.id}/`)) delete next.picks[key]
+    }
+    mutation.set("workbench", "stage", next)
+  }
+}
+
+function blockSlotPaths(data, block, prefix = "", seenBlocks = new Set()) {
+  const paths = []
+  function walk(mount, key, ancestors) {
+    const doc = data.slots[mount.slot_id]
+    if (!doc || ancestors.has(mount.slot_id) || ancestors.size >= MAX_SLOT_DEPTH) return
+    const slot = doc.value
+    const branch = new Set(ancestors).add(slot.id)
+    paths.push({ type: "slot", id: slot.id, key, doc, mount })
+    for (const entry of effectiveSlotItems(data, slot)) {
+      for (const child of entry.item.slots ?? []) walk(child, childPath(key, entry.item, child), branch)
+    }
+  }
+  function walkBlock(cur, curPrefix, seen) {
+    if (!cur || seen.has(cur.id) || seen.size >= MAX_SLOT_DEPTH) return
+    const nextSeen = new Set(seen).add(cur.id)
+    for (const node of blockSequence(cur)) {
+      if (node.kind === "slot") walk(node, `${curPrefix}${mountId(node)}`, new Set())
+      else if (node.kind === "block") {
+        const nested = data.blocks?.[node.block_id]?.value
+        if (nested) walkBlock(nested, `${curPrefix}${nested.id}/`, nextSeen)
+      }
+    }
+  }
+  walkBlock(block, prefix, seenBlocks)
+  return paths
+}
+
+function pruneBlockPicks(map, itemId, slotId, data, block, prefix, lines) {
+  const next = dict(map)
+  const known = new Map(blockSlotPaths(data, block, prefix).map(row => [row.key, row]))
+  const removed = new Set([itemId, `${slotId}:${itemId}`])
+  for (const [path, ids] of Object.entries(map ?? {})) {
+    const mount = known.get(path)
+    if (!mount) continue
+    const matches = mount.id === slotId || (mount.doc.value.include_slots ?? []).includes(slotId)
+    if (matches && ids.some(id => removed.has(id))) {
+      const filtered = ids.filter(id => !removed.has(id))
+      const allowNone = mount.mount.allow_none ?? mount.doc.value.allow_none
+      next[path] = filtered.length || allowNone ? filtered : (mount.mount.default ?? mount.doc.value.default ?? [])
+      if (next[path].some(id => removed.has(id))) next[path] = mount.doc.value.default
+      lines.push(`- ${block.name} / ${path} default ${itemId}${!next[path].length ? " → None" : ""}`)
+    }
+  }
+  return next
+}
+
+function pruneStageAfterItemDelete(mutation, itemId, slotId) {
+  const data = mutation.data
+  for (const [key, { value: draft }] of Object.entries(data.workbench)) {
+    if (!key.startsWith("draft-")) continue
+    const recipe = data.recipes[draft.recipe_id]?.value ?? EMPTY_RECIPE
+    const picks = prunePicks(draft.picks, itemId, slotId, data, recipe, [])
+    if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
+  }
+  const stage = data.workbench.stage?.value
+  if (!stage) return
+  const recipe = data.recipes[stage.active_recipe_id]?.value ?? EMPTY_RECIPE
+  let picks = prunePicks(stage.picks, itemId, slotId, data, recipe, [])
+  for (const blockId of stage.overlays ?? []) {
+    const block = data.blocks?.[blockId]?.value
+    if (block) picks = pruneBlockPicks(picks, itemId, slotId, data, block, `@${blockId}/`, [])
+  }
+  const memory = clone(stage.overlay_memory ?? {})
+  for (const [blockId, saved] of Object.entries(memory)) {
+    const block = data.blocks?.[blockId]?.value
+    if (block) memory[blockId] = pruneBlockPicks(saved, itemId, slotId, data, block, `@${blockId}/`, [])
+  }
+  if (!same(picks, stage.picks) || !same(memory, stage.overlay_memory ?? {})) {
+    mutation.set("workbench", "stage", { ...stage, picks, overlay_memory: memory })
+  }
+}
+
+function checkBlockGraph(data, blockId, ancestors = []) {
+  const block = data.blocks?.[blockId]?.value
+  if (!block) fail(`Part '${blockId}' does not exist`)
+  if (ancestors.includes(blockId)) fail(`Part cycle at '${blockId}'`)
+  if (ancestors.length >= MAX_SLOT_DEPTH) fail(`Part '${blockId}' exceeds ${MAX_SLOT_DEPTH} levels`)
+  const branch = [...ancestors, blockId]
+  const mounts = []
+  for (const node of blockSequence(block)) {
+    if (node.kind === "block") checkBlockGraph(data, node.block_id, branch)
+    else if (node.kind === "slot") mounts.push(node)
+  }
+  if (mounts.length) checkMounts(data, mounts, { ...EMPTY_RECIPE, defaults: block.defaults ?? {} }, null, [], "")
+  const validPaths = new Map(blockSlotPaths(data, block).map(entry => [entry.key, entry]))
+  for (const [path, selected] of Object.entries(block.defaults ?? {})) {
+    const entry = validPaths.get(path)
+    if (!entry) fail(`Unknown default path '${path}' in part '${block.id}'`)
+    selection(entry.doc.value, entry.mount, selected, path, data)
+  }
+}
+
+function checkIncludeSlots(data, slot) {
+  const includes = slot.include_slots ?? []
+  if (!Array.isArray(includes)) fail("include_slots must be a list")
+  const seen = new Set()
+  for (const incId of includes) {
+    idOf(incId)
+    if (incId === slot.id) fail(`Slot cycle in include_slots at '${slot.id}'`)
+    if (seen.has(incId)) fail(`Duplicate include_slots entry '${incId}' in '${slot.id}'`)
+    seen.add(incId)
+    const target = data.slots[incId]?.value
+    if (!target) fail(`Included slot '${incId}' does not exist`)
+    if (!target.shared) fail(`Included slot '${incId}' must be a shared slot`)
+    if ((target.include_slots ?? []).length > 0) fail(`Included slot '${incId}' cannot include other slots`)
+  }
+  if (includes.length > 0) {
+    for (const other of Object.values(data.slots ?? {})) {
+      if (other.value.id !== slot.id && (other.value.include_slots ?? []).includes(slot.id)) {
+        fail(`Slot '${slot.id}' is included by '${other.value.id}' and cannot include other slots`)
+      }
+    }
+  }
+}
+
+function checkAutoAttach(slot) {
+  if (!slot.auto_attach) return
+  if (typeof slot.auto_attach !== "object" || Array.isArray(slot.auto_attach)) fail("auto_attach must be an object")
+  if (!slot.shared) fail("Only shared slots can be shown in every recipe")
+  if (slot.auto_attach.scope != null && slot.auto_attach.scope !== "all") fail("Invalid auto_attach scope")
+  if (slot.auto_attach.model_families != null && !Array.isArray(slot.auto_attach.model_families)) {
+    fail("auto_attach model_families must be a list")
+  }
+  if (slot.auto_attach.default_none !== true || slot.allow_none === false || (slot.default?.length ?? 0) > 0) {
+    fail("A slot shown in every recipe must default to None.")
+  }
+}
+
+function orderProjection(data, nodes, asset) {
+  return nodes.map((node, index) => {
+    const join = joinKindOf(node.join_before)
+    const joinText = node.join_before ?? ", "
+    if (node.kind === "block") {
+      const block = data.blocks?.[node.block_id]?.value
+      return {
+        key: `seq:${index}`, kind: "block", label: block ? `Part · ${block.name}` : `Part · ${node.block_id}`,
+        value: node.block_id, removable: true, default_options: [], default: null, allow_none: null,
+        join, join_text: joinText, edit_route: `block:${node.block_id}`,
+      }
+    }
+    if (node.kind === "slot") {
+      const slot = data.slots?.[node.slot_id]?.value
+      const options = slot ? effectiveSlotItems(data, slot).map(e => ({ value: e.candidate_id, label: e.item.label })) : []
+      const mKey = mountId(node)
+      return {
+        key: `seq:${index}`, kind: "slot", label: `Slot · ${node.label ?? slot?.label ?? node.slot_id}`,
+        value: mKey, removable: true, default_options: options,
+        default: asset.defaults?.[mKey] ?? node.default ?? slot?.default ?? [],
+        allow_none: node.allow_none ?? slot?.allow_none ?? true,
+        join, join_text: joinText, edit_route: `slot:${node.slot_id}`,
+      }
+    }
+    if (node.kind === "inline") {
+      const firstLine = (node.positive ?? "").split("\n")[0].slice(0, 60)
+      return {
+        key: `seq:${index}`, kind: "inline", label: "Text", value: firstLine, removable: true,
+        default_options: [], default: null, allow_none: null, join, join_text: joinText, edit_route: "",
+      }
+    }
+    if (node.kind === "overlays") {
+      return {
+        key: `seq:${index}`, kind: "overlays", label: "Parts from Create", value: "", removable: false,
+        default_options: [], default: null, allow_none: null, join, join_text: joinText, edit_route: "",
+      }
+    }
+    return {
+      key: `seq:${index}`, kind: "run_prompt", label: "This run", value: "", removable: false,
+      default_options: [], default: null, allow_none: null, join, join_text: joinText, edit_route: "",
+    }
+  })
+}
+
+function everywhereProjection(data, recipe, catalog) {
+  const modelId = recipe.params?.model ?? recipe.model
+  const model = catalog ? models(catalog).find(m => m.id === modelId) : (modelId ? { id: modelId } : null)
+  const { explicit, absorbed } = collectRecipeSlotIds(data, recipe)
+  const suppressed = new Set(recipe.suppress_slots ?? [])
+  const rows = []
+  for (const doc of Object.values(data.slots ?? {})) {
+    const slot = doc.value
+    if (!slot.shared || !slot.auto_attach) continue
+    if (explicit.has(slot.id) || absorbed.has(slot.id)) continue
+    if (!autoAttachMatchesModel(slot, model)) continue
+    rows.push({ slot_id: slot.id, label: slot.label, on: !suppressed.has(slot.id) })
+  }
+  return rows
+}
+
+function detailFieldsProjection(target, asset) {
+  if (target === "recipe") return { model: asset.model ?? null }
+  if (target === "block") {
+    return {
+      positive: asset.positive ?? "", negative: asset.negative ?? "",
+      show_in_create: Boolean(asset.overlayable), works_with: asset.model_families ?? [],
+    }
+  }
+  if (target === "slot") {
+    return {
+      selection: asset.selection ?? "single", default: asset.default ?? [],
+      allow_none: asset.allow_none ?? true, none_label: asset.none_label ?? "None",
+      show_everywhere: Boolean(asset.auto_attach),
+      works_with: asset.auto_attach?.model_families ?? asset.model_families ?? [],
+      also_offers: asset.include_slots ?? [],
+    }
+  }
+  return {}
+}
+
+function samplingProjection(resolved, controls, draft, effective) {
+  const params = controls.params ?? {}
+  const caps = resolved.model?.image_capabilities ?? {}
+  const steps = effective?.steps ?? caps.steps?.fixed ?? params.steps ?? caps.steps?.default
+  const cfg = effective?.cfg ?? params.cfg ?? caps.cfg?.default
+  const imgCount = count(params.count)
+  const seedPart = controls.seed_mode === "fixed" && params.seed != null ? String(params.seed) : "Random"
+  const parts = [
+    params.upscale ? "2×" : null,
+    seedPart,
+    `${imgCount} ${imgCount === 1 ? "image" : "images"}`,
+    steps != null ? `${steps} steps` : null,
+    cfg != null ? `CFG ${cfgText(cfg)}` : null,
+  ].filter(Boolean)
+  const overrides = draft.param_overrides ?? {}
+  const samplingModified = ["steps", "cfg", "sampler", "seed", "seed_policy", "count", "upscale"]
+    .some(key => overrides[key] != null && overrides[key] !== "")
+  return { sampling_summary: parts.join(" · "), sampling_modified: samplingModified }
+}
+
+function pickersProjection(data, catalog) {
+  const recipeDocs = documents(data, "recipes")
+  const blockDocs = documents(data, "blocks")
+  const sharedSlotDocs = documents(data, "slots").filter(row => row.doc.value.shared)
+  const files = adapterFiles(data, catalog)
+  const galleryAdapters = new Map()
+  for (const row of files) {
+    if (row.references <= 0 && (!galleryFilters.adapter || row.file !== galleryFilters.adapter)) continue
+    if (galleryAdapters.has(row.file)) continue
+    if (galleryAdapters.size >= 200) break
+    const entry = { value: row.file, label: row.profile_label ?? row.label }
+    if (row.uses) entry.badge = row.uses
+    galleryAdapters.set(row.file, entry)
+  }
+  if (galleryFilters.adapter && !galleryAdapters.has(galleryFilters.adapter)) {
+    galleryAdapters.set(galleryFilters.adapter, { value: galleryFilters.adapter, label: galleryFilters.adapter })
+  }
+  const partEntry = row => {
+    const entry = { value: row.id, label: row.label }
+    if (row.doc.value.layout) entry.badge = "regions"
+    return entry
+  }
+  return {
+    recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => {
+      const entry = { value: row.id, label: row.label }
+      if (row.doc.value.model) entry.badge = row.doc.value.model
+      return entry
+    })],
+    parts: blockDocs.filter(row => row.doc.value.overlayable === true).map(partEntry),
+    all_parts: blockDocs.map(partEntry),
+    shared_slots: sharedSlotDocs.map(row => {
+      const entry = { value: row.id, label: row.label }
+      if (row.doc.value.auto_attach) entry.badge = "every recipe"
+      return entry
+    }),
+    gallery_recipes: [{ value: "", label: "All recipes" }, ...recipeDocs.map(row => ({ value: row.id, label: row.label }))],
+    gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
+    gallery_adapters: [{ value: "", label: "All adapters" }, ...galleryAdapters.values()],
+  }
+}
+
+function libraryProjection(data, catalog) {
+  const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
+  const files = adapterFiles(data, catalog)
+  return {
+    recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
+      key: id, label, route: `recipe:${id}`,
+      count: countLabel(Array.isArray(value.sequence) ? value.sequence.filter(n => n.kind === "slot").length : (value.slots ?? []).length, "slot"),
+    })),
+    parts: documents(data, "blocks").map(({ id, label, doc: { value } }) => ({
+      key: id, label, route: `block:${id}`,
+      count: countLabel(Array.isArray(value.sequence) ? value.sequence.filter(n => n.kind === "slot").length : (value.slots ?? []).length, "slot"),
+    })),
+    slots: documents(data, "slots").filter(row => row.doc.value.shared).map(({ id, label, doc: { value } }) => ({
+      key: id, label, route: `slot:${id}`, count: countLabel(value.items.length, "item"),
+    })),
+    adapters: files.filter(row => row.references > 0 || row.registered).slice(0, 28)
+      .map(({ key, file, route, label, uses, missing, relink }) => ({
+        key, file, route, label, uses, missing, relink,
+      })),
+    adapter_total: files.length,
+    catalog_incomplete: catalog.loras_complete === false,
+  }
+}
+
+function diffLines(mutation, change) {
+  const result = [...change.lines]
+  const data = mutation.data
+  const label = (collection, key) => data[collection][key]?.value.label
+    ?? mutation.edits.get(`${collection}/${key}`)?.before?.value.label ?? key
+  const words = (bind, profile) => bind.use_sets == null ? "Default words" : !bind.use_sets.length
+    ? "Weights only" : bind.use_sets.map(id => profile?.prompt_sets.find(set => set.id === id)?.label ?? id).join(", ")
+  const adapters = list => (list ?? []).map(bind => {
+    const profile = Object.values(data.adapters).find(doc => doc.value.file === bind.file)?.value
+    return `${profile?.label ?? bind.file} × ${bind.scale ?? "Inherit"} · ${words(bind, profile)}`
+  }).join(", ")
+  const slots = list => (list ?? []).map(mount => mount.label ?? label("slots", mount.slot_id)).join(", ")
+  const fields = [
+    ["label", "Name"], ["name", "Name"], ["positive", "Positive words"], ["negative", "Negative words"],
+    ["loras", "Adapters", adapters], ["adapters", "Adapters", adapters], ["slots", "Slots", slots],
+    ["suffix_positive", "Suffix words"], ["overlayable", "Show in Create"],
+    ["model", "Model"], ["selection", "Selection"], ["allow_none", "Allow none"], ["none_label", "None label"],
+    ["file", "File"], ["default_scale", "Default scale"], ["last_seen_sha256", "Checksum"],
+  ]
+  const emit = (caption, before, after) => {
+    if (same(before, after)) return
+    if (before != null && before !== "") result.push(`- ${caption} · ${before}`)
+    if (after != null && after !== "") result.push(`+ ${caption} · ${after}`)
+  }
+  const changed = (before, after, prefix = "") => {
+    for (const [key, caption, format = value => value] of fields) {
+      if (!same(before?.[key], after?.[key])) emit(`${prefix}${caption}`, format(before?.[key]), format(after?.[key]))
+    }
+  }
+  for (const edit of mutation.edits.values()) {
+    if (edit.collection === "workbench") continue
+    const previous = edit.before?.value
+    const current = edit.value
+    if (!current || !previous) {
+      const value = current ?? previous
+      const line = `${current ? "+" : "-"} ${value.label ?? value.name}`
+      if (!result.some(existing => existing === line || existing.endsWith(` / ${value.label ?? value.name}`))) result.push(line)
+      continue
+    }
+    if (edit.inverse?.item_id) {
+      const itemId = edit.inverse.item_id
+      const was = previous.items.find(item => item.id === itemId)
+      const next = current.items.find(item => item.id === itemId)
+      changed(was, next)
+      const from = previous.items.indexOf(was)
+      const to = current.items.indexOf(next)
+      if (from >= 0 && to >= 0 && from !== to) result.push(`- Position ${from + 1}`, `+ Position ${to + 1}`)
+      continue
+    }
+    changed(previous, current)
+    changed(previous.prefix, current.prefix, "Prefix · ")
+    if (current.items) {
+      const names = slot => slot.default.map(id => slot.items.find(item => item.id === id)?.label ?? id).join(", ")
+      emit("Defaults", names(previous), names(current))
+      emit("Items", previous.items.map(item => item.label).join(", "), current.items.map(item => item.label).join(", "))
+    }
+    if (current.prompt_sets) {
+      const sets = profile => profile.prompt_sets.map(set => `${set.label}: ${set.positive ?? ""}${set.negative ? ` · Avoid ${set.negative}` : ""}`).join("\n")
+      emit("Word groups", sets(previous), sets(current))
+    }
+  }
+  return result
+}

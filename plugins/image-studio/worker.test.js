@@ -349,15 +349,14 @@ test("sampling summary fills omitted planner values from the active model", () =
   wb("refresh")
   eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4.0, euler")
 })
-test("four layers, placement, top-level clauses and multi selection follow definition order", () => {
+test("four layers, placement, verbatim segments and multi selection follow definition order", () => {
   composition()
   const result = resolve({ Outfit: ["Cape","Winter coat"] }, { run_positive: "Silver hair\nA long sentence stays intact", run_negative: "BERET" })
   eq(result.request.prompt,
-    'photo, silver hair, mira_v2, Wool coat, knit texture, beret, (gold, blue), "scene, long", silver star, velvet cape, rose pin, A long sentence stays intact, Rainy café, film grain')
+    'photo, silver hair, mira_v2, Wool coat, knit texture, SILVER   HAIR, beret, (gold, blue), "scene, long", silver star, velvet cape, rose pin, Silver hair\nA long sentence stays intact, Rainy café, film grain')
   eq(result.picks.map(row => row.depth), [0,1,2,3,2,0])
   eq(result.slot_rows.filter(row => row.row_kind === "caption" && row.slot_label === "Outfit").map(row => row.value), ["Winter coat","Cape"])
-  eq(result.build.filter(row => row.deduped).map(row => row.text), ["SILVER   HAIR","Silver hair"])
-  assert(result.issues.some(row => row.message.includes("both positive and negative")))
+  eq(result.build.filter(row => row.deduped).map(row => row.text), [])
   eq(splitClauses('one [a, b], two {c, d}\nthree "x\\", y", four'), ["one [a, b]","two {c, d}",'three "x\\", y"',"four"])
   eq(result.request.size, { mode: "aspect_preset", num: 3, den: 4, max_side: 1024 })
 })
@@ -405,7 +404,7 @@ test("asset writes reject cycles and depth five while read traversal truncates b
   fixture.collections.slots.hat.value.items[0].slots = [mount("character")]
   assert(resolve().issues.some(row => row.message.includes("cycle or depth")))
 })
-test("picks follow canonical parent paths, per-recipe drafts and save dormant choices", () => {
+test("picks follow canonical parent paths, sticky stage and save defaults", () => {
   composition()
   put("recipes", "other", { ...fixture.collections.recipes.portraits.value, id: "other", name: "Other" })
   wb("switch", {value:"portraits"})
@@ -414,10 +413,13 @@ test("picks follow canonical parent paths, per-recipe drafts and save dormant ch
   wb("switch", {value:"other"})
   wb("prompt", {value:"Only in other"})
   wb("switch", {value:"portraits"})
-  eq(fixture.state.workbench.draft.run_positive, "")
+  eq(fixture.state.workbench.draft.run_positive, "Only in other")
+  wb("set_pick", {path:"Character",value:"mira"})
+  wb("set_pick", {path:"Hat",value:"off"})
+  wb("set_pick", {path:"Character",value:"pip"})
   wb("save")
   eq(fixture.collections.recipes.portraits.value.defaults["character=mira/mira-outfit=coat/hat"], ["off"])
-  eq(fixture.collections.workbench["draft-portraits"].value.picks, {})
+  eq(fixture.collections.workbench.stage.value.picks, {})
   wb("set_pick", {path:"Character",value:"mira"})
   eq(fixture.state.workbench.slot_rows.find(row => row.label === "Hat").value, "off")
   const before = fixture.countBatches
@@ -428,7 +430,7 @@ test("picks follow canonical parent paths, per-recipe drafts and save dormant ch
   eq(fixture.state.workbench.draft.run_positive, "Only in other")
   wb("switch", {value:"-untitled"})
   wb("prompt", {value:"Untitled prompt"})
-  assert(fixture.collections.workbench["draft--untitled"].value.run_positive === "Untitled prompt")
+  assert(fixture.collections.workbench.stage.value.run_positive === "Untitled prompt")
 })
 test("adapter vocabulary and strength are independent with three use_sets states", () => {
   composition()
@@ -677,7 +679,7 @@ test("Use settings preserves changed and orphaned choices and only recreates one
   ok("save",{target:"item",path:"character=mira",item:{positive:"new hair"}})
   ok("delete",{target:"item",path:"mira-outfit=coat"})
   wb("use_settings",{image:"#1284"})
-  const draft = fixture.collections.workbench["draft-portraits"].value
+  const draft = fixture.collections.workbench.stage.value
   eq(draft.param_overrides.seed,700)
   eq(draft.orphaned_picks.length,1)
   eq(draft.orphaned_picks[0].entries.length,3)
@@ -697,7 +699,7 @@ test("Use settings preserves changed and orphaned choices and only recreates one
   wb("recreate_item",{path:draft.orphaned_picks[0].key})
   const item = fixture.collections.slots["mira-outfit"].value.items.find(item => item.id === "coat")
   eq(item.slots,[])
-  eq(fixture.collections.workbench["draft-portraits"].value.orphaned_picks,[])
+  eq(fixture.collections.workbench.stage.value.orphaned_picks,[])
   wb("save")
   assert(!owns(fixture.collections.recipes.portraits.value,"orphaned_picks"))
   assert(!owns(fixture.collections.recipes.portraits.value,"frozen_word_overrides"))
@@ -709,7 +711,7 @@ test("queued writes serialize and workbench is never available to agents", () =>
   const second = start("workbench",{op:"prompt",value:"Second"},"ui")
   const results = drain()
   assert(!results[first].is_error && !results[second].is_error)
-  eq(fixture.collections.workbench["draft--untitled"].value.run_positive,"Second")
+  eq(fixture.collections.workbench.stage.value.run_positive,"Second")
 })
 test("Gallery pages older image receipts without mutating the live first page", () => {
   reset()
@@ -815,7 +817,7 @@ test("Unmount prunes dormant choices and deletes only private subtrees", () => {
   ok("delete", {target:"unmount_slot",path:"Character / Mira / mira-outfit"})
   eq(fixture.collections.slots["mira-outfit"].value, null)
   eq(fixture.collections.recipes.portraits.value.defaults, {scene:["market"]})
-  eq(fixture.collections.workbench["draft-portraits"].value.picks, {})
+  eq(fixture.collections.workbench.stage.value.picks, {})
   ok("save", {target:"undo",change_id:fixture.records.at(-1).id})
   assert(fixture.collections.slots["mira-outfit"].value)
   ok("delete", {target:"unmount_slot",path:"portraits / scene"})
@@ -831,9 +833,9 @@ test("Recreating a deleted single pick replaces a chosen fallback", () => {
   ok("delete", {target:"item",path:"scene=market"})
   wb("use_settings", {image:"#1284"})
   wb("set_pick", {path:"scene",value:"cafe"})
-  const orphan = fixture.collections.workbench["draft-portraits"].value.orphaned_picks[0]
+  const orphan = fixture.collections.workbench.stage.value.orphaned_picks[0]
   wb("recreate_item", {path:orphan.key})
-  eq(fixture.collections.workbench["draft-portraits"].value.picks.scene, ["market"])
+  eq(fixture.collections.workbench.stage.value.picks.scene, ["market"])
   assert(fixture.state.workbench.positive.includes("night market"))
 })
 test("Older image details retain frozen multi-picks and Keep state", () => {
@@ -1070,7 +1072,7 @@ test("Upscale details follow a 2× chain back to the original for settings, reci
     [true, first, "#2", 2])
   eq([shown.settings_available, shown.replay_available, shown.replay_note], [true, true, ""])
   wb("use_settings", { image: "#3" })
-  const draft = fixture.collections.workbench["draft-portraits"].value
+  const draft = fixture.collections.workbench.stage.value
   eq([draft.locked_from_image, draft.source_blob, draft.param_overrides.seed], ["#1", origin, 700])
   wb("save_as_recipe", { image: second, value: "From upscale" })
   const recipe = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "From upscale").value
@@ -1786,7 +1788,7 @@ test("Civitai UTF-8 decoder, sanitizer, multi-model apply and manifest TLS stay 
     assert(netSection && netSection[0].includes('endpoints = ["civitai.com:443"]') && /\btls\s*=\s*true\b/.test(netSection[0]), "plugin.toml must pin civitai.com:443 with tls = true")
   }
 })
-test("Full scale 219 recipes, 1118 adapters and 1023 slot items keep every state publish under 60 KB", () => {
+test("Full scale 219 recipes, 1118 adapters, 35 parts and 1023 slot items keep every state publish under 60 KB", () => {
   reset()
   fixture.catalog.loras = Array.from({ length: 1118 }, (_, i) => ({
     name: `lora-${String(i).padStart(4, "0")}.safetensors`,
@@ -1794,6 +1796,13 @@ test("Full scale 219 recipes, 1118 adapters and 1023 slot items keep every state
     sha256: `sha-${i}`,
     trigger_words: [`trig_${i}`],
   }))
+  for (let b = 0; b < 35; b++) {
+    put("blocks", `part-${String(b).padStart(2, "0")}`, {
+      schema: 1, id: `part-${String(b).padStart(2, "0")}`, name: `Scene Part ${b}`,
+      overlayable: b < 25, positive: `cinematic scene ${b}, rain reflections`, negative: "",
+      adapters: [], slots: [], defaults: {}, sequence: null, subject_ids: [], model_families: [], layout: b === 0 ? { regions: [] } : null,
+    })
+  }
   for (let s = 0; s < 35; s++) {
     const count = s < 8 ? 30 : 29
     const items = Array.from({ length: count }, (_, j) => ({
@@ -1828,6 +1837,7 @@ test("Full scale 219 recipes, 1118 adapters and 1023 slot items keep every state
   }
   const totalItems = Object.values(fixture.collections.slots).reduce((sum, doc) => sum + doc.value.items.length, 0)
   eq(Object.keys(fixture.collections.recipes).length, 219)
+  eq(Object.keys(fixture.collections.blocks).length, 35)
   eq(Object.keys(fixture.collections.adapters).length, 1118)
   eq(fixture.catalog.loras.length, 1118)
   eq(totalItems, 1023)
@@ -1844,13 +1854,16 @@ test("Full scale 219 recipes, 1118 adapters and 1023 slot items keep every state
     sizes[entity] = bytes
     assert(bytes <= 60_000, `state.${entity} is ${bytes} bytes (limit 60000)`)
   }
-  assert(sizes.library < 24 * 1024, `state.library is ${sizes.library} bytes (limit 24576)`)
+  assert(sizes.library < 36 * 1024, `state.library is ${sizes.library} bytes (limit 36864)`)
   assert(sizes.pickers < 60_000, `state.pickers is ${sizes.pickers} bytes`)
   assert(sizes.workbench < 60_000, `state.workbench is ${sizes.workbench} bytes`)
   assert(sizes.detail < 60_000, `state.detail is ${sizes.detail} bytes`)
   assert(sizes.adapter_search < 60_000, `state.adapter_search is ${sizes.adapter_search} bytes`)
   assert(sizes.gallery < 60_000, `state.gallery is ${sizes.gallery} bytes`)
   assert(fixture.state.library.adapters.length <= 40)
+  eq(fixture.state.library.parts.length, 35)
+  eq(fixture.state.pickers.parts.length, 25)
+  eq(fixture.state.pickers.all_parts.length, 35)
   eq(fixture.state.library.adapter_total, 1118)
   assert(fixture.state.pickers.gallery_adapters.length <= 200)
   print(`# full-scale state bytes: ${JSON.stringify(sizes)}`)
@@ -1985,6 +1998,658 @@ test("from_workbench true with a different recipe uses a fresh empty draft inste
   assert(planned.content.includes("misty mountains"), `expected landscapes prompt, got: ${planned.content}`)
   assert(!planned.content.includes("stale hidden landscape note"), `leaked stale draft note: ${planned.content}`)
   assert(!planned.content.includes("33 steps"), `leaked stale draft steps: ${planned.content}`)
+})
+
+test("blocks CRUD, undo, cycle guard, overlayable picker split and detail projection", () => {
+  reset()
+  ok("save", { target: "block", block: { name: "MOSS Quality", overlayable: false, positive: "masterpiece, crisp lighting" } })
+  ok("save", { target: "block", block: { name: "Rain Stop", overlayable: true, positive: "waiting at a bus stop in the rain", negative: "sunny" } })
+  const list = ok("read", { section: "blocks" })
+  assert(list.content.includes("MOSS Quality (moss-quality)"))
+  assert(list.content.includes("Rain Stop (rain-stop) · shown in Create"))
+  eq(fixture.state.pickers.parts.map(p => p.value), ["rain-stop"])
+  eq(fixture.state.pickers.all_parts.map(p => p.value).sort(), ["moss-quality", "rain-stop"])
+  eq(fixture.state.library.parts.length, 2)
+  wb("open", { value: { route: "block:rain-stop" } })
+  eq(fixture.state.detail.target, "block")
+  eq(fixture.state.detail.can_open_in_create, true)
+  eq(fixture.state.detail.fields.show_in_create, true)
+  eq(fixture.state.detail.fields.positive, "waiting at a bus stop in the rain")
+  // Cycle detection: self-cycle and mutual cycle
+  bad("save", { target: "block", path: "rain-stop", block: { sequence: [{ kind: "block", block_id: "rain-stop" }] } }, /cycle/i)
+  ok("save", { target: "block", path: "moss-quality", block: { sequence: [{ kind: "block", block_id: "rain-stop" }] } })
+  bad("save", { target: "block", path: "rain-stop", block: { sequence: [{ kind: "block", block_id: "moss-quality" }] } }, /cycle/i)
+  // Cannot delete referenced block
+  bad("delete", { target: "block", path: "rain-stop" }, /still used by MOSS Quality/)
+  // Delete preview, delete and undo
+  ok("save", { target: "block", path: "moss-quality", block: { sequence: null } })
+  const prev = ok("read", { section: "delete_preview", target: "block", path: "rain-stop" })
+  assert(prev.content.includes("- Rain Stop"))
+  ok("delete", { target: "block", path: "rain-stop" })
+  assert(fixture.collections.blocks["rain-stop"].value === null)
+  const changeId = fixture.records.filter(r => r.payload.type === "change").slice(-1)[0].id
+  ok("save", { target: "undo", change_id: changeId })
+  assert(Boolean(fixture.collections.blocks["rain-stop"].value))
+})
+
+test("sequence join_before, neg_join_before, MOSS verbatim newlines and zero dangling separators", () => {
+  reset()
+  ok("save", { target: "block", block: { id: "lead", name: "Lead", positive: "A girl stands under a neon awning,\nrain dripping from her umbrella.", negative: "blurry," } })
+  ok("save", { target: "block", block: { id: "empty-blk-1", name: "Empty 1", positive: "", negative: "" } })
+  ok("save", { target: "block", block: { id: "empty-blk-2", name: "Empty 2", positive: "", negative: "" } })
+  ok("save", { target: "block", block: { id: "tail", name: "Tail", positive: "Soft film grain, 35mm lens.", negative: "lowres" } })
+  ok("save", { target: "recipe", recipe: {
+    name: "MOSS Scene", model: "image-a",
+    sequence: [
+      { kind: "block", block_id: "empty-blk-1" },
+      { kind: "block", block_id: "lead", join_before: "\n\n" },
+      { kind: "block", block_id: "empty-blk-2", join_before: "\n\n", neg_join_before: " | " },
+      { kind: "overlays" },
+      { kind: "run_prompt", join_before: "\n" },
+      { kind: "block", block_id: "tail", join_before: "\n\n", neg_join_before: ", " },
+    ],
+  } })
+  // Reject pinned and mount-level none_label in new sequence writes
+  ok("save", { target: "slot", slot: { id: "mood", label: "Mood", items: [{ id: "calm", label: "Calm", positive: "calm" }] } })
+  bad("save", { target: "recipe", path: "moss-scene", recipe: { sequence: [{ kind: "slot", slot_id: "mood", pinned: true }] } }, /Pinned/)
+  bad("save", { target: "recipe", path: "moss-scene", recipe: { sequence: [{ kind: "slot", slot_id: "mood", none_label: "Off" }] } }, /none_label/)
+
+  const res = resolveGeneration(
+    fixture.collections, fixture.catalog,
+    fixture.collections.recipes["moss-scene"].value,
+    { ...emptyStage("moss-scene"), run_positive: "Warm reflection in puddles,\nquiet street." },
+  )
+  eq(res.request.prompt, "A girl stands under a neon awning,\nrain dripping from her umbrella.\nWarm reflection in puddles,\nquiet street.\n\nSoft film grain, 35mm lens.")
+  // Explicit neg_join_before ", " does NOT strip trailing comma; default ", " DOES strip trailing comma
+  eq(res.request.negative_prompt, "blurry,, lowres")
+
+  // Default separator strips trailing English comma [ \t]*,[ \t]*$ without touching \n
+  ok("save", { target: "block", block: { id: "a", name: "A", positive: "line one,\nline two,   " } })
+  ok("save", { target: "block", block: { id: "b", name: "B", positive: "line three" } })
+  ok("save", { target: "recipe", recipe: { name: "Default Join", sequence: [{ kind: "block", block_id: "a" }, { kind: "block", block_id: "b" }] } })
+  const defRes = resolveGeneration(fixture.collections, fixture.catalog, fixture.collections.recipes["default-join"].value, emptyStage("default-join"))
+  eq(defRes.request.prompt, "line one,\nline two, line three")
+})
+
+test("origin_key deduplicates same source while preserving inline, run_prompt and allow_repeat", () => {
+  reset()
+  ok("save", { target: "block", block: { id: "qual", name: "Quality", positive: "masterpiece" } })
+  ok("save", { target: "block", block: { id: "wrap-a", name: "Wrap A", sequence: [{ kind: "block", block_id: "qual" }] } })
+  ok("save", { target: "block", block: { id: "wrap-b", name: "Wrap B", sequence: [{ kind: "block", block_id: "qual" }] } })
+  ok("save", { target: "block", block: { id: "wrap-c", name: "Wrap C", sequence: [{ kind: "block", block_id: "qual", allow_repeat: true }] } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Dedup Check",
+    sequence: [
+      { kind: "block", block_id: "wrap-a" },
+      { kind: "block", block_id: "wrap-b" },
+      { kind: "block", block_id: "wrap-c" },
+      { kind: "inline", positive: "masterpiece" },
+      { kind: "run_prompt" },
+    ],
+  } })
+  const res = resolveGeneration(
+    fixture.collections, fixture.catalog,
+    fixture.collections.recipes["dedup-check"].value,
+    { ...emptyStage("dedup-check"), run_positive: "masterpiece" },
+  )
+  eq(res.request.prompt, "masterpiece, masterpiece, masterpiece, masterpiece")
+  const onceRows = res.build.filter(r => r.once)
+  eq(onceRows.length, 1)
+  eq(onceRows[0].origin_key, "block:qual")
+})
+
+test("overlay @block/slot scope isolates same-named slots across recipe and overlays", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "expression", label: "Expression", shared: true, default: ["smile"],
+    items: [
+      { id: "smile", label: "Smile", positive: "gentle smile" },
+      { id: "serious", label: "Serious", positive: "serious gaze" },
+      { id: "surprised", label: "Surprised", positive: "wide eyes" },
+    ],
+  } })
+  ok("save", { target: "block", block: {
+    id: "scene-rain", name: "Rain", overlayable: true, positive: "rainy street",
+    slots: [{ slot_id: "expression", mount_id: "expression", default: ["serious"] }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Jia", model: "image-a",
+    sequence: [
+      { kind: "inline", positive: "jia portrait" },
+      { kind: "slot", slot_id: "expression", mount_id: "expression" },
+      { kind: "overlays" },
+    ],
+  } })
+  wb("switch", { value: "jia" })
+  wb("add_part", { value: "scene-rain" })
+  wb("set_pick", { path: "expression", value: "smile" })
+  wb("set_pick", { path: "@scene-rain/expression", value: "surprised" })
+  eq(fixture.state.workbench.positive, "jia portrait, gentle smile, rainy street, wide eyes")
+  assert(fixture.state.workbench.rows.some(r => r.key === "expression" && r.section === "recipe" && r.value === "smile"))
+  assert(fixture.state.workbench.rows.some(r => r.key === "@scene-rain/expression" && r.section === "part" && r.value === "surprised"))
+})
+
+test("include_slots merges candidates, disambiguates collisions, keeps origin_key and rejects cycles", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "common-outfits", label: "Common outfits", shared: true, allow_none: true, default: [],
+    items: [
+      { id: "coat", label: "Common Coat", positive: "trench coat" },
+      { id: "parka", label: "Parka", positive: "winter parka" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "jia-outfits", label: "Outfit", shared: true, allow_none: false, default: ["coat"],
+    include_slots: ["common-outfits"],
+    items: [{ id: "coat", label: "Cruise Coat", positive: "navy cruise coat" }],
+  } })
+  // Cycle check
+  bad("save", { target: "slot", path: "common-outfits", slot: { include_slots: ["common-outfits"] } }, /cycle/i)
+  bad("save", { target: "slot", path: "common-outfits", slot: { include_slots: ["jia-outfits"] } }, /cannot include other slots/i)
+
+  ok("save", { target: "recipe", recipe: {
+    name: "Jia",
+    sequence: [
+      { kind: "slot", slot_id: "jia-outfits", mount_id: "outfit" },
+      { kind: "slot", slot_id: "common-outfits", mount_id: "extra" },
+    ],
+  } })
+  const stage = { ...emptyStage("jia"), picks: { outfit: ["common-outfits:coat"], extra: ["coat"] } }
+  const res = resolveGeneration(fixture.collections, fixture.catalog, fixture.collections.recipes.jia.value, stage)
+  // Both picked the same true source item:common-outfits:coat, so second is deduped via origin_key!
+  eq(res.request.prompt, "trench coat")
+  eq(res.build.filter(r => r.once).length, 1)
+  eq(res.build[0].origin_key, "item:common-outfits:coat")
+  // Own items come before included items in options
+  const outfitRow = res.rows.find(r => r.key === "outfit")
+  eq(outfitRow.options.map(o => o.value), ["coat", "common-outfits:coat", "parka"])
+})
+
+test("auto_attach validates default_none, attaches automatically and respects include_slots and suppress_slots", () => {
+  reset()
+  bad("save", { target: "slot", slot: {
+    id: "bad-auto", label: "Bad Auto", shared: true, allow_none: true, default: ["a"],
+    auto_attach: { scope: "all", default_none: true },
+    items: [{ id: "a", label: "A", positive: "a" }],
+  } }, /must default to None/)
+  ok("save", { target: "slot", slot: {
+    id: "common-outfits", label: "Common outfits", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", default_none: true },
+    items: [{ id: "parka", label: "Parka", positive: "parka" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "pose", label: "Pose", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", model_families: ["image-a"], default_none: true },
+    items: [{ id: "wave", label: "Wave", positive: "waving hand" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "jia-outfit", label: "Outfit", shared: true, allow_none: false, default: ["cruise"],
+    include_slots: ["common-outfits"],
+    items: [{ id: "cruise", label: "Cruise coat", positive: "cruise coat" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "jia", name: "Jia", model: "image-a",
+    sequence: [{ kind: "slot", slot_id: "jia-outfit", mount_id: "outfit" }],
+  } })
+  // common-outfits is absorbed by jia-outfit.include_slots; pose auto-attaches with default None!
+  const res = resolveGeneration(fixture.collections, fixture.catalog, fixture.collections.recipes.jia.value, emptyStage("jia"))
+  eq(res.rows.map(r => r.key), ["outfit", "pose"])
+  eq(res.request.prompt, "cruise coat")
+  // Suppressing pose hides it
+  ok("save", { target: "recipe", path: "jia", recipe: { suppress_slots: ["pose"] } })
+  const res2 = resolveGeneration(fixture.collections, fixture.catalog, fixture.collections.recipes.jia.value, emptyStage("jia"))
+  eq(res2.rows.map(r => r.key), ["outfit"])
+  wb("open", { value: { target: "recipe", path: "jia" } })
+  eq(fixture.state.detail.everywhere, [{ slot_id: "pose", label: "Pose", on: false }])
+})
+
+test("stage switch preserves overlays and compatible picks, shows fallback note, overlay_memory and Save defaults", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "common-outfits", label: "Common", shared: true, allow_none: true, default: [],
+    items: [{ id: "parka", label: "Parka", positive: "winter parka" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "jia-outfit", label: "Outfit", shared: true, allow_none: false, default: ["cruise"],
+    include_slots: ["common-outfits"],
+    items: [
+      { id: "cruise", label: "Cruise coat", positive: "cruise coat" },
+      { id: "dress", label: "Dress uniform", positive: "dress uniform" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "yi-outfit", label: "Outfit", shared: true, allow_none: false, default: ["school"],
+    include_slots: ["common-outfits"],
+    items: [{ id: "school", label: "School uniform", positive: "school uniform" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "rain", label: "Rain", shared: true, default: ["light"],
+    items: [
+      { id: "light", label: "Light", positive: "light rain" },
+      { id: "heavy", label: "Heavy", positive: "heavy rain" },
+    ],
+  } })
+  ok("save", { target: "block", block: {
+    id: "rain-stop", name: "Rain stop", overlayable: true, positive: "bus stop",
+    model_families: ["image-a"],
+    slots: [{ slot_id: "rain", mount_id: "rain" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "jia", name: "Jia", model: "image-a",
+    sequence: [{ kind: "inline", positive: "jia" }, { kind: "slot", slot_id: "jia-outfit", mount_id: "outfit" }, { kind: "overlays" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "yi", name: "Yi", model: "image-a",
+    sequence: [{ kind: "inline", positive: "yi" }, { kind: "slot", slot_id: "yi-outfit", mount_id: "outfit" }, { kind: "overlays" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "anima-rec", name: "Anima", model: "image-b",
+    sequence: [{ kind: "inline", positive: "anima" }, { kind: "overlays" }],
+  } })
+
+  wb("switch", { value: "jia" })
+  wb("add_part", { value: "rain-stop" })
+  wb("set_pick", { path: "@rain-stop/rain", value: "heavy" })
+  // Remove and re-add restores @rain-stop/rain from overlay_memory
+  wb("remove_part", { path: "part:0" })
+  wb("add_part", { value: "rain-stop" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "@rain-stop/rain").value, "heavy")
+  // Part rows always have trailing empty placeholder
+  eq(fixture.state.workbench.part_rows.map(r => r.key), ["part:0", "part:new"])
+
+  // Pick common item Parka -> switch to Yi preserves Parka + Rain stop overlay!
+  wb("set_pick", { path: "outfit", value: "parka" })
+  wb("switch", { value: "yi" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "outfit").value, "parka")
+  eq(fixture.state.workbench.part_rows[0].value, "rain-stop")
+  eq(fixture.state.workbench.positive, "yi, winter parka, bus stop, heavy rain")
+
+  // Pick exclusive item Dress uniform on Jia -> switch to Yi falls back with exact note
+  wb("switch", { value: "jia" })
+  wb("set_pick", { path: "outfit", value: "dress" })
+  wb("switch", { value: "yi" })
+  const outfitRow = fixture.state.workbench.rows.find(r => r.key === "outfit")
+  eq(outfitRow.value, "school")
+  eq(outfitRow.note, { tone: "info", text: "Dress uniform is not in Yi. Using School uniform.", action: null })
+  // Editing the row clears the note
+  wb("set_pick", { path: "outfit", value: "parka" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "outfit").note, null)
+
+  // Save defaults saves ONLY recipe defaults, never swallows overlays
+  eq(fixture.state.workbench.can_save_defaults, true)
+  wb("save")
+  eq(fixture.collections.recipes.yi.value.defaults.outfit, ["parka"])
+  assert(!fixture.collections.recipes.yi.value.sequence.some(n => n.kind === "block"))
+  eq(fixture.state.workbench.part_rows[0].value, "rain-stop")
+
+  // Switch to incompatible model family: overlay stays with warning note + Remove action and emits no words
+  wb("switch", { value: "anima-rec" })
+  const part0 = fixture.state.workbench.part_rows[0]
+  eq(part0.value, "rain-stop")
+  eq(part0.note.tone, "warning")
+  assert(part0.note.text.startsWith("Rain stop does not work with "))
+  eq(part0.note.action.op, "remove_part")
+  eq(fixture.state.workbench.positive, "anima")
+})
+
+test("R2: embedded part scoped defaults, auto_attach Save defaults/Save as, and sequence anchor guards", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "mood", label: "Mood", shared: true, default: ["calm"],
+    items: [
+      { id: "calm", label: "Calm", positive: "calm mood" },
+      { id: "tense", label: "Tense", positive: "tense mood" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "pose", label: "Pose", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", default_none: true },
+    items: [{ id: "walk", label: "Walking", positive: "walking pose" }],
+  } })
+  ok("save", { target: "block", block: {
+    id: "scene-part", name: "Scene Part", overlayable: true, positive: "city street",
+    slots: [{ slot_id: "mood", mount_id: "mood" }], defaults: { mood: ["tense"] },
+  } })
+  // Guard duplicate run_prompt / overlays / block_id in recipe.sequence
+  bad("save", { target: "recipe", recipe: {
+    name: "Bad Dup Prompt", sequence: [{ kind: "run_prompt" }, { kind: "run_prompt" }],
+  } }, /at most one 'This run'/)
+  bad("save", { target: "recipe", recipe: {
+    name: "Bad Dup Overlays", sequence: [{ kind: "overlays" }, { kind: "overlays" }],
+  } }, /at most one 'Parts from Create'/)
+  bad("save", { target: "recipe", recipe: {
+    name: "Bad Dup Block", sequence: [{ kind: "block", block_id: "scene-part" }, { kind: "block", block_id: "scene-part" }],
+  } }, /Duplicate part 'scene-part'/)
+
+  ok("save", { target: "recipe", recipe: {
+    name: "Duo Mood", model: "image-a",
+    sequence: [
+      { kind: "slot", slot_id: "mood", mount_id: "mood" },
+      { kind: "block", block_id: "scene-part" },
+      { kind: "overlays" },
+      { kind: "run_prompt" },
+    ],
+  } })
+  wb("switch", { value: "duo-mood" })
+  // Embedded part cannot also be added as overlay
+  bad("workbench", { op: "add_part", value: "scene-part" }, /already in this recipe/, "ui")
+  // Own mood defaults to calm, embedded @scene-part/mood defaults to tense (from block.defaults)
+  eq(fixture.state.workbench.rows.find(r => r.key === "mood").value, "calm")
+  eq(fixture.state.workbench.rows.find(r => r.key === "@scene-part/mood").value, "tense")
+  // Change both embedded part slot and auto_attach pose, then Save defaults & Save as
+  wb("set_pick", { path: "@scene-part/mood", value: "calm" })
+  wb("set_pick", { path: "pose", value: "walk" })
+  eq(fixture.state.workbench.can_save_defaults, true)
+  wb("save")
+  eq(fixture.collections.recipes["duo-mood"].value.defaults["@scene-part/mood"], ["calm"])
+  eq(fixture.collections.recipes["duo-mood"].value.defaults.pose, ["walk"])
+  eq(fixture.state.workbench.rows.find(r => r.key === "@scene-part/mood").value, "calm")
+  eq(fixture.state.workbench.rows.find(r => r.key === "pose").value, "walk")
+  // Save as new recipe also succeeds cleanly
+  wb("set_pick", { path: "mood", value: "tense" })
+  wb("save", { value: "Duo Mood Copy" })
+  eq(fixture.collections.recipes["duo-mood-copy"].value.defaults["@scene-part/mood"], ["calm"])
+  eq(fixture.collections.recipes["duo-mood-copy"].value.defaults.pose, ["walk"])
+})
+
+test("R2: deleting common-outfits item prunes stage/memory/blocks without dropping overlay or auto_attach picks", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "common-outfits", label: "Common Outfits", shared: true, allow_none: true, default: [],
+    items: [
+      { id: "parka", label: "Parka", positive: "winter parka" },
+      { id: "hoodie", label: "Hoodie", positive: "cozy hoodie" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "jia-outfits", label: "Outfit", shared: true, allow_none: false, default: ["dress"],
+    include_slots: ["common-outfits"],
+    items: [{ id: "dress", label: "Dress", positive: "dress uniform" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "pose", label: "Pose", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", default_none: true },
+    items: [{ id: "sit", label: "Sitting", positive: "sitting" }],
+  } })
+  ok("save", { target: "block", block: {
+    id: "rain", name: "Rain", overlayable: true, positive: "rainy",
+    slots: [{ slot_id: "common-outfits", mount_id: "wear" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Jia", model: "image-a",
+    sequence: [{ kind: "slot", slot_id: "jia-outfits", mount_id: "outfit" }, { kind: "overlays" }],
+  } })
+  wb("switch", { value: "jia" })
+  wb("add_part", { value: "rain" })
+  wb("set_pick", { path: "outfit", value: "parka" })
+  wb("set_pick", { path: "pose", value: "sit" })
+  wb("set_pick", { path: "@rain/wear", value: "hoodie" })
+  // Delete parka from common-outfits -> must not crash, must keep pose & @rain/wear!
+  ok("delete", { target: "item", path: "common-outfits=parka" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "pose").value, "sit")
+  eq(fixture.state.workbench.rows.find(r => r.key === "@rain/wear").value, "hoodie")
+  eq(fixture.state.workbench.rows.find(r => r.key === "outfit").value, "dress")
+})
+
+test("R2: overlay set_pick back to slot.default stays selected and checkBlockGraph rejects bad defaults", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "weather", label: "Weather", shared: true, default: ["clear"],
+    items: [
+      { id: "clear", label: "Clear", positive: "clear sky" },
+      { id: "storm", label: "Storm", positive: "thunderstorm" },
+    ],
+  } })
+  // Block with no mounts cannot have dangling default keys
+  bad("save", { target: "block", block: { id: "bad-blk", name: "Bad", defaults: { ghost: ["x"] } } }, /Unknown default path/)
+  ok("save", { target: "block", block: {
+    id: "city", name: "City", overlayable: true, positive: "city",
+    slots: [{ slot_id: "weather", mount_id: "weather" }], defaults: { weather: ["storm"] },
+  } })
+  ok("save", { target: "recipe", recipe: { name: "Base", model: "image-a", prefix: { positive: "portrait" } } })
+  wb("switch", { value: "base" })
+  wb("add_part", { value: "city" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "@city/weather").value, "storm")
+  // Picking slot.default ("clear") must NOT be deleted and snap back to block.defaults ("storm")
+  wb("set_pick", { path: "@city/weather", value: "clear" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "@city/weather").value, "clear")
+  assert(fixture.state.workbench.positive.includes("clear sky"))
+})
+
+test("R2: include_slots rejects private and 2-hop chains, and Compare sweeps included items", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "base-shared", label: "Base Shared", shared: true, allow_none: true, default: [],
+    items: [
+      { id: "coat", label: "Shared Coat", positive: "shared trench" },
+      { id: "cape", label: "Cape", positive: "wool cape" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "mid-shared", label: "Mid Shared", shared: true, allow_none: false, default: ["coat"],
+    include_slots: ["base-shared"],
+    items: [{ id: "coat", label: "Own Coat", positive: "own coat" }],
+  } })
+  // 2-hop forward blocked
+  bad("save", { target: "slot", slot: {
+    id: "top-shared", label: "Top", shared: true, include_slots: ["mid-shared"], items: [],
+  } }, /cannot include other slots/)
+  // 2-hop reverse blocked
+  ok("save", { target: "slot", slot: { id: "extra-shared", label: "Extra", shared: true, items: [] } })
+  bad("save", { target: "slot", path: "base-shared", slot: { include_slots: ["extra-shared"] } }, /cannot include other slots/)
+  // Private slot blocked
+  ok("save", { target: "slot", slot: {
+    id: "parent-slot", label: "Parent", shared: true,
+    items: [{ id: "p1", label: "P1", slots: [{ label: "Priv Child", items: [{ label: "X" }] }] }],
+  } })
+  const privId = fixture.collections.slots["parent-slot"].value.items[0].slots[0].slot_id
+  bad("save", { target: "slot", path: "extra-shared", slot: { include_slots: [privId] } }, /must be a shared slot/)
+
+  // Compare sweep across own + included + disambiguated collision item
+  ok("save", { target: "recipe", recipe: {
+    name: "Sweep Rec", model: "image-a",
+    sequence: [{ kind: "slot", slot_id: "mid-shared", mount_id: "outfit" }],
+  } })
+  const gen = ok("generate", {
+    recipe: "sweep-rec",
+    vary: { target: "outfit", values: ["coat", "base-shared:coat", "cape"] },
+  })
+  eq(gen.backend_task.items.map(i => i.request.prompt), ["own coat", "shared trench", "wool cape"])
+})
+
+test("R2: provenance.overlays, imageRows and Use settings keep included items and overlay slots without false deleted warnings", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "common-outfits", label: "Common", shared: true, allow_none: true, default: [],
+    items: [{ id: "parka", label: "Parka", positive: "winter parka" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "jia-outfits", label: "Outfit", shared: true, allow_none: false, default: ["dress"],
+    include_slots: ["common-outfits"],
+    items: [{ id: "dress", label: "Dress", positive: "dress" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "rain-level", label: "Rain", shared: true, default: ["light"],
+    items: [{ id: "light", label: "Light", positive: "light rain" }, { id: "heavy", label: "Heavy", positive: "heavy rain" }],
+  } })
+  ok("save", { target: "block", block: {
+    id: "rain-stop", name: "Rain stop", overlayable: true, positive: "bus stop",
+    slots: [{ slot_id: "rain-level", mount_id: "rain-level" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Jia", model: "image-a",
+    sequence: [{ kind: "inline", positive: "jia" }, { kind: "slot", slot_id: "jia-outfits", mount_id: "outfit" }, { kind: "overlays" }],
+  } })
+  wb("switch", { value: "jia" })
+  wb("add_part", { value: "rain-stop" })
+  wb("set_pick", { path: "outfit", value: "parka" })
+  wb("set_pick", { path: "@rain-stop/rain-level", value: "heavy" })
+  const item = ok("generate", { from_workbench: true, params: { seed: 42 } }).backend_task.items[0]
+  eq(item.provenance.overlays.map(o => o.id), ["rain-stop"])
+  receiptFrom(item)
+  wb("open", { value: { target: "image", path: "#1284" } })
+  // Zero false "deleted since #1284" warnings on included item or overlay slot!
+  assert(fixture.state.image.rows.every(r => !r.note), `unexpected imageRows note: ${JSON.stringify(fixture.state.image.rows)}`)
+  wb("switch", { value: "-untitled" })
+  wb("use_settings", { image: "#1284" })
+  eq(fixture.state.workbench.part_rows[0].value, "rain-stop")
+  eq(fixture.state.workbench.rows.find(r => r.key === "outfit").value, "parka")
+  eq(fixture.state.workbench.rows.find(r => r.key === "@rain-stop/rain-level").value, "heavy")
+  eq(fixture.collections.workbench.stage.value.orphaned_picks, [])
+})
+
+test("R2: adapter refs count blocks once, relink and delete cover blocks, and stage is not double-counted", () => {
+  reset()
+  fixture.catalog.loras = [
+    { name: "part-only.safetensors", model: "image-a", sha256: "sha-part" },
+    { name: "stage-only.safetensors", model: "image-a", sha256: "sha-stage" },
+  ]
+  ok("save", { target: "block", block: {
+    id: "lit", name: "Lighting", overlayable: true, positive: "rim light",
+    adapters: [{ file: "part-only.safetensors", scale: 0.7 }],
+  } })
+  ok("save", { target: "adapter", adapter: { file: "part-only.safetensors", label: "Part LoRA" } })
+  ok("save", { target: "recipe", recipe: { name: "Base", model: "image-a", prefix: { positive: "portrait" } } })
+  wb("switch", { value: "base" })
+  wb("set_adapter", { file: "stage-only.safetensors", value: { enabled: true, scale: 0.6 } })
+  // No legacy draft-base mirror written
+  assert(!fixture.collections.workbench["draft-base"]?.value)
+  wb("refresh")
+  const libAdapters = fixture.state.library.adapters
+  eq(libAdapters.find(a => a.file === "part-only.safetensors").uses, "1 use")
+  eq(libAdapters.find(a => a.file === "stage-only.safetensors").uses, "1 use")
+  // Relink part-only.safetensors
+  fixture.catalog.loras = [
+    { name: "part-renamed.safetensors", model: "image-a", sha256: "sha-part" },
+    { name: "stage-only.safetensors", model: "image-a", sha256: "sha-stage" },
+  ]
+  ok("save", { target: "adapter", path: "part-only.safetensors", adapter: { relink_to: "part-renamed.safetensors" } })
+  eq(fixture.collections.blocks.lit.value.adapters[0].file, "part-renamed.safetensors")
+  // Delete preview / delete adapter reports block reference
+  const delRes = ok("delete", { target: "adapter", path: "part-renamed.safetensors" })
+  assert(delRes.content.includes("1 reference will fall back"))
+})
+
+test("R2: auto_attach before overlays, overlays join_before once, generate clears switch_notes, switch clears invalid Compare target", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "pose", label: "Pose", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", default_none: true },
+    items: [{ id: "stand", label: "Standing", positive: "standing pose" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "only-a", label: "Only A", shared: true, default: ["a1"],
+    items: [{ id: "a1", label: "A1", positive: "a1" }, { id: "a2", label: "A2", positive: "a2" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "only-b", label: "Only B", shared: true, default: ["b1"],
+    items: [{ id: "b1", label: "B1", positive: "b1" }],
+  } })
+  ok("save", { target: "block", block: { id: "p1", name: "P1", overlayable: true, positive: "part one" } })
+  ok("save", { target: "block", block: { id: "p2", name: "P2", overlayable: true, positive: "part two" } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Rec A", model: "image-a",
+    sequence: [
+      { kind: "inline", positive: "lead" },
+      { kind: "slot", slot_id: "only-a", mount_id: "only-a" },
+      { kind: "overlays", join_before: "\n\n" },
+      { kind: "run_prompt", join_before: "\n" },
+      { kind: "inline", positive: "tail" },
+    ],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Rec B", model: "image-a",
+    sequence: [{ kind: "slot", slot_id: "only-b", mount_id: "only-a" }, { kind: "overlays" }],
+  } })
+  wb("switch", { value: "rec-a" })
+  wb("set_pick", { path: "pose", value: "stand" })
+  wb("add_part", { value: "p1" })
+  wb("add_part", { value: "p2" })
+  wb("prompt", { value: "run words" })
+  // auto_attach "standing pose" appears BEFORE overlays; overlays join_before "\n\n" applies ONLY before p1, p1->p2 uses ", "!
+  eq(fixture.state.workbench.positive, "lead, a1, standing pose\n\npart one, part two\nrun words, tail")
+  // Switch from Rec A (with Compare targeting only-a and non-default pick a2) to Rec B (where only-a has different slot)
+  wb("set_pick", { path: "only-a", value: "a2" })
+  wb("mode", { value: "compare" })
+  wb("vary_target", { value: "pose" })
+  wb("switch", { value: "rec-b" })
+  // Switch note set on only-a because a2 is not in Rec B
+  assert(Boolean(fixture.collections.workbench.stage.value.switch_notes["only-a"]))
+  // Agent generate must NOT clear switch_notes; UI generate clears switch_notes
+  wb("mode", { value: "single" })
+  ok("generate", { from_workbench: true, params: { seed: 9 } }, "agent")
+  assert(Boolean(fixture.collections.workbench.stage.value.switch_notes["only-a"]))
+  ok("generate", { from_workbench: true, params: { seed: 9 } }, "ui")
+  eq(fixture.collections.workbench.stage.value.switch_notes, {})
+  // Compare target invalid in target recipe gets cleared on switch
+  ok("save", { target: "recipe", recipe: { name: "Rec C", model: "image-a", prefix: { positive: "c" } } })
+  wb("switch", { value: "rec-a" })
+  wb("mode", { value: "compare" })
+  wb("vary_target", { value: "only-a" })
+  wb("switch", { value: "rec-c" })
+  eq(fixture.collections.workbench.stage.value.vary, null)
+})
+
+test("R3: overlay already in switched recipe is suppressed cleanly, Save defaults works, and switch back restores overlay", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "rain-level", label: "Rain", shared: true, default: ["light"],
+    items: [
+      { id: "light", label: "Light", positive: "light rain" },
+      { id: "heavy", label: "Heavy", positive: "heavy rain" },
+    ],
+  } })
+  ok("save", { target: "block", block: {
+    id: "rain-stop", name: "Rain stop", overlayable: true, positive: "bus stop",
+    slots: [{ slot_id: "rain-level", mount_id: "rain-level" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Recipe A", model: "image-a",
+    sequence: [{ kind: "inline", positive: "char a" }, { kind: "overlays" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Recipe B", model: "image-a",
+    sequence: [{ kind: "inline", positive: "char b" }, { kind: "block", block_id: "rain-stop" }, { kind: "overlays" }],
+  } })
+  wb("switch", { value: "recipe-a" })
+  wb("add_part", { value: "rain-stop" })
+  eq(fixture.state.workbench.positive, "char a, bus stop, light rain")
+  // Switch to Recipe B which already embeds rain-stop in its Order
+  wb("switch", { value: "recipe-b" })
+  const part0 = fixture.state.workbench.part_rows[0]
+  eq(part0.value, "rain-stop")
+  eq(part0.note, { tone: "info", text: "Rain stop is already in Recipe B.", action: { op: "remove_part", path: "part:0", label: "Remove" } })
+  // Zero duplicate @rain-stop/rain-level rows; set_pick + Save defaults succeeds
+  eq(fixture.state.workbench.rows.filter(r => r.key === "@rain-stop/rain-level").length, 1)
+  wb("set_pick", { path: "@rain-stop/rain-level", value: "heavy" })
+  eq(fixture.state.workbench.can_save_defaults, true)
+  wb("save")
+  eq(fixture.collections.recipes["recipe-b"].value.defaults["@rain-stop/rain-level"], ["heavy"])
+  // Switch back to Recipe A -> overlay rain-stop resumes active without note
+  wb("switch", { value: "recipe-a" })
+  eq(fixture.state.workbench.part_rows[0].value, "rain-stop")
+  eq(fixture.state.workbench.part_rows[0].note, null)
+  assert(fixture.state.workbench.positive.includes("bus stop"))
+})
+
+test("R3: removing a slot from an embedded part prunes stale recipe defaults automatically", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "mood", label: "Mood", shared: true, default: ["calm"],
+    items: [{ id: "calm", label: "Calm", positive: "calm" }, { id: "wild", label: "Wild", positive: "wild" }],
+  } })
+  ok("save", { target: "block", block: {
+    id: "scene-part", name: "Scene", overlayable: false, positive: "street",
+    slots: [{ slot_id: "mood", mount_id: "mood" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    name: "Street Rec", model: "image-a",
+    sequence: [{ kind: "block", block_id: "scene-part" }],
+    defaults: { "@scene-part/mood": ["wild"] },
+  } })
+  // Edit part to remove mood slot -> save must succeed and prune stale @scene-part/mood default from recipe
+  ok("save", { target: "block", path: "scene-part", block: { slots: [], sequence: [{ kind: "inline", positive: "street" }] } })
+  eq(fixture.collections.recipes["street-rec"].value.defaults, {})
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

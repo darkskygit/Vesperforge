@@ -94,7 +94,8 @@ function writeSlot(mutation, id, input, current, owner = null) {
   const slot = assignFields(current ? { ...current } : {
     schema: 1, id, label: id, shared: owner == null, owner, selection: "single",
     allow_none: true, none_label: "None", model_families: [], default: [], items: [],
-  }, input, ["label", "shared", "selection", "allow_none", "none_label", "model_families", "default"])
+    include_slots: [], auto_attach: null,
+  }, input, ["label", "shared", "selection", "allow_none", "none_label", "model_families", "default", "include_slots", "auto_attach"])
   slot.label = text(slot.label, "Slot name")
   if (slot.shared) slot.owner = null
   if (owns(input, "items")) {
@@ -179,13 +180,24 @@ function saveItem(mutation, args, options = {}) {
 }
 function saveRecipe(mutation, args, options = {}) {
   const input = args.recipe ?? {}
-  const row = findOrCreate(mutation.data, args.path, "recipes", input.name)
+  const row = findOrCreate(mutation.data, args.path ?? input.id, "recipes", input.name)
   const current = row.doc?.value
   const recipe = assignFields(current ? { ...current } : {
     schema: 1, id: row.id, name: input.name, model: null, prefix: {}, slots: [], defaults: {},
-    suffix_positive: "", params: {},
-  }, input, ["name", "model", "suffix_positive"])
+    suffix_positive: "", params: {}, suppress_slots: [], subject_ids: [],
+  }, input, ["name", "model", "suffix_positive", "subject_ids"])
   recipe.name = text(recipe.name, "Recipe name")
+  if (owns(input, "suppress_slots")) {
+    if (!Array.isArray(input.suppress_slots)) fail("suppress_slots must be a list")
+    recipe.suppress_slots = [...new Set(input.suppress_slots.map(idOf))]
+  }
+  if (owns(input, "sequence")) {
+    if (input.sequence == null) delete recipe.sequence
+    else {
+      if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
+      recipe.sequence = input.sequence.map(node => normalizeSequenceNode(node, false))
+    }
+  }
   if (owns(input, "prefix")) {
     const mergedPrefix = current ? mergeObject(current.prefix, input.prefix) : mergeObject({}, input.prefix)
     recipe.prefix = normalizedPayload({}, mergedPrefix)
@@ -224,7 +236,15 @@ function deletePrivate(mutation, slotId, lines = []) {
 function eachBinding(value, collection, visit) {
   const list = items => { for (const item of items ?? []) visit(item.file, to => { item.file = to }) }
   if (collection === "slots") for (const item of value.items) list(item.loras)
-  if (collection === "recipes") list(value.prefix?.loras)
+  if (collection === "blocks") {
+    list(value.adapters)
+    list(value.loras)
+    for (const node of value.sequence ?? []) if (node.kind === "inline") list(node.adapters ?? node.loras)
+  }
+  if (collection === "recipes") {
+    list(value.prefix?.loras)
+    for (const node of value.sequence ?? []) if (node.kind === "inline") list(node.adapters ?? node.loras)
+  }
   if (collection !== "workbench") return
   for (const key of ["frozen_word_overrides", "changed_picks"]) {
     for (const row of Object.values(value[key] ?? {})) {
@@ -313,7 +333,7 @@ function saveAdapter(mutation, catalog, args) {
     }
     if (Object.values(mutation.data.adapters).some(doc => doc.value.file === to)) fail("The replacement already has an adapter profile")
     let places = 0
-    for (const collection of ["slots", "recipes", "workbench"]) for (const [key, doc] of Object.entries(mutation.data[collection])) {
+    for (const collection of ["slots", "recipes", "blocks", "workbench"]) for (const [key, doc] of Object.entries(mutation.data[collection])) {
       const value = clone(doc.value)
       const refs = bindingReferences(value, collection, file, to)
       if (refs) mutation.set(collection, key, value)
@@ -330,9 +350,15 @@ function saveAdapter(mutation, catalog, args) {
 function mountedIn(data, slotId) {
   const references = []
   for (const { value: recipe } of Object.values(data.recipes)) {
-    if (recipe.slots.some(mount => mount.slot_id === slotId)) references.push(recipe.name)
+    if ((recipe.slots ?? []).some(mount => mount.slot_id === slotId)
+      || (recipe.sequence ?? []).some(node => node.kind === "slot" && node.slot_id === slotId)) references.push(recipe.name)
+  }
+  for (const { value: block } of Object.values(data.blocks ?? {})) {
+    if ((block.slots ?? []).some(mount => mount.slot_id === slotId)
+      || (block.sequence ?? []).some(node => node.kind === "slot" && node.slot_id === slotId)) references.push(block.name)
   }
   for (const { value: slot } of Object.values(data.slots)) {
+    if ((slot.include_slots ?? []).includes(slotId)) references.push(slot.label)
     for (const item of slot.items) {
       if (item.slots?.some(mount => mount.slot_id === slotId)) references.push(`${slot.label} / ${item.label}`)
     }
@@ -342,14 +368,20 @@ function mountedIn(data, slotId) {
 function prunePicks(map, itemId, slotId, data, recipe, lines) {
   const next = dict(map)
   const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
+  const removed = new Set([itemId, `${slotId}:${itemId}`])
   for (const [path, ids] of Object.entries(map ?? {})) {
     const mount = known.get(path)
-    if (!mount) delete next[path]
-    else if (mount.id === slotId && ids.includes(itemId)) {
-      const filtered = ids.filter(id => id !== itemId)
+    if (!mount) {
+      if (path.startsWith("@")) continue
+      delete next[path]
+      continue
+    }
+    const matches = mount.id === slotId || (mount.doc.value.include_slots ?? []).includes(slotId)
+    if (matches && ids.some(id => removed.has(id))) {
+      const filtered = ids.filter(id => !removed.has(id))
       const allowNone = mount.mount.allow_none ?? mount.doc.value.allow_none
       next[path] = filtered.length || allowNone ? filtered : defaultsFor(recipe, mount.doc.value, mount.mount, path)
-      if (next[path].includes(itemId)) next[path] = mount.doc.value.default
+      if (next[path].some(id => removed.has(id))) next[path] = mount.doc.value.default
       lines.push(`- ${recipe.name} / ${path} default ${itemId}${!next[path].length ? " → None" : ""}`)
     }
   }
@@ -361,36 +393,41 @@ function deleteItem(mutation, target, lines) {
   const itemId = target.item.id
   const remaining = slot.items.filter(item => item.id !== itemId)
   const pickReplacement = (defaults, allowNone, pinned = false) => {
-    const next = defaults.filter(id => id !== itemId)
+    const next = defaults.filter(id => id !== itemId && id !== `${slot.id}:${itemId}`)
     return next.length || (allowNone && !pinned) || !remaining.length ? next : [remaining[0].id]
   }
   const newDefault = pickReplacement(slot.default, slot.allow_none)
   itemEdit(mutation, slot, null, 0, target.item, slot.items.indexOf(target.item), newDefault)
 
-  function resetMounts(mounts, parent) {
-    return mounts?.map(mount => {
-      if (mount.slot_id !== slot.id || !mount.default?.includes(itemId)) return mount
-      const next = pickReplacement(mount.default, mount.allow_none ?? slot.allow_none, mount.pinned)
-      lines.push(`- ${parent} / ${mount.label ?? slot.label} default ${itemId}${next.length ? "" : " → None"}`)
-      return { ...mount, default: next }
-    })
+  function resetMount(mount, parent) {
+    const slotDoc = data.slots[mount.slot_id]?.value
+    const matches = mount.slot_id === slot.id || (slotDoc?.include_slots ?? []).includes(slot.id)
+    if (!matches || !mount.default?.some(id => id === itemId || id === `${slot.id}:${itemId}`)) return mount
+    const allowNone = mount.allow_none ?? slotDoc?.allow_none ?? slot.allow_none
+    const next = pickReplacement(mount.default, allowNone, mount.pinned)
+    lines.push(`- ${parent} / ${mount.label ?? slotDoc?.label ?? slot.label} default ${itemId}${next.length ? "" : " → None"}`)
+    return { ...mount, default: next }
   }
+  const resetMounts = (mounts, parent) => mounts?.map(mount => resetMount(mount, parent))
+  const resetSeq = (seq, parent) => seq?.map(node => node.kind === "slot" ? resetMount(node, parent) : node)
   for (const [id, { value }] of Object.entries(data.slots)) {
     const items = value.items.map(item => ({ ...item, slots: resetMounts(item.slots, `${value.label} / ${item.label}`) }))
       .map(item => item.slots === undefined ? Object.fromEntries(Object.entries(item).filter(([key]) => key !== "slots")) : item)
     if (!same(items, value.items)) mutation.set("slots", id, { ...value, items })
   }
+  for (const [id, { value }] of Object.entries(data.blocks ?? {})) {
+    const block = { ...value, slots: resetMounts(value.slots, value.name) }
+    if (Array.isArray(value.sequence)) block.sequence = resetSeq(value.sequence, value.name)
+    block.defaults = pruneBlockPicks(value.defaults, itemId, slot.id, data, block, "", lines)
+    if (!same(block, value)) mutation.set("blocks", id, block)
+  }
   for (const [id, { value }] of Object.entries(data.recipes)) {
     const recipe = { ...value, slots: resetMounts(value.slots, value.name) }
+    if (Array.isArray(value.sequence)) recipe.sequence = resetSeq(value.sequence, value.name)
     recipe.defaults = prunePicks(value.defaults, itemId, slot.id, data, recipe, lines)
     mutation.set("recipes", id, recipe)
   }
-  for (const [key, { value: draft }] of Object.entries(data.workbench)) {
-    if (!key.startsWith("draft-")) continue
-    const recipe = data.recipes[draft.recipe_id]?.value ?? EMPTY_RECIPE
-    const picks = prunePicks(draft.picks, itemId, slot.id, data, recipe, [])
-    if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
-  }
+  pruneStageAfterItemDelete(mutation, itemId, slot.id)
   for (const mount of target.item.slots ?? []) deletePrivate(mutation, mount.slot_id, lines)
 }
 function unmountSlot(mutation, args, lines) {
@@ -436,7 +473,7 @@ function deleteAdapter(mutation, target, lines) {
   const data = mutation.data
   const file = target.doc.value.file
   let refs = 0
-  for (const collection of ["slots", "recipes", "workbench"]) {
+  for (const collection of ["slots", "recipes", "blocks", "workbench"]) {
     for (const doc of Object.values(data[collection])) refs += bindingReferences(doc.value, collection, file)
   }
   mutation.set("adapters", target.id, null)
@@ -448,10 +485,13 @@ function deleteAsset(mutation, args) {
   if (args.target === "unmount_slot") unmountSlot(mutation, args, lines)
   else if (args.target === "adapter_set") deleteAdapterSet(mutation, args, lines)
   else {
-    if (!["recipe", "slot", "item", "adapter"].includes(args.target)) fail("Choose a recipe, slot, item, adapter, word group or mount")
+    if (!["recipe", "slot", "item", "adapter", "block"].includes(args.target)) fail("Choose a recipe, part, slot, item, adapter, word group or mount")
     const target = assetPath(data, args.path, args.target, activeRecipe(data))
     lines.push(`- ${target.path}`)
     switch (args.target) {
+      case "block":
+        deleteBlock(mutation, target, lines)
+        break
       case "adapter":
         deleteAdapter(mutation, target, lines)
         break
@@ -472,6 +512,9 @@ function deleteAsset(mutation, args) {
         if (data.workbench.active?.value.recipe_id === target.id) {
           mutation.set("workbench", "active", { schema: 1, recipe_id: null })
         }
+        if (data.workbench.stage?.value?.active_recipe_id === target.id) {
+          mutation.set("workbench", "stage", { ...data.workbench.stage.value, active_recipe_id: null })
+        }
         break
     }
   }
@@ -479,75 +522,13 @@ function deleteAsset(mutation, args) {
   return { path: lines[0]?.replace(/^[-+] /, "") ?? args.path, lines }
 }
 
-function diffLines(mutation, change) {
-  const result = [...change.lines]
-  const data = mutation.data
-  const label = (collection, key) => data[collection][key]?.value.label
-    ?? mutation.edits.get(`${collection}/${key}`)?.before?.value.label ?? key
-  const words = (bind, profile) => bind.use_sets == null ? "Default words" : !bind.use_sets.length
-    ? "Weights only" : bind.use_sets.map(id => profile?.prompt_sets.find(set => set.id === id)?.label ?? id).join(", ")
-  const adapters = list => (list ?? []).map(bind => {
-    const profile = Object.values(data.adapters).find(doc => doc.value.file === bind.file)?.value
-    return `${profile?.label ?? bind.file} × ${bind.scale ?? "Inherit"} · ${words(bind, profile)}`
-  }).join(", ")
-  const slots = list => (list ?? []).map(mount => mount.label ?? label("slots", mount.slot_id)).join(", ")
-  const fields = [
-    ["label", "Name"], ["name", "Name"], ["positive", "Positive words"], ["negative", "Negative words"],
-    ["loras", "Adapters", adapters], ["slots", "Slots", slots], ["suffix_positive", "Suffix words"],
-    ["model", "Model"], ["selection", "Selection"], ["allow_none", "Allow none"], ["none_label", "None label"],
-    ["file", "File"], ["default_scale", "Default scale"], ["last_seen_sha256", "Checksum"],
-  ]
-  const emit = (caption, before, after) => {
-    if (same(before, after)) return
-    if (before != null && before !== "") result.push(`- ${caption} · ${before}`)
-    if (after != null && after !== "") result.push(`+ ${caption} · ${after}`)
-  }
-  const changed = (before, after, prefix = "") => {
-    for (const [key, caption, format = value => value] of fields) {
-      if (!same(before?.[key], after?.[key])) emit(`${prefix}${caption}`, format(before?.[key]), format(after?.[key]))
-    }
-  }
-  for (const edit of mutation.edits.values()) {
-    if (edit.collection === "workbench") continue
-    const previous = edit.before?.value
-    const current = edit.value
-    if (!current || !previous) {
-      const value = current ?? previous
-      const line = `${current ? "+" : "-"} ${value.label ?? value.name}`
-      if (!result.some(existing => existing === line || existing.endsWith(` / ${value.label ?? value.name}`))) result.push(line)
-      continue
-    }
-    if (edit.inverse?.item_id) {
-      const itemId = edit.inverse.item_id
-      const was = previous.items.find(item => item.id === itemId)
-      const next = current.items.find(item => item.id === itemId)
-      changed(was, next)
-      const from = previous.items.indexOf(was)
-      const to = current.items.indexOf(next)
-      if (from >= 0 && to >= 0 && from !== to) result.push(`- Position ${from + 1}`, `+ Position ${to + 1}`)
-      continue
-    }
-    changed(previous, current)
-    changed(previous.prefix, current.prefix, "Prefix · ")
-    if (current.items) {
-      const names = slot => slot.default.map(id => slot.items.find(item => item.id === id)?.label ?? id).join(", ")
-      emit("Defaults", names(previous), names(current))
-      emit("Items", previous.items.map(item => item.label).join(", "), current.items.map(item => item.label).join(", "))
-    }
-    if (current.prompt_sets) {
-      const sets = profile => profile.prompt_sets.map(set => `${set.label}: ${set.positive ?? ""}${set.negative ? ` · Avoid ${set.negative}` : ""}`).join("\n")
-      emit("Word groups", sets(previous), sets(current))
-    }
-  }
-  return result
-}
 function pruneRemovedMountPaths(mutation, lines) {
   const data = mutation.data
-  const previous = { ...data, slots: dict(data.slots) }
+  const previous = { ...data, slots: dict(data.slots), blocks: dict(data.blocks ?? {}) }
   for (const edit of mutation.edits.values()) {
-    if (edit.collection !== "slots") continue
-    if (edit.before) previous.slots[edit.key] = edit.before
-    else delete previous.slots[edit.key]
+    if (edit.collection !== "slots" && edit.collection !== "blocks") continue
+    if (edit.before) previous[edit.collection][edit.key] = edit.before
+    else delete previous[edit.collection][edit.key]
   }
   for (const [id, doc] of Object.entries(data.recipes)) {
     const old = mutation.edits.get(`recipes/${id}`)?.before?.value ?? doc.value
@@ -565,6 +546,11 @@ function pruneRemovedMountPaths(mutation, lines) {
       const picks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(present))
       if (!same(picks, draft.picks)) mutation.set("workbench", key, { ...draft, picks })
     }
+    const stage = data.workbench.stage?.value
+    if (stage && stage.active_recipe_id === id) {
+      const picks = Object.fromEntries(Object.entries(stage.picks ?? {}).filter(present))
+      if (!same(picks, stage.picks)) mutation.set("workbench", "stage", { ...stage, picks })
+    }
   }
 }
 
@@ -573,7 +559,10 @@ function saveDraft(mutation, recipe, draft, args) {
   const model = params.model ?? recipe.model
   delete params.model
   if (params.size_mode === "custom") params.size_mode = "pixels"
-  const defaults = { ...recipe.defaults, ...draft.picks }
+  const embeddedBlocks = recipeEmbeddedBlockIds(mutation.data, recipe)
+  const recipePicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => !isOverlayPath(draft, path, embeddedBlocks)))
+  const overlayPicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => isOverlayPath(draft, path, embeddedBlocks)))
+  const defaults = { ...recipe.defaults, ...recipePicks }
   // A deleted image pick is temporary. Retain the persisted default for that path.
   for (const orphan of draft.orphaned_picks ?? []) {
     if (owns(recipe.defaults, orphan.path)) defaults[orphan.path] = recipe.defaults[orphan.path]
@@ -585,15 +574,20 @@ function saveDraft(mutation, recipe, draft, args) {
     fail("A recipe with that name already exists. Choose another name.")
   }
   const targetId = saveAs ? freshId(slug(name), id => owns(mutation.data.recipes, id)) : (recipe.id ?? slug(name))
-  saveRecipe(mutation, { path: targetId, recipe: { name, model, defaults, params,
-    prefix: recipe.prefix, slots: recipe.slots, suffix_positive: recipe.suffix_positive,
-  } })
+  const patch = {
+    name, model, defaults, params, prefix: recipe.prefix, slots: recipe.slots,
+    suffix_positive: recipe.suffix_positive, suppress_slots: recipe.suppress_slots ?? [],
+    subject_ids: recipe.subject_ids ?? [],
+  }
+  if (Array.isArray(recipe.sequence)) patch.sequence = recipe.sequence
+  saveRecipe(mutation, { path: targetId, recipe: patch })
   const saved = mutation.data.recipes[targetId].value
-  mutation.set("workbench", "active", { schema: 1, recipe_id: saved.id })
-  mutation.set("workbench", draftKey(saved.id), {
-    ...draft, recipe_id: saved.id, picks: {}, param_overrides: {}, orphaned_picks: [],
+  const nextStage = {
+    ...stageFor(mutation.data), ...draft, active_recipe_id: saved.id,
+    picks: overlayPicks, switch_notes: {}, param_overrides: {}, orphaned_picks: [],
     frozen_word_overrides: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
-  })
+  }
+  writeStage(mutation, nextStage)
   if (saved.id !== recipe.id && recipe.id == null) mutation.set("workbench", draftKey(recipe.id), null)
   return { path: saved.name, lines: [`+ Defaults for ${saved.name}`] }
 }

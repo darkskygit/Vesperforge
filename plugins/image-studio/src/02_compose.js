@@ -2,32 +2,44 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   const params = { ...recipe.params, ...draft.param_overrides }
   const modelId = params.model ?? recipe.model ?? models(catalog).find(model => model.default)?.id ?? (models(catalog).length === 1 ? models(catalog)[0].id : undefined)
   const model = models(catalog).find(model => model.id === modelId)
+  const activeModel = model ?? (modelId && { id: modelId })
   const issues = []
   const slotRows = []
+  const rows = []
+  const partRows = []
   const active = []
   const picks = []
   const adapterMap = new Map()
   const adapterOverrides = dict(draft.adapter_overrides)
   const seenSets = new Map()
-  const positive = new Set()
-  const negative = new Set()
+  const seenPositiveOrigins = new Set()
+  const seenNegativeOrigins = new Set()
   const build = []
   const displayedOrphans = new Set()
   const overrides = dict(draft.picks)
+  const switchNotes = dict(draft.switch_notes)
+  const overlays = Array.isArray(draft.overlays) ? draft.overlays : []
   const visited = new Set()
 
-  function addWords(value, source, channel) {
-    const seen = channel === "positive" ? positive : negative
-    const clauses = splitClauses(value).map(text => {
-      const key = clauseKey(text)
-      const deduped = seen.has(key)
-      seen.add(key)
-      return { text, deduped }
+  function addSegment(raw, source, channel, opts = {}) {
+    if (typeof raw !== "string" || !raw.trim()) return false
+    const seen = channel === "positive" ? seenPositiveOrigins : seenNegativeOrigins
+    const originKey = opts.allowRepeat ? null : (opts.originKey || null)
+    const deduped = Boolean(originKey && seen.has(originKey))
+    if (originKey) seen.add(originKey)
+    let joinBefore = opts.joinBefore
+    if (!deduped && opts.pendingJoin && joinBefore === undefined) {
+      joinBefore = opts.pendingJoin[channel]
+      opts.pendingJoin[channel] = undefined
+    }
+    build.push({
+      ...source, channel, text: raw.split("\n")[0], full_text: raw,
+      deduped, once: deduped, join_before: joinBefore, origin_key: originKey,
     })
-    for (const clause of clauses) build.push({ ...source, channel, ...clause })
+    return !deduped
   }
 
-  function binding(bind, source, recordSource = true) {
+  function binding(bind, source, recordSource = true, opts = {}) {
     const file = fileName(bind.file)
     const override = adapterOverrides[file]
     if (!adapterMap.has(file)) {
@@ -66,27 +78,32 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         continue
       }
       row.active_sets.push(id)
-      const origin = { ...source, badge: set.label, adapter: file }
-      addWords(set.positive ?? "", origin, "positive")
-      addWords(set.negative ?? "", origin, "negative")
+      const origin = { ...source, label: `Adapter · ${row.label}`, badge: set.label, adapter: file, route: `adapter:${file}` }
+      const originKey = `aset:${entry.id ?? file}:${id}`
+      addSegment(set.positive ?? "", origin, "positive", { originKey, allowRepeat: opts.allowRepeat, pendingJoin: opts.pendingJoin })
+      addSegment(set.negative ?? "", origin, "negative", { originKey, allowRepeat: opts.allowRepeat, pendingJoin: opts.pendingJoin })
     }
   }
-  function payload(value, source) {
-    addWords(value.positive ?? "", source, "positive")
-    addWords(value.negative ?? "", source, "negative")
-    for (const bind of value.loras ?? []) binding(bind, source)
+  function payload(value, source, opts = {}) {
+    addSegment(value.positive ?? "", source, "positive", {
+      originKey: opts.originKey, joinBefore: opts.joinBefore, allowRepeat: opts.allowRepeat, pendingJoin: opts.pendingJoin,
+    })
+    addSegment(value.negative ?? "", source, "negative", {
+      originKey: opts.originKey, joinBefore: opts.negJoinBefore, allowRepeat: opts.allowRepeat, pendingJoin: opts.pendingJoin,
+    })
+    for (const bind of value.adapters ?? value.loras ?? []) binding(bind, source, true, opts)
   }
   function takeOrphanRows(path, depth) {
-    const rows = []
+    const out = []
     for (const orphan of draft.orphaned_picks ?? []) {
       if (displayedOrphans.has(orphan.key)) continue
       if (orphan.path !== path && (path !== null || visited.has(orphan.path))) continue
       displayedOrphans.add(orphan.key)
       const indent = path === null ? orphan.depth : depth
-      const source = { path: orphan.path, depth: indent, label: orphan.label, orphan: true }
+      const source = { path: orphan.path, depth: indent, label: orphan.label, orphan: true, route: "" }
       const note = `Deleted since ${draft.locked_from_image}`
       issues.push(issue(`${orphan.label}: ${note}`, "/slots"))
-      rows.push({
+      out.push({
         row_kind: "orphan_field", key: orphan.key, depth: indent, label: orphan.label, note,
         detail: orphan.entries.flatMap(entry => entry.items.flatMap(item =>
           [item.payload.positive, item.payload.negative].filter(Boolean))).join(" · "),
@@ -96,9 +113,9 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         for (const item of entry.items) payload(item.payload, { ...source, label: item.label })
       }
     }
-    return rows
+    return out
   }
-  function visit(mount, path, names, depth, indent, ancestors) {
+  function visit(mount, path, names, depth, indent, ancestors, ctx = {}) {
     const doc = data.slots[mount.slot_id]
     if (!doc || depth >= MAX_SLOT_DEPTH || ancestors.has(mount.slot_id)) {
       issues.push(issue(!doc ? `Missing slot '${mount.slot_id}'` : `Stopped expanding '${path}' at a cycle or depth limit`, "/slots"))
@@ -108,93 +125,267 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const label = mount.label ?? slot.label
     const full = [...names, label].join(" / ")
     const pinned = Boolean(mount.pinned)
-    if (!slotMatchesModel(slot, model ?? (modelId && { id: modelId }))) {
+    if (!slotMatchesModel(slot, activeModel)) {
       issues.push(issue(`${full} is not used with ${modelLabel(model) ?? modelId}`, "/model"))
       return false
     }
     visited.add(path)
     const wasRestored = draft.orphaned_picks?.some(orphan => orphan.path === path)
-    const original = defaultsFor(recipe, slot, mount, path)
-    const defaults = selection(slot, mount, original, full)
-    const selected = !pinned && owns(overrides, path)
-      ? selection(slot, wasRestored ? { ...mount, allow_none: true } : mount, overrides[path], full) : defaults
-    if (pinned && !defaults.length) fail(`Pinned slot '${full}' needs a default`)
-    const selectedIds = selected.map(item => item.id)
-    const defaultIds = new Set(defaults.map(item => item.id))
+    const original = ctx.blockDefaultsHost
+      ? (ctx.section === "recipe" && owns(recipe.defaults, path) ? recipe.defaults[path]
+        : defaultsFor(ctx.blockDefaultsHost, slot, mount, ctx.localPath ?? path))
+      : defaultsFor(recipe, slot, mount, path)
+    const defaultEntries = selectSlotEntries(slot, mount, original, full, data)
+    const selectedEntries = !pinned && owns(overrides, path)
+      ? selectSlotEntries(slot, wasRestored ? { ...mount, allow_none: true } : mount, overrides[path], full, data)
+      : defaultEntries
+    if (pinned && !defaultEntries.length) fail(`Pinned slot '${full}' needs a default`)
+    const selectedIds = selectedEntries.map(e => e.candidate_id)
+    const defaultIds = new Set(defaultEntries.map(e => e.candidate_id))
     const modified = selectedIds.length !== defaultIds.size || selectedIds.some(id => !defaultIds.has(id))
+    const section = ctx.section ?? "recipe"
+    const ownerKey = ctx.ownerKey ?? (recipe.id ?? "-untitled")
     const source = { path, depth: indent, label, pinned, modified, shared: slot.shared }
     const ancestry = new Set(ancestors).add(slot.id)
     const hasChildren = item => item.slots?.some(child => Boolean(data.slots[child.slot_id]) && !ancestry.has(child.slot_id)
-      && depth + 1 < MAX_SLOT_DEPTH && slotMatchesModel(data.slots[child.slot_id].value, model ?? (modelId && { id: modelId })))
+      && depth + 1 < MAX_SLOT_DEPTH && slotMatchesModel(data.slots[child.slot_id].value, activeModel))
     const mode = slot.selection ?? "single"
-    const options = slot.items.map(item => ({
-      value: item.id, label: item.label,
-      badge: defaults.some(value => value.id === item.id) ? "default" : undefined,
+    const allEntries = effectiveSlotItems(data, slot)
+    const options = allEntries.map(e => ({
+      value: e.candidate_id, label: e.item.label,
+      badge: defaultEntries.some(d => d.candidate_id === e.candidate_id) ? "default" : undefined,
     }))
     const allowNone = mount.allow_none ?? slot.allow_none
     const noneLabel = mount.none_label ?? slot.none_label ?? "None"
-    if (allowNone || wasRestored) options.unshift({ value: NONE, label: noneLabel, badge: defaults.length ? undefined : "default" })
+    if (allowNone || wasRestored) options.unshift({ value: NONE, label: noneLabel, badge: defaultEntries.length ? undefined : "default" })
     const varied = draft.mode === "compare" && draft.vary?.target === path
-    const changed = draft.changed_picks?.[path]?.filter(entry => selectedIds.includes(entry.id)) ?? []
+    const changed = draft.changed_picks?.[path]?.filter(entry =>
+      selectedIds.includes(entry.id) || selectedEntries.some(e => e.item.id === entry.id)) ?? []
     const hasOldWords = changed.length > 0 && !draft.frozen_word_overrides?.[path]
     const removed = takeOrphanRows(path, indent)
     const orphan = !pinned && !varied ? removed.shift() : null
     const changedNote = hasOldWords ? `Changed since ${draft.locked_from_image}` : null
+    const switchNote = switchNotes[path] ?? null
     if (changedNote) issues.push(issue(`${full}: ${changedNote}`, "/slots"))
+    const singleEntry = selectedEntries.length === 1 ? selectedEntries[0] : null
+    const editRef = singleEntry ? `${singleEntry.origin_slot_id}=${singleEntry.item.id}` : null
+    const legacyNote = [switchNote?.text, changedNote, orphan && `${orphan.note}: ${orphan.label}`].filter(Boolean).join(" · ") || null
+    const structuredNote = switchNote
+      ?? (changedNote ? { tone: "warning", text: changedNote, action: { op: "use_old_words", path, label: "Use old words" } }
+        : orphan ? { tone: "warning", text: `${orphan.note}: ${orphan.label}`, action: null } : null)
     const row = {
       key: path, row_kind: mode, depth: indent, label, slot_id: slot.id, options, modified, allow_none: allowNone,
       varies: varied, value: mode === "multi" ? selectedIds : selectedIds[0] ?? NONE,
-      edit: selected.length === 1 ? `${slot.id}=${selected[0].id}` : null,
-      note: [changedNote, orphan && `${orphan.note}: ${orphan.label}`].filter(Boolean).join(" · ") || null,
-      use_old_words: hasOldWords, orphan,
+      edit: editRef, note: legacyNote, use_old_words: hasOldWords, orphan,
     }
-    if (!pinned) slotRows.push(mode === "single" && options.length === 1 && !varied && !row.note
-      ? { ...row, row_kind: "caption", slot_label: label, value: options[0].label }
-      : row)
+    if (!pinned) {
+      const finalRow = mode === "single" && options.length === 1 && !varied && !row.note
+        ? { ...row, row_kind: "caption", slot_label: label, value: options[0].label } : row
+      slotRows.push(finalRow)
+      rows.push({
+        key: path, section, owner_key: ownerKey, row_kind: finalRow.row_kind, label, slot_id: slot.id,
+        value: finalRow.value, options, depth: indent, modified, note: structuredNote, edit: editRef,
+      })
+    }
     slotRows.push(...removed)
+    for (const orph of removed) {
+      rows.push({
+        key: orph.key, section, owner_key: ownerKey, row_kind: "orphan_field", label: orph.label,
+        slot_id: slot.id, value: orph.detail ?? "", options: [], depth: orph.depth, modified: true,
+        note: { tone: "warning", text: orph.note, action: null }, edit: null,
+      })
+    }
     if ((pinned || varied) && changedNote) {
       slotRows.push({ ...row, key: `history:${path}`, path, row_kind: "history_field", note: changedNote })
     }
-    active.push({ id: slot.id, key: path, path: full, label, pinned, slot, mount, options, selectedIds })
+    active.push({
+      id: slot.id, key: path, path: full, label, pinned, slot, mount, options, selectedIds,
+      defaultIds: defaultEntries.map(e => e.candidate_id),
+    })
     picks.push({
       path, depth: indent, slot_id: slot.id, slot_rev: doc.rev, slot_label: label, pinned, modified,
-      selection_label: selected.map(item => item.label).join(", ") || noneLabel,
-      items: selected.map(item => ({
-        id: item.id, label: item.label,
-        payload: draft.frozen_word_overrides?.[path]?.[item.id] ?? payloadOf(item),
-        mounts: item.slots ?? [],
+      selection_label: selectedEntries.map(e => e.item.label).join(", ") || noneLabel,
+      items: selectedEntries.map(e => ({
+        id: e.item.id, candidate_id: e.candidate_id, origin_slot_id: e.origin_slot_id, label: e.item.label,
+        payload: draft.frozen_word_overrides?.[path]?.[e.item.id] ?? payloadOf(e.item),
+        mounts: e.item.slots ?? [],
       })),
     })
-    if (pinned) build.push({ ...source, text: selected.map(item => item.label).join(", "), caption: true })
-    for (const item of selected) {
-      const itemSource = { ...source, label: `${label} · ${item.label}` }
-      payload(draft.frozen_word_overrides?.[path]?.[item.id] ?? item, itemSource)
-      if (hasChildren(item) && (pinned || (mode === "multi" && selected.length > 1))) {
-        slotRows.push({
-          ...itemSource, key: `${path}=${item.id}`, row_kind: "caption", slot_label: label,
-          value: item.label, edit: `${slot.id}=${item.id}`, badge: pinned ? "pinned" : null,
+    if (pinned) build.push({ ...source, text: selectedEntries.map(e => e.item.label).join(", "), caption: true, route: `slot:${slot.id}` })
+    const slotPending = {
+      positive: mount.join_before !== undefined ? mount.join_before : ctx.pendingJoin?.positive,
+      negative: mount.neg_join_before !== undefined ? mount.neg_join_before : ctx.pendingJoin?.negative,
+    }
+    for (const entry of selectedEntries) {
+      const item = entry.item
+      const itemSource = { ...source, label: `${label} · ${item.label}`, route: `item:${entry.origin_slot_id}=${item.id}` }
+      payload(draft.frozen_word_overrides?.[path]?.[item.id] ?? item, itemSource, {
+        originKey: `item:${entry.origin_slot_id}:${item.id}`, allowRepeat: Boolean(mount.allow_repeat || ctx.allowRepeat),
+        pendingJoin: slotPending,
+      })
+      if (hasChildren(item) && (pinned || (mode === "multi" && selectedEntries.length > 1))) {
+        const captionRow = {
+          ...itemSource, key: `${path}=${entry.candidate_id}`, row_kind: "caption", slot_label: label,
+          value: item.label, edit: `${entry.origin_slot_id}=${item.id}`, badge: pinned ? "pinned" : null,
+        }
+        slotRows.push(captionRow)
+        rows.push({
+          key: captionRow.key, section, owner_key: ownerKey, row_kind: "caption", label, slot_id: slot.id,
+          value: item.label, options: [], depth: indent, modified: false, note: null, edit: captionRow.edit,
         })
       }
       for (const child of item.slots ?? []) {
-        visit(child, childPath(path, item, child), [...names, label, item.label], depth + 1, indent + (pinned ? 0 : 1), ancestry)
+        const nextLocal = ctx.localPath ? childPath(ctx.localPath, item, child) : null
+        visit(child, childPath(path, item, child), [...names, label, item.label], depth + 1, indent + (pinned ? 0 : 1), ancestry, {
+          ...ctx, localPath: nextLocal, pendingJoin: slotPending,
+        })
       }
+    }
+    if (ctx.pendingJoin) {
+      if (slotPending.positive === undefined && mount.join_before === undefined) ctx.pendingJoin.positive = undefined
+      if (slotPending.negative === undefined && mount.neg_join_before === undefined) ctx.pendingJoin.negative = undefined
     }
     return true
   }
 
-  payload(recipe.prefix ?? {}, { path: "prefix", depth: 0, label: "Recipe prefix" })
-  for (const mount of (recipe.slots ?? []).filter(mount => !mount.after_prompt)) visit(mount, mountId(mount), [], 0, 0, new Set())
-  for (const orphan of draft.orphaned_picks ?? []) {
-    if (orphan.path.includes("/") || recipe.slots?.some(mount => mountId(mount) === orphan.path && !mount.after_prompt)) continue
-    if (!recipe.slots?.some(mount => mountId(mount) === orphan.path)) slotRows.push(...takeOrphanRows(orphan.path, orphan.depth))
+  function visitBlock(blockId, node, ctx = {}, blockAncestors = new Set()) {
+    const block = data.blocks?.[blockId]?.value
+    if (!block || blockAncestors.has(blockId) || blockAncestors.size >= MAX_SLOT_DEPTH) {
+      issues.push(issue(!block ? `Missing part '${blockId}'` : `Stopped expanding part '${blockId}' at a cycle or depth limit`, "/slots"))
+      return
+    }
+    if (!blockMatchesModel(block, activeModel)) {
+      issues.push(issue(`${block.name} does not work with ${modelLabel(model) ?? modelId}.`, "/model"))
+      return
+    }
+    const nextAncestors = new Set(blockAncestors).add(blockId)
+    const scopePrefix = ctx.scopePrefix ? `${ctx.scopePrefix}${block.id}/` : `@${block.id}/`
+    const pendingJoin = {
+      positive: node.join_before !== undefined ? node.join_before : ctx.pendingJoin?.positive,
+      negative: node.neg_join_before !== undefined ? node.neg_join_before : ctx.pendingJoin?.negative,
+    }
+    const allowRepeat = Boolean(node.allow_repeat || ctx.allowRepeat)
+    const bodySource = { path: `block:${block.id}`, depth: ctx.baseIndent ?? 0, label: `Part · ${block.name}`, route: `block:${block.id}` }
+    const blockDefaultsHost = { defaults: block.defaults ?? {} }
+    for (const inner of blockSequence(block)) {
+      if (inner.kind === "block_body") {
+        payload({ positive: block.positive, negative: block.negative, adapters: block.adapters ?? block.loras ?? [] }, bodySource, {
+          originKey: `block:${block.id}`, allowRepeat, pendingJoin,
+        })
+      } else if (inner.kind === "block") {
+        visitBlock(inner.block_id, inner, { ...ctx, scopePrefix, pendingJoin, allowRepeat }, nextAncestors)
+      } else if (inner.kind === "inline") {
+        const inlinePending = {
+          positive: inner.join_before !== undefined ? inner.join_before : pendingJoin.positive,
+          negative: inner.neg_join_before !== undefined ? inner.neg_join_before : pendingJoin.negative,
+        }
+        payload(inner, { ...bodySource, label: inner.label ?? `Part · ${block.name}` }, {
+          originKey: null, allowRepeat: true, pendingJoin: inlinePending,
+        })
+        if (inlinePending.positive === undefined && inner.join_before === undefined) pendingJoin.positive = undefined
+        if (inlinePending.negative === undefined && inner.neg_join_before === undefined) pendingJoin.negative = undefined
+      } else if (inner.kind === "slot") {
+        const local = mountId(inner)
+        const scopedPath = `${scopePrefix}${local}`
+        visit(inner, scopedPath, [block.name], 0, ctx.baseIndent ?? 0, new Set(), {
+          section: ctx.section ?? "recipe", ownerKey: ctx.ownerKey ?? (recipe.id ?? "-untitled"),
+          blockDefaultsHost, localPath: local, pendingJoin, allowRepeat,
+        })
+      }
+    }
+    if (ctx.pendingJoin) {
+      if (pendingJoin.positive === undefined && node.join_before === undefined) ctx.pendingJoin.positive = undefined
+      if (pendingJoin.negative === undefined && node.neg_join_before === undefined) ctx.pendingJoin.negative = undefined
+    }
   }
-  slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
-  payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run" })
-  for (const mount of (recipe.slots ?? []).filter(mount => mount.after_prompt)) visit(mount, mountId(mount), [], 0, 0, new Set())
-  slotRows.push(...takeOrphanRows(null, 0))
-  payload({ positive: recipe.suffix_positive }, { path: "suffix", depth: 0, label: "Recipe suffix" })
+
+  const seq = recipeSequence(recipe)
+  const autoMounts = autoAttachMounts(data, recipe, activeModel)
+  const explicitMountIds = new Set([...seq.filter(n => n.kind === "slot").map(mountId), ...autoMounts.map(mountId)])
+  let promptEmitted = false
+  for (const node of seq) {
+    if (node.kind === "inline") {
+      const label = node.label ?? "Recipe"
+      const route = recipe.id ? `recipe:${recipe.id}` : ""
+      payload(node, { path: node.id ?? "inline", depth: 0, label, route }, {
+        originKey: null, allowRepeat: true, joinBefore: node.join_before, negJoinBefore: node.neg_join_before,
+      })
+    } else if (node.kind === "block") {
+      visitBlock(node.block_id, node, { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 })
+    } else if (node.kind === "slot") {
+      visit(node, mountId(node), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" })
+    } else if (node.kind === "overlays") {
+      for (const autoMount of autoMounts) {
+        visit(autoMount, mountId(autoMount), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" })
+      }
+      const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
+      const overlaysPending = { positive: node.join_before, negative: node.neg_join_before }
+      for (const [idx, blockId] of overlays.entries()) {
+        const partKey = `part:${idx}`
+        const block = data.blocks?.[blockId]?.value
+        if (!block) {
+          partRows.push({
+            key: partKey, value: blockId, label: blockId, depth: 0, can_remove: true,
+            note: { tone: "warning", text: `Part '${blockId}' is missing.`, action: { op: "remove_part", path: partKey, label: "Remove" } },
+          })
+          continue
+        }
+        if (embeddedBlocks.has(block.id)) {
+          partRows.push({
+            key: partKey, value: block.id, label: block.name, depth: 0, can_remove: true,
+            note: { tone: "info", text: `${block.name} is already in ${recipe.name}.`, action: { op: "remove_part", path: partKey, label: "Remove" } },
+          })
+          continue
+        }
+        if (!blockMatchesModel(block, activeModel)) {
+          const textMsg = `${block.name} does not work with ${modelLabel(model) ?? modelId}.`
+          partRows.push({
+            key: partKey, value: block.id, label: block.name, depth: 0, can_remove: true,
+            note: { tone: "warning", text: textMsg, action: { op: "remove_part", path: partKey, label: "Remove" } },
+          })
+          continue
+        }
+        partRows.push({ key: partKey, value: block.id, label: block.name, depth: 0, can_remove: true, note: null })
+        visitBlock(block.id, {}, { section: "part", ownerKey: partKey, baseIndent: 1, pendingJoin: overlaysPending })
+      }
+      partRows.push({ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false })
+    } else if (node.kind === "run_prompt") {
+      for (const orphan of draft.orphaned_picks ?? []) {
+        if (orphan.path.includes("/") || explicitMountIds.has(orphan.path)) continue
+        const topOrphans = takeOrphanRows(orphan.path, orphan.depth)
+        slotRows.push(...topOrphans)
+        for (const orph of topOrphans) {
+          rows.push({
+            key: orph.key, section: "recipe", owner_key: recipe.id ?? "-untitled", row_kind: "orphan_field",
+            label: orph.label, slot_id: orphan.slot_id, value: orph.detail ?? "", options: [], depth: orph.depth,
+            modified: true, note: { tone: "warning", text: orph.note, action: null }, edit: null,
+          })
+        }
+      }
+      promptEmitted = true
+      slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
+      payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run", route: "" }, {
+        originKey: null, allowRepeat: true, joinBefore: node.join_before, negJoinBefore: node.neg_join_before,
+      })
+    }
+  }
+  if (!promptEmitted) {
+    slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
+    payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run", route: "" }, {
+      originKey: null, allowRepeat: true,
+    })
+  }
+  const tailOrphans = takeOrphanRows(null, 0)
+  slotRows.push(...tailOrphans)
+  for (const orph of tailOrphans) {
+    rows.push({
+      key: orph.key, section: "recipe", owner_key: recipe.id ?? "-untitled", row_kind: "orphan_field",
+      label: orph.label, slot_id: null, value: orph.detail ?? "", options: [], depth: orph.depth,
+      modified: true, note: { tone: "warning", text: orph.note, action: null }, edit: null,
+    })
+  }
   for (const [file, override] of Object.entries(adapterOverrides)) {
-    const source = { path: `adapter:${file}`, depth: 0, label: "This run" }
+    const source = { path: `adapter:${file}`, depth: 0, label: "This run", route: `adapter:${file}` }
     if (!adapterMap.has(file)) binding({ file, ...override }, source)
     else if (Array.isArray(override.use_sets)) binding({ file, use_sets: override.use_sets }, source, false)
     const row = adapterMap.get(file)
@@ -222,19 +413,28 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       }))
     }
   }
-  for (const key of positive) {
-    if (negative.has(key)) issues.push(issue(`'${key}' appears in both positive and negative words`, "/negative_prompt"))
+  function joinChannel(channel) {
+    let acc = ""
+    let hasAny = false
+    for (const row of build) {
+      if (row.channel !== channel || row.deduped) continue
+      const seg = row.full_text ?? row.text
+      if (!seg || !seg.trim()) continue
+      if (!hasAny) { acc = seg; hasAny = true }
+      else if (row.join_before == null) acc = acc.replace(/[ \t]*,[ \t]*$/, "") + ", " + seg
+      else acc = acc + row.join_before + seg
+    }
+    return acc
   }
-  const words = channel => build.filter(row => row.channel === channel && !row.deduped).map(row => row.text).join(", ")
   const request = {
-    operation: "generate", model: modelId, prompt: words("positive"), negative_prompt: words("negative") || undefined,
+    operation: "generate", model: modelId, prompt: joinChannel("positive"), negative_prompt: joinChannel("negative") || undefined,
     size: imageSize(params, model), steps: params.steps ?? undefined, cfg: params.cfg ?? undefined,
     sampler: params.sampler ?? undefined, seed: params.seed == null ? undefined : seed(params.seed),
     loras: [...adapterMap.values()].filter(row => row.enabled && row.scale !== 0).map(row => ({ path: row.file, scale: row.scale })),
   }
   if (params.upscale) request.post_processors = [{ type: "upscale", weights: params.upscale }]
   if (!request.prompt && !options.allowEmpty) issues.push(issue(EMPTY_PROMPT_MESSAGE, "/prompt", "error"))
-  return { request, model, params, active, slot_rows: slotRows, adapters: [...adapterMap.values()], build, picks, issues }
+  return { request, model, params, active, slot_rows: slotRows, rows, part_rows: partRows, adapters: [...adapterMap.values()], build, picks, issues }
 }
 
 
@@ -261,7 +461,7 @@ function draftWithPicks(data, catalog, recipe, draft, input) {
     if (applied.has(slot.key)) fail(`Slot '${slot.path}' was selected more than once`)
     applied.add(slot.key)
     const [, value] = remaining.splice(index, 1)[0]
-    picks[slot.key] = selection(slot.slot, slot.mount, value, slot.path).map(item => item.id)
+    picks[slot.key] = selectSlotEntries(slot.slot, slot.mount, value, slot.path, data).map(entry => entry.candidate_id)
   }
   if (applied.size) {
     const resolved = resolveGeneration(data, catalog, recipe, { ...draft, picks }, { allowEmpty: true })
@@ -295,10 +495,14 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
   const adapters = request.loras?.map(adapter => ({
     ...adapter, name: resolved.adapters.find(row => row.file === adapter.path)?.label ?? adapter.path,
   }))
+  const overlays = (draft.overlays ?? []).map(id => {
+    const doc = data.blocks?.[id]
+    return { id, name: doc?.value.name ?? id, rev: doc?.rev ?? null }
+  })
   return {
     request, label, provenance: {
       recipe_id: recipe.id, recipe_name: recipe.name, recipe_rev: data.recipes[recipe.id]?.rev ?? null,
-      picks: resolved.picks, run_positive: draft.run_positive, run_negative: draft.run_negative,
+      overlays, picks: resolved.picks, run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
       adapters, frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
       cell_label: label ?? choiceLabel(resolved.picks),
@@ -318,15 +522,15 @@ function varyTarget(resolved, target) {
   if (slot.pinned) fail(`Slot '${slot.path}' is pinned in this recipe`)
   return { key: slot.key, slot, label: slot.label }
 }
-function variedDraft(draft, target, value, sharedSeed) {
+function variedDraft(data, draft, target, value, sharedSeed) {
   const params = { ...draft.param_overrides, seed: sharedSeed }
   let label = String(value)
   if (target.slot) {
     const { slot, mount, path, key } = target.slot
-    const items = selection(slot, mount, value, path)
-    label = items.map(item => item.label).join(", ") || (mount.none_label ?? slot.none_label ?? "None")
+    const entries = selectSlotEntries(slot, mount, value, path, data)
+    label = entries.map(e => e.item.label).join(", ") || (mount.none_label ?? slot.none_label ?? "None")
     return {
-      draft: { ...draft, picks: { ...draft.picks, [key]: items.map(item => item.id) }, param_overrides: params }, label,
+      draft: { ...draft, picks: { ...draft.picks, [key]: entries.map(e => e.candidate_id) }, param_overrides: params }, label,
     }
   }
   if (target.file) {
@@ -360,7 +564,7 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
     const target = varyTarget(resolved, vary.target)
     const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? (preview ? undefined : randomSeed(random))
     cells = vary.values.map(value => {
-      const variant = variedDraft(draft, target, value, shared)
+      const variant = variedDraft(data, draft, target, value, shared)
       const cell = resolveGeneration(data, catalog, recipe, variant.draft)
       return { resolved: cell, item: makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare") }
     })
@@ -379,102 +583,4 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
     })
   }
   return { resolved, cells, summary, issues }
-}
-function frozenRequest(image) {
-  const result = image.result ?? {}
-  const effective = result.effective ?? {}
-  const saved = image.provenance?.frozen_request ?? {}
-  const prompt = effective.prompt ?? saved.prompt
-  if (!prompt && saved.operation !== "upscale") fail(`The original request for ${image.label} is unavailable`)
-  if (saved.operation === "upscale") return { ...saved }
-  const width = effective.width ?? result.width
-  const height = effective.height ?? result.height
-  return {
-    ...saved, operation: "generate", model: effective.model ?? saved.model, prompt,
-    negative_prompt: effective.negative_prompt ?? saved.negative_prompt,
-    size: width && height ? { mode: "exact", width, height } : saved.size,
-    steps: effective.steps ?? saved.steps, cfg: effective.cfg ?? saved.cfg, sampler: effective.sampler ?? saved.sampler,
-    seed: result.seed ?? effective.seed ?? saved.seed,
-    loras: result.loras?.map(lora => ({ path: lora.name ?? lora.path, scale: lora.scale })) ?? saved.loras,
-  }
-}
-function replayBlockers(image, catalog) {
-  const result = image.result ?? {}
-  const frozen = result.effective ?? {}
-  const modelId = frozen.model ?? image.provenance?.frozen_request?.model
-  const model = catalog.models.find(model => model.id === modelId)
-  const issues = []
-  if (modelId && !model) {
-    issues.push(issue(`Model '${modelId}' is unavailable`, "/model", "error"))
-  }
-  const digest = model?.image_capabilities?.weights_digest
-  if (model && result.weights_digest && digest !== result.weights_digest) {
-    issues.push(issue(`Weights for '${modelId}' have changed since ${image.label}`, "/model", "error"))
-  }
-  const incomplete = catalog.loras_complete === false
-  for (const lora of result.loras ?? []) {
-    const name = fileName(lora.name ?? lora.path)
-    const found = findCatalogLora(catalog, name, modelId)
-    if (found) {
-      if (lora.sha256 && found.sha256 && found.sha256 !== lora.sha256) {
-        issues.push(issue(`Adapter '${name}' has changed since ${image.label}`, "/loras", "error"))
-      }
-    } else if (!incomplete) {
-      issues.push(issue(`Adapter '${name}' has changed since ${image.label}`, "/loras", "error"))
-    }
-  }
-  return issues
-}
-
-function settingsFromImage(data, image) {
-  const snapshot = image.provenance ?? {}
-  const request = frozenRequest(image)
-  if (request.operation !== "generate") fail("Use settings from a generated image")
-  const recipe = data.recipes[snapshot.recipe_id]?.value ?? EMPTY_RECIPE
-  const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
-  const picks = dict()
-  const changes = dict()
-  const orphans = []
-  const params = {
-    ...snapshot.param_overrides, model: request.model, seed: request.seed, seed_policy: "fixed",
-    size_mode: "pixels", width: request.size?.width, height: request.size?.height,
-    steps: request.steps, cfg: request.cfg, sampler: request.sampler,
-  }
-  const restored = {
-    ...draftFor({ workbench: {} }, recipe.id), locked_from_image: image.label, source_blob: image.blob_hash,
-    picks, changed_picks: changes, orphaned_picks: orphans, param_overrides: params,
-    run_positive: snapshot.run_positive ?? request.prompt, run_negative: snapshot.run_negative ?? request.negative_prompt ?? "",
-    adapter_overrides: snapshot.adapter_overrides ?? {},
-  }
-  if (!snapshot.picks) return restored
-  for (const entry of snapshot.picks) {
-    const match = known.get(entry.path)
-    const slot = match?.doc.value
-    const selected = []
-    for (const oldItem of entry.items) {
-      const ancestor = orphans.find(orphan => entry.path.startsWith(`${orphan.path}=${orphan.item.id}/`))
-      if (ancestor) {
-        let row = ancestor.entries.find(row => row.path === entry.path)
-        if (!row) ancestor.entries.push(row = { ...entry, items: [] })
-        row.items.push(oldItem)
-        continue
-      }
-      const item = slot?.items.find(item => item.id === oldItem.id)
-      if (item) {
-        selected.push(item.id)
-        if (!same(payloadOf(item), payloadOf(oldItem.payload))) {
-          const row = changes[entry.path] ??= []
-          row.push({ id: item.id, payload: oldItem.payload })
-        }
-      } else {
-        orphans.push({
-          key: `orphan:${entry.path}=${oldItem.id}`, path: entry.path, depth: entry.depth,
-          slot_id: slot?.id ?? entry.slot_id, label: `${entry.slot_label} · ${oldItem.label}`, item: oldItem,
-          entries: [{ ...entry, items: [oldItem] }],
-        })
-      }
-    }
-    if (match && !match.mount.pinned) picks[entry.path] = selected
-  }
-  return restored
 }

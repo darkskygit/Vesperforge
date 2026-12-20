@@ -199,7 +199,7 @@ function* editGallery(args, caller = "ui") {
 
 function* workbenchProjection(data, catalog) {
   const recipe = activeRecipe(data)
-  const draft = draftFor(data, recipe.id)
+  const draft = stageFor(data)
   let resolved
   let report
   let length = 0
@@ -243,6 +243,10 @@ function* workbenchProjection(data, catalog) {
     effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
   ].filter(Boolean)
   const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
+  const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
+  const recipePicksModified = Object.keys(draft.picks ?? {}).some(key => !isOverlayPath(draft, key, embeddedBlocks))
+  const modified = recipePicksModified || Object.keys(draft.param_overrides ?? {}).length > 0 || adaptersModified
+  const sampling = samplingProjection(resolved, controls, draft, effective)
   const adapterRows = resolved.adapters.flatMap(row => {
     const { file, label, enabled, scale, modified, sources, prompt_sets, active_sets } = row
     const rows = [adapterRow(file, "controls", { label, enabled, scale, modified })]
@@ -254,11 +258,21 @@ function* workbenchProjection(data, catalog) {
     }))
     return rows
   })
+  const buildRows = resolved.build.map((row, index) => ({
+    key: `word-${index}`, channel: row.channel, label: row.label, text: row.text,
+    badge: row.badge ?? (row.once ? "once" : row.pinned ? "pinned" : null),
+    once: Boolean(row.once), deduped: Boolean(row.deduped), depth: row.depth ?? 0, route: row.route ?? "",
+    ...(row.caption ? { caption: true } : {}), ...(row.pinned ? { pinned: true } : {}),
+  }))
+  const sourceCount = resolved.build.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
-    modified: Object.keys(draft.picks ?? {}).length > 0 || Object.keys(draft.param_overrides ?? {}).length > 0
-      || adaptersModified,
+    modified, can_save_defaults: Boolean(recipe.id != null && modified),
     adapters_modified: adaptersModified,
+    run_positive: draft.run_positive, run_negative: draft.run_negative,
+    sampling_summary: sampling.sampling_summary, sampling_modified: sampling.sampling_modified,
+    part_rows: resolved.part_rows ?? [{ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false }],
+    rows: resolved.rows ?? [],
     draft: {
       mode: draft.mode, locked_from_image: draft.locked_from_image,
       run_positive: draft.run_positive, run_negative: draft.run_negative,
@@ -266,64 +280,17 @@ function* workbenchProjection(data, catalog) {
     },
     controls, adapter_rows: adapterRows,
     catalog_incomplete: catalog.loras_complete === false,
-    slot_rows: resolved.slot_rows, build: resolved.build.map((row, index) => ({
-      ...row, key: `word-${index}`, badge: row.badge ?? (row.deduped ? "duplicate" : row.pinned ? "pinned" : null),
-    })),
+    slot_rows: resolved.slot_rows, build: buildRows,
     positive: resolved.request.prompt, negative: resolved.request.negative_prompt,
     vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
     vary_text: draft.vary?.values?.join(selectedTarget === "prompt" ? " | " : ", ") ?? "",
     compare_count: draft.vary?.values?.length ? `${draft.vary.values.length} images` : "",
     compare_seed: selectedTarget !== "seed" ? resolved.request.seed ?? draft.compare_seed : null,
-    build_summary: [effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
-      `${resolved.build.length} parts`].filter(Boolean).join("    "),
+    build_summary: `${sourceCount} ${sourceCount === 1 ? "source" : "sources"} · ${(resolved.request.prompt ?? "").length} chars`,
     adapters_summary: resolved.adapters.filter(row => row.enabled).map(row => `${row.label}  ${row.scale}`).join(", "),
     fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
     summary, detail, issues, show_notes: showNotes, ready: report.valid && !catalog.error, length,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
-  }
-}
-function pickersProjection(data, catalog) {
-  const recipeDocs = documents(data, "recipes")
-  const files = adapterFiles(data, catalog)
-  const galleryAdapters = new Map()
-  for (const row of files) {
-    if (row.references <= 0 && (!galleryFilters.adapter || row.file !== galleryFilters.adapter)) continue
-    if (galleryAdapters.has(row.file)) continue
-    if (galleryAdapters.size >= 200) break
-    const entry = { value: row.file, label: row.profile_label ?? row.label }
-    if (row.uses) entry.badge = row.uses
-    galleryAdapters.set(row.file, entry)
-  }
-  if (galleryFilters.adapter && !galleryAdapters.has(galleryFilters.adapter)) {
-    galleryAdapters.set(galleryFilters.adapter, { value: galleryFilters.adapter, label: galleryFilters.adapter })
-  }
-  return {
-    recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => {
-      const entry = { value: row.id, label: row.label }
-      if (row.doc.value.model) entry.badge = row.doc.value.model
-      return entry
-    })],
-    gallery_recipes: [{ value: "", label: "All recipes" }, ...recipeDocs.map(row => ({ value: row.id, label: row.label }))],
-    gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
-    gallery_adapters: [{ value: "", label: "All adapters" }, ...galleryAdapters.values()],
-  }
-}
-function libraryProjection(data, catalog) {
-  const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
-  const files = adapterFiles(data, catalog)
-  return {
-    recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
-      key: id, label, count: countLabel(value.slots.length, "slot"),
-    })),
-    slots: documents(data, "slots").filter(row => row.doc.value.shared).map(({ id, label, doc: { value } }) => ({
-      key: id, label, count: countLabel(value.items.length, "item"),
-    })),
-    adapters: files.filter(row => row.references > 0 || row.registered).slice(0, 40)
-      .map(({ key, file, route, label, uses, missing, relink }) => ({
-        key, file, route, label, uses, missing, relink,
-      })),
-    adapter_total: files.length,
-    catalog_incomplete: catalog.loras_complete === false,
   }
 }
 let adapterSearchState = { create: "", detail: "", files: "" }
@@ -334,7 +301,7 @@ function* publishAdapterSearch(data, catalog, opts = {}) {
   }
   const files = adapterFiles(data, catalog)
   const recipe = activeRecipe(data)
-  const draft = draftFor(data, recipe.id)
+  const draft = stageFor(data)
   const createModel = draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model
     ?? models(catalog).find(m => m.default)?.id ?? (models(catalog).length === 1 ? models(catalog)[0].id : null)
   const detailModel = shownDetail?.target === "recipe" ? (data.recipes[shownDetail.path]?.value?.model ?? null) : null
@@ -384,7 +351,7 @@ function* refreshViews() {
 // Two-column Library opens on the recipe loaded in Create, else the first recipe, else Recent changes.
 // The flag lets a single column ignore it, so a phone does not open a page by itself.
 function* selectDefault(data, changes, catalog) {
-  const active = data.workbench.active?.value?.recipe_id
+  const active = stageFor(data).active_recipe_id
   const recipe = active != null && data.recipes[active] ? active : documents(data, "recipes")[0]?.id
   if (recipe != null) return yield* detail(data, { target: "recipe", path: recipe, auto: true }, catalog)
   shownDetail = null
@@ -400,7 +367,7 @@ function imageRows(data, image) {
     const slot = data.slots[entry.slot_id]?.value
     const warnings = []
     for (const chosen of entry.items) {
-      const current = slot?.items.find(item => item.id === chosen.id)
+      const current = findLiveSlotEntry(data, slot, chosen)?.item
       if (!current) warnings.push(`${chosen.label} deleted since ${image.label}`)
       else if (!same(payloadOf(current), payloadOf(chosen.payload))) warnings.push(`${chosen.label} changed since ${image.label}`)
     }
@@ -519,8 +486,8 @@ function* detail(data, args, catalog) {
     const row = assetPath(data, path, target, activeRecipe(data))
     const asset = row.item ?? row.doc.value
     const payload = target === "recipe" ? asset.prefix : asset
-    const attached = payload?.loras ?? []
-    const attachable = target === "recipe" || target === "item"
+    const attached = payload?.adapters ?? payload?.loras ?? []
+    const attachable = target === "recipe" || target === "item" || target === "block"
     if (attached.length || attachable) catalog ??= yield* imageCatalog(true)
     const adapterRows = attached.flatMap(({ file, scale, use_sets }) => {
       const { entry } = profileFor(data, catalog, file)
@@ -554,7 +521,13 @@ function* detail(data, args, catalog) {
     }))
     value = {
       target, path, route: `${target}:${row.key}`, label: row.label, asset, mounts, items, adapter_rows: adapterRows,
-      key: row.key, used_in: target === "slot" ? mountedIn(data, row.id).join(", ") : "",
+      key: row.key, can_open_in_create: target === "recipe" || target === "block",
+      fields: detailFieldsProjection(target, asset),
+      order: target === "recipe" ? orderProjection(data, recipeSequence(asset), asset)
+        : (target === "block" && Array.isArray(asset.sequence) ? orderProjection(data, asset.sequence, asset) : []),
+      everywhere: target === "recipe" ? everywhereProjection(data, asset, catalog) : [],
+      used_in: target === "slot" ? mountedIn(data, row.id).join(", ")
+        : target === "block" ? blockMountedIn(data, row.id).join(", ") : "",
       shared_options: documents(data, "slots").filter(row => row.doc.value.shared)
         .map(row => ({ value: row.id, label: row.label })),
       title: target === "item" ? row.path : row.label,

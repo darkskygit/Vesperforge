@@ -104,7 +104,7 @@ function adapterFiles(data, catalog) {
   if (adapterFilesMemo?.data === data && adapterFilesMemo.catalog === catalog) return adapterFilesMemo.files
   const incomplete = catalog.loras_complete === false
   const counts = new Map()
-  for (const collection of ["slots", "recipes", "workbench"]) for (const doc of Object.values(data[collection])) {
+  for (const collection of ["slots", "recipes", "blocks", "workbench"]) for (const doc of Object.values(data[collection])) {
     eachBinding(doc.value, collection, file => counts.set(file, (counts.get(file) ?? 0) + 1))
   }
   const profiles = new Map(Object.values(data.adapters).map(doc => [doc.value.file, doc.value]))

@@ -198,7 +198,7 @@ function* modifyItems(data, catalog, args, preview) {
   }
   return { cells, issues, summary }
 }
-function* generateOrPlan(data, catalog, args, planOnly) {
+function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   const modes = ["replay_of", "vary_of", "modify_of"].filter(key => Boolean(args[key]))
   if (modes.length > 1) fail("Choose only one of replay_of, vary_of or modify_of")
   let generation
@@ -210,7 +210,7 @@ function* generateOrPlan(data, catalog, args, planOnly) {
     const active = args.from_workbench ? activeRecipe(data) : null
     const recipe = args.recipe != null ? recipeByName(data, args.recipe) : (active ?? EMPTY_RECIPE)
     const useSavedDraft = Boolean(args.from_workbench) && (!active || recipe.id === active.id)
-    let draft = useSavedDraft ? draftFor(data, recipe.id) : draftFor({ workbench: {} }, recipe.id)
+    let draft = useSavedDraft ? stageFor(data) : emptyStage(recipe.id)
     draft = {
       ...draft, mode: args.vary ? "compare" : draft.mode, vary: args.vary ?? draft.vary,
       run_positive: args.prompt ?? draft.run_positive, run_negative: args.negative_prompt ?? draft.run_negative,
@@ -242,6 +242,14 @@ function* generateOrPlan(data, catalog, args, planOnly) {
     return { content: lines.join("\n") }
   }
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
+  if (caller === "ui" && args.from_workbench && !args.replay_of && !args.vary_of && !args.modify_of) {
+    const currentStage = stageFor(data)
+    if (Object.keys(currentStage.switch_notes ?? {}).length) {
+      const mutation = new Mutation(data)
+      writeStage(mutation, { ...currentStage, switch_notes: {} })
+      yield* commit(mutation, { lines: ["Cleared switch notes"] }, "ui", false)
+    }
+  }
   return backendTask(generation.cells.map(cell => cell.item), generation.summary)
 }
 function backendTask(items, summary) {
@@ -352,18 +360,19 @@ function* saveTool(data, args, caller, options = {}) {
   let change
   switch (args.target) {
     case "recipe": change = saveRecipe(mutation, args, options); break
+    case "block": change = saveBlock(mutation, args, options); break
     case "item": change = saveItem(mutation, args, options); break
     case "slot": {
       const input = args.slot ?? {}
-      const row = findOrCreate(data, args.path, "slots", input.label)
+      const row = findOrCreate(data, args.path ?? input.id, "slots", input.label)
       writeSlot(mutation, row.id, input, row.doc?.value)
       change = { path: row.path, lines: [`${row.doc ? "~" : "+"} ${row.path}`] }
       break
     }
     case "adapter": change = saveAdapter(mutation, yield* imageCatalog(true), args); break
-    default: fail("Choose a recipe, slot, item, adapter, image or change")
+    default: fail("Choose a recipe, part, slot, item, adapter, image or change")
   }
-  if (args.target === "item" || args.target === "recipe") pruneRemovedMountPaths(mutation, change.lines)
+  if (args.target === "item" || args.target === "recipe" || args.target === "block") pruneRemovedMountPaths(mutation, change.lines)
   checkGraph(data)
   change.lines = diffLines(mutation, change)
   return yield* commit(mutation, change, caller)
@@ -482,6 +491,7 @@ function* readTool(data, args, sessionUid = null) {
     const choices = [
       ...targetPaths(data, recipe, "slot"), ...targetPaths(data, recipe, "item"),
       ...documents(data, "recipes").map(row => ({ ...row, type: "recipe" })),
+      ...documents(data, "blocks").map(row => ({ ...row, type: "block" })),
       ...documents(data, "adapters").map(row => ({ ...row, type: "adapter" })),
     ]
     const row = args.target ? { type: args.target } : choose(target, choices, "asset")
@@ -500,9 +510,19 @@ function* readTool(data, args, sessionUid = null) {
   const depth = args.depth == null ? MAX_SLOT_DEPTH : integer(args.depth, 1, MAX_SLOT_DEPTH, "Depth")
   let lines = []
   if (section === "overview") lines = [
-    `${Object.keys(data.recipes).length} recipes`, `${Object.keys(data.slots).length} slots`,
+    `${Object.keys(data.recipes).length} recipes`, `${Object.keys(data.blocks ?? {}).length} parts`,
+    `${Object.keys(data.slots).length} slots`,
     `${catalog.loras.length} adapter files`, `${models(catalog).length} image models`,
   ]
+  if (section === "blocks") {
+    const blocks = args.path ? [assetPath(data, args.path, "block").doc.value]
+      : documents(data, "blocks").map(row => row.doc.value)
+    for (const block of blocks) {
+      lines.push(`${block.name} (${block.id})${block.overlayable ? " · shown in Create" : ""}`)
+      if (block.positive) lines.push(`  ${block.positive.split("\n")[0]}`)
+      for (const mount of block.slots ?? []) lines.push(`  slot: ${mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id}`)
+    }
+  }
   if (section === "recipes") {
     const recipes = args.path ? [recipeByName(data, args.path)] : documents(data, "recipes").map(row => row.doc.value)
     for (const recipe of recipes) {
@@ -548,7 +568,7 @@ function* readTool(data, args, sessionUid = null) {
   }
   if (section === "workbench") {
     const recipe = activeRecipe(data)
-    const draft = draftFor(data, recipe.id)
+    const draft = stageFor(data)
     const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
     lines = [choiceTree(recipe, resolved.picks), resolved.request.prompt]
   }

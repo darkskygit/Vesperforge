@@ -3161,7 +3161,7 @@ async function main() {
     await until("Keep updates the image receipt", async () => (await api(imageReceipts))[0].attachments[0].pinned);
     await clickStudioRow("Use settings");
     await until("Use settings adopts the first image", async () =>
-      (await api(`${studio}/view-state`)).user_docs.workbench["draft-portrait"].value.locked_from_image === "#1");
+      (await api(`${studio}/view-state`)).user_docs.workbench.stage?.value?.locked_from_image === "#1");
     state.referenceVariant = true;
     const requestsBeforeVary = state.requests.length;
     await click("view:button", "footer/secondary/0");

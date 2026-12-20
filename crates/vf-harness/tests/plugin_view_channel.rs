@@ -1285,6 +1285,8 @@ const STUDIO_MODULES: &[(&str, &str)] = &[
     ("src/05_mutations.js", include_str!("../../../plugins/image-studio/src/05_mutations.js")),
     ("src/06_tools.js", include_str!("../../../plugins/image-studio/src/06_tools.js")),
     ("src/07_service.js", include_str!("../../../plugins/image-studio/src/07_service.js")),
+    ("src/08_stage.js", include_str!("../../../plugins/image-studio/src/08_stage.js")),
+    ("src/09_blocks.js", include_str!("../../../plugins/image-studio/src/09_blocks.js")),
 ];
 
 fn write_studio_plugin(dir: &Path, prefix_first: &str) {

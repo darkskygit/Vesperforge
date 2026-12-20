@@ -91,7 +91,7 @@ function* editWorkbench(data, args, caller) {
       if (colon > 0) {
         const target = args.value.route.slice(0, colon)
         const path = args.value.route.slice(colon + 1)
-        if (["recipe", "slot", "item", "adapter"].includes(target)) return yield* detail(data, { target, path })
+        if (["recipe", "block", "slot", "item", "adapter"].includes(target)) return yield* detail(data, { target, path })
       }
       fail(`Unknown asset route '${args.value.route}'`)
     }
@@ -132,18 +132,28 @@ function* editWorkbench(data, args, caller) {
       checkGraph(data)
       return yield* commit(mutation, { path: name, lines: [`+ ${name}`] }, caller)
     }
-    mutation.set("workbench", "active", { schema: 1, recipe_id: draft.recipe_id })
-    mutation.set("workbench", draftKey(draft.recipe_id), draft)
+    const restoredStage = { ...emptyStage(draft.active_recipe_id), ...draft }
+    writeStage(mutation, restoredStage)
     return yield* commit(mutation, { lines: [`Loaded ${image.label}`] }, caller, false)
   }
   if (args.op === "switch") {
-    const recipe = recipeByName(data, args.value)
-    mutation.set("workbench", "active", { schema: 1, recipe_id: recipe.id })
-    return yield* commit(mutation, { lines: [recipe.name] }, caller, false)
+    const prevRecipe = activeRecipe(data)
+    const prevStage = stageFor(data)
+    const nextRecipe = recipeByName(data, args.value)
+    const catalog = yield* imageCatalog(true)
+    const nextStage = switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe)
+    writeStage(mutation, nextStage)
+    return yield* commit(mutation, { lines: [nextRecipe.name] }, caller, false)
   }
   const recipe = activeRecipe(data)
-  let draft = clone(draftFor(data, recipe.id))
+  let draft = clone(stageFor(data))
   switch (args.op) {
+    case "add_part":
+    case "set_part":
+    case "remove_part":
+    case "move_part":
+      applyStagePartOp(data, draft, args)
+      break
     case "mode":
       if (!["single", "compare"].includes(args.value)) fail("Choose Single or Compare")
       draft.mode = args.value
@@ -162,13 +172,15 @@ function* editWorkbench(data, args, caller) {
       if (draft.mode === "compare" && draft.vary?.target === row.key) fail("Use Compare to change this slot")
       const value = Array.isArray(args.value) && args.value.includes(NONE) ? [] : args.value
       draft = draftWithPicks(data, catalog, recipe, draft, { [row.key]: value })
-      if (same(draft.picks[row.key], defaultsFor(recipe, row.slot, row.mount, row.key))) delete draft.picks[row.key]
+      if (same(draft.picks[row.key], row.defaultIds)) delete draft.picks[row.key]
       delete draft.frozen_word_overrides?.[row.key]
+      delete draft.switch_notes?.[row.key]
       break
     }
     case "reset_pick":
       delete draft.picks[args.path]
       delete draft.frozen_word_overrides?.[args.path]
+      delete draft.switch_notes?.[args.path]
       break
     case "set_size":
       if (args.value === "Custom") {
@@ -296,7 +308,7 @@ function* editWorkbench(data, args, caller) {
     }
     default: fail(`Unknown workbench action '${args.op}'`)
   }
-  mutation.set("workbench", draftKey(recipe.id), draft)
+  writeStage(mutation, draft)
   return yield* commit(mutation, { lines: ["Updated workbench"] }, caller, args.op === "recreate_item")
 }
 
@@ -441,7 +453,7 @@ function* toolCall(name, args, caller, sessionUid = null) {
         return result
       })
     case "studio.plan":
-    case "studio.generate": return yield* generateOrPlan(yield* assets(), yield* imageCatalog(), args, name === "studio.plan")
+    case "studio.generate": return yield* generateOrPlan(yield* assets(), yield* imageCatalog(), args, name === "studio.plan", caller)
     case "studio.workbench":
       return yield* withCasRetry(data => editWorkbench(data, args, caller))
     default: fail(`Unknown Image Studio tool '${name}'`)
@@ -471,7 +483,7 @@ function runNext() {
   drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
-    if (changedTools.has(task.name) && !result.is_error &&
+    if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.from_workbench)) && !result.is_error &&
       !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })

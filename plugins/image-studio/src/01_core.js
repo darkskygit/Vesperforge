@@ -3,7 +3,7 @@ const EMPTY_PROMPT_MESSAGE = "Enter a prompt or choose a slot with words"
 const MAX_SLOT_DEPTH = 4
 const MAX_IMAGES = 16
 const NONE = ""
-const COLLECTIONS = ["slots", "adapters", "recipes", "workbench"]
+const COLLECTIONS = ["slots", "adapters", "blocks", "recipes", "workbench"]
 const EMPTY_RECIPE = { id: null, name: "Untitled", slots: [], defaults: {}, params: {} }
 
 function fail(message) { throw new Error(message) }
@@ -35,7 +35,7 @@ function draftFor(data, id) {
   }
 }
 function activeRecipe(data) {
-  const id = data.workbench.active?.value?.recipe_id
+  const id = data.workbench?.stage ? data.workbench.stage.value?.active_recipe_id : data.workbench?.active?.value?.recipe_id
   return (id == null ? null : data.recipes[id]?.value) ?? EMPTY_RECIPE
 }
 function idOf(value) {
@@ -83,21 +83,8 @@ function recipeByName(data, name) {
 }
 function mountId(mount) { return mount.mount_id ?? mount.slot_id }
 function childPath(path, item, mount) { return `${path}=${item.id}/${mountId(mount)}` }
-function selection(slot, mount, raw, title) {
-  const name = typeof raw === "string" ? raw.trim().toLowerCase() : null
-  const none = (mount.none_label ?? slot.none_label ?? "None").toLowerCase()
-  const noItem = (name === "none" || name === none)
-    && !slot.items.some(item => item.id === raw || item.label.toLowerCase() === name)
-  const values = raw == null || raw === NONE || noItem ? [] : Array.isArray(raw) ? raw : [raw]
-  if (!values.length && !(mount.allow_none ?? slot.allow_none)) {
-    if (slot.selection === "multi") fail(`Keep at least one item selected in '${title}'`)
-    fail(`'${title}' needs a selection`)
-  }
-  if (slot.selection === "single" && values.length > 1) fail(`'${title}' takes one selection`)
-  const ids = new Set(values.map(value => choose(value, slot.items.map(item => ({
-    id: item.id, key: item.id, label: item.label, path: item.label,
-  })), "item").id))
-  return slot.items.filter(item => ids.has(item.id))
+function selection(slot, mount, raw, title, data = null) {
+  return selectSlotEntries(slot, mount, raw, title, data).map(entry => entry.item)
 }
 function defaultsFor(recipe, slot, mount, path) {
   return (!mount.pinned ? recipe.defaults?.[path] : null) ?? mount.default ?? slot.default ?? []
@@ -252,15 +239,39 @@ function itemPaths(data, recipe) {
     const path = [...names, label].join(" / ")
     const branch = new Set(ancestors).add(slot.id)
     paths.push({ type: "slot", id: slot.id, key, label, path, doc, mount })
-    for (const item of slot.items) {
+    for (const entry of effectiveSlotItems(data, slot)) {
+      const item = entry.item
       const itemPath = `${path} / ${item.label}`
-      paths.push({ type: "item", id: item.id, key: `${key}=${item.id}`, label: item.label, path: itemPath, doc, item })
+      if (!entry.is_included) {
+        paths.push({ type: "item", id: item.id, key: `${key}=${item.id}`, label: item.label, path: itemPath, doc, item })
+      }
       for (const child of item.slots ?? []) walk(child, childPath(key, item, child), [...names, label, item.label], branch)
     }
   }
-  const roots = recipe ? (recipe.slots ?? []) : Object.values(data.slots).filter(doc => doc.value.shared)
-    .map(doc => ({ slot_id: doc.value.id }))
-  for (const mount of roots) walk(mount, mountId(mount), [], new Set())
+  function walkBlock(blockId, scopePrefix, names, seenBlocks) {
+    const block = data.blocks?.[blockId]?.value
+    if (!block || seenBlocks.has(blockId) || seenBlocks.size >= MAX_SLOT_DEPTH) return
+    const nextSeen = new Set(seenBlocks).add(blockId)
+    const nextPrefix = scopePrefix ? `${scopePrefix}${block.id}/` : `@${block.id}/`
+    const nextNames = [...names, block.name]
+    for (const node of blockSequence(block)) {
+      if (node.kind === "slot") walk(node, `${nextPrefix}${mountId(node)}`, nextNames, new Set())
+      else if (node.kind === "block") walkBlock(node.block_id, nextPrefix, nextNames, nextSeen)
+    }
+  }
+  if (recipe) {
+    for (const node of recipeSequence(recipe)) {
+      if (node.kind === "slot") walk(node, mountId(node), [], new Set())
+      else if (node.kind === "block") walkBlock(node.block_id, "", [], new Set())
+    }
+    for (const autoMount of autoAttachMounts(data, recipe, null)) {
+      walk(autoMount, mountId(autoMount), [], new Set())
+    }
+  } else {
+    for (const doc of Object.values(data.slots)) {
+      if (doc.value.shared) walk({ slot_id: doc.value.id }, doc.value.id, [], new Set())
+    }
+  }
   return paths
 }
 function targetPaths(data, recipe, kind) {
@@ -277,6 +288,7 @@ function targetPaths(data, recipe, kind) {
 function assetPath(data, path, target, recipe) {
   if (target === "recipe") return choose(path, documents(data, "recipes"), "recipe")
   if (target === "adapter") return choose(path, documents(data, "adapters"), "adapter")
+  if (target === "block") return choose(path, documents(data, "blocks"), "part")
   if (target === "slot" && data.slots[path]) {
     const doc = data.slots[path]
     return { id: path, key: path, label: doc.value.label, path: doc.value.label, doc }
@@ -315,7 +327,7 @@ function checkMounts(data, mounts, recipe, owner = null, ancestors = [], parent 
     if (ancestors.includes(child.id)) fail(`Slot cycle at '${path}'`)
     if (ancestors.length >= MAX_SLOT_DEPTH) fail(`Slot '${path}' exceeds ${MAX_SLOT_DEPTH} levels`)
     if (owner && mount.after_prompt) fail("Only recipe slots can appear after the prompt")
-    const defaults = selection(child, mount, defaultsFor(recipe, child, mount, path), path)
+    const defaults = selection(child, mount, defaultsFor(recipe, child, mount, path), path, data)
     if (mount.pinned && !defaults.length) fail(`Pinned slot '${path}' needs a default`)
     for (const item of child.items) {
       checkMounts(data, item.slots ?? [], recipe, { slot_id: child.id, item_id: item.id },
@@ -330,19 +342,39 @@ function checkGraph(data) {
       item.id === slot.owner?.item_id && item.slots?.some(mount => mount.slot_id === id))) fail(`Private slot '${id}' needs an owner`)
     const keys = new Set(slot.items.map(item => idOf(item.id)))
     if (keys.size !== slot.items.length) fail(`Duplicate items in '${id}'`)
-    selection(slot, {}, slot.default, slot.label)
+    checkIncludeSlots(data, slot)
+    checkAutoAttach(slot)
+    selection(slot, {}, slot.default, slot.label, data)
     for (const item of slot.items) {
       checkMounts(data, item.slots ?? [], EMPTY_RECIPE, { slot_id: id, item_id: item.id }, [id], `${id}=${item.id}`)
     }
   }
+  for (const id of Object.keys(data.blocks ?? {})) checkBlockGraph(data, id, [])
   for (const { value: recipe } of Object.values(data.recipes)) {
-    checkMounts(data, recipe.slots, recipe)
+    if (Array.isArray(recipe.sequence)) {
+      const mounts = []
+      const seenBlocks = new Set()
+      let runPromptCount = 0
+      let overlaysCount = 0
+      for (const node of recipe.sequence) {
+        if (node.kind === "run_prompt" && ++runPromptCount > 1) fail("Recipe order can contain at most one 'This run' node")
+        if (node.kind === "overlays" && ++overlaysCount > 1) fail("Recipe order can contain at most one 'Parts from Create' node")
+        if (node.kind === "block") {
+          if (seenBlocks.has(node.block_id)) fail(`Duplicate part '${node.block_id}' in recipe order`)
+          seenBlocks.add(node.block_id)
+          checkBlockGraph(data, node.block_id, [])
+        } else if (node.kind === "slot") mounts.push(node)
+      }
+      checkMounts(data, mounts, recipe)
+    } else {
+      checkMounts(data, recipe.slots ?? [], recipe)
+    }
     const paths = new Map(itemPaths(data, recipe).filter(entry => entry.type === "slot").map(entry => [entry.key, entry]))
     for (const [path, selected] of Object.entries(recipe.defaults ?? {})) {
       const entry = paths.get(path)
       if (!entry) fail(`Unknown default path '${path}'`)
       if (entry.mount.pinned) fail(`Slot '${path}' is pinned`)
-      selection(entry.doc.value, entry.mount, selected, path)
+      selection(entry.doc.value, entry.mount, selected, path, data)
     }
   }
 }
