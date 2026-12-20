@@ -3539,7 +3539,11 @@ impl VfWebApp {
         } else {
             self.fold.wall_ms = 0;
         }
-        if self.team.is_none() { self.sync_pause_cards_before_render(); }
+        if let Some(team) = self.team.as_mut() {
+            team.sample_telemetry(self.now_ms);
+        } else {
+            self.sync_pause_cards_before_render();
+        }
         #[cfg(feature = "visual-fixture")]
         {
             if self.demo.deck_states_showcase {

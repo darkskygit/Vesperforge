@@ -113,7 +113,10 @@ impl LiveTransport {
                 if !worker_target {
                     app.handle_action_response(resp);
                 }
-                if res.status != 401 && !this.address_loading && (stale || (reload && acc)) {
+                if res.status != 401
+                    && !this.address_loading
+                    && (stale || (reload && (acc || worker_target)))
+                {
                     if let Some(tid) = team_id {
                         this.load_team_snapshot(app, tid, true);
                     } else if let Some((sid, bid)) = addr

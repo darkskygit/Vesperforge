@@ -8,10 +8,27 @@ use crate::layout_row::{HRow, PULSE_GAP, PULSE_PAD_X, PULSE_PH_GAP, SPINNER_BOX,
 use crate::tokens::{HAIRLINE, PULSE_BAR_H, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonTrailing, Keycaps, hit_styled, label_in};
 
-/// 6 Pulse Bar states (`r2-fable-unified.md` §1.2 & `2026-deck-states-light.png`) plus Team pulse.
+/// Aggregated team inference telemetry rendered in the bottom Pulse Bar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TeamPulse {
+    pub running_count: usize,
+    pub member_count: usize,
+    pub elapsed_s: u32,
+    pub prefill_progress: Option<(u64, u64)>,
+    pub prefill_tok_s: Option<f32>,
+    pub decode_tok_s: Option<f32>,
+    pub decode_sparkline: Vec<f32>,
+    pub queued_count: usize,
+}
+
+/// Pulse Bar states for Solo runs and Team waves.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PulseState {
     Idle,
+    Queued {
+        label: String,
+        elapsed_s: f32,
+    },
     LoadingWeights {
         percent: f32,
         elapsed_s: f32,
@@ -58,6 +75,7 @@ pub enum PulseState {
         member_count: usize,
         elapsed_s: u32,
     },
+    TeamLive(TeamPulse),
 }
 
 impl PulseState {
@@ -271,6 +289,15 @@ pub fn render_pulse_bar(
 
     match pulse {
         PulseState::Idle => {}
+        PulseState::Queued { label, elapsed_s } => {
+            let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+            row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.activity, phase, None);
+            let el_s = format!("{elapsed_s:.1}s");
+            row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
+            let max_w = (row.remaining_w() - PULSE_GAP).max(40.0);
+            let text = truncate_end(measurer, label, mono_tm.size, false, FontWeight::Medium, max_w);
+            row.left_text(scene, measurer, &text, pal.activity, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
+        }
         PulseState::LoadingWeights { percent, elapsed_s } => {
             let pct = percent.clamp(0.0, 100.0);
             let tx = row.alloc_left(STAGE_TRACK_W, None);
@@ -280,9 +307,7 @@ pub fn render_pulse_bar(
             row.left_text(scene, measurer, &pct_s, pal.fg1, ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, None);
             let el_s = format!("{elapsed_s:.1}s");
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
-            // Determinate 2px progress line on bottom divider
-            let prog_w = (rect.w * (pct / 100.0)).clamp(0.0, rect.w);
-            scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, prog_w, 2.0), pal.progress, crate::tokens::capsule_radius(2.0));
+            draw_bottom_progress(scene, pal, rect, pct / 100.0);
         }
         PulseState::Prefilling {
             progress,
@@ -306,7 +331,7 @@ pub fn render_pulse_bar(
                 progress.map(|_| sparkline.as_slice()),
                 count.as_deref().map(|count| (None, count)), cached.as_deref(), &elapsed);
             if progress.is_some() {
-                scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w * frac, 2.0), pal.progress, crate::tokens::capsule_radius(2.0));
+                draw_bottom_progress(scene, pal, rect, frac);
             }
         }
         PulseState::Decoding {
@@ -428,14 +453,152 @@ pub fn render_pulse_bar(
             member_count,
             elapsed_s,
         } => {
-            let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.activity, phase, None);
-            let title = format!("{running_count} of {member_count} running");
-            row.left_text(scene, measurer, &title, pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
-            let (mins, secs) = (elapsed_s / 60, elapsed_s % 60);
-            let el_s = if mins > 0 { format!("{mins}m {secs:02}s") } else { format!("{secs}s") };
-            row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
+            let team = TeamPulse {
+                running_count: *running_count,
+                member_count: *member_count,
+                elapsed_s: *elapsed_s,
+                ..TeamPulse::default()
+            };
+            render_team_pulse(scene, pal, measurer, &mut row, rect, now_ms, compact, ui_tm, mono_tm, &team);
         }
+        PulseState::TeamLive(team) => {
+            render_team_pulse(scene, pal, measurer, &mut row, rect, now_ms, compact, ui_tm, mono_tm, team);
+        }
+    }
+}
+
+fn measure_mono(measurer: &dyn TextMeasurer, text: &str, size: f32, weight: FontWeight) -> f32 {
+    measurer.measure_width(text, size, true, weight)
+}
+
+fn draw_bottom_progress(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, frac: f32) {
+    let prog_w = (rect.w * frac.clamp(0.0, 1.0)).clamp(0.0, rect.w);
+    scene.fill_rect(
+        Rect::new(rect.x, rect.bottom() - 2.0, prog_w, 2.0),
+        pal.progress,
+        crate::tokens::capsule_radius(2.0),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_team_pulse(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    row: &mut HRow,
+    rect: Rect,
+    now_ms: u64,
+    compact: bool,
+    ui_tm: TypeMetrics,
+    mono_tm: TypeMetrics,
+    team: &TeamPulse,
+) {
+    let label_tm = TypeRole::Meta.metrics();
+    let rate_tm = TypeMetrics { size: ui_tm.size, ..mono_tm };
+    let line = |x: f32, w: f32| Rect::new(x, rect.y, w, rect.h);
+    let gap = if compact { 9.0 } else { PULSE_GAP };
+
+    let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+    row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.activity, phase, None);
+    let title = format!("{} of {} running", team.running_count, team.member_count);
+    row.left_text(
+        scene,
+        measurer,
+        &title,
+        pal.fg1,
+        mono_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Medium,
+        Some(PULSE_PH_GAP),
+    );
+
+    let (mins, secs) = (team.elapsed_s / 60, team.elapsed_s % 60);
+    let elapsed = if mins > 0 { format!("{mins}m {secs:02}s") } else { format!("{secs}s") };
+    let elapsed_w = measure_mono(measurer, &elapsed, mono_tm.size, FontWeight::Regular);
+
+    let decode_parts = team.decode_tok_s.filter(|v| v.is_finite() && *v > 0.0).map(|rate| {
+        let label = "decode";
+        let label_w = measurer.measure_width(label, label_tm.size, false, FontWeight::Regular);
+        let value = format!("{rate:.1}");
+        let value_w = measure_mono(measurer, &value, rate_tm.size, FontWeight::Medium);
+        let unit = "tok/s";
+        let unit_w = measurer.measure_width(unit, label_tm.size, false, FontWeight::Regular);
+        let total_w = label_w + 4.0 + value_w + 3.5 + unit_w;
+        (label, label_w, value, value_w, unit, unit_w, total_w)
+    });
+
+    let prefill_parts = team.prefill_tok_s.filter(|v| v.is_finite() && *v > 0.0).map(|rate| {
+        let label = "prefill";
+        let label_w = measurer.measure_width(label, label_tm.size, false, FontWeight::Regular);
+        let value = if decode_parts.is_some() {
+            format_prefill_rate(rate)
+        } else {
+            format!("{} tok/s", format_prefill_rate(rate))
+        };
+        let value_w = measure_mono(measurer, &value, mono_tm.size, FontWeight::Regular);
+        let total_w = label_w + 4.0 + value_w;
+        (label, label_w, value, value_w, total_w)
+    });
+
+    let avail = (row.remaining_w() - gap).max(0.0);
+    let mut x = row.right_x();
+    let show_elapsed = elapsed_w <= avail;
+    if show_elapsed {
+        x -= elapsed_w;
+        label_in(scene, line(x, elapsed_w), elapsed, pal.fg2, mono_tm, FontWeight::Regular, TextAlign::Left);
+    }
+    let used_elapsed = if show_elapsed { elapsed_w } else { 0.0 };
+
+    if show_elapsed && (decode_parts.is_some() || prefill_parts.is_some()) {
+        let decode_w = decode_parts.as_ref().map_or(0.0, |p| p.6 + gap);
+        let prefill_w = prefill_parts.as_ref().map_or(0.0, |p| p.4 + gap);
+        let spark_w = if decode_parts.is_some() { SPARK_W + gap } else { 0.0 };
+
+        // Narrowing drops sparkline -> prefill -> decode -> elapsed so text never overlaps.
+        let show_decode = decode_parts.is_some() && used_elapsed + decode_w <= avail;
+        let used_decode = if show_decode { decode_w } else { 0.0 };
+        let show_prefill = prefill_parts.is_some()
+            && (decode_parts.is_none() || show_decode)
+            && used_elapsed + used_decode + prefill_w <= avail;
+        let used_prefill = if show_prefill { prefill_w } else { 0.0 };
+        let show_spark = show_decode
+            && (prefill_parts.is_none() || show_prefill)
+            && used_elapsed + used_decode + used_prefill + spark_w <= avail;
+
+        if show_spark {
+            x -= gap + SPARK_W;
+            draw_speed_line(scene, pal, line(x, SPARK_W).centered(SPARK_W, 14.0), &team.decode_sparkline);
+        }
+        if show_decode && let Some((label, label_w, value, value_w, unit, unit_w, _)) = decode_parts {
+            x -= gap + unit_w;
+            label_in(scene, line(x, unit_w), unit, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
+            x -= 3.5 + value_w;
+            label_in(scene, line(x, value_w), value, pal.fg1, rate_tm, FontWeight::Medium, TextAlign::Left);
+            x -= 4.0 + label_w;
+            label_in(scene, line(x, label_w), label, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
+        }
+        if show_prefill && let Some((label, label_w, value, value_w, _)) = prefill_parts {
+            x -= gap + value_w;
+            label_in(scene, line(x, value_w), value, pal.fg2, mono_tm, FontWeight::Regular, TextAlign::Left);
+            x -= 4.0 + label_w;
+            label_in(scene, line(x, label_w), label, pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
+        }
+    } else if show_elapsed && team.queued_count > 0 && team.prefill_progress.is_none() {
+        let queued = if team.queued_count >= team.running_count {
+            "Queued".to_owned()
+        } else {
+            format!("{} queued", team.queued_count)
+        };
+        let queued_w = measurer.measure_width(&queued, label_tm.size, false, FontWeight::Medium);
+        if used_elapsed + gap + queued_w <= avail {
+            x -= gap + queued_w;
+            label_in(scene, line(x, queued_w), queued, pal.activity, label_tm, FontWeight::Medium, TextAlign::Left);
+        }
+    }
+
+    if let Some((completed, total)) = team.prefill_progress && total > 0 {
+        draw_bottom_progress(scene, pal, rect, completed as f32 / total as f32);
     }
 }
 
@@ -508,7 +671,7 @@ fn positive_percent(percent: Option<u8>) -> Option<String> {
 const SPARK_W: f32 = 64.0;
 
 /// The speed line, or a muted baseline until it has two samples.
-fn draw_speed_line(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, samples: &[f32]) {
+pub(crate) fn draw_speed_line(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, samples: &[f32]) {
     if samples.len() < 2 {
         scene.fill_rect(Rect::new(rect.x, rect.y + rect.h * 0.5 - 0.75, rect.w, 1.5), pal.line2, crate::tokens::capsule_radius(1.5));
     } else {
@@ -535,13 +698,13 @@ fn draw_telemetry_tail(
     let gap = if compact { Some(9.0) } else { None };
     let band = row.rect;
     let line = |x: f32, w: f32| Rect::new(x, band.y, w, band.h);
-    let elapsed_w = measurer.measure_width(elapsed, mono_tm.size, true, FontWeight::Regular);
+    let elapsed_w = measure_mono(measurer, elapsed, mono_tm.size, FontWeight::Regular);
 
     if let Some(rate) = rate {
         let unit_w = measurer.measure_width("tok/s", mono_tm.size, false, FontWeight::Regular);
         let rate_max = (row.remaining_w() - gap.unwrap_or(PULSE_GAP) - 3.5 - unit_w
             - PULSE_GAP - elapsed_w).max(0.0);
-        let rate_w = measurer.measure_width(rate, ui_tm.size, true, FontWeight::Medium);
+        let rate_w = measure_mono(measurer, rate, ui_tm.size, FontWeight::Medium);
         let x = row.alloc_left(rate_w.min(rate_max), gap);
         let rate_tm = TypeMetrics { size: ui_tm.size, ..mono_tm };
         label_in(scene, line(x, rate_w.min(rate_max)), rate, pal.fg1, rate_tm, FontWeight::Medium, TextAlign::Left);
@@ -554,7 +717,7 @@ fn draw_telemetry_tail(
     let mut metrics = [cached.map(|text| (Some("cached"), text)), detail].map(|pair| {
         pair.map(|(label, value)| {
             let label = label.map(|text| (text, measurer.measure_width(text, label_tm.size, false, FontWeight::Regular)));
-            let value_w = measurer.measure_width(value, mono_tm.size, true, FontWeight::Regular);
+            let value_w = measure_mono(measurer, value, mono_tm.size, FontWeight::Regular);
             let width = PULSE_GAP + value_w + label.map_or(0.0, |(_, w)| 4.0 + w);
             (label, value, value_w, width)
         })
@@ -854,6 +1017,126 @@ mod tests {
             assert!(wide.hit_regions.iter().any(|h| h.action == "pulse:jump_approval"));
             assert!(!wide.hit_regions.iter().any(|h| h.action == "approval:allow_once"));
         }
+    }
+
+    #[test]
+    fn queued_pulse_renders_blue_activity_spinner_and_single_phrase() {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        for label in ["Waiting for memory", "Queued"] {
+            let frame = draw(&PulseState::Queued { label: label.to_owned(), elapsed_s: 3.5 }, false);
+            let words = texts(&frame);
+            assert_eq!(words, vec!["3.5s".to_owned(), label.to_owned()]);
+            let has_clock = frame.all_commands().any(|c| matches!(c, DrawCommand::Icon { .. }));
+            assert!(!has_clock, "queued pulse must not draw a clock icon");
+            let has_activity_text = frame.all_commands().any(|c| matches!(
+                c,
+                DrawCommand::Text { text, color, .. } if text == label && *color == pal.activity.to_css()
+            ));
+            assert!(has_activity_text, "queued label must use activity blue");
+        }
+    }
+
+    #[test]
+    fn team_pulse_drops_decode_sparkline_before_prefill_as_bar_narrows() {
+        let pulse = PulseState::TeamLive(TeamPulse {
+            running_count: 3,
+            member_count: 9,
+            elapsed_s: 51 * 60 + 52,
+            prefill_progress: Some((6_200, 10_000)),
+            prefill_tok_s: Some(5_600.0),
+            decode_tok_s: Some(212.4),
+            decode_sparkline: vec![180.0, 200.0, 212.4],
+            queued_count: 0,
+        });
+        let wide = draw_at_width(&pulse, 760.0);
+        let wide_words = texts(&wide);
+        for token in ["3 of 9 running", "prefill", "5.6k", "decode", "212.4", "tok/s", "51m 52s"] {
+            assert!(wide_words.iter().any(|t| t == token), "wide missing {token}: {wide_words:?}");
+        }
+        assert!(!wide_words.iter().any(|t| t.contains("Global")), "no Global prefix");
+        assert!(
+            wide.all_commands().any(|c| matches!(
+                c,
+                DrawCommand::Text { text, mono: false, .. } if text == "tok/s"
+            )),
+            "team decode unit must render sans-serif matching its measured width"
+        );
+        assert_eq!(paths(&wide), 1, "wide shows the decode sparkline");
+
+        // Verify bottom 2px progress bar is drawn for prefill_progress.
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let has_progress = wide.all_commands().any(|c| matches!(
+            c,
+            DrawCommand::FillRect { rect, color, .. }
+                if *color == pal.progress.to_css() && (rect.h - 2.0).abs() < 0.01 && rect.w > 0.0
+        ));
+        assert!(has_progress, "team prefill must draw a 2px progress line");
+
+        // Medium width drops the sparkline first while keeping prefill and decode.
+        let medium = draw_at_width(&pulse, 420.0);
+        let medium_words = texts(&medium);
+        assert_eq!(paths(&medium), 0, "medium drops sparkline first");
+        for token in ["3 of 9 running", "prefill", "5.6k", "decode", "212.4", "tok/s", "51m 52s"] {
+            assert!(medium_words.iter().any(|t| t == token), "medium missing {token}: {medium_words:?}");
+        }
+
+        // Narrow width drops prefill second while keeping running count, decode rate and timer.
+        let narrow = draw_at_width(&pulse, 340.0);
+        let narrow_words = texts(&narrow);
+        assert_eq!(paths(&narrow), 0);
+        assert!(!narrow_words.iter().any(|t| t == "prefill"), "narrow drops prefill: {narrow_words:?}");
+        for token in ["3 of 9 running", "decode", "212.4", "tok/s", "51m 52s"] {
+            assert!(narrow_words.iter().any(|t| t == token), "narrow missing {token}: {narrow_words:?}");
+        }
+
+        // Ultra-narrow 280px drops decode before overlapping any text bounding boxes.
+        let tight = draw_at_width(&pulse, 280.0);
+        let measurer = Fixed;
+        let mut boxes: Vec<(f32, f32, String)> = tight
+            .all_commands()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Text { x, text, size, mono, max_width, .. } => {
+                    let measured = measurer.measure_width(text, *size, *mono, FontWeight::Regular);
+                    let w = max_width.map_or(measured, |mw| mw.min(measured));
+                    Some((*x, *x + w, text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in boxes.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0 + 0.5,
+                "280px team pulse text boxes must not overlap: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn team_pulse_reflects_queued_state_when_no_member_is_decoding_or_prefilling() {
+        let all_queued = PulseState::TeamLive(TeamPulse {
+            running_count: 2,
+            member_count: 4,
+            elapsed_s: 12,
+            queued_count: 2,
+            ..TeamPulse::default()
+        });
+        let words = texts(&draw_at_width(&all_queued, 600.0));
+        assert!(words.iter().any(|t| t == "2 of 4 running"), "{words:?}");
+        assert!(words.iter().any(|t| t == "Queued"), "{words:?}");
+        assert!(words.iter().any(|t| t == "12s"), "{words:?}");
+
+        let partial = PulseState::TeamLive(TeamPulse {
+            running_count: 3,
+            member_count: 4,
+            elapsed_s: 15,
+            queued_count: 1,
+            ..TeamPulse::default()
+        });
+        let partial_words = texts(&draw_at_width(&partial, 600.0));
+        assert!(partial_words.iter().any(|t| t == "1 queued"), "{partial_words:?}");
     }
 }
 

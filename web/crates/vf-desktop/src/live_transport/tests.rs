@@ -85,7 +85,33 @@ impl LoopbackHarness {
     }
 
     fn team_snapshot_json(&self) -> String {
-        json!({ "team": 7, "lead": "sess-1", "last_seq": 1 }).to_string()
+        json!({
+            "team": 7,
+            "lead": "sess-1",
+            "last_seq": 1,
+            "members": [
+                {
+                    "session": "sess-1",
+                    "name": "Lead",
+                    "lead": true,
+                    "status": "active",
+                    "context_used": 40000,
+                    "context_effective": 120000,
+                    "context_window": 200000,
+                    "context_ratio": 60
+                },
+                {
+                    "session": "sess-worker-reject",
+                    "name": "Scout",
+                    "status": "active",
+                    "context_used": 60000,
+                    "context_effective": 120000,
+                    "context_window": 200000,
+                    "context_ratio": 60
+                }
+            ]
+        })
+        .to_string()
     }
 
     fn broadcast(&mut self, ev: ServerEvent) -> u64 {
@@ -401,6 +427,15 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
                     node,
                 });
                 json!({ "status": "accepted", "run": 1, "seq": seq }).to_string()
+            } else if (ty == "set_context_config" || ty == "compact")
+                && cmd.pointer("/addr/session").and_then(Value::as_str)
+                    == Some("sess-worker-reject")
+            {
+                if ty == "compact" {
+                    json!({ "code": "invalid_state", "message": "member busy" }).to_string()
+                } else {
+                    json!({ "status": "rejected", "reason": "member_busy" }).to_string()
+                }
             } else {
                 json!({ "status": "accepted" }).to_string()
             }
@@ -2089,5 +2124,87 @@ fn new_session_failure_without_active_session_falls_back_to_default_session_with
         "unexpected toast text: {}",
         toast.text
     );
+    transport.shutdown();
+}
+
+#[test]
+fn rejected_worker_context_commands_reload_team_snapshot_to_rollback_optimistic_preset() {
+    let (base_url, harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_now_ms(1000);
+    app.set_local_clock_ms(1_735_689_600_000);
+
+    transport.execute_intents(&mut app, vec![ClientIntent::OpenTeam { team_id: 7 }]);
+    pump_until(&rx, &mut transport, &mut app, |a, _| {
+        a.active_team_id() == Some(7)
+            && a.team
+                .as_ref()
+                .is_some_and(|t| t.snapshot.members.len() == 2)
+    });
+
+    for (op_id, intent) in [
+        (
+            "op-worker-reject-cfg",
+            ClientIntent::SetContextConfig {
+                session_uid: "sess-worker-reject".to_owned(),
+                branch_id: "main".to_owned(),
+                limits: vf_web::state::PathContextLimits {
+                    ratio: Some(80),
+                    ..Default::default()
+                },
+                op_id: "op-worker-reject-cfg".to_owned(),
+            },
+        ),
+        (
+            "op-worker-reject-compact",
+            ClientIntent::Compact {
+                session_uid: "sess-worker-reject".to_owned(),
+                branch_id: "main".to_owned(),
+                op_id: "op-worker-reject-compact".to_owned(),
+            },
+        ),
+    ] {
+        if let Some(team) = app.team.as_mut()
+            && let Some(member) = team
+                .snapshot
+                .members
+                .iter_mut()
+                .find(|m| m.session == "sess-worker-reject")
+        {
+            member.context_pending_ratio = Some(80);
+        }
+        let cmds_before = harness.lock().map(|g| g.commands.len()).unwrap_or(0);
+        transport.execute_intents(&mut app, vec![intent]);
+        pump_until(&rx, &mut transport, &mut app, |a, _| {
+            let sent = harness
+                .lock()
+                .map(|g| g.commands.len() > cmds_before)
+                .unwrap_or(false);
+            let rolled_back = a.team.as_ref().is_some_and(|t| {
+                t.snapshot
+                    .members
+                    .iter()
+                    .find(|m| m.session == "sess-worker-reject")
+                    .is_some_and(|m| {
+                        m.context_pending_ratio.is_none() && m.context_ratio == Some(60)
+                    })
+            });
+            sent && rolled_back
+        });
+        assert!(
+            app.state.toast.is_none(),
+            "{op_id}: worker rejection should not overwrite Lead toast"
+        );
+    }
+
     transport.shutdown();
 }

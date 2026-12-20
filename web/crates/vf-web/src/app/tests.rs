@@ -11955,3 +11955,125 @@ fn offline_gallery_tiles_open_cached_images_in_viewer() {
     let item = app.viewer.current().expect("cached image item in viewer");
     assert!(!item.hash.is_empty(), "opened viewer item must carry its cached blob hash");
 }
+
+#[test]
+fn roster_context_gauge_hover_draws_hover_fill_rect() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 14, "lead": "s-lead",
+        "members": [
+            {
+                "session": "s-lead", "name": "Lead", "lead": true, "status": "active",
+                "context_used": 60000, "context_effective": 120000, "context_window": 200000,
+                "context_ratio": 60
+            },
+            {
+                "session": "s-scout", "name": "Scout", "status": "active",
+                "context_used": 90000, "context_effective": 140000, "context_window": 200000,
+                "context_ratio": 70
+            }
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Hover check", "created_ms": 100}
+        ]
+    })).unwrap());
+
+    let pal = crate::tokens::Palette2026::light();
+    let base = app.render_frame(1440.0, 900.0, 1.0);
+    let ctx_rect = base
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "team:context" && h.payload == "s-scout")
+        .expect("scout context ruler hit")
+        .rect;
+    let hover_css = pal.hover.to_css();
+    let has_hover_fill = |frame: &crate::app::RenderedAppFrame| {
+        frame.scene.commands.iter().any(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } => {
+                *color == hover_css
+                    && (rect.x - ctx_rect.x).abs() < 0.5
+                    && (rect.y - ctx_rect.y).abs() < 0.5
+                    && (rect.w - ctx_rect.w).abs() < 0.5
+                    && (rect.h - ctx_rect.h).abs() < 0.5
+            }
+            _ => false,
+        })
+    };
+    assert!(!has_hover_fill(&base), "unhovered context ruler must not draw pal.hover fill");
+
+    app.dispatch_ui_event(UiEvent::PointerMove {
+        x: ctx_rect.x + ctx_rect.w * 0.5,
+        y: ctx_rect.y + ctx_rect.h * 0.5,
+    });
+    let hovered = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(has_hover_fill(&hovered), "hovering team:context:<uid> must draw pal.hover fill rect");
+
+    app.dispatch_ui_event(UiEvent::PointerMove { x: 8.0, y: 8.0 });
+    let cleared = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!has_hover_fill(&cleared), "moving away must clear pal.hover fill");
+}
+
+#[test]
+fn team_render_frame_samples_telemetry_and_schedules_250ms_timer_until_idle() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.set_now_ms(1_000);
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 15,
+        "lead": "s-lead",
+        "last_seq": 1,
+        "wave_started_ms": 1_000,
+        "members": [
+            {
+                "session": "s-lead",
+                "name": "Lead",
+                "lead": true,
+                "status": "active",
+                "run": {"id": 1, "epoch": 1, "status": "running"},
+                "activity": {"kind": "writing", "summary": "", "started_ms": 1_000}
+            }
+        ]
+    })).unwrap());
+
+    // Single decoding pulse; subsequent frames advance only via set_now_ms + render_frame.
+    app.ingest_team_event(serde_json::from_value(json!({
+        "seq": 0,
+        "kind": "member_pulse",
+        "subject": {
+            "session_uid": "s-lead",
+            "member": "s-lead",
+            "activity": {"kind": "writing", "summary": "", "started_ms": 1_000},
+            "diff_stats": {"files": 0, "added": 0, "removed": 0},
+            "telemetry": {"stage": "decoding", "tg_tok_s": 54.0}
+        }
+    })).unwrap());
+
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let t1 = app.compute_next_timer_ms().expect("active decoding must schedule 250ms sample timer");
+    assert!(t1 > 0 && t1 <= team::TEAM_SPARK_SAMPLE_MS, "got timer {t1}");
+    assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 1);
+    assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 1);
+
+    app.set_now_ms(1_250);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 2);
+    assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 2);
+
+    app.set_now_ms(1_500);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.team.as_ref().unwrap().member_sparkline("s-lead").len(), 3);
+    assert_eq!(app.team.as_ref().unwrap().live_telemetry_summary().decode_sparkline.len(), 3);
+
+    // Once the team becomes idle, compute_next_timer_ms must return None.
+    app.set_now_ms(1_750);
+    app.ingest_team_event(serde_json::from_value(json!({
+        "seq": 3,
+        "kind": "run_closed",
+        "subject": {"member": "s-lead", "run": 1}
+    })).unwrap());
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.compute_next_timer_ms(), None);
+}

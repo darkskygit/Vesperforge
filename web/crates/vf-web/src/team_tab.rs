@@ -1,7 +1,7 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
-use vf_harness_proto::team::TeamPatchState;
+use vf_harness_proto::team::{TeamLiveStage, TeamPatchState};
 
 use crate::app::team::TeamState;
 use crate::bridge::team::{BentoAgentCard, MemberShape, build_agent};
@@ -114,20 +114,96 @@ pub(crate) fn render(
             }
         }
         let act_x = next_x + NAME_ACTIVITY_GAP;
-        let act_w = (content_right - act_x).max(0.0);
-        if act_w > 18.0 && !card.action_text.is_empty() && !retired {
+        let mut act_right = content_right;
+        let live_telem = (!retired && card.shape == MemberShape::Running)
+            .then(|| team.member_live_telemetry(&card.session_uid))
+            .flatten();
+        let (activity_text, activity_color) = if let Some(telem) = live_telem {
+            let text = team
+                .member_live_status(&card.session_uid, now_ms, &card.action_text)
+                .unwrap_or_else(|| card.action_text.clone());
+            let color = if telem.stage == Some(TeamLiveStage::Queued) {
+                pal.activity
+            } else {
+                pal.fg2
+            };
+            (text, color)
+        } else {
             let color = match card.shape {
                 MemberShape::Asking => pal.fg1,
                 MemberShape::Failed => pal.red,
                 MemberShape::Running | MemberShape::Waiting => pal.fg2,
                 _ => pal.fg3,
             };
-            let shown = truncate_end(measure, &card.action_text, meta_tm.size, false, FontWeight::Regular, act_w);
+            (card.action_text.clone(), color)
+        };
+        if let Some(telem) = live_telem
+            && matches!(telem.stage, Some(TeamLiveStage::Prefilling | TeamLiveStage::Decoding))
+        {
+            const TELEM_SPARK_W: f32 = 48.0;
+            const TELEM_SPARK_H: f32 = 16.0;
+            const TELEM_GAP: f32 = 6.0;
+            const MIN_ACT_W: f32 = 32.0;
+            let rate_tm = TypeRole::mono_meta();
+            let (rate_text, rate_color) = match telem.stage {
+                Some(TeamLiveStage::Prefilling) => (
+                    telem
+                        .pp_tok_s
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|r| format!("{} tok/s", crate::pulse::format_prefill_rate(r))),
+                    pal.fg2,
+                ),
+                Some(TeamLiveStage::Decoding) => (
+                    telem
+                        .tg_tok_s
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|r| format!("{r:.1} tok/s")),
+                    pal.fg1,
+                ),
+                _ => (None, pal.fg2),
+            };
+            let samples = team.member_sparkline(&card.session_uid);
+            let rate_w = rate_text
+                .as_deref()
+                .map_or(0.0, |r| measure.measure_width(r, rate_tm.size, true, FontWeight::Regular));
+            let avail = (content_right - 4.0 - act_x).max(0.0);
+            let rate_need = if rate_w > 0.0 { rate_w + TELEM_GAP } else { 0.0 };
+            let spark_need = TELEM_SPARK_W + TELEM_GAP;
+            let show_rate = rate_w > 0.0 && avail >= rate_need + MIN_ACT_W;
+            let show_spark = (!samples.is_empty() || rate_w > 0.0)
+                && avail >= (if show_rate { rate_need } else { 0.0 }) + spark_need + MIN_ACT_W;
+            if show_spark || show_rate {
+                let mut right = content_right - 4.0;
+                if show_spark {
+                    right -= TELEM_SPARK_W;
+                    let spark_rect = Rect::new(right, cy - TELEM_SPARK_H * 0.5, TELEM_SPARK_W, TELEM_SPARK_H);
+                    crate::pulse::draw_speed_line(scene, pal, spark_rect, &samples);
+                    right -= TELEM_GAP;
+                }
+                if show_rate && let Some(rate) = rate_text.as_deref() {
+                    right -= rate_w;
+                    crate::ui::label_in(
+                        scene,
+                        Rect::new(right, cy - rate_tm.line_height * 0.5, rate_w + 1.0, rate_tm.line_height),
+                        rate,
+                        rate_color,
+                        rate_tm,
+                        FontWeight::Regular,
+                        TextAlign::Right,
+                    );
+                    right -= TELEM_GAP;
+                }
+                act_right = right.max(act_x);
+            }
+        }
+        let act_w = (act_right - act_x).max(0.0);
+        if act_w > 18.0 && !activity_text.is_empty() && !retired {
+            let shown = truncate_end(measure, &activity_text, meta_tm.size, false, FontWeight::Regular, act_w);
             label(
                 scene,
                 Rect::new(act_x, cy - meta_tm.line_height * 0.5, act_w, meta_tm.line_height),
                 &shown,
-                color,
+                activity_color,
                 meta_tm.size,
                 false,
                 false,
@@ -843,5 +919,135 @@ mod tests {
         assert!(metrics.max_scroll_y > 0.0, "list must scroll");
         let gap = body.bottom() - (last - metrics.max_scroll_y);
         assert!((gap - 16.0).abs() < 0.01, "gap under the last file: {gap}");
+    }
+
+    #[test]
+    fn roster_row_draws_live_rate_and_sparkline_only_for_inferring_members_and_degrades_when_narrow() {
+        use vf_harness_proto::team::TeamMemberRun;
+
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let measure = CachedTextMeasurer::default();
+        let mut team = sample_team();
+        // Add a running prefill member, a running decode member, and a queued member.
+        // Keep Lead idle so we verify zero sparklines for idle/retired members.
+        for m in &mut team.snapshot.members {
+            if m.session == "s-lead" {
+                m.run = None;
+                m.context_window = Some(200_000);
+                m.context_used = Some(40_000);
+            } else if m.session == "s-writer" {
+                m.run = Some(TeamMemberRun {
+                    id: 11,
+                    epoch: 1,
+                    status: "running".to_owned(),
+                });
+                m.context_window = Some(200_000);
+                m.context_used = Some(80_000);
+            }
+        }
+        team.snapshot.members.push(serde_json::from_value(serde_json::json!({
+            "session": "s-prefill",
+            "name": "Scout",
+            "status": "active",
+            "run": {"id": 12, "epoch": 1, "status": "running"},
+            "context_used": 60_000,
+            "context_window": 200_000
+        })).unwrap());
+        team.snapshot.members.push(serde_json::from_value(serde_json::json!({
+            "session": "s-queued",
+            "name": "Verifier",
+            "status": "active",
+            "run": {"id": 13, "epoch": 1, "status": "running"},
+            "context_used": 30_000,
+            "context_window": 200_000
+        })).unwrap());
+        team.retired_open = true;
+
+        let push_telem = |team: &mut TeamState, uid: &str, kind: &str, telemetry: serde_json::Value, now_ms: u64| {
+            let ev: crate::app::team::TeamEvent = serde_json::from_value(serde_json::json!({
+                "seq": 0,
+                "kind": "member_pulse",
+                "subject": {
+                    "session_uid": uid,
+                    "member": uid,
+                    "activity": {"kind": kind, "summary": "", "started_ms": 1_000},
+                    "diff_stats": {"files": 0, "added": 0, "removed": 0},
+                    "telemetry": telemetry
+                }
+            })).unwrap();
+            team.apply_event(ev);
+            team.sample_telemetry(now_ms);
+        };
+        for (i, (tg, pp)) in [(42.0_f32, 3_100.0_f32), (47.3, 3_600.0), (51.0, 3_800.0)].into_iter().enumerate() {
+            let now = 2_000 + i as u64 * 250;
+            push_telem(
+                &mut team,
+                "s-writer",
+                "writing",
+                serde_json::json!({"stage": "decoding", "tg_tok_s": tg}),
+                now,
+            );
+            push_telem(
+                &mut team,
+                "s-prefill",
+                "thinking",
+                serde_json::json!({"stage": "prefilling", "pp_completed": 62_000, "pp_total": 100_000, "pp_tok_s": pp}),
+                now,
+            );
+        }
+        push_telem(
+            &mut team,
+            "s-queued",
+            "thinking",
+            serde_json::json!({"stage": "queued"}),
+            2_500,
+        );
+
+        let cards: Vec<_> = team.snapshot.members.iter()
+            .filter(|m| m.status != "exited")
+            .filter_map(|m| build_agent(&team, &m.session, None))
+            .collect();
+
+        // Wide drawer: both decoding and prefilling members render rate + 48x16 brand-blue sparkline.
+        let wide_body = Rect::new(1000.0, 40.0, 440.0, 400.0);
+        let mut wide_scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        render(&mut wide_scene, &pal, &measure, &team, &cards, Some("s-lead"), None, wide_body, 0.0, false, true, 5_500);
+        let wide_frame = wide_scene.finish();
+
+        let activity_css = pal.activity.to_css();
+        let blue_paths: Vec<_> = wide_frame.commands.iter().filter(|c| matches!(
+            c,
+            DrawCommand::Path { color, .. } if *color == activity_css
+        )).collect();
+        // Exactly 2 sparkline paths: s-writer (Decoding) and s-prefill (Prefilling).
+        // Idle Lead, Queued Verifier, and Retired member draw zero sparklines.
+        assert_eq!(blue_paths.len(), 2, "only prefilling/decoding members draw blue sparklines");
+
+        let texts: Vec<&str> = wide_frame.commands.iter().filter_map(|c| match c {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| *t == "51.0 tok/s"), "decode rate missing: {texts:?}");
+        assert!(texts.iter().any(|t| *t == "3.8k tok/s"), "prefill rate missing: {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Prefilling 62%")), "prefill status missing: {texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Queued")), "queued status missing: {texts:?}");
+
+        // Narrow drawer: drops 48x16 sparkline first, keeps member names and 44x28 context rulers intact.
+        let narrow_body = Rect::new(0.0, 40.0, 210.0, 400.0);
+        let mut narrow_scene = SceneBuilder::new(800.0, 900.0, 2.0);
+        render(&mut narrow_scene, &pal, &measure, &team, &cards, Some("s-lead"), None, narrow_body, 0.0, false, true, 5_500);
+        let narrow_frame = narrow_scene.finish();
+        let narrow_blue_paths = narrow_frame.commands.iter().filter(|c| matches!(
+            c,
+            DrawCommand::Path { color, .. } if *color == activity_css
+        )).count();
+        assert_eq!(narrow_blue_paths, 0, "narrow drawer must drop 48x16 sparklines to avoid squeezing");
+        for uid in ["s-lead", "s-writer", "s-prefill", "s-queued"] {
+            let ctx = narrow_frame.hit_regions.iter()
+                .find(|h| h.action == "team:context" && h.payload == uid)
+                .unwrap_or_else(|| panic!("context ruler missing for {uid}"));
+            assert_eq!(ctx.rect.w, 44.0);
+            assert_eq!(ctx.rect.h, 28.0);
+        }
     }
 }

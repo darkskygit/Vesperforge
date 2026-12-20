@@ -25,11 +25,35 @@ pub fn build_pulse_state(
         }
         let running = t.running_count();
         if running > 0 {
-            return PulseState::TeamRunning {
+            let member_count = t
+                .snapshot
+                .members
+                .iter()
+                .filter(|member| member.status != "exited")
+                .count()
+                .max(1);
+            let elapsed_s = t
+                .wave_start_ms()
+                .map_or(0, |start| wall_ms.saturating_sub(start.max(0) as u64) / 1000)
+                as u32;
+            let summary = t.live_telemetry_summary();
+            if summary.is_empty() {
+                return PulseState::TeamRunning {
+                    running_count: running,
+                    member_count,
+                    elapsed_s,
+                };
+            }
+            return PulseState::TeamLive(crate::pulse::TeamPulse {
                 running_count: running,
-                member_count: t.snapshot.members.iter().filter(|member| member.status != "exited").count().max(1),
-                elapsed_s: t.wave_start_ms().map_or(0, |start| wall_ms.saturating_sub(start.max(0) as u64) / 1000) as u32,
-            };
+                member_count,
+                elapsed_s,
+                prefill_progress: summary.prefill_progress,
+                prefill_tok_s: summary.prefill_tok_s,
+                decode_tok_s: summary.decode_tok_s,
+                decode_sparkline: summary.decode_sparkline,
+                queued_count: summary.queued_count,
+            });
         }
         return PulseState::Idle;
     }
@@ -86,11 +110,14 @@ pub fn build_pulse_state(
     if let Some(prog) = run.progress.as_ref() {
         match prog.stage {
             vf_harness_proto::events::RunProgressStage::Queued => {
-                return PulseState::WaitingJob {
-                    stage: "Queued",
-                    target: prog.detail.clone().unwrap_or_default(),
-                    elapsed_ms,
-                };
+                let label = prog
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Queued")
+                    .to_owned();
+                return PulseState::Queued { label, elapsed_s };
             }
             vf_harness_proto::events::RunProgressStage::LoadingWeights => {
                 let pct = prog.percent.unwrap_or_else(|| {
@@ -343,4 +370,72 @@ pub fn build_launchpad_models(state: &ClientState) -> Vec<LaunchpadModelItem> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ActiveRunState, RunProgressState};
+    use vf_harness_proto::events::RunProgressStage;
+    use vf_harness_proto::tree::SessionMeta;
+
+    fn queued_state(detail: Option<&str>) -> ClientState {
+        let mut state = ClientState::new(false);
+        state.session = Some(
+            serde_json::from_value::<SessionMeta>(serde_json::json!({
+                "uid": "s1",
+                "active_branch": "main",
+                "workspace_root": "/tmp",
+                "created_ms": 0,
+                "updated_ms": 0
+            }))
+            .unwrap(),
+        );
+        state.active_runs.insert(
+            "main".to_owned(),
+            ActiveRunState {
+                run_id: 1,
+                epoch: 1,
+                phase: RunPhase::Running,
+                turn_key: None,
+                resume_turn_key: None,
+                started_ms: 1_000,
+                elapsed_s: 0,
+                streaming_text: String::new(),
+                streaming_reasoning: String::new(),
+                reasoning_collapsed: false,
+                active_tool_count: 0,
+                progress: Some(RunProgressState {
+                    stage: RunProgressStage::Queued,
+                    percent: None,
+                    completed: None,
+                    total: None,
+                    detail: detail.map(str::to_owned),
+                }),
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn queued_progress_projects_single_concise_label() {
+        let telemetry = TelemetryTracker::default();
+        let with_detail = build_pulse_state(&queued_state(Some("Waiting for memory")), None, &telemetry, 0, 4_500);
+        assert_eq!(
+            with_detail,
+            PulseState::Queued {
+                label: "Waiting for memory".to_owned(),
+                elapsed_s: 3.5,
+            }
+        );
+
+        let without_detail = build_pulse_state(&queued_state(None), None, &telemetry, 0, 2_000);
+        assert_eq!(
+            without_detail,
+            PulseState::Queued {
+                label: "Queued".to_owned(),
+                elapsed_s: 1.0,
+            }
+        );
+    }
 }

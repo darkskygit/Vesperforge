@@ -732,3 +732,35 @@ test("the member preview deduplicates in-flight loads and retries failures on se
     }
   }
 });
+
+test("rejected team worker context commands reload team snapshot to roll back optimistic presets", async () => {
+  for (const kind of ["set_context_config", "compact"]) {
+    for (const payload of [
+      { status: "rejected", reason: "member_busy" },
+      { code: "invalid_state", message: "member busy" },
+    ]) {
+      const reloads = [];
+      const leadResponses = [];
+      const { context } = browser(() => ({
+        ok: false,
+        status: 409,
+        async text() { return JSON.stringify(payload); },
+      }));
+      context.addressGeneration = 0;
+      context.addressLoad = null;
+      Object.assign(context.client, {
+        active_session_uid: () => "lead-uid",
+        active_branch_id: () => "main",
+        active_team_id: () => 7,
+        handle_action_response_json: (raw) => leadResponses.push(raw),
+      });
+      context.loadTeamSnapshot = (teamId, keep) => reloads.push([teamId, keep]);
+      await context.executeIntent(
+        { kind, session_uid: "worker-uid", branch_id: "main", team_id: 7, command: { type: kind } },
+        0,
+      );
+      assert.deepEqual(leadResponses, [], `${kind} must not apply worker rejection to Lead state`);
+      assert.deepEqual(reloads, [[7, true]], `${kind} must reload team snapshot on ${JSON.stringify(payload)}`);
+    }
+  }
+});

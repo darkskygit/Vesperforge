@@ -1923,17 +1923,17 @@ const branchCommand = {
   current: (_, scope) => scope === "team" || client.active_team_id() == null,
   settleOnUnauthorized: true,
   async settle(i, res) {
-    const { ok, status, data } = res, teamId = Number(client.active_team_id());
+    const { ok, status, data } = res, teamId = Number(client.active_team_id()), worker = teamId > 0 && i.session_uid !== client.active_session_uid();
     const reply = data && (ok || data.code || data.message || data.status) ? data : null;
     const effective = reply || rejectedCommand(status);
-    if (!(teamId > 0 && i.session_uid !== client.active_session_uid())) {
+    if (!worker) {
       try { client.handle_action_response_json(jsonBody(effective)); scheduleRender(); }
       catch (err) { console.error("handle_action_response failed", err); }
     }
-    if (status === 401 || !reply) return;
-    const stale = reply.status === "stale_view" && i.command?.addr?.session === i.session_uid &&
+    if (status === 401 || (!reply && !worker)) return;
+    const stale = reply?.status === "stale_view" && i.command?.addr?.session === i.session_uid &&
       i.command.addr.branch === (i.branch_id || "main");
-    if (stale || (!reply.code && reply.status !== "rejected")) {
+    if (worker || stale || (!reply.code && reply.status !== "rejected")) {
       await (teamId > 0 ? loadTeamSnapshot(teamId, true) : loadBranchSnapshot(i.session_uid, i.branch_id));
     }
   },
