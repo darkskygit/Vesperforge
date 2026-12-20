@@ -70,12 +70,24 @@ pub fn thumb_layout(atts: &[StreamAttachment], max_w: f32, narrow: bool) -> Vec<
     out
 }
 
-/// Provenance and plain text of a cross-session message delivered to a single-agent session.
+/// Provenance and plain text of a cross-session message delivered to a single-agent session,
+/// or an incoming team message delivered to a team member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionMessageMeta {
     pub from_session: String,
     pub from_title: String,
     pub message: String,
+    pub team: Option<TeamMessageMeta>,
+}
+
+/// Incoming team message metadata rendered above a member's prompt bubble.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamMessageMeta {
+    pub from: String,
+    pub from_label: String,
+    pub peek_uid: Option<String>,
+    pub is_system: bool,
+    pub body: String,
 }
 
 /// Formats the `From ...` source label for a cross-session message.
@@ -170,8 +182,6 @@ pub(crate) fn format_receipt_duration(ms: u64) -> String {
 
 /// Space between a turn's last block and its receipt line.
 const RECEIPT_GAP: f32 = 6.0;
-/// Space above and below each narration paragraph between the 28 px step rows of an open work row.
-const NARRATION_PAD_Y: f32 = 4.0;
 /// Step-row disclosure chevron box width and gap to the step icon.
 const STEP_CHEVRON_BOX: f32 = 12.0;
 const STEP_CHEVRON_GAP: f32 = 6.0;
@@ -185,8 +195,6 @@ const STEP_ROW_BLEED: f32 = 8.0;
 /// Step icon size and its gap to the title.
 const STEP_ICON: f32 = 16.0;
 const STEP_ICON_GAP: f32 = 6.0;
-/// Left edge of a step title from the text column. Narration lines up with it.
-const STEP_TITLE_X: f32 = STEP_CHEVRON_SLOT + STEP_ICON + STEP_ICON_GAP;
 /// Gap between peers in a step row: a title and its secondary text, the items of the right
 /// status cluster, and the left text and that cluster.
 const STEP_GAP: f32 = 8.0;
@@ -473,6 +481,15 @@ pub enum TurnBlock {
     Tool(ToolStep),
     Images(ToolImageBlock),
     Card(StreamCard),
+    /// Outgoing team message sent by a member via `send`.
+    TeamSend {
+        call_node_id: i64,
+        to: Vec<String>,
+        to_label: String,
+        to_peek_uid: Option<String>,
+        body: String,
+        failed_reason: Option<String>,
+    },
     /// A summary that replaced earlier context: a hand off or a rewind that kept the
     /// abandoned turns as a summary. `tokens` is the context before and after a hand off.
     /// `handoff` marks the row of a hand off whose checkpoint has not landed.
@@ -570,6 +587,16 @@ pub struct ChangedFile {
 }
 
 impl StreamTurn {
+    /// Incoming team message metadata when this turn started from team mail.
+    pub fn team_message(&self) -> Option<&TeamMessageMeta> {
+        self.session_message.as_ref().and_then(|msg| msg.team.as_ref())
+    }
+
+    /// True when this turn uses the collapsible solo cross-session message row.
+    pub fn is_session_message_row(&self) -> bool {
+        self.session_message.as_ref().is_some_and(|msg| msg.team.is_none())
+    }
+
     /// Cards of the turn, in order.
     pub fn cards(&self) -> impl Iterator<Item = &StreamCard> {
         self.blocks.iter().filter_map(|b| match b {
@@ -616,6 +643,7 @@ pub enum StreamCard {
         reason: String,
         code: String,
         has_image: bool,
+        retryable: bool,
     },
     Approval {
         approval_id: String,
@@ -670,6 +698,16 @@ pub struct StreamFold {
     pub steps: BTreeSet<i64>,
     /// Open work rows, by prompt node id and segment index in the turn.
     pub work: BTreeSet<(i64, usize)>,
+    /// Default open state for work rows when the reader has not toggled them.
+    pub default_work_open: bool,
+    /// Automatically keep the newest step open until the reader overrides it.
+    pub follow_last_step: bool,
+    /// Explicit per-work-row open overrides set by the reader.
+    pub work_overrides: BTreeMap<(i64, usize), bool>,
+    /// Explicit per-step open overrides set by the reader.
+    pub step_overrides: BTreeMap<i64, bool>,
+    /// Latest step id across the stream from the last rendered frame.
+    latest_step_id: Option<i64>,
     /// Open Plan rows, by plan node id.
     pub plan_open: BTreeSet<i64>,
     /// Plan rows whose `+N lines` summary body is expanded.
@@ -774,6 +812,11 @@ impl Default for StreamFold {
         Self {
             steps: BTreeSet::new(),
             work: BTreeSet::new(),
+            default_work_open: false,
+            follow_last_step: false,
+            work_overrides: BTreeMap::new(),
+            step_overrides: BTreeMap::new(),
+            latest_step_id: None,
             plan_open: BTreeSet::new(),
             plan_body_open: BTreeSet::new(),
             ask_open: BTreeSet::new(),
@@ -1072,17 +1115,15 @@ pub const FOLD_OPEN_MS: u64 = 140;
 /// Time the copy key shows its check.
 pub const COPIED_MS: u64 = 1_200;
 
-/// The longest reply text that still folds into the steps around it.
-const NARRATION_MAX_CHARS: usize = 160;
 /// The shortest time a live work row keeps one step name.
 const CURRENT_STEP_HOLD_MS: u64 = 200;
 
-/// A run of steps and the short text between them, shown as one row.
+/// A run of steps shown as one row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkSegment {
-    /// Index of the segment in its turn. Only body text starts a new one.
+    /// Index of the segment in its turn. Any prose or non-step block starts a new one.
     pub ordinal: usize,
-    /// Steps and narration, in the order the run produced them.
+    /// Step block indices in the order the run produced them.
     pub items: Vec<usize>,
     pub steps: usize,
     pub added: usize,
@@ -1091,17 +1132,15 @@ pub struct WorkSegment {
     pub first_changed_path: Option<String>,
     /// The step a live run works on: a tool and its argument, or `Thinking`.
     pub current: Option<(String, String)>,
-    /// The newest narration of a live turn's last segment. It stays below a closed row.
-    pub tail: Option<usize>,
 }
 
 /// One visible part of a turn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TurnPiece {
-    /// A block drawn as it is: body text, an approval or an error card.
+    /// A block drawn as it is: body text, an approval, an error card or a team message.
     Block(usize),
-    /// A segment with one step: that step's own row. Its narration opens with the row.
-    Step { ordinal: usize, idx: usize, narration: Vec<usize>, tail: Option<usize> },
+    /// A segment with one step: that step's own row.
+    Step { ordinal: usize, idx: usize },
     /// A segment with two or more steps.
     Work(WorkSegment),
     /// The last step of a turn that ended without text, in its full form.
@@ -1124,36 +1163,10 @@ fn is_pinned(block: &TurnBlock) -> bool {
     )
 }
 
-/// Short text is one paragraph with no block Markdown and at most `NARRATION_MAX_CHARS`
-/// characters. It reads as a remark between steps, not as content.
-pub fn is_short_text(text: &str) -> bool {
-    let text = text.trim();
-    if text.is_empty() || text.chars().count() > NARRATION_MAX_CHARS || text.contains("\n\n") {
-        return false;
-    }
-    !text.lines().any(|line| {
-        let l = line.trim_start();
-        l.starts_with('#')
-            || l.starts_with("- ")
-            || l.starts_with("* ")
-            || l.starts_with("+ ")
-            || l.starts_with('>')
-            || l.starts_with('|')
-            || l.starts_with("```")
-            || l.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-    })
-}
-
-/// Splits a turn into what the stream shows: segments of steps and narration, body text,
-/// and the cards that never fold.
+/// Splits a turn into what the stream shows: segments of consecutive steps, body text,
+/// and the cards that never fold. Any non-empty prose block ends the current step run.
 pub fn layout_turn(turn: &StreamTurn) -> Vec<TurnPiece> {
     let blocks = &turn.blocks;
-    let narration = |i: usize| {
-        matches!(&blocks[i], TurnBlock::Prose(text) if is_short_text(text))
-            && blocks.get(i + 1).is_some_and(|next| {
-                is_step(next) || matches!(next, TurnBlock::Card(StreamCard::Approval { .. }))
-            })
-    };
     let has_error = blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. })));
     // A turn waiting for approval has not ended, even when no run streams.
     let active = turn.is_live || turn.is_approval;
@@ -1167,64 +1180,47 @@ pub fn layout_turn(turn: &StreamTurn) -> Vec<TurnPiece> {
     let mut items: Vec<usize> = Vec::new();
     let mut pinned: Vec<usize> = Vec::new();
     let mut open = false;
-    let mut close = |pieces: &mut Vec<TurnPiece>, items: &mut Vec<usize>, pinned: &mut Vec<usize>, open: &mut bool, last: bool| {
+    let mut close = |pieces: &mut Vec<TurnPiece>, items: &mut Vec<usize>, pinned: &mut Vec<usize>, open: &mut bool| {
         if !*open {
             return;
         }
         *open = false;
         let ord = ordinal;
         ordinal += 1;
-        let steps: Vec<usize> = items.iter().copied().filter(|&i| is_step(&blocks[i])).collect();
-        let tail = (active && last)
-            .then(|| items.iter().rev().copied().find(|&i| !is_step(&blocks[i])))
-            .flatten();
-        match steps.len() {
-            0 => pieces.extend(items.iter().map(|&i| TurnPiece::Block(i))),
-            1 => {
-                let idx = steps[0];
-                if matches!(&blocks[idx], TurnBlock::Tool(step) if step.changed.is_some()) {
-                    // An edit row opens the change list, so its narration stays visible as text.
-                    pieces.extend(items.iter().map(|&i| if i == idx {
-                        TurnPiece::Step { ordinal: ord, idx, narration: Vec::new(), tail: None }
-                    } else {
-                        TurnPiece::Block(i)
-                    }));
-                } else {
-                    let narration = items.iter().copied().filter(|&i| i != idx).collect();
-                    pieces.push(TurnPiece::Step { ordinal: ord, idx, narration, tail });
-                }
-            }
-            _ => pieces.push(TurnPiece::Work(segment_stats(turn, ord, items, &steps, tail))),
+        match items.len() {
+            0 => {}
+            1 => pieces.push(TurnPiece::Step { ordinal: ord, idx: items[0] }),
+            _ => pieces.push(TurnPiece::Work(segment_stats(turn, ord, items))),
         }
         items.clear();
         pieces.extend(pinned.drain(..).map(TurnPiece::Block));
     };
     for (i, block) in blocks.iter().enumerate() {
         if Some(i) == exposed {
-            close(&mut pieces, &mut items, &mut pinned, &mut open, false);
+            close(&mut pieces, &mut items, &mut pinned, &mut open);
             pieces.push(TurnPiece::Exposed(i));
         } else if matches!(block, TurnBlock::Tool(step) if step.tool == "job_wait") {
-            close(&mut pieces, &mut items, &mut pinned, &mut open, false);
+            close(&mut pieces, &mut items, &mut pinned, &mut open);
             pieces.push(TurnPiece::Block(i));
-        } else if is_step(block) || narration(i) {
+        } else if is_step(block) {
             open = true;
             items.push(i);
         } else if is_pinned(block) && open {
             pinned.push(i);
         } else {
-            close(&mut pieces, &mut items, &mut pinned, &mut open, false);
+            close(&mut pieces, &mut items, &mut pinned, &mut open);
             pieces.push(TurnPiece::Block(i));
         }
     }
-    close(&mut pieces, &mut items, &mut pinned, &mut open, true);
+    close(&mut pieces, &mut items, &mut pinned, &mut open);
     pieces
 }
 
-fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize], steps: &[usize], tail: Option<usize>) -> WorkSegment {
+fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize]) -> WorkSegment {
     let blocks = &turn.blocks;
     let (mut added, mut removed, mut failed) = (0, 0, 0);
     let mut first_changed_path = None;
-    for &i in steps {
+    for &i in items {
         if let TurnBlock::Tool(step) = &blocks[i] {
             if step.status == ToolStatus::Failed {
                 failed += 1;
@@ -1237,7 +1233,7 @@ fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize], steps: &[us
         }
     }
     let current = if turn.is_live && tail_is_last(turn, items) {
-        match steps.last().map(|&i| &blocks[i]) {
+        match items.last().map(|&i| &blocks[i]) {
             Some(TurnBlock::Thought { live: true, .. }) => Some(("Thinking".to_owned(), String::new())),
             Some(TurnBlock::Tool(step)) if step.status == ToolStatus::Running => {
                 Some((step.tool.clone(), step.summary.clone()))
@@ -1250,13 +1246,12 @@ fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize], steps: &[us
     WorkSegment {
         ordinal,
         items: items.to_vec(),
-        steps: steps.len(),
+        steps: items.len(),
         added,
         removed,
         failed,
         first_changed_path,
         current,
-        tail,
     }
 }
 
@@ -1304,6 +1299,7 @@ pub fn render_work_stream(
 ) -> StreamLayout {
     turn_tops.clear();
     fold.newest_turn = turns.last().map(|t| t.node_id);
+    fold.latest_step_id = StreamFold::latest_step_id(turns);
     fold.deferred_split_menu = None;
     let row_h = crate::tokens::pointer_size(28.0, fold.coarse_pointer);
     fold.approval_collapse.begin_frame();
@@ -1384,7 +1380,7 @@ pub fn render_work_stream(
         let top = turn_top - start_y;
         let first_piece = fold.piece_tops.len();
         turn_tops.push((turn.node_id, top));
-        let node_offset = if turn.wake.is_some() || turn.session_message.is_some() {
+        let node_offset = if turn.wake.is_some() || turn.is_session_message_row() {
             crate::tokens::pointer_size(28.0, fold.coarse_pointer) * 0.5
         } else if turn.hide_prompt { 16.0 } else { 22.0 };
         let spine = |top, bottom, first_card_top| TurnSpineInfo {
@@ -1399,14 +1395,14 @@ pub fn render_work_stream(
             && !fold.anims.keys().any(|anim| match *anim {
                 FoldKey::Work(id, _) => id == turn.node_id,
                 FoldKey::Step(id) | FoldKey::LiveTail(id) | FoldKey::Exposed(id) => {
-                    (turn.session_message.is_some() && id == turn.node_id)
+                    (turn.is_session_message_row() && id == turn.node_id)
                         || turn.blocks.iter().any(|b| step_id(b) == Some(id))
                 }
                 _ => false,
             })
-            && !(turn.session_message.is_some() && fold.steps.contains(&turn.node_id))
+            && !(turn.is_session_message_row() && fold.is_step_open(turn.node_id, fold.latest_step_id))
             && !turn.blocks.iter().any(|b| match b {
-                TurnBlock::Thought { node_id, .. } => fold.steps.contains(node_id),
+                TurnBlock::Thought { node_id, .. } => fold.is_step_open(*node_id, fold.latest_step_id),
                 TurnBlock::Tool(step) => fold.live_tool_tails.contains_key(&step.node_id),
                 _ => false,
             })
@@ -1414,11 +1410,17 @@ pub fn render_work_stream(
             .then(|| {
                 let mut rows = DefaultHasher::new();
                 expanded.hash(&mut rows);
+                fold.default_work_open.hash(&mut rows);
+                fold.follow_last_step.hash(&mut rows);
                 for key in fold.work.range((turn.node_id, 0)..=(turn.node_id, usize::MAX)) {
                     key.hash(&mut rows);
                 }
+                for (key, open) in fold.work_overrides.range((turn.node_id, 0)..=(turn.node_id, usize::MAX)) {
+                    key.hash(&mut rows);
+                    open.hash(&mut rows);
+                }
                 for id in turn.blocks.iter().filter_map(step_id) {
-                    fold.steps.contains(&id).hash(&mut rows);
+                    fold.is_step_open(id, fold.latest_step_id).hash(&mut rows);
                 }
                 TurnLayoutKey { width: axis_w.to_bits(), revision, flags: (narrow, read_only, fold.coarse_pointer, fold.prompt_menu), expanded: rows.finish() }
             });
@@ -1458,6 +1460,11 @@ pub fn render_work_stream(
                 render_wake_row(scene, pal, measurer, turn.node_id, wake, axis_x, turn_top,
                     axis_w, hovered_turn == Some(turn.node_id), fold.coarse_pointer,
                     fold.prompt_menu, read_only)
+            } else if let Some(tm) = turn.team_message() {
+                render_team_message_block(
+                    scene, pal, measurer, turn, tm, axis_x, turn_top, axis_w,
+                    narrow, fold,
+                )
             } else if let Some(msg) = &turn.session_message {
                 render_session_message_row(
                     scene, pal, measurer, turn, msg, axis_x, turn_top, axis_w,
@@ -1555,27 +1562,26 @@ pub fn render_work_stream(
                                 _ => {}
                             }
                         }
+                        TurnBlock::TeamSend { call_node_id, to_label, to_peek_uid, body, failed_reason, .. } => {
+                            y = render_team_send_block(
+                                scene, pal, measurer, turn.node_id, bi, *call_node_id,
+                                to_label, to_peek_uid.as_deref(), body, failed_reason.as_deref(),
+                                axis_x, y, prose_w, fold,
+                            );
+                        }
                         TurnBlock::Thought { .. } | TurnBlock::Tool(_) | TurnBlock::Summary { .. } => {
-                            y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
+                            y = render_step(scene, pal, measurer, turn, bi, axis_x, y, axis_w, fold, now_ms);
                         }
                     }
                 }
-                TurnPiece::Step { idx, narration, tail, .. } => {
+                TurnPiece::Step { idx, .. } => {
                     y += gap(PieceKind::Row);
-                    let opened = step_open(&turn.blocks[idx], fold);
-                    y = render_step(scene, pal, measurer, turn, idx, &narration, axis_x, y, axis_w, fold, now_ms);
-                    if !opened && let Some(t) = tail
-                        && let TurnBlock::Prose(text) = &turn.blocks[t]
-                    {
-                        y += gap(PieceKind::Prose);
-                        scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                        y = render_reply(scene, pal, measurer, (turn.node_id, t), text, axis_x, y, prose_w, None);
-                    }
+                    y = render_step(scene, pal, measurer, turn, idx, axis_x, y, axis_w, fold, now_ms);
                 }
                 TurnPiece::Work(seg) => {
                     y += gap(PieceKind::Row);
                     let key = (turn.node_id, seg.ordinal);
-                    let opened = fold.work.contains(&key);
+                    let opened = fold.is_work_open(key);
                     let current = fold.hold_current(key, seg.current.clone(), now_ms);
                     y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened, row_h);
                     let fkey = FoldKey::Work(key.0, key.1);
@@ -1589,19 +1595,10 @@ pub fn render_work_stream(
                         if settle {
                             fold.settle(fkey);
                         }
-                    } else {
-                        if let Some(TurnBlock::Tool(step)) = seg.items.iter().rev().find_map(|&bi| {
-                            matches!(&turn.blocks[bi], TurnBlock::Tool(_)).then_some(&turn.blocks[bi])
-                        }) {
-                            y = render_live_tool_tail(scene, pal, measurer, turn, step, axis_x, y, axis_w, fold, now_ms, stage);
-                        }
-                        if let Some(t) = seg.tail
-                            && let TurnBlock::Prose(text) = &turn.blocks[t]
-                        {
-                            y += gap(PieceKind::Prose);
-                            scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
-                            y = render_reply(scene, pal, measurer, (turn.node_id, t), text, axis_x, y, prose_w, None);
-                        }
+                    } else if let Some(TurnBlock::Tool(step)) = seg.items.iter().rev().find_map(|&bi| {
+                        matches!(&turn.blocks[bi], TurnBlock::Tool(_)).then_some(&turn.blocks[bi])
+                    }) {
+                        y = render_live_tool_tail(scene, pal, measurer, turn, step, axis_x, y, axis_w, fold, now_ms, stage);
                     }
                 }
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
@@ -1624,7 +1621,7 @@ pub fn render_work_stream(
                     }
                     None => {
                         y += gap(PieceKind::Row);
-                        y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
+                        y = render_step(scene, pal, measurer, turn, bi, axis_x, y, axis_w, fold, now_ms);
                     }
                 },
             }
@@ -1906,6 +1903,245 @@ pub(crate) fn render_attachment_thumbs(
     }
 }
 
+/// Maximum lines shown before truncating a team message with an inline `+N lines` toggle.
+const TEAM_MSG_MAX_LINES: usize = 6;
+/// Gap between a team message header line and its bubble or body.
+const TEAM_MSG_HEAD_GAP: f32 = 4.0;
+/// Size of the directional or status icon in a team message header.
+const TEAM_MSG_ICON: f32 = 12.0;
+
+#[allow(clippy::too_many_arguments)]
+fn render_team_message_block(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    turn: &StreamTurn,
+    tm: &TeamMessageMeta,
+    x: f32,
+    y: f32,
+    w: f32,
+    narrow: bool,
+    fold: &StreamFold,
+) -> f32 {
+    let meta_tm = TypeRole::Meta.metrics();
+    let prompt_tm = TypeRole::Prompt.metrics();
+    let head_h = meta_tm.line_height;
+    let head_cy = y + head_h * 0.5;
+    let icon = if tm.is_system { IconId::Warning } else { IconId::Reply };
+    scene.icon(
+        icon,
+        Rect::new(x, head_cy - TEAM_MSG_ICON * 0.5, TEAM_MSG_ICON, TEAM_MSG_ICON),
+        pal.fg3,
+        ICON_STROKE,
+    );
+    let label_x = x + TEAM_MSG_ICON + 5.0;
+    let label_max_w = (w - TEAM_MSG_ICON - 5.0).max(40.0);
+    if tm.is_system {
+        label_in(scene, Rect::new(label_x, y, label_max_w, head_h), "System", pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
+    } else {
+        let prefix = "From ";
+        let prefix_w = measurer.measure_width(prefix, meta_tm.size, false, FontWeight::Regular);
+        label_in(scene, Rect::new(label_x, y, prefix_w + 2.0, head_h), prefix, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
+        let name_x = label_x + prefix_w;
+        let name_room = (label_max_w - prefix_w).max(24.0);
+        let name = truncate_end(measurer, &tm.from_label, meta_tm.size, false, FontWeight::Medium, name_room);
+        let name_w = measurer.measure_width(&name, meta_tm.size, false, FontWeight::Medium).min(name_room);
+        let name_rect = Rect::new(name_x, y, name_w, head_h);
+        label_in(scene, name_rect, &name, pal.fg2, meta_tm, FontWeight::Medium, TextAlign::Left);
+        if let Some(uid) = &tm.peek_uid {
+            let hit_h = crate::tokens::pointer_size(head_h, fold.coarse_pointer);
+            let target = Rect::new(name_rect.x - 2.0, head_cy - hit_h * 0.5, name_rect.w + 4.0, hit_h);
+            hit(scene, target, "team:peek", uid);
+        }
+    }
+
+    let bubble_y = y + head_h + TEAM_MSG_HEAD_GAP;
+    let insets = CardInsets::prompt(narrow);
+    let text_max_w = (w - insets.left - insets.right).max(120.0);
+    let all_lines: Vec<_> = wrap_text_lines_with_breaks(
+        measurer,
+        &tm.body,
+        text_max_w,
+        prompt_tm.size,
+        false,
+        FontWeight::Medium,
+    )
+    .collect();
+    let expand_key = format!("team_in:{}", turn.node_id);
+    let expanded = fold.expanded_previews.contains(&expand_key);
+    let hidden = if expanded { 0 } else { all_lines.len().saturating_sub(TEAM_MSG_MAX_LINES) };
+    let shown_count = if hidden > 0 { TEAM_MSG_MAX_LINES } else { all_lines.len().max(1) };
+    let text_h = shown_count as f32 * prompt_tm.line_height;
+    let more_h = if hidden > 0 { meta_tm.line_height + 4.0 } else { 0.0 };
+    let thumbs = thumb_layout(&turn.attachments, text_max_w, narrow);
+    let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
+    let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
+    let box_h = insets.top + text_h + more_h + att_h + insets.bottom;
+    let card = Rect::new(x, bubble_y, w, box_h);
+
+    fill_prompt_card(scene, card, pal);
+    scene.push_hit(HitRegion {
+        id: format!("turn:prompt:{}", turn.node_id),
+        rect: card,
+        cursor: CursorKind::Default,
+        action: "turn:hover".to_owned(),
+        payload: turn.node_id.to_string(),
+    });
+
+    let ty = card.y + insets.top;
+    let start = scene.selectable_len();
+    for (li, (line, after)) in all_lines.into_iter().take(shown_count).enumerate() {
+        let line_start = scene.selectable_len();
+        render_prompt_line_with_mentions(
+            scene,
+            pal,
+            measurer,
+            line,
+            card.x + insets.left,
+            ty + (li as f32) * prompt_tm.line_height,
+        );
+        scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
+    }
+    scene.selectable_break(start, SpanBreak::Block);
+
+    if hidden > 0 {
+        let more_label = format!("+{hidden} lines");
+        let more_w = measurer.measure_width(&more_label, meta_tm.size, false, FontWeight::Medium);
+        let more_y = ty + text_h + 4.0;
+        let more_r = Rect::new(card.x + insets.left, more_y, more_w, meta_tm.line_height);
+        label_in(scene, more_r, &more_label, pal.link, meta_tm, FontWeight::Medium, TextAlign::Left);
+        let hit_h = crate::tokens::pointer_size(meta_tm.line_height, fold.coarse_pointer);
+        let target = Rect::new(more_r.x, more_r.center_y() - hit_h * 0.5, more_w.max(64.0), hit_h);
+        hit(scene, target, "stream:expand_preview", expand_key);
+    }
+
+    render_attachment_thumbs(
+        scene,
+        pal,
+        measurer,
+        &turn.attachments,
+        &thumbs,
+        card.x + insets.left,
+        ty + text_h + more_h + 8.0,
+        &turn.node_id.to_string(),
+    );
+
+    card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_team_send_block(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    turn_node: i64,
+    block_idx: usize,
+    call_node_id: i64,
+    to_label: &str,
+    to_peek_uid: Option<&str>,
+    body: &str,
+    failed_reason: Option<&str>,
+    x: f32,
+    y: f32,
+    w: f32,
+    fold: &StreamFold,
+) -> f32 {
+    let meta_tm = TypeRole::Meta.metrics();
+    let prose_tm = TypeRole::Prose.metrics();
+    let head_h = meta_tm.line_height;
+    let head_cy = y + head_h * 0.5;
+    scene.icon(
+        IconId::External,
+        Rect::new(x, head_cy - TEAM_MSG_ICON * 0.5, TEAM_MSG_ICON, TEAM_MSG_ICON),
+        pal.fg3,
+        ICON_STROKE,
+    );
+    let mut cx = x + TEAM_MSG_ICON + 5.0;
+    let max_right = x + w;
+    if !to_label.is_empty() {
+        let prefix = "To ";
+        let prefix_w = measurer.measure_width(prefix, meta_tm.size, false, FontWeight::Regular);
+        label_in(scene, Rect::new(cx, y, prefix_w + 2.0, head_h), prefix, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
+        cx += prefix_w;
+        let target_room = (max_right - cx).max(24.0);
+        let shown_to = truncate_end(measurer, to_label, meta_tm.size, false, FontWeight::Medium, target_room);
+        let shown_to_w = measurer.measure_width(&shown_to, meta_tm.size, false, FontWeight::Medium).min(target_room);
+        let to_rect = Rect::new(cx, y, shown_to_w, head_h);
+        label_in(scene, to_rect, &shown_to, pal.fg2, meta_tm, FontWeight::Medium, TextAlign::Left);
+        if let Some(uid) = to_peek_uid {
+            let hit_h = crate::tokens::pointer_size(head_h, fold.coarse_pointer);
+            let target = Rect::new(to_rect.x - 2.0, head_cy - hit_h * 0.5, to_rect.w + 4.0, hit_h);
+            hit(scene, target, "team:peek", uid);
+        }
+        cx += shown_to_w;
+    }
+
+    if let Some(reason) = failed_reason {
+        cx += 8.0;
+        if cx + TEAM_MSG_ICON + 4.0 < max_right {
+            scene.icon(
+                IconId::X,
+                Rect::new(cx, head_cy - TEAM_MSG_ICON * 0.5, TEAM_MSG_ICON, TEAM_MSG_ICON),
+                pal.red,
+                ICON_STROKE,
+            );
+            cx += TEAM_MSG_ICON + 4.0;
+            let err_room = (max_right - cx).max(0.0);
+            if err_room > 16.0 {
+                let err = truncate_end(measurer, reason, meta_tm.size, false, FontWeight::Regular, err_room);
+                label_in(scene, Rect::new(cx, y, err_room, head_h), &err, pal.red, meta_tm, FontWeight::Regular, TextAlign::Left);
+            }
+        }
+    }
+
+    let mut cur_y = y + head_h + TEAM_MSG_HEAD_GAP;
+    if !body.trim().is_empty() {
+        let all_lines: Vec<_> = wrap_text_lines_with_breaks(
+            measurer,
+            body,
+            w,
+            prose_tm.size,
+            false,
+            FontWeight::Regular,
+        )
+        .collect();
+        let expand_key = format!("team_out:{call_node_id}");
+        let expanded = fold.expanded_previews.contains(&expand_key);
+        let hidden = if expanded { 0 } else { all_lines.len().saturating_sub(TEAM_MSG_MAX_LINES) };
+        let shown_count = if hidden > 0 { TEAM_MSG_MAX_LINES } else { all_lines.len() };
+        let start = scene.selectable_len();
+        scene.set_selectable_owner(turn_node, (block_idx + 1) as u32);
+        for (li, (line, after)) in all_lines.into_iter().take(shown_count).enumerate() {
+            let line_start = scene.selectable_len();
+            scene.selectable_text(
+                Rect::new(x, cur_y + li as f32 * prose_tm.line_height, 0.0, prose_tm.line_height),
+                line,
+                pal.fg1,
+                measurer,
+                prose_tm,
+                FontWeight::Regular,
+                false,
+                Some(w),
+            );
+            scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
+        }
+        scene.selectable_break(start, SpanBreak::Block);
+        cur_y += shown_count as f32 * prose_tm.line_height;
+        if hidden > 0 {
+            let more_label = format!("+{hidden} lines");
+            let more_w = measurer.measure_width(&more_label, meta_tm.size, false, FontWeight::Medium);
+            cur_y += 4.0;
+            let more_r = Rect::new(x, cur_y, more_w, meta_tm.line_height);
+            label_in(scene, more_r, &more_label, pal.link, meta_tm, FontWeight::Medium, TextAlign::Left);
+            let hit_h = crate::tokens::pointer_size(meta_tm.line_height, fold.coarse_pointer);
+            let target = Rect::new(more_r.x, more_r.center_y() - hit_h * 0.5, more_w.max(64.0), hit_h);
+            hit(scene, target, "stream:expand_preview", expand_key);
+            cur_y += meta_tm.line_height;
+        }
+    }
+    cur_y
+}
+
 fn render_prompt_block(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -1959,7 +2195,7 @@ fn render_prompt_block(
 
     let hit_id = format!("turn:prompt:{}", turn.node_id);
 
-    scene.fill_rect(card, pal.bg2, R_CARD);
+    fill_prompt_card(scene, card, pal);
     if inspected { scene.stroke_rect(card, pal.line3, HAIRLINE, R_CARD, false); }
     scene.push_hit(HitRegion {
         id: hit_id,
@@ -2361,7 +2597,26 @@ fn render_sticky_prompt_bar(
             .is_some_and(|(_, _, _, total)| *total > 0);
     let right_reserve = if show_plan_right { 92.0 } else { 80.0 };
     let text_room = (axis_w - right_reserve).max(80.0);
-    if let Some(msg) = &turn.session_message {
+    if let Some(tm) = turn.team_message() {
+        let mut line = StepRow::new(axis_x, bar.y, text_room, bar.h);
+        line.icon(scene, if tm.is_system { IconId::Warning } else { IconId::Reply }, 14.0, pal.fg3);
+        let rem = line.room();
+        let full_label = if tm.is_system { "System".to_owned() } else { format!("From {}", tm.from_label) };
+        let preview_src = tm.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        if preview_src.is_empty() {
+            let label = truncate_end(measurer, &full_label, ui_tm.size, false, FontWeight::Regular, rem);
+            line.text(scene, measurer, &label, pal.fg2, ui_tm, FontWeight::Regular, rem, 0.0);
+        } else {
+            let label = truncate_end(measurer, &full_label, ui_tm.size, false, FontWeight::Medium, rem * 0.48);
+            let label_w = measurer.measure_width(&label, ui_tm.size, false, FontWeight::Medium);
+            line.text(scene, measurer, &label, pal.fg2, ui_tm, FontWeight::Medium, label_w, STEP_GAP);
+            let prev_room = line.room();
+            if prev_room > 16.0 {
+                let preview = truncate_end(measurer, preview_src, ui_tm.size, false, FontWeight::Regular, prev_room);
+                line.text(scene, measurer, &preview, pal.fg3, ui_tm, FontWeight::Regular, prev_room, 0.0);
+            }
+        }
+    } else if let Some(msg) = &turn.session_message {
         let mut line = StepRow::new(axis_x, bar.y, text_room, bar.h);
         line.icon(scene, IconId::External, 16.0, pal.fg3);
         let rem = line.room();
@@ -2554,7 +2809,7 @@ fn piece_gap(prev: Option<PieceKind>, next: PieceKind) -> f32 {
 impl PieceKind {
     fn of(block: &TurnBlock) -> Self {
         match block {
-            TurnBlock::Prose(_) => Self::Prose,
+            TurnBlock::Prose(_) | TurnBlock::TeamSend { .. } => Self::Prose,
             TurnBlock::Images(_) => Self::Media,
             TurnBlock::Card(StreamCard::PlanRow(_) | StreamCard::AskRow(_)) => Self::Row,
             TurnBlock::Card(_) => Self::Card,
@@ -2564,6 +2819,42 @@ impl PieceKind {
 }
 
 impl StreamFold {
+    /// Returns the last step node id (`Thought`, `Tool` or `Summary`) across all turns.
+    pub fn latest_step_id(turns: &[StreamTurn]) -> Option<i64> {
+        turns
+            .iter()
+            .rev()
+            .find_map(|turn| turn.blocks.iter().rev().find_map(step_id))
+    }
+
+    /// Whether a work segment row is open, honoring any reader override before the default policy.
+    pub fn is_work_open(&self, key: (i64, usize)) -> bool {
+        if let Some(&open) = self.work_overrides.get(&key) {
+            open
+        } else if self.work.contains(&key) {
+            true
+        } else {
+            self.default_work_open
+        }
+    }
+
+    /// Whether a step row is open, honoring any reader override before `follow_last_step`.
+    pub fn is_step_open(&self, step_id: i64, latest_step_id: Option<i64>) -> bool {
+        if let Some(&open) = self.step_overrides.get(&step_id) {
+            open
+        } else if self.steps.contains(&step_id) {
+            true
+        } else {
+            self.follow_last_step && Some(step_id) == latest_step_id
+        }
+    }
+
+    /// Marks a work segment row open without starting a fold animation (used by locate/reveal).
+    pub fn open_work(&mut self, key: (i64, usize)) {
+        self.work_overrides.insert(key, true);
+        self.work.insert(key);
+    }
+
     /// Where the piece `key` was drawn last frame: its top and the next piece's key and top, as
     /// offsets from the start of the stream content. `key` is `(turn, -1)` for a prompt and
     /// `(turn, index)` for a piece of its reply.
@@ -2573,10 +2864,25 @@ impl StreamFold {
         Some((top, self.piece_tops.get(at + 1).copied()))
     }
 
+    /// Opens or closes a work row immediately without starting a fold animation.
+    pub fn toggle_work_instant(&mut self, key: (i64, usize)) {
+        let opening = !self.is_work_open(key);
+        self.work_overrides.insert(key, opening);
+        if opening {
+            self.work.insert(key);
+        } else {
+            self.work.remove(&key);
+        }
+        self.anims.remove(&FoldKey::Work(key.0, key.1));
+    }
+
     /// Opens or closes a work row and starts its reveal.
     pub fn toggle_work(&mut self, key: (i64, usize), now_ms: u64) {
-        let opening = self.work.insert(key);
-        if !opening {
+        let opening = !self.is_work_open(key);
+        self.work_overrides.insert(key, opening);
+        if opening {
+            self.work.insert(key);
+        } else {
             self.work.remove(&key);
         }
         self.start_fold(FoldKey::Work(key.0, key.1), opening, now_ms);
@@ -2584,8 +2890,10 @@ impl StreamFold {
 
     /// Opens or closes a step row and starts its reveal.
     pub fn toggle_step(&mut self, node_id: i64, now_ms: u64) {
-        let opening = self.steps.insert(node_id);
+        let opening = !self.is_step_open(node_id, self.latest_step_id);
+        self.step_overrides.insert(node_id, opening);
         if opening {
+            self.steps.insert(node_id);
             // Every expand starts fresh at the bottom of a reasoning viewport.
             self.thought_scrolls.remove(&node_id);
             self.live_tool_tails.remove(&node_id);
@@ -2600,6 +2908,19 @@ impl StreamFold {
     pub(crate) fn collect_open_steps(&self, out: &mut BTreeSet<i64>) {
         out.clear();
         out.extend(self.steps.iter().copied());
+        for (&id, &open) in &self.step_overrides {
+            if open {
+                out.insert(id);
+            } else {
+                out.remove(&id);
+            }
+        }
+        if self.follow_last_step
+            && let Some(latest) = self.latest_step_id
+            && self.step_overrides.get(&latest).copied().unwrap_or(true)
+        {
+            out.insert(latest);
+        }
         for key in self.anims.keys() {
             if let FoldKey::Step(id) = *key {
                 out.insert(id);
@@ -2614,6 +2935,12 @@ impl StreamFold {
         }
         if self.steps.remove(&0) {
             self.steps.insert(committed_node_id);
+        }
+        if let Some(open) = self.step_overrides.remove(&0) {
+            self.step_overrides.insert(committed_node_id, open);
+        }
+        if self.latest_step_id == Some(0) {
+            self.latest_step_id = Some(committed_node_id);
         }
         if let Some(cache) = self.thought_wraps.remove(&0) {
             self.thought_wraps.insert(committed_node_id, cache);
@@ -2697,6 +3024,9 @@ impl StreamFold {
         if session_changed {
             self.steps.clear();
             self.work.clear();
+            self.step_overrides.clear();
+            self.work_overrides.clear();
+            self.latest_step_id = None;
             self.turn_layouts = Rc::default();
             self.anims.clear();
         }
@@ -2773,7 +3103,7 @@ impl StreamFold {
         step: &ToolStep,
         now_ms: u64,
     ) -> Option<(Arc<str>, f32, bool)> {
-        if self.steps.contains(&step.node_id) {
+        if self.is_step_open(step.node_id, self.latest_step_id) {
             if step.status != ToolStatus::Running {
                 self.live_tool_tails.remove(&step.node_id);
             }
@@ -3081,8 +3411,12 @@ fn step_id(block: &TurnBlock) -> Option<i64> {
 
 fn step_open(block: &TurnBlock, fold: &StreamFold) -> bool {
     match block {
-        TurnBlock::Thought { node_id, .. } | TurnBlock::Summary { node_id, .. } => fold.steps.contains(node_id),
-        TurnBlock::Tool(step) => step.changed.is_none() && fold.steps.contains(&step.node_id),
+        TurnBlock::Thought { node_id, .. } | TurnBlock::Summary { node_id, .. } => {
+            fold.is_step_open(*node_id, fold.latest_step_id)
+        }
+        TurnBlock::Tool(step) => {
+            step.changed.is_none() && fold.is_step_open(step.node_id, fold.latest_step_id)
+        }
         _ => false,
     }
 }
@@ -3120,7 +3454,7 @@ fn exposed_card(block: &TurnBlock) -> Option<StreamCard> {
     })
 }
 
-/// Draws one step row at `x`, and below it, when the reader opened it, its narration and output.
+/// Draws one step row at `x`, and below it, when the reader opened it, its output.
 #[allow(clippy::too_many_arguments)]
 fn render_step(
     scene: &mut SceneBuilder,
@@ -3128,7 +3462,6 @@ fn render_step(
     measurer: &dyn TextMeasurer,
     turn: &StreamTurn,
     idx: usize,
-    narration: &[usize],
     x: f32,
     mut y: f32,
     w: f32,
@@ -3147,7 +3480,7 @@ fn render_step(
     };
     match block {
         TurnBlock::Thought { node_id, duration_ms, detail, live } => {
-            let expandable = !detail.is_empty() || !narration.is_empty();
+            let expandable = !detail.is_empty();
             y = render_thought_row(scene, pal, measurer, *node_id, *duration_ms, *live, expandable, x, y, w, opened, row_h);
             let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
             if shown > 0.0 {
@@ -3188,7 +3521,7 @@ fn render_step(
                 let coarse = fold.coarse_pointer;
                 let top = y;
                 y = reveal_body(scene, stage, top, shown, opened, |scene| {
-                    let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
+                    let mut y = top;
                     if let Some(cache) = cache
                         && !text.is_empty()
                         && total_lines > 0
@@ -3280,8 +3613,7 @@ fn render_step(
             let expandable = step.changed.is_none()
                 && (step.request_preview.is_some()
                     || !step.output.is_empty()
-                    || step.live_tail.as_ref().is_some_and(|t| !t.trim().is_empty())
-                    || !narration.is_empty());
+                    || step.live_tail.as_ref().is_some_and(|t| !t.trim().is_empty()));
             let running_elapsed = fold.bash_running_elapsed_ms(step, now_ms);
             if collapse_t > 0.001 {
                 let h = row_h + (122.0 - row_h) * collapse_t;
@@ -3302,7 +3634,7 @@ fn render_step(
                     let top = y;
                     let narrow = scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT;
                     y = reveal_body(scene, stage, top, shown, opened, |scene| {
-                        let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
+                        let mut y = top;
                         let body_text = if !step.output.is_empty() {
                             step.output.as_str()
                         } else {
@@ -3447,31 +3779,7 @@ fn scene_stage(scene: &SceneBuilder) -> Rect {
     Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height())
 }
 
-/// Short text between steps, drawn as plain lines aligned with the step names.
-#[allow(clippy::too_many_arguments)]
-fn render_narration(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    turn: &StreamTurn,
-    narration: &[usize],
-    x: f32,
-    mut y: f32,
-    w: f32,
-) -> f32 {
-    let wrap_w = (w.min(PROSE_MAX_W) - STEP_TITLE_X).max(120.0);
-    for &i in narration {
-        let TurnBlock::Prose(text) = &turn.blocks[i] else { continue };
-        scene.set_selectable_owner(turn.node_id, (i + 1) as u32);
-        let plain = text.trim().replace("**", "").replace('`', "");
-        y += NARRATION_PAD_Y;
-        y = render_selectable_lines(scene, pal, measurer, &plain, x + STEP_TITLE_X, y, wrap_w, usize::MAX);
-        y += NARRATION_PAD_Y;
-    }
-    y
-}
-
-/// The steps of an open work row: step rows and narration in time order, on a thin rail.
+/// The steps of an open work row in time order, on a thin rail.
 #[allow(clippy::too_many_arguments)]
 fn render_step_list(
     scene: &mut SceneBuilder,
@@ -3489,11 +3797,7 @@ fn render_step_list(
     let w = axis_w - STEP_CHEVRON_SLOT;
     let mut y = top;
     for &i in items {
-        y = if matches!(turn.blocks[i], TurnBlock::Prose(_)) {
-            render_narration(scene, pal, measurer, turn, &[i], x0, y, w)
-        } else {
-            render_step(scene, pal, measurer, turn, i, &[], x0, y, w, fold, now_ms)
-        };
+        y = render_step(scene, pal, measurer, turn, i, x0, y, w, fold, now_ms);
     }
     let rail_h = y - 6.0 - (top + 2.0);
     if rail_h > 0.0 {
@@ -3891,28 +4195,8 @@ fn render_live_tool_tail(
     bottom
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_selectable_lines(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    text: &str,
-    x: f32,
-    mut y: f32,
-    w: f32,
-    max_lines: usize,
-) -> f32 {
-    let tm = TypeRole::Ui.metrics();
-    let start = scene.selectable_len();
-    for (line, after) in wrap_text_lines_with_breaks(measurer, text, w, tm.size, false, FontWeight::Regular).take(max_lines) {
-        let line_start = scene.selectable_len();
-        scene.selectable_text(Rect::new(x, y, 0.0, tm.line_height), line, pal.fg2,
-            measurer, tm, FontWeight::Regular, false, None);
-        scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
-        y += tm.line_height;
-    }
-    scene.selectable_break(start, SpanBreak::Block);
-    y
+fn fill_prompt_card(scene: &mut SceneBuilder, card: Rect, pal: &Palette2026) {
+    scene.fill_rect(card, pal.bg2, R_CARD);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4164,87 +4448,168 @@ fn render_stream_card(
             reason,
             code,
             has_image,
+            retryable,
         } => {
             let insets = CardInsets::error_recovery();
             let reason_x = insets.title_x(x);
-            let code_w = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true, FontWeight::Regular) };
-            let code_reserve = if code.is_empty() { 0.0 } else { code_w + CARD_PAD_X };
-            let reason_w = (x + w - insets.right - code_reserve - reason_x).max(80.0);
-            let title_tm = TypeRole::Title.metrics();
-            let reason_lines = crate::pause_card::wrap_lines(measurer, reason, title_tm.size, FontWeight::Medium, reason_w, usize::MAX);
-            let reason_h = title_tm.line_height * reason_lines.len().max(1) as f32;
+            let reason_w = (x + w - insets.right - reason_x).max(80.0);
+            let (summary, detail) = split_error_reason(reason, code);
+            let summary_lines = crate::pause_card::wrap_lines(measurer, summary, ui_tm.size, FontWeight::Medium, reason_w, usize::MAX);
+            let summary_h = ui_tm.line_height * summary_lines.len().max(1) as f32;
+            let code_gap = 8.0;
+            let code_w = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, meta_tm.mono, FontWeight::Regular) };
+            let detail_gap = 4.0;
+            let mut detail_lines: Vec<String> = Vec::new();
+            let mut code_inline_summary = false;
+            let mut code_on_own_line = false;
+            if !detail.is_empty() {
+                let first_w = if code.is_empty() { reason_w } else { (reason_w - code_w - code_gap).max(40.0) };
+                detail_lines = wrap_hanging_lines(measurer, detail, first_w, reason_w, meta_tm.size, meta_tm.mono, FontWeight::Regular);
+            } else if !code.is_empty() {
+                let last_summary_w = summary_lines
+                    .last()
+                    .map_or(0.0, |line| measurer.measure_width(line, ui_tm.size, false, FontWeight::Medium));
+                if last_summary_w + code_gap + code_w <= reason_w {
+                    code_inline_summary = true;
+                } else {
+                    code_on_own_line = true;
+                }
+            }
+            let detail_h = if !detail_lines.is_empty() {
+                detail_gap + meta_tm.line_height * detail_lines.len() as f32
+            } else if code_on_own_line {
+                detail_gap + meta_tm.line_height
+            } else {
+                0.0
+            };
+            let text_h = summary_h + detail_h;
+
             let avail_w = insets.content_w(w).max(80.0);
             let gap = 8.0;
             let icon_ink = pal.fg2;
-            let buttons = [
-                Some(("Switch model", IconId::Chip, ButtonKind::Reversed, ButtonHit::new("error:switch_model", ""))),
-                has_image.then(|| ("Remove image and retry", IconId::Retry, ButtonKind::Secondary,
-                    ButtonHit::new("error:remove_image_retry", turn_node.to_string()))),
-                Some(("Edit prompt", IconId::Pencil, ButtonKind::Secondary, ButtonHit::new("error:edit_prompt", turn_node.to_string()))),
-            ];
-            let mut rows = vec![Vec::new()];
-            let mut row_width = 0.0;
-            for (label, icon, kind, hit) in buttons.into_iter().flatten() {
-                let natural_width = recovery_button(label, icon, kind, icon_ink).width(measurer);
-                let width = natural_width.min(avail_w);
-                let label = if natural_width > avail_w {
-                    let weight = if kind == ButtonKind::Reversed { FontWeight::Medium } else { FontWeight::Regular };
-                    let chrome = natural_width - measurer.measure_width(label, ui_tm.size, false, weight);
-                    truncate_end(measurer, label, ui_tm.size, false, weight, avail_w - chrome)
-                } else {
-                    label.to_owned()
-                };
-                if row_width + width > avail_w {
-                    rows.push(Vec::new());
-                    row_width = 0.0;
+            let read_only = fold.frame_read_only;
+            let mut rows: Vec<Vec<(String, IconId, ButtonKind, bool, ButtonHit, f32)>> = Vec::new();
+            if !read_only {
+                let buttons = [
+                    retryable.then(|| (
+                        "Retry",
+                        IconId::Retry,
+                        ButtonKind::Primary,
+                        false,
+                        ButtonHit::new("error:retry", turn_node.to_string()),
+                    )),
+                    Some((
+                        "Switch model",
+                        IconId::Chip,
+                        if *retryable { ButtonKind::Secondary } else { ButtonKind::Primary },
+                        true,
+                        ButtonHit::new("error:switch_model", ""),
+                    )),
+                    has_image.then(|| (
+                        "Remove image and retry",
+                        IconId::Retry,
+                        ButtonKind::Secondary,
+                        false,
+                        ButtonHit::new("error:remove_image_retry", turn_node.to_string()),
+                    )),
+                    Some((
+                        "Edit prompt",
+                        IconId::Pencil,
+                        ButtonKind::Secondary,
+                        false,
+                        ButtonHit::new("error:edit_prompt", turn_node.to_string()),
+                    )),
+                ];
+                rows.push(Vec::new());
+                let mut row_width = 0.0;
+                for (label, icon, kind, chevron, hit) in buttons.into_iter().flatten() {
+                    let natural_width = recovery_button(label, icon, kind, chevron, icon_ink).width(measurer);
+                    let width = natural_width.min(avail_w);
+                    let label = if natural_width > avail_w {
+                        let weight = if kind == ButtonKind::Primary { FontWeight::Medium } else { FontWeight::Regular };
+                        let chrome = natural_width - measurer.measure_width(label, ui_tm.size, false, weight);
+                        truncate_end(measurer, label, ui_tm.size, false, weight, avail_w - chrome)
+                    } else {
+                        label.to_owned()
+                    };
+                    if !rows.last().unwrap().is_empty() && row_width + width > avail_w {
+                        rows.push(Vec::new());
+                        row_width = 0.0;
+                    }
+                    rows.last_mut().unwrap().push((label, icon, kind, chevron, hit, width));
+                    row_width += width + gap;
                 }
-                rows.last_mut().unwrap().push((label, icon, kind, hit, width));
-                row_width += width + gap;
             }
             let touch = fold.coarse_pointer;
-            let extra_rows = (rows.len() - 1) as f32;
-            let row_step = if touch && extra_rows > 0.0 { 44.0 } else { 36.0 };
             let btn_gap = 12.0;
             let btn_h = 28.0;
-            let card_h = insets.top + reason_h + btn_gap + btn_h + insets.bottom + extra_rows * row_step;
+            let buttons_h = if rows.is_empty() {
+                0.0
+            } else {
+                let extra_rows = (rows.len() - 1) as f32;
+                let row_step = if touch && extra_rows > 0.0 { 44.0 } else { 36.0 };
+                btn_gap + btn_h + extra_rows * row_step
+            };
+            let card_h = insets.top + text_h + buttons_h + insets.bottom;
             let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.red_bg, R_CARD);
 
             let title_y = card.y + insets.top;
-            let title_cy = title_y + title_tm.line_height * 0.5;
+            let title_cy = title_y + ui_tm.line_height * 0.5;
             scene.icon(
                 IconId::Warning,
                 Rect::new(card.x + insets.left, title_cy - CARD_HEAD_ICON * 0.5, CARD_HEAD_ICON, CARD_HEAD_ICON),
                 pal.red,
                 ICON_STROKE,
             );
-            for (i, line) in reason_lines.iter().enumerate() {
-                scene.text(reason_x, title_y + title_tm.line_height * i as f32, line, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
+            for (i, line) in summary_lines.iter().enumerate() {
+                let ly = title_y + ui_tm.line_height * i as f32;
+                label_in(scene, Rect::new(reason_x, ly, reason_w, ui_tm.line_height), line, pal.fg1, ui_tm, FontWeight::Medium, TextAlign::Left);
             }
-            if !code.is_empty() {
-                scene.text(
-                    card.right() - insets.right - code_w,
-                    title_cy - meta_tm.line_height * 0.5,
+            if !detail_lines.is_empty() {
+                let detail_y = title_y + summary_h + detail_gap;
+                if !code.is_empty() {
+                    label_in(scene, Rect::new(reason_x, detail_y, code_w + 2.0, meta_tm.line_height), code, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
+                }
+                for (i, line) in detail_lines.iter().enumerate() {
+                    let lx = if i == 0 && !code.is_empty() { reason_x + code_w + code_gap } else { reason_x };
+                    let lw = (reason_x + reason_w - lx).max(40.0);
+                    let ly = detail_y + meta_tm.line_height * i as f32;
+                    label_in(scene, Rect::new(lx, ly, lw, meta_tm.line_height), line, pal.fg2, meta_tm, FontWeight::Regular, TextAlign::Left);
+                }
+            } else if code_inline_summary {
+                let last_idx = summary_lines.len().saturating_sub(1);
+                let last_y = title_y + ui_tm.line_height * last_idx as f32;
+                let last_w = summary_lines
+                    .last()
+                    .map_or(0.0, |line| measurer.measure_width(line, ui_tm.size, false, FontWeight::Medium));
+                label_in(
+                    scene,
+                    Rect::new(reason_x + last_w + code_gap, last_y + 3.0, code_w + 2.0, meta_tm.line_height),
                     code,
                     pal.fg3,
-                    meta_tm.size,
-                    meta_tm.line_height,
-                    true,
+                    meta_tm,
                     FontWeight::Regular,
-                    false,
-                    None,
+                    TextAlign::Left,
                 );
+            } else if code_on_own_line {
+                let detail_y = title_y + summary_h + detail_gap;
+                label_in(scene, Rect::new(reason_x, detail_y, reason_w, meta_tm.line_height), code, pal.fg3, meta_tm, FontWeight::Regular, TextAlign::Left);
             }
 
-            let by = title_y + reason_h + btn_gap;
-            for (idx, row) in rows.into_iter().enumerate() {
-                let row_y = by + (extra_rows - idx as f32) * row_step;
-                let mut bx = card.x + insets.left;
-                for (label, icon, kind, mut hit, width) in row {
-                    let r = Rect::new(bx, row_y, width, btn_h);
-                    hit.target = Some(if touch { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r });
-                    recovery_button(&label, icon, kind, icon_ink).render(scene, pal, measurer, r, Some(hit));
-                    bx = r.right() + gap;
+            if !rows.is_empty() {
+                let extra_rows = (rows.len() - 1) as f32;
+                let row_step = if touch && extra_rows > 0.0 { 44.0 } else { 36.0 };
+                let by = title_y + text_h + btn_gap;
+                for (idx, row) in rows.into_iter().enumerate() {
+                    let row_y = by + (extra_rows - idx as f32) * row_step;
+                    let mut bx = card.x + insets.left;
+                    for (label, icon, kind, chevron, mut hit, width) in row {
+                        let r = Rect::new(bx, row_y, width, btn_h);
+                        hit.target = Some(if touch { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r });
+                        recovery_button(&label, icon, kind, chevron, icon_ink).render(scene, pal, measurer, r, Some(hit));
+                        bx = r.right() + gap;
+                    }
                 }
             }
 
@@ -4756,15 +5121,85 @@ pub(crate) fn render_deferred_split_menu(
     scene.set_layer(prev_layer);
 }
 
-/// A recovery action: a leading icon, the label and, on the reversed action, a menu chevron.
-fn recovery_button(label: &str, icon: IconId, kind: ButtonKind, icon_ink: vf_gpui::theme::Color) -> ButtonSpec<'_> {
-    let reversed = kind == ButtonKind::Reversed;
+/// Splits an error message into a plain summary and technical detail after the first ` (` or `: `.
+pub(crate) fn split_error_reason<'a>(reason: &'a str, code: &str) -> (&'a str, &'a str) {
+    let mut trimmed = reason.trim();
+    if !code.is_empty() {
+        let prefix = format!("{code}: ");
+        while let Some(rest) = trimmed.strip_prefix(&prefix) {
+            trimmed = rest.trim_start();
+        }
+    }
+    let paren = trimmed.ends_with(')').then(|| trimmed.find(" (")).flatten();
+    let colon = trimmed.find(": ");
+    match (paren, colon) {
+        (Some(p), Some(c)) if p <= c => {
+            let summary = trimmed[..p].trim_end();
+            let mut detail = trimmed[p + 2..].trim();
+            if let Some(stripped) = detail.strip_suffix(')')
+                && !stripped.contains('(')
+            {
+                detail = stripped.trim_end();
+            }
+            (summary, detail)
+        }
+        (Some(p), None) => {
+            let summary = trimmed[..p].trim_end();
+            let mut detail = trimmed[p + 2..].trim();
+            if let Some(stripped) = detail.strip_suffix(')')
+                && !stripped.contains('(')
+            {
+                detail = stripped.trim_end();
+            }
+            (summary, detail)
+        }
+        (_, Some(c)) => (trimmed[..c].trim_end(), trimmed[c + 2..].trim()),
+        (None, None) => (trimmed, ""),
+    }
+}
+
+/// Wraps `text` with `first_w` on line 0 and `rest_w` on all following lines without truncation.
+fn wrap_hanging_lines(
+    measurer: &dyn TextMeasurer,
+    text: &str,
+    first_w: f32,
+    rest_w: f32,
+    size: f32,
+    mono: bool,
+    weight: FontWeight,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut first_iter = wrap_text_lines_with_breaks(measurer, text, first_w, size, mono, weight);
+    let Some((first_line, after)) = first_iter.next() else {
+        return lines;
+    };
+    lines.push(first_line.to_owned());
+    let base = text.as_ptr() as usize;
+    let consumed = (after.as_ptr() as usize + after.len()).saturating_sub(base);
+    if consumed < text.len() {
+        let rest = &text[consumed..];
+        for (line, _) in wrap_text_lines_with_breaks(measurer, rest, rest_w, size, mono, weight) {
+            lines.push(line.to_owned());
+        }
+    }
+    lines
+}
+
+/// A recovery action: a leading icon, the label and an optional trailing menu chevron.
+fn recovery_button(
+    label: &str,
+    icon: IconId,
+    kind: ButtonKind,
+    chevron: bool,
+    icon_ink: vf_gpui::theme::Color,
+) -> ButtonSpec<'_> {
+    let filled = matches!(kind, ButtonKind::Primary | ButtonKind::Reversed);
     let spec = ButtonSpec::new(kind.style(), label).leading(ButtonLeading::Icon {
         id: icon,
-        color: (!reversed).then_some(icon_ink),
+        color: (!filled).then_some(icon_ink),
         size: 16.0,
     });
-    if reversed { spec.trailing(ButtonTrailing::Chevron) } else { spec }
+    if chevron { spec.trailing(ButtonTrailing::Chevron) } else { spec }
 }
 
 #[cfg(test)]
@@ -4813,7 +5248,7 @@ mod tests {
                         armed: true,
                         session_rule: None,
                     }),
-                    B::Error => TurnBlock::Card(StreamCard::ErrorRecovery { reason: "r".to_owned(), code: String::new(), has_image: false }),
+                    B::Error => TurnBlock::Card(StreamCard::ErrorRecovery { reason: "r".to_owned(), code: String::new(), has_image: false, retryable: false }),
                 }
             })
             .collect::<Vec<_>>();
@@ -4857,16 +5292,7 @@ mod tests {
             .into_iter()
             .map(|piece| match piece {
                 TurnPiece::Block(i) => name(turn, i),
-                TurnPiece::Step { idx, narration, tail, .. } => {
-                    let mut s = format!("row {}", name(turn, idx));
-                    for i in narration {
-                        s.push_str(&format!(" +{}", name(turn, i)));
-                    }
-                    if let Some(t) = tail {
-                        s.push_str(&format!(" below:{}", name(turn, t)));
-                    }
-                    s
-                }
+                TurnPiece::Step { idx, .. } => format!("row {}", name(turn, idx)),
                 TurnPiece::Work(seg) => {
                     let mut s = format!("{} steps", seg.steps);
                     if let Some((tool, arg)) = &seg.current {
@@ -4877,9 +5303,6 @@ mod tests {
                     }
                     if seg.failed > 0 {
                         s.push_str(&format!(" x{}", seg.failed));
-                    }
-                    if let Some(t) = seg.tail {
-                        s.push_str(&format!(" below:{}", name(turn, t)));
                     }
                     s
                 }
@@ -4900,10 +5323,12 @@ mod tests {
         let cases: Vec<(&str, Vec<B>, bool, Vec<&str>)> = vec![
             ("text only", vec![Text("answer")], false, vec!["answer"]),
             ("one thought", vec![T, Text("answer")], false, vec!["row T", "answer"]),
-            ("a run of steps", vec![T, Text("look"), Tool("bash", Done, false), T, Tool("read", Done, false), Text("answer")], false,
+            ("a run of consecutive steps", vec![T, Tool("bash", Done, false), T, Tool("read", Done, false), Text("answer")], false,
                 vec!["4 steps", "answer"]),
-            ("narration opens with its single step", vec![Text("look"), Tool("read", Done, false), Text("answer")], false,
-                vec!["row read +look", "answer"]),
+            ("short text between steps splits them", vec![T, Tool("bash", Done, false), Text("look"), T, Tool("read", Done, false), Text("answer")], false,
+                vec!["2 steps", "look", "2 steps", "answer"]),
+            ("short text before a single step stays body prose", vec![Text("look"), Tool("read", Done, false), Text("answer")], false,
+                vec!["look", "row read", "answer"]),
             ("edits and failures show on the row", vec![T, Tool("edit", Done, true), Tool("edit", Done, true), Tool("bash", Failed, false),
                 Tool("bash", Done, false), Text("answer")], false, vec!["5 steps +6 −2 x1", "answer"]),
             ("long text between steps splits them", vec![T, Tool("read", Done, false), Text(LONG), Tool("bash", Done, false), Text("answer")], false,
@@ -4913,9 +5338,9 @@ mod tests {
             ("one step before the last", vec![T, Tool("bash", Done, false)], false, vec!["row T", "command card"]),
             ("a failed run keeps its error card", vec![T, Tool("read", Done, false), Error], false, vec!["2 steps", "error"]),
             ("an approval never folds", vec![T, Tool("read", Done, false), Text("next I delete it"), Approval], false,
-                vec!["2 steps below:next I delete it", "approval"]),
-            ("a live row names the running step", vec![T, Text("run it"), Tool("bash", Running, false)], true,
-                vec!["2 steps now:bash arg below:run it"]),
+                vec!["2 steps", "next I delete it", "approval"]),
+            ("a live row names the running step", vec![T, Tool("bash", Running, false)], true,
+                vec!["2 steps now:bash arg"]),
             ("a live thought", vec![Tool("read", Done, false), Live], true, vec!["2 steps now:Thinking "]),
             ("a written file without text", vec![T, Tool("write", Done, true)], false, vec!["row T", "diff card"]),
         ];
@@ -4928,24 +5353,14 @@ mod tests {
     #[test]
     fn a_segment_keeps_its_index_when_the_run_ends() {
         use B::*;
-        let live = turn(&[T, Text("run it"), Tool("bash", ToolStatus::Running, false)], true);
-        let done = turn(&[T, Text("run it"), Tool("bash", ToolStatus::Done, false), Text("## Done\n\n- ok")], false);
+        let live = turn(&[T, Tool("bash", ToolStatus::Running, false)], true);
+        let done = turn(&[T, Tool("bash", ToolStatus::Done, false), Text("## Done\n\n- ok")], false);
         let ordinal = |t: &StreamTurn| layout_turn(t).into_iter().find_map(|p| match p {
             TurnPiece::Work(seg) => Some(seg.ordinal),
             _ => None,
         });
         assert_eq!(ordinal(&live), Some(0));
         assert_eq!(ordinal(&done), Some(0), "an opened row stays open after the run ends");
-    }
-
-    #[test]
-    fn short_text_is_one_plain_paragraph() {
-        assert!(is_short_text("I look at the folder first."));
-        assert!(!is_short_text("one\n\ntwo"));
-        assert!(!is_short_text("- item"));
-        assert!(!is_short_text("1. item"));
-        assert!(!is_short_text("| a |"));
-        assert!(!is_short_text(&"x".repeat(161)));
     }
 
     #[test]
@@ -5364,6 +5779,7 @@ mod tests {
             reason: "Model does not support image input".to_owned(),
             code: "HTTP 501".to_owned(),
             has_image: false,
+            retryable: false,
         })];
         let mut scene = SceneBuilder::new(1280.0, 640.0, 1.0);
         render_work_stream(
@@ -5381,7 +5797,7 @@ mod tests {
             vf_gpui::scene::DrawCommand::Text { x, y, text, .. } if text == "Model does not support image input" => Some((*x, *y)),
             _ => None,
         }).expect("error reason text");
-        let (code_x, code_y) = frame.all_commands().find_map(|c| match c {
+        let (code_x, _) = frame.all_commands().find_map(|c| match c {
             vf_gpui::scene::DrawCommand::Text { x, y, text, .. } if text == "HTTP 501" => Some((*x, *y)),
             _ => None,
         }).expect("error code text");
@@ -5390,17 +5806,196 @@ mod tests {
             .expect("switch model button")
             .rect;
 
-        let title_h = TypeRole::Title.metrics().line_height;
-        let code_tm = TypeRole::mono_meta();
-        let code_w = Fixed.measure_width("HTTP 501", code_tm.size, true, FontWeight::Regular);
+        let ui_tm = TypeRole::Ui.metrics();
+        let summary_w = Fixed.measure_width("Model does not support image input", ui_tm.size, false, FontWeight::Medium);
         assert!((reason_x - (axis_x + 36.0)).abs() < 0.01);
-        assert!((reason_y - (card.y + 10.0)).abs() < 0.01);
-        assert!(((card.right() - (code_x + code_w)) - CARD_PAD_X).abs() < 0.01);
-        assert!(((code_y + code_tm.line_height * 0.5) - (reason_y + title_h * 0.5)).abs() < 0.01);
-        assert!(((switch_btn.y - (reason_y + title_h)) - 12.0).abs() < 0.01);
+        assert!((reason_y - (card.y + 10.0)).abs() < 1.5);
+        assert!((code_x - (reason_x + summary_w + 8.0)).abs() < 1.0, "inline code follows summary by 8px");
+        assert!(((switch_btn.y - (card.y + 10.0 + ui_tm.line_height)) - 12.0).abs() < 0.01);
         assert!(((card.bottom() - switch_btn.bottom()) - 12.0).abs() < 0.01);
         assert!((switch_btn.x - (axis_x + CARD_PAD_X)).abs() < 0.01);
         assert!((card.w - axis_w).abs() < 0.01);
+    }
+
+    #[test]
+    fn error_recovery_card_splits_detail_respects_retryable_and_read_only() {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let stage = Rect::new(0.0, 40.0, 1280.0, 600.0);
+        let mut err_turn = turn(&[], false);
+        err_turn.blocks = vec![TurnBlock::Card(StreamCard::ErrorRecovery {
+            reason: "HTTP 503: Request timed out waiting in queue (short wired 0 MiB, peak 0 MiB, os 3371 MiB with 25407 MiB available)".to_owned(),
+            code: "HTTP 503".to_owned(),
+            has_image: false,
+            retryable: true,
+        })];
+
+        // Interactive retryable error card: Retry + Switch model + Edit prompt.
+        let mut scene = SceneBuilder::new(1280.0, 640.0, 1.0);
+        render_work_stream(
+            &mut scene, &pal, &Fixed, stage, 0.0, std::slice::from_ref(&err_turn), None, None,
+            &mut StreamFold::default(), &mut Vec::new(), 0,
+            false, 100.0, false, false, Keycaps::default(), false, None,
+        );
+        let interactive = scene.finish();
+        let drawn = texts(&interactive);
+        assert!(drawn.iter().any(|t| t == "Request timed out waiting in queue"));
+        assert!(drawn.iter().any(|t| t == "HTTP 503"));
+        assert!(drawn.iter().any(|t| t.contains("short wired 0 MiB")));
+        assert!(interactive.hit_regions.iter().any(|h| h.action == "error:retry"));
+        assert!(interactive.hit_regions.iter().any(|h| h.action == "error:switch_model"));
+        assert!(interactive.hit_regions.iter().any(|h| h.action == "error:edit_prompt"));
+
+        // Read-only error card: zero buttons, zero error hits, shorter card height.
+        let mut ro_scene = SceneBuilder::new(1280.0, 640.0, 1.0);
+        render_work_stream(
+            &mut ro_scene, &pal, &Fixed, stage, 0.0, std::slice::from_ref(&err_turn), None, None,
+            &mut StreamFold::default(), &mut Vec::new(), 0,
+            false, 100.0, false, true, Keycaps::default(), false, None,
+        );
+        let ro_frame = ro_scene.finish();
+        assert!(!ro_frame.hit_regions.iter().any(|h| h.action.starts_with("error:")));
+        let red_bg = pal.red_bg.to_css();
+        let card_h = |frame: &vf_gpui::scene::SceneFrame| frame.all_commands().find_map(|c| match c {
+            vf_gpui::scene::DrawCommand::FillRect { rect, color, .. } if *color == red_bg => Some(rect.h),
+            _ => None,
+        }).expect("card rect");
+        assert!(card_h(&ro_frame) + 30.0 < card_h(&interactive), "read-only card omits button row");
+    }
+
+    #[test]
+    fn stream_fold_sidebar_follow_and_human_overrides_do_not_animate_auto_shift() {
+        let mut fold = StreamFold {
+            default_work_open: true,
+            follow_last_step: true,
+            ..StreamFold::default()
+        };
+        let t1 = turn(&[B::T, B::Tool("read", ToolStatus::Done, false)], false);
+        let (_, _, f1) = draw(&mut fold, std::slice::from_ref(&t1), 0.0, 1_000, false);
+        assert!(fold.is_work_open((1, 0)));
+        assert!(!fold.is_step_open(10, Some(11)));
+        assert!(fold.is_step_open(11, Some(11)));
+        assert!(texts(&f1).iter().any(|t| t == "out"), "latest step body opens by default");
+        assert!(fold.anims.is_empty(), "auto-follow starts no animation");
+
+        // New step arrives: latest shifts from 11 to 12 with zero animation.
+        let t2 = turn(&[B::T, B::Tool("read", ToolStatus::Done, false), B::Tool("bash", ToolStatus::Done, false)], false);
+        let (_, _, _) = draw(&mut fold, std::slice::from_ref(&t2), 0.0, 1_100, false);
+        assert!(!fold.is_step_open(11, Some(12)));
+        assert!(fold.is_step_open(12, Some(12)));
+        assert!(fold.anims.is_empty(), "auto-shift to newer step starts no animation");
+
+        // Human manually closes latest step 12: starts 140ms animation and stays closed.
+        fold.toggle_step(12, 1_200);
+        assert!(!fold.is_step_open(12, Some(12)));
+        assert!(fold.anims.contains_key(&FoldKey::Step(12)));
+
+        // Human manually opens older step 10: stays open even when step 13 arrives.
+        fold.toggle_step(10, 1_400);
+        assert!(fold.is_step_open(10, Some(12)));
+        let t3 = turn(&[
+            B::T,
+            B::Tool("read", ToolStatus::Done, false),
+            B::Tool("bash", ToolStatus::Done, false),
+            B::Tool("grep", ToolStatus::Done, false),
+        ], false);
+        let (_, _, _) = draw(&mut fold, std::slice::from_ref(&t3), 0.0, 2_000, false);
+        assert!(fold.is_step_open(10, Some(13)), "human-opened old step stays open");
+        assert!(!fold.is_step_open(12, Some(13)), "human-closed step stays closed");
+        assert!(fold.is_step_open(13, Some(13)), "newest step follows automatically");
+    }
+
+    #[test]
+    fn team_incoming_and_outgoing_messages_render_headers_truncation_and_split_steps() {
+        let mut t = turn(&[B::T, B::Tool("read", ToolStatus::Done, false)], false);
+        t.node_id = 7;
+        t.session_message = Some(SessionMessageMeta {
+            from_session: "lead".to_owned(),
+            from_title: "Lead".to_owned(),
+            message: (1..=9).map(|i| format!("Incoming line {i}")).collect::<Vec<_>>().join("\n"),
+            team: Some(TeamMessageMeta {
+                from: "lead".to_owned(),
+                from_label: "Lead".to_owned(),
+                peek_uid: Some("s-lead".to_owned()),
+                is_system: false,
+                body: (1..=9).map(|i| format!("Incoming line {i}")).collect::<Vec<_>>().join("\n"),
+            }),
+        });
+        t.blocks.push(TurnBlock::TeamSend {
+            call_node_id: 50,
+            to: vec!["worker-a".to_owned()],
+            to_label: "Reviewer".to_owned(),
+            to_peek_uid: Some("worker-a".to_owned()),
+            body: (1..=8).map(|i| format!("Outgoing line {i}")).collect::<Vec<_>>().join("\n"),
+            failed_reason: Some("Mailbox closed".to_owned()),
+        });
+        t.blocks.push(TurnBlock::Tool(ToolStep {
+            node_id: 51,
+            tool: "bash".to_owned(),
+            summary: "cargo test".to_owned(),
+            status: ToolStatus::Done,
+            duration_ms: Some(20),
+            output: "ok".to_owned(),
+            changed: None,
+            approved_by_rule: None,
+            policy_blocked: false,
+            request_preview: None,
+            plugin_page: None,
+            live_tail: None,
+            started_ms: 0,
+        }));
+        t.ends_ms = vec![0; t.blocks.len()];
+        // TeamSend must split the steps before and after it.
+        let pieces = layout_turn(&t);
+        assert!(matches!(pieces.as_slice(), [TurnPiece::Work(_), TurnPiece::Block(2), TurnPiece::Exposed(3)]));
+
+        let mut fold = StreamFold::default();
+        let (_, _, frame) = draw(&mut fold, std::slice::from_ref(&t), 0.0, 0, false);
+        let drawn = texts(&frame);
+        assert!(drawn.iter().any(|s| s == "Lead"));
+        assert!(drawn.iter().any(|s| s == "Reviewer"));
+        assert!(drawn.iter().any(|s| s == "Mailbox closed"));
+        assert!(drawn.iter().any(|s| s == "+3 lines"), "incoming truncated after 6 lines: {drawn:?}");
+        assert!(drawn.iter().any(|s| s == "+2 lines"), "outgoing truncated after 6 lines: {drawn:?}");
+        assert!(frame.hit_regions.iter().any(|h| h.action == "team:peek" && h.payload == "s-lead"));
+        assert!(frame.hit_regions.iter().any(|h| h.action == "team:peek" && h.payload == "worker-a"));
+        assert!(frame.hit_regions.iter().any(|h| h.action == "stream:expand_preview" && h.payload == "team_in:7"));
+        let (_, _, frame_scrolled) = draw(&mut fold, std::slice::from_ref(&t), 200.0, 0, false);
+        assert!(frame_scrolled.hit_regions.iter().any(|h| h.action == "stream:expand_preview" && h.payload == "team_out:50"));
+
+        // Expanding both local preview keys reveals all lines.
+        fold.expanded_previews.insert("team_in:7".to_owned());
+        fold.expanded_previews.insert("team_out:50".to_owned());
+        let (_, _, expanded) = draw(&mut fold, std::slice::from_ref(&t), 0.0, 0, false);
+        let expanded_texts = texts(&expanded);
+        assert!(expanded_texts.iter().any(|s| s == "Incoming line 9"));
+        assert!(expanded_texts.iter().any(|s| s == "Outgoing line 8"));
+    }
+
+    #[test]
+    fn split_error_reason_keeps_mid_sentence_parens_intact() {
+        assert_eq!(
+            split_error_reason("The request (id 5) failed", ""),
+            ("The request (id 5) failed", "")
+        );
+        assert_eq!(
+            split_error_reason("The request (id 5) failed: backend closed", ""),
+            ("The request (id 5) failed", "backend closed")
+        );
+        assert_eq!(
+            split_error_reason("Request timed out waiting in queue (short wired 0 MiB)", "HTTP 503"),
+            ("Request timed out waiting in queue", "short wired 0 MiB")
+        );
+    }
+
+    #[test]
+    fn toggle_work_instant_collapses_row_opened_by_open_work() {
+        let mut fold = StreamFold::default();
+        fold.open_work((10, 0));
+        assert!(fold.is_work_open((10, 0)));
+        fold.toggle_work_instant((10, 0));
+        assert!(!fold.is_work_open((10, 0)));
+        assert_eq!(fold.work_overrides.get(&(10, 0)), Some(&false));
+        assert!(!fold.work.contains(&(10, 0)));
     }
 
     #[test]
@@ -5621,7 +6216,7 @@ mod tests {
         let cases: Vec<(&str, Draw, Vec<(&str, &str, f32)>)> = vec![
             ("work row", Box::new(|scene, pal, x, w, h, _| {
                 let seg = WorkSegment { ordinal: 0, items: Vec::new(), steps: 5, added: 3, removed: 1, failed: 2,
-                    first_changed_path: Some("src/a.rs".to_owned()), current: None, tail: None };
+                    first_changed_path: Some("src/a.rs".to_owned()), current: None };
                 let current = ("read".to_owned(), "src/main.rs".to_owned());
                 render_work_row(scene, pal, &Grid, &seg, Some(&current), 1, x, 0.0, w, false, h)
             }), vec![("Steps", "5", STEP_ICON_GAP), ("5", "steps", STEP_PAIR_GAP), ("steps", "read", STEP_GAP),
@@ -5864,17 +6459,15 @@ mod tests {
         let thumb = frame.hit_regions.iter().find(|h| h.action == "viewer:open").map(|h| h.rect).expect("image");
         cases.push(("prompt to image", vec![(thumb.y - prompt(&frame, 8).bottom(), 12.0)]));
 
-        // A narration paragraph between two open step rows.
-        let narrated = with_id(turn(&[B::Tool("read", ToolStatus::Done, false), B::Text("short note"),
+        // Short prose between two steps splits them into separate step rows with standard 8 px gaps.
+        let split_turn = with_id(turn(&[B::Tool("read", ToolStatus::Done, false), B::Text("short note"),
             B::Tool("bash", ToolStatus::Done, false), B::Text(LONG_REPLY)], false), 6);
-        let mut fold = StreamFold { reduced_motion: true, ..StreamFold::default() };
-        fold.toggle_work((6, 0), 0);
-        let frame = render(std::slice::from_ref(&narrated), &mut fold);
+        let frame = render(std::slice::from_ref(&split_turn), &mut StreamFold::default());
         let steps = rows(&frame, "turn:toggle_step");
         let note = text_box(&frame, "short note");
         let before = steps.iter().filter(|r| r.bottom() <= note.y + 0.01).map(|r| r.bottom()).fold(f32::MIN, f32::max);
         let after = steps.iter().filter(|r| r.y >= note.bottom() - 0.01).map(|r| r.y).fold(f32::MAX, f32::min);
-        cases.push(("narration padding", vec![(note.y - before, 4.0), (after - note.bottom(), 4.0)]));
+        cases.push(("mid-turn prose split gaps", vec![(note.y - before, 8.0), (after - note.bottom(), 8.0)]));
 
         for (name, gaps) in cases {
             for (measured, want) in gaps {

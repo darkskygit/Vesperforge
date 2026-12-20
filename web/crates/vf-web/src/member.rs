@@ -31,6 +31,7 @@ impl MemberView {
             || action == "branch:prev_sibling"
             || action == "branch:next_sibling"
             || action == "error:edit_prompt"
+            || action == "error:retry"
             || action == "error:remove_image"
             || action == "error:remove_image_retry"
             || action == "card:adopt"

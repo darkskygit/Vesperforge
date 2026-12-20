@@ -63,6 +63,26 @@ impl VfWebApp {
         else {
             return false;
         };
+        let restored_attachments: Vec<DraftAttachment> = node
+            .blobs
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| DraftAttachment {
+                id: format!("blob-{idx}"),
+                name: if b.slot.starts_with("attachment:") {
+                    String::new()
+                } else {
+                    b.slot.clone()
+                },
+                mime: b.mime.clone(),
+                byte_len: b.byte_len,
+                size: b.image_size,
+                preview: None,
+                state: AttachmentUploadState::Ready {
+                    recipe_hash: b.content_hash.clone(),
+                },
+            })
+            .collect();
         self.composer.begin_fork_edit(
             &session_uid,
             &branch_id,
@@ -72,6 +92,12 @@ impl VfWebApp {
                 original_body: node.body.clone(),
             },
         );
+        if !restored_attachments.is_empty() {
+            self.composer.clear_attachments(&session_uid, &branch_id);
+            for att in restored_attachments {
+                self.composer.add_attachment(&session_uid, &branch_id, att);
+            }
+        }
         self.composer.focused = true;
         intents.push(ClientIntent::FocusComposer);
         true
@@ -116,12 +142,17 @@ impl VfWebApp {
                 if sid != source_session && self.state.nodes.is_empty() {
                     // An edited prompt carried to a new session stays with a single agent.
                     self.launchpad_team = None;
+                    self.launchpad_worktree = false;
                     self.composer
                         .clear_branch_draft(&source_session, &source_branch);
                     self.composer
                         .seed_branch_draft(sid, bid, pending.text, pending.attachments);
-                    self.composer.focused = true;
-                    self.frame_intents.push(ClientIntent::FocusComposer);
+                    if let Some(intent) = self.submit_composer(sid, bid) {
+                        self.frame_intents.push(intent);
+                    } else {
+                        self.composer.focused = true;
+                        self.frame_intents.push(ClientIntent::FocusComposer);
+                    }
                 }
             }
         }

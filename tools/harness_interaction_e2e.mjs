@@ -1155,28 +1155,31 @@ async function main() {
     await open(toolSession);
     await until("final reply on canvas", () => hasText("FINAL_TWO"), 8000).catch(() => null);
     await waitFrames(2);
-    // Closed by default: one 28 px row above the answer, no step on canvas.
+    // Closed by default: mid-turn prose splits the leading thought from the "3 steps" work row.
     const closedBoxes = await textBoxes();
     const stepsBox = closedBoxes.find(b => b.text === "steps");
-    const countBox = closedBoxes.find(b => b.text === "4" && stepsBox && Math.abs(b.y + 10 - (stepsBox.y + 9)) < 4);
+    const countBox = closedBoxes.find(b => b.text === "3" && stepsBox && Math.abs(b.y + 10 - (stepsBox.y + 9)) < 4);
+    const textOneY = closedBoxes.find(b => b.text.includes("TEXT_ONE"))?.y ?? NaN;
     const finalY = closedBoxes.find(b => b.text.includes("FINAL_TWO"))?.y ?? NaN;
     const workRow = await hit("turn:toggle_work");
-    check(Boolean(stepsBox && countBox) && stepsBox.y < finalY, `a finished turn folds its steps into "4 steps" above the answer (${stepsBox?.y} < ${finalY})`);
+    check(Boolean(stepsBox && countBox) && textOneY < stepsBox.y && stepsBox.y < finalY,
+      `mid-turn prose splits the steps into "3 steps" above the answer (${textOneY} < ${stepsBox?.y} < ${finalY})`);
     check(workRow?.rect.h === 28, `the work row is one 28 px line (${workRow?.rect.h})`);
-    const leaked = closedBoxes.filter(b => b.y < finalY && (/^Thought|^Thinking/.test(b.text) || b.text.includes("TEXT_ONE") || b.text === "ls" || b.text === "read"));
-    check(leaked.length === 0, `no step or narration shows while folded (${JSON.stringify(leaked.map(b => b.text))})`);
+    const leaked = closedBoxes.filter(b => b.y > textOneY && b.y < finalY && (/^Thought|^Thinking/.test(b.text) || b.text === "ls" || b.text === "read"));
+    check(leaked.length === 0, `no folded step shows while closed (${JSON.stringify(leaked.map(b => b.text))})`);
     await shot("collapsed");
     await click("turn:toggle_work");
     const foldSettled = () => evaluate("vfObserved.frame?.next_timer_ms == null");
-    await until("steps expanded", async () => (await hasText("TEXT_ONE")) && (await foldSettled()), 3000).catch(() => null);
+    const hasExact = t => textBoxes().then(bs => bs.some(b => b.text === t));
+    await until("steps expanded", async () => (await hasExact("ls")) && (await foldSettled()), 3000).catch(() => null);
     await waitFrames(2);
     const boxes = await textBoxes();
     const yOf = pred => boxes.find(pred)?.y ?? NaN;
     const thoughts = boxes.filter(b => /^Thought/.test(b.text));
     const order = [
-      ["summary", yOf(b => b.text === "steps")],
       ["thought1", thoughts[0]?.y ?? NaN],
       ["text1", yOf(b => b.text.includes("TEXT_ONE"))],
+      ["summary", yOf(b => b.text === "steps")],
       ["bash", yOf(b => b.text === "ls")],
       ["thought2", thoughts[1]?.y ?? NaN],
       ["read", yOf(b => b.text === "read")],
@@ -1184,7 +1187,7 @@ async function main() {
     ];
     log(`  order ${JSON.stringify(order)}`);
     check(order.every(([, y]) => Number.isFinite(y)) && order.every(([, y], i) => i === 0 || order[i - 1][1] < y),
-      "opened: summary < thought1 < text1 < bash < thought2 < read < final text");
+      "opened: thought1 < text1 < summary < bash < thought2 < read < final text");
     // Each tool row shows how long the tool ran, from the result the kernel recorded.
     const lsY = yOf(b => b.text === "ls");
     const durations = boxes.filter(b => /^\d+(\.\d)?s$/.test(b.text) && Math.abs(b.y - lsY) < 6);
@@ -1203,8 +1206,9 @@ async function main() {
     await shot("expanded");
     await click("turn:toggle_step", String(bashNode?.id));
     await click("turn:toggle_work");
-    await until("steps folded", async () => !(await hasText("TEXT_ONE")), 3000).catch(() => null);
-    check(!(await hasText("TEXT_ONE")) && (await hasText("steps")), "a second click folds the steps again");
+    const bashStepVisible = () => hits().then(hs => hs.some(h => h.action === "turn:toggle_step" && h.payload === String(bashNode?.id)));
+    await until("steps folded", async () => !(await bashStepVisible()), 3000).catch(() => null);
+    check(!(await bashStepVisible()) && (await hasText("steps")), "a second click folds the steps again");
     // The fold motion ends: a folded stream at rest paints no more frames.
     await move(5, 5);
     const foldIdle = await waitIdleFrames("folded stream");
@@ -1621,15 +1625,16 @@ async function main() {
     await until("the sent draft stays gone after a reload", async () =>
       (await composerValue()) === "" && await evaluate(`localStorage.getItem(${draftKey}) === null`), 5000);
 
-    // A live run is one row naming the running step, with the model's last remark below it.
+    // Mid-turn prose splits the live run so the remark renders above the running 28 px step row.
     const slowSession = await api("/v1/sessions", { cwd: workspace });
     await open(slowSession);
     await sendPrompt("SLOW 跑一个慢命令");
     const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("cat ") || t.includes("slow-done")), 8000).catch(() => false);
     const liveTexts = await texts();
-    const liveRow = await hit("turn:toggle_work");
-    check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
-      "a live run is one 28 px row with the running command, and the last remark stays below it");
+    const liveStepHits = (await hits()).filter(h => h.action === "turn:toggle_step");
+    const liveRow = liveStepHits.at(-1);
+    check(Boolean(liveSeen) && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
+      "a live run keeps mid-turn prose visible above the 28 px running step row");
     await shot("running");
     // While the run works: typing turns the primary key into `Steer ↵` with a stop icon and `⌥↵ queue`
     // beside it, and `⌥↵` puts the draft in the tray.
@@ -1664,7 +1669,7 @@ async function main() {
     check(queueRows.length === 3 && tail < tray, `three queued rows sit above the input and the stream tail stays above them (${tail} < ${tray})`);
     await shot("running-queued");
     const queuedSent = state.requests.length;
-    await click("turn:toggle_work");
+    if (liveRow?.payload) await click("turn:toggle_step", liveRow.payload);
     // Unblock the FIFO-gated bash step without blocking libuv if no reader is attached yet.
     await until("slow gate reader", async () => {
       try {

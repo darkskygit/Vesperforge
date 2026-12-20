@@ -33,7 +33,7 @@ fn image_error_recovery_wraps_above_the_primary_touch_target() {
             let face = vf_gpui::layout::Rect::new(target.x, target.y + 8.0, target.w, 28.0);
             let snapped = face.snap(frame.dpr);
             assert!(frame.all_commands().any(|cmd| match cmd {
-                DrawCommand::FillRect { rect, color, .. } if idx == 0 => *rect == snapped && *color == pal.fg1.to_css(),
+                DrawCommand::FillRect { rect, color, .. } if idx == 0 => *rect == snapped && *color == pal.accent_bg.to_css(),
                 DrawCommand::StrokeRect { rect, width, color, .. } if idx != 0 => {
                     *rect == snapped.inset(width * 0.5, width * 0.5) && *color == pal.line2.to_css()
                 }
@@ -1063,23 +1063,26 @@ fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
     };
     let closed = draw(&mut app);
     let y_in = |texts: &[(String, f32)], needle: &str| texts.iter().find(|(t, _)| t == needle).map(|(_, y)| *y);
+    let thought_y = y_in(&closed, "Thought 1.5s").unwrap_or_else(|| panic!("single step renders directly: {closed:?}"));
+    let mid_prose_y = y_in(&closed, "text one").unwrap_or_else(|| panic!("mid-turn prose stays visible: {closed:?}"));
     let steps_y = y_in(&closed, "steps").unwrap_or_else(|| panic!("no work row: {closed:?}"));
-    assert!(y_in(&closed, "4").is_some_and(|y| (y - steps_y).abs() <= 1.0), "the row counts four steps");
-    assert!(steps_y < y_in(&closed, "x").unwrap_or(0.0), "the row sits above the answer");
-    for hidden in ["Thought 1.5s", "text one", "ls", "read"] {
+    assert!(y_in(&closed, "3").is_some_and(|y| (y - steps_y).abs() <= 1.0), "the row counts three steps");
+    assert!(thought_y < mid_prose_y && mid_prose_y < steps_y && steps_y < y_in(&closed, "x").unwrap_or(0.0),
+        "mid-turn prose splits the steps above the answer");
+    for hidden in ["ls", "read"] {
         assert!(y_in(&closed, hidden).is_none(), "{hidden} folds into the row");
     }
     let mut intents = Vec::new();
-    assert!(app.handle_hit_action("turn:toggle_work", "1:0", &mut intents));
+    assert!(app.handle_hit_action("turn:toggle_work", "1:1", &mut intents));
     let texts = draw(&mut app);
     let y_of = |needle: &str| y_in(&texts, needle).unwrap_or_else(|| panic!("{needle} not drawn: {texts:?}"));
-    let order = [y_of("steps"), y_of("Thought 1.5s"), y_of("text one"), y_of("ls"), y_of("Thought"), y_of("read"), y_of("x")];
+    let order = [y_of("Thought 1.5s"), y_of("text one"), y_of("steps"), y_of("ls"), y_of("Thought"), y_of("read"), y_of("x")];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "steps open in path order: {order:?}");
     assert!(!texts.iter().any(|(t, _)| t.contains("**") || t.contains("|---") || *t == "Thought 1s"));
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" || h.action == "topbar:changes" && h.payload == "a.txt"),
         "no tool here edits a file");
-    app.handle_hit_action("turn:toggle_work", "1:0", &mut intents);
+    app.handle_hit_action("turn:toggle_work", "1:1", &mut intents);
     assert!(y_in(&draw(&mut app), "ls").is_none(), "a second click folds the steps again");
 }
 
@@ -11309,4 +11312,180 @@ fn invoke_then_open_ignores_stale_navigation_after_leaving_page() {
         Some(crate::global_stage::GlobalRoute::Page { plugin, view, .. })
             if plugin == "image-studio" && view == "gallery"
     ), "stale tab then_open must not hijack gallery route");
+}
+
+#[test]
+fn error_retry_action_preserves_prompt_and_attachments_and_submits_intent() {
+    let mut app = rich_app(false);
+    let user_nid = app
+        .state
+        .active_branch_path()
+        .into_iter()
+        .rev()
+        .find(|n| n.kind == NodeKind::User)
+        .expect("user prompt node")
+        .id;
+    let blob_hash = "b".repeat(64);
+    let prompt_body = {
+        let node = app.state.nodes.get_mut(&user_nid).expect("mutable user node");
+        node.blobs = vec![vf_harness_proto::tree::BlobRef {
+            slot: "notes.txt".to_owned(),
+            recipe_hash: "r".repeat(64),
+            content_hash: blob_hash.clone(),
+            mime: "text/plain".to_owned(),
+            byte_len: 128,
+            audience: None,
+            image_size: None,
+        }];
+        node.body.clone()
+    };
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("error:retry", &user_nid.to_string(), &mut intents);
+    assert!(
+        intents.iter().any(|i| matches!(
+            i,
+            ClientIntent::ForkBranch { .. } | ClientIntent::NewSession { .. }
+        )),
+        "error:retry must emit ForkBranch or NewSession intent: {intents:?}"
+    );
+    let pending = app
+        .pending_fork_edit
+        .as_ref()
+        .expect("error:retry must populate pending_fork_edit");
+    assert_eq!(pending.text, prompt_body);
+    assert_eq!(pending.attachments.len(), 1);
+    assert_eq!(
+        pending.attachments[0].state,
+        crate::composer::AttachmentUploadState::Ready {
+            recipe_hash: blob_hash,
+        }
+    );
+}
+
+#[test]
+fn error_retry_on_first_turn_auto_submits_in_new_session_with_blobs() {
+    let mut app = rich_app(false);
+    let first_user_nid = app
+        .state
+        .active_branch_path()
+        .into_iter()
+        .find(|n| n.kind == NodeKind::User && n.parent_id.is_none())
+        .expect("first-turn user node with parent_id == None")
+        .id;
+    let blob_hash = "c".repeat(64);
+    let prompt_body = {
+        let node = app
+            .state
+            .nodes
+            .get_mut(&first_user_nid)
+            .expect("mutable first user node");
+        node.blobs.push(vf_harness_proto::tree::BlobRef {
+            slot: "attachment:0".to_owned(),
+            recipe_hash: "d".repeat(64),
+            content_hash: blob_hash.clone(),
+            mime: "text/plain".to_owned(),
+            byte_len: 64,
+            audience: None,
+            image_size: None,
+        });
+        node.body.clone()
+    };
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("error:retry", &first_user_nid.to_string(), &mut intents);
+    assert!(
+        intents
+            .iter()
+            .any(|i| matches!(i, ClientIntent::NewSession { .. })),
+        "first-turn error:retry must emit ClientIntent::NewSession: {intents:?}"
+    );
+
+    app.frame_intents.clear();
+    app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
+        addr: vf_harness_proto::tree::SessionAddr {
+            session: "s-retry-new".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plan: None,
+        questions: Vec::new(),
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: None,
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        steer: Vec::new(),
+        branch_map: Vec::new(),
+        can_sign_out: None,
+        workspace: None,
+        member: None,
+        jobs: Vec::new(),
+        review: None,
+        turn_summaries: Vec::new(),
+        session_speed: None,
+    });
+
+    let submitted = app.frame_intents.iter().find_map(|intent| match intent {
+        ClientIntent::Submit {
+            text,
+            attachment_blobs,
+            ..
+        } => Some((text.clone(), attachment_blobs.clone())),
+        _ => None,
+    });
+    let (submitted_text, submitted_blobs) =
+        submitted.expect("new session settle must auto-submit ClientIntent::Submit");
+    assert_eq!(submitted_text, prompt_body);
+    assert_eq!(submitted_blobs.len(), 1);
+    assert_eq!(submitted_blobs[0].hash, blob_hash);
+}
+
+#[test]
+fn read_only_member_view_allows_stream_expand_preview_and_blocks_error_retry() {
+    use crate::app::member::MemberView;
+
+    assert!(MemberView::is_blocked_action("error:retry"));
+    assert!(!MemberView::is_blocked_action("stream:expand_preview"));
+
+    let mut app = rich_app(false);
+    app.state.member_view = Some(crate::state::MemberDetailMeta {
+        team_id: Some(1),
+        team_name: Some("Team".to_owned()),
+        session_uid: "s-scout".to_owned(),
+        name: "Scout".to_owned(),
+        lead: false,
+        status: "idle".to_owned(),
+    });
+    let mut intents = Vec::new();
+    app.handle_hit_action("stream:expand_preview", "team_in:7", &mut intents);
+    app.handle_hit_action("stream:expand_preview", "team_out:50", &mut intents);
+    assert!(app.fold.expanded_previews.contains("team_in:7"));
+    assert!(app.fold.expanded_previews.contains("team_out:50"));
+}
+
+#[test]
+fn turn_toggle_work_collapses_work_row_after_open_work() {
+    let mut app = rich_app(false);
+    app.fold.open_work((1, 0));
+    assert!(app.fold.is_work_open((1, 0)));
+    let mut intents = Vec::new();
+    app.handle_hit_action("turn:toggle_work", "1:0", &mut intents);
+    assert!(!app.fold.is_work_open((1, 0)));
 }

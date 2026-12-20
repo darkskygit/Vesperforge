@@ -2417,11 +2417,12 @@ mod geometry_tests {
         let surface = region(&narrow, "dialog:surface");
         let scroll = region(&narrow, "dialog:scroll");
         let approve = hit_rect(&narrow, "dialog:approve");
+        let err_color = vf_gpui::theme::ThemeTokenStore::default().color(ThemeMode::Light, "err").to_css();
         let mut lines: Vec<(f32, String)> = narrow
             .all_commands()
             .filter_map(|cmd| match cmd {
-                DrawCommand::Text { x, y, text, .. }
-                    if *x >= surface.x && *y >= scroll.bottom() && *y < approve.y =>
+                DrawCommand::Text { x, y, text, color, .. }
+                    if *x >= surface.x && *y >= scroll.bottom() && *y < approve.y && *color == err_color =>
                 {
                     Some((*y, text.clone()))
                 }

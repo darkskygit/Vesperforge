@@ -402,7 +402,7 @@ impl FixturePath {
                 TurnBlock::Prose(text) if !(last && turn.show_caret && turn.is_live && run_active) => {
                     self.node(None, NodeKind::Assistant, text, Value::Null, ms);
                 }
-                TurnBlock::Prose(_) | TurnBlock::Images(_) | TurnBlock::LiveStage { .. } => {}
+                TurnBlock::Prose(_) | TurnBlock::Images(_) | TurnBlock::LiveStage { .. } | TurnBlock::TeamSend { .. } => {}
                 TurnBlock::Thought { node_id, duration_ms, detail, .. } => {
                     self.node(Some(*node_id).filter(|id| *id != turn.node_id), NodeKind::Reasoning,
                         detail.as_str(), json!({"duration_ms": duration_ms}), ms);
@@ -2448,6 +2448,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     reason: "Qwen3.8-27B cannot inspect attached images in this turn. Switch to a vision model or remove the image and retry the request.".to_owned(),
                     code: "HTTP 501".to_owned(),
                     has_image: true,
+                    retryable: false,
                 }],
             }]),
             ..Default::default()
@@ -2532,6 +2533,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         reason: "Qwen3.8-27B can't read images".to_owned(),
                         code: "HTTP 501".to_owned(),
                         has_image: true,
+                        retryable: false,
                     }],
                 },
             ]),

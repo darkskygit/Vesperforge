@@ -1911,7 +1911,7 @@ impl VfWebApp {
                     model: payload.to_owned(),
                 });
             }
-            "approval:expand_preview" => {
+            "approval:expand_preview" | "stream:expand_preview" => {
                 self.fold.expanded_previews.insert(payload.to_owned());
             }
             "approval:allow_once" => {
@@ -2098,6 +2098,22 @@ impl VfWebApp {
                     self.begin_fork_edit_for_node(nid, intents);
                 }
             }
+            "error:retry" => {
+                let nid = payload.parse::<i64>().ok().or_else(|| {
+                    self.state
+                        .active_branch_path()
+                        .into_iter()
+                        .rev()
+                        .find(|n| n.kind == NodeKind::User)
+                        .map(|n| n.id)
+                });
+                if let Some(nid) = nid
+                    && self.begin_fork_edit_for_node(nid, intents)
+                    && let Some(intent) = self.submit_composer(&session_uid, &branch_id)
+                {
+                    intents.push(intent);
+                }
+            }
             "error:remove_image" | "error:remove_image_retry" => {
                 let nid = payload.parse::<i64>().ok().or_else(|| {
                     self.state
@@ -2150,9 +2166,7 @@ impl VfWebApp {
                     && let (Ok(turn), Ok(seg)) = (turn.parse::<i64>(), seg.parse::<usize>())
                 {
                     self.pin_stream_for_toggle();
-                    if !self.fold.work.insert((turn, seg)) {
-                        self.fold.work.remove(&(turn, seg));
-                    }
+                    self.fold.toggle_work_instant((turn, seg));
                 }
             }
             "inspector:resize" => {

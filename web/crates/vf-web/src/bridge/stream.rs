@@ -10,7 +10,8 @@ use crate::plan_row::PlanRowData;
 use crate::state::ClientState;
 use crate::stream::{
     ChangedFile, CommandJob, SessionMessageMeta, StreamAttachment, StreamCard, StreamTurn,
-    ThoughtText, ToolImageBlock, ToolStatus, ToolStep, TurnBlock, session_message_one_line,
+    TeamMessageMeta, ThoughtText, ToolImageBlock, ToolStatus, ToolStep, TurnBlock,
+    session_message_one_line,
 };
 
 use super::changes::edit_counts;
@@ -51,7 +52,140 @@ pub(crate) fn session_message_meta(
         from_session: from_session.to_owned(),
         from_title,
         message,
+        team: None,
     })
+}
+
+/// Strips a `Message #N from Name (uid)...:\n` envelope header if present.
+/// Returns `(optional_header_name, clean_body)`.
+fn strip_team_mail_envelope(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim_start();
+    if let Some(after_prefix) = trimmed.strip_prefix("Message #")
+        && let Some(space_idx) = after_prefix.find(" from ")
+        && !after_prefix[..space_idx].is_empty()
+        && after_prefix[..space_idx].bytes().all(|b| b.is_ascii_digit())
+    {
+        let after_from = &after_prefix[space_idx + " from ".len()..];
+        if let Some(sep_idx) = after_from.find(":\n") {
+            let header = after_from[..sep_idx].trim();
+            let body = after_from[sep_idx + 2..].trim();
+            let name = header
+                .split_once(" (")
+                .map_or(header, |(n, _)| n)
+                .trim();
+            let parsed_name = (!name.is_empty()).then(|| name.to_owned());
+            return (parsed_name, body);
+        }
+    }
+    (None, raw.trim())
+}
+
+/// Resolves a team member display label and optional `team:peek` session uid.
+fn resolve_team_target(
+    raw: &str,
+    header_name: Option<&str>,
+    member_labels: Option<&BTreeMap<String, String>>,
+    incoming_fallback_uid: bool,
+) -> (String, Option<String>) {
+    let id = raw.trim();
+    if id.is_empty() {
+        return (String::new(), None);
+    }
+    if let Some(label) = member_labels
+        .and_then(|map| map.get(id))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (label.to_owned(), Some(id.to_owned()));
+    }
+    if let Some((uid, label)) = member_labels.and_then(|map| {
+        map.iter()
+            .find(|(_, val)| val.trim().eq_ignore_ascii_case(id))
+    }) {
+        return (label.trim().to_owned(), Some(uid.clone()));
+    }
+    if id.eq_ignore_ascii_case("user") || id.eq_ignore_ascii_case("you") {
+        return ("You".to_owned(), None);
+    }
+    if id.eq_ignore_ascii_case("all") || id.eq_ignore_ascii_case("everyone") || id == "*" {
+        return ("everyone".to_owned(), None);
+    }
+    if id.eq_ignore_ascii_case("lead") {
+        return ("Lead".to_owned(), None);
+    }
+    let label = header_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id)
+        .to_owned();
+    let peek_uid = (incoming_fallback_uid && member_labels.is_none()).then(|| id.to_owned());
+    (label, peek_uid)
+}
+
+/// Resolves display metadata for an incoming team mail `NodeKind::Inject` node.
+pub(crate) fn team_message_meta(
+    node: &vf_harness_proto::tree::Node,
+    member_labels: Option<&BTreeMap<String, String>>,
+) -> Option<TeamMessageMeta> {
+    if node.kind != NodeKind::Inject {
+        return None;
+    }
+    let meta = node.meta.as_ref()?;
+    meta.get("message")?.as_i64()?;
+    let from = meta.get("from")?.as_str()?.trim();
+    let (header_name, unwrapped) = strip_team_mail_envelope(&node.body);
+    let (is_system, body) = if let Some(inner) = unwrapped
+        .strip_prefix("[System:")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        (true, inner.trim().to_owned())
+    } else if from.eq_ignore_ascii_case("system") {
+        (true, unwrapped.to_owned())
+    } else {
+        (false, unwrapped.to_owned())
+    };
+    let (from_label, peek_uid) = if is_system {
+        ("System".to_owned(), None)
+    } else {
+        resolve_team_target(from, header_name.as_deref(), member_labels, true)
+    };
+    Some(TeamMessageMeta {
+        from: from.to_owned(),
+        from_label,
+        peek_uid,
+        is_system,
+        body,
+    })
+}
+
+/// Options controlling how `build_stream_turns_with_options` projects branch nodes.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamBuildOptions<'a> {
+    pub open_thought_nodes: &'a BTreeSet<i64>,
+    pub member_labels: Option<&'a BTreeMap<String, String>>,
+    pub team_member_view: bool,
+}
+
+impl<'a> StreamBuildOptions<'a> {
+    pub fn solo(open_thought_nodes: &'a BTreeSet<i64>) -> Self {
+        Self {
+            open_thought_nodes,
+            member_labels: None,
+            team_member_view: false,
+        }
+    }
+
+    pub fn team_member(
+        open_thought_nodes: &'a BTreeSet<i64>,
+        member_labels: Option<&'a BTreeMap<String, String>>,
+    ) -> Self {
+        Self {
+            open_thought_nodes,
+            member_labels,
+            team_member_view: true,
+        }
+    }
 }
 
 /// A prompt the person typed: no background job wake and no `Implement` turn.
@@ -99,6 +233,21 @@ pub fn build_stream_turns_with_open(
     wall_ms: u64,
     open_thought_nodes: &BTreeSet<i64>,
 ) -> Vec<StreamTurn> {
+    let opts = if state.is_read_only_member() {
+        StreamBuildOptions::team_member(open_thought_nodes, None)
+    } else {
+        StreamBuildOptions::solo(open_thought_nodes)
+    };
+    build_stream_turns_with_options(state, wall_ms, &opts)
+}
+
+/// Projects `ClientState` active branch nodes into `StreamTurn`s with explicit view options.
+pub fn build_stream_turns_with_options(
+    state: &ClientState,
+    wall_ms: u64,
+    opts: &StreamBuildOptions<'_>,
+) -> Vec<StreamTurn> {
+    let open_thought_nodes = opts.open_thought_nodes;
     let nodes = state.active_branch_path();
     let active_bid = state.active_branch_id().unwrap_or("main");
     let active_run = state.active_runs.get(active_bid);
@@ -143,10 +292,21 @@ pub fn build_stream_turns_with_open(
                 }
                 empty_finish = None;
                 turn_ready_plan = false;
-                let session_message = session_message_meta(node);
+                let session_message = session_message_meta(node).or_else(|| {
+                    opts.team_member_view
+                        .then(|| team_message_meta(node, opts.member_labels))
+                        .flatten()
+                        .map(|tm| SessionMessageMeta {
+                            from_session: tm.from.clone(),
+                            from_title: tm.from_label.clone(),
+                            message: tm.body.clone(),
+                            team: Some(tm),
+                        })
+                });
                 let hide_prompt =
                     (node.kind == NodeKind::Inject && session_message.is_none()) || plan_implement(node);
                 let prompt = match &session_message {
+                    Some(msg) if msg.team.is_some() => msg.message.clone(),
                     Some(msg) => session_message_one_line(msg),
                     None => node.body.clone(),
                 };
@@ -243,6 +403,11 @@ pub fn build_stream_turns_with_open(
                         } else if let Some(row) = settled_ask_row(state, node, results_by_call.get(&node.id).copied()) {
                             turn.blocks.push(TurnBlock::Card(StreamCard::AskRow(row)));
                         }
+                        note_end(turn, node.created_ms);
+                    } else if opts.team_member_view && tool_name == "send" {
+                        let result = results_by_call.get(&node.id).copied();
+                        let block = team_send_block(state, node, result, opts.member_labels);
+                        turn.blocks.push(block);
                         note_end(turn, node.created_ms);
                     } else {
                         let result = results_by_call.get(&node.id).copied();
@@ -390,12 +555,14 @@ pub fn build_stream_turns_with_open(
     });
     if let Some(mut last) = current.take() {
         if !is_running && let Some((_, message)) = state.run_failures.get(active_bid) {
-            let (code, reason) = split_error_code(message);
+            let (code, reason, model_kind) = split_error_message(message);
+            let retryable = is_retryable_error(&code, &reason, model_kind.as_deref());
             last.is_error = true;
             last.blocks.push(TurnBlock::Card(StreamCard::ErrorRecovery {
                 reason,
                 code,
                 has_image: !last.attachments.is_empty(),
+                retryable,
             }));
         } else if !suppress_empty_finish
             && let Some((finish_reason, had_reasoning, created_ms)) = empty_finish.take()
@@ -939,17 +1106,171 @@ fn settled_ask_row(
     })
 }
 
-/// Splits `model: HTTP 501: reason` into the status code shown at the card's right and the
-/// reason shown in full.
-fn split_error_code(message: &str) -> (String, String) {
-    let rest = message.strip_prefix("model: ").unwrap_or(message);
+fn team_send_block(
+    state: &ClientState,
+    node: &vf_harness_proto::tree::Node,
+    result: Option<&vf_harness_proto::tree::Node>,
+    member_labels: Option<&BTreeMap<String, String>>,
+) -> TurnBlock {
+    use vf_harness_proto::tree::ExecStatus;
+    let exec = state.execs.get(&node.id);
+    let meta_args = node.meta.as_ref().and_then(|m| m.get("args"));
+    let body_args: Option<serde_json::Value> = serde_json::from_str(&node.body).ok();
+    let args = exec
+        .and_then(|e| e.record.final_args.as_ref().filter(|v| !v.is_null()))
+        .or(meta_args)
+        .or(body_args.as_ref());
+    let mut to: Vec<String> = Vec::new();
+    if let Some(to_val) = args.and_then(|a| a.get("to")) {
+        if let Some(s) = to_val.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                to.push(trimmed.to_owned());
+            }
+        } else if let Some(arr) = to_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    to.push(s.to_owned());
+                }
+            }
+        }
+    }
+    let resolved: Vec<(String, Option<String>)> = to
+        .iter()
+        .map(|id| resolve_team_target(id, None, member_labels, false))
+        .collect();
+    let to_label = resolved
+        .iter()
+        .map(|(label, _)| label.as_str())
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let to_peek_uid = if resolved.len() == 1 {
+        resolved[0].1.clone()
+    } else {
+        None
+    };
+    let body = args
+        .and_then(|a| a.get("body").and_then(serde_json::Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let exec_failed = exec.is_some_and(|e| {
+        e.is_error
+            || e.denial_reason.is_some()
+            || e.sandbox_failure.is_some()
+            || matches!(e.record.status, ExecStatus::Failed | ExecStatus::Denied)
+    });
+    let result_failed = result.is_some_and(|r| {
+        r.meta
+            .as_ref()
+            .and_then(|m| m.get("is_error"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    let failed_reason = if exec_failed || result_failed {
+        let detail = exec
+            .and_then(|e| {
+                e.denial_reason
+                    .as_deref()
+                    .or(e.sandbox_failure.as_deref())
+                    .or_else(|| e.raw_output.lines().map(str::trim).find(|l| !l.is_empty()))
+            })
+            .or_else(|| {
+                result.and_then(|r| r.body.lines().map(str::trim).find(|l| !l.is_empty()))
+            })
+            .unwrap_or("Delivery failed");
+        Some(detail.to_owned())
+    } else {
+        None
+    };
+    TurnBlock::TeamSend {
+        call_node_id: node.id,
+        to,
+        to_label,
+        to_peek_uid,
+        body,
+        failed_reason,
+    }
+}
+
+/// Splits `model [<kind>]: HTTP <status>: reason` into status code, clean reason, and model kind.
+fn split_error_message(message: &str) -> (String, String, Option<String>) {
+    let mut rest = message.trim();
+    let mut model_kind: Option<String> = None;
+    loop {
+        if let Some(stripped) = rest.strip_prefix("model: ") {
+            rest = stripped.trim_start();
+            continue;
+        }
+        if let Some(after_model) = rest.strip_prefix("model ")
+            && let Some((kind, after_colon)) = after_model.split_once(": ")
+            && !kind.is_empty()
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            if model_kind.is_none() {
+                model_kind = Some(kind.to_ascii_lowercase());
+            }
+            rest = after_colon.trim_start();
+            continue;
+        }
+        break;
+    }
     if let Some(after) = rest.strip_prefix("HTTP ")
         && let Some((status, reason)) = after.split_once(": ")
+        && !status.is_empty()
         && status.chars().all(|c| c.is_ascii_digit())
     {
-        return (format!("HTTP {status}"), reason.to_owned());
+        let code = format!("HTTP {status}");
+        let prefix = format!("{code}: ");
+        let mut clean = reason.trim_start();
+        while let Some(stripped) = clean.strip_prefix(&prefix) {
+            clean = stripped.trim_start();
+        }
+        return (code, clean.to_owned(), model_kind);
     }
-    (String::new(), rest.to_owned())
+    (String::new(), rest.to_owned(), model_kind)
+}
+
+/// Returns whether an error recovery card should offer `Retry` as its primary blue action.
+fn is_retryable_error(code: &str, reason: &str, model_kind: Option<&str>) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    if code == "HTTP 503" {
+        const NON_RETRYABLE_503: &[&str] = &[
+            "insufficient host memory",
+            "insufficient idle headroom",
+            "cannot fit alongside pinned",
+            "could not unload",
+            "failed to unload",
+            "estimate is unavailable",
+            "device coordinator is unavailable",
+            "no text model is loaded",
+            "failed to inspect checkpoint",
+            "disappeared from disk",
+            "memory projection",
+            "exceeds configured",
+            "exceeds the configured",
+        ];
+        return !NON_RETRYABLE_503.iter().any(|needle| lower.contains(needle));
+    }
+    if matches!(code, "HTTP 408" | "HTTP 429" | "HTTP 502" | "HTTP 504") {
+        return true;
+    }
+    if code.starts_with("HTTP ") {
+        return false;
+    }
+    if matches!(model_kind, Some("rate_limit" | "network" | "timeout")) {
+        return true;
+    }
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection")
+        || lower.contains("network")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("overloaded")
+        || lower.contains("try again")
 }
 
 fn empty_reply_notice(finish_reason: &str, had_reasoning: bool) -> (String, String) {
@@ -977,6 +1298,7 @@ fn push_empty_reply_notice(
         reason,
         code,
         has_image: !turn.attachments.is_empty(),
+        retryable: false,
     }));
     note_end(turn, created_ms);
 }
@@ -1423,5 +1745,166 @@ mod tests {
         assert!(!turns[0].prompt.contains("<session-message"));
         assert!(!crate::stream::turn_markdown(&turns[0]).contains("<session-message"));
         assert!(matches!(turns[0].blocks.as_slice(), [TurnBlock::Prose(p)] if p == "Logs are clean."));
+    }
+
+    #[test]
+    fn split_error_code_deduplicates_prefix_and_classifies_retryable() {
+        let (code, reason, kind) = split_error_message("model: HTTP 503: HTTP 503: Request timed out waiting in queue (os 3371 MiB)");
+        assert_eq!(code, "HTTP 503");
+        assert_eq!(reason, "Request timed out waiting in queue (os 3371 MiB)");
+        assert!(is_retryable_error(&code, &reason, kind.as_deref()));
+        assert!(is_retryable_error("HTTP 429", "Too many requests", None));
+        assert!(is_retryable_error("", "Connection reset by peer", None));
+        assert!(!is_retryable_error("HTTP 501", "Model does not support images", None));
+        assert!(!is_retryable_error("HTTP 400", "Invalid parameter", None));
+    }
+
+    #[test]
+    fn team_member_view_projects_incoming_mail_and_outgoing_send_blocks() {
+        use vf_harness_proto::tree::{Branch, Node, SessionMeta};
+        let mut state = ClientState::new(false);
+        state.session = Some(SessionMeta {
+            uid: "s-worker".to_owned(),
+            workspace_root: "/repo".to_owned(),
+            title: "Worker".to_owned(),
+            active_branch: "main".to_owned(),
+            created_ms: 1,
+            archived: false,
+        });
+        state.branches.insert("main".to_owned(), Branch {
+            session_uid: "s-worker".to_owned(),
+            id: "main".to_owned(),
+            name: "main".to_owned(),
+            head_node_id: Some(4),
+            rev: 1,
+            updated_ms: 40,
+        });
+        let mk = |id, parent_id, kind, call_node_id, body: &str, meta| Node {
+            id,
+            session_uid: "s-worker".to_owned(),
+            parent_id,
+            gen_id: Some(1),
+            kind,
+            call_node_id,
+            call_id: None,
+            body: body.to_owned(),
+            body_bytes: None,
+            body_truncated: false,
+            meta,
+            blobs: Vec::new(),
+            created_ms: id * 10,
+        };
+        state.nodes.insert(1, mk(1, None, NodeKind::Inject, None,
+            "Message #4 from Lead (s-lead):\nCheck the parser tests.",
+            Some(serde_json::json!({"message": 4, "from": "s-lead"}))));
+        state.nodes.insert(2, mk(2, Some(1), NodeKind::ToolCall, None, "",
+            Some(serde_json::json!({"tool": "send", "args": {"to": ["s-lead", "s-rev"], "body": "All tests pass."}}))));
+        state.nodes.insert(3, mk(3, Some(2), NodeKind::ToolResult, Some(2), "Mailbox closed",
+            Some(serde_json::json!({"tool": "send", "is_error": true}))));
+        state.nodes.insert(4, mk(4, Some(3), NodeKind::Inject, None,
+            "[System: member reviewer ended run (failed: HTTP 503) without replying to message #4]",
+            Some(serde_json::json!({"message": 5, "from": "system"}))));
+
+        let labels = BTreeMap::from([
+            ("s-lead".to_owned(), "Lead".to_owned()),
+            ("s-rev".to_owned(), "Reviewer".to_owned()),
+        ]);
+        let open = BTreeSet::new();
+        let turns = build_stream_turns_with_options(
+            &state,
+            0,
+            &StreamBuildOptions::team_member(&open, Some(&labels)),
+        );
+        assert_eq!(turns.len(), 2);
+        assert!(!turns[0].hide_prompt);
+        let tm0 = turns[0].team_message().expect("incoming team message");
+        assert_eq!(tm0.from, "s-lead");
+        assert_eq!(tm0.from_label, "Lead");
+        assert_eq!(tm0.peek_uid.as_deref(), Some("s-lead"));
+        assert!(!tm0.is_system);
+        assert_eq!(tm0.body, "Check the parser tests.");
+        assert!(matches!(
+            turns[0].blocks.as_slice(),
+            [TurnBlock::TeamSend { call_node_id: 2, to_label, to_peek_uid: None, body, failed_reason: Some(reason), .. }]
+                if to_label == "Lead, Reviewer" && body == "All tests pass." && reason == "Mailbox closed"
+        ));
+        let tm1 = turns[1].team_message().expect("system team message");
+        assert!(tm1.is_system);
+        assert_eq!(tm1.from_label, "System");
+        assert_eq!(tm1.peek_uid, None);
+        assert_eq!(tm1.body, "member reviewer ended run (failed: HTTP 503) without replying to message #4");
+    }
+
+    #[test]
+    fn error_classification_strips_model_kind_and_distinguishes_503_admission_failures() {
+        let (code, reason, kind) = split_error_message("model rate_limit: HTTP 429: Slow down");
+        assert_eq!(code, "HTTP 429");
+        assert_eq!(reason, "Slow down");
+        assert_eq!(kind.as_deref(), Some("rate_limit"));
+        assert!(is_retryable_error(&code, &reason, kind.as_deref()));
+
+        let (code, reason, kind) = split_error_message("model network: connection reset");
+        assert_eq!(code, "");
+        assert_eq!(reason, "connection reset");
+        assert_eq!(kind.as_deref(), Some("network"));
+        assert!(is_retryable_error(&code, &reason, kind.as_deref()));
+
+        for non_retryable in [
+            "HTTP 503: Memory estimate is unavailable for model qwen",
+            "HTTP 503: The device coordinator is unavailable",
+            "HTTP 503: No text model is loaded",
+            "HTTP 503: Checkpoint foo disappeared from disk",
+            "HTTP 503: Failed to inspect checkpoint bar",
+            "HTTP 503: Insufficient host memory after exhausting admission recovery (short wired 0 MiB)",
+            "HTTP 503: Model cannot fit alongside pinned models",
+            "HTTP 503: Could not unload resident model",
+        ] {
+            let (code, reason, kind) = split_error_message(non_retryable);
+            assert_eq!(code, "HTTP 503");
+            assert!(
+                !is_retryable_error(&code, &reason, kind.as_deref()),
+                "expected non-retryable 503 for: {non_retryable}"
+            );
+        }
+
+        for retryable in [
+            "HTTP 503: Metadata storage is unavailable",
+            "HTTP 503: Request timed out waiting in queue (short wired 0 MiB, peak 0 MiB)",
+        ] {
+            let (code, reason, kind) = split_error_message(retryable);
+            assert_eq!(code, "HTTP 503");
+            assert!(
+                is_retryable_error(&code, &reason, kind.as_deref()),
+                "expected retryable 503 for: {retryable}"
+            );
+        }
+    }
+
+    #[test]
+    fn team_target_resolution_maps_names_to_uids_and_never_guesses_missing_fields() {
+        let labels = BTreeMap::from([
+            ("s-lead".to_owned(), "Lead".to_owned()),
+            ("s-scout".to_owned(), "Scout".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_team_target("scout", None, Some(&labels), false),
+            ("Scout".to_owned(), Some("s-scout".to_owned()))
+        );
+        assert_eq!(
+            resolve_team_target("lead", None, Some(&labels), false),
+            ("Lead".to_owned(), Some("s-lead".to_owned()))
+        );
+        assert_eq!(
+            resolve_team_target("unknown-name", None, Some(&labels), false),
+            ("unknown-name".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_team_target("everyone", None, Some(&labels), false),
+            ("everyone".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_team_target("user", None, Some(&labels), false),
+            ("You".to_owned(), None)
+        );
     }
 }

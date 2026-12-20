@@ -797,29 +797,14 @@ impl super::VfWebApp {
     }
 
     fn reveal_locate_block(&mut self, turn: &crate::stream::StreamTurn, bi: usize) -> Option<(i64, i64)> {
-        use crate::stream::{TurnBlock, TurnPiece};
+        use crate::stream::TurnPiece;
         for (p, piece) in crate::stream::layout_turn(turn).into_iter().enumerate() {
             let key = (turn.node_id, p as i64);
             match piece {
                 TurnPiece::Block(b) | TurnPiece::Exposed(b) if b == bi => return Some(key),
-                TurnPiece::Step { idx, narration, tail, .. } => {
-                    if idx == bi || tail == Some(bi) {
-                        return Some(key);
-                    }
-                    if narration.contains(&bi) {
-                        let step = match turn.blocks.get(idx) {
-                            Some(TurnBlock::Thought { node_id, .. }) => Some(*node_id),
-                            Some(TurnBlock::Tool(t)) => Some(t.node_id),
-                            _ => None,
-                        };
-                        if let Some(step) = step {
-                            self.fold.steps.insert(step);
-                        }
-                        return Some(key);
-                    }
-                }
-                TurnPiece::Work(seg) if seg.items.contains(&bi) || seg.tail == Some(bi) => {
-                    self.fold.work.insert((turn.node_id, seg.ordinal));
+                TurnPiece::Step { idx, .. } if idx == bi => return Some(key),
+                TurnPiece::Work(seg) if seg.items.contains(&bi) => {
+                    self.fold.open_work((turn.node_id, seg.ordinal));
                     return Some(key);
                 }
                 _ => {}

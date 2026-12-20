@@ -433,6 +433,7 @@ impl ComposerState {
             return false;
         }
         entry.text.clear();
+        entry.attachments.clear();
         entry.retry = None;
         entry.expanded_slash = false;
         self.slash_completed();
