@@ -28,6 +28,10 @@ streams = ["changes"]
 max_mb = 4
 retention_days = 90
 
+[capabilities.network]
+endpoints = ["civitai.com:443"]
+tls = true
+
 [service]
 autostart = false
 
@@ -313,6 +317,9 @@ children = [
   { kind = "caption", label = "Model", value = "{$doc.detail.model}", when = "$doc.detail.target == \"adapter\" && $doc.detail.model != null" },
   { kind = "caption", label = "Checksum", value = "{$doc.detail.checksum}", when = "$doc.detail.target == \"adapter\"" },
   { kind = "caption", label = "File triggers", value = "{$doc.detail.trigger_words}", when = "$doc.detail.target == \"adapter\"" },
+  { kind = "field", label = "Civitai", when = "$doc.detail.target == \"adapter\" && $doc.detail.civitai_eligible == true && ($doc.detail.civitai.stage == null || $doc.detail.civitai.stage == \"not_found\" || $doc.detail.civitai.stage == \"error\")", control = { kind = "button", label = "Look up on Civitai", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_prepare\", \"id\", $doc.detail.key)" } } },
+  { kind = "notice", tone = "info", text = "Sends this file's SHA-256 to civitai.com. Nothing else.", when = "$doc.detail.target == \"adapter\" && $doc.detail.civitai.stage == \"confirm\"", actions = [{ kind = "button", label = "Confirm lookup", primary = true, action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_lookup\", \"id\", $doc.detail.key)" } }, { kind = "button", label = "Cancel", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_dismiss\")" } }] },
+  { kind = "notice", tone = "warning", text = "{$doc.detail.civitai.message}", when = "$doc.detail.target == \"adapter\" && ($doc.detail.civitai.stage == \"not_found\" || $doc.detail.civitai.stage == \"error\")", actions = [{ kind = "button", label = "Dismiss", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_dismiss\")" } }] },
   { kind = "notice", text = "Some adapter files could not be read. Missing-file checks are paused.", tone = "warning", when = "$doc.detail.target == \"adapter\" && $doc.library.catalog_incomplete" },
   { kind = "notice", text = "Checksum updated on disk", tone = "warning", when = "$doc.detail.checksum_changed", actions = [{ kind = "button", label = "OK", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"acknowledge\", \"id\", $doc.detail.key)" } }] },
   { kind = "notice", text = "Adapter file is missing", tone = "error", when = "$doc.detail.missing", actions = [{ kind = "button", label = "Relink to {$doc.detail.relink} ({$doc.detail.references} places)", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"relink\", \"id\", $doc.detail.key, \"value\", $doc.detail.relink)" }, when = "$doc.detail.relink != null" }] },
@@ -326,6 +333,23 @@ actions = [
   { kind = "button", label = "Use in Create", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"switch\", \"value\", $doc.detail.key)" }, when = "$doc.detail.target == \"recipe\"" },
   { kind = "button", label = "Compare strengths", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"compare_adapter\", \"id\", $doc.detail.file)", then_open = { kind = "page", id = "create" } }, when = "$doc.detail.target == \"adapter\" && !$doc.detail.missing && $doc.detail.on_disk == true" },
   { kind = "button", label = "Review deletion", variant = "ghost", icon = "more", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"delete_preview\", \"path\", $doc.detail.path, \"target\", $doc.detail.target)" }, when = "$doc.detail.target != \"adapter\"" },
+]
+
+[[view.spec.sections]]
+kind = "section"
+title = "Civitai match"
+surface = "card"
+when = "$doc.detail.target == \"adapter\" && $doc.detail.civitai.stage == \"result\""
+actions = [
+  { kind = "button", label = "Use model name", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_apply\", \"id\", $doc.detail.key, \"field\", \"label\")" }, when = "$doc.detail.civitai.model_name != null && $doc.detail.civitai.label_applied != true" },
+  { kind = "button", label = "Add trigger words", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_apply\", \"id\", $doc.detail.key, \"field\", \"triggers\")" }, when = "$doc.detail.civitai.trigger_words != null && $doc.detail.civitai.triggers_applied != true" },
+  { kind = "button", label = "Dismiss", variant = "ghost", action = { kind = "invoke", tool = "studio.workbench", args = "object(\"op\", \"civitai_dismiss\")" } },
+]
+children = [
+  { kind = "caption", label = "Model name", value = "{$doc.detail.civitai.model_name}", when = "$doc.detail.civitai.model_name != null" },
+  { kind = "caption", label = "Version", value = "{$doc.detail.civitai.version_name}", when = "$doc.detail.civitai.version_name != null" },
+  { kind = "caption", label = "Base model", value = "{$doc.detail.civitai.base_model}", when = "$doc.detail.civitai.base_model != null" },
+  { kind = "caption", label = "Trigger words", value = "{$doc.detail.civitai.trigger_words}", when = "$doc.detail.civitai.trigger_words != null" },
 ]
 
 [[view.spec.sections]]

@@ -61,8 +61,10 @@ function reset() {
   fixture.conflictsRemaining = 0
   fixture.rejectRecords = false
   fixture.planIssues = null
+  fixture.httpHandler = null
   fixture.countBatches = 0
   shownDetail = null
+  adapterLookup = null
   shownImage = []
   selectedChange = false
   autoSelect = true
@@ -170,6 +172,10 @@ function mock(method, params) {
   if (method === "state.publish") {
     fixture.state[params.entity_id] = params.state
     return null
+  }
+  if (method === "net.http") {
+    if (!fixture.httpHandler) throw new Error("Unexpected net.http call")
+    return fixture.httpHandler(params)
   }
   throw new Error(`Unexpected RPC ${method}`)
 }
@@ -1016,13 +1022,13 @@ test("Upscales record scale, parent and origin request and label their tiles", (
   const plain = ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0]
   eq(plain.request, { operation: "upscale", model: "upscale-a" })
   const { provenance } = plain
-  eq([provenance.upscale_scale, provenance.cell_label, provenance.group_meta, provenance.parent_ordinal, provenance.parent_blob_hash],
-    [2, "2× / Cape", ["", "2×"], 1, origin])
+  eq([provenance.upscale_scale, provenance.cell_label, provenance.group, provenance.group_meta, provenance.parent_ordinal, provenance.parent_blob_hash],
+    [2, "2× of #1 / Cape", "Upscale #1", ["", "2×"], 1, origin])
   eq([provenance.origin_request.prompt, provenance.origin_request.seed], [generated.request.prompt, 503])
   receiptFrom(plain, 2)
   const twice = ok("upscale", { image: "#2", model: "upscale-a", scale: 4 }).backend_task.items[0].provenance
-  eq([twice.upscale_scale, twice.cell_label, twice.group_meta, twice.parent_ordinal, twice.origin_request],
-    [4, "4× / Cape", ["", "4×"], 2, provenance.origin_request])
+  eq([twice.upscale_scale, twice.cell_label, twice.group, twice.group_meta, twice.parent_ordinal, twice.origin_request],
+    [4, "4× of #1 / Cape", "Upscale #2", ["", "4×"], 2, provenance.origin_request])
   eq([provenance.origin_blob_hash, twice.origin_blob_hash], [origin, origin])
   receiptFrom({ request: { seed: 1 }, provenance: { frozen_request: { operation: "upscale" }, derivation: "upscale",
     parent_blob_hash: "f".repeat(64) } }, 3)
@@ -1595,6 +1601,174 @@ test("Gallery adapter filter normalizes prefixed historical paths through fileNa
   receiptFrom(legacy, 120)
   wb("gallery_filter", { field: "adapter", value: "sub/mira.safetensors" })
   eq(fixture.state.gallery.images.map(row => row.meta.ordinal), [120])
+})
+test("Gallery selection prioritizes kept-image delete note and upscale strips trailing scale", () => {
+  composition()
+  const item = { request: { seed: 7 }, provenance: { recipe_id: "portraits" } }
+  for (let i = 1; i <= 5; i++) receiptFrom(item, i)
+  wb("keep_image", { image: "#1", value: true })
+  for (let i = 1; i <= 5; i++) wb("gallery_select", { value: i })
+  eq(fixture.state.gallery_selection.note, "Kept images cannot be deleted. Unkeep them first. Discuss and compare take up to 4 images.")
+  const batch = ok("upscale", { images: ["#1", "#2"], model: "upscale-a", scale: 4 }).backend_task
+  eq(batch.summary_header, "Upscale 2 images 4×")
+  eq(batch.items[0].provenance.group, "Upscale 2 images")
+})
+const encodeBytes = bytes => {
+  let out = ""
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i], b1 = bytes[i + 1], b2 = bytes[i + 2]
+    out += B64_CHARS[b0 >> 2] + B64_CHARS[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)]
+    out += b1 === undefined ? "=" : B64_CHARS[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)]
+    out += b2 === undefined ? "=" : B64_CHARS[b2 & 63]
+  }
+  return out
+}
+const encodeBase64Utf8 = value => {
+  const bytes = []
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)
+    if (cp < 0x80) bytes.push(cp)
+    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f))
+    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f))
+    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f))
+  }
+  return encodeBytes(bytes)
+}
+test("Adapter Civitai lookup enforces two-step confirmation, SHA-256 hygiene, explicit apply and cleanup", () => {
+  composition()
+  const upperHash = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90"
+  const lowerHash = upperHash.toLowerCase()
+  fixture.catalog.loras = [
+    { model: "image-a", name: "valid.safetensors", sha256: upperHash, trigger_words: ["local"] },
+    { model: "image-a", name: "short.safetensors", sha256: "not-a-sha256" },
+    { model: "image-a", name: "other.safetensors", sha256: "b".repeat(64) },
+  ]
+  put("adapters", "valid", {
+    schema: 1, id: "valid", file: "valid.safetensors", label: "My Custom Label",
+    default_scale: 0.8, default_sets: ["keep"],
+    prompt_sets: [{ id: "keep", label: "Keep", positive: "existing words", negative: "" }],
+  })
+  put("adapters", "missing", {
+    schema: 1, id: "missing", file: "gone.safetensors", label: "Gone",
+    default_scale: 1, default_sets: [], prompt_sets: [], last_seen_sha256: lowerHash,
+  })
+  const httpRequests = []
+  fixture.httpHandler = params => {
+    httpRequests.push(params)
+    const payload = {
+      name: "v2.0\x07\nfinal",
+      baseModel: "SDXL 1.0",
+      model: { name: "Film\tGrain\x00Pro Café" },
+      trainedWords: [
+        "  cinematic\nlighting  ",
+        "CINEMATIC LIGHTING",
+        "x".repeat(240),
+        ...Array.from({ length: 40 }, (_, i) => `word_${i}`),
+      ],
+    }
+    return { status: 200, headers: [["content-type", "application/json"]], body_base64: encodeBase64Utf8(JSON.stringify(payload)) }
+  }
+  wb("open", { value: { target: "adapter", path: "short.safetensors" } })
+  eq(fixture.state.detail.civitai_eligible, false)
+  eq(fixture.state.detail.civitai, null)
+  wb("open", { value: { target: "adapter", path: "missing" } })
+  eq(fixture.state.detail.civitai_eligible, false)
+  wb("open", { value: { target: "adapter", path: "valid" } })
+  eq(fixture.state.detail.civitai_eligible, true)
+  eq(fixture.state.detail.civitai, null)
+  eq(httpRequests.length, 0)
+  bad("workbench", { op: "civitai_lookup", id: "valid" }, /Confirm the Civitai lookup/, "ui")
+  eq(httpRequests.length, 0)
+  wb("civitai_prepare", { id: "valid" })
+  eq(fixture.state.detail.civitai, { stage: "confirm" })
+  eq(httpRequests.length, 0)
+  wb("civitai_dismiss")
+  eq(fixture.state.detail.civitai, null)
+  wb("civitai_prepare", { id: "valid" })
+  wb("civitai_lookup", { id: "valid" })
+  eq(httpRequests.length, 1)
+  eq(httpRequests[0], {
+    url: `https://civitai.com/api/v1/model-versions/by-hash/${lowerHash}`,
+    method: "GET",
+    headers: [["Accept", "application/json"]],
+  })
+  const match = fixture.state.detail.civitai
+  eq(match.stage, "result")
+  eq(match.model_name, "Film Grain Pro Café")
+  eq(match.version_name, "v2.0 final")
+  eq(match.base_model, "SDXL 1.0")
+  eq(match.trained_words.length, 32)
+  eq(match.trained_words[0], "cinematic lighting")
+  eq(match.trained_words[1].length, 200)
+  eq(match.label_applied, false)
+  eq(match.triggers_applied, false)
+  eq(fixture.collections.adapters.valid.value.label, "My Custom Label")
+  eq(fixture.collections.adapters.valid.value.prompt_sets.length, 1)
+  wb("civitai_apply", { id: "valid", field: "label" })
+  eq(fixture.collections.adapters.valid.value.label, "Film Grain Pro Café")
+  eq(fixture.state.detail.civitai.label_applied, true)
+  eq(fixture.state.detail.civitai.triggers_applied, false)
+  eq(fixture.collections.adapters.valid.value.prompt_sets.length, 1)
+  wb("civitai_apply", { id: "valid", field: "triggers" })
+  eq(fixture.collections.adapters.valid.value.prompt_sets.length, 2)
+  eq(fixture.state.detail.civitai.triggers_applied, true)
+  eq(fixture.collections.adapters.valid.value.prompt_sets[0].positive, "existing words")
+  eq(fixture.collections.adapters.valid.value.prompt_sets[1].label, "Civitai triggers")
+  assert(fixture.collections.adapters.valid.value.prompt_sets[1].positive.startsWith("cinematic lighting, "))
+  wb("civitai_apply", { id: "valid", field: "triggers" })
+  eq(fixture.collections.adapters.valid.value.prompt_sets.length, 2)
+  wb("open", { value: { target: "new_item", path: "Scene" } })
+  eq(adapterLookup, null)
+  wb("open", { value: { target: "adapter", path: "other.safetensors" } })
+  eq(fixture.state.detail.civitai, null)
+  fixture.httpHandler = () => ({ status: 404, headers: [], body_base64: encodeBase64Utf8("{\"error\":\"Model not found\"}") })
+  wb("civitai_prepare", { id: "other.safetensors" })
+  wb("civitai_lookup", { id: "other.safetensors" })
+  eq(fixture.state.detail.civitai, { stage: "not_found", message: "No match found on Civitai for this checksum." })
+  fixture.httpHandler = () => ({ status: 502, headers: [], body_base64: encodeBase64Utf8("<html><body>Bad Gateway</body></html>") })
+  wb("civitai_prepare", { id: "other.safetensors" })
+  wb("civitai_lookup", { id: "other.safetensors" })
+  eq(fixture.state.detail.civitai, { stage: "error", message: "Civitai returned HTTP 502." })
+  fixture.httpHandler = () => ({ status: 200, headers: [], body_base64: encodeBase64Utf8("<html>not json</html>") })
+  wb("civitai_prepare", { id: "other.safetensors" })
+  wb("civitai_lookup", { id: "other.safetensors" })
+  eq(fixture.state.detail.civitai, { stage: "error", message: "Civitai returned an unreadable response." })
+  fixture.httpHandler = () => { throw new Error("network_endpoint_denied") }
+  wb("civitai_prepare", { id: "other.safetensors" })
+  wb("civitai_lookup", { id: "other.safetensors" })
+  eq(fixture.state.detail.civitai, { stage: "error", message: "Network access to civitai.com is blocked." })
+  wb("show_files")
+  eq(adapterLookup, null)
+})
+test("Civitai UTF-8 decoder, sanitizer, multi-model apply and manifest TLS stay safe", () => {
+  composition()
+  const hasLone = s => /\\ud[89a-f][0-9a-f]{2}/i.test(JSON.stringify(s))
+  const edge = cleanCivitaiText("a".repeat(159) + "🎨", 160), cut = cleanCivitaiText("a".repeat(160) + "🎨", 160)
+  eq([edge, hasLone(edge), cut, hasLone(cut), cleanCivitaiText("\ud800")], ["a".repeat(159) + "🎨", false, "a".repeat(160), false, null])
+  const scrubbed = cleanCivitaiText("hi\u202e\u2066\u200b\ufeff\u{e0041}\ud800ok", 160)
+  eq([scrubbed, /[\ud800-\udfff]/.test(scrubbed)], ["hiok", false])
+  const cesu8 = decodeBase64Utf8(encodeBytes([0xed, 0xa0, 0x80]))
+  eq([cesu8, /[\ud800-\udfff]/.test(cesu8), decodeBase64Utf8(encodeBytes([0xc0, 0xaf]))], ["\ufffd", false, "\ufffd\ufffd"])
+  const parsed = JSON.parse(decodeBase64Utf8(encodeBytes([
+    ...Array.from('{"model":{"name":"ok', c => c.charCodeAt(0)), 0xe2, 0x82, 0x22, ...Array.from("}}", c => c.charCodeAt(0)),
+  ])))
+  eq([parsed.model.name, hasLone(parsed)], ["ok\ufffd", false])
+  fixture.catalog.loras = [
+    { model: "image-a", name: "shared.safetensors", sha256: "d".repeat(64) },
+    { model: "image-b", name: "shared.safetensors", sha256: "c".repeat(64) },
+  ]
+  fixture.httpHandler = () => ({ status: 200, headers: [], body_base64: encodeBase64Utf8(JSON.stringify({ model: { name: "Shared B" }, trainedWords: ["tag_b"] })) })
+  wb("open", { value: { target: "adapter", path: "shared.safetensors@image-b" } })
+  wb("civitai_prepare", { id: "shared.safetensors@image-b" })
+  wb("civitai_lookup", { id: "shared.safetensors@image-b" })
+  wb("civitai_apply", { id: "shared.safetensors@image-b", field: "label" })
+  wb("civitai_apply", { id: "shared.safetensors@image-b", field: "triggers" })
+  eq([fixture.state.detail.civitai.label_applied, fixture.state.detail.civitai.triggers_applied], [true, true])
+  if (typeof require === "function") {
+    const toml = require("node:fs").readFileSync(require("node:path").join(__dirname, "plugin.toml"), "utf8")
+    const netSection = toml.match(/\[capabilities\.network\][\s\S]*?(?=\n\[|$)/)
+    assert(netSection && netSection[0].includes('endpoints = ["civitai.com:443"]') && /\btls\s*=\s*true\b/.test(netSection[0]), "plugin.toml must pin civitai.com:443 with tls = true")
+  }
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

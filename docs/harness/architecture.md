@@ -250,7 +250,7 @@ sandbox is optional. The host grants execution separately.
 | `slots` | Use `["page"]` for `[[view]]` declarations. |
 | `state` | Private branch and session storage for eligible worker calls. See [plugin state](#7-plugin-state). |
 | `service` | Optional background service settings. The top level `[service]` table has the same meaning. |
-| `network` | Explicit `endpoints` with ports and optional `tls`. A native command may request `raw_sockets`. |
+| `network` | Explicit `endpoints` with ports and optional `tls`. Set `tls = true` to allow `https` requests. A native command may request `raw_sockets`. |
 | `docs` | Declared document collections under `user` and `workspace`. |
 | `records` | Allowed `streams`, `retention_days` and `max_mb`. |
 | `sandbox` | The requested worker sandbox mode, subject to host policy. |
@@ -780,7 +780,7 @@ files in the data directory. A copy in `$VESPERFORGE_HOME/plugins/image-studio/`
 takes precedence. Remove that copy to return to the built-in version.
 Create combines the active recipe with the workbench draft, previews the image job,
 and runs it directly through the host. Library edits recipes, reusable slots and
-adapter word groups. It records changes for undo. Gallery shows images across
+adapter word groups. Adapter details can look up a local file SHA-256 on civitai.com after inline confirmation. It records changes for undo. Gallery shows images across
 sessions. It filters by recipe, model or Keep state and opens two to four selected
 images in the comparison viewer. The Image page links back to the source
 conversation and can load the frozen settings into Create. Create reads job

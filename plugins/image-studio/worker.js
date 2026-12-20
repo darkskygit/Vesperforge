@@ -890,7 +890,7 @@ const {
 
 // Asset mutations accumulate edits and inverse operations before calling SQLite.
 const {
-  Mutation, itemEdit, writeSlot, saveItem, saveRecipe, eachBinding, bindingReferences, saveAdapter,
+  Mutation, itemEdit, writeSlot, saveItem, saveRecipe, eachBinding, bindingReferences, splitAdapterPath, saveAdapter,
   mountedIn, deleteAsset, diffLines, pruneRemovedMountPaths, saveDraft,
 } = (() => {
   class Mutation {
@@ -1481,7 +1481,7 @@ const {
   }
 
   return {
-    Mutation, itemEdit, writeSlot, saveItem, saveRecipe, eachBinding, bindingReferences, saveAdapter,
+    Mutation, itemEdit, writeSlot, saveItem, saveRecipe, eachBinding, bindingReferences, splitAdapterPath, saveAdapter,
     mountedIn, deleteAsset, diffLines, pruneRemovedMountPaths, saveDraft,
   }
 })()
@@ -1758,9 +1758,9 @@ function* publishGallerySelection() {
   const images = [...gallerySelection.values()]
   const isProtected = images.some(image => image.pinned)
   const hints = []
+  if (isProtected) hints.push("Kept images cannot be deleted. Unkeep them first.")
   if (images.length > 4) hints.push("Discuss and compare take up to 4 images.")
   if (images.length > MAX_IMAGES) hints.push("Upscale takes up to 16 images.")
-  if (isProtected) hints.push("Kept images cannot be deleted. Unkeep them first.")
   yield rpc("state.publish", { entity_id: "gallery_selection", state: {
     ordinals: images.map(image => image.ordinal),
     refs: images.map(image => `#${image.ordinal}`),
@@ -2148,7 +2148,7 @@ function backendTask(items, summary) {
   const { derivation } = items[0].provenance
   const groupTitle = derivation === "compare"
     ? title.replace(/ × \d+(?: \(seed \d+\))?$/, "")
-    : derivation === "upscale" ? title.replace(/ ×\d+$/, "") : title
+    : derivation === "upscale" ? title.replace(/ \d+×$/, "") : title
   const count = items.length
   const sharedSeed = items[0].request.seed
   const groupMeta = [
@@ -2210,7 +2210,7 @@ function* upscaleImage(args) {
   for (let index = 0; index < items.length; index++) {
     const scale = args.scale ?? report.reports[index]?.effective?.scale ?? 2
     const originOrdinal = items[index].provenance.origin_ordinal
-    const tag = images.length > 1 && originOrdinal != null ? `${scale}× of #${originOrdinal}` : `${scale}×`
+    const tag = originOrdinal != null ? `${scale}× of #${originOrdinal}` : `${scale}×`
     const base = images[index].provenance?.cell_label?.replace(/^[24]×(?: of #\d+)?(?: \/ )?/, "") || null
     items[index].provenance = { ...items[index].provenance, upscale_scale: scale, cell_label: base ? `${tag} / ${base}` : tag }
   }
@@ -2501,6 +2501,7 @@ function* selectDefault(data, changes, catalog) {
   const recipe = active != null && data.recipes[active] ? active : documents(data, "recipes")[0]?.id
   if (recipe != null) return yield* detail(data, { target: "recipe", path: recipe, auto: true }, catalog)
   shownDetail = null
+  adapterLookup = null
   selectedChange = changes.length > 0
   yield rpc("state.publish", { entity_id: "detail", state: {} })
   yield rpc("state.publish", { entity_id: "change", state: selectedChange ? { recent: true, auto: true } : {} })
@@ -2773,11 +2774,141 @@ let shownDetail = null
 let shownImage = []
 let selectedChange = false
 let autoSelect = true
+let adapterLookup = null
+const SHA256_RE = /^[0-9a-f]{64}$/i
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+function validSha256(value) {
+  return typeof value === "string" && SHA256_RE.test(value) ? value.toLowerCase() : null
+}
+function cleanCivitaiText(value, maxLen = 200) {
+  if (typeof value !== "string") return null
+  const filtered = Array.from(value, ch => {
+    const cp = ch.codePointAt(0)
+    return cp >= 0xd800 && cp <= 0xdfff ? "" : ch
+  }).join("")
+  const cleaned = filtered
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/gu, " ")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]+/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim()
+  if (!cleaned) return null
+  const chars = Array.from(cleaned)
+  return (chars.length > maxLen ? chars.slice(0, maxLen).join("") : cleaned).trim() || null
+}
+function decodeBase64Utf8(input, maxBytes = 512 * 1024) {
+  if (typeof input !== "string") return null
+  const clean = input.replace(/\s+/g, "")
+  if (!clean) return ""
+  if (clean.length % 4 !== 0 || clean.length * 3 > maxBytes * 4 + 8) return null
+  const bytes = []
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = B64_CHARS.indexOf(clean[i])
+    const b = B64_CHARS.indexOf(clean[i + 1])
+    const c = clean[i + 2] === "=" ? -2 : B64_CHARS.indexOf(clean[i + 2])
+    const d = clean[i + 3] === "=" ? -2 : B64_CHARS.indexOf(clean[i + 3])
+    if (a < 0 || b < 0 || c === -1 || d === -1 || (c === -2 && d !== -2)) return null
+    if ((c === -2 || d === -2) && i + 4 < clean.length) return null
+    bytes.push((a << 2) | (b >> 4))
+    if (c >= 0) bytes.push(((b & 15) << 4) | (c >> 2))
+    if (d >= 0) bytes.push(((c & 3) << 6) | d)
+    if (bytes.length > maxBytes) return null
+  }
+  let out = "", i = 0
+  const cont = () => (i < bytes.length && (bytes[i] & 0xc0) === 0x80 ? bytes[i++] & 0x3f : -1)
+  while (i < bytes.length) {
+    const b0 = bytes[i++]
+    if (b0 < 0x80) { out += String.fromCharCode(b0); continue }
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      const b1 = cont()
+      out += b1 >= 0 ? String.fromCharCode(((b0 & 0x1f) << 6) | b1) : "\ufffd"
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const b1 = cont(), b2 = b1 >= 0 ? cont() : -1
+      const cp = ((b0 & 0x0f) << 12) | (b1 << 6) | b2
+      out += b2 >= 0 && cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff) ? String.fromCharCode(cp) : "\ufffd"
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const b1 = cont(), b2 = b1 >= 0 ? cont() : -1, b3 = b2 >= 0 ? cont() : -1
+      const cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3
+      if (b3 >= 0 && cp >= 0x10000 && cp <= 0x10ffff) {
+        const s = cp - 0x10000
+        out += String.fromCharCode(0xd800 | (s >> 10), 0xdc00 | (s & 0x3ff))
+      } else out += "\ufffd"
+    } else out += "\ufffd"
+  }
+  return out
+}
+function civitaiErrorMessage(error) {
+  const message = String(error?.message ?? error ?? "").toLowerCase()
+  if (message.includes("denied") || message.includes("protected") || message.includes("rebinding")) {
+    return "Network access to civitai.com is blocked."
+  }
+  if (message.includes("size_limit")) return "Civitai response was too large."
+  if (message.includes("concurrency")) return "Too many network requests. Try again."
+  if (message.includes("timeout") || message.includes("timed out")) return "Civitai lookup timed out. Try again."
+  return "Civitai lookup failed. Check network access and try again."
+}
+function parseCivitaiResponse(response) {
+  const status = Number(response?.status)
+  if (status === 404) return { stage: "not_found", message: "No match found on Civitai for this checksum." }
+  if (!Number.isFinite(status) || status < 200 || status >= 300) {
+    return { stage: "error", message: status === 429 ? "Civitai rate limit reached. Try again later." : `Civitai returned HTTP ${Number.isFinite(status) ? status : "error"}.` }
+  }
+  const textBody = decodeBase64Utf8(response?.body_base64)
+  if (textBody == null) return { stage: "error", message: "Civitai returned an unreadable response." }
+  let parsed
+  try { parsed = JSON.parse(textBody) } catch { return { stage: "error", message: "Civitai returned an unreadable response." } }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { stage: "error", message: "Civitai returned an unreadable response." }
+  }
+  const model_name = cleanCivitaiText(parsed.model?.name, 160)
+  const version_name = cleanCivitaiText(parsed.name, 160)
+  const base_model = cleanCivitaiText(parsed.baseModel, 80)
+  const words = []
+  const seen = new Set()
+  if (Array.isArray(parsed.trainedWords)) {
+    for (const item of parsed.trainedWords) {
+      if (words.length >= 32) break
+      const word = cleanCivitaiText(item, 200)
+      if (!word) continue
+      const key = word.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      words.push(word)
+    }
+  }
+  const trigger_words = words.length ? words.join(", ") : null
+  if (!model_name && !version_name && !base_model && !trigger_words) {
+    return { stage: "not_found", message: "No match found on Civitai for this checksum." }
+  }
+  return { stage: "result", model_name, version_name, base_model, trigger_words, trained_words: words }
+}
+function resolveAdapterLibrary(data, catalog, path) {
+  const files = adapterFiles(data, catalog)
+  let library = files.find(item => item.key === path || item.route === `adapter:${path}`)
+  let file = library?.file
+  if (!file) {
+    const { path: basePath, model: pathModel } = splitAdapterPath(catalog, path)
+    let row
+    try { row = assetPath(data, basePath, "adapter") } catch (error) {
+      if (error.message.startsWith("Ambiguous")) throw error
+    }
+    file = row?.doc.value.file ?? basePath
+    library = files.find(item => item.file === file && (!pathModel || item.model === pathModel))
+      ?? files.find(item => item.file === file)
+  }
+  return { library, file }
+}
+function lookupMatchesAdapter(library, sha256) {
+  return Boolean(adapterLookup && library && sha256
+    && adapterLookup.file === library.file
+    && (adapterLookup.model ?? null) === (library.model ?? null)
+    && adapterLookup.sha256 === sha256)
+}
 function isMissingAsset(error) {
   return typeof error?.message === "string" && /^(Unknown |Missing |Slot '|Adapter '|Image ')/.test(error.message)
 }
 function* detail(data, args, catalog) {
   const { target, path } = args
+  if (target !== "adapter" && target !== "image") adapterLookup = null
   let value
   if (target === "image") {
     const image = yield* lookupImage(path)
@@ -2803,22 +2934,25 @@ function* detail(data, args, catalog) {
     value = { target, path, label: `New item in ${slot.label}` }
   } else if (target === "adapter") {
     catalog ??= yield* imageCatalog(true)
-    const files = adapterFiles(data, catalog)
-    let library = files.find(item => item.key === path || item.route === `adapter:${path}`)
-    let file = library?.file
-    if (!file) {
-      let row
-      try { row = assetPath(data, path, "adapter") } catch (error) {
-        if (error.message.startsWith("Ambiguous")) throw error
-      }
-      file = row?.doc.value.file ?? path
-      library = files.find(item => item.file === file)
-    }
+    const { library, file } = resolveAdapterLibrary(data, catalog, path)
     const asset = profileFor(data, catalog, file, library?.model).entry
+    const sha256 = library?.on_disk ? validSha256(library.checksum) : null
+    if (!lookupMatchesAdapter(library, sha256)) adapterLookup = null
+    const civitai = adapterLookup
+      ? (adapterLookup.state.stage === "result"
+        ? {
+          ...adapterLookup.state,
+          label_applied: Boolean(adapterLookup.state.model_name && asset.label === adapterLookup.state.model_name),
+          triggers_applied: Boolean(adapterLookup.state.trigger_words && asset.prompt_sets.some(group => (group.positive ?? "").trim() === adapterLookup.state.trigger_words)),
+        }
+        : adapterLookup.state)
+      : null
     value = { ...asset, ...library, target, path: asset.id ?? file, asset, label: library?.label ?? asset.label,
       profile_label: library?.profile_label ?? asset.label,
       groups: asset.prompt_sets.map(group => ({ value: group.id, label: group.label })),
       catalog_incomplete: catalog.loras_complete === false,
+      civitai_eligible: Boolean(sha256),
+      civitai,
     }
   } else {
     const row = assetPath(data, path, target, activeRecipe(data))
@@ -2886,6 +3020,7 @@ function* editWorkbench(data, args, caller) {
     const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
     const content = changeText(payload)
     shownDetail = null
+    adapterLookup = null
     yield rpc("state.publish", { entity_id: "detail", state: {} })
     selectedChange = true
     autoSelect = false
@@ -2894,11 +3029,69 @@ function* editWorkbench(data, args, caller) {
   }
   if (args.op === "show_changes" || args.op === "show_files") {
     shownDetail = null
+    adapterLookup = null
     selectedChange = true
     autoSelect = false
     yield rpc("state.publish", { entity_id: "detail", state: {} })
     yield rpc("state.publish", { entity_id: "change", state: args.op === "show_files" ? { files: true } : { recent: true } })
     return { content: args.op === "show_files" ? "All files" : "Recent changes" }
+  }
+  if (args.op === "civitai_dismiss") {
+    adapterLookup = null
+    if (shownDetail?.target === "adapter") yield* detail(data, shownDetail)
+    return { content: "Dismissed" }
+  }
+  if (args.op === "civitai_prepare" || args.op === "civitai_lookup" || args.op === "civitai_apply") {
+    const catalog = yield* imageCatalog(true)
+    const key = args.id ?? args.file
+    if (!key) fail("Select an adapter first")
+    const { library } = resolveAdapterLibrary(data, catalog, key)
+    const sha256 = library?.on_disk ? validSha256(library.checksum) : null
+    if (!sha256) fail("This adapter file has no valid SHA-256 checksum")
+    if (args.op === "civitai_prepare") {
+      adapterLookup = { file: library.file, model: library.model ?? null, sha256, state: { stage: "confirm" } }
+      yield* detail(data, { target: "adapter", path: library.key }, catalog)
+      return { content: "Confirm Civitai lookup" }
+    }
+    if (args.op === "civitai_lookup") {
+      if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "confirm") {
+        fail("Confirm the Civitai lookup before sending this checksum")
+      }
+      let state
+      try {
+        const response = yield rpc("net.http", {
+          url: `https://civitai.com/api/v1/model-versions/by-hash/${sha256}`,
+          method: "GET",
+          headers: [["Accept", "application/json"]],
+        })
+        state = parseCivitaiResponse(response)
+      } catch (error) {
+        state = { stage: "error", message: civitaiErrorMessage(error) }
+      }
+      adapterLookup = { file: library.file, model: library.model ?? null, sha256, state }
+      yield* detail(data, { target: "adapter", path: library.key }, catalog)
+      return { content: state.model_name ?? state.message ?? "Civitai lookup complete" }
+    }
+    if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "result") {
+      fail("Look up this adapter on Civitai first")
+    }
+    if (args.field === "label") {
+      if (!adapterLookup.state.model_name) fail("No Civitai model name available")
+      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, label: adapterLookup.state.model_name } }, caller)
+    }
+    if (args.field === "triggers") {
+      if (!adapterLookup.state.trigger_words) fail("No Civitai trigger words available")
+      const adapter = profileFor(data, catalog, library.file, library.model).entry
+      if (adapter.prompt_sets.some(group => (group.positive ?? "").trim() === adapterLookup.state.trigger_words)) {
+        yield* detail(data, { target: "adapter", path: library.key }, catalog)
+        return { content: "Trigger words already added" }
+      }
+      const groups = [...adapter.prompt_sets]
+      const id = freshId(slug("Civitai triggers"), candidate => groups.some(group => group.id === candidate))
+      groups.push({ id, label: "Civitai triggers", positive: adapterLookup.state.trigger_words, negative: "" })
+      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, prompt_sets: groups } }, caller)
+    }
+    fail("Choose a Civitai field to apply")
   }
   if (args.op === "open") return yield* detail(data, args.value)
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
@@ -3284,7 +3477,7 @@ function runNext() {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if (changedTools.has(task.name) && !result.is_error &&
-      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "refresh", "delete_preview", "keep_image"].includes(task.args.op)) refreshQueued = true
+      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })
 }

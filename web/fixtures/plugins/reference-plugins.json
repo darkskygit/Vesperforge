@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "a745eee0bd930b62aebb2b4e69e314e6060f8ef621c22263480da6d624810e6e",
+      "content_hash": "3dde8477ab585b4452c31ccf570dbb7e0b2da536ad7cc0d646f84ee2849414ea",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -20,6 +20,13 @@
               "workbench"
             ],
             "workspace": []
+          },
+          "network": {
+            "endpoints": [
+              "civitai.com:443"
+            ],
+            "raw_sockets": false,
+            "tls": true
           },
           "points": [],
           "records": {
@@ -2700,6 +2707,72 @@
                       "when": "$doc.detail.target == \"adapter\""
                     },
                     {
+                      "control": {
+                        "action": {
+                          "args": "object(\"op\", \"civitai_prepare\", \"id\", $doc.detail.key)",
+                          "kind": "invoke",
+                          "tool": "studio.workbench"
+                        },
+                        "kind": "button",
+                        "label": "Look up on Civitai",
+                        "primary": false,
+                        "variant": "ghost"
+                      },
+                      "kind": "field",
+                      "label": "Civitai",
+                      "when": "$doc.detail.target == \"adapter\" && $doc.detail.civitai_eligible == true && ($doc.detail.civitai.stage == null || $doc.detail.civitai.stage == \"not_found\" || $doc.detail.civitai.stage == \"error\")"
+                    },
+                    {
+                      "actions": [
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"civitai_lookup\", \"id\", $doc.detail.key)",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "kind": "button",
+                          "label": "Confirm lookup",
+                          "primary": true
+                        },
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"civitai_dismiss\")",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "kind": "button",
+                          "label": "Cancel",
+                          "primary": false,
+                          "variant": "ghost"
+                        }
+                      ],
+                      "detail": null,
+                      "kind": "notice",
+                      "text": "Sends this file's SHA-256 to civitai.com. Nothing else.",
+                      "tone": "info",
+                      "when": "$doc.detail.target == \"adapter\" && $doc.detail.civitai.stage == \"confirm\""
+                    },
+                    {
+                      "actions": [
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"civitai_dismiss\")",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "kind": "button",
+                          "label": "Dismiss",
+                          "primary": false,
+                          "variant": "ghost"
+                        }
+                      ],
+                      "detail": null,
+                      "kind": "notice",
+                      "text": "{$doc.detail.civitai.message}",
+                      "tone": "warning",
+                      "when": "$doc.detail.target == \"adapter\" && ($doc.detail.civitai.stage == \"not_found\" || $doc.detail.civitai.stage == \"error\")"
+                    },
+                    {
                       "actions": [],
                       "detail": null,
                       "kind": "notice",
@@ -2795,6 +2868,88 @@
                   "kind": "section",
                   "title": "{$doc.detail.title != null ? $doc.detail.title : $doc.detail.label}",
                   "when": "$doc.detail.target != null && ($doc.viewport.split == true || $doc.detail.auto != true)"
+                },
+                {
+                  "actions": [
+                    {
+                      "action": {
+                        "args": "object(\"op\", \"civitai_apply\", \"id\", $doc.detail.key, \"field\", \"label\")",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "kind": "button",
+                      "label": "Use model name",
+                      "primary": false,
+                      "variant": "ghost",
+                      "when": "$doc.detail.civitai.model_name != null && $doc.detail.civitai.label_applied != true"
+                    },
+                    {
+                      "action": {
+                        "args": "object(\"op\", \"civitai_apply\", \"id\", $doc.detail.key, \"field\", \"triggers\")",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "kind": "button",
+                      "label": "Add trigger words",
+                      "primary": false,
+                      "variant": "ghost",
+                      "when": "$doc.detail.civitai.trigger_words != null && $doc.detail.civitai.triggers_applied != true"
+                    },
+                    {
+                      "action": {
+                        "args": "object(\"op\", \"civitai_dismiss\")",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "kind": "button",
+                      "label": "Dismiss",
+                      "primary": false,
+                      "variant": "ghost"
+                    }
+                  ],
+                  "children": [
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "Model name",
+                      "value": "{$doc.detail.civitai.model_name}",
+                      "when": "$doc.detail.civitai.model_name != null"
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "Version",
+                      "value": "{$doc.detail.civitai.version_name}",
+                      "when": "$doc.detail.civitai.version_name != null"
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "Base model",
+                      "value": "{$doc.detail.civitai.base_model}",
+                      "when": "$doc.detail.civitai.base_model != null"
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "Trigger words",
+                      "value": "{$doc.detail.civitai.trigger_words}",
+                      "when": "$doc.detail.civitai.trigger_words != null"
+                    }
+                  ],
+                  "collapsible": false,
+                  "kind": "section",
+                  "surface": "card",
+                  "title": "Civitai match",
+                  "when": "$doc.detail.target == \"adapter\" && $doc.detail.civitai.stage == \"result\""
                 },
                 {
                   "actions": [],
@@ -5436,13 +5591,13 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "2× / Night market",
+                  "cell_label": "2× of #1 / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1 2×",
+                  "group": "Upscale #1",
                   "group_meta": [
                     "",
                     "2×"
@@ -7654,13 +7809,13 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "2× / Night market",
+                  "cell_label": "2× of #1 / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1 2×",
+                  "group": "Upscale #1",
                   "group_meta": [
                     "",
                     "2×"
@@ -8534,13 +8689,13 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "2× / Night market",
+                  "cell_label": "2× of #1 / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1 2×",
+                  "group": "Upscale #1",
                   "group_meta": [
                     "",
                     "2×"
@@ -9937,13 +10092,13 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "2× / Night market",
+                  "cell_label": "2× of #1 / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1 2×",
+                  "group": "Upscale #1",
                   "group_meta": [
                     "",
                     "2×"
@@ -12640,13 +12795,13 @@
                       "scale": 0.85
                     }
                   ],
-                  "cell_label": "2× / Night market",
+                  "cell_label": "2× of #1 / Night market",
                   "derivation": "upscale",
                   "frozen_request": {
                     "operation": "upscale",
                     "scale": 2
                   },
-                  "group": "Upscale #1 2×",
+                  "group": "Upscale #1",
                   "group_meta": [
                     "",
                     "2×"
@@ -15196,6 +15351,8 @@
           "catalog_incomplete": false,
           "checksum": "fixture-adapter",
           "checksum_changed": false,
+          "civitai": null,
+          "civitai_eligible": false,
           "default_scale": 0.75,
           "default_sets": [
             "film"
