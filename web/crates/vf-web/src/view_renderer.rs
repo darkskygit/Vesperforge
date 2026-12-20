@@ -247,7 +247,7 @@ fn split_form_width(page_w: f32) -> Option<f32> {
 
 struct CachedDoc {
     plugin_id: String, view_id: String, view_data: BTreeMap<String, String>, view_param: Option<String>,
-    param: Option<String>, user_global: bool, split: bool, raw_data: Value, doc: Arc<Value>,
+    param: Option<String>, user_global: bool, split: bool, offline: bool, raw_data: Value, doc: Arc<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,23 +312,24 @@ impl Page<'_> {
             return self.render(scene, pal, measure, body, scroll, plates, frame);
         };
         let split = split_form_width(body.w).filter(|_| !spec.sidebar.is_empty()).is_some();
+        let offline = self.invokes_disabled();
         let raw_data = self.state.plugin_view_data.get(self.plugin).unwrap_or(&Value::Null);
         let reg = self.state.plugin_registrations.get(self.plugin);
         let user_global = reg.is_some_and(|e| e.origin == vf_harness_proto::ext::Origin::UserGlobal);
         let mut slot = app.page_paint.borrow_mut();
         let doc = if let Some(c) = slot.as_ref().filter(|c| {
             c.doc.plugin_id == self.plugin && c.doc.view_id == self.view.id && c.doc.param.as_deref() == self.param
-                && c.doc.user_global == user_global && c.doc.split == split && c.doc.view_param == self.view.param
-                && c.doc.view_data == self.view.data && &c.doc.raw_data == raw_data
+                && c.doc.user_global == user_global && c.doc.split == split && c.doc.offline == offline
+                && c.doc.view_param == self.view.param && c.doc.view_data == self.view.data && &c.doc.raw_data == raw_data
         }) { Arc::clone(&c.doc.doc) } else {
             let mut built = document(self.state, self.plugin, self.view, self.param);
-            built["viewport"] = json!({"split": split});
+            built["viewport"] = json!({"split": split, "offline": offline});
             let built = Arc::new(built);
             *slot = Some(PagePaint {
                 doc: CachedDoc {
                     plugin_id: self.plugin.to_owned(), view_id: self.view.id.clone(), view_data: self.view.data.clone(),
                     view_param: self.view.param.clone(), param: self.param.map(str::to_owned),
-                    user_global, split, raw_data: raw_data.clone(), doc: Arc::clone(&built),
+                    user_global, split, offline, raw_data: raw_data.clone(), doc: Arc::clone(&built),
                 },
                 paint: None,
             });
@@ -419,9 +420,10 @@ impl Page<'_> {
         let local = self.state.local_states.get(&instance_id).unwrap_or(&Value::Null);
         let form_w = split_form_width(body.w).filter(|_| !spec.sidebar.is_empty());
         let split = form_w.is_some();
+        let offline = self.invokes_disabled();
         let doc = cached_doc.unwrap_or_else(|| {
             let mut doc = document(self.state, self.plugin, self.view, self.param);
-            doc["viewport"] = json!({"split":split});
+            doc["viewport"] = json!({"split": split, "offline": offline});
             Arc::new(doc)
         });
         let title = self.view.resolved_title(&EvalContext { doc: &doc, local, item: None }).into_owned();

@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "aa970b9a2f8a3e79289b681f42069c0748745dfd12a6877e1533cb242a90c3bf",
+      "content_hash": "72b36843927ad27a5c5ef3aacc867f8f1013803301e1e6422f6f254cbf7ba8d1",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -566,7 +566,25 @@
                           "progress": null,
                           "status": null,
                           "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
-                          "title": "#{$item.meta.ordinal}"
+                          "title": "#{$item.meta.ordinal}",
+                          "when": "$doc.viewport.offline != true"
+                        },
+                        {
+                          "action": {
+                            "kind": "open",
+                            "target": {
+                              "hashes": "$item.blob_hash",
+                              "index": "0",
+                              "kind": "viewer"
+                            }
+                          },
+                          "image": "{$item.blob_hash}",
+                          "kind": "item",
+                          "progress": null,
+                          "status": null,
+                          "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
+                          "title": "#{$item.meta.ordinal}",
+                          "when": "$doc.viewport.offline == true"
                         }
                       ]
                     }
@@ -4500,41 +4518,78 @@
                       "kind": "list",
                       "layout": "tiles",
                       "source": "($doc.gallery.kept || $doc.gallery.recipe || $doc.gallery.model || $doc.gallery.query || $doc.gallery.adapter) ? $doc.gallery.images : ($doc.media != null ? flat_map($doc.media, $item.attachments) : null)",
-                      "template": {
-                        "action": {
-                          "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"image\", \"path\", $item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash))",
-                          "kind": "invoke",
-                          "then_open": {
-                            "id": "image",
-                            "kind": "page",
-                            "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
-                          },
-                          "tool": "studio.workbench"
-                        },
-                        "actions": [
-                          {
-                            "action": {
-                              "args": "object(\"op\", \"gallery_select\", \"value\", $item.meta.ordinal)",
-                              "kind": "invoke",
-                              "tool": "studio.workbench"
+                      "templates": [
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"image\", \"path\", $item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash))",
+                            "kind": "invoke",
+                            "then_open": {
+                              "id": "image",
+                              "kind": "page",
+                              "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
                             },
-                            "icon": "check",
-                            "kind": "button",
-                            "label": "Select",
-                            "primary": false,
-                            "variant": "ghost"
-                          }
-                        ],
-                        "aspect": "1:1",
-                        "image": "{$item.blob_hash}",
-                        "kind": "item",
-                        "leading": "{$item.pinned ? \"star\" : null}",
-                        "progress": null,
-                        "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
-                        "status": null,
-                        "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
-                        "title": "#{$item.meta.ordinal}"
-                      }
+                            "tool": "studio.workbench"
+                          },
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_select\", \"value\", $item.meta.ordinal)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "icon": "check",
+                              "kind": "button",
+                              "label": "Select",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "aspect": "1:1",
+                          "image": "{$item.blob_hash}",
+                          "kind": "item",
+                          "leading": "{$item.pinned ? \"star\" : null}",
+                          "progress": null,
+                          "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
+                          "status": null,
+                          "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
+                          "title": "#{$item.meta.ordinal}",
+                          "when": "$doc.viewport.offline != true"
+                        },
+                        {
+                          "action": {
+                            "kind": "open",
+                            "target": {
+                              "hashes": "$item.blob_hash",
+                              "index": "0",
+                              "kind": "viewer"
+                            }
+                          },
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_select\", \"value\", $item.meta.ordinal)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "icon": "check",
+                              "kind": "button",
+                              "label": "Select",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "aspect": "1:1",
+                          "image": "{$item.blob_hash}",
+                          "kind": "item",
+                          "leading": "{$item.pinned ? \"star\" : null}",
+                          "progress": null,
+                          "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
+                          "status": null,
+                          "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
+                          "title": "#{$item.meta.ordinal}",
+                          "when": "$doc.viewport.offline == true"
+                        }
+                      ]
                     }
                   ],
                   "collapsible": false,
@@ -4565,41 +4620,78 @@
                       "kind": "list",
                       "layout": "tiles",
                       "source": "$doc.gallery.images",
-                      "template": {
-                        "action": {
-                          "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"image\", \"path\", $item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash))",
-                          "kind": "invoke",
-                          "then_open": {
-                            "id": "image",
-                            "kind": "page",
-                            "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
-                          },
-                          "tool": "studio.workbench"
-                        },
-                        "actions": [
-                          {
-                            "action": {
-                              "args": "object(\"op\", \"gallery_select\", \"value\", $item.meta.ordinal)",
-                              "kind": "invoke",
-                              "tool": "studio.workbench"
+                      "templates": [
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"image\", \"path\", $item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash))",
+                            "kind": "invoke",
+                            "then_open": {
+                              "id": "image",
+                              "kind": "page",
+                              "param": "{$item.meta.ordinal != null ? `#${$item.meta.ordinal}` : $item.blob_hash}"
                             },
-                            "icon": "check",
-                            "kind": "button",
-                            "label": "Select",
-                            "primary": false,
-                            "variant": "ghost"
-                          }
-                        ],
-                        "aspect": "1:1",
-                        "image": "{$item.blob_hash}",
-                        "kind": "item",
-                        "leading": "{$item.pinned ? \"star\" : null}",
-                        "progress": null,
-                        "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
-                        "status": null,
-                        "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
-                        "title": "#{$item.meta.ordinal}"
-                      }
+                            "tool": "studio.workbench"
+                          },
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_select\", \"value\", $item.meta.ordinal)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "icon": "check",
+                              "kind": "button",
+                              "label": "Select",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "aspect": "1:1",
+                          "image": "{$item.blob_hash}",
+                          "kind": "item",
+                          "leading": "{$item.pinned ? \"star\" : null}",
+                          "progress": null,
+                          "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
+                          "status": null,
+                          "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
+                          "title": "#{$item.meta.ordinal}",
+                          "when": "$doc.viewport.offline != true"
+                        },
+                        {
+                          "action": {
+                            "kind": "open",
+                            "target": {
+                              "hashes": "$item.blob_hash",
+                              "index": "0",
+                              "kind": "viewer"
+                            }
+                          },
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_select\", \"value\", $item.meta.ordinal)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "icon": "check",
+                              "kind": "button",
+                              "label": "Select",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "aspect": "1:1",
+                          "image": "{$item.blob_hash}",
+                          "kind": "item",
+                          "leading": "{$item.pinned ? \"star\" : null}",
+                          "progress": null,
+                          "selected": "$doc.selection.ordinal_keys != null && contains($doc.selection.ordinal_keys, `|${$item.meta.ordinal}|`)",
+                          "status": null,
+                          "subtitle": "{$item.meta.provenance.derivation == \"upscale\" && $item.meta.provenance.upscale_scale == null ? ($item.meta.provenance.cell_label != null ? `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}× / ${$item.meta.provenance.cell_label}` : `${($item.meta.provenance.upscale_scale != null ? $item.meta.provenance.upscale_scale : ($item.meta.provenance.frozen_request.scale != null ? $item.meta.provenance.frozen_request.scale : 2))}×`) : $item.meta.provenance.cell_label}",
+                          "title": "#{$item.meta.ordinal}",
+                          "when": "$doc.viewport.offline == true"
+                        }
+                      ]
                     }
                   ],
                   "collapsible": false,

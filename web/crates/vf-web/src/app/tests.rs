@@ -11930,3 +11930,28 @@ fn team_waiting_lead_disables_handoff_now_and_writes_pending_ratio() {
     assert_eq!(lead.context_pending_ratio, Some(80));
     assert_eq!(lead.context_ratio, Some(60));
 }
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn offline_gallery_tiles_open_cached_images_in_viewer() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.load_demo_state("plugin-view-studio-recipes-offline");
+    let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
+    assert!(!frame.hit_regions.iter().any(|hit| hit.action == "view:edit"),
+        "offline library must disable asset edits");
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("global:tab", "image-studio/gallery", &mut intents));
+    let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
+    let tile = frame.hit_regions.iter().find(|hit| {
+        hit.action == "view:button"
+            && hit.payload.starts_with('s')
+            && hit.payload.split_once("/0/key:").is_some_and(|(prefix, _)| {
+                prefix.len() > 1 && prefix[1..].bytes().all(|b| b.is_ascii_digit())
+            })
+    }).expect("offline gallery tile button hit region").clone();
+    assert!(app.handle_hit_action("view:button", &tile.payload, &mut intents));
+    assert!(app.viewer.is_open(), "clicking an offline gallery tile must open the cached image viewer");
+    let item = app.viewer.current().expect("cached image item in viewer");
+    assert!(!item.hash.is_empty(), "opened viewer item must carry its cached blob hash");
+}
