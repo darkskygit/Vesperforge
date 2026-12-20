@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "3dde8477ab585b4452c31ccf570dbb7e0b2da536ad7cc0d646f84ee2849414ea",
+      "content_hash": "1091dacd527ee16fa552e6f9bb2440b6cc25866697aa286f90c15e632ed0b587",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -4274,7 +4274,7 @@
                               "label": "Retry",
                               "primary": false,
                               "variant": "ghost",
-                              "when": "$item.tool_name == \"studio.generate\" && $item.summary.args != null && $item.summary.args.from_workbench != true"
+                              "when": "$item.tool_name == \"studio.generate\" && $item.summary.args != null"
                             },
                             {
                               "action": {
@@ -4305,7 +4305,41 @@
                           "kind": "notice",
                           "text": "{$item.summary.task.error != null && $item.summary.task.error != \"\" ? $item.summary.task.error : ($item.tool_name == \"studio.upscale\" ? \"Upscale failed\" : \"Generation failed\")}",
                           "tone": "error",
-                          "when": "$item.summary.task.done == 0"
+                          "when": "$item.summary.task.done == 0 && $item.summary.args.from_workbench != true"
+                        },
+                        {
+                          "actions": [
+                            {
+                              "action": {
+                                "kind": "open",
+                                "target": {
+                                  "id": "create",
+                                  "kind": "page",
+                                  "param": null
+                                }
+                              },
+                              "kind": "button",
+                              "label": "Open Create",
+                              "primary": false,
+                              "variant": "ghost"
+                            },
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.call_node_id)",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "kind": "button",
+                              "label": "Dismiss",
+                              "primary": false,
+                              "variant": "ghost"
+                            }
+                          ],
+                          "detail": null,
+                          "kind": "notice",
+                          "text": "{$item.summary.task.error != null && $item.summary.task.error != \"\" ? $item.summary.task.error : \"Generation failed\"}",
+                          "tone": "error",
+                          "when": "$item.summary.task.done == 0 && $item.summary.args.from_workbench == true"
                         },
                         {
                           "actions": [

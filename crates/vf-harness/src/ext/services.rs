@@ -622,20 +622,17 @@ pub(crate) struct ServiceToolReply {
 
 pub(crate) struct ServiceTool(pub Arc<Service>, pub ToolSpec);
 
-impl Tool for ServiceTool {
-    fn spec(&self) -> &ToolSpec { &self.1 }
-
-    fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async move { self.call_with_extras(args, ctx, None).await.0 })
-    }
-
-    fn call_with_extras<'a>(&'a self, args: Value, ctx: &'a ToolCtx, _state: Option<&'a super::state::StateSnapshot>)
-        -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)>
-    {
+impl ServiceTool {
+    fn invoke_with_caller<'a>(
+        &'a self,
+        args: Value,
+        ctx: &'a ToolCtx,
+        caller: Caller,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
         Box::pin(async move {
             let scope = ctx.workspace.canonicalize().ok();
             let result = if self.0.key.scope_root.as_ref().is_none_or(|root| Some(root) == scope.as_ref()) {
-                self.0.call_tool(&self.1.name, args, Caller::Agent, ctx.session_uid.as_deref()).await
+                self.0.call_tool(&self.1.name, args, caller, ctx.session_uid.as_deref()).await
             } else {
                 Err("plugin tool belongs to another workspace".into())
             };
@@ -649,6 +646,26 @@ impl Tool for ServiceTool {
             };
             (output, StatePatch::default(), extras)
         })
+    }
+}
+
+impl Tool for ServiceTool {
+    fn spec(&self) -> &ToolSpec { &self.1 }
+
+    fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { self.call_with_extras(args, ctx, None).await.0 })
+    }
+
+    fn call_with_extras<'a>(&'a self, args: Value, ctx: &'a ToolCtx, _state: Option<&'a super::state::StateSnapshot>)
+        -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)>
+    {
+        self.invoke_with_caller(args, ctx, Caller::Agent)
+    }
+
+    fn call_from_plugin_ui<'a>(&'a self, args: Value, ctx: &'a ToolCtx, _state: Option<&'a super::state::StateSnapshot>)
+        -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)>
+    {
+        self.invoke_with_caller(args, ctx, Caller::Ui)
     }
 }
 

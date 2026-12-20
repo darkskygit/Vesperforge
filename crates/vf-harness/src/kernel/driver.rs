@@ -1705,7 +1705,7 @@ async fn run_tool(
             None if approval == Some(PermissionMode::SandboxAuto) => SANDBOX_AUTO_RUN,
             None => RunPolicy::HOST,
         },
-        session_uid: Some(addr.session.clone()),
+        session_uid: direct_plugin.is_none().then(|| addr.session.clone()),
     };
     let shell_sandbox = snap.core_shell_sandbox();
     if !plan
@@ -2250,7 +2250,13 @@ async fn run_tool(
     } else {
         let (out, patch, supplied) = tokio::select! {
             biased;
-            result = tool.call_with_extras(args.clone(), &ctx, state.as_ref()) => result,
+            result = async {
+                if direct_plugin.is_some() {
+                    tool.call_from_plugin_ui(args.clone(), &ctx, state.as_ref()).await
+                } else {
+                    tool.call_with_extras(args.clone(), &ctx, state.as_ref()).await
+                }
+            } => result,
             () = cancelled(&mut cancel) => return Ok(false),
         };
         extra = supplied;

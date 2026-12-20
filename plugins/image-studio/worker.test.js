@@ -647,16 +647,16 @@ test("historical seek by ordinal and hash supports replay, vary, upscale and kee
   eq(replay.request.prompt,generated.request.prompt)
   eq(replay.request.size,{mode:"exact",width:896,height:1152})
   eq(ok("generate",{vary_of:hash}).backend_task.items.length,4)
-  const up = ok("upscale",{image:"#1284",model:"upscale-a",scale:2}).backend_task.items[0]
+  const up = ok("upscale",{image:"#1284",model:"upscale-a",scale:2},"agent","session-1284").backend_task.items[0]
   eq(up.input_blob,hash)
   eq(up.request,{operation:"upscale",model:"upscale-a",scale:2})
   const before = fixture.records.length
-  ok("save",{target:"keep",images:["#1284"],keep:true})
+  ok("save",{target:"keep",images:["#1284"],keep:true},"agent","session-1284")
   eq(fixture.pins[hash],true)
   eq(fixture.records.length,before)
   fixture.catalog.loras[0].sha256 = "changed"
   bad("generate",{replay_of:hash},/changed since/)
-  bad("upscale",{image:"#1284",scale:3},/2× or 4×/)
+  bad("upscale",{image:"#1284",scale:3},/2× or 4×/,"agent","session-1284")
   bad("generate",{replay_of:"#8888"},/unavailable/)
 })
 test("Use settings preserves changed and orphaned choices and only recreates one item", () => {
@@ -732,12 +732,12 @@ test("Gallery keeps attachment filters and protects the whole selection from del
   eq(fixture.state.gallery_selection.hashes, [kept, other])
   eq(fixture.state.gallery_selection.labels, ["#1", "#2"])
   eq(fixture.state.gallery_selection.protected, true)
-  bad("delete_images", { ordinals: [1, 2] }, /Kept images cannot be deleted/)
+  bad("delete_images", { ordinals: [1, 2] }, /Kept images cannot be deleted/, "ui")
   eq(batch.attachments.length, 2)
   assert(!fixture.calls.some(frame => frame.method === "receipts.delete_attachments"))
   wb("keep_image", { image: "#1", value: false })
   eq(fixture.state.gallery_selection.protected, false)
-  ok("delete_images", { ordinals: [1, 2] })
+  ok("delete_images", { ordinals: [1, 2] }, "ui")
   const deletions = fixture.calls.filter(frame => frame.method === "receipts.delete_attachments")
   eq(deletions.map(frame => frame.params.selectors), [[{ ordinal: 1 }, { ordinal: 2 }]])
   eq(batch.attachments.length, 0)
@@ -1019,14 +1019,14 @@ test("Upscales record scale, parent and origin request and label their tiles", (
   composition()
   const generated = ok("generate", { recipe: "portraits", picks: { Outfit: ["cape"] }, params: { seed: 503 } }).backend_task.items[0]
   const origin = receiptFrom(generated, 1)
-  const plain = ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0]
+  const plain = ok("upscale", { image: "#1", model: "upscale-a" }, "ui").backend_task.items[0]
   eq(plain.request, { operation: "upscale", model: "upscale-a" })
   const { provenance } = plain
   eq([provenance.upscale_scale, provenance.cell_label, provenance.group, provenance.group_meta, provenance.parent_ordinal, provenance.parent_blob_hash],
     [2, "2× of #1 / Cape", "Upscale #1", ["", "2×"], 1, origin])
   eq([provenance.origin_request.prompt, provenance.origin_request.seed], [generated.request.prompt, 503])
   receiptFrom(plain, 2)
-  const twice = ok("upscale", { image: "#2", model: "upscale-a", scale: 4 }).backend_task.items[0].provenance
+  const twice = ok("upscale", { image: "#2", model: "upscale-a", scale: 4 }, "ui").backend_task.items[0].provenance
   eq([twice.upscale_scale, twice.cell_label, twice.group, twice.group_meta, twice.parent_ordinal, twice.origin_request],
     [4, "4× of #1 / Cape", "Upscale #2", ["", "4×"], 2, provenance.origin_request])
   eq([provenance.origin_blob_hash, twice.origin_blob_hash], [origin, origin])
@@ -1046,8 +1046,8 @@ test("Upscale details follow a 2× chain back to the original for settings, reci
   composition()
   const generated = ok("generate", { recipe: "portraits", params: { seed: 700 } }).backend_task.items[0]
   const origin = receiptFrom(generated, 1)
-  const first = receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0], 2)
-  const second = receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }).backend_task.items[0], 3)
+  const first = receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }, "ui").backend_task.items[0], 2)
+  const second = receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }, "ui").backend_task.items[0], 3)
   wb("open", { value: { target: "image", path: second } })
   const shown = fixture.state.image
   eq([shown.parent_available, shown.parent_hash, shown.parent_label, shown.upscale_scale],
@@ -1066,17 +1066,17 @@ test("Upscale details follow a 2× chain back to the original for settings, reci
 test("Deleting an original clears its shown detail and turns off settings and replay", () => {
   composition()
   receiptFrom(ok("generate", { recipe: "portraits", params: { seed: 700 } }).backend_task.items[0], 1)
-  receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }).backend_task.items[0], 2)
-  receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }).backend_task.items[0], 3)
+  receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }, "ui").backend_task.items[0], 2)
+  receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }, "ui").backend_task.items[0], 3)
   wb("open", { value: { target: "image", path: "#3" } })
-  ok("delete_images", { ordinals: [1] })
+  ok("delete_images", { ordinals: [1] }, "ui")
   eq(fixture.state.image, {})
   wb("open", { value: { target: "image", path: "#3" } })
   eq([fixture.state.image.parent_available, fixture.state.image.settings_available, fixture.state.image.replay_available],
     [true, false, true])
   bad("workbench", { op: "use_settings", image: "#3" }, /Original image is unavailable/, "ui")
   bad("workbench", { op: "save_as_recipe", image: "#3", value: "Lost" }, /Original image is unavailable/, "ui")
-  ok("delete_images", { ordinals: [2] })
+  ok("delete_images", { ordinals: [2] }, "ui")
   eq(fixture.state.image, {})
   wb("open", { value: { target: "image", path: "#3" } })
   const shown = fixture.state.image
@@ -1085,7 +1085,7 @@ test("Deleting an original clears its shown detail and turns off settings and re
   eq(shown.replay_note, "Original image is unavailable")
   bad("generate", { replay_of: "#3" }, /Original image is unavailable/)
   receiptFrom({ request: { seed: 9 }, provenance: { recipe_id: "r" } }, 4)
-  ok("delete_images", { ordinals: [4] })
+  ok("delete_images", { ordinals: [4] }, "ui")
   eq(fixture.state.image, shown)
 })
 test("replay_of and vary_of reject conflicting parameters and enforce digest blockers", () => {
@@ -1159,9 +1159,9 @@ test("ordinal routing separates identical blob hashes on open and delete", () =>
   }] })
   wb("open", { value: { target: "image", path: "#1" } })
   eq([fixture.state.image.ordinal, fixture.state.image.ref], [1, "#1"])
-  ok("delete_images", { ordinals: [2] })
+  ok("delete_images", { ordinals: [2] }, "ui")
   eq(fixture.state.image.ordinal, 1)
-  ok("delete_images", { ordinals: [1] })
+  ok("delete_images", { ordinals: [1] }, "ui")
   eq(fixture.state.image, {})
 })
 test("parallel incremental saves preserve sibling items, word groups and recipe fields with CAS retry", () => {
@@ -1225,7 +1225,7 @@ test("shownDetail refreshes in place for agent edits and sub-item deletes while 
   // Write path never reads shownDetail even when a detail page is open.
   bad("workbench", { op: "edit_detail", field: "label", value: "Renamed" }, /Specify target and path/, "ui")
 })
-test("Gallery dismiss persists in workbench docs across restarts and respects summary.task contract", () => {
+test("Gallery dismiss persists in workbench docs across restarts", () => {
   reset()
   const item = { request: { seed: 4 }, provenance: { recipe_id: "r1" } }
   receiptFrom(item, 1)
@@ -1241,30 +1241,6 @@ test("Gallery dismiss persists in workbench docs across restarts and respects su
   eq(fixture.state.gallery.dismissed_keys, "|99|")
   wb("gallery_filter", { field: "recipe", value: "" })
   eq(fixture.state.gallery.dismissed_keys, "|99|")
-  // Verify summary.task visibility and Retry rules match the plugin.toml gallery contract.
-  const isVisibleFailure = (row, dismissed) => Boolean(
-    row.summary?.task && !row.summary.task.cancelled
-    && (row.summary.task.done === 0 || row.summary.task.done < row.summary.task.total)
-    && ["studio.generate", "studio.upscale"].includes(row.tool_name)
-    && (!dismissed || !dismissed.includes(`|${row.call_node_id}|`))
-  )
-  const canRetry = row => row.summary?.task?.done === 0 && row.summary?.args != null
-    && (row.tool_name === "studio.upscale" || row.summary.args.from_workbench !== true)
-  const validationErr = { call_node_id: 10, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "" } }, attachments: [] }
-  const cancelledRun = { call_node_id: 11, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "x" }, task: { total: 4, done: 0, cancelled: true, error: "Stopped" } }, attachments: [] }
-  const workbenchFail = { call_node_id: 12, tool_name: "studio.generate", status: "failed", summary: { args: { from_workbench: true }, task: { total: 1, done: 0, cancelled: false, error: "OOM" } }, attachments: [] }
-  const explicitFail = { call_node_id: 13, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "Coast" }, task: { total: 1, done: 0, cancelled: false, error: "OOM" } }, attachments: [] }
-  const partialFail = { call_node_id: 14, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "Coast", params: { count: 4 } }, task: { total: 4, done: 2, cancelled: false, error: "OOM" } }, attachments: [{}] }
-  const dismissedFail = { call_node_id: 99, tool_name: "studio.generate", status: "failed", summary: { args: { prompt: "Old" }, task: { total: 1, done: 0, cancelled: false, error: "OOM" } }, attachments: [] }
-  eq(isVisibleFailure(validationErr, "|99|"), false)
-  eq(isVisibleFailure(cancelledRun, "|99|"), false)
-  eq(isVisibleFailure(dismissedFail, "|99|"), false)
-  eq(isVisibleFailure(workbenchFail, "|99|"), true)
-  eq(canRetry(workbenchFail), false)
-  eq(isVisibleFailure(explicitFail, "|99|"), true)
-  eq(canRetry(explicitFail), true)
-  eq(isVisibleFailure(partialFail, "|99|"), true)
-  eq(canRetry(partialFail), false)
 })
 test("studio.look enforces same-session fence, dedupes up to 4 images and omits meta", () => {
   reset()
@@ -1426,12 +1402,36 @@ test("agent studio.delete_images enforces calling session fence while ui gallery
   const h1 = receiptFrom(gen, 51)
   const h2 = receiptFrom(gen, 52)
   assert(h1 && h2)
+  // Agent without sessionUid fails closed and never falls back to global deletion.
+  bad("delete_images", { ordinals: [52] }, /active chat session/, "agent", null)
+  bad("delete_images", { ordinals: [52] }, /active chat session/, "agent", "   ")
   // Agent in session-51 cannot delete session-52's image.
   bad("delete_images", { ordinals: [52] }, /unavailable in this chat/, "agent", "session-51")
   // Agent in session-51 can delete session-51's own image.
   ok("delete_images", { ordinals: [51] }, "agent", "session-51")
   // UI caller can still delete session-52's image globally.
-  ok("delete_images", { ordinals: [52] }, "ui", "session-51")
+  ok("delete_images", { ordinals: [52] }, "ui", null)
+})
+test("agent studio.upscale and studio.save keep enforce calling session fence while ui remains global", () => {
+  composition()
+  const gen = ok("generate", { recipe: "portraits", params: { seed: 95 } }).backend_task.items[0]
+  const h1 = receiptFrom(gen, 1)
+  const h2 = receiptFrom(gen, 2)
+  assert(h1 && h2)
+  // Agent without sessionUid fails closed on upscale and keep.
+  bad("upscale", { image: "#1" }, /Image upscale requires an active chat session/, "agent", null)
+  bad("save", { target: "keep", images: ["#1"], keep: true }, /active chat session/, "agent", null)
+  // Agent in session-2 cannot upscale or change keep state of session-1's image.
+  bad("upscale", { image: "#1" }, /unavailable in this chat/, "agent", "session-2")
+  bad("save", { target: "keep", images: ["#1"], keep: true }, /unavailable in this chat/, "agent", "session-2")
+  // Same-session agent succeeds.
+  ok("upscale", { image: "#2", scale: 2 }, "agent", "session-2")
+  ok("save", { target: "keep", images: ["#2"], keep: true }, "agent", "session-2")
+  eq(fixture.pins[h2], true)
+  // UI caller remains workspace-global without sessionUid.
+  ok("upscale", { image: "#1", scale: 2 }, "ui", null)
+  ok("save", { target: "keep", images: ["#1"], keep: true }, "ui", null)
+  eq(fixture.pins[h1], true)
 })
 test("Save as and save_as_recipe reject duplicate recipe names", () => {
   composition()
@@ -1503,12 +1503,12 @@ test("batch studio.upscale plans once per unique source, preserves lineage and v
   const gen2 = ok("generate", { recipe: "portraits", picks: { outfit: "coat" }, params: { seed: 202 } }).backend_task.items[0]
   const h1 = receiptFrom(gen1, 81)
   const h2 = receiptFrom(gen2, 82)
-  bad("upscale", {}, /at least one image/)
-  bad("upscale", { image: "#81", images: ["#81"] }, /not both/)
-  bad("upscale", { images: [] }, /1 to 16/)
-  bad("upscale", { images: Array.from({ length: 17 }, () => "#81") }, /up to 16/)
-  bad("upscale", { images: ["#81", "#999"] }, /unavailable/)
-  const batch = ok("upscale", { images: ["#81", "#82"], scale: 4 })
+  bad("upscale", {}, /at least one image/, "ui")
+  bad("upscale", { image: "#81", images: ["#81"] }, /not both/, "ui")
+  bad("upscale", { images: [] }, /1 to 16/, "ui")
+  bad("upscale", { images: Array.from({ length: 17 }, () => "#81") }, /up to 16/, "ui")
+  bad("upscale", { images: ["#81", "#999"] }, /unavailable/, "ui")
+  const batch = ok("upscale", { images: ["#81", "#82"], scale: 4 }, "ui")
   eq(batch.backend_task.items.length, 2)
   eq(batch.backend_task.summary_header, "Upscale 2 images 4×")
   eq(batch.backend_task.items.map(item => item.input_blob), [h1, h2])
@@ -1518,7 +1518,7 @@ test("batch studio.upscale plans once per unique source, preserves lineage and v
   eq(batch.backend_task.items.map(item => item.provenance.cell_label), ["4× of #81 / Cape", "4× of #82"])
   // Duplicate source images deduplicate vf.image.plan calls.
   const beforePlans = fixture.calls.filter(frame => frame.method === "vf.image.plan").length
-  const deduped = ok("upscale", { images: ["#81", "#81"], scale: 2 })
+  const deduped = ok("upscale", { images: ["#81", "#81"], scale: 2 }, "ui")
   const afterPlans = fixture.calls.filter(frame => frame.method === "vf.image.plan").length
   eq(deduped.backend_task.items.length, 2)
   eq(afterPlans - beforePlans, 1)
@@ -1609,7 +1609,7 @@ test("Gallery selection prioritizes kept-image delete note and upscale strips tr
   wb("keep_image", { image: "#1", value: true })
   for (let i = 1; i <= 5; i++) wb("gallery_select", { value: i })
   eq(fixture.state.gallery_selection.note, "Kept images cannot be deleted. Unkeep them first. Discuss and compare take up to 4 images.")
-  const batch = ok("upscale", { images: ["#1", "#2"], model: "upscale-a", scale: 4 }).backend_task
+  const batch = ok("upscale", { images: ["#1", "#2"], model: "upscale-a", scale: 4 }, "ui").backend_task
   eq(batch.summary_header, "Upscale 2 images 4×")
   eq(batch.items[0].provenance.group, "Upscale 2 images")
 })

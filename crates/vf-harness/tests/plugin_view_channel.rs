@@ -247,12 +247,15 @@ impl Model for Scripted {
             if let Some(Message::User { text, .. }) = req.messages.last()
                 && let Ok(mut args) = serde_json::from_str::<Value>(text)
             {
-                let name = if args.get("studio_fixture_edit") == Some(&Value::Bool(true)) {
+                let name = if let Some(tool) = args.get("studio_fixture_tool").and_then(Value::as_str).map(str::to_owned) {
+                    args.as_object_mut().unwrap().remove("studio_fixture_tool");
+                    tool
+                } else if args.get("studio_fixture_edit") == Some(&Value::Bool(true)) {
                     args.as_object_mut().unwrap().remove("studio_fixture_edit");
-                    "studio.save"
-                } else if args["generate"] == true { "generate" } else { "ha_call_service" };
+                    "studio.save".into()
+                } else if args["generate"] == true { "generate".into() } else { "ha_call_service".into() };
                 turn.tool_calls.push(ToolCallReq {
-                    call_id: "fixture-call".into(), name: name.into(), args, thought: None,
+                    call_id: "fixture-call".into(), name, args, thought: None,
                 });
             }
             Ok(turn)
@@ -1992,10 +1995,10 @@ async fn worker_receipt_queries_stay_in_the_calling_session() {
     let all = rpc("receipts.list", json!({"with_attachments":true})).await;
     let owners: Vec<_> = all["receipts"].as_array().unwrap().iter().map(|receipt| (
         receipt["session_uid"].as_str().unwrap().to_owned(),
-        receipt["attachments"][0]["meta"]["provenance"]["caller"].as_str().unwrap().to_owned(),
+        receipt["attachments"][0]["meta"]["provenance"]["caller"].clone(),
         receipt["attachments"][0]["meta"]["ordinal"].as_u64().unwrap(),
     )).collect();
-    assert_eq!(owners, [(b.clone(), b.clone(), 2), (a.clone(), a.clone(), 1)], "the worker saw the session that ran it");
+    assert_eq!(owners, [(b.clone(), Value::Null, 2), (a.clone(), Value::Null, 1)], "page-initiated RunPluginTool sends session_uid: null while committing to the active session");
     for (session, ordinal) in [(a, 1), (b, 2)] {
         let page = rpc("receipts.list", json!({"with_attachments":true,"session_uid":session})).await;
         let receipts = page["receipts"].as_array().unwrap();
@@ -2338,4 +2341,247 @@ async fn global_plugins_open_without_sessions_and_keep_one_service_scope() {
     kernel.shutdown().await;
     drop(clock);
     assert!(clock_guard.await.unwrap().is_err());
+}
+
+#[test]
+fn studio_gallery_failure_expressions_match_contract() {
+    use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr};
+
+    let manifest: Value = toml::from_str(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    let gallery = manifest["view"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|view| view["id"] == "gallery")
+        .unwrap();
+    let failure_section = &gallery["spec"]["sections"][1];
+    let section_when = failure_section["when"].as_str().unwrap();
+    let failure_list = failure_section["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|child| child["kind"] == "list")
+        .unwrap();
+    let list_source = failure_list["source"].as_str().unwrap();
+    let templates = failure_list["templates"].as_array().unwrap();
+    let budget = EvalBudget::default();
+    let local = json!({});
+
+    let visible_actions = |receipt: &Value, doc: &Value| -> (String, Vec<String>) {
+        let item_ctx = EvalContext { doc, local: &local, item: Some(receipt) };
+        let matched: Vec<&Value> = templates
+            .iter()
+            .filter(|template| {
+                eval_expr(template["when"].as_str().unwrap(), &item_ctx, &budget).unwrap() == json!(true)
+            })
+            .collect();
+        assert_eq!(matched.len(), 1, "expected exactly one failure template to match: {receipt}");
+        let tone = matched[0]["tone"].as_str().unwrap().to_string();
+        let labels = matched[0]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|button| match button.get("when").and_then(Value::as_str) {
+                Some(expr) => eval_expr(expr, &item_ctx, &budget).unwrap() == json!(true),
+                None => true,
+            })
+            .map(|button| button["label"].as_str().unwrap().to_string())
+            .collect();
+        (tone, labels)
+    };
+
+    let explicit_fail = json!({
+        "call_node_id": 13,
+        "tool_name": "studio.generate",
+        "summary": { "args": { "prompt": "Coast" }, "task": { "total": 1, "done": 0, "cancelled": false, "error": "OOM" } }
+    });
+    let workbench_fail = json!({
+        "call_node_id": 12,
+        "tool_name": "studio.generate",
+        "summary": { "args": { "from_workbench": true }, "task": { "total": 1, "done": 0, "cancelled": false, "error": "OOM" } }
+    });
+    let partial_fail = json!({
+        "call_node_id": 14,
+        "tool_name": "studio.generate",
+        "summary": { "args": { "prompt": "Coast", "params": { "count": 3 } }, "task": { "total": 3, "done": 1, "cancelled": false, "error": "OOM" } }
+    });
+    let cancelled_run = json!({
+        "call_node_id": 11,
+        "tool_name": "studio.generate",
+        "summary": { "args": { "prompt": "Coast" }, "task": { "total": 4, "done": 0, "cancelled": true, "error": "Stopped" } }
+    });
+    let dismissed_fail = json!({
+        "call_node_id": 99,
+        "tool_name": "studio.generate",
+        "summary": { "args": { "prompt": "Old" }, "task": { "total": 1, "done": 0, "cancelled": false, "error": "OOM" } }
+    });
+    let validation_err = json!({
+        "call_node_id": 10,
+        "tool_name": "studio.generate",
+        "summary": { "args": { "prompt": "" } }
+    });
+
+    for (receipt, expected_tone, expected_actions) in [
+        (&explicit_fail, "error", vec!["Retry", "Dismiss"]),
+        (&workbench_fail, "error", vec!["Open Create", "Dismiss"]),
+        (&partial_fail, "warning", vec!["Dismiss"]),
+    ] {
+        let doc = json!({
+            "selection": { "ordinals": [] },
+            "gallery": { "dismissed_keys": "|99|" },
+            "receipts": [receipt, cancelled_run, dismissed_fail, validation_err]
+        });
+        let ctx = EvalContext { doc: &doc, local: &local, item: None };
+        assert_eq!(eval_expr(section_when, &ctx, &budget).unwrap(), json!(true));
+        let rows = eval_expr(list_source, &ctx, &budget).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["call_node_id"], receipt["call_node_id"]);
+        let (tone, actions) = visible_actions(&rows[0], &doc);
+        assert_eq!(tone, expected_tone);
+        assert_eq!(actions, expected_actions);
+    }
+
+    let hidden_doc = json!({
+        "selection": { "ordinals": [] },
+        "gallery": { "dismissed_keys": "|99|" },
+        "receipts": [cancelled_run, dismissed_fail, validation_err]
+    });
+    let hidden_ctx = EvalContext { doc: &hidden_doc, local: &local, item: None };
+    assert_eq!(eval_expr(section_when, &hidden_ctx, &budget).unwrap(), json!(false));
+    assert_eq!(eval_expr(list_source, &hidden_ctx, &budget).unwrap(), json!([]));
+}
+
+#[test]
+fn studio_agent_tool_schema_stays_within_byte_budget() {
+    let manifest: Value = toml::from_str(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    let agent_tools: Vec<&Value> = manifest["capabilities"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tool| tool.get("ui_only").and_then(Value::as_bool) != Some(true))
+        .collect();
+    assert_eq!(agent_tools.len(), 8);
+
+    let params_only: Vec<&Value> = agent_tools.iter().map(|tool| &tool["parameters"]).collect();
+    let params_bytes = serde_json::to_string(&params_only).unwrap().len();
+    assert!(
+        params_bytes <= 4_000,
+        "studio agent tool parameters compact JSON grew to {params_bytes} bytes (limit 4000)"
+    );
+
+    let full_schema: Vec<Value> = agent_tools
+        .iter()
+        .map(|tool| json!({
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["parameters"],
+        }))
+        .collect();
+    let full_bytes = serde_json::to_string(&full_schema).unwrap().len();
+    assert!(
+        full_bytes <= 4_800,
+        "studio agent tool full compact JSON grew to {full_bytes} bytes (limit 4800)"
+    );
+}
+
+#[tokio::test]
+async fn studio_upscale_fences_agent_across_sessions_while_direct_run_uses_ui_caller() {
+    const CHILD: &str = "VF_TEST_STUDIO_UPSCALE_FENCE_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "studio_upscale_fences_agent_across_sessions_while_direct_run_uses_ui_caller", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("VESPERFORGE_HOME", dir.path())
+            .env("RUST_MIN_STACK", (16 << 20).to_string())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
+            .expect("studio upscale fence subprocess did not exit").unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+
+    let root = home.join("workspace");
+    let data = home.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let studio = home.join("plugins").join(STUDIO);
+    std::fs::create_dir_all(&studio).unwrap();
+    std::fs::write(studio.join("plugin.toml"), include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    std::fs::write(studio.join("worker.js"), include_str!("../../../plugins/image-studio/worker.js")).unwrap();
+
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(Scripted { distinct_images: true, ..Scripted::default() });
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: backend.clone(), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+
+    let addr_a = kernel.open(root.clone(), HostInjection::default()).await.unwrap();
+    let addr_b = kernel.open(root, HostInjection::default()).await.unwrap();
+    let mut events_a = kernel.subscribe(&addr_a, Cursor::Live).unwrap();
+    let mut events_b = kernel.subscribe(&addr_b, Cursor::Live).unwrap();
+
+    studio_view(&kernel, &addr_a, |state| state["live_state"]["workbench"]["recipe_name"] == "Untitled").await;
+
+    // Generate image #1 in session A.
+    kernel.dispatch(KernelCommand::RunPluginTool {
+        addr: addr_a.clone(),
+        op: OpId("studio-gen-a".into()),
+        plugin: STUDIO.into(),
+        tool: "studio.generate".into(),
+        args: json!({"prompt": "harbor dawn"}),
+        summary: "Generate".into(),
+    }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase: RunPhase::Done, .. } = events_a.next().await.unwrap().ev {
+            break;
+        }
+    }
+    assert_eq!(backend.submitted.lock().unwrap().len(), 1);
+
+    // Agent call from session B must be rejected by the calling-session fence.
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: addr_b.clone(),
+        op: OpId("agent-upscale-b".into()),
+        content: vec![ContentPart::Text {
+            text: json!({"studio_fixture_tool": "studio.upscale", "image": "#1", "model": "upscale-model", "scale": 2}).to_string(),
+        }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase: RunPhase::Done, .. } = events_b.next().await.unwrap().ev {
+            break;
+        }
+    }
+    assert!(
+        kernel.snapshot(&addr_b).unwrap().nodes.iter().any(|node| node.body.contains("unavailable in this chat")),
+        "expected cross-session agent upscale to be rejected by session fence"
+    );
+    assert_eq!(backend.submitted.lock().unwrap().len(), 1);
+
+    // Page-initiated RunPluginTool from session B receives Caller::Ui and session_uid: None, succeeding globally.
+    kernel.dispatch(KernelCommand::RunPluginTool {
+        addr: addr_b.clone(),
+        op: OpId("ui-upscale-b".into()),
+        plugin: STUDIO.into(),
+        tool: "studio.upscale".into(),
+        args: json!({"image": "#1", "model": "upscale-model", "scale": 2}),
+        summary: "Upscale #1".into(),
+    }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase: RunPhase::Done, .. } = events_b.next().await.unwrap().ev {
+            break;
+        }
+    }
+    let submitted = backend.submitted.lock().unwrap();
+    assert_eq!(submitted.len(), 2);
+    assert_eq!(submitted[1]["operation"], "upscale");
+    drop(submitted);
+    kernel.shutdown().await;
 }

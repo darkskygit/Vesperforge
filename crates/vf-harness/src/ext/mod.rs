@@ -158,6 +158,12 @@ pub trait Tool: Send + Sync {
             (out, patch, ToolExtras::default())
         })
     }
+
+    fn call_from_plugin_ui<'a>(
+        &'a self, args: Value, ctx: &'a ToolCtx, state: Option<&'a StateSnapshot>,
+    ) -> BoxFuture<'a, (ToolOutput, StatePatch, ToolExtras)> {
+        self.call_with_extras(args, ctx, state)
+    }
 }
 
 /// Identity of the agent that asked for a tool call.

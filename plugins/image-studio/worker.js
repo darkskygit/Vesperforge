@@ -2176,7 +2176,7 @@ function backendTask(items, summary) {
     idempotency_key: key, items, summary_header: summary,
   } }
 }
-function* upscaleImage(args) {
+function* upscaleImage(args, sessionUid = null) {
   const hasSingle = owns(args, "image") && args.image != null
   const hasBatch = owns(args, "images") && args.images != null
   if (hasSingle && hasBatch) fail("Pass either image or images, not both")
@@ -2189,7 +2189,7 @@ function* upscaleImage(args) {
   if (args.scale != null && ![2, 4].includes(args.scale)) fail("Choose 2× or 4×")
   const images = []
   for (const ref of refs) {
-    const image = yield* lookupImage(ref)
+    const image = yield* lookupImage(ref, sessionUid)
     if (!image.mime?.startsWith("image/")) fail(`'${ref}' is not an image`)
     images.push(image)
   }
@@ -2506,11 +2506,11 @@ function* selectDefault(data, changes, catalog) {
   yield rpc("state.publish", { entity_id: "detail", state: {} })
   yield rpc("state.publish", { entity_id: "change", state: selectedChange ? { recent: true, auto: true } : {} })
 }
-function* keepImages(args) {
+function* keepImages(args, sessionUid = null) {
   if (!Array.isArray(args.images) || !args.images.length) fail("Choose at least one image")
   if (typeof args.keep !== "boolean") fail("Keep must be true or false")
   const images = []
-  for (const reference of args.images) images.push(yield* lookupImage(reference))
+  for (const reference of args.images) images.push(yield* lookupImage(reference, sessionUid))
   for (const image of images) yield rpc("blobs.pin", { blob_hash: image.blob_hash, pinned: args.keep })
   const hashes = new Set(images.map(image => image.blob_hash))
   const selected = [...gallerySelection.values()].filter(image => hashes.has(image.blob_hash))
@@ -3427,13 +3427,23 @@ function* withCasRetry(run) {
 
 function* toolCall(name, args, caller, sessionUid = null) {
   if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
-  if (name === "studio.upscale") return yield* upscaleImage(args)
-  if (name === "studio.delete_images") return yield* deleteImages(args, caller === "agent" ? sessionUid : null)
-  if (name === "studio.look") return yield* lookImages(args, sessionUid)
+  const activeSession = typeof sessionUid === "string" && sessionUid.trim() ? sessionUid.trim() : null
+  if (name === "studio.upscale") {
+    if (caller === "agent" && !activeSession) fail("Image upscale requires an active chat session")
+    return yield* upscaleImage(args, caller === "agent" ? activeSession : null)
+  }
+  if (name === "studio.delete_images") {
+    if (caller === "agent" && !activeSession) fail("Deleting images requires an active chat session")
+    return yield* deleteImages(args, caller === "agent" ? activeSession : null)
+  }
+  if (name === "studio.look") return yield* lookImages(args, activeSession)
   if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
-  if (name === "studio.save" && args.target === "keep") return yield* keepImages(args)
+  if (name === "studio.save" && args.target === "keep") {
+    if (caller === "agent" && !activeSession) fail("Keeping images requires an active chat session")
+    return yield* keepImages(args, caller === "agent" ? activeSession : null)
+  }
   switch (name) {
-    case "studio.read": return yield* readTool(yield* assets(), args, sessionUid)
+    case "studio.read": return yield* readTool(yield* assets(), args, activeSession)
     case "studio.save":
       if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
       return yield* withCasRetry(data => saveTool(data, args, caller))

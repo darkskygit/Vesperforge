@@ -704,8 +704,9 @@ start on first use. Set `health_interval_ms` and `graceful_stop_ms` to override 
 restart an isolated service.
 
 The service receives `service.init`, `service.ping`, `tool.call` and `service.shutdown` as JSON RPC
-2.0 messages on stdio. `tool.call` carries `{name, args, caller, session_uid}`. The host takes
-`session_uid` from the address of the run that made the call and sends null for a page call. A healthy ping returns `{"ok": true}`. A JavaScript service exports
+2.0 messages on stdio. `tool.call` carries `{name, args, caller, session_uid}`. Page `invoke`
+requests and page-initiated `RunPluginTool` runs send `caller: "ui"` with `session_uid: null`,
+while model tool calls send `caller: "agent"` with the running session's `session_uid`. A healthy ping returns `{"ok": true}`. A JavaScript service exports
 `service(frame)`, keeps its globals and sends messages with `host.send(JSON.stringify(frame))`.
 A service tool can declare its `description` and object `parameters` schema. Device tools can declare
 `actuate` and `confirm_domains`. All team presets hide device tools from leads and workers. A direct call returns
@@ -779,15 +780,17 @@ Open the built-in Image Studio from the global plugin rail. The harness stages i
 files in the data directory. A copy in `$VESPERFORGE_HOME/plugins/image-studio/`
 takes precedence. Remove that copy to return to the built-in version.
 Create combines the active recipe with the workbench draft, previews the image job,
-and runs it directly through the host. Library edits recipes, reusable slots and
+and runs it directly through the host. Compare mode sweeps a slot, adapter, parameter,
+or `Prompt` axis across a batch. Library edits recipes, reusable slots and
 adapter word groups. Adapter details can look up a local file SHA-256 on civitai.com after inline confirmation. It records changes for undo. Gallery shows images across
-sessions. It filters by recipe, model or Keep state and opens two to four selected
-images in the comparison viewer. The Image page links back to the source
+sessions. It filters by text search, recipe, model, adapter or Keep state, opens two to four selected
+images in the comparison viewer, sends up to four selected images to `Discuss in chat`,
+and runs batch upscale on 1 to 16 selected images. The Image page links back to the source
 conversation and can load the frozen settings into Create. Create reads job
 stages directly from the host task source.
 
 Chat can call `studio.read`, `studio.save`, `studio.delete`, `studio.plan`,
-`studio.generate` and `studio.upscale`. The workbench uses a separate UI-only tool.
+`studio.generate`, `studio.upscale` and `studio.look`. The workbench uses a separate UI-only tool.
 `studio.delete_images` requires confirmation and deletes the selected attachment
 ordinals in one transaction. If any image is kept, the whole operation is refused.
 Recipes, slots, adapter profiles and workbench drafts use SQLite user documents.
