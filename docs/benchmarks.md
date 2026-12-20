@@ -547,7 +547,9 @@ recorded version when known.
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
 | 8K | 1 | Vesperforge (SafeTensors) | 25.0 | 25.0 | 33.5 | 14.9 | 14.9 | 9.8 |
+| 8K | 1 | oMLX `0.8.7` | 74.3 | 74.3 | 82.9 | n/a | 14.8 | 11.7 |
 | 16K | 1 | Vesperforge (SafeTensors) | 54.7 | 54.7 | 63.8 | 14.0 | 14.0 | 10.2 |
+| 16K | 1 | oMLX `0.8.7` | 164.5 | 164.5 | 173.7 | n/a | 13.8 | 12.1 |
 <!-- /benchmarks:per-machine-ttft-e2e -->
 
 <details>

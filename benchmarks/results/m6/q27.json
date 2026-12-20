@@ -71,6 +71,89 @@
           }
         }
       }
+    },
+    "omlx": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "8K": {
+            "status": "ok",
+            "engineVersion": "0.8.7",
+            "checkpoint": "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly",
+            "metrics": {
+              "prefill": 109.71049657327222,
+              "decode": 14.75675729726421,
+              "memory": 11.729788854718208,
+              "tg_active": null,
+              "ttft_min": 74.268189959,
+              "ttft_max": 74.268189959,
+              "e2e": 82.87441675
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "36ecf987962317e5f480e55fea6ebcfafa6b9ab5e208526c5b298c7448c2bab2",
+              "artifactSha256": "ffaa036a2c08cd19a51f01eefea507572fafef60cf3f33e53580655e7116b3ae",
+              "modelSha256": "92861d3e36418a5755672992e84a735e3027e43bdf166fb4780122be9b63713f",
+              "fixtureSha256": "abdfb35fd86c5111f14f4d005b8c896e73d2aef02a99a13e81173aab612d2cfe",
+              "configSha256": "153af0bf6decf8f0f6bac378e22053f447516d6ef9c9233128ea14e0e74d1dea",
+              "clock": "sse",
+              "measuredAt": "2026-12-20T01:32:09.836834Z",
+              "wallNs": 82874798709,
+              "peakBytes": 12594764880,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "lanes": [
+                {
+                  "admittedNs": 0,
+                  "firstNs": 74268189959,
+                  "lastNs": 82874416750,
+                  "inputTokens": 8148,
+                  "outputTokens": 128,
+                  "cachedTokens": 0
+                }
+              ]
+            }
+          },
+          "16K": {
+            "status": "ok",
+            "engineVersion": "0.8.7",
+            "checkpoint": "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly",
+            "metrics": {
+              "prefill": 98.96652881454938,
+              "decode": 13.795737861101742,
+              "memory": 12.100119665265083,
+              "tg_active": null,
+              "ttft_min": 164.479851875,
+              "ttft_max": 164.479851875,
+              "e2e": 173.685593625
+            },
+            "provenance": {
+              "source": "external",
+              "cellDigest": "984dab58afc7e646e885ddfe384e574282503264b03916aa86e03e80e6edc832",
+              "artifactSha256": "ffaa036a2c08cd19a51f01eefea507572fafef60cf3f33e53580655e7116b3ae",
+              "modelSha256": "92861d3e36418a5755672992e84a735e3027e43bdf166fb4780122be9b63713f",
+              "fixtureSha256": "20fd547e3e79b8cac10d5b0c33062d5b6f6dd74712739657cda3b692bc91a8c3",
+              "configSha256": "153af0bf6decf8f0f6bac378e22053f447516d6ef9c9233128ea14e0e74d1dea",
+              "clock": "sse",
+              "measuredAt": "2026-12-20T01:36:11.407578Z",
+              "wallNs": 173689246500,
+              "peakBytes": 12992404560,
+              "benchGuardOk": true,
+              "swapDeltaMib": 0,
+              "lanes": [
+                {
+                  "admittedNs": 0,
+                  "firstNs": 164479851875,
+                  "lastNs": 173685593625,
+                  "inputTokens": 16278,
+                  "outputTokens": 128,
+                  "cachedTokens": 0
+                }
+              ]
+            }
+          }
+        }
+      }
     }
   }
 }

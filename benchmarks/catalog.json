@@ -1402,6 +1402,9 @@
           "publicCheckpoints": {
             "vf": [
               "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly"
+            ],
+            "omlx": [
+              "lukaskremla/Qwen3.8-27B-2bit-MLX-TextOnly"
             ]
           },
           "seriesCheckpoint": {},

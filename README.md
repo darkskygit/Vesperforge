@@ -312,6 +312,7 @@ oMLX Lightning).
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
 | --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
 | Qwen3.8-27B | SafeTensors | 16K | 1 | Vesperforge | 297.8 | 14.0 (14.0) | 63.8 | 54.7 | 10.2 |
+| Qwen3.8-27B | SafeTensors | 16K | 1 | oMLX `0.8.7` | 99.0 | 13.8 | 173.7 | 164.5 | 12.1 |
 <!-- /benchmarks:m6-text -->
 
 ### Image generation (M5 Ultra, M5 Max, M5 Pro and M6)
