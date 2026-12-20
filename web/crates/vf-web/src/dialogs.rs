@@ -25,6 +25,7 @@ const COPIED_DURATION_MS: u64 = 1500;
 const FIELD_ROW_H: f32 = 24.0;
 const FIELD_LABEL_W: f32 = 92.0;
 const PERMISSION_ROW_H: f32 = 28.0;
+const BODY_FADE_H: f32 = 16.0;
 
 /// Top of an item of `item_h` centered in a row of `row_h` that starts at `row_y`.
 fn center_in_row(row_y: f32, row_h: f32, item_h: f32) -> f32 {
@@ -709,6 +710,12 @@ pub(crate) fn render_security_dialog(
             measurer,
             scene,
         ),
+    }
+    let remaining = (active.max_scroll_y - active.scroll_y).max(0.0);
+    let fade_h = BODY_FADE_H.min(remaining).min(body_rect.h * 0.5);
+    if fade_h > 0.5 {
+        let fade = Rect::new(body_rect.x, body_rect.y + body_rect.h - fade_h, body_rect.w, fade_h);
+        scene.gradient_fill(fade, pal.float.faded(0.0), pal.float);
     }
     scene.pop_clip();
 
@@ -2526,5 +2533,53 @@ mod wrap_weight_tests {
                 "wrapped line {line:?} width {measured} exceeds max_width {max_w}"
             );
         }
+    }
+
+    #[test]
+    fn security_dialog_scroll_body_draws_bottom_fade_until_bottom() {
+        let theme = ThemeTokenStore::default();
+        let measurer = crate::stream::FixedWidthMeasurer(0.55);
+        let pal = Palette2026::for_mode(ThemeMode::Light);
+        let mut queue = SecurityDialogQueue::new();
+        queue.enqueue_trust(TrustRequest {
+            plugin_id: "demo-plugin".to_owned(),
+            content_hash: "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            manifest_path: ".vf/plugins/demo-plugin/plugin.toml".to_owned(),
+            tier: PluginTier::B,
+            capabilities: vec!["tools".to_owned()],
+            permissions: (0..8).map(|i| crate::state::PluginPermission {
+                verb: "Read".to_owned(), detail: format!("src/module_{i}/**"), risk: PermissionRisk::Plain,
+            }).collect(),
+            sandbox_summary: "Runs in the workspace sandbox without network.".to_owned(),
+            previous_trust: None,
+        }, 1000, None);
+
+        let render = |queue: &mut SecurityDialogQueue, vw: f32, vh: f32| {
+            let (mut scene, mut plates) = (SceneBuilder::new(vw, vh, 2.0), crate::ui::surface::Plates::default());
+            render_security_dialog(queue, vw, vh, 2000, true, false, &theme, ThemeMode::Light,
+                &measurer, crate::ui::Keycaps::default(), &mut scene, &mut plates);
+            scene.finish()
+        };
+        let fades = |frame: &vf_gpui::scene::SceneFrame| -> Vec<Rect> {
+            frame.all_commands().filter_map(|cmd| match cmd {
+                DrawCommand::GradientFill { rect, top, bottom }
+                    if *top == pal.float.faded(0.0).to_css() && *bottom == pal.float.to_css() => Some(*rect),
+                _ => None,
+            }).collect()
+        };
+
+        let frame_top = render(&mut queue, 390.0, 480.0);
+        let max_scroll = queue.active.as_ref().expect("active dialog").max_scroll_y;
+        assert!(max_scroll > 0.5, "390x480 trust dialog should overflow vertically");
+        let top_fades = fades(&frame_top);
+        assert_eq!(top_fades.len(), 1);
+        assert!((12.0..=16.0).contains(&top_fades[0].h), "fade height: {:?}", top_fades[0]);
+
+        queue.active.as_mut().expect("active dialog").scroll_y = max_scroll;
+        assert!(fades(&render(&mut queue, 390.0, 480.0)).is_empty());
+
+        queue.active.as_mut().expect("active dialog").scroll_y = 0.0;
+        assert!(fades(&render(&mut queue, 560.0, 900.0)).is_empty());
+        assert_eq!(queue.active.as_ref().expect("active dialog").max_scroll_y, 0.0);
     }
 }

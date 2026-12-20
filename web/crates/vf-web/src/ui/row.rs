@@ -544,18 +544,43 @@ pub(crate) fn workbench_footer_copy(scene: &mut SceneBuilder, pal: &Palette2026,
     }
 }
 
-pub(crate) fn workbench_notice(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
-    tone: vf_harness_proto::view::NoticeTone, copy_h: f32, text: &str, detail: &str) {
+pub(crate) fn wrap_notice_lines(
+    measure: &dyn TextMeasurer, text: &str, max_w: f32, tm: TypeMetrics, max_lines: usize,
+) -> Vec<String> {
+    if text.is_empty() { return Vec::new(); }
+    if max_w <= 0.0 || max_lines == 0 { return vec![text.to_owned()]; }
+    let lines = vf_gpui::text::wrap_text_lines(measure, text, max_w, tm.size, tm.mono, FontWeight::Regular);
+    if lines.len() <= max_lines { return if lines.is_empty() { vec![text.to_owned()] } else { lines }; }
+    let mut out = lines[..max_lines - 1].to_vec();
+    out.push(truncate_end(measure, &lines[max_lines - 1..].join(" "), tm.size, tm.mono, FontWeight::Regular, max_w));
+    out
+}
+
+pub(crate) fn workbench_notice(
+    scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
+    tone: vf_harness_proto::view::NoticeTone, copy_rect: Rect, text_lines: &[String], detail_lines: &[String],
+) {
     use vf_harness_proto::view::NoticeTone;
     let (fill, icon, ink) = match tone {
         NoticeTone::Info => (pal.well, IconId::Chat, pal.fg2),
         NoticeTone::Warning => (pal.amber_bg, IconId::Warning, pal.amber),
         NoticeTone::Error => (pal.red_bg, IconId::X, pal.red),
     };
+    let (tm, meta) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
     scene.fill_rect(rect, fill, R_CARD);
-    scene.icon(icon, Rect::new(rect.x + 12.0, rect.y + 14.0, 16.0, 16.0), ink, ICON_STROKE);
-    workbench_copy(scene, pal, Rect::new(rect.x + 36.0, rect.y + 12.0, (rect.w - 48.0).max(0.0), copy_h),
-        text, detail);
+    scene.icon(icon, Rect::new(rect.x + 12.0, copy_rect.y + (tm.line_height - 16.0) * 0.5, 16.0, 16.0), ink, ICON_STROKE);
+    let mut y = copy_rect.y;
+    for line in text_lines {
+        label(scene, copy_rect.x, y, line, pal.fg1, tm, FontWeight::Regular, copy_rect.w);
+        y += tm.line_height;
+    }
+    if !detail_lines.is_empty() {
+        if !text_lines.is_empty() { y += 2.0; }
+        for line in detail_lines {
+            label(scene, copy_rect.x, y, line, pal.fg3, meta, FontWeight::Regular, copy_rect.w);
+            y += meta.line_height;
+        }
+    }
 }
 
 pub(crate) fn workbench_indent(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, depth: u64) {

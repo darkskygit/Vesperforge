@@ -569,6 +569,7 @@ enum ControlPlacement {
     Field { options: Option<Rect> },
     Inline,
     Lead,
+    Notice,
     PairedNumber,
     Tile { selected: bool },
 }
@@ -1054,16 +1055,46 @@ impl Draw<'_, '_> {
         let h = if self.touch() { 44.0 } else { 28.0 };
         let text = self.text(&notice.text, item);
         let detail = notice.detail.as_deref().map_or(String::new(), |s| self.text(s, item));
-        let copy_h = if detail.is_empty() { 28.0 } else { 44.0 };
-        let copy_h = copy_h - 8.0;
-        let height = copy_h + 24.0 + if shown.is_empty() { 0.0 } else { h + 8.0 };
-        ui::row::workbench_notice(self.scene, self.pal, Rect { h: height, ..rect }, notice.tone, copy_h, &text, &detail);
+        let (ui_tm, meta_tm) = (TypeRole::Ui.metrics(), TypeRole::Meta.metrics());
+        let full_text_w = (rect.w - 48.0).max(0.0);
+        let action_gap = 6.0;
+        let action_widths: Vec<f32> = shown.iter().map(|(_, c)| self.control_width(c, item).max(h)).collect();
+        let actions_span = if action_widths.is_empty() { 0.0 }
+            else { action_widths.iter().sum::<f32>() + action_gap * (action_widths.len() - 1) as f32 };
+        let inline_text_w = full_text_w - actions_span - 12.0;
+        let single_line_w = self.measure.measure_width(&text, ui_tm.size, false, FontWeight::Regular);
+        let inline = !shown.is_empty() && detail.is_empty() && !text.contains('\n')
+            && inline_text_w >= 80.0 && single_line_w <= inline_text_w;
+
+        if inline {
+            let height = h + 16.0;
+            let copy_rect = Rect::new(rect.x + 36.0, rect.y + (height - ui_tm.line_height) * 0.5, inline_text_w, ui_tm.line_height);
+            let text_lines = if text.is_empty() { Vec::new() } else { vec![text] };
+            ui::row::workbench_notice(self.scene, self.pal, Rect { h: height, ..rect }, notice.tone, copy_rect, &text_lines, &[]);
+            let mut x = rect.right() - 12.0 - actions_span;
+            let action_y = rect.y + (height - h) * 0.5;
+            for ((i, control), w) in shown.into_iter().zip(action_widths) {
+                self.control_in(control, Rect::new(x, action_y, w, h), &format!("{id}/action/{i}"), item, ControlPlacement::Notice);
+                x += w + action_gap;
+            }
+            return height;
+        }
+
+        let text_lines = ui::row::wrap_notice_lines(self.measure, &text, full_text_w, ui_tm, 6);
+        let detail_lines = ui::row::wrap_notice_lines(self.measure, &detail, full_text_w, meta_tm, 2);
+        let detail_gap = if !text_lines.is_empty() && !detail_lines.is_empty() { 2.0 } else { 0.0 };
+        let copy_h = (text_lines.len() as f32 * ui_tm.line_height + detail_gap + detail_lines.len() as f32 * meta_tm.line_height)
+            .max(ui_tm.line_height);
+        let height = 20.0 + copy_h + if shown.is_empty() { 0.0 } else { 6.0 + h };
+        let copy_rect = Rect::new(rect.x + 36.0, rect.y + 10.0, full_text_w, copy_h);
+        ui::row::workbench_notice(self.scene, self.pal, Rect { h: height, ..rect }, notice.tone, copy_rect, &text_lines, &detail_lines);
         let mut x = rect.x + 12.0;
-        let limit = ((rect.w - 24.0) / shown.len().max(1) as f32 - 6.0).max(h);
-        for (i, control) in shown {
-            let w = self.control_width(control, item).clamp(h, limit);
-            self.control(control, Rect::new(x, rect.y + 12.0 + copy_h + 8.0, w, h), &format!("{id}/action/{i}"), item);
-            x += w + 6.0;
+        let limit = ((rect.w - 24.0) / shown.len().max(1) as f32 - action_gap).max(h);
+        let action_y = rect.y + 16.0 + copy_h;
+        for ((i, control), preferred) in shown.into_iter().zip(action_widths) {
+            let w = preferred.clamp(h, limit);
+            self.control_in(control, Rect::new(x, action_y, w, h), &format!("{id}/action/{i}"), item, ControlPlacement::Notice);
+            x += w + action_gap;
         }
         height
     }
@@ -1430,15 +1461,15 @@ impl Draw<'_, '_> {
                 let mut h = face.bottom() - rect.y + if multiline_h.is_some() { 6.0 } else { 0.0 };
                 if let Some(notice) = notice {
                     let (indented, _) = self.indent(rect, indent.as_deref(), item);
-                    let notice_h = self.notice_row(notice, Rect { y: rect.y + h + 6.0, ..indented }, &format!("{id}/notice"), item);
-                    if notice_h > 0.0 { h += 12.0 + notice_h; }
+                    let notice_h = self.notice_row(notice, Rect { y: rect.y + h + 4.0, ..indented }, &format!("{id}/notice"), item);
+                    if notice_h > 0.0 { h += 8.0 + notice_h; }
                 }
                 ui::row::workbench_indent(self.scene, self.pal, Rect { h, ..rect }, depth);
                 h
             }
             ViewNode::Notice(notice) => {
-                let height = self.notice_row(notice, Rect { y: rect.y + 6.0, ..rect }, id, item);
-                if height > 0.0 { height + 12.0 } else { 0.0 }
+                let height = self.notice_row(notice, Rect { y: rect.y + 4.0, ..rect }, id, item);
+                if height > 0.0 { height + 8.0 } else { 0.0 }
             }
             ViewNode::Text { label, value, .. } => {
                 let value = self.value(value, item);
@@ -1798,7 +1829,11 @@ impl Draw<'_, '_> {
                     else if icon.is_some() || *variant == ButtonVariant::Ghost { ButtonKind::Ghost }
                     else { ButtonKind::Secondary };
                 let mut style = kind.style().disabled(!enabled);
-                if kind == ButtonKind::Ghost && icon.is_none() && !primary && !id.starts_with("footer/secondary/") { style = style.link_ink(); }
+                let dismiss = matches!(placement, ControlPlacement::Notice)
+                    && matches!(label.trim().to_ascii_lowercase().as_str(), "dismiss" | "close" | "hide" | "cancel");
+                if kind == ButtonKind::Ghost && icon.is_none() && !primary && !id.starts_with("footer/secondary/") && !dismiss {
+                    style = style.link_ink();
+                }
                 if rect.h < 28.0 { style = style.compact(); }
                 if let Some(icon) = icon.as_deref().and_then(icon_named) {
                     let face = Rect::new(rect.x + (rect.w - 24.0) * 0.5, cy - 12.0, 24.0, 24.0);
@@ -3692,5 +3727,76 @@ mod tests {
             _ => None,
         }).expect("filter placeholder text");
         assert!(input_y - divider_y >= 8.0, "canvas filter input must sit at least 8px below lead divider: input_y={input_y}, divider_y={divider_y}");
+    }
+
+    #[test]
+    fn notice_wraps_long_text_inlines_short_actions_and_uses_neutral_dismiss_ink() {
+        let act = json!({"kind": "set_local", "key": "done"});
+        let long_text = "Discuss in chat and Compare work with up to 4 images. Upscale works with up to 16 images. Kept images cannot be deleted. Unkeep them first.";
+        let btns = json!([
+            {"kind": "button", "label": "Retry", "variant": "ghost", "action": act},
+            {"kind": "button", "label": "Dismiss", "variant": "ghost", "action": act}
+        ]);
+        let view: PluginView = serde_json::from_value(json!({
+            "id": "notices", "title": "Notices",
+            "spec": { "sections": [{ "kind": "section", "children": [
+                { "kind": "notice", "tone": "info", "text": long_text },
+                { "kind": "notice", "tone": "error", "text": "Generation failed", "actions": btns },
+                { "kind": "notice", "tone": "warning",
+                  "text": "2 of 4 finished because the worker ran out of memory while decoding the last batch",
+                  "actions": btns }
+            ]}] }
+        })).unwrap();
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let frame = draw_at_width(&mut app, view.clone(), false, 500.0);
+        let pal = Palette2026::light();
+
+        let info_lines: Vec<&str> = frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. }
+                if text.contains("Discuss") || text.contains("Upscale") || text.contains("Unkeep") || text.contains("them first.") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        }).collect();
+        assert!(info_lines.len() >= 2, "long notice should wrap: {info_lines:?}");
+        assert!(info_lines.join(" ").contains("Unkeep them first."), "final sentence must remain intact: {info_lines:?}");
+
+        let (err_x, err_y) = frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { x, y, text, .. } if text == "Generation failed" => Some((*x, *y)),
+            _ => None,
+        }).expect("error notice text");
+        let hit = |id: &str| frame.hit_regions.iter().find(|h| h.payload == id).expect(id).rect;
+        let (retry, dismiss) = (hit("s0/1/action/0"), hit("s0/1/action/1"));
+        let text_cy = err_y + TypeRole::Ui.metrics().line_height * 0.5;
+        assert!((retry.y + retry.h * 0.5 - text_cy).abs() <= 2.0 && (dismiss.y + dismiss.h * 0.5 - text_cy).abs() <= 2.0);
+        assert!(retry.x > err_x + 80.0 && dismiss.x >= retry.right() + 4.0);
+        let ink = |label: &str, near_y: f32| frame.all_commands().find_map(|cmd| match cmd {
+            DrawCommand::Text { text, y, color, .. } if text == label && (*y - near_y).abs() < 20.0 => Some(color.as_str()),
+            _ => None,
+        });
+        assert_eq!(ink("Retry", retry.y), Some(pal.link.to_css().as_str()));
+        assert_eq!(ink("Dismiss", dismiss.y), Some(pal.fg2.to_css().as_str()));
+
+        let warn_bottom = frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { y, text, .. } if text.contains("2 of 4") || text.contains("last batch") => Some(*y + TypeRole::Ui.metrics().line_height),
+            _ => None,
+        }).fold(0.0_f32, f32::max);
+        let (s_retry, s_dismiss) = (hit("s0/2/action/0"), hit("s0/2/action/1"));
+        assert!(s_retry.y >= warn_bottom + 4.0 && s_dismiss.x >= s_retry.right() + 4.0);
+
+        let narrow = draw_at_width(&mut app, view, false, 390.0);
+        let narrow_lines: Vec<&str> = narrow.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. }
+                if text.contains("Discuss") || text.contains("Compare") || text.contains("Upscale")
+                    || text.contains("Kept") || text.contains("deleted") || text.contains("Unkeep") || text.contains("first.") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        }).collect();
+        assert!((3..=6).contains(&narrow_lines.len()), "390px notice should wrap cleanly within 6 lines: {narrow_lines:?}");
+        assert!(narrow_lines.join(" ").contains("Unkeep them first."), "390px notice must keep final sentence: {narrow_lines:?}");
+        assert!(!narrow_lines.iter().any(|l| l.contains('…')), "390px notice must not ellipsize: {narrow_lines:?}");
     }
 }
