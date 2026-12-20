@@ -1983,12 +1983,11 @@ inline constexpr int indexer_long_visible = 65536;
 // A u32 token key keeps a 16-bit position, so it covers shards of at most this width.
 inline constexpr int indexer_u32_key_width = 65536;
 
-// VESPERFORGE_DSV41_INDEXER_BM64=0 selects the 16-row NAX tile. Set it to 1
-// to include shorter prefixes in an A/B run.
-inline bool indexer_nax_wide_prefill(int visible) {
+// A prefill tile of 64 rows reuses each unpacked key tile for four query rows per simdgroup at
+// every prefix length. VESPERFORGE_DSV41_INDEXER_BM64=0 selects the 16-row NAX tile for an A/B run.
+inline bool indexer_nax_wide_prefill() {
     const auto* value = std::getenv("VESPERFORGE_DSV41_INDEXER_BM64");
-    if (value && std::string_view(value) == "0") return false;
-    return visible > indexer_long_visible || (value && std::string_view(value) == "1");
+    return !(value && std::string_view(value) == "0");
 }
 
 
@@ -2269,8 +2268,7 @@ inline std::vector<Array> indexer_score_nax_gpu(
 
     const int rows = std::min(q_len, split_k ? indexer_nax_split_rows : indexer_nax_rows);
     const int spans = (kn + indexer_nax_tiles * 32 - 1) / (indexer_nax_tiles * 32);
-    const int row_groups = !split_k && q_len >= indexer_nax_prefill_rows &&
-        indexer_nax_wide_prefill(index_k_packed.shape(0))
+    const int row_groups = !split_k && q_len >= indexer_nax_prefill_rows && indexer_nax_wide_prefill()
         ? indexer_nax_prefill_rows / indexer_nax_rows : 1;
     const int rows_per_tile = rows * row_groups;
     const int groups = (q_len + rows_per_tile - 1) / rows_per_tile;
@@ -5298,6 +5296,17 @@ inline constexpr int sparse_split_pv_slice(int total_lanes, int head_dim, bool w
     return (head_dim % 128) == 0 ? 128 : 64;
 }
 
+// Below eight lanes one threadgroup holds all 64 heads with eight heads per thread, so pass 2 reads
+// each BF16 row once per output slice instead of once per head group. One lane splits the row into
+// four 128-wide slices and more lanes into two 256-wide slices. The threadgroup takes 25,344 bytes.
+// From eight lanes on the 32-head threadgroups run as fast and keep more threadgroups per core.
+// VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS=0 selects the 16-head threadgroups for an A/B run.
+inline bool sparse_split_pv_all_heads(int total_lanes, int num_heads, int head_dim, bool wide_pv) {
+    if (!wide_pv || num_heads != 64 || (head_dim % 256) != 0 || total_lanes >= 8) return false;
+    const auto* value = std::getenv("VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS");
+    return !(value && std::string_view(value) == "0");
+}
+
 inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chunks,
                                          const Array& attn_sink,
                                          int num_heads,
@@ -5308,8 +5317,11 @@ inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chu
     if (chunks.empty()) throw std::invalid_argument("sparse_attn_split_pv_chunks requires chunks");
     int total_lanes = 0;
     for (const auto& c : chunks) total_lanes += c.lanes;
-    const int pv_slice = sparse_split_pv_slice(total_lanes, head_dim, wide_pv);
-    const int h_per_t = !wide_pv ? 1
+    const bool all_heads = sparse_split_pv_all_heads(total_lanes, num_heads, head_dim, wide_pv);
+    const int pv_slice = all_heads ? (total_lanes == 1 ? 128 : 256)
+                                   : sparse_split_pv_slice(total_lanes, head_dim, wide_pv);
+    const int h_per_t = all_heads ? 8
+                        : !wide_pv ? 1
                         : (total_lanes >= 8 && (num_heads % 32) == 0) ? 4
                         : ((num_heads % 16) == 0) ? 2 : 1;
     const int heads_per_tg = 8 * h_per_t;
@@ -6026,8 +6038,7 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                 // Tile along queries so intermediate [tile, max_vis_len] score buffers stay bounded
                 // even at 1M context (never materializing B x T x T).
                 const int full_tile_rows = max_vis_len > indexer_long_visible ? indexer_long_query_tile : 64;
-                const bool wide = !select_compact && shard_prefill && max_vis_len > indexer_long_visible &&
-                    indexer_nax_wide_prefill(max_vis_len) &&
+                const bool wide = !select_compact && shard_prefill && indexer_nax_wide_prefill() &&
                     indexer_nax_route(iq->dtype(), cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size);
                 std::vector<Array> topk_tiles;
                 std::vector<Array> cand_tiles;

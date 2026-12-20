@@ -248,9 +248,9 @@ with full score arrays while retaining NAX scoring.
 On NAX GPUs the DeepSeek Indexer scores the FP4 key cache in one kernel. It
 unpacks each 32-key tile in threadgroup memory, follows the MLX matmul
 accumulation order and reduces the heads in place, so it writes no BF16 key copy
-and no dots buffer. When more than 65,536 keys are visible, wide prefill
-tiles stream four query rows per simdgroup through the same key bank and
-reduce eight heads at a time. They keep the original key shard boundaries
+and no dots buffer. Prefill tiles of 64 rows stream four query rows per
+simdgroup through the same key bank at every prefix length and reduce eight
+heads at a time. They keep the original key shard boundaries
 for the split-K tail. Scores and keys match the stock dequantize, matmul and
 reduce graph at 0 ULP. Set `VESPERFORGE_DSV41_INDEXER_BM64=0` to measure
 16-row NAX tiles, or `VESPERFORGE_DSV41_INDEXER_NAX=0` to measure the stock
