@@ -486,7 +486,7 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
             inputs.push_back(std::move(params));
             for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
                 const size_t idx = static_cast<size_t>(s) < unique_slabs.size() ? static_cast<size_t>(s) : 0u;
-                inputs.push_back(mx::contiguous(unique_slabs[idx]));
+                inputs.push_back(unique_slabs[idx]);
             }
 
             const int spans = (max_kn + indexer_nax_tiles * 32 - 1) / (indexer_nax_tiles * 32);
@@ -714,7 +714,7 @@ inline std::vector<Array> indexer_score_nax_cohort_chunk_gpu(
     inputs.push_back(compact_blocks ? mx::contiguous(*compact_blocks) : std::move(params));
     for (int s = 0; s < kIndexerCohortMaxSlabs; ++s) {
         const size_t idx = static_cast<size_t>(s) < unique_slabs.size() ? static_cast<size_t>(s) : 0u;
-        inputs.push_back(mx::contiguous(unique_slabs[idx]));
+        inputs.push_back(unique_slabs[idx]);
     }
 
     const int spans = (max_kn + indexer_nax_tiles * 32 - 1) / (indexer_nax_tiles * 32);
@@ -1874,10 +1874,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             const auto& session = *sessions[static_cast<size_t>(i)];
             const auto& shared = shared_attns[static_cast<size_t>(i)];
             const int len = lengths[static_cast<size_t>(i)];
-            const int max_vis = (starts[static_cast<size_t>(i)] + len) / ratio;
-            const Array shared_global_main =
-                (max_vis > 0) ? session.global_pools[static_cast<size_t>(owner_idx)].main_view(max_vis)
-                              : dummy_global_buf();
+            const auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
             for (int r = 0; r < len; ++r) {
                 const int vis_r = (starts[static_cast<size_t>(i)] + r + 1) / ratio;
                 bool has_global = false;
@@ -1889,10 +1886,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                     has_global = (vis_r > 0 && r < static_cast<int>(shared.topk_by_row.size()));
                     if (has_global) topk_arg = shared.topk_by_row[static_cast<size_t>(r)];
                 }
-                Array global_main = has_global
-                                        ? ((vis_r == max_vis) ? shared_global_main
-                                                              : session.global_pools[static_cast<size_t>(owner_idx)].main_view(vis_r))
-                                        : dummy_global_buf();
+                Array global_main = has_global ? pool.main_slab_bytes(vis_r) : dummy_global_buf();
                 out.lanes.emplace_back(std::move(global_main), std::move(topk_arg), has_global);
             }
         }
@@ -2061,7 +2055,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
                         profile_lane_roots(ProfilePhase::indexer_score_topk, profile_roots, topk_arg);
                     }
                 }
-                slots[static_cast<size_t>(row_idx)].emplace(pool.main_view(vis_r), std::move(topk_arg), true);
+                slots[static_cast<size_t>(row_idx)].emplace(pool.main_slab_bytes(vis_r), std::move(topk_arg), true);
             }
         }
     }
@@ -2279,7 +2273,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
         for (const auto& e : eligible) {
             const auto& session = *sessions[static_cast<size_t>(e.lane)];
             auto& shared = shared_attns[static_cast<size_t>(e.lane)];
-            Array global_main = session.global_pools[static_cast<size_t>(owner_idx)].main_view(e.vis_len);
+            Array global_main = session.global_pools[static_cast<size_t>(owner_idx)].main_slab_bytes(e.vis_len);
             Array topk_arg = (e.lane_len == 1) ? *shared.topk_idxs
                                                : shared.topk_by_row[static_cast<size_t>(e.local_r)];
             if (active_profile) {

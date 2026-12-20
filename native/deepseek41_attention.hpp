@@ -1855,10 +1855,9 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
         )metal",
         quant::kQuantMetalHeader);
     const uint32_t gx = static_cast<uint32_t>(((total + 255) / 256) * 256);
-    auto packed = mx::contiguous(index_k_packed);
     auto ids = row_ids ? mx::contiguous(*row_ids) : Array({0, 0}, mx::int32);
-    profile_materialize(packed, ids);
-    auto result = kernel({std::move(packed), Array(total, mx::int32), std::move(ids), Array(packed_rows, mx::int32)},
+    profile_materialize(index_k_packed, ids);
+    auto result = kernel({index_k_packed, Array(total, mx::int32), std::move(ids), Array(packed_rows, mx::int32)},
                   {{rows, hdim}}, {mx::bfloat16},
                   {gx, 1u, 1u}, {256u, 1u, 1u},
                   {{"HDIM", hdim}, {"HALF_DIM", half_dim}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
@@ -2281,7 +2280,7 @@ inline std::vector<Array> indexer_score_nax_gpu(
     auto dtypes = StoreScores ? std::vector<mx::Dtype>{mx::float32, mx::uint64}
                               : std::vector<mx::Dtype>(StoreBlocks ? 2 : 1, mx::uint64);
     if (key_u32) dtypes.back() = mx::uint32;
-    return kernel({mx::contiguous(iq), mx::contiguous(iw), mx::contiguous(index_k_packed),
+    return kernel({mx::contiguous(iq), mx::contiguous(iw), index_k_packed,
                    mx::contiguous(cand_mask), params},
                   shapes, dtypes, {spans * rows * 32, groups, 1}, {rows * 32, 1, 1},
                   {{"ROWS", rows}, {"ROW_GROUPS", row_groups}, {"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
@@ -2447,7 +2446,7 @@ inline std::pair<Array, Array> indexer_score_and_keys_gpu(
 
     const uint32_t gx = static_cast<uint32_t>(((max_vis + 63) / 64) * 64);
     const uint32_t gy = static_cast<uint32_t>(q_len);
-    auto res = kernel({mx::contiguous(iq), mx::contiguous(iw), mx::contiguous(index_k_packed),
+    auto res = kernel({mx::contiguous(iq), mx::contiguous(iw), index_k_packed,
                        mx::contiguous(cand_mask), params},
                       {{q_len, max_vis}, {q_len, max_vis}}, {mx::float32, mx::uint64},
                       {gx, gy, 1}, {64, 1, 1},
@@ -3318,7 +3317,7 @@ inline Array indexer_cone_score_nax_gpu(const Array& iq, const Array& iw, const 
     const uint32_t gx = split_k ? static_cast<uint32_t>((spans + sgs - 1) / sgs) * sgs * 32
                                 : static_cast<uint32_t>(spans) * sgs * 32;
     const uint32_t gy = split_k ? static_cast<uint32_t>(q_len) : static_cast<uint32_t>((q_len + sgs - 1) / sgs);
-    return kernel({mx::contiguous(iq), mx::contiguous(iw), mx::contiguous(index_k_packed), mx::contiguous(blocks),
+    return kernel({mx::contiguous(iq), mx::contiguous(iw), index_k_packed, mx::contiguous(blocks),
                    mx::contiguous(cand_mask), Array(pvals.data(), {6}, mx::int32)},
                   {{q_len, cols}}, {mx::uint32}, {gx, gy, 1}, {sgs * 32, 1, 1},
                   {{"SGS", sgs}, {"TILES", tiles}, {"GS", gs}, {"IDX_STRIDE", index_k_packed.shape(1)},
@@ -3681,9 +3680,9 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
-)metal", false);
+)metal");
         auto out = nax_kernel(
-            {mx::contiguous(q), mx::contiguous(swa_src), mx::contiguous(global_main),
+            {mx::contiguous(q), swa_src, global_main,
              mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
             {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
             {static_cast<uint32_t>(seqlen) * 256u, static_cast<uint32_t>(num_heads / 16), 1u},
@@ -3952,7 +3951,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
             )metal",
             quant::kQuantMetalHeader);
 
-        return mh16_kernel({mx::contiguous(q), mx::contiguous(swa_src), mx::contiguous(global_main),
+        return mh16_kernel({mx::contiguous(q), swa_src, global_main,
                             mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
                            {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
                            {static_cast<uint32_t>(seqlen) * 512u, static_cast<uint32_t>(num_heads / 16), 1u},
@@ -4173,7 +4172,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
             )metal",
             quant::kQuantMetalHeader);
 
-        return mh_kernel({mx::contiguous(q), mx::contiguous(swa_src), mx::contiguous(global_main),
+        return mh_kernel({mx::contiguous(q), swa_src, global_main,
                           mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
                          {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
                          {static_cast<uint32_t>(seqlen) * 512u, static_cast<uint32_t>(num_heads / 8), 1u},
@@ -4388,7 +4387,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
         )metal",
         quant::kQuantMetalHeader);
 
-    return kernel({mx::contiguous(q), mx::contiguous(swa_src), mx::contiguous(global_main),
+    return kernel({mx::contiguous(q), swa_src, global_main,
                    mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
                   {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
                   {static_cast<uint32_t>(seqlen) * 64u, static_cast<uint32_t>(num_heads), 1u},
@@ -4409,7 +4408,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
 struct SparseAttnLane {
     Array q;            // [1, H, D] bf16
     Array swa_src;      // [swa_rows, swa_stride] uint8
-    Array global_main;  // [g_rows, main_stride] uint8
+    Array global_main;  // [capacity_rows, main_stride] uint8, indexed by causal Top-K IDs
     Array topk_idxs;    // [1, topk_k] int32
     Array inv_freqs;
     int start_pos = 0;
@@ -5274,8 +5273,10 @@ inline std::vector<SparseSplitQkChunk> sparse_attn_split_qk_chunks(std::span<con
         qk_inputs.reserve(3 + uniq_swa.size() + uniq_global.size());
         qk_inputs.push_back(std::move(q_all));
         qk_inputs.push_back(std::move(topk_all));
-        for (const auto& swa : uniq_swa) qk_inputs.push_back(mx::contiguous(swa));
-        for (const auto& glob : uniq_global) qk_inputs.push_back(mx::contiguous(glob));
+        // The Metal kernel packs strided inputs at evaluation time. Row-contiguous
+        // views can bind their backing buffers directly, including those with slack.
+        qk_inputs.insert(qk_inputs.end(), uniq_swa.begin(), uniq_swa.end());
+        qk_inputs.insert(qk_inputs.end(), uniq_global.begin(), uniq_global.end());
         qk_inputs.push_back(params);
         auto qk = sparse_split_qk_kernel(static_cast<int>(uniq_swa.size()),
                                          static_cast<int>(uniq_global.size()))(
@@ -5727,7 +5728,7 @@ inline const mx::fast::CustomKernelFunction& sparse_decode_nax_kernel(int n_swa,
     const std::string name =
         "vf_dsv41_sparse_decode_nax_" + std::to_string(n_swa) + "_" + std::to_string(n_glob);
     auto [inserted, _] = cache.emplace(
-        key, vf::metal_kernel(name, inputs, {"out"}, source, sparse_split_nax_header(), false));
+        key, vf::metal_kernel(name, inputs, {"out"}, source, sparse_split_nax_header()));
     return inserted->second;
 }
 
@@ -5940,8 +5941,8 @@ inline Array sparse_attn_decode_nax_gpu(std::span<const SparseAttnLane> lanes,
         inputs.reserve(5 + uniq_swa.size() + uniq_global.size());
         inputs.push_back(std::move(q_all));
         inputs.push_back(std::move(topk_all));
-        for (const auto& swa : uniq_swa) inputs.push_back(mx::contiguous(swa));
-        for (const auto& glob : uniq_global) inputs.push_back(mx::contiguous(glob));
+        inputs.insert(inputs.end(), uniq_swa.begin(), uniq_swa.end());
+        inputs.insert(inputs.end(), uniq_global.begin(), uniq_global.end());
         inputs.push_back(sink_f32);
         inputs.push_back(inv_freqs_f32);
         inputs.push_back(std::move(params));
@@ -6130,7 +6131,7 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
 
     const bool has_global = (ratio > 0 && max_vis_len > 0 && shared.topk_idxs.has_value());
     Array global_main = has_global
-                            ? session.global_pools[static_cast<size_t>(owner_idx)].main_view(max_vis_len)
+                            ? session.global_pools[static_cast<size_t>(owner_idx)].main_slab_bytes(max_vis_len)
                             : mx::zeros({1, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
     Array topk_arg = has_global ? *shared.topk_idxs : mx::full({seqlen, 1}, -1, mx::int32);
 
@@ -6236,7 +6237,7 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort(
         if (!is_index_src) {
             const bool has_global = (max_vis_len > 0 && shared.topk_idxs.has_value());
             Array global_main = has_global
-                                    ? session.global_pools[static_cast<size_t>(owner_idx)].main_view(max_vis_len)
+                                    ? session.global_pools[static_cast<size_t>(owner_idx)].main_slab_bytes(max_vis_len)
                                     : dummy_global_buf();
             Array topk_arg = has_global ? *shared.topk_idxs : dummy_topk_buf();
             slots[static_cast<size_t>(i)].emplace(std::move(global_main), std::move(topk_arg), has_global);
@@ -6335,7 +6336,7 @@ inline CohortGlobalSelection attention_select_globals_single_row_cohort(
         for (const int lane : group.lanes) {
             const auto& session = *sessions[static_cast<size_t>(lane)];
             auto& shared = shared_attns[static_cast<size_t>(lane)];
-            Array global_main = session.global_pools[static_cast<size_t>(owner_idx)].main_view(group.max_vis_len);
+            Array global_main = session.global_pools[static_cast<size_t>(owner_idx)].main_slab_bytes(group.max_vis_len);
             Array topk_arg = *shared.topk_idxs;
             if (active_profile) {
                 if (is_cand_src && shared.cand_mask) {
@@ -7342,7 +7343,7 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows_after_swa(
 
     const int max_vis = (ratio > 0 && seqlen > 0) ? ((start_pos + seqlen) / ratio) : 0;
     const Array shared_global_main = (max_vis > 0)
-                                         ? session.global_pools[static_cast<size_t>(owner_idx)].main_view(max_vis)
+                                         ? session.global_pools[static_cast<size_t>(owner_idx)].main_slab_bytes(max_vis)
                                          : mx::zeros({1, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
     std::vector<SparseAttnLane> row_lanes;
     row_lanes.reserve(static_cast<size_t>(seqlen));

@@ -539,6 +539,15 @@ public:
         }
     }
 
+    // Sparse attention uses causal Top-K row IDs to address this allocation.
+    // Check the visible prefix while preserving the slab's identity across rows.
+    Array main_slab_bytes(int visible_rows) const {
+        if (visible_rows < 0 || visible_rows > length_) {
+            throw std::out_of_range("CSA2 global pool visible rows exceed the stored range");
+        }
+        return visible_rows > 0 ? slab_->main_bytes : mx::zeros({1, main_stride_}, mx::uint8);
+    }
+
     // O(1) zero-copy GPU slice of rows [0 .. count) (never concatenates pages).
     Array main_view(int count) const {
         if (count <= 0 || !slab_) {

@@ -764,6 +764,89 @@ void test_grouped_slab_scorer_parity() {
     std::puts("[dsv41 grouped slab scorer] cancellation, mixed-slab masked & 64K W1R5/W4R4 exact at 0 ULP");
 }
 
+void test_sparse_attention_binds_one_global_slab() {
+    constexpr int capacity_rows = 4096;
+    constexpr int visible_rows = 1024;
+    constexpr int query_rows = 6;
+    auto cfg = Config::production_40();
+    cfg.global_page_rows = capacity_rows;
+    cfg.index_topk = visible_rows;
+    const int layer = cfg.kv_sources.front();
+    const int ratio = cfg.compress_ratio(layer);
+    const int start = visible_rows * ratio - query_rows;
+    Session session(cfg);
+    auto& pool = session.global_pools.front();
+    require_true(pool.main_slab_bytes(0).shape(0) == 1, "empty pool uses a dummy binding");
+
+    // Leave a populated row just beyond the logical end after rollback.
+    const auto main = quant::pack_fp4_e4m3_gpu(
+        synth_bf16({visible_rows + 1, cfg.head_dim}, 1751u, 0.5f), cfg.global_kv_group_size);
+    pool.append_gpu(main, mx::zeros({visible_rows + 1, pool.index_stride()}, mx::uint8));
+    pool.truncate(visible_rows);
+    const auto slab = pool.main_slab_bytes(visible_rows);
+    const auto prefix = pool.main_view(visible_rows);
+    mx::eval(slab, prefix);
+    require_true(slab.shape(0) == capacity_rows && slab.flags().row_contiguous &&
+                     slab.buffer_size() == slab.nbytes() && slab.nbytes() - prefix.nbytes() > 16384,
+                 "bind the whole row-contiguous allocation with more than 16 KiB of slack");
+    require_true(slab.data<uint8_t>() == prefix.data<uint8_t>(), "visible prefix aliases the slab");
+    require_equal_bits(mx::slice(main, {0, 0}, {visible_rows, pool.main_stride()}), prefix,
+                       "visible main KV bytes");
+
+    for (int invalid : {-1, visible_rows + 1, capacity_rows + 1}) {
+        bool rejected = false;
+        try {
+            (void)pool.main_slab_bytes(invalid);
+        } catch (const std::out_of_range&) {
+            rejected = true;
+        }
+        require_true(rejected, "main slab rejects requests outside the stored visible range");
+    }
+
+    // Tied index scores select every causal row, including the last visible index.
+    const auto iq = mx::zeros({query_rows, cfg.index_n_heads, cfg.index_head_dim}, mx::bfloat16);
+    const auto iw = mx::ones({query_rows, cfg.index_n_heads}, mx::bfloat16);
+    std::vector<LaneSharedAttn> shared(1);
+    const auto selected = attention_select_globals_ragged_cohort_batched(
+        &iq, &iw, {start}, {query_rows}, layer, {&session}, shared, false);
+
+    const auto swa = quant::pack_fp8_ue8m0_gpu(
+        synth_bf16({cfg.swa_ring_size, cfg.head_dim}, 1752u, 0.5f), cfg.swa_main_group_size);
+    const auto sink = mx::zeros({cfg.num_heads}, mx::float32);
+    std::vector<SparseAttnLane> lanes;
+    std::vector<SparseAttnLane> sliced_lanes;
+    require_true(selected.lanes.size() == query_rows, "selector supplies one binding per query");
+    for (int r = 0; r < query_rows; ++r) {
+        const int visible = (start + r + 1) / ratio;
+        const auto& [global_main, topk, has_global] = selected.lanes[static_cast<size_t>(r)];
+        require_true(has_global && global_main.id() == slab.id(), "all queries bind the same global slab ID");
+        require_equal_i32(mx::reshape(mx::arange(0, visible, mx::int32), {1, visible}), topk,
+                          "Top-K stops at the row's causal boundary");
+        lanes.push_back({synth_bf16({1, cfg.num_heads, cfg.head_dim}, 1753u + uint32_t(r), 0.4f),
+                         swa, global_main, topk, Array(0.0f), start + r, cfg.window_size,
+                         cfg.swa_ring_size, 0, 0, true, has_global});
+        sliced_lanes.push_back(lanes.back());
+        sliced_lanes.back().global_main = pool.main_view(visible);
+    }
+
+    const Array* batched_topk = selected.batched_topk ? &*selected.batched_topk : nullptr;
+    if (batched_topk) {
+        for (int r = 0; r < query_rows; ++r) {
+            const int visible = (start + r + 1) / ratio;
+            const auto tail = mx::slice(*batched_topk, {r, visible}, {r + 1, visible_rows});
+            require_equal_i32(mx::full({1, visible_rows - visible}, -1, mx::int32), tail,
+                              "batched Top-K masks slots past the causal boundary");
+        }
+    }
+    const auto got = sparse_attn_split_gpu(lanes, sink, cfg.swa_main_group_size,
+                                           cfg.global_kv_group_size, nullptr, batched_topk);
+    const auto want = sparse_attn_split_gpu(sliced_lanes, sink, cfg.swa_main_group_size,
+                                            cfg.global_kv_group_size);
+    require_equal_bits(mx::view(want, mx::uint16), mx::view(got, mx::uint16),
+                       "whole-slab sparse attention output");
+    std::puts("[dsv41 sparse attention] one slab ID across six queries, causal bounds, and prefix parity at 0 ULP");
+}
+
 struct TimingStats {
     double batch_wall_ms = 0.0;
     double wall_ms = 0.0;
@@ -894,6 +977,7 @@ int main(int argc, char** argv) {
     test_dispatch_and_guards();
     test_topk_grid_and_patterns();
     test_stock_mlx_parity();
+    test_sparse_attention_binds_one_global_slab();
     test_grouped_slab_scorer_parity();
     return 0;
 }
