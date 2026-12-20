@@ -1405,7 +1405,7 @@ inline Array moe_gate_cohort_logits(const Array& x,
                 const auto& w = weights.get(gate_prefix + ".weight");
                 const bool quantized = weights.has(gate_prefix + ".scales");
                 const bool packed_rows = w.status() != Array::unscheduled && w.flags().row_contiguous;
-                if (!quantized && packed_rows && w.dtype() == mx::bfloat16 &&
+                if (!quantized && packed_rows && (w.dtype() == mx::bfloat16 || w.dtype() == mx::float32) &&
                     w.ndim() == 2 && w.shape(0) == 384 && w.shape(1) == 5120) {
                     return moe_gate_four_row_logits(x, w);
                 }

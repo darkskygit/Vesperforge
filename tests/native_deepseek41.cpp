@@ -6876,6 +6876,32 @@ void test_moe_route_zero_ulp() {
         }
     }
 
+    // A resident FP32 gate uses the four-row kernel for short exact cohorts and a single row.
+    {
+        const Config cfg = Config::production_40();
+        Weights w;
+        insert_tensor(w, "gate.weight", synth_array({cfg.moe_experts, cfg.hidden_size}, mx::float32, 1711u, 0.05f));
+        insert_tensor(w, "gate.bias", synth_array({cfg.moe_experts}, mx::float32, 1712u, 0.05f));
+        for (const auto& lengths : {std::vector<int>{1}, std::vector<int>{6}, std::vector<int>{2, 2, 1, 1}}) {
+            const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
+            const bool exact = rows != 1;
+            const auto x = synth_array({rows, cfg.hidden_size}, mx::bfloat16, 1713u, 0.5f);
+            mx::eval(x);
+            const auto label = "FP32 router rows=" + std::to_string(rows) + " lanes=" + std::to_string(lengths.size());
+            const auto logits = moe_gate_cohort_logits(x, lengths, w, "gate", exact);
+            require_true(logits.has_primitive() && std::string_view(logits.primitive().name()) == "CustomKernel",
+                         label + " must use the four-row gate");
+            const auto ref_logits = linear_f32_quant_aware(x, w, "gate", true);
+            require_true(mx::array_equal(mx::view(logits, mx::uint32),
+                                         mx::view(ref_logits, mx::uint32)).item<bool>(),
+                         label + " gate logits must match stock MLX bit for bit");
+            const std::vector<const std::vector<uint8_t>*> masks(lengths.size(), nullptr);
+            require_same_route(moe_gate_cohort(x, lengths, masks, w, "gate", cfg, exact),
+                               stock_gate_cohort(x, lengths, masks, w, "gate", cfg, exact), label);
+        }
+        std::puts("[router] FP32 four-row gate and routing are bit exact for short cohorts");
+    }
+
     // 2. Edge logits fed straight to the router: exact ties, both sides of the softplus
     //    threshold, huge, tiny, negative, subnormal, signed zero and NaN, across expert counts
     //    that leave unused slots, top-k equal to the expert count, temperature and no

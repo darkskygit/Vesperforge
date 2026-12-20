@@ -256,7 +256,7 @@ void test_router_four_row_parity() {
             auto x = make_rand_bf16({width, hidden}, 206 + width);
             mx::eval(x);
             const std::string label = "router layout=" + std::to_string(layout) + " W=" + std::to_string(width);
-            check(x, layout == 1 || (width >= 16 && layout == 0), label);
+            check(x, layout != 2, label);
         }
         for (const int rows : {33, 40, 64}) {
             // Up to 32 lanes with one or two rows each after copy drafting.
