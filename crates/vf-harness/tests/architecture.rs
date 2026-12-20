@@ -19,6 +19,18 @@ fn craft_ratchet_boot_js_lines() {
     assert!(lines <= MAX_BOOT_JS_LINES, "web/boot.js has {lines} lines, limit is {MAX_BOOT_JS_LINES}");
 }
 
+#[test]
+fn craft_ratchet_e2e_wait_frames() {
+    const MAX_WAIT_FRAMES_CALLS: usize = 36;
+    let count = include_str!("../../../tools/harness_interaction_e2e.mjs")
+        .matches("waitFrames(")
+        .count();
+    assert!(
+        count <= MAX_WAIT_FRAMES_CALLS,
+        "tools/harness_interaction_e2e.mjs has {count} waitFrames calls, limit is {MAX_WAIT_FRAMES_CALLS}. Use waitIdleFrames or a layout-settled predicate instead."
+    );
+}
+
 fn rust_files(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

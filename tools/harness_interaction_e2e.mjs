@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // Clicks every control a person uses in the workbench against a real harness and a fixture model,
 // and checks that a still pointer over a control paints the same pixels on every frame.
+// Wait on a settled predicate such as waitIdleFrames before asserting layout, animation or
+// wrapping. Do not add new fixed waitFrames calls.
+// Set VF_E2E_CPU_THROTTLE to a number greater than 1 to run under CDP CPU throttling.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { constants as fsConstants } from "node:fs";
@@ -511,6 +514,10 @@ async function main() {
     });
     await Promise.all(["Page", "Runtime"].map(domain => cdp.send(`${domain}.enable`)));
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    const cpuThrottle = Number(process.env.VF_E2E_CPU_THROTTLE);
+    if (Number.isFinite(cpuThrottle) && cpuThrottle > 1) {
+      await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpuThrottle });
+    }
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeFrames.toString()})(${observeWasmEvents.toString()});` });
 
     const evaluate = async expression => {

@@ -161,7 +161,9 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
   `crates/vf-harness/tests/architecture.rs` rejects thread sleeps, unpaused tokio timers, shell `sleep` and behavioral
   `delay`/`setTimeout` waits across Rust tests (`vf-harness`, `vf-harness-proto`, `vf-web`, `vf-gpui`, `vf-desktop`) and browser E2E
   and transport test scripts discovered under `tools/` and `web/`. Run each discovered script in
-  `.github/workflows/harness-ci.yml`. The offline visual fixture capture is the exception.
+  `.github/workflows/harness-ci.yml`. The offline visual fixture capture is the exception. Before asserting layout,
+  animation or wrapping in browser E2E scripts, wait on a settled predicate such as `waitIdleFrames` instead of adding
+  fixed `waitFrames` waits.
 - Give each test a name that matches what it asserts. Put similar cases in one table-driven test.
 
 ### Tiered verification and benchmark discipline
