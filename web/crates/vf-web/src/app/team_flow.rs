@@ -40,11 +40,18 @@ pub(crate) struct ArchiveTeam {
 
 impl VfWebApp {
     pub fn active_member_peek(&self) -> Option<&str> {
-        if self.address_loading || self.global.route.is_some() || self.team.is_none() {
+        if self.address_loading || self.global.route.is_some() {
             return None;
         }
+        let team = self.team.as_ref()?;
         match &self.right_stage {
             crate::inspector::RightStageMode::MemberPeek { session_uid } => Some(session_uid),
+            crate::inspector::RightStageMode::TurnDetail { member_session: Some(session_uid), .. } => Some(session_uid),
+            crate::inspector::RightStageMode::Team => Some(
+                self.team_selected_member
+                    .as_deref()
+                    .unwrap_or(team.snapshot.lead.as_str()),
+            ),
             _ => None,
         }
     }

@@ -439,17 +439,20 @@ pub(crate) fn render(
     body: Rect,
     app: &VfWebApp,
     turn: i64,
+    member_session: Option<&str>,
     changes: &[ChangedFileSummary],
     narrow: bool,
 ) -> (RightStageMetrics, DrawMetrics) {
-    let nodes = turn_detail::turn_nodes(&app.state, turn);
+    let state = app.turn_detail_state().unwrap_or(&app.state);
+    let nodes = turn_detail::turn_nodes(state, turn);
     let live = app.turn_detail_target().is_some_and(|(_, live)| live);
     let ui = &app.turn_detail;
-    let stored = app.state.session.as_ref().and_then(|s| {
+    let session_uid = member_session.or_else(|| state.session.as_ref().map(|s| s.uid.as_str()));
+    let stored = session_uid.and_then(|uid| {
         let tip = ui.tree_tip.or_else(|| nodes.last().map(|n| n.id))?;
-        ui.detail(&s.uid, turn, tip)
+        ui.detail(uid, turn, tip)
     }).map(AsRef::as_ref);
-    let preview = stored.is_none().then(|| turn_detail::preview(&app.state, &nodes, live)).flatten();
+    let preview = stored.is_none().then(|| turn_detail::preview(state, &nodes, live)).flatten();
     let Some(view) = stored.map(|d| &d.wire).or(preview.as_ref()) else {
         scene.text(body.x + 16.0, body.y + 16.0, if ui.failed { "Could not load turn details" } else { "Loading turn details…" },
             pal.fg3, TypeRole::Ui.metrics().size, TypeRole::Ui.metrics().line_height, false, FontWeight::Regular, false, Some(body.w - 32.0));
@@ -463,7 +466,7 @@ pub(crate) fn render(
         (IconId::Undo, "turn:rewind", "Rewind"),
         (IconId::Branch, "nav:show", "Show in tree"),
     ];
-    let read_only = app.state.is_read_only_member();
+    let read_only = member_session.is_some() || state.is_read_only_member();
     let actions = if read_only { &actions[..1] } else { &actions[..] };
     let compact = narrow && body.w < 360.0 && !read_only;
     let head = Rect::new(body.x, body.y, body.w, head_h);
@@ -482,7 +485,8 @@ pub(crate) fn render(
         spinner_phase: if app.reduced_motion { 0.0 } else { (app.now_ms % 900) as f32 * 0.4 },
         horizontal: BTreeMap::new(),
     };
-    d.button(Rect::new(head.x, head.y, head_h, head.h), IconId::ChevLeft, "detail:back", "", "Session details", true);
+    let back_tip = if member_session.is_some() { "Back" } else { "Session details" };
+    d.button(Rect::new(head.x, head.y, head_h, head.h), IconId::ChevLeft, "detail:back", "", back_tip, true);
     let right = if compact { head_h } else { head_h * actions.len() as f32 };
     let title = view.prompt.lines().next().unwrap_or("");
     let title_w = head.w - head_h - right - 8.0;

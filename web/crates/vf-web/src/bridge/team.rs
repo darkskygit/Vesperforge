@@ -1,8 +1,23 @@
 use crate::app::team::TeamState;
 use crate::inspector::{ChangedFileSummary, MemberPeekData};
-use vf_harness_proto::team::{TeamActivityKind, TeamDiffStats, TeamFeedEntry, TeamPatchState};
+use vf_harness_proto::team::{
+    TeamActivityKind, TeamDiffStats, TeamFeedEntry, TeamMemberRun, TeamMemberView, TeamPatchState,
+};
 
 use super::format_ctx_short;
+
+fn is_timed_run(run: &TeamMemberRun) -> bool {
+    run.id > 0 && matches!(run.status.as_str(), "running" | "parked" | "stopping")
+}
+
+pub(crate) fn member_has_open_run(team: &TeamState, member: &TeamMemberView) -> bool {
+    member.run.as_ref().is_some_and(is_timed_run)
+        || team
+            .snapshot
+            .wait_for
+            .iter()
+            .any(|w| w.member == member.session)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberShape {
@@ -78,25 +93,47 @@ pub(crate) fn build_agent(
         .find(|wait| wait.member == uid);
     let run = m.run.as_ref();
     let running = run.is_some_and(TeamState::is_active_local_run);
-    let failed = run.is_none()
-        && team
-            .snapshot
-            .main
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                TeamFeedEntry::Run { member, status, at_ms, seq, .. } if member == uid => {
-                    Some(status == "failed" && !team.snapshot.activity.iter().any(|post| {
-                        post.from.as_deref() == Some(uid) && match (post.seq, seq) {
-                            (Some(post), Some(run)) => post > *run,
-                            _ => post.created_ms > *at_ms,
-                        }
-                    }))
-                }
-                TeamFeedEntry::Post(post) if post.from.as_deref() == Some(uid) => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
+    let failed_error = (!run.is_some_and(is_timed_run))
+        .then(|| {
+            team.snapshot
+                .main
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    TeamFeedEntry::Run {
+                        member,
+                        status,
+                        at_ms,
+                        seq,
+                        error,
+                        ..
+                    } if member == uid => {
+                        let active_fail = status == "failed"
+                            && !team.snapshot.activity.iter().any(|post| {
+                                post.from.as_deref() == Some(uid)
+                                    && match (post.seq, seq) {
+                                        (Some(post), Some(run)) => post > *run,
+                                        _ => post.created_ms > *at_ms,
+                                    }
+                            });
+                        Some(active_fail.then(|| {
+                            error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| s.lines().next())
+                                .map(str::trim)
+                                .unwrap_or("Failed")
+                                .to_owned()
+                        }))
+                    }
+                    TeamFeedEntry::Post(post) if post.from.as_deref() == Some(uid) => Some(None),
+                    _ => None,
+                })
+                .flatten()
+        })
+        .flatten();
+    let failed = failed_error.is_some();
     let shape = if ask.is_some() {
         MemberShape::Asking
     } else if failed && m.status != "exited" {
@@ -114,6 +151,8 @@ pub(crate) fn build_agent(
     let brief = m.brief_summary.as_deref().unwrap_or("");
     let action_text = if let Some(ask) = ask {
         ask.lines().next().unwrap_or("").to_owned()
+    } else if shape == MemberShape::Failed {
+        failed_error.unwrap_or_else(|| "Failed".to_owned())
     } else if shape == MemberShape::Running {
         match activity {
             Some(step) if step.kind == TeamActivityKind::Tool => step.summary.clone(),

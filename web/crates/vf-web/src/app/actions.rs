@@ -163,7 +163,7 @@ impl VfWebApp {
             return true;
         }
         if action == "inspector:close" || action == "inspector:scrim" {
-            self.close_right_stage();
+            self.close_right_stage_by_user();
             return true;
         }
         if action == "inspector:maximize" {
@@ -181,30 +181,132 @@ impl VfWebApp {
             };
             self.save_plugin_scroll();
             self.plugin_views.parents.clear();
+            self.team_context_member = None;
+            self.team_context_anchor = None;
+            if matches!(next, crate::inspector::RightStageMode::Team)
+                && let Some(team) = &self.team
+                && self.team_selected_member.is_none()
+            {
+                self.team_selected_member = Some(team.snapshot.lead.clone());
+                self.peek_activity = crate::inspector::PeekActivity::for_team_member();
+            }
+            if !matches!(next, crate::inspector::RightStageMode::Team) {
+                self.peek_stream = None;
+            }
             self.right_stage = next;
-            self.peek_stream = None;
             self.diff_scroll_y = 0.0;
             self.panels.drawer_left_open = false;
             return true;
         }
         if action == "team:peek" {
-            if !self.team.as_ref().is_some_and(|team| team.snapshot.members.iter().any(|member| member.session == payload)) {
+            let Some(team_id) = self.team.as_ref().and_then(|team| {
+                team.snapshot
+                    .members
+                    .iter()
+                    .any(|member| member.session == payload)
+                    .then_some(team.snapshot.team)
+            }) else {
                 return true;
-            }
-            let next = crate::inspector::RightStageMode::MemberPeek {
-                session_uid: payload.to_owned(),
             };
-            if self.right_stage != next {
-                self.peek_activity = Default::default();
+            self.team_context_member = None;
+            self.team_context_anchor = None;
+            if team_id > 0 {
+                self.closed_team_panels.remove(&team_id);
+            }
+            self.pending_team_auto_open = None;
+            let changed = self.team_selected_member.as_deref() != Some(payload);
+            if changed {
+                self.team_selected_member = Some(payload.to_owned());
+                self.peek_activity = crate::inspector::PeekActivity::for_team_member();
                 self.peek_stream = None;
                 self.diff_scroll_y = 0.0;
             }
-            self.right_stage = next;
+            self.right_stage = crate::inspector::RightStageMode::Team;
             self.panels.drawer_left_open = false;
             if !payload.is_empty() {
                 intents.push(ClientIntent::LoadMemberPeek {
                     session_uid: payload.to_owned(),
                 });
+            }
+            return true;
+        }
+        if action == "team:context" {
+            if self.team_context_member.as_deref() == Some(payload) {
+                self.team_context_member = None;
+                self.team_context_anchor = None;
+            } else if self.team.as_ref().is_some_and(|team| {
+                team.snapshot.members.iter().any(|m| m.session == payload)
+            }) {
+                self.team_context_member = Some(payload.to_owned());
+                self.team_context_anchor = None;
+            }
+            return true;
+        }
+        if action == "team:context_popover" {
+            return true;
+        }
+        if action == "team:set_handoff" {
+            if let Some((uid, pct_s)) = payload.split_once(':')
+                && let Ok(pct) = pct_s.parse::<u8>()
+            {
+                let op_id = self.state.next_op_id();
+                if let Some(team) = self.team.as_mut().filter(|t| !t.snapshot.archived)
+                    && let Some(member) = team
+                        .snapshot
+                        .members
+                        .iter()
+                        .find(|m| m.session == uid && m.status != "exited")
+                {
+                    let running = crate::bridge::team::member_has_open_run(team, member);
+                    if let Some(member_mut) = team
+                        .snapshot
+                        .members
+                        .iter_mut()
+                        .find(|m| m.session == uid && m.status != "exited")
+                    {
+                        if running {
+                            member_mut.context_pending_ratio = Some(pct);
+                        } else {
+                            member_mut.context_ratio = Some(pct);
+                            member_mut.context_pending_ratio = None;
+                            if let Some(win) = member_mut.context_window {
+                                member_mut.context_effective = Some((win * u64::from(pct)) / 100);
+                            }
+                        }
+                    }
+                    intents.push(ClientIntent::SetContextConfig {
+                        session_uid: uid.to_owned(),
+                        branch_id: "main".to_owned(),
+                        limits: crate::state::PathContextLimits {
+                            ratio: Some(pct),
+                            ..Default::default()
+                        },
+                        op_id,
+                    });
+                }
+            }
+            return true;
+        }
+        if action == "team:handoff_now" {
+            if !self.is_offline() && !self.address_loading {
+                let can_compact = self.team.as_ref().is_some_and(|team| {
+                    !team.snapshot.archived
+                        && team.snapshot.members.iter().any(|m| {
+                            m.session == payload
+                                && m.status != "exited"
+                                && !crate::bridge::team::member_has_open_run(team, m)
+                        })
+                });
+                if can_compact {
+                    let op_id = self.state.next_op_id();
+                    self.team_context_member = None;
+                    self.team_context_anchor = None;
+                    intents.push(ClientIntent::Compact {
+                        session_uid: payload.to_owned(),
+                        branch_id: "main".to_owned(),
+                        op_id,
+                    });
+                }
             }
             return true;
         }
@@ -225,6 +327,19 @@ impl VfWebApp {
                 && let (Ok(node), Ok(segment)) = (node.parse(), segment.parse())
             {
                 self.peek_activity.fold.toggle_work((node, segment), self.now_ms);
+            }
+            return true;
+        }
+        if action == "team:peek_expand_preview" {
+            self.peek_activity.fold.expanded_previews.insert(payload.to_owned());
+            return true;
+        }
+        if action == "team:peek_turn_details" {
+            if let Some(uid) = self.active_member_peek().map(str::to_owned) {
+                let (turn, step) = payload.split_once(':').unwrap_or((payload, ""));
+                if let Ok(turn) = turn.parse() {
+                    self.open_member_turn_detail(&uid, turn, step.parse().ok(), intents);
+                }
             }
             return true;
         }
@@ -452,22 +567,10 @@ impl VfWebApp {
             return true;
         }
         if action == "team:group" {
-            if let Some(team) = self.team.as_mut() {
-                if payload == "retired" {
-                    team.retired_open = !team.retired_open;
-                } else if payload == "activity" {
-                    team.activity_open = !team.activity_open;
-                    team.activity_read = team.snapshot.activity.len();
-                    intents.push(ClientIntent::SaveTeamActivity { team_id: team.snapshot.team, open: team.activity_open });
-                }
-            }
-            return true;
-        }
-        if action == "team:activity" {
-            if let (Some(team), Ok(id)) = (self.team.as_mut(), payload.parse())
-                && !team.activity_expanded.remove(&id)
+            if let Some(team) = self.team.as_mut()
+                && payload == "retired"
             {
-                team.activity_expanded.insert(id);
+                team.retired_open = !team.retired_open;
             }
             return true;
         }
@@ -1895,13 +1998,25 @@ impl VfWebApp {
             "topbar:details" => {
                 // The inspector opens on the default tab for this stage.
                 let opening = !self.right_stage.is_drawer();
-                self.right_stage = if opening {
+                if opening {
                     self.panels.drawer_left_open = false;
-                    if self.team.is_some() { crate::inspector::RightStageMode::Team }
-                    else { crate::inspector::RightStageMode::Details }
+                    if let Some(team) = &self.team {
+                        if team.snapshot.team > 0 {
+                            self.closed_team_panels.remove(&team.snapshot.team);
+                        }
+                        self.pending_team_auto_open = None;
+                        if self.team_selected_member.is_none() {
+                            self.team_selected_member = Some(team.snapshot.lead.clone());
+                        }
+                        self.peek_activity.fold.default_work_open = true;
+                        self.peek_activity.fold.follow_last_step = true;
+                        self.right_stage = crate::inspector::RightStageMode::Team;
+                    } else {
+                        self.right_stage = crate::inspector::RightStageMode::Details;
+                    }
                 } else {
-                    crate::inspector::RightStageMode::Closed
-                };
+                    self.close_right_stage_by_user();
+                }
             }
             "launchpad:warm_model" => {
                 if let Some(intent) = self.state.select_model(payload.to_owned(), None) {

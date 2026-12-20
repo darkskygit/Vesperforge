@@ -232,6 +232,8 @@ impl VfWebApp {
             }
             if !mod_primary && !ctrl && !alt && !self.composer.focused && matches!(lower.as_str(), "z" | "escape" | "esc")
                 && !(key == "Escape" && (self.current_panes().has_overlay_drawer()
+                    || self.turn_detail_target().is_some()
+                    || self.team_context_member.is_some()
                     || matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. })
                     || (self.plugin_page_accepts_keys()
                         && (self.page_interaction.edit.is_some() || self.page_interaction.menu.is_some()))))

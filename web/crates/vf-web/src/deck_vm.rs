@@ -365,7 +365,76 @@ pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool
         running,
         hand_off: app.can_hand_off(),
         speed: speed_section(app),
+        ..Default::default()
     }
+}
+
+pub(crate) fn build_member_context_popover(
+    app: &VfWebApp,
+    session_uid: &str,
+) -> Option<crate::deck_popovers::ContextPopover> {
+    use crate::deck_popovers::{CacheLine, SpeedSection};
+    let team = app.team.as_ref()?;
+    let member = team
+        .snapshot
+        .members
+        .iter()
+        .find(|m| m.session == session_uid)?;
+    let window = member.context_window.filter(|&w| w > 0);
+    let used = member.context_used;
+    let fraction = window.map_or(0.0, |w| (used.unwrap_or(0) as f32 / w as f32).clamp(0.0, 1.0));
+    let running = crate::bridge::team::member_has_open_run(team, member);
+    let preset = member.context_ratio.unwrap_or(60);
+    let pending = member.context_pending_ratio.filter(|_| running);
+    let handoff_fraction = member
+        .context_effective
+        .zip(window)
+        .map(|(eff, win)| (eff as f32 / win as f32).clamp(0.1, 0.95))
+        .unwrap_or_else(|| (f32::from(preset) / 100.0).clamp(0.1, 0.95));
+    let cache = match (member.cache_read_tokens, member.prompt_tokens) {
+        (Some(reused), Some(prompt)) if prompt > 0 => {
+            if reused > 0 {
+                let percent = ((reused as f64 / prompt as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                Some(CacheLine::Hit { percent, tokens: reused })
+            } else {
+                Some(CacheLine::Zero)
+            }
+        }
+        _ => None,
+    };
+    let cached_fraction = match (window, cache) {
+        (Some(w), Some(CacheLine::Hit { tokens, .. })) => Some(tokens as f32 / w as f32),
+        _ => None,
+    };
+    let read_only = member.status == "exited" || team.snapshot.archived;
+    let hand_off = !read_only
+        && !running
+        && !app.address_loading
+        && matches!(app.state.connection, crate::state::ConnectionStatus::Connected);
+    Some(crate::deck_popovers::ContextPopover {
+        fraction,
+        cached_fraction,
+        handoff_fraction,
+        preset,
+        pending,
+        used,
+        window,
+        hard: None,
+        cache,
+        running,
+        hand_off,
+        speed: SpeedSection {
+            session: member.speed,
+            last_turn: member.last_turn_speed,
+        },
+        member_name: Some(team.member_name(session_uid).to_owned()),
+        member_is_lead: member.lead || member.session == team.snapshot.lead,
+        member_session: Some(session_uid.to_owned()),
+        read_only,
+        prefer_below: true,
+    })
 }
 
 /// A single session reads the kernel's session sums. A team adds the sums of every member,

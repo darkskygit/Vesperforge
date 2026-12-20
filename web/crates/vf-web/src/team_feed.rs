@@ -1,23 +1,21 @@
-use std::collections::BTreeSet;
-
 use crate::ui::button::{button, ButtonHit, ButtonKind, ButtonSize};
-use serde_json::Value;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
 
 use crate::app::team::{TeamMainEntry, TeamState};
+use crate::bridge::team::MemberShape;
 use crate::layout_row::{CARD_GAP_Y, TURN_GAP_Y};
 use crate::state::ClientState;
-use crate::stream::{StreamAttachment, StreamCard, StreamFold, StreamLayout, StreamTurn, ToolStatus, TurnBlock};
+use crate::stream::{StreamAttachment, StreamFold, StreamLayout};
 use crate::tokens::{
     PROSE_MAX_W, Palette2026, RectExt, TypeRole, truncate_end,
 };
 use crate::ui::{format_clock, hit, hit_with_tooltip};
 use crate::ui::option_row::{OPTION_GAP, OptionLayout, OptionText};
 use vf_harness_proto::events::{RunPhase, RunProgressStage};
-use vf_harness_proto::team::{TeamActivityKind, TeamDiffStats, TeamPostView};
+use vf_harness_proto::team::{TeamDiffStats, TeamPostView};
 
 const CARD_PAD_X: f32 = 12.0;
 const CARD_PAD_Y: f32 = 12.0;
@@ -40,271 +38,91 @@ pub(crate) fn label(
     scene.label(rect, text, color, size, mono, weight, TextAlign::Left);
 }
 
-enum FeedRow<'a> {
-    Entry(&'a TeamMainEntry),
-    Lead { turn: Box<StreamTurn>, post: Option<i64> },
+fn right_meta_mono(
+    scene: &mut SceneBuilder,
+    right_x: f32,
+    y: f32,
+    h: f32,
+    text: &str,
+    color: vf_gpui::theme::Color,
+) -> f32 {
+    let size = TypeRole::Meta.metrics().size;
+    let w = (text.len() as f32 * size * 0.65).ceil();
+    scene.label(
+        Rect::new(right_x - 96.0, y, 96.0, h),
+        text,
+        color,
+        size,
+        true,
+        FontWeight::Regular,
+        TextAlign::Right,
+    );
+    w
 }
 
-fn entry_time(entry: &TeamMainEntry) -> i64 {
-    match entry {
-        TeamMainEntry::Post(post) => post.created_ms,
-        TeamMainEntry::Run { at_ms, .. } => *at_ms,
-    }
+struct TeamLiveStage {
+    text: String,
+    waiting: bool,
+    elapsed_ms: Option<u64>,
 }
 
-fn block_node(block: &TurnBlock) -> Option<i64> {
-    match block {
-        TurnBlock::Thought { node_id, .. } | TurnBlock::Summary { node_id, .. } => Some(*node_id),
-        TurnBlock::Tool(step) => Some(step.node_id),
-        TurnBlock::Card(StreamCard::Command { call_node_id, .. }) => Some(*call_node_id),
-        _ => None,
-    }.filter(|&id| id > 0)
-}
-
-fn continuation_id(node: i64, begin: usize) -> i64 {
-    i64::MIN.saturating_add(node.saturating_mul(1_024)).saturating_add(begin as i64)
-}
-
-fn keep_lead_step(
-    block: &mut TurnBlock,
+fn team_live_stage(
     team: &TeamState,
     lead: &ClientState,
-    public_posts: &BTreeSet<i64>,
-) -> bool {
-    let TurnBlock::Tool(step) = block else { return true };
-    if step.tool != "send" {
-        return true;
-    }
-    if let Ok(receipt) = serde_json::from_str::<Value>(&step.output)
-        && let Some(message) = receipt.get("message").and_then(Value::as_i64)
-    {
-        if step.status == ToolStatus::Done {
-            if public_posts.contains(&message) {
-                return false;
-            }
-            step.output.clear();
-        } else if let Some(deliveries) = receipt.get("deliveries").and_then(Value::as_array) {
-            step.output = deliveries.iter().filter_map(|delivery| delivery.get("reason")?.as_str())
-                .collect::<Vec<_>>().join("\n");
-        }
-    }
-    let args = lead.execs.get(&step.node_id).and_then(|exec| exec.record.final_args.as_ref())
-        .filter(|args| !args.is_null())
-        .or_else(|| lead.nodes.get(&step.node_id)?.meta.as_ref()?.get("args"));
-    let first_line = |key| args.and_then(|args| args.get(key)).and_then(Value::as_str)
-        .and_then(|text| text.lines().next()).unwrap_or_default();
-    let recipient = team.recipient_label(first_line("to"));
-    let body = first_line("body");
-    step.summary = match (recipient.as_str(), body) {
-        ("", body) => body.to_owned(),
-        (recipient, "") => recipient.to_owned(),
-        (recipient, body) => format!("@{recipient} {body}"),
-    };
-    true
-}
-
-fn lead_live_stage(
-    team: &TeamState,
-    lead: &ClientState,
-    tail: Option<&StreamTurn>,
     wall_ms: u64,
-) -> Option<(&'static str, Option<u64>)> {
-    let member = team.snapshot.members.iter()
-        .find(|member| member.lead || member.session == team.snapshot.lead);
+) -> Option<TeamLiveStage> {
+    let card = crate::bridge::team::build_agent(team, &team.snapshot.lead, None);
     let branch = lead.active_branch_id().unwrap_or("main");
-    let run = lead.matches_session(&team.snapshot.lead)
+    let run = lead
+        .matches_session(&team.snapshot.lead)
         .then(|| lead.active_runs.get(branch))
         .flatten()
         .filter(|run| run.phase == RunPhase::Running && !lead.run_is_summary(branch));
-    if (run.is_none() && !member.is_some_and(|member| team.member_is_running(member)))
-        || lead.plan_is_pending()
-        || lead.waiting_job().is_some()
-        || tail.is_some_and(|turn| turn.show_caret || turn.blocks.iter().any(|block| match block {
-            TurnBlock::Thought { live, .. } | TurnBlock::Card(StreamCard::Command { running: live, .. }) => *live,
-            TurnBlock::Tool(step) => step.status == ToolStatus::Running,
-            TurnBlock::Card(StreamCard::Approval { .. } | StreamCard::AskCard(_)) => true,
-            _ => false,
-        }))
-    {
+    let lead_running = run.is_some()
+        || card.as_ref().is_some_and(|c| c.shape == MemberShape::Running);
+    let lead_waiting = card.as_ref().is_some_and(|c| c.shape == MemberShape::Waiting);
+    let wave_start = team.wave_start_ms();
+    if !lead_running && !lead_waiting {
         return None;
     }
-    let activity = member.and_then(|member| member.activity.as_ref());
-    let stage = match run.and_then(|run| run.progress.as_ref()).map(|progress| &progress.stage) {
-        Some(RunProgressStage::Prefilling) => "Prefilling",
-        Some(RunProgressStage::Decoding) => "Decoding",
-        _ if run.is_some_and(|run| !run.streaming_text.is_empty() || !run.streaming_reasoning.is_empty())
-            || activity.is_some_and(|activity| activity.kind == TeamActivityKind::Writing) => "Decoding",
-        _ => "Thinking",
+    let waiting = !lead_running && lead_waiting;
+    let text = if waiting {
+        card.as_ref()
+            .map(|c| c.action_text.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Waiting".to_owned())
+    } else {
+        let action = card
+            .as_ref()
+            .map(|c| c.action_text.as_str())
+            .unwrap_or("");
+        if !action.is_empty() && action != "Thinking" {
+            action.to_owned()
+        } else {
+            match run.and_then(|r| r.progress.as_ref()).map(|p| &p.stage) {
+                Some(RunProgressStage::Prefilling) => "Prefilling".to_owned(),
+                Some(RunProgressStage::Decoding) => "Decoding".to_owned(),
+                _ if run.is_some_and(|r| {
+                    !r.streaming_text.is_empty() || !r.streaming_reasoning.is_empty()
+                }) => "Decoding".to_owned(),
+                _ => "Thinking".to_owned(),
+            }
+        }
     };
-    let elapsed = activity.map(|activity| activity.started_ms).filter(|&start| start > 0)
-        .or_else(|| run.map(|run| run.started_ms).filter(|&start| start > 0))
-        .or_else(|| tail.map(|turn| turn.start_ms).filter(|&start| start > 0))
+    let start_ms = card
+        .as_ref()
+        .and_then(|c| c.activity_started_ms)
+        .filter(|&start| start > 0)
+        .or_else(|| run.map(|r| r.started_ms).filter(|&start| start > 0))
+        .or_else(|| wave_start.filter(|&start| start > 0));
+    let elapsed_ms = start_ms
         .map(|start| (wall_ms as i64).saturating_sub(start).max(0) as u64)
         .filter(|&ms| ms >= 10_000);
-    Some((stage, elapsed))
-}
-
-fn is_lead_prompt(team: &TeamState, post: &TeamPostView) -> bool {
-    post.from.is_none()
-        && post.reply_to.is_none()
-        && !post.to.contains(',')
-        && (post.to == "lead" || post.to == team.snapshot.lead || team.snapshot.members.len() == 1)
-}
-
-fn weave<'a>(team: &'a TeamState, lead: &ClientState, wall_ms: u64) -> Vec<FeedRow<'a>> {
-    let mut rows = Vec::new();
-    let mut entries = team.snapshot.main.iter().enumerate().peekable();
-    let post_positions: std::collections::BTreeMap<_, _> = team.snapshot.main.iter()
-        .enumerate()
-        .filter_map(|(i, entry)| match entry {
-            TeamMainEntry::Post(post) if post.from.is_none() => Some((post.message, i)),
-            _ => None,
-        }).collect();
-    let public_posts = team.snapshot.main.iter().filter_map(|entry| match entry {
-        TeamMainEntry::Post(post) if post.to == "user" && post.from.as_deref() == Some(team.snapshot.lead.as_str()) =>
-            Some(post.message),
-        _ => None,
-    }).collect();
-    let mut turns = if lead.matches_session(&team.snapshot.lead) {
-        crate::bridge::build_stream_turns(lead, wall_ms)
-    } else {
-        Vec::new()
-    };
-    for turn in &mut turns {
-        let mut ends = std::mem::take(&mut turn.ends_ms).into_iter();
-        let completed = ends.as_slice().iter().copied().max();
-        turn.blocks.retain_mut(|block| {
-            let end = ends.next();
-            let keep = keep_lead_step(block, team, lead, &public_posts);
-            if keep {
-                turn.ends_ms.extend(end);
-            }
-            keep
-        });
-        if turn.receipt.is_some()
-            && let Some(completed) = completed
-            && turn.ends_ms.iter().all(|end| *end < completed)
-        {
-            turn.ends_ms.push(completed);
-        }
-    }
-    let live_stage = lead_live_stage(team, lead, turns.last(), wall_ms);
-    let wave_active = team.wave_start_ms().is_some() || live_stage.is_some();
-    let turn_count = turns.len();
-    for (index, mut turn) in turns.into_iter().enumerate() {
-        if wave_active || index + 1 != turn_count {
-            turn.allow_exposed = false;
-        }
-        let message = lead.nodes.get(&turn.node_id).and_then(|node| node.meta.as_ref())
-            .and_then(|meta| meta.get("message"))
-            .and_then(serde_json::Value::as_i64);
-        let position = message.and_then(|id| post_positions.get(&id).copied());
-        let mut post = None;
-        turn.hide_prompt = true;
-        while let Some(&(i, entry)) = entries.peek() {
-            if position.map_or(entry_time(entry) > turn.start_ms, |matched| i > matched) {
-                break;
-            }
-            entries.next();
-            if Some(i) == position
-                && let TeamMainEntry::Post(published) = entry
-                && is_lead_prompt(team, published)
-            {
-                // The team post owns the prompt text. Its branch node supplies geometry and steps.
-                post = Some(published.message);
-                turn.prompt.clone_from(&published.body);
-                turn.hide_prompt = false;
-            } else {
-                rows.push(FeedRow::Entry(entry));
-            }
-        }
-
-        // Place a tool at its call and a receipt at completion. A post can arrive
-        // while the tool is still working.
-        let mut begin = 0;
-        let mut step_time = turn.start_ms;
-        let blocks = turn.blocks.len();
-        for end in 0..(blocks + usize::from(turn.receipt.is_some())) {
-            let completed_at = turn.ends_ms.get(end).copied()
-                .or_else(|| turn.ends_ms.iter().copied().max()).unwrap_or(0);
-            let stamp = turn.blocks.get(end).and_then(block_node).and_then(|id| lead.nodes.get(&id))
-                .map_or(completed_at, |node| node.created_ms);
-            step_time = step_time.max(if stamp == 0 { wall_ms as i64 } else { stamp });
-            if !entries.peek().is_some_and(|(_, entry)| entry_time(entry) < step_time) {
-                continue;
-            }
-            if begin < end || (!turn.hide_prompt && begin == 0) {
-                let mut prefix = turn.clone();
-                prefix.blocks = turn.blocks[begin..end].to_vec();
-                prefix.ends_ms = Vec::new();
-                prefix.receipt = None;
-                prefix.is_live = false;
-                prefix.allow_exposed = false;
-                if begin != 0 { prefix.node_id = continuation_id(turn.node_id, begin); }
-                if prefix.hide_prompt { prefix.prompt.clear(); }
-                rows.push(FeedRow::Lead { turn: Box::new(prefix), post: post.take() });
-            }
-            turn.hide_prompt = true;
-            begin = end;
-            while entries.peek().is_some_and(|(_, entry)| entry_time(entry) < step_time) {
-                rows.push(FeedRow::Entry(entries.next().unwrap().1));
-            }
-        }
-        if begin < blocks || !turn.hide_prompt || turn.receipt.is_some()
-            || (index + 1 == turn_count && live_stage.is_some())
-        {
-            if turn.hide_prompt { turn.prompt.clear(); }
-            if begin != 0 {
-                turn.blocks.drain(..begin);
-                turn.node_id = continuation_id(turn.node_id, begin);
-            }
-            rows.push(FeedRow::Lead { turn: Box::new(turn), post });
-        }
-    }
-    rows.extend(entries.map(|(_, entry)| FeedRow::Entry(entry)));
-    if let Some((label, elapsed_ms)) = live_stage {
-        let block = TurnBlock::LiveStage { label, elapsed_ms };
-        if let Some(FeedRow::Lead { turn, .. }) = rows.last_mut() {
-            turn.is_live = true;
-            turn.allow_exposed = false;
-            turn.receipt = None;
-            turn.blocks.push(block);
-        } else {
-            // The team post may arrive before the same prompt on the Lead branch.
-            let published = match rows.last() {
-                Some(FeedRow::Entry(TeamMainEntry::Post(post))) if is_lead_prompt(team, post) => Some(post),
-                _ => None,
-            };
-            if published.is_some() {
-                rows.pop();
-            }
-            rows.push(FeedRow::Lead {
-                turn: Box::new(StreamTurn {
-                    node_id: published.map_or(i64::MIN + 1, |post| -post.message),
-                    is_fork: false,
-                    is_live: true,
-                    is_error: false,
-                    is_approval: false,
-                    hide_prompt: published.is_none(),
-                    prompt: published.map_or_else(String::new, |post| post.body.clone()),
-                    wake: None,
-                    session_message: None,
-                    attachments: published.map_or_else(Vec::new, |post| post_attachments(post)),
-                    sibling_idx: 1,
-                    sibling_total: 1,
-                    blocks: vec![block],
-                    start_ms: published.map_or(0, |post| post.created_ms),
-                    ends_ms: Vec::new(),
-                    show_caret: false,
-                    caret_alpha: 0.0,
-                    receipt: None,
-                    allow_exposed: false,
-                }),
-                post: published.map(|post| post.message),
-            });
-        }
-    }
-    rows
+    Some(TeamLiveStage {
+        text,
+        waiting,
+        elapsed_ms,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,13 +135,11 @@ pub(crate) fn render(
     fold: &mut StreamFold,
     stage: Rect,
     scroll_y: f32,
-    strip_scroll: f32,
     now_ms: u64,
     wall_ms: i64,
     clock_offset_ms: i64,
     narrow: bool,
     bottom_pad: f32,
-    selected_member: Option<&str>,
     selection: bool,
     tops: &mut Vec<(i64, f32)>,
     pending_brief: Option<(&str, &[vf_harness_proto::tree::BlobRef])>,
@@ -351,62 +167,21 @@ pub(crate) fn render(
         None
     };
     let mut start = stage.y + 16.0 - scroll_y;
-    let cards = crate::bridge::build_bento_agents(team, selected_member);
-    let mut y = crate::team_strip::render_bento_strip(
-        scene,
-        pal,
-        measure,
-        &cards,
-        x,
-        start,
-        width,
-        if reduced_motion { 0 } else { now_ms },
-        narrow,
-        strip_scroll,
-        wall_ms,
-    );
-    let sticky = !cards.is_empty() && y - 18.0 <= stage.y;
-    if team.sticky_shown != sticky {
-        team.sticky_shown = sticky;
-        team.sticky_started_ms = Some(now_ms);
-    }
+    team.sticky_shown = false;
+    team.sticky_started_ms = None;
+    let mut y = start;
     let mut scroll_delta = 0.0_f32;
     let mut question_in_view = None;
     let latest_question = team.latest_question();
+    let mut has_content = false;
     if let Some((brief, files)) = pending_brief {
         let pending_files: Vec<StreamAttachment> = files.iter().map(crate::bridge::stream_attachment).collect();
         scene.set_selectable_owner(i64::MIN, 0);
         y = human_post(scene, pal, measure, x, y, width, brief, &[], "", narrow, &pending_files, "post:0");
+        has_content = true;
     }
-    let rows = weave(team, lead, wall_ms.max(0) as u64);
-    let latest_lead = rows.iter().rposition(|row| matches!(row, FeedRow::Lead { .. }));
-    let mut after_lead = false;
     let mut previous: Option<&TeamPostView> = None;
-    for (index, row) in rows.into_iter().enumerate() {
-        let entry = match row {
-            FeedRow::Entry(entry) => entry,
-            FeedRow::Lead { turn, post } => {
-                if index > 0 && !after_lead { y += CARD_GAP_Y; }
-                if let Some(id) = post {
-                    tops.push((id, y));
-                }
-                let first_hit = scene.hit_count();
-                let historical = Some(index) != latest_lead;
-                let receipt_in = if historical { fold.receipt_in.take() } else { None };
-                let layout = crate::stream::render_work_stream(scene, pal, measure, stage,
-                    stage.y + 16.0 - y, std::slice::from_ref(turn.as_ref()), None, None,
-                    fold, &mut Vec::new(), now_ms, narrow, 0.0, false, true,
-                    crate::ui::Keycaps::new(false), false, None);
-                if historical { fold.receipt_in = receipt_in; }
-                scene.retain_hits_from(first_hit, |hit| matches!(hit.action.as_str(),
-                    "turn:toggle_step" | "turn:toggle_work" | "viewer:open"
-                    | "prose:link" | "prose:copy_code" | "topbar:changes" | "thought:scroll"));
-                y += layout.total_h;
-                after_lead = true;
-                previous = None;
-                continue;
-            }
-        };
+    for entry in &team.snapshot.main {
         match entry {
             TeamMainEntry::Post(post) => {
                 let grouped = previous.is_some_and(|last| {
@@ -415,7 +190,7 @@ pub(crate) fn render(
                         && post.created_ms.saturating_sub(last.created_ms) <= 120_000
                         && !team.can_answer(last)
                 });
-                if index > 0 && !after_lead {
+                if has_content {
                     y += if post.from.is_none() {
                         TURN_GAP_Y
                     } else if grouped {
@@ -465,6 +240,7 @@ pub(crate) fn render(
                     clock_offset_ms,
                 );
                 previous = Some(post);
+                has_content = true;
             }
             TeamMainEntry::Run {
                 member,
@@ -472,17 +248,18 @@ pub(crate) fn render(
                 at_ms,
                 applied,
                 diff_stats,
+                error,
                 ..
             } => {
-                if index > 0 && !after_lead {
-                    y += CARD_GAP_Y;
-                }
                 if let Some((word, icon, color)) = match status.as_str() {
                     "aborted" => Some(("stopped", IconId::Stop, pal.fg3)),
                     "failed" => Some(("failed", IconId::X, pal.red)),
                     "retired" => Some(("retired", IconId::Check, pal.fg3)),
                     _ => None,
                 } {
+                    if has_content {
+                        y += CARD_GAP_Y;
+                    }
                     const RUN_ROW_H: f32 = 28.0;
                     const RUN_ICON_W: f32 = 16.0;
                     const RUN_ICON_GAP: f32 = 6.0;
@@ -514,7 +291,36 @@ pub(crate) fn render(
                         false,
                         false,
                     );
-                    if *applied == Some(true)
+                    if status == "failed"
+                        && let Some(err) = error.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let first_line = err.lines().next().unwrap_or(err).trim();
+                        let err_x = state_x
+                            + measure.measure_width(word, ui_tm.size, false, FontWeight::Regular)
+                            + 8.0;
+                        let err_w = (x + width - 44.0 - err_x).max(0.0);
+                        if err_w > 16.0 {
+                            let meta_tm = TypeRole::Meta.metrics();
+                            let shown = truncate_end(
+                                measure,
+                                first_line,
+                                meta_tm.size,
+                                false,
+                                FontWeight::Regular,
+                                err_w,
+                            );
+                            let err_y = y + (RUN_ROW_H - meta_tm.line_height) * 0.5;
+                            label(
+                                scene,
+                                Rect::new(err_x, err_y, err_w, meta_tm.line_height),
+                                &shown,
+                                pal.fg2,
+                                meta_tm.size,
+                                false,
+                                false,
+                            );
+                        }
+                    } else if *applied == Some(true)
                         && let Some(TeamDiffStats { added, removed, .. }) = diff_stats
                     {
                         let stats_x = state_x + measure.measure_width(word, ui_tm.size, false, FontWeight::Regular) + 8.0;
@@ -539,22 +345,14 @@ pub(crate) fn render(
                             false,
                         );
                     }
-                    label(
-                        scene,
-                        Rect::new(x + width - 36.0, text_y, 36.0, ui_tm.line_height),
-                        &time,
-                        pal.fg3,
-                        TypeRole::Meta.metrics().size,
-                        true,
-                        false,
-                    );
+                    right_meta_mono(scene, x + width, text_y, ui_tm.line_height, &time, pal.fg3);
                     hit(scene, Rect::new(x, y, width, RUN_ROW_H), "team:peek", member);
                     y += RUN_ROW_H;
+                    has_content = true;
                 }
                 previous = None;
             }
         }
-        after_lead = false;
     }
     team.previous_scroll_y += scroll_delta;
     for (_, post) in &team.pending_posts {
@@ -565,7 +363,7 @@ pub(crate) fn render(
             team,
             post,
             x,
-            y + TURN_GAP_Y,
+            y + if has_content { TURN_GAP_Y } else { 0.0 },
             width,
             narrow,
             fold.coarse_pointer,
@@ -575,55 +373,59 @@ pub(crate) fn render(
             reduced_motion,
             clock_offset_ms,
         );
+        has_content = true;
+    }
+    if let Some(live) = team_live_stage(team, lead, wall_ms.max(0) as u64) {
+        if has_content {
+            y += CARD_GAP_Y;
+        }
+        let row_h = crate::tokens::pointer_size(28.0, fold.coarse_pointer);
+        let row = Rect::new(x, y, width, row_h);
+        let icon_y = row.y + (row_h - 12.0) * 0.5;
+        if live.waiting {
+            scene.icon(IconId::Clock, Rect::new(x + 2.0, icon_y, 12.0, 12.0), pal.fg2, ICON_STROKE);
+        } else {
+            let phase = if reduced_motion { 0.0 } else { (now_ms % 900) as f32 * 0.4 };
+            scene.spinner(x + 8.0, row.y + row_h * 0.5, 5.0, pal.activity, phase);
+        }
+        let mut right = x + width;
+        let meta_tm = TypeRole::Meta.metrics();
+        if let Some(ms) = live.elapsed_ms {
+            let elapsed = crate::stream::format_duration_ms(ms);
+            let ew = right_meta_mono(
+                scene,
+                right,
+                row.y + (row_h - meta_tm.line_height) * 0.5,
+                meta_tm.line_height,
+                &elapsed,
+                pal.fg3,
+            );
+            right -= ew + 8.0;
+        }
+        let ui_tm = TypeRole::Ui.metrics();
+        let text_x = x + 22.0;
+        let text_w = (right - text_x).max(0.0);
+        let shown = truncate_end(measure, &live.text, ui_tm.size, false, FontWeight::Regular, text_w);
+        label(
+            scene,
+            Rect::new(text_x, row.y + (row_h - ui_tm.line_height) * 0.5, text_w, ui_tm.line_height),
+            &shown,
+            pal.fg2,
+            ui_tm.size,
+            false,
+            false,
+        );
+        hit(scene, row, "team:peek", &team.snapshot.lead);
+        y += row_h;
     }
     team.question_out_of_view = question_in_view.and_then(|(id, body, top)| {
         (top < stage.y || top > stage.bottom() - bottom_pad).then_some((id, body))
     });
-    let elapsed = team
-        .sticky_started_ms
-        .map_or(u64::MAX, |start| now_ms.saturating_sub(start));
-    let opacity = if reduced_motion {
-        if sticky { 1.0 } else { 0.0 }
-    } else if sticky {
-        (elapsed as f32 / 160.0).min(1.0)
-    } else {
-        1.0 - (elapsed as f32 / 100.0).min(1.0)
-    };
-    let sticky_bottom = if opacity > 0.0 {
-        let mut tinted = *pal;
-        tinted.bg1 = pal.bg1.faded(opacity);
-        tinted.fg1 = pal.fg1.faded(opacity);
-        tinted.fg2 = pal.fg2.faded(opacity);
-        tinted.line = pal.line.faded(opacity);
-        let paint = |scene: &mut SceneBuilder| {
-            crate::team_strip::render_sticky(
-                scene,
-                &tinted,
-                measure,
-                stage,
-                &cards,
-                narrow,
-                fold.coarse_pointer,
-                strip_scroll,
-                if reduced_motion { 0 } else { now_ms },
-            )
-        };
-        if sticky {
-            paint(scene)
-        } else {
-            scene.with_hits_inert(|scene| {
-                paint(scene);
-            });
-            stage.y
-        }
-    } else {
-        stage.y
-    };
     scene.pop_clip();
     StreamLayout {
         total_h: y - start + 16.0 + bottom_pad,
         sticky: None,
-        sticky_bottom,
+        sticky_bottom: stage.y,
         scroll_delta,
     }
 }
@@ -1193,7 +995,7 @@ fn question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use vf_gpui::scene::DrawCommand;
     use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
 
@@ -1218,11 +1020,58 @@ mod tests {
         lead
     }
 
+    struct Fixed;
+
+    impl TextMeasurer for Fixed {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+    }
+
     #[test]
-    fn lead_stage_follows_branch_progress_and_stops_with_the_run() {
-        let team = team_with_prompt(Value::Null);
+    fn team_main_feed_is_pure_without_bento_or_lead_steps() {
+        let mut team = team_with_prompt(Value::Null);
+        let mut lead = ClientState::new(false);
+        lead.load_path_snapshot(serde_json::from_value(json!({
+            "addr": {"session": "s-lead", "branch": "main"}, "head": 4, "rev": 4,
+            "nodes": [
+                {"id": 1, "session_uid": "s-lead", "kind": "user", "body": PROMPT,
+                    "created_ms": 100, "meta": {"message": 42}},
+                {"id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "reasoning",
+                    "body": "Internal lead reasoning", "created_ms": 200},
+                {"id": 3, "session_uid": "s-lead", "parent_id": 2, "kind": "tool_call",
+                    "created_ms": 400, "meta": {"tool": "read", "args": {"path": "build.log"}}},
+                {"id": 4, "session_uid": "s-lead", "parent_id": 3, "kind": "assistant",
+                    "body": "Unpublished lead text", "created_ms": 500}
+            ]
+        })).unwrap());
+        let stage = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let mut scene = SceneBuilder::new(stage.w, stage.h, 2.0);
+        let mut tops = Vec::new();
+        let layout = render(
+            &mut scene, &Palette2026::light(), &Fixed, &mut team, &lead, &mut StreamFold::default(),
+            stage, 0.0, 900, 13_001, 0, false, 0.0, false, &mut tops,
+            None, false, false,
+        );
+        let frame = scene.finish();
+        assert_eq!(tops, vec![(42, stage.y + 16.0)], "first message starts at standard 16px top margin with no Bento");
+        assert_eq!(layout.sticky_bottom, stage.y, "no sticky strip");
+        let texts: Vec<&str> = frame.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t.contains(PROMPT)));
+        assert!(!texts.iter().any(|t| t.contains("Internal lead reasoning") || t.contains("Unpublished lead text")));
+        assert!(!frame.hit_regions.iter().any(|h| matches!(h.action.as_str(),
+            "turn:toggle_work" | "turn:toggle_step" | "team:bento_scroll" | "team:sticky_surface")));
+        assert!(!frame.hit_regions.iter().any(|h| h.action == "team:peek"), "idle team draws no live stage");
+    }
+
+    #[test]
+    fn team_live_stage_shows_lead_action_and_clears_when_idle() {
+        let mut team = team_with_prompt(Value::Null);
         let mut lead = lead_with_prompt();
-        for (i, (progress, wall_ms, label, elapsed_ms)) in [
+        for (i, (progress, wall_ms, expected_text, expected_elapsed)) in [
             (None, 11_000, "Thinking", None),
             (Some(RunProgressStage::Prefilling), 11_001, "Prefilling", Some(10_000)),
             (Some(RunProgressStage::Decoding), 13_001, "Decoding", Some(12_000)),
@@ -1233,186 +1082,64 @@ mod tests {
                     stage, completed: None, total: None, percent: None, detail: None,
                 } });
             }
-            let rows = weave(&team, &lead, wall_ms);
-            let [FeedRow::Lead { turn, post: Some(42) }] = rows.as_slice() else {
-                panic!("expected one Lead prompt");
-            };
-            assert_eq!(turn.blocks, [TurnBlock::LiveStage { label, elapsed_ms }]);
-            assert!(turn.is_live && !turn.hide_prompt && turn.receipt.is_none());
+            let live = team_live_stage(&team, &lead, wall_ms).expect("live stage while running");
+            assert_eq!(live.text, expected_text);
+            assert!(!live.waiting);
+            assert_eq!(live.elapsed_ms, expected_elapsed);
         }
         lead.apply_server_event(ServerEventEnvelope { seq: 4, event: ServerEvent::RunState {
             session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
             phase: RunPhase::Done, turn_key: None, resume_turn_key: None,
         } });
-        let rows = weave(&team, &lead, 14_001);
-        assert!(matches!(rows.as_slice(), [FeedRow::Lead { turn, post: Some(42) }] if turn.blocks.is_empty() && !turn.is_live));
-    }
+        assert!(team_live_stage(&team, &lead, 14_001).is_none());
 
-    #[test]
-    fn roster_activity_covers_posts_that_arrive_before_the_lead_branch() {
-        let mut team = team_with_prompt(json!({"id": 1, "epoch": 1, "status": "running"}));
-        let lead = ClientState::new(false);
-        team.snapshot.members[0].activity = Some(serde_json::from_value(json!({
-            "kind": "writing", "summary": "Writing", "started_ms": 2_000,
+        team.snapshot.members.push(serde_json::from_value(json!({
+            "session": "s-worker", "name": "resources-analyst-3", "status": "active"
         })).unwrap());
-        let rows = weave(&team, &lead, 14_000);
-        let [FeedRow::Lead { turn, post: Some(42) }] = rows.as_slice() else {
-            panic!("expected the unmatched post to use the Lead renderer");
-        };
-        assert_eq!(turn.node_id, -42);
-        assert_eq!(turn.prompt, PROMPT);
-        assert!(!turn.hide_prompt);
-        assert_eq!(turn.blocks, [TurnBlock::LiveStage { label: "Decoding", elapsed_ms: Some(12_000) }]);
-
-        team.snapshot.main.push(serde_json::from_value(json!({
-            "type": "post", "message": 43, "from": "s-lead", "to": "user",
-            "body": "The build is queued.", "created_ms": 3_000,
+        team.snapshot.wait_for.push(serde_json::from_value(json!({
+            "member": "s-lead", "kind": "member", "target": "s-worker"
         })).unwrap());
-        let rows = weave(&team, &lead, 14_000);
-        assert!(matches!(rows.as_slice(), [
-            FeedRow::Entry(TeamMainEntry::Post(prompt)),
-            FeedRow::Entry(TeamMainEntry::Post(reply)),
-            FeedRow::Lead { turn, post: None },
-        ] if prompt.message == 42 && reply.message == 43
-            && turn.node_id == i64::MIN + 1 && turn.hide_prompt
-            && matches!(turn.blocks.as_slice(), [TurnBlock::LiveStage { .. }])));
-    }
-
-    struct Fixed;
-
-    impl TextMeasurer for Fixed {
-        fn measure_width(&self, text: &str, size: f32, _mono: bool, _weight: FontWeight) -> f32 {
-            text.chars().count() as f32 * size * 0.55
-        }
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        render(
+            &mut scene, &Palette2026::light(), &Fixed, &mut team, &lead, &mut StreamFold::default(),
+            Rect::new(0.0, 0.0, 1440.0, 900.0), 0.0, 900, 14_001, 0, false, 0.0, false,
+            &mut Vec::new(), None, false, false,
+        );
+        let frame = scene.finish();
+        assert!(frame.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, .. } if text == "Waiting for resources-analyst-3"
+        )));
+        assert!(frame.hit_regions.iter().any(|h| h.action == "team:peek" && h.payload == "s-lead"));
     }
 
     #[test]
-    fn first_live_step_replaces_the_stage_without_moving_the_prompt_or_row() {
-        let mut team = team_with_prompt(json!({"id": 1, "epoch": 1, "status": "running"}));
-        for (width, coarse) in [(390.0, true), (1440.0, false)] {
-            let stage = Rect::new(0.0, 0.0, width, 800.0);
-            let mut fold = StreamFold::default();
-            fold.coarse_pointer = coarse;
-            let mut frame = |lead: &ClientState, row_label: &str, pending: bool| {
-                let mut scene = SceneBuilder::new(width, stage.h, 1.0);
-                let mut tops = Vec::new();
-                render(&mut scene, &Palette2026::light(), &Fixed, &mut team, lead, &mut fold,
-                    stage, 0.0, 0.0, 900, 13_001, 0, coarse, 0.0, None, false, &mut tops,
-                    None, false, false);
-                let [(42, bubble_y)] = tops.as_slice() else {
-                    panic!("expected a single prompt in the frame");
-                };
-                let commands = scene.finish().commands;
-                let (axis_x, axis_w) = crate::tokens::single_axis_bounds(stage.x, stage.w, coarse);
-                let bubble = commands.iter().find_map(|cmd| match cmd {
-                    DrawCommand::FillRect { rect, radius, .. }
-                        if rect.x == axis_x && rect.y == *bubble_y && rect.w == axis_w
-                            && *radius == crate::tokens::R_CARD => Some(*rect),
-                    _ => None,
-                }).unwrap();
-                let row_h = crate::tokens::pointer_size(28.0, coarse);
-                let row_y = commands.iter().find_map(|cmd| match cmd {
-                    DrawCommand::Text { x, y, text, line_height, .. }
-                        if *x == axis_x + 40.0 && *y > bubble.bottom() && text == row_label =>
-                            Some(*y + (*line_height - row_h) * 0.5),
-                    _ => None,
-                }).unwrap();
-                assert_eq!(row_y, bubble.bottom() + 6.0);
-                assert_eq!(commands.iter().any(|cmd| matches!(cmd,
-                    DrawCommand::Spinner { cx, cy, radius, .. }
-                        if *cx == axis_x + 26.0 && *cy == row_y + row_h * 0.5 && *radius == 5.5
-                )), pending);
-                (bubble.y, row_y)
-            };
-            let mut lead = lead_with_prompt();
-            let pending = frame(&lead, "Thinking", true);
-            assert_eq!(frame(&ClientState::new(false), "Thinking", true), pending);
-
-            lead.apply_server_event(ServerEventEnvelope { seq: 2, event: ServerEvent::ReasoningDelta {
-                session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(), run_id: 1, epoch: 1,
-                delta: "Inspect the log".to_owned(),
-            } });
-            assert_eq!(frame(&lead, "Thinking", false), pending);
-            let mut lead = lead_with_prompt();
-            lead.apply_server_event(ServerEventEnvelope { seq: 2, event: ServerEvent::NodeCommitted {
-                session_uid: "s-lead".to_owned(), branch_id: "main".to_owned(),
-                node: serde_json::from_value(json!({
-                    "id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "tool_call",
-                    "created_ms": 2_000, "meta": {"tool": "read", "args": {"path": "build.log"}},
-                })).unwrap(),
-            } });
-            assert_eq!(frame(&lead, "read", false), pending);
-        }
-    }
-
-    #[test]
-    fn team_weaves_lead_steps_and_public_posts_without_repeating_prompts() {
-        let snapshot = serde_json::from_value(json!({
+    fn failed_member_run_row_renders_error_summary_and_peeks_member() {
+        let mut team = TeamState::new(serde_json::from_value(json!({
             "team": 1, "lead": "s-lead",
-            "members": [{"session": "s-lead", "name": "Lead", "lead": true, "status": "active"}],
-            "main": [{"type": "post", "message": 42, "to": "lead", "body": "Check the build", "created_ms": 100}]
-        })).unwrap();
-        let mut team = TeamState::new(snapshot);
-        let mut lead = ClientState::new(false);
-        lead.load_path_snapshot(serde_json::from_value(json!({
-            "addr": {"session": "s-lead", "branch": "main"}, "head": 7, "rev": 7,
-            "nodes": [
-                {"id": 1, "session_uid": "s-lead", "kind": "user", "body": "Check the build",
-                    "created_ms": 100, "meta": {"message": 42}},
-                {"id": 2, "session_uid": "s-lead", "parent_id": 1, "kind": "reasoning",
-                    "body": "Inspect the logs", "created_ms": 200},
-                {"id": 3, "session_uid": "s-lead", "parent_id": 2, "kind": "tool_call",
-                    "created_ms": 400, "meta": {"tool": "read", "args": {"path": "build.log"}}},
-                {"id": 8, "session_uid": "s-lead", "parent_id": 3, "kind": "tool_result",
-                    "call_node_id": 3, "body": "ok", "created_ms": 470},
-                {"id": 4, "session_uid": "s-lead", "parent_id": 8, "kind": "assistant",
-                    "body": "The build passed.", "created_ms": 500},
-                {"id": 5, "session_uid": "s-lead", "parent_id": 4, "kind": "user",
-                    "body": "<system-reminder>Queued results</system-reminder>", "created_ms": 600},
-                {"id": 6, "session_uid": "s-lead", "parent_id": 5, "kind": "inject",
-                    "body": "Message #44 from reviewer", "created_ms": 700,
-                    "meta": {"message": 44, "from": "reviewer"}},
-                {"id": 7, "session_uid": "s-lead", "parent_id": 6, "kind": "assistant",
-                    "body": "Reviewed.", "created_ms": 800}
+            "members": [
+                {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+                {"session": "s-a", "name": "Scout", "status": "active"}
+            ],
+            "main": [
+                {"type": "post", "message": 1, "to": "lead", "body": PROMPT, "created_ms": 1_000},
+                {"type": "run", "run": 1, "member": "s-a", "status": "failed", "at_ms": 2_000, "error": "503 upstream timeout"}
             ]
         })).unwrap());
-        let solo = crate::bridge::build_stream_turns(&lead, 900);
-        let rows = weave(&team, &lead, 900);
-        let [FeedRow::Lead { turn, post: Some(42) }, FeedRow::Lead { turn: wake, post: None }] = rows.as_slice() else {
-            panic!("expected one published user prompt and one hidden wake turn");
-        };
-        assert_eq!(turn.as_ref(), &solo[0]);
-        assert!(wake.hide_prompt);
-
-        team.snapshot.main.push(serde_json::from_value(json!({
-            "type": "post", "message": 43, "from": "reviewer", "to": "user",
-            "body": "I checked the artifact.", "created_ms": 300
-        })).unwrap());
-        team.snapshot.main.push(serde_json::from_value(json!({
-            "type": "post", "message": 45, "from": "reviewer", "to": "user",
-            "body": "The test log is ready.", "created_ms": 450
-        })).unwrap());
-        let rows = weave(&team, &lead, 900);
-        let [
-            FeedRow::Lead { turn: first, post: Some(42) },
-            FeedRow::Entry(TeamMainEntry::Post(member)),
-            FeedRow::Lead { turn: tool, post: None },
-            FeedRow::Entry(TeamMainEntry::Post(during_read)),
-            FeedRow::Lead { turn: reply, post: None },
-            FeedRow::Lead { turn: wake, post: None },
-        ] = rows.as_slice() else {
-            panic!("expected the read call before the post that arrived while the tool ran");
-        };
-        assert_eq!(member.message, 43);
-        assert_eq!(during_read.message, 45);
-        assert!(matches!(first.blocks.as_slice(), [TurnBlock::Thought { .. }]));
-        assert!(first.receipt.is_none());
-        assert!(matches!(tool.blocks.as_slice(), [TurnBlock::Tool(_)]));
-        assert!(tool.node_id < 0);
-        assert_ne!(first.node_id, tool.node_id, "split work rows have independent fold keys");
-        assert!(matches!(reply.blocks.as_slice(), [TurnBlock::Prose(_)]));
-        assert!(reply.hide_prompt && reply.receipt.is_some());
-        assert!(matches!(wake.blocks.as_slice(), [TurnBlock::Prose(text)] if text == "Reviewed."));
+        let lead = ClientState::new(false);
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
+        render(
+            &mut scene, &Palette2026::light(), &Fixed, &mut team, &lead, &mut StreamFold::default(),
+            Rect::new(0.0, 0.0, 1440.0, 900.0), 0.0, 900, 3_000, 0, false, 0.0, false,
+            &mut Vec::new(), None, false, false,
+        );
+        let frame = scene.finish();
+        assert!(frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Icon { id: IconId::X, .. })));
+        assert!(frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "Scout")));
+        assert!(frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "failed")));
+        assert!(frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "503 upstream timeout")));
+        let peek = frame.hit_regions.iter().find(|h| h.action == "team:peek" && h.payload == "s-a")
+            .expect("failed row opens member peek");
+        assert_eq!(peek.rect.h, 28.0);
     }
 
     #[test]
@@ -1480,7 +1207,7 @@ mod tests {
         let stage = Rect::new(0.0, 0.0, 1440.0, 1200.0);
         let mut scene = SceneBuilder::new(stage.w, stage.h, 2.0);
         render(&mut scene, &Palette2026::light(), &Fixed, &mut team, &lead, &mut StreamFold::default(),
-            stage, 0.0, 0.0, 900, 13_001, 0, false, 0.0, None, false, &mut Vec::new(),
+            stage, 0.0, 900, 13_001, 0, false, 0.0, false, &mut Vec::new(),
             None, false, false);
         let frame = scene.finish();
         let post = |id: i64| frame.hit_regions.iter()

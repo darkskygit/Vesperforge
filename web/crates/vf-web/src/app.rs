@@ -845,7 +845,14 @@ pub struct VfWebApp {
     pub diff_scroll_x: BTreeMap<String, f32>,
     pub diff_scroll_y: f32,
     pub right_stage_metrics: crate::inspector::RightStageMetrics,
-    pub bento_scroll_x: f32,
+    pub(crate) closed_team_panels: BTreeSet<i64>,
+    pub(crate) pending_team_auto_open: Option<i64>,
+    pub(crate) has_rendered_frame: bool,
+    pub(crate) team_selected_member: Option<String>,
+    pub(crate) team_roster_scroll_y: f32,
+    pub(crate) team_context_member: Option<String>,
+    pub(crate) team_context_anchor: Option<Rect>,
+    pub(crate) team_member_labels_cache: BTreeMap<i64, BTreeMap<String, String>>,
     pub focused_diff_line: Option<(String, usize)>,
     pub last_mention: Option<(String, usize, usize)>,
     pub mention_flash: Option<(String, usize, u64)>,
@@ -1169,7 +1176,14 @@ impl VfWebApp {
             diff_scroll_x: BTreeMap::new(),
             diff_scroll_y: 0.0,
             right_stage_metrics: crate::inspector::RightStageMetrics::default(),
-            bento_scroll_x: 0.0,
+            closed_team_panels: BTreeSet::new(),
+            pending_team_auto_open: None,
+            has_rendered_frame: false,
+            team_selected_member: None,
+            team_roster_scroll_y: 0.0,
+            team_context_member: None,
+            team_context_anchor: None,
+            team_member_labels_cache: BTreeMap::new(),
             focused_diff_line: None,
             last_mention: None,
             mention_flash: None,
@@ -2027,11 +2041,29 @@ impl VfWebApp {
         self.settle_after_load(before, previous_approval);
     }
 
+    pub(crate) fn team_member_labels(&self) -> Option<BTreeMap<String, String>> {
+        if let Some(team) = &self.team {
+            let labels = team
+                .snapshot
+                .members
+                .iter()
+                .map(|m| (m.session.clone(), team.member_name(&m.session).to_owned()))
+                .collect();
+            return Some(labels);
+        }
+        self.state
+            .member_view
+            .as_ref()
+            .and_then(|view| view.team_id)
+            .and_then(|id| self.team_member_labels_cache.get(&id).cloned())
+    }
+
     pub fn load_team_snapshot(&mut self, snap: team::TeamSnapshot) {
         self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
         self.sessions.stale = true;
+        let same_team = self.team.as_ref().is_some_and(|team| team.snapshot.team == snap.team);
         if let Some(team) = self.team.as_mut().filter(|team| team.snapshot.team == snap.team) {
             if snap.last_seq >= team.snapshot.last_seq {
                 team.snapshot = snap;
@@ -2042,6 +2074,45 @@ impl VfWebApp {
             self.clear_text_selection();
             self.stream_reset_for_team();
             self.team = Some(team::TeamState::new(snap));
+        }
+        if let Some(team) = &self.team {
+            let team_id = team.snapshot.team;
+            let lead_uid = team.snapshot.lead.clone();
+            if team_id > 0 {
+                let labels = team
+                    .snapshot
+                    .members
+                    .iter()
+                    .map(|m| (m.session.clone(), team.member_name(&m.session).to_owned()))
+                    .collect();
+                self.team_member_labels_cache.insert(team_id, labels);
+            }
+            let valid_selected = self
+                .team_selected_member
+                .as_deref()
+                .is_some_and(|uid| team.snapshot.members.iter().any(|m| m.session == uid));
+            if !same_team || !valid_selected {
+                self.team_selected_member = Some(lead_uid);
+                self.team_roster_scroll_y = 0.0;
+                self.peek_activity = crate::inspector::PeekActivity::for_team_member();
+                self.peek_stream = None;
+            }
+            if !same_team {
+                if team_id > 0 && !self.closed_team_panels.contains(&team_id) {
+                    if self.has_rendered_frame {
+                        if self.last_viewport.0 >= crate::workbench::RIGHT_DOCK_MIN_W {
+                            self.right_stage = crate::inspector::RightStageMode::Team;
+                        } else {
+                            self.right_stage = crate::inspector::RightStageMode::Closed;
+                        }
+                        self.pending_team_auto_open = None;
+                    } else {
+                        self.pending_team_auto_open = Some(team_id);
+                    }
+                } else {
+                    self.pending_team_auto_open = None;
+                }
+            }
         }
         if self.team.as_ref().is_some_and(|team| team.snapshot.team > 0) {
             if let Some(created) = self.team_create.take() {
@@ -2064,7 +2135,6 @@ impl VfWebApp {
         self.transcript_scroll.follow_tail = true;
         self.turn_menu = None;
         self.hovered_turn = None;
-        self.bento_scroll_x = 0.0;
         self.turn_tops.clear();
         self.btw = crate::btw_card::BtwState::default();
         self.queue_tray = Default::default();
@@ -2413,6 +2483,11 @@ impl VfWebApp {
         self.draft_store.signed_in();
         if self.team.take().is_some() {
             self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.pending_team_auto_open = None;
+            self.team_selected_member = None;
+            self.team_roster_scroll_y = 0.0;
+            self.team_context_member = None;
+            self.team_context_anchor = None;
             self.clear_text_selection();
         }
         if snap.member.is_none() {
@@ -2438,6 +2513,10 @@ impl VfWebApp {
         self.enqueue_pending_trust_if_idle();
         let same_branch = before == self.snapshot_marks();
         self.settle_after_load(before, previous_approval);
+        if self.state.is_read_only_member() {
+            self.fold.default_work_open = true;
+            self.fold.follow_last_step = true;
+        }
         if !same_branch {
             self.review_ui = crate::review_card::ReviewUi::default();
         }
@@ -2544,7 +2623,6 @@ impl VfWebApp {
             self.full_diffs.clear();
             self.diff_scroll_x.clear();
             self.diff_scroll_y = 0.0;
-            self.bento_scroll_x = 0.0;
             self.focused_diff_line = None;
             self.last_mention = None;
             self.apply_dialog = None;
@@ -4045,13 +4123,6 @@ impl VfWebApp {
                 let max = (count - if frame.width < crate::tokens::NARROW_BREAKPOINT { crate::tray_queue::OPEN_ROWS_NARROW as f32 } else { crate::tray_queue::OPEN_ROWS as f32 }).max(0.0) * crate::tray_queue::ROW_H;
                 content.push(scroll_region("queue", rect, ScrollAxes::Vertical, self.queue_tray.scroll_y, max, false));
             }
-            if let Some(team) = &self.team {
-                let rect = rect_of("team:bento_scroll");
-                let slots = team.snapshot.members.iter().filter(|member| member.status != "exited").count();
-                let content_width = slots as f32 * 160.0 + slots.saturating_sub(1) as f32 * 8.0;
-                content.push(scroll_region("bento", rect, ScrollAxes::Horizontal, self.bento_scroll_x,
-                    (content_width - (frame.width - 20.0)).max(0.0), false));
-            }
             for hit in &frame.hit_regions {
                 if hit.action == "proc:output"
                     && let Some(tail) = hit.payload.parse().ok().and_then(|node| self.fold.commands.get(&node))
@@ -4096,6 +4167,18 @@ impl VfWebApp {
                             .with_chain_parent(ScrollId::new("right_stage")));
                     }
                 }
+            }
+            if matches!(self.right_stage, crate::inspector::RightStageMode::Team)
+                && self.right_stage_metrics.team_roster_rect.h > 0.0
+            {
+                children.push(scroll_region(
+                    "team_roster",
+                    self.right_stage_metrics.team_roster_rect,
+                    ScrollAxes::Vertical,
+                    self.team_roster_scroll_y,
+                    self.right_stage_metrics.team_roster_max_scroll_y,
+                    false,
+                ));
             }
             self.scroll_router_regions.splice(parent_idx + 1..parent_idx + 1, children);
         }
@@ -4202,11 +4285,16 @@ impl VfWebApp {
             "global_stage" => self.global.scroll = y,
             "global_rail" => self.global.more_scroll = y,
             "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
-            "right_stage" if matches!(self.right_stage, crate::inspector::RightStageMode::MemberPeek { .. })
+            "right_stage" if self.active_member_peek().is_some()
                 && !self.peek_activity.changes =>
             {
                 self.peek_activity.scroll.scroll_y = y;
                 self.peek_activity.scroll.follow_tail = y + 1.0 >= max_y;
+            }
+            "team_roster" => {
+                self.team_roster_scroll_y = y;
+                self.team_context_member = None;
+                self.team_context_anchor = None;
             }
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
@@ -4224,7 +4312,6 @@ impl VfWebApp {
             "attachments" => self.tray_attachments.borrow_mut().scroll_by(dx),
             "queue" => self.queue_tray.scroll_by(dy),
             "btw" => self.btw.scroll_by(dy),
-            "bento" => self.bento_scroll_x = x,
             id => {
                 if let Some(file) = id.strip_prefix("diff_code:") {
                     let offsets = if self.turn_detail_target().is_some() { &mut self.turn_detail.scroll_x } else { &mut self.diff_scroll_x };
@@ -5908,8 +5995,19 @@ impl VfWebApp {
         self.panels.sidebar_left = open;
     }
 
+    /// Closes the Right Stage and records that the reader explicitly dismissed this team's panel.
+    fn close_right_stage_by_user(&mut self) {
+        if let Some(team_id) = self.team.as_ref().map(|t| t.snapshot.team).filter(|&id| id > 0) {
+            self.closed_team_panels.insert(team_id);
+        }
+        self.close_right_stage();
+    }
+
     /// Closes the Right Stage and drops its maximized state, scroll and transient menus.
     fn close_right_stage(&mut self) {
+        self.pending_team_auto_open = None;
+        self.team_context_member = None;
+        self.team_context_anchor = None;
         if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
             self.plugin_views.full_stage = false;
         } else {
@@ -5925,11 +6023,23 @@ impl VfWebApp {
     fn toggle_sidebar_right(&mut self) {
         let opening = !self.right_stage.is_drawer();
         if opening {
-            self.right_stage = if self.team.is_some() { crate::inspector::RightStageMode::Team }
-                else { crate::inspector::RightStageMode::Changes };
+            if let Some(team) = &self.team {
+                if team.snapshot.team > 0 {
+                    self.closed_team_panels.remove(&team.snapshot.team);
+                }
+                self.pending_team_auto_open = None;
+                if self.team_selected_member.is_none() {
+                    self.team_selected_member = Some(team.snapshot.lead.clone());
+                }
+                self.peek_activity.fold.default_work_open = true;
+                self.peek_activity.fold.follow_last_step = true;
+                self.right_stage = crate::inspector::RightStageMode::Team;
+            } else {
+                self.right_stage = crate::inspector::RightStageMode::Changes;
+            }
             self.panels.drawer_left_open = false;
         } else {
-            self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.close_right_stage_by_user();
         }
     }
 

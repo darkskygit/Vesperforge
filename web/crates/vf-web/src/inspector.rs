@@ -50,7 +50,10 @@ pub enum RightStageMode {
     Closed,
     /// Session details: model, workspace, permissions, context, tools, files and branches.
     Details,
-    TurnDetail { turn: i64 },
+    TurnDetail {
+        turn: i64,
+        member_session: Option<String>,
+    },
     Changes,
     /// Team members and their state.
     Team,
@@ -73,9 +76,9 @@ impl RightStageMode {
     /// The drawer tab this mode belongs to.
     pub fn tab(&self) -> Option<&'static str> {
         match self {
-            Self::Details | Self::TurnDetail { .. } => Some("details"),
+            Self::Details | Self::TurnDetail { member_session: None, .. } => Some("details"),
             Self::Changes => Some("changes"),
-            Self::Team | Self::MemberPeek { .. } => Some("team"),
+            Self::Team | Self::MemberPeek { .. } | Self::TurnDetail { member_session: Some(_), .. } => Some("team"),
             _ => None,
         }
     }
@@ -130,6 +133,16 @@ pub(crate) struct PeekActivity {
     pub(crate) scroll: vf_gpui::virtual_list::VirtualListState,
 }
 
+impl PeekActivity {
+    pub(crate) fn for_team_member() -> Self {
+        let mut activity = Self::default();
+        activity.fold.default_work_open = true;
+        activity.fold.follow_last_step = true;
+        activity.scroll.follow_tail = true;
+        activity
+    }
+}
+
 fn enlarge_drawer_tabs(scene: &mut SceneBuilder, first: usize) {
     let size = crate::tokens::TOUCH_TARGET;
     scene.retain_hits_from(first, |hit| {
@@ -157,8 +170,9 @@ pub struct InspectorDiffViewState<'a> {
     pub(crate) plugin_app: Option<&'a crate::app::VfWebApp>,
     pub(crate) turn_app: Option<&'a crate::app::VfWebApp>,
     pub(crate) team_state: Option<&'a crate::app::team::TeamState>,
-    pub(crate) wall_ms: i64,
-    pub(crate) clock_offset_ms: i64,
+    pub(crate) team_selected_member: Option<&'a str>,
+    pub(crate) team_context_member: Option<&'a str>,
+    pub(crate) team_roster_scroll_y: f32,
     pub scroll_y: f32,
     pub narrow: bool,
     pub workspace_busy: bool,
@@ -210,6 +224,9 @@ pub struct RightStageMetrics {
     pub review_tops: Vec<(String, f32)>,
     /// Height of the scrolling Changes content area.
     pub viewport_h: f32,
+    pub(crate) team_roster_rect: Rect,
+    pub(crate) team_roster_max_scroll_y: f32,
+    pub(crate) team_context_anchor: Option<Rect>,
     pub(crate) turn_draw: Option<crate::turn_detail::DrawMetrics>,
 }
 
@@ -465,9 +482,19 @@ pub(crate) fn render_right_stage(
     scene.push_clip(body);
     match mode {
         RightStageMode::Closed => {}
-        RightStageMode::TurnDetail { turn } => {
+        RightStageMode::TurnDetail { turn, member_session } => {
             let metrics = diff_state.turn_app.map_or_else(RightStageMetrics::default, |app| {
-                let (mut metrics, draw) = crate::turn_detail::render(scene, pal, measurer, body, app, *turn, changes, diff_state.narrow);
+                let (mut metrics, draw) = crate::turn_detail::render(
+                    scene,
+                    pal,
+                    measurer,
+                    body,
+                    app,
+                    *turn,
+                    member_session.as_deref(),
+                    changes,
+                    diff_state.narrow,
+                );
                 metrics.turn_draw = Some(draw);
                 metrics
             });
@@ -481,9 +508,104 @@ pub(crate) fn render_right_stage(
         }
         RightStageMode::Team => {
             let can_hover = diff_state.plugin_app.is_none_or(|app| app.modality.can_hover);
+            let now = if diff_state.reduced_motion { 0 } else { now_ms };
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
-                crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
-                    touch_drawer, can_hover, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
+                let selected_uid = diff_state
+                    .team_selected_member
+                    .unwrap_or(state.snapshot.lead.as_str());
+                let max_roster_h = (body.h * 0.40).floor();
+                let roster_h = crate::team_tab::roster_content_height(state, team, touch_drawer)
+                    .min(max_roster_h)
+                    .max(0.0);
+                let roster_rect = Rect::new(body.x, body.y, body.w, roster_h);
+                scene.push_clip(roster_rect);
+                let roster_metrics = crate::team_tab::render(
+                    scene,
+                    pal,
+                    measurer,
+                    state,
+                    team,
+                    Some(selected_uid),
+                    diff_state.team_context_member,
+                    roster_rect,
+                    diff_state.team_roster_scroll_y,
+                    touch_drawer,
+                    can_hover,
+                    now,
+                );
+                scene.pop_clip();
+                let div_y = roster_rect.bottom() - HAIRLINE;
+                scene.line(body.x, div_y, body.right(), div_y, pal.line, HAIRLINE);
+
+                let detail_rect = Rect::new(
+                    body.x,
+                    roster_rect.bottom(),
+                    body.w,
+                    (body.bottom() - roster_rect.bottom()).max(0.0),
+                );
+                let top = crate::team_tab::preview_header_in_split(
+                    scene,
+                    pal,
+                    measurer,
+                    state,
+                    selected_uid,
+                    detail_rect,
+                    touch_drawer,
+                    now,
+                );
+                let mut detail_metrics = peek.map_or_else(RightStageMetrics::default, |(data, turns, ui)| {
+                    let row_h = if touch_drawer { 48.0 } else { 36.0 };
+                    let changes_label = if data.files.is_empty() {
+                        "Changes".to_owned()
+                    } else {
+                        format!("Changes {}", data.files.len())
+                    };
+                    let labels = ["Activity", changes_label.as_str()];
+                    let seg_w = crate::ui::segmented_width_for_pointer(measurer, &labels, touch_drawer);
+                    let selected = usize::from(ui.changes);
+                    crate::ui::segmented_for_pointer(
+                        scene,
+                        pal,
+                        crate::ui::ControlSurface::Paper,
+                        measurer,
+                        content_rect(detail_rect).x + seg_w,
+                        top + row_h * 0.5,
+                        &[("Activity", "activity"), (&changes_label, "changes")],
+                        selected,
+                        selected as f32,
+                        "team:peek_tab",
+                        touch_drawer,
+                    );
+                    let rest = Rect::new(
+                        detail_rect.x,
+                        top + row_h,
+                        detail_rect.w,
+                        (detail_rect.bottom() - top - row_h).max(0.0),
+                    );
+                    scene.push_clip(rest);
+                    let metrics = if ui.changes {
+                        render_member_peek_body(scene, pal, measurer, data, rest, now_ms, diff_state)
+                    } else {
+                        render_member_activity(
+                            scene,
+                            pal,
+                            measurer,
+                            data.running,
+                            turns,
+                            rest,
+                            now_ms,
+                            touch_drawer,
+                            diff_state.reduced_motion,
+                            ui,
+                        )
+                    };
+                    scene.pop_clip();
+                    metrics
+                });
+                detail_metrics.team_roster_rect = roster_rect;
+                detail_metrics.team_roster_max_scroll_y = roster_metrics.max_scroll_y;
+                detail_metrics.team_context_anchor = roster_metrics.team_context_anchor;
+                detail_metrics
             });
             scene.pop_clip();
             return metrics;
@@ -631,7 +753,7 @@ pub(crate) fn render_right_stage(
                 diff_max_scroll_x,
                 review_tops,
                 viewport_h: changes_body.h,
-                turn_draw: None,
+                ..Default::default()
             };
         }
         RightStageMode::PluginPanel { .. } => {}
@@ -752,7 +874,9 @@ fn render_member_activity(
             "turn:toggle_step" => "team:peek_step",
             "turn:toggle_work" => "team:peek_work",
             "thought:scroll" => "team:peek_thought_scroll",
-            "prose:link" | "prose:copy_code" | "viewer:open" => return true,
+            "stream:expand_preview" | "approval:expand_preview" => "team:peek_expand_preview",
+            "turn:details" => "team:peek_turn_details",
+            "team:peek" | "prose:link" | "prose:copy_code" | "viewer:open" => return true,
             _ => return false,
         }.to_owned();
         hit.id = format!("{}:{}", hit.action, hit.payload);

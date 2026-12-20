@@ -2879,8 +2879,8 @@ async function main() {
       return ["团队发布检查", "verifier", "publisher", "Both members are checking the release.",
         "Which release should we publish?", "Ship the build"].every(value => scene.includes(value));
     });
-    await until("Lead stream shows reasoning and its final prose", async () =>
-      (await hits()).some(hit => hit.action === "turn:toggle_work" || hit.action === "turn:toggle_step") &&
+    await until("Lead stream shows reasoning and its final prose in the right drawer", async () =>
+      (await hits()).some(hit => hit.action === "team:peek_work" || hit.action === "team:peek_step") &&
       await hasText("Release options sent."));
     const publisher = (await api(teamPath)).members.find(member => member.name === "publisher");
     assert(publisher, "publisher joined the team");
@@ -2924,7 +2924,7 @@ async function main() {
     await clearComposer();
     await arrowKey("ArrowUp", brief);
     await arrowKey("ArrowDown", "");
-    await click("topbar:details");
+    await until("team drawer opens by default on wide viewports", () => hit("inspector:tab", "team"));
     const teamTabs = (await hits()).filter(h => h.action === "inspector:tab").map(h => h.payload).sort();
     check(JSON.stringify(teamTabs) === JSON.stringify(["changes", "team"]), "the team drawer has Team and Changes tabs");
     await click("inspector:close");
@@ -2991,7 +2991,8 @@ async function main() {
     const teamHitRegions = await hits();
     check(!teamHitRegions.some(({ action }) => /^(?:nav:|branch:|turn:(?:rewind|fork|edit|details)$|topbar:branch$)/.test(action)),
       "team stage has no Tree, Branch, Fork, Rewind or turn detail hits");
-    const viewedMember = (await api(teamPath)).members.find(member => !member.lead);
+    const viewedMember = (await api(teamPath)).members.find(member => member.name === "publisher")
+      ?? (await api(teamPath)).members.find(member => !member.lead);
     assert(viewedMember, "the current team has a member to preview");
     const leadEvents = `/v1/sessions/${createdTeam.lead}/branches/main/events`;
     await click("team:peek", createdTeam.lead);
@@ -3015,8 +3016,37 @@ async function main() {
     const teamRequests = await evaluate("window.vfTeamRequests");
     check(!teamRequests.some(path => /\/(?:tree|turns)(?:\/|$)/.test(path)),
       "opening a team and its member preview issues no Tree or turn detail requests");
-    await click("inspector:tab", "team");
-    await until("returning to the roster releases the member SSE", () => evaluate(
+    await click("team:context", viewedMember.session);
+    await until("worker context popover opened", () => hit("team:set_handoff", `${viewedMember.session}:80`));
+    const commandsBefore = (await evaluate("window.vfTeamRequests")).filter(p => p === "/v1/commands").length;
+    await click("team:set_handoff", `${viewedMember.session}:80`);
+    await until("worker context preset persisted via POST /v1/commands", async () => {
+      const count = (await evaluate("window.vfTeamRequests")).filter(p => p === "/v1/commands").length;
+      const snap = await api(teamPath);
+      const m = snap.members.find(x => x.session === viewedMember.session);
+      return count > commandsBefore && m?.context_ratio === 80;
+    });
+    check(Boolean(await hit("team:peek", createdTeam.lead)), "worker context update keeps the app in Team view");
+    await key("Escape", "Escape", 27);
+    if (!(await hit("team:peek_turn_details"))) {
+      const work = (await hits()).find(h => h.action === "team:peek_work");
+      if (work) await click("team:peek_work", work.payload);
+      const step = (await hits()).find(h => h.action === "team:peek_step");
+      if (step) await click("team:peek_step", step.payload);
+    }
+    await until("worker peek exposes maximize key", () => hit("team:peek_turn_details"));
+    const turnPrefix = `/v1/sessions/${viewedMember.session}/turns/`;
+    await click("team:peek_turn_details");
+    await until("worker TurnDetail opened and fetched once", async () =>
+      Boolean(await hit("detail:back")) &&
+      (await evaluate("window.vfTeamRequests")).some(p => p.startsWith(turnPrefix))
+    );
+    await click("detail:back");
+    await until("back from TurnDetail restores Team split", () => hit("team:peek", viewedMember.session));
+    const workerTurnGets = (await evaluate("window.vfTeamRequests")).filter(p => p.startsWith(turnPrefix)).length;
+    check(workerTurnGets === 1, `finished worker TurnDetail fetches once (got ${workerTurnGets})`);
+    await click("team:peek", createdTeam.lead);
+    await until("switching back to Lead releases the member SSE", () => evaluate(
       `!window.vfTeamStreams.has(${JSON.stringify(memberPath + "/events")}) && window.vfTeamStreams.size === 2`));
     assert.equal((await api(memberPath)).member?.session_uid, viewedMember.session);
     await open({ session: viewedMember.session, branch: "main" });

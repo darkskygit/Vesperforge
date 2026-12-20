@@ -932,10 +932,7 @@ impl LiveTransport {
         };
         self.request_http(
             g,
-            FenceScope::Branch {
-                session_uid: req.session_uid,
-                branch_id: req.branch_id,
-            },
+            FenceScope::Generation,
             false,
             true,
             "GET",

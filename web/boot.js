@@ -1459,8 +1459,7 @@ function requireSignIn(generation) {
 }
 
 async function fetchTurnDetail(req, intentGeneration) {
-  const current = () => client && !addressLoad && intentGeneration === addressGeneration &&
-    req.session_uid === client.active_session_uid() && req.branch_id === client.active_branch_id();
+  const current = () => client && !addressLoad && intentGeneration === addressGeneration && client.turn_detail_is_current(req.generation);
   const base = `/v1/sessions/${encodeURIComponent(req.session_uid)}`;
   const url = req.node == null
     ? `${base}/turns/${req.turn}?tip=${req.tip}`
@@ -1788,9 +1787,10 @@ function checkIntentFence(scope, intent, generation, activeSid, activeTeam) {
 }
 
 async function requestHttp(spec, intent, generation, activeSid) {
-  const activeTeam = spec.scope === "team" ? Number(client?.active_team_id()) : null;
-  const current = () => checkIntentFence(spec.scope, intent, generation, activeSid, activeTeam)
-    && (spec.current?.(intent) ?? true);
+  const scope = typeof spec.scope === "function" ? spec.scope(intent) : spec.scope;
+  const activeTeam = scope === "team" ? Number(client?.active_team_id()) : null;
+  const current = () => checkIntentFence(scope, intent, generation, activeSid, activeTeam)
+    && (spec.current?.(intent, scope) ?? true);
   if (!current() || (spec.valid && !spec.valid(intent))) return;
 
   let result;
@@ -1918,23 +1918,23 @@ const runPluginTool = {
 };
 
 const branchCommand = {
-  scope: "branch", method: "POST", url: () => "/v1/commands",
-  body: (i) => i.command, current: () => client.active_team_id() == null, settleOnUnauthorized: true,
+  scope: (i) => (i.kind === "set_context_config" || i.kind === "compact") && client?.active_team_id() != null ? "team" : "branch",
+  method: "POST", url: () => "/v1/commands", body: (i) => i.command,
+  current: (_, scope) => scope === "team" || client.active_team_id() == null,
+  settleOnUnauthorized: true,
   async settle(i, res) {
-    const { ok, status, data } = res;
+    const { ok, status, data } = res, teamId = Number(client.active_team_id());
     const reply = data && (ok || data.code || data.message || data.status) ? data : null;
     const effective = reply || rejectedCommand(status);
-    try {
-      client.handle_action_response_json(jsonBody(effective));
-      scheduleRender();
-    } catch (err) {
-      console.error("handle_action_response failed", err);
+    if (!(teamId > 0 && i.session_uid !== client.active_session_uid())) {
+      try { client.handle_action_response_json(jsonBody(effective)); scheduleRender(); }
+      catch (err) { console.error("handle_action_response failed", err); }
     }
     if (status === 401 || !reply) return;
-    const staleAddress = reply.status === "stale_view" && i.command?.addr?.session === i.session_uid &&
+    const stale = reply.status === "stale_view" && i.command?.addr?.session === i.session_uid &&
       i.command.addr.branch === (i.branch_id || "main");
-    if (staleAddress || (!reply.code && reply.status !== "rejected")) {
-      await loadBranchSnapshot(i.session_uid, i.branch_id);
+    if (stale || (!reply.code && reply.status !== "rejected")) {
+      await (teamId > 0 ? loadTeamSnapshot(teamId, true) : loadBranchSnapshot(i.session_uid, i.branch_id));
     }
   },
 };

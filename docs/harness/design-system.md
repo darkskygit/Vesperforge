@@ -722,36 +722,13 @@ walks the same path back.
 
 ### 9.8 Team stream and Right Stage
 
-Opening a team follows its roster and conversation alongside the Lead's main branch. The canvas
-uses the standard stream rows for Lead reasoning, tools, replies and turn receipts, interleaved
-with the person's posts and messages addressed to the person. The team post supplies the prompt
-bubble once. The Lead's incoming mail and internal wake prompts stay hidden. A post's files show
-as the prompt's thumbnails 8 px under its text, the person's pending posts included, and an image
-opens the viewer like a prompt's.
+Opening a team shows only the conversation with the person on the main canvas: the person's posts, messages addressed to the person (including question cards) and status rows for stopped, failed or retired members. Lead thoughts, tool calls and unpublished Lead prose stay in the Right Stage rather than weaving into the main canvas. The main canvas has no top Bento strip or sticky member bar, and its first message starts at the standard 16 px top offset. A failed member run row is 28 px tall with a red cross, `{member} failed` and a single truncated line of error summary in `fg2`, clicking it opens that member in the Right Stage. While the Lead is running or waiting, a single 28 px live stage line sits at the tail of the main canvas showing the Lead's current action (such as `Waiting for resources-analyst-3`) and selects the Lead when clicked. When the Lead is idle, the live stage line is omitted. A post's files show as the prompt's thumbnails 8 px under its text, the person's pending posts included, and an image opens the viewer like a prompt's. Answered questions become ordinary posts and the answer links back to its question.
 
-Member cards stay in join order with the Lead first. Member cards and the overflow card use `card_well` with hover feedback. The selected member uses `sel`. Team questions use the `pause_card` surface. The second line shows `Thinking`, the
-current tool or `Writing` while the member runs, and adds the step's elapsed time at ten seconds.
-Waiting members show who they are waiting for. Questions show their first line, and idle members
-show their latest post or their initial brief. A 34 px context ruler sits at the lower right.
-The Pulse Bar shows how many members are running and the time since the current wave started.
-A member strip stays at the top once the cards scroll away. Answered questions become ordinary
-posts and the answer links back to its question.
+At 712 px and wider, entering a team opens the docked Right Stage on `Team` by default with the Lead selected. Teams that the person explicitly closed stay closed when revisited. Below 712 px the Right Stage starts closed and opens as an overlay drawer when invoked from the topbar.
 
-The right drawer opens on `Team`. Active members link to their preview and offer message and stop
-actions. Their actions stay visible when the pointer cannot hover. The roster's `Retired` and
-`Activity` sections start folded. Expanded rows use 44 px with a coarse pointer.
+The `Team` Right Stage uses a two-tier vertical layout. The upper section caps at 40 percent of the drawer height and lists the team roster in join order with the Lead first, followed by a collapsible `Retired` group. Each roster row is a single 28 px line (44 px with a coarse pointer) showing the status shape, name (with a `lead` badge for the Lead), a truncated activity phrase and a right-aligned 34 px context ruler. The selected member row uses `sel`. The context ruler sits inside a 44 by 28 px hit target (44 by 44 px with a coarse pointer) layered above the row click target with hover highlight and a pointer cursor. Clicking a member's context ruler opens the `ContextPopover` directly from the team snapshot with a member name header (plus `lead` badge for the Lead). The popover opens below the ruler right-aligned to its right edge, flips above when near the bottom edge and keeps at least 8 px margin from all viewport edges. Active members support handoff threshold presets and `Hand off now` when idle, while retired or archived members show only the read-only context and speed sections. Clicking outside, pressing `Esc`, switching members or scrolling the roster closes the popover.
 
-Member details open on `Activity`, with the same read-only
-stream rows following the latest step. It reads the Lead branch already on the canvas and follows
-one additional branch for another member. Switching members, backing out or closing the drawer
-releases that branch. A member with measured calls shows token-weighted `Prefill` and `Decode`
-rows under the header, using the cells of the context popover's `Session` column. The rows sit 8 px below
-the header and 8 px above a separator that closes the block 4 px above the control row. `Changes` shows
-the member's workspace diff and the file count when present.
-When the Right Stage is an overlay drawer (below 712 px), the member detail fills the viewport. When the Right Stage docks (712 px and wider), the member detail stays inside the docked right pane so the stage and composer remain usable. A pending copy can be applied from the
-preview. Retiring a member with unapplied files asks whether to apply or discard the patch.
-Archiving the team stops live members before archiving the Lead and its team. The archive toast
-offers `Undo`.
+The lower section takes at least 60 percent of the drawer height and shows the selected member's header (`Stop` while running, `Message`, patch actions and `Retire` when applicable) and `[Activity | Changes]` tabs. `Activity` opens with work rows expanded by default and follows the latest step until the reader manually toggles a step or scrolls away, showing incoming team mail (`From X`) and outgoing mail (`To Y`) with resolved member names. Clicking a member name link switches the selected member directly in the Right Stage, and clicking the enlarge icon on any step opens a read-only `TurnDetail` view in place inside the Right Stage (full viewport width below 712 px) with `Copy`, `Show all` and drag selection while omitting rewind and tree actions. Returning via the header back key or `Esc` restores the two-tier `Team` view with the member's activity scroll offset and fold state intact. It reads the Lead branch already on the canvas and follows one additional branch for another member. Switching members, backing out or closing the drawer releases that branch. `Changes` shows the member's workspace diff and the file count when present. A pending copy can be applied from the preview. Retiring a member with unapplied files asks whether to apply or discard the patch. Archiving the team stops live members before archiving the Lead and its team. The archive toast offers `Undo`.
 
 `Message` selects the member in the composer, focuses the field and shows `Message {name}`.
 The recipient capsule flashes with a 150 ms rise and a 250 ms fade on each click. When the Right

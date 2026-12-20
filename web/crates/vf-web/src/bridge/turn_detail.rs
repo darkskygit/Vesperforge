@@ -124,6 +124,7 @@ pub(crate) fn is_turn_start(node: &Node) -> bool {
             .as_ref()
             .is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some()))
         || super::stream::session_message_meta(node).is_some()
+        || super::stream::team_message_meta(node, None).is_some()
 }
 
 pub(crate) fn turn_nodes(state: &ClientState, turn: i64) -> Vec<&Node> {
@@ -248,40 +249,56 @@ pub(crate) fn preview(state: &ClientState, nodes: &[&Node], live: bool) -> Optio
 
 impl VfWebApp {
     pub(crate) fn turn_detail_target(&self) -> Option<(i64, bool)> {
-        if self.address_loading || self.team.is_some() {
+        if self.address_loading {
             return None;
         }
-        let RightStageMode::TurnDetail { turn } = self.right_stage else { return None };
-        let live = self.run_busy() && !self.state.run_is_summary(self.state.active_branch_id()?) && self.state.active_branch_path().iter().rev().find(|n| is_turn_start(n)).is_some_and(|n| n.id == turn);
+        let RightStageMode::TurnDetail { turn, .. } = &self.right_stage else { return None };
+        let turn = *turn;
+        let state = self.turn_detail_state()?;
+        let branch = state.active_branch_id()?;
+        let running = state
+            .active_runs
+            .get(branch)
+            .is_some_and(|r| r.phase == vf_harness_proto::events::RunPhase::Running);
+        let live = running
+            && !state.run_is_summary(branch)
+            && state.active_branch_path().iter().rev().find(|n| is_turn_start(n)).is_some_and(|n| n.id == turn);
         Some((turn, live))
     }
 
     pub fn take_turn_detail_request(&mut self) -> Option<Request> {
         let (turn, live) = self.turn_detail_target()?;
-        let session = &self.state.session.as_ref()?.uid;
-        let branch = self.state.active_branch_id()?;
-        let tip = self.turn_detail.tree_tip.or_else(|| turn_nodes(&self.state, turn).last().map(|n| n.id))?;
+        let (session, branch, tip) = {
+            let state = self.turn_detail_state()?;
+            let session = state.session.as_ref()?.uid.clone();
+            let branch = state.active_branch_id()?.to_owned();
+            let tip = self.turn_detail.tree_tip.or_else(|| turn_nodes(state, turn).last().map(|n| n.id))?;
+            (session, branch, tip)
+        };
         let ui = &mut self.turn_detail;
         if ui.pending.is_some() || ui.failed || live {
             return None;
         }
         let node = ui.queued_raw.pop_front();
-        if node.is_none() && ui.detail(session, turn, tip).is_some() {
+        if node.is_none() && ui.detail(&session, turn, tip).is_some() {
             return None;
         }
         ui.generation = ui.generation.wrapping_add(1);
-        let request = || Request { generation: ui.generation, session_uid: session.clone(), branch_id: branch.to_owned(), turn, tip, node };
+        let request = || Request { generation: ui.generation, session_uid: session.clone(), branch_id: branch.clone(), turn, tip, node };
         ui.pending = Some(request());
         Some(request())
     }
 
     pub fn turn_detail_is_current(&self, generation: u32) -> bool {
+        let Some(state) = self.turn_detail_state() else {
+            return false;
+        };
         self.turn_detail.pending.as_ref().is_some_and(|req| {
             req.generation == generation
                 && self.turn_detail_target() == Some((req.turn, false))
-                && self.state.session.as_ref().is_some_and(|s| s.uid == req.session_uid)
-                && self.state.active_branch_id() == Some(req.branch_id.as_str())
-                && self.turn_detail.tree_tip.or_else(|| turn_nodes(&self.state, req.turn).last().map(|n| n.id)) == Some(req.tip)
+                && state.session.as_ref().is_some_and(|s| s.uid == req.session_uid)
+                && state.active_branch_id() == Some(req.branch_id.as_str())
+                && self.turn_detail.tree_tip.or_else(|| turn_nodes(state, req.turn).last().map(|n| n.id)) == Some(req.tip)
         })
     }
 

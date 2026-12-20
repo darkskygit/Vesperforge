@@ -15,7 +15,7 @@ use vf_harness_proto::events::RunPhase;
 use crate::app::{ComposerDomTheme, PresenceKey, PresenceSnapshot, RenderedAppFrame, VfWebApp};
 use crate::bridge::{
     build_changes, build_launchpad_models, build_launchpad_starters,
-    build_member_peek, build_pulse_state, build_stream_turns, build_stream_turns_with_open,
+    build_member_peek, build_pulse_state, build_stream_turns,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
 use crate::deck::{bottom_deck_rect, control_height, render_command_deck_with_pointer};
@@ -353,6 +353,16 @@ pub fn render_workbench_frame(
         app.snap_motion();
     }
     app.last_viewport = (vw, vh, dpr);
+    app.has_rendered_frame = true;
+    if let Some(team_id) = app.pending_team_auto_open.take()
+        && matches!(app.right_stage, RightStageMode::Closed)
+        && app.team.as_ref().is_some_and(|t| t.snapshot.team == team_id)
+        && !app.closed_team_panels.contains(&team_id)
+    {
+        if vw >= RIGHT_DOCK_MIN_W {
+            app.right_stage = RightStageMode::Team;
+        }
+    }
     app.launchpad_deck_y.advance(app.now_ms as f64);
     app.advance_scroll();
     app.scroll_router_regions.clear();
@@ -599,7 +609,14 @@ pub fn render_workbench_frame(
                     payload: String::new(),
                 });
             }
-            let width = if matches!(&render_mode, RightStageMode::MemberPeek { .. }) { vw } else { drawer_w };
+            let width = if matches!(
+                &render_mode,
+                RightStageMode::MemberPeek { .. } | RightStageMode::TurnDetail { member_session: Some(_), .. }
+            ) {
+                vw
+            } else {
+                drawer_w
+            };
             let rect = Rect::new(vw - width * progress, 0.0, width, vh);
             plates.track_drawer(rect, Rect::new(0.0, 0.0, vw, vh));
             motion.alpha = 1.0;
@@ -609,10 +626,15 @@ pub fn render_workbench_frame(
         };
         let peeked = match &render_mode {
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
+            RightStageMode::Team => app
+                .team_selected_member
+                .as_deref()
+                .or_else(|| app.team.as_ref().map(|t| t.snapshot.lead.as_str())),
             _ => None,
         };
         let peek_data = peeked.and_then(|uid| app.team.as_ref().and_then(|team| build_member_peek(team, uid)));
         let members = app.team.as_ref().map(|team| crate::bridge::build_bento_agents(team, peeked)).unwrap_or_default();
+        let member_labels = app.team_member_labels();
         let mut peek_activity = std::mem::take(&mut app.peek_activity);
         let peek_turns = if peek_activity.changes || !motion.open {
             Vec::new()
@@ -632,12 +654,9 @@ pub fn render_workbench_frame(
                 } else {
                     peek_activity.fold.wall_ms = 0;
                 }
-                let mut turns = build_stream_turns_with_open(state, app.job_wall_ms(), &peek_open);
-                turns.retain(|turn| !turn.blocks.is_empty() || turn.receipt.is_some());
-                for turn in &mut turns {
-                    turn.hide_prompt = true;
-                    turn.prompt.clear();
-                }
+                let opts = crate::bridge::StreamBuildOptions::team_member(&peek_open, member_labels.as_ref());
+                let mut turns = crate::bridge::build_stream_turns_with_options(state, app.job_wall_ms(), &opts);
+                turns.retain(|turn| !turn.blocks.is_empty() || turn.receipt.is_some() || !turn.hide_prompt);
                 turns
             })
         };
@@ -666,8 +685,9 @@ pub fn render_workbench_frame(
             plugin_app: Some(&*app),
             turn_app: matches!(render_mode, RightStageMode::TurnDetail { .. }).then_some(&*app),
             team_state: app.team.as_ref(),
-            wall_ms: app.job_wall_ms() as i64,
-            clock_offset_ms: app.state.clock_offset_ms,
+            team_selected_member: peeked,
+            team_context_member: app.team_context_member.as_deref(),
+            team_roster_scroll_y: app.team_roster_scroll_y,
             scroll_y: app.diff_scroll_y,
             narrow: right_uses_overlay,
             workspace_busy: diff_workspace_busy,
@@ -940,11 +960,15 @@ pub fn render_workbench_frame(
         }
         deck_rect.y += app.launchpad_deck_y.position() as f32;
 
-        let peeked_uid = match &active_right {
-            RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
-            _ => None,
-        };
-        let turns = if has_team { Vec::new() } else {
+        let turns = if has_team {
+            Vec::new()
+        } else if member_session {
+            let mut open = std::collections::BTreeSet::new();
+            app.fold.collect_open_steps(&mut open);
+            let labels = app.team_member_labels();
+            let opts = crate::bridge::StreamBuildOptions::team_member(&open, labels.as_ref());
+            crate::bridge::build_stream_turns_with_options(&app.state, app.job_wall_ms(), &opts)
+        } else {
             build_stream_turns(&app.state, app.job_wall_ms())
         };
 
@@ -1014,8 +1038,8 @@ pub fn render_workbench_frame(
             let brief_files = app.team_create.as_ref().map(|pending| pending.blobs()).unwrap_or_default();
             let mut draw = |scene: &mut SceneBuilder, team: &mut crate::app::team::TeamState, scroll_y| crate::team_feed::render(
                 scene, &pal, &measure, team, &app.state, &mut app.fold, stage, scroll_y,
-                app.bento_scroll_x, app.now_ms, wall_ms, app.state.clock_offset_ms, narrow, bottom_pad,
-                peeked_uid, selection_enabled, &mut app.turn_tops,
+                app.now_ms, wall_ms, app.state.clock_offset_ms, narrow, bottom_pad,
+                selection_enabled, &mut app.turn_tops,
                 app.team_create.as_ref().map(|pending| (pending.brief.as_str(), brief_files.as_slice())), app.reduced_motion, anchoring,
             );
             let layout = draw(&mut scene, team, effective_scroll_y);
@@ -1419,6 +1443,21 @@ pub fn render_workbench_frame(
         if motion.open {
             app.register_scroll("mention_menu", motion.rect(menu_rect), ScrollAxes::Vertical,
                 app.mention_menu_scroll, max_scroll, true);
+        }
+    }
+    if let Some(uid) = app.team_context_member.clone()
+        && matches!(app.right_stage, RightStageMode::Team)
+        && !security_dialog_open
+        && !palette_open
+        && !app.tree_nav.is_visible()
+    {
+        let anchor = app.right_stage_metrics.team_context_anchor.or(app.team_context_anchor);
+        if let Some(anchor) = anchor
+            && let Some(pop) = crate::deck_vm::build_member_context_popover(app, &uid)
+        {
+            app.team_context_anchor = Some(anchor);
+            let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            crate::deck_popovers::render_context_popover(&mut scene, &pal, &measure, anchor, &pop, &mut plates);
         }
     }
     scene.set_layer(layer_before_popover);
@@ -2632,14 +2671,14 @@ mod selection_tests {
         let mut solo = app(REPLY, 900.0);
         solo.set_reduced_motion(true);
         solo.rail_open_override = Some(true);
-        solo.right_stage = RightStageMode::TurnDetail { turn: 1 };
+        solo.right_stage = RightStageMode::TurnDetail { turn: 1, member_session: None };
         solo.render_frame(800.0, 900.0, 1.0);
         solo.handle_hit_action("topbar:sidebar", "", &mut Vec::new());
         assert!(solo.panels.drawer_left_open);
         solo.render_frame(800.0, 900.0, 1.0);
         solo.dispatch_ui_event(escape());
         assert!(!solo.panels.drawer_left_open, "Esc closes overlay rail before TurnDetail");
-        assert_eq!(solo.right_stage, RightStageMode::TurnDetail { turn: 1 });
+        assert_eq!(solo.right_stage, RightStageMode::TurnDetail { turn: 1, member_session: None });
 
         // Solo mode at 800x900 (docked Changes + overlay left drawer): `r` does not trigger review.
         solo.right_stage = RightStageMode::Changes;

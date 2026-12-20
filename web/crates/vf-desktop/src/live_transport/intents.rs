@@ -105,15 +105,23 @@ impl LiveTransport {
                     matches!(resp, ActionResponse::StaleView { .. }),
                     !matches!(resp, ActionResponse::Rejected { .. }),
                 );
-                app.handle_action_response(resp);
-                if res.status != 401
-                    && let Some((sid, bid)) = addr
-                    && !this.address_loading
-                    && active_session_uid(app) == sid
-                    && active_branch_id(app) == bid
-                    && (stale || (reload && acc))
-                {
-                    this.load_branch_snapshot(app, &sid, &bid, AfterLoad::Nothing);
+                let team_id = app.active_team_id();
+                let worker_target = team_id.is_some()
+                    && addr
+                        .as_ref()
+                        .is_some_and(|(sid, _)| active_session_uid(app) != *sid);
+                if !worker_target {
+                    app.handle_action_response(resp);
+                }
+                if res.status != 401 && !this.address_loading && (stale || (reload && acc)) {
+                    if let Some(tid) = team_id {
+                        this.load_team_snapshot(app, tid, true);
+                    } else if let Some((sid, bid)) = addr
+                        && active_session_uid(app) == sid
+                        && active_branch_id(app) == bid
+                    {
+                        this.load_branch_snapshot(app, &sid, &bid, AfterLoad::Nothing);
+                    }
                 }
                 true
             }),
@@ -294,16 +302,6 @@ impl LiveTransport {
                 ref session_uid,
                 ref branch_id,
                 ..
-            }
-            | ClientIntent::SetContextConfig {
-                ref session_uid,
-                ref branch_id,
-                ..
-            }
-            | ClientIntent::Compact {
-                ref session_uid,
-                ref branch_id,
-                ..
             } => self.send_projected_command(
                 app,
                 &intent,
@@ -314,6 +312,28 @@ impl LiveTransport {
                 },
                 true,
             ),
+            ClientIntent::SetContextConfig {
+                ref session_uid,
+                ref branch_id,
+                ..
+            }
+            | ClientIntent::Compact {
+                ref session_uid,
+                ref branch_id,
+                ..
+            } => {
+                let scope = match app.active_team_id() {
+                    Some(team_id) => FenceScope::Team {
+                        team_id,
+                        lead_uid: sid.clone(),
+                    },
+                    None => FenceScope::Branch {
+                        session_uid: session_uid.clone(),
+                        branch_id: branch_id.clone(),
+                    },
+                };
+                self.send_projected_command(app, &intent, g, scope, true);
+            }
             ClientIntent::AdoptReceipt { .. }
             | ClientIntent::RunToolHere { .. }
             | ClientIntent::MarkToolSkipped { .. }

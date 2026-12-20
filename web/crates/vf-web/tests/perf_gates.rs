@@ -1144,12 +1144,23 @@ fn pg8c_member_peek_open_thought_renders_and_scrolls_without_polluting_lead() {
             ]
         })).unwrap(),
     );
-    let closed = frame(&mut app, 2_000);
-    let toggle = hit_rect(&closed, "team:peek_step");
+    let initial = frame(&mut app, 2_000);
+    // Latest step opens by default in MemberPeek, so clicking collapses it and clicking again reopens it.
+    let toggle = hit_rect(&initial, "team:peek_step");
     let tx = toggle.x + toggle.w * 0.5;
     let ty = toggle.y + toggle.h * 0.5;
     app.dispatch_ui_event(UiEvent::PointerDown { x: tx, y: ty, button: 0, clicks: 1, shift: false, touch: false });
     app.dispatch_ui_event(UiEvent::PointerUp { x: tx, y: ty });
+    let closed = frame(&mut app, 2_050);
+    assert!(
+        !closed.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("ThoughtLine00060"))),
+        "clicking team:peek_step collapses the followed latest thought"
+    );
+    let reopen = hit_rect(&closed, "team:peek_step");
+    let rx = reopen.x + reopen.w * 0.5;
+    let ry = reopen.y + reopen.h * 0.5;
+    app.dispatch_ui_event(UiEvent::PointerDown { x: rx, y: ry, button: 0, clicks: 1, shift: false, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerUp { x: rx, y: ry });
     let opened = frame(&mut app, 2_100);
     assert!(
         opened.scene.commands.iter().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("ThoughtLine00060"))),

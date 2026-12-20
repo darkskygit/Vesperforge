@@ -641,6 +641,7 @@ fn context_popover_active_preset_uses_brand_blue_capsule() {
             running: false,
             hand_off: true,
             speed: crate::deck_popovers::SpeedSection::default(),
+            ..Default::default()
         };
         let mut scene = SceneBuilder::new(1440.0, 900.0, 2.0);
         let anchor = vf_gpui::layout::Rect::new(400.0, 820.0, 80.0, 24.0);
@@ -4231,6 +4232,7 @@ fn docked_plugin_deck_keeps_the_full_model_name_before_effort() {
 
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
     app.set_input_modality(InputModality { coarse_pointer: true, can_hover: false });
     app.load_demo_state("plugin-view-home-devices");
     let frame = app.render_frame(1024.0, 768.0, 2.0).scene;
@@ -4253,7 +4255,7 @@ fn collapsed_team_groups_show_chevrons_without_hover() {
         let team = app.team.as_ref().expect("team fixture");
         assert!(!team.retired_open && !team.activity_open);
         let frame = app.render_frame(1024.0, 768.0, 2.0).scene;
-        for group in ["retired", "activity"] {
+        for group in ["retired"] {
             let row = frame.hit_regions.iter().find(|hit| hit.action == "team:group" && hit.payload == group)
                 .expect("team group").rect;
             let chevron = frame.all_commands().any(|cmd| matches!(cmd,
@@ -4697,6 +4699,13 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "@Lead",
         "Ask, or type / for commands",
         "Details",
+        "Team",
+        "Changes",
+        "Activity",
+        "Message",
+        "No activity yet",
+        "lead",
+        "30s",
         "Files",
         "Members",
         "Commands",
@@ -5415,7 +5424,7 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
             "Tools and plugins", "bash", "edit", "write", "1 call", "Files", "A", "M",
             "Branches", "Branch", "Current", "fix-timeout (12 nodes)", "branch-1",
         ]),
-        ("drawer-narrow-team", &["Changes", "Team", "lead", "Retired", "Activity"]),
+        ("drawer-narrow-team", &["Changes", "Team", "lead", "Retired", "Activity", "Message", "No activity yet"]),
         ("drawer-narrow-peek", &["Changes", "Changes 1", "Team", "Apply", "Activity", "Message", "No activity yet"]),
     ];
     for (name, allowed) in narrow_drawer_cases {
@@ -8153,6 +8162,7 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
         SurfaceId::MentionMenu => app.mention_open = true,
         SurfaceId::SlashMenu => app.composer.slash_menu_open = true,
         SurfaceId::ModelMenu => app.composer.model_menu_open = true,
+        SurfaceId::TeamContextPopover => app.team_context_member = Some("s-lead".to_owned()),
         SurfaceId::UsagePopover => app.composer.usage_popover_open = true,
         SurfaceId::HostMenu => app.host_menu_open = true,
     }
@@ -8334,8 +8344,8 @@ fn team_fixtures_render_the_same_frame_through_the_live_snapshot_path() {
                 assert!(first.composer_placeholder.is_empty());
             }
             if name == "team-sticky" {
-                assert!(first.scene.hit_regions.iter().any(|hit| hit.action == "team:sticky_surface"),
-                    "the sticky member strip is visible at {width}");
+                assert!(first.scene.hit_regions.iter().all(|hit| hit.action != "team:sticky_surface"),
+                    "no sticky Bento member strip at {width}");
             }
             assert!(first.scene.hit_regions.iter().all(|hit| {
                 !["nav:", "branch:"].iter().any(|prefix| hit.action.starts_with(prefix))
@@ -8499,7 +8509,7 @@ fn a_steer_receipt_opens_the_enclosing_turn() {
     let mut app = rich_app(false);
     app.state.nodes.get_mut(&6).unwrap().meta = Some(json!({"steered": true}));
     app.handle_hit_action("turn:details", "6:7", &mut Vec::new());
-    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::TurnDetail { turn: 1 }));
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::TurnDetail { turn: 1, member_session: None }));
     assert!(app.turn_detail.expanded.contains(&7));
     assert!(app.take_turn_detail_request().is_some());
 }
@@ -9576,7 +9586,7 @@ fn a_branch_summary_run_has_the_right_first_frame_before_navigation_replies() {
         if matches!(settlement, "sse" | "closed") {
             assert_eq!(pulse, PulseState::Summarizing { elapsed_s: 0.1 });
             assert!(crate::bridge::build_stream_turns(&app.state, 0).iter().all(|turn| !turn.is_live));
-            app.right_stage = crate::inspector::RightStageMode::TurnDetail { turn: 3 };
+            app.right_stage = crate::inspector::RightStageMode::TurnDetail { turn: 3, member_session: None };
             assert_eq!(app.turn_detail_target(), Some((3, false)));
             let deck = crate::deck_vm::build_deck_vm(&app, pulse, String::new(), false, false, false);
             assert_eq!(deck.placeholder, "Ask, or type / for commands");
@@ -10261,12 +10271,14 @@ fn wrapped_section_actions_start_on_the_left_edge_and_trailing_ghost_text_ends_o
         .find(|hit| hit.payload == payload).unwrap_or_else(|| panic!("no {payload}")).rect;
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_demo_state("plugin-view-studio-rs-gallery-models");
     let frame = app.render_frame(390.0, 844.0, 2.0).scene;
     assert_eq!(hit(&frame, "s0/a0").x, 24.0, "the wrapped filter row starts on the content edge");
 
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_demo_state("plugin-view-studio-rs-create-adapters");
     let frame = app.render_frame(1440.0, 900.0, 2.0).scene;
     let sidebar = frame.commands.iter().find_map(|cmd| match cmd {
@@ -10319,6 +10331,7 @@ fn an_image_page_opens_its_batch_with_labels_sizes_and_compare() {
 fn a_tool_image_without_a_name_takes_the_label_of_its_plugin_receipt() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_demo_state("stream-tool-image");
     let _ = app.render_frame(1440.0, 900.0, 1.0);
     app.open_viewer("viewer:open", "3:0");
@@ -10405,6 +10418,7 @@ fn team_message_normalizes_recipients_and_restarts_the_capsule_flash() {
 fn team_member_peek_defaults_to_activity_and_keeps_changes_separate() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_team_snapshot(serde_json::from_value(json!({
         "team": 4, "lead": "s-lead", "members": [
             {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
@@ -10439,7 +10453,7 @@ fn team_member_peek_defaults_to_activity_and_keeps_changes_separate() {
     assert_eq!(app.team.as_ref().unwrap().composer_placeholder(), "Message Lead");
     assert_eq!(app.active_member_peek(), None);
     app.handle_hit_action("inspector:tab", "team", &mut intents);
-    assert_eq!(app.active_member_peek(), None);
+    assert_eq!(app.active_member_peek(), Some("s-lead"));
 }
 
 #[test]
@@ -10479,6 +10493,7 @@ fn team_lead_shows_public_send_once_and_summarizes_private_send() {
     let question = "Which release should we publish?";
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_team_snapshot(serde_json::from_value(json!({
         "team": 4, "lead": "s-lead", "members": [
             {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
@@ -10517,14 +10532,22 @@ fn team_lead_shows_public_send_once_and_summarizes_private_send() {
         ]
     })).unwrap());
     let frame = app.render_frame(1440.0, 900.0, 1.0);
-    let mut intents = Vec::new();
-    for hit in frame.scene.hit_regions.iter().filter(|hit| hit.action == "turn:toggle_work") {
-        app.handle_hit_action(&hit.action, &hit.payload, &mut intents);
-    }
-    let texts = drawn_texts(&app.render_frame(1440.0, 900.0, 1.0));
-    assert_eq!(texts.iter().filter(|(text, _)| text == public).count(), 1);
-    assert_eq!(texts.iter().filter(|(text, _)| text == "send").count(), 1);
-    assert!(texts.iter().any(|(text, _)| text == "@publisher Check the notes"));
+    assert!(
+        frame.scene.hit_regions.iter().all(|hit| hit.action != "turn:toggle_work"),
+        "pure team main feed never weaves Lead work rows"
+    );
+    let panel_x = 1440.0 - app.inspector_w;
+    let main_public = frame
+        .scene
+        .all_commands()
+        .filter(|cmd| matches!(
+            cmd,
+            vf_gpui::scene::DrawCommand::Text { text, x, .. } if text == public && *x < panel_x
+        ))
+        .count();
+    assert_eq!(main_public, 1);
+    let texts = drawn_texts(&frame);
+    assert!(texts.iter().any(|(text, _)| text == "To ") && texts.iter().any(|(text, _)| text == "publisher"));
     assert!(texts.iter().all(|(text, _)| !text.starts_with("{\"allow_custom\"")));
 }
 
@@ -11488,4 +11511,422 @@ fn turn_toggle_work_collapses_work_row_after_open_work() {
     let mut intents = Vec::new();
     app.handle_hit_action("turn:toggle_work", "1:0", &mut intents);
     assert!(!app.fold.is_work_open((1, 0)));
+}
+
+#[test]
+fn team_stage_defaults_open_on_wide_remembers_close_and_stays_closed_on_narrow() {
+    let snap_json = || json!({
+        "team": 42, "lead": "s-lead",
+        "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active",
+                "context_used": 10000, "context_effective": 120000, "context_window": 200000, "context_ratio": 60},
+            {"session": "s-a", "name": "Scout", "status": "active"}
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Audit the cluster", "created_ms": 100}
+        ]
+    });
+
+    // Wide viewport (>= 712px) opens the two-tier Team right stage by default with Lead selected.
+    let mut wide = VfWebApp::new(ThemeMode::Light, false);
+    wide.load_team_snapshot(serde_json::from_value(snap_json()).unwrap());
+    let frame = wide.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(wide.right_stage, crate::inspector::RightStageMode::Team);
+    assert_eq!(wide.active_member_peek(), Some("s-lead"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "team:peek" && h.payload == "s-a"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "team:context" && h.payload == "s-lead"));
+
+    // Manually closing remembers the team so revisiting does not reopen it automatically.
+    let mut intents = Vec::new();
+    wide.handle_hit_action("inspector:close", "", &mut intents);
+    assert_eq!(wide.right_stage, crate::inspector::RightStageMode::Closed);
+    wide.team = None;
+    wide.load_team_snapshot(serde_json::from_value(snap_json()).unwrap());
+    wide.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(wide.right_stage, crate::inspector::RightStageMode::Closed);
+
+    // Narrow viewport (< 712px) keeps the right stage closed by default.
+    let mut narrow = VfWebApp::new(ThemeMode::Light, false);
+    narrow.load_team_snapshot(serde_json::from_value(snap_json()).unwrap());
+    narrow.render_frame(640.0, 900.0, 1.0);
+    assert_eq!(narrow.right_stage, crate::inspector::RightStageMode::Closed);
+}
+
+#[test]
+fn team_member_peek_opens_read_only_turn_detail_and_restores_scroll_and_fold() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 7, "lead": "s-lead",
+        "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {"session": "s-scout", "name": "Scout", "status": "active"}
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Inspect", "created_ms": 100}
+        ]
+    })).unwrap());
+    app.render_frame(1440.0, 900.0, 1.0);
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:peek", "s-scout", &mut intents);
+    assert_eq!(app.active_member_peek(), Some("s-scout"));
+
+    // Load a worker branch whose turn starts on a team mail Inject node and has scrollable height.
+    let long_output = (0..18).map(|i| format!("log line {i}")).collect::<Vec<_>>().join("\n");
+    let mut nodes = vec![
+        json!({"id": 10, "session_uid": "s-scout", "kind": "inject", "body": "Check the logs",
+            "created_ms": 120, "meta": {"message": 1, "from": "s-lead"}}),
+        json!({"id": 11, "session_uid": "s-scout", "parent_id": 10, "kind": "tool_call", "created_ms": 150,
+            "meta": {"tool": "bash", "args": {"command": "ls -la"}}}),
+        json!({"id": 12, "session_uid": "s-scout", "parent_id": 11, "kind": "tool_result", "created_ms": 180,
+            "call_node_id": 11, "body": long_output, "meta": {"tool": "bash"}}),
+        json!({"id": 13, "session_uid": "s-scout", "parent_id": 12, "kind": "assistant", "created_ms": 200,
+            "body": "Checked."}),
+    ];
+    let mut parent = 13_i64;
+    for k in 0..8_i64 {
+        let uid = 20 + k * 2;
+        let aid = uid + 1;
+        nodes.push(json!({"id": uid, "session_uid": "s-scout", "parent_id": parent, "kind": "inject",
+            "body": format!("Follow-up {k}"), "created_ms": 300 + k * 50,
+            "meta": {"message": 2 + k, "from": "s-lead"}}));
+        nodes.push(json!({"id": aid, "session_uid": "s-scout", "parent_id": uid, "kind": "assistant",
+            "body": format!("Follow-up result {k} with enough prose to create a tall scrollable stream."),
+            "created_ms": 320 + k * 50}));
+        parent = aid;
+    }
+    let mut worker_state = ClientState::new(false);
+    worker_state.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "s-scout", "branch": "main"}, "head": parent, "rev": 1,
+        "nodes": nodes
+    })).unwrap());
+    app.peek_stream = Some(Box::new(worker_state));
+
+    // Open the bash step so its maximize key is visible, and preserve custom scroll/fold state.
+    app.peek_activity.fold.toggle_step(11, 0);
+    app.peek_activity.scroll.scroll_y = 40.0;
+    app.peek_activity.scroll.follow_tail = false;
+    app.peek_activity.fold.expanded_previews.insert("team_in:10".to_owned());
+
+    let before = app.render_frame(1440.0, 900.0, 1.0);
+    let saved_scroll = app.peek_activity.scroll.scroll_y;
+    assert!(saved_scroll > 0.0, "scrollable activity must keep non-zero scroll");
+    let expand_hit = before
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "team:peek_turn_details")
+        .expect("member peek exposes team:peek_turn_details hit");
+    let expand_payload = expand_hit.payload.clone();
+    app.handle_hit_action("team:peek_turn_details", &expand_payload, &mut intents);
+
+    // RightStageMode::TurnDetail keeps active_member_peek alive and targets the worker turn.
+    assert_eq!(app.active_member_peek(), Some("s-scout"));
+    assert_eq!(app.turn_detail_target().map(|(id, _)| id), Some(10));
+    assert!(
+        matches!(
+            &app.right_stage,
+            crate::inspector::RightStageMode::TurnDetail { turn: 10, member_session: Some(s) } if s == "s-scout"
+        )
+    );
+
+    // Load turn detail and verify read-only surface has zero rewind/fork/tree/changes hits.
+    let detail_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(detail_frame.scene.hit_regions.iter().any(|h| h.action == "detail:back"));
+    assert!(detail_frame.scene.hit_regions.iter().any(|h| h.action == "inspector:close"));
+    assert!(detail_frame.scene.hit_regions.iter().all(|h| {
+        !matches!(
+            h.action.as_str(),
+            "turn:rewind" | "turn:fork" | "turn:edit" | "detail:rewind" | "detail:tree" | "detail:changes"
+        )
+    }));
+
+    // Narrow viewport (< 712px) fills full width for member TurnDetail.
+    let narrow = app.render_frame(640.0, 900.0, 1.0);
+    let back = narrow.scene.hit_regions.iter().find(|h| h.action == "detail:back").unwrap();
+    assert!(back.rect.x < 40.0, "narrow TurnDetail fills viewport width");
+
+    // Pressing Esc returns to two-tier Team right stage preserving scroll and fold.
+    let (handled, esc_intents) = app.route_key_down(false, false, false, false, "Escape".to_owned(), "s-lead", "main");
+    assert!(handled && esc_intents.is_empty());
+    assert_eq!(app.right_stage, crate::inspector::RightStageMode::Team);
+    assert_eq!(app.active_member_peek(), Some("s-scout"));
+    assert_eq!(app.peek_activity.scroll.scroll_y, saved_scroll);
+    assert!(app.peek_activity.fold.expanded_previews.contains("team_in:10"));
+}
+
+#[test]
+fn team_member_peek_follows_last_step_expands_preview_and_switches_member() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 8, "lead": "s-lead",
+        "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {"session": "s-scout", "name": "Scout", "status": "active"},
+            {"session": "s-audit", "name": "Auditor", "status": "active"}
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Start", "created_ms": 100}
+        ]
+    })).unwrap());
+    app.render_frame(1440.0, 900.0, 1.0);
+
+    // Peek Scout and verify default_work_open + follow_last_step.
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:peek", "s-scout", &mut intents);
+    assert!(app.peek_activity.fold.default_work_open);
+    assert!(app.peek_activity.fold.follow_last_step);
+
+    // Expand preview writes to peek_activity.fold, not app.fold.
+    app.handle_hit_action("team:peek_expand_preview", "team_in:10", &mut intents);
+    assert!(app.peek_activity.fold.expanded_previews.contains("team_in:10"));
+    assert!(!app.fold.expanded_previews.contains("team_in:10"));
+
+    // Load a Scout turn with an incoming message from Lead and outgoing send to Auditor.
+    let mut scout_state = ClientState::new(false);
+    scout_state.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": "s-scout", "branch": "main"}, "head": 22, "rev": 1,
+        "nodes": [
+            {"id": 20, "session_uid": "s-scout", "kind": "inject", "body": "Check metrics",
+                "created_ms": 120, "meta": {"message": 2, "from": "s-lead"}},
+            {"id": 21, "session_uid": "s-scout", "parent_id": 20, "kind": "tool_call", "created_ms": 150,
+                "meta": {"tool": "send", "args": {"to": "s-audit", "body": "Ready for audit"}}},
+            {"id": 22, "session_uid": "s-scout", "parent_id": 21, "kind": "tool_result", "created_ms": 180,
+                "call_node_id": 21, "body": "{\"deliveries\":[{\"to\":\"s-audit\",\"status\":\"delivered\"}]}",
+                "meta": {"tool": "send"}}
+        ]
+    })).unwrap());
+    app.peek_stream = Some(Box::new(scout_state));
+
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    // team:peek hit for Auditor is passed through from member activity so clicking switches member.
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "team:peek" && h.payload == "s-audit"));
+    app.handle_hit_action("team:peek", "s-audit", &mut intents);
+    assert_eq!(app.active_member_peek(), Some("s-audit"));
+}
+
+#[test]
+fn team_roster_context_popover_flips_direction_emits_intents_and_hides_retired_actions() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 9, "lead": "s-lead",
+        "members": [
+            {
+                "session": "s-lead", "name": "Lead", "lead": true, "status": "active",
+                "context_used": 64000, "context_effective": 120000, "context_window": 200000,
+                "context_ratio": 60,
+                "cache_read_tokens": 30000, "prompt_tokens": 50000
+            },
+            {
+                "session": "s-scout", "name": "Scout", "status": "active",
+                "context_used": 90000, "context_effective": 120000, "context_window": 200000,
+                "context_ratio": 75
+            },
+            {
+                "session": "s-old", "name": "OldWorker", "status": "exited",
+                "context_used": 45000, "context_effective": 120000, "context_window": 200000,
+                "context_ratio": 60
+            }
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Status check", "created_ms": 100}
+        ]
+    })).unwrap());
+
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    // Gauge hit region is 44x28 and precedes team:peek in hit order (higher priority).
+    let lead_ctx_idx = frame.scene.hit_regions.iter().position(|h| h.action == "team:context" && h.payload == "s-lead")
+        .expect("Lead context gauge hit");
+    let lead_peek_idx = frame.scene.hit_regions.iter().position(|h| h.action == "team:peek" && h.payload == "s-lead")
+        .expect("Lead row peek hit");
+    assert!(lead_ctx_idx > lead_peek_idx, "context gauge hit must sit on top of row peek hit");
+    let lead_ctx = &frame.scene.hit_regions[lead_ctx_idx];
+    assert!(lead_ctx.rect.w >= 44.0 && lead_ctx.rect.h >= 28.0);
+
+    // Open Lead popover (top roster row) and verify downward placement without clipping.
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:context", "s-lead", &mut intents);
+    let pop_frame = app.render_frame(1440.0, 900.0, 1.0);
+    let pop_hit = pop_frame.scene.hit_regions.iter().find(|h| h.action == "team:context_popover")
+        .expect("popover body hit");
+    assert!(pop_hit.rect.y >= 8.0, "top-row popover must not clip off top edge: y={}", pop_hit.rect.y);
+    assert!(pop_hit.rect.y >= lead_ctx.rect.y + lead_ctx.rect.h, "top-row popover opens below anchor");
+    assert!(pop_hit.rect.x + pop_hit.rect.w <= 1440.0 - 8.0 + 0.5);
+
+    // Active idle member exposes preset and Hand off now hits that emit SetContextConfig and Compact.
+    assert!(pop_frame.scene.hit_regions.iter().any(|h| h.action == "team:set_handoff"));
+    assert!(pop_frame.scene.hit_regions.iter().any(|h| h.action == "team:handoff_now"));
+
+    intents.clear();
+    app.handle_hit_action("team:set_handoff", "s-scout:70", &mut intents);
+    assert!(intents.iter().any(|i| matches!(
+        i,
+        ClientIntent::SetContextConfig { session_uid, limits, .. }
+            if session_uid == "s-scout" && limits.ratio == Some(70)
+    )));
+
+    intents.clear();
+    app.handle_hit_action("team:handoff_now", "s-scout", &mut intents);
+    assert!(intents.iter().any(|i| matches!(
+        i,
+        ClientIntent::Compact { session_uid, .. } if session_uid == "s-scout"
+    )));
+
+    // Bottom-of-viewport anchor flips upward cleanly within 8px viewport margin.
+    let mut bottom_scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+    let pal = crate::tokens::Palette2026::light();
+    let measure = vf_gpui::text::CachedTextMeasurer::new();
+    let mut plates = crate::ui::surface::Plates::default();
+    let vm = crate::deck_vm::build_member_context_popover(&app, "s-scout").unwrap();
+    crate::deck_popovers::render_context_popover(
+        &mut bottom_scene,
+        &pal,
+        &measure,
+        Rect::new(1360.0, 860.0, 44.0, 28.0),
+        &vm,
+        &mut plates,
+    );
+    let bottom_frame = bottom_scene.finish();
+    let bottom_pop = bottom_frame.hit_regions.iter().find(|h| h.action == "team:context_popover").unwrap();
+    assert!(bottom_pop.rect.y + bottom_pop.rect.h <= 860.0, "bottom anchor flips upward");
+    assert!(bottom_pop.rect.y >= 8.0);
+
+    // Roster scroll closes the popover when the roster is scrollable.
+    for i in 0..14 {
+        app.team.as_mut().unwrap().snapshot.members.push(serde_json::from_value(json!({
+            "session": format!("s-extra-{i}"), "name": format!("Worker-{i}"), "status": "active"
+        })).unwrap());
+    }
+    app.render_frame(1440.0, 900.0, 1.0);
+    let roster_rect = app.right_stage_metrics.team_roster_rect;
+    app.team_context_member = Some("s-lead".to_owned());
+    app.dispatch_ui_event(UiEvent::Wheel {
+        x: roster_rect.x + 20.0,
+        y: roster_rect.y + 20.0,
+        delta_x: 0.0,
+        delta_y: 40.0,
+        delta_mode: 0,
+    });
+    assert!(app.team_context_member.is_none());
+
+    // Retired member renders read-only with zero preset or handoff buttons.
+    let mut retired_scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+    let retired_vm = crate::deck_vm::build_member_context_popover(&app, "s-old").unwrap();
+    crate::deck_popovers::render_context_popover(
+        &mut retired_scene,
+        &pal,
+        &measure,
+        Rect::new(1360.0, 120.0, 44.0, 28.0),
+        &retired_vm,
+        &mut plates,
+    );
+    let retired_frame = retired_scene.finish();
+    assert!(retired_frame.hit_regions.iter().all(|h| h.action != "team:set_handoff" && h.action != "team:handoff_now"));
+}
+
+#[test]
+fn team_main_feed_is_pure_without_bento_or_lead_rows() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 10, "lead": "s-lead",
+        "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {"session": "s-w", "name": "Worker", "status": "active"}
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Run diagnostics", "created_ms": 100},
+            {"type": "run", "run": 1, "member": "s-w", "status": "failed", "at_ms": 200, "error": "connection reset"}
+        ]
+    })).unwrap());
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().all(|h| !h.action.starts_with("team:bento")));
+    assert!(frame.scene.hit_regions.iter().all(|h| h.action != "turn:toggle_work"));
+    let texts = drawn_texts(&frame);
+    assert!(texts.iter().any(|(t, _)| t == "connection reset"));
+    let card = crate::bridge::team::build_agent(app.team.as_ref().unwrap(), "s-w", None).unwrap();
+    assert_eq!(card.shape, crate::bridge::team::MemberShape::Failed);
+    assert_eq!(card.action_text, "connection reset");
+}
+
+#[test]
+fn team_preview_header_shows_stop_button_for_running_member() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 11, "lead": "s-lead",
+        "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active"},
+            {
+                "session": "s-w", "name": "Worker", "status": "active",
+                "run": {"id": 9, "epoch": 2, "status": "running", "owner": "local", "started_ms": 100}
+            }
+        ],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Start", "created_ms": 100}
+        ]
+    })).unwrap());
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:peek", "s-w", &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(
+        frame.scene.hit_regions.iter().any(|h| h.action == "team:stop_member" && h.payload == "s-w"),
+        "running member preview header must expose a visible Stop button"
+    );
+    intents.clear();
+    app.handle_hit_action("team:stop_member", "s-w", &mut intents);
+    assert!(intents.iter().any(|i| matches!(
+        i,
+        ClientIntent::StopTeamMembers { team_id: 11, targets }
+            if targets.len() == 1 && targets[0].session == "s-w" && targets[0].run == 9
+    )));
+}
+
+#[test]
+fn team_waiting_lead_disables_handoff_now_and_writes_pending_ratio() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 12, "lead": "s-lead",
+        "members": [
+            {
+                "session": "s-lead", "name": "Lead", "lead": true, "status": "active",
+                "run": {"id": 3, "epoch": 1, "status": "parked", "owner": "local", "started_ms": 100},
+                "context_used": 60000, "context_effective": 120000, "context_window": 200000,
+                "context_ratio": 60
+            },
+            {"session": "s-w", "name": "Worker", "status": "active"}
+        ],
+        "wait_for": [{"member": "s-lead", "kind": "member", "target": "s-w"}],
+        "main": [
+            {"type": "post", "message": 1, "to": "lead", "body": "Coordinate", "created_ms": 100}
+        ]
+    })).unwrap());
+
+    let vm = crate::deck_vm::build_member_context_popover(&app, "s-lead").unwrap();
+    assert!(vm.running, "waiting Lead must be treated as open run");
+    assert!(!vm.hand_off, "waiting Lead must disable Hand off now");
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:handoff_now", "s-lead", &mut intents);
+    assert!(intents.is_empty(), "waiting Lead must block Compact");
+
+    app.handle_hit_action("team:set_handoff", "s-lead:80", &mut intents);
+    assert!(intents.iter().any(|i| matches!(
+        i,
+        ClientIntent::SetContextConfig { session_uid, limits, .. }
+            if session_uid == "s-lead" && limits.ratio == Some(80)
+    )));
+    let lead = &app.team.as_ref().unwrap().snapshot.members[0];
+    assert_eq!(lead.context_pending_ratio, Some(80));
+    assert_eq!(lead.context_ratio, Some(60));
 }

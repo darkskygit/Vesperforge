@@ -68,6 +68,16 @@ pub struct ContextPopover {
     pub hand_off: bool,
     /// The `Speed` group under a hairline.
     pub speed: SpeedSection,
+    /// Team member name shown above `Context`, when opened from the team roster.
+    pub member_name: Option<String>,
+    /// Whether the team member is the lead.
+    pub member_is_lead: bool,
+    /// Session uid of the team member, used to route handoff actions.
+    pub member_session: Option<String>,
+    /// Read-only popover (retired or archived member): omits handoff controls.
+    pub read_only: bool,
+    /// Open below `anchor` and right-aligned to it when space permits, flipping above near the bottom.
+    pub prefer_below: bool,
 }
 
 /// Token weighted rates of the whole session and of its last turn. A `None` column has no
@@ -93,12 +103,19 @@ pub enum CacheLine {
 
 impl ContextPopover {
     pub fn height(&self) -> f32 {
-        let context = match (self.window, self.cache) {
-            (None, _) => CONTEXT_GAP_Y + CONTEXT_HEADER_H + CONTEXT_GAP_Y,
-            (Some(_), None) => CONTEXT_HANDOFF_Y + HANDOFF_ROW_H + CONTEXT_GAP_Y,
-            (Some(_), Some(_)) => CONTEXT_CACHE_Y + CONTEXT_CACHE_H + CONTEXT_GAP_Y,
+        let member_extra = if self.member_name.is_some() {
+            CONTEXT_HEADER_H + CONTEXT_GAP_Y
+        } else {
+            0.0
         };
-        context + SPEED_H
+        let context = match (self.window, self.read_only, self.cache) {
+            (None, _, _) => CONTEXT_GAP_Y + CONTEXT_HEADER_H + CONTEXT_GAP_Y,
+            (Some(_), true, None) => CONTEXT_BAR_Y + CONTEXT_BAR_H + CONTEXT_GAP_Y,
+            (Some(_), true, Some(_)) => CONTEXT_BAR_Y + CONTEXT_BAR_H + CONTEXT_GAP_Y + CONTEXT_CACHE_H + CONTEXT_GAP_Y,
+            (Some(_), false, None) => CONTEXT_HANDOFF_Y + HANDOFF_ROW_H + CONTEXT_GAP_Y,
+            (Some(_), false, Some(_)) => CONTEXT_CACHE_Y + CONTEXT_CACHE_H + CONTEXT_GAP_Y,
+        };
+        member_extra + context + SPEED_H
     }
 }
 
@@ -422,15 +439,72 @@ fn draw_context_popover(
     plates: &mut crate::ui::surface::Plates,
 ) {
     let h = ctx.height();
-    let x = anchor.x.min(scene.viewport_width() - POPOVER_VIEWPORT_MARGIN - CONTEXT_POPOVER_W).max(POPOVER_VIEWPORT_MARGIN);
-    let pop = Rect::new(x, anchor.y - h - POPOVER_ANCHOR_GAP, CONTEXT_POPOVER_W, h);
+    let vw = scene.viewport_width();
+    let vh = scene.viewport_height();
+    let (x, y) = if ctx.prefer_below {
+        let x = (anchor.right() - CONTEXT_POPOVER_W)
+            .min(vw - POPOVER_VIEWPORT_MARGIN - CONTEXT_POPOVER_W)
+            .max(POPOVER_VIEWPORT_MARGIN);
+        let below = anchor.bottom() + POPOVER_ANCHOR_GAP;
+        let y = if below + h <= vh - POPOVER_VIEWPORT_MARGIN {
+            below
+        } else {
+            (anchor.y - h - POPOVER_ANCHOR_GAP).max(POPOVER_VIEWPORT_MARGIN)
+        };
+        (x, y)
+    } else {
+        let x = anchor.x.min(vw - POPOVER_VIEWPORT_MARGIN - CONTEXT_POPOVER_W).max(POPOVER_VIEWPORT_MARGIN);
+        let y = (anchor.y - h - POPOVER_ANCHOR_GAP).max(POPOVER_VIEWPORT_MARGIN);
+        (x, y)
+    };
+    let pop = Rect::new(x, y, CONTEXT_POPOVER_W, h);
     float(scene, pal, pop, FloatKind::DeckMenu, FloatDepth::Base, plates);
-    block_hits(scene, pop, "composer:usage_popover");
+    let surface_action = if ctx.member_session.is_some() {
+        "team:context_popover"
+    } else {
+        "composer:usage_popover"
+    };
+    block_hits(scene, pop, surface_action);
+
+    let mut top_extra = 0.0;
+    if let Some(member_name) = &ctx.member_name {
+        let ui_tm = TypeRole::Ui.metrics();
+        let name_y = pop.y + CONTEXT_GAP_Y;
+        let badge_style = crate::ui::BadgeStyle::new(pal.fg2, TypeRole::Meta.metrics()).fill(pal.sel);
+        let badge_w = if ctx.member_is_lead {
+            crate::ui::badge_width(measurer, "lead", badge_style) + 6.0
+        } else {
+            0.0
+        };
+        let max_name_w = (pop.w - 2.0 * CONTEXT_PAD_X - badge_w).max(40.0);
+        let shown = truncate_end(measurer, member_name, ui_tm.size, false, FontWeight::Medium, max_name_w);
+        crate::ui::label_in(
+            scene,
+            Rect::new(pop.x + CONTEXT_PAD_X, name_y, max_name_w, CONTEXT_HEADER_H),
+            &shown,
+            pal.fg1,
+            ui_tm,
+            FontWeight::Medium,
+            TextAlign::Left,
+        );
+        if ctx.member_is_lead {
+            let tag_x = pop.x + CONTEXT_PAD_X + measurer.measure_width(&shown, ui_tm.size, false, FontWeight::Medium) + 6.0;
+            let tag_w = crate::ui::badge_width(measurer, "lead", badge_style);
+            crate::ui::badge(
+                scene,
+                measurer,
+                Rect::new(tag_x, name_y + (CONTEXT_HEADER_H - ui_tm.line_height) * 0.5, tag_w, ui_tm.line_height),
+                "lead",
+                badge_style,
+            );
+        }
+        top_extra = CONTEXT_HEADER_H + CONTEXT_GAP_Y;
+    }
 
     let label_tm = TypeRole::Meta.metrics();
     let val_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let val_y = pop.y + CONTEXT_GAP_Y;
+    let val_y = pop.y + top_extra + CONTEXT_GAP_Y;
     let label_y = val_y + (val_tm.line_height - label_tm.line_height) * 0.5;
     let mut hx = pop.x + CONTEXT_PAD_X;
     scene.text(hx, label_y, "Context", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
@@ -454,13 +528,13 @@ fn draw_context_popover(
     let of_y = val_y + (val_tm.line_height - meta_tm.line_height) * 0.5;
     scene.text(pop.right() - CONTEXT_PAD_X - of_w, of_y, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     if let Some(hard) = ctx.hard {
-        let r = Rect::new(pop.right() - 16.0 - of_w, pop.y + 6.0, of_w + 8.0, 24.0);
+        let r = Rect::new(pop.right() - 16.0 - of_w, pop.y + top_extra + 6.0, of_w + 8.0, 24.0);
         let tip = format!("Hard cap {}", crate::composer::format_tokens(hard));
-        crate::ui::inert_with_tooltip(scene, r, "composer:context_cap", "composer:usage_popover", &tip);
+        crate::ui::inert_with_tooltip(scene, r, "composer:context_cap", surface_action, &tip);
     }
 
     // The cached prefix is the darker part of the fill.
-    let bar = Rect::new(pop.x + CONTEXT_PAD_X, pop.y + CONTEXT_BAR_Y, pop.w - 2.0 * CONTEXT_PAD_X, CONTEXT_BAR_H);
+    let bar = Rect::new(pop.x + CONTEXT_PAD_X, pop.y + top_extra + CONTEXT_BAR_Y, pop.w - 2.0 * CONTEXT_PAD_X, CONTEXT_BAR_H);
     scene.fill_rect(bar, pal.line2, crate::tokens::capsule_radius(CONTEXT_BAR_H));
     if ctx.fraction > 0.001 {
         let fill_w = (bar.w * ctx.fraction.clamp(0.0, 1.0)).max(3.0);
@@ -473,39 +547,52 @@ fn draw_context_popover(
     let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
     crate::ui::input::track_marker(scene, pal, bar, tick_x, true);
 
-    // One 22px row: every part is centered on the same line.
-    let now = ButtonSpec::new(
-        ButtonKind::Ghost.style().compact().disabled(ctx.running || !ctx.hand_off).link_ink(),
-        "Hand off now",
-    ).meta();
-    let mut row = InlineRow::new(
-        Rect::new(pop.x, pop.y + CONTEXT_HANDOFF_Y, pop.w, HANDOFF_ROW_H),
-        CONTEXT_PAD_X,
-        CONTEXT_HANDOFF_PAD_R,
-        CONTEXT_GAP_Y,
-    );
-    let now_rect = row.take_right(now.width(measurer));
-    let lead = row.take_left(measurer.measure_width("Hand off at", label_tm.size, false, FontWeight::Regular));
-    crate::ui::label_in(scene, lead, "Hand off at", pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
-    let mut presets = InlineRow::new(row.rest(), 0.0, 0.0, 4.0);
-    for val in [40u8, 60, 80] {
-        let state = if ctx.preset == val {
-            PresetState::Active
-        } else if ctx.pending == Some(val) {
-            PresetState::Pending
-        } else {
-            PresetState::Idle
+    if !ctx.read_only {
+        // One 22px row: every part is centered on the same line.
+        let now = ButtonSpec::new(
+            ButtonKind::Ghost.style().compact().disabled(ctx.running || !ctx.hand_off).link_ink(),
+            "Hand off now",
+        ).meta();
+        let mut row = InlineRow::new(
+            Rect::new(pop.x, pop.y + top_extra + CONTEXT_HANDOFF_Y, pop.w, HANDOFF_ROW_H),
+            CONTEXT_PAD_X,
+            CONTEXT_HANDOFF_PAD_R,
+            CONTEXT_GAP_Y,
+        );
+        let now_rect = row.take_right(now.width(measurer));
+        let lead = row.take_left(measurer.measure_width("Hand off at", label_tm.size, false, FontWeight::Regular));
+        crate::ui::label_in(scene, lead, "Hand off at", pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
+        let mut presets = InlineRow::new(row.rest(), 0.0, 0.0, 4.0);
+        for val in [40u8, 60, 80] {
+            let state = if ctx.preset == val {
+                PresetState::Active
+            } else if ctx.pending == Some(val) {
+                PresetState::Pending
+            } else {
+                PresetState::Idle
+            };
+            let hit = match &ctx.member_session {
+                Some(uid) => ButtonHit::new("team:set_handoff", format!("{uid}:{val}")),
+                None => ButtonHit::new("composer:set_handoff", val.to_string()),
+            };
+            preset_chip(scene, pal, presets.take_left(HANDOFF_PRESET_W), &format!("{val}%"), state, hit);
+        }
+        // A text key needs no tooltip, so nothing covers the numbers above it.
+        let now_hit = match &ctx.member_session {
+            Some(uid) => ButtonHit::new("team:handoff_now", uid.clone()),
+            None => ButtonHit::new("composer:handoff_now", ""),
         };
-        preset_chip(scene, pal, presets.take_left(HANDOFF_PRESET_W), &format!("{val}%"), state,
-            ButtonHit::new("composer:set_handoff", val.to_string()));
+        let now_hit = if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit };
+        now.render(scene, pal, measurer, now_rect, Some(now_hit));
     }
-    // A text key needs no tooltip, so nothing covers the numbers above it.
-    let now_hit = ButtonHit::new("composer:handoff_now", "");
-    let now_hit = if ctx.running { now_hit.tip("Wait for the current run to finish", None) } else { now_hit };
-    now.render(scene, pal, measurer, now_rect, Some(now_hit));
 
     if let Some(line) = ctx.cache {
-        draw_cache_line(scene, pal, measurer, pop, line);
+        let cache_y = if ctx.read_only {
+            pop.y + top_extra + CONTEXT_BAR_Y + CONTEXT_BAR_H + CONTEXT_GAP_Y
+        } else {
+            pop.y + top_extra + CONTEXT_CACHE_Y
+        };
+        draw_cache_line(scene, pal, measurer, pop, cache_y, surface_action, line);
     }
     draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
 }
@@ -595,11 +682,18 @@ fn draw_speed_section(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
 
 /// The `Cached` line: a swatch in the color of the bar's cached part, the label, the share and
 /// the cached tokens. Its tooltip says what the share means.
-fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, pop: Rect, line: CacheLine) {
+fn draw_cache_line(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    pop: Rect,
+    ky: f32,
+    surface_action: &str,
+    line: CacheLine,
+) {
     let label_tm = TypeRole::Meta.metrics();
     let val_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let ky = pop.y + CONTEXT_CACHE_Y;
     let (swatch, value, value_fg, tokens, tip) = match line {
         CacheLine::Hit { percent, tokens } => (
             pal.fg2,
@@ -623,7 +717,7 @@ fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn T
         scene.text(pop.right() - CONTEXT_PAD_X - tw, ky, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     }
     let row = Rect::new(pop.x + 8.0, ky - 4.0, pop.w - 16.0, 24.0);
-    crate::ui::inert_with_tooltip(scene, row, "composer:context_cache", "composer:usage_popover", tip);
+    crate::ui::inert_with_tooltip(scene, row, "composer:context_cache", surface_action, tip);
 }
 
 /// Slides a value to a new target over a fixed time, such as the handoff tick over `M_ENTER`

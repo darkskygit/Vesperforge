@@ -451,8 +451,11 @@ test("HTTP intent fences reject stale requests and replies at each address scope
     [{ kind: "revoke_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
     [{ kind: "restore_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
     [{ kind: "apply_worktree", ...session }, ["generation", "session", "loading"], "apply"],
-    ...["select_model", "set_context_config", "compact"].map((kind) =>
+    [{ kind: "select_model", ...branch, command: { type: "select_model" } }, ["generation", "session", "branch", "team", "loading"], "command"],
+    ...["set_context_config", "compact"].map((kind) =>
       [{ kind, ...branch, command: { type: kind } }, ["generation", "session", "branch", "team", "loading"], "command"]),
+    ...["set_context_config", "compact"].map((kind) =>
+      [{ kind, ...member, branch_id: "main", command: { type: kind } }, ["generation", "session", "team", "loading"], "team_snapshot"]),
     [{ kind: "load_member_patch", ...member }, ["generation", "session", "team", "loading"], "patch"],
     [{ kind: "load_member_peek", session_uid: "member" }, ["generation", "session", "team", "peek", "loading"], "peek"],
   ];
@@ -464,12 +467,14 @@ test("HTTP intent fences reject stale requests and replies at each address scope
     for (const address of ["current", "generation", "session", "branch", "team", "peek", "loading"]) {
       for (const phase of ["before request", "awaiting response body"]) {
         if (intent.kind === "load_member_peek" && address === "team" && phase === "before request") continue;
+        if (settled === "command" && (intent.kind === "set_context_config" || intent.kind === "compact") &&
+          address === "team" && phase === "before request") continue;
         body = Promise.withResolvers();
         reading = Promise.withResolvers();
         events.length = calls.length = 0;
         context.addressGeneration = 0;
         context.addressLoad = null;
-        const onTeam = intent.kind.startsWith("load_member_");
+        const onTeam = intent.kind.startsWith("load_member_") || settled === "team_snapshot";
         Object.assign(context.client, {
           active_session_uid: () => "example",
           active_branch_id: () => "main",
@@ -481,6 +486,7 @@ test("HTTP intent fences reject stale requests and replies at each address scope
           set_member_peek_json: () => events.push("peek"),
         });
         context.loadBranchSnapshot = () => events.push("snapshot");
+        context.loadTeamSnapshot = () => events.push("team_snapshot");
         const change = {
           current() {},
           generation: () => { context.addressGeneration += 1; },

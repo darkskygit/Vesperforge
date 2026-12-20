@@ -3,39 +3,105 @@ use crate::bridge::turn_detail;
 use crate::inspector::RightStageMode;
 
 impl VfWebApp {
-    pub(crate) fn close_turn_detail(&mut self) -> bool {
-        if !matches!(self.right_stage, RightStageMode::TurnDetail { .. }) {
-            return false;
+    pub(crate) fn turn_detail_state(&self) -> Option<&crate::state::ClientState> {
+        match &self.right_stage {
+            RightStageMode::TurnDetail { member_session: Some(uid), .. } => {
+                if self.team.as_ref().is_some_and(|team| team.snapshot.lead == *uid) {
+                    Some(&self.state)
+                } else {
+                    self.peek_stream.as_deref().filter(|state| state.matches_session(uid))
+                }
+            }
+            RightStageMode::TurnDetail { member_session: None, .. } => Some(&self.state),
+            _ => None,
         }
-        self.right_stage = RightStageMode::Details;
+    }
+
+    pub(crate) fn close_turn_detail(&mut self) -> bool {
+        let member = match &self.right_stage {
+            RightStageMode::TurnDetail { member_session, .. } => member_session.clone(),
+            _ => return false,
+        };
+        if let Some(uid) = member {
+            self.team_selected_member = Some(uid);
+            self.right_stage = RightStageMode::Team;
+        } else {
+            self.right_stage = RightStageMode::Details;
+        }
         self.turn_detail.reset();
         self.clear_text_selection();
         true
     }
 
     pub(super) fn open_turn_detail(&mut self, turn: i64, step: Option<i64>, intents: &mut Vec<ClientIntent>) {
-        if self.address_loading || self.team.is_some() {
+        if self.address_loading {
+            return;
+        }
+        if self.team.is_some() {
+            if let Some(uid) = self.active_member_peek().map(str::to_owned) {
+                self.open_member_turn_detail(&uid, turn, step, intents);
+            }
             return;
         }
         let Some(turn) = self.state.path_to_node(turn).into_iter().rev().find(|node| turn_detail::is_turn_start(node)).map(|node| node.id)
         else {
             return;
         };
-        self.present_turn_detail(turn, None, step, intents);
+        self.present_turn_detail(turn, None, None, step, intents);
+    }
+
+    pub(super) fn open_member_turn_detail(
+        &mut self,
+        member_session: &str,
+        turn: i64,
+        step: Option<i64>,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        if self.address_loading || self.team.is_none() {
+            return;
+        }
+        let is_lead = self.team.as_ref().is_some_and(|team| team.snapshot.lead == member_session);
+        let state = if is_lead {
+            Some(&self.state)
+        } else {
+            self.peek_stream.as_deref().filter(|s| s.matches_session(member_session))
+        };
+        let Some(state) = state else { return };
+        let Some(turn) = state
+            .path_to_node(turn)
+            .into_iter()
+            .rev()
+            .find(|node| turn_detail::is_turn_start(node))
+            .map(|node| node.id)
+        else {
+            return;
+        };
+        self.team_selected_member = Some(member_session.to_owned());
+        self.present_turn_detail(turn, Some(member_session.to_owned()), None, step, intents);
     }
 
     pub(super) fn open_tree_turn_detail(&mut self, turn: i64, tip: i64, intents: &mut Vec<ClientIntent>) {
-        self.present_turn_detail(turn, Some(tip), None, intents);
+        self.present_turn_detail(turn, None, Some(tip), None, intents);
     }
 
-    fn present_turn_detail(&mut self, turn: i64, tip: Option<i64>, step: Option<i64>, intents: &mut Vec<ClientIntent>) {
-        if self.right_stage != (RightStageMode::TurnDetail { turn }) || self.turn_detail.tree_tip != tip {
-            self.right_stage = RightStageMode::TurnDetail { turn };
+    fn present_turn_detail(
+        &mut self,
+        turn: i64,
+        member_session: Option<String>,
+        tip: Option<i64>,
+        step: Option<i64>,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let next = RightStageMode::TurnDetail { turn, member_session };
+        if self.right_stage != next || self.turn_detail.tree_tip != tip {
+            self.right_stage = next;
             self.turn_detail.reset();
             self.turn_detail.tree_tip = tip;
             self.clear_text_selection();
         }
-        self.set_focused_node(Some(turn));
+        if matches!(self.right_stage, RightStageMode::TurnDetail { member_session: None, .. }) {
+            self.set_focused_node(Some(turn));
+        }
         if let Some(step) = step {
             self.turn_detail.expanded.insert(step);
             self.turn_detail.focused = Some(step);
@@ -114,15 +180,32 @@ impl VfWebApp {
                 }
             }
             "detail:copy" => {
-                self.handle_hit_action("turn:copy", &turn.to_string(), intents);
-                self.turn_detail.copied_at = Some(self.now_ms);
+                if let Some(state) = self.turn_detail_state() {
+                    let nodes = turn_detail::turn_nodes(state, turn);
+                    let reply: String = nodes
+                        .iter()
+                        .filter(|n| n.kind == vf_harness_proto::tree::NodeKind::Assistant && !n.body.trim().is_empty())
+                        .map(|n| n.body.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let text = if reply.is_empty() {
+                        nodes.first().map(|n| n.body.clone()).unwrap_or_default()
+                    } else {
+                        reply
+                    };
+                    if !text.is_empty() {
+                        intents.push(ClientIntent::CopyText { text });
+                        self.turn_detail.copied_at = Some(self.now_ms);
+                    }
+                }
             }
             "detail:all" | "detail:copy_well" | "detail:key" => {
-                let nodes = turn_detail::turn_nodes(&self.state, turn);
-                let detail = nodes.last().and_then(|tip| ui.detail(&tip.session_uid, turn, tip.id)).cloned();
-                let preview = detail.is_none().then(|| turn_detail::preview(&self.state, &nodes, live)).flatten();
+                let Some(state) = self.turn_detail_state() else { return };
+                let nodes = turn_detail::turn_nodes(state, turn);
+                let detail = nodes.last().and_then(|tip| self.turn_detail.detail(&tip.session_uid, turn, tip.id)).cloned();
+                let preview = detail.is_none().then(|| turn_detail::preview(state, &nodes, live)).flatten();
                 let Some(view) = detail.as_ref().map(|d| &d.wire).or(preview.as_ref()) else { return };
-                if let Some(text) = crate::turn_detail::interact(ui, view, action, payload) {
+                if let Some(text) = crate::turn_detail::interact(&mut self.turn_detail, view, action, payload) {
                     intents.push(ClientIntent::CopyText { text });
                 }
             }
