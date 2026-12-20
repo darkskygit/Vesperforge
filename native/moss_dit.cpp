@@ -320,12 +320,16 @@ bool has_int8_convrot_weights(const Weights& w) {
     return false;
 }
 
+bool is_moss_u8_metadata_key(std::string_view name) {
+    return name.ends_with(".comfy_quant") || name.ends_with(".comfy_attention.config");
+}
+
 void validate_and_prepare_dit_weights(Weights& w) {
     for (const auto& [name, tensor] : w.tensors) {
-        if (tensor.dtype() == mx::uint8 && !name.ends_with(".comfy_quant")) {
+        if (tensor.dtype() == mx::uint8 && !is_moss_u8_metadata_key(name)) {
             throw std::runtime_error(
                 "Unsupported uint8 MOSS DiT tensor " + name
-                + " (only .comfy_quant metadata may be uint8)");
+                + " (only .comfy_quant or .comfy_attention.config metadata may be uint8)");
         }
     }
     vf::image_proj::prepare_convrot_weights(w);

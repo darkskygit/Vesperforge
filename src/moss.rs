@@ -1601,12 +1601,16 @@ fn shape_to_i32(shape: &[usize], name: &str) -> Result<Vec<i32>> {
         .collect()
 }
 
+fn is_moss_u8_metadata_key(name: &str) -> bool {
+    name.ends_with(".comfy_quant") || name.ends_with(".comfy_attention.config")
+}
+
 fn collect_dit_loadable_tensors(header: &crate::moss_lora::SafetensorsHeader) -> Result<Vec<String>> {
     let mut names = Vec::with_capacity(header.tensors.len());
     for (name, meta) in &header.tensors {
-        if meta.dtype == SafetensorsDType::U8 && !name.ends_with(".comfy_quant") {
+        if meta.dtype == SafetensorsDType::U8 && !is_moss_u8_metadata_key(name) {
             return Err(format!(
-                "MOSS DiT rejects unsupported U8 tensor `{name}` (only .comfy_quant metadata may use U8)"
+                "MOSS DiT rejects unsupported U8 tensor `{name}` (only .comfy_quant or .comfy_attention.config metadata may use U8)"
             )
             .into());
         }
@@ -1733,22 +1737,24 @@ mod tests {
     }
 
     #[test]
-    fn dit_loadable_tensors_rejects_non_comfy_quant_u8_weights() {
+    fn dit_loadable_tensors_allows_u8_metadata_and_rejects_u8_weights() {
         let valid = make_synthetic_header(&[
             ("video_embedder.weight", "BF16", &[16, 8]),
             ("layers.0.proj.qkv.weight", "I8", &[48, 16]),
             ("layers.0.proj.qkv.weight_scale", "F32", &[48, 1]),
             ("layers.0.proj.qkv.comfy_quant", "U8", &[16]),
+            ("layers.0.comfy_attention.config", "U8", &[24]),
         ]);
         let names = collect_dit_loadable_tensors(&valid).unwrap();
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
 
         let invalid = make_synthetic_header(&[
             ("layers.0.proj.qkv.weight", "U8", &[48, 8]),
             ("layers.0.proj.qkv.comfy_quant", "U8", &[16]),
+            ("layers.0.comfy_attention.config", "U8", &[24]),
         ]);
         let err = collect_dit_loadable_tensors(&invalid)
-            .expect_err("non-.comfy_quant U8 tensor must be rejected");
+            .expect_err("non-metadata U8 tensor must be rejected");
         assert!(err.to_string().contains("layers.0.proj.qkv.weight"));
     }
 

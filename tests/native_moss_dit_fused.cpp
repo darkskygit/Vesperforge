@@ -267,12 +267,22 @@ Array make_comfy_quant_u8() {
     return arr;
 }
 
+Array make_comfy_attention_config_u8() {
+    static constexpr const char kJson[] = R"({"backend":"sdpa"})";
+    const auto* ptr = reinterpret_cast<const uint8_t*>(kJson);
+    const int len = static_cast<int>(std::strlen(kJson));
+    auto arr = Array(ptr, {len}, mx::uint8);
+    mx::eval(arr);
+    return arr;
+}
+
 Weights make_synthetic_convrot_dit_weights(int num_layers, int hidden, int head_dim, int ffn,
                                            int text_in, int latent_ch,
                                            mx::Dtype boundary_dtype = mx::float32) {
     Weights w;
     uint64_t seed = 7000;
     const auto cq = make_comfy_quant_u8();
+    const auto attn_cfg = make_comfy_attention_config_u8();
     auto add_dense = [&](const std::string& name, const mx::Shape& shape, float scale,
                          mx::Dtype dt) {
         ++seed;
@@ -315,6 +325,7 @@ Weights make_synthetic_convrot_dit_weights(int num_layers, int hidden, int head_
         add_dense(p + ".norm2.weight", {hidden}, 1.0f, boundary_dtype);
         add_dense(p + ".q_norm.weight", {head_dim}, 1.0f, boundary_dtype);
         add_dense(p + ".k_norm.weight", {head_dim}, 1.0f, boundary_dtype);
+        w.tensors.emplace(p + ".comfy_attention.config", attn_cfg);
     }
 
     add_convrot("text_embedder.proj", hidden, text_in, true, false);
@@ -329,6 +340,7 @@ Weights make_synthetic_convrot_dit_weights(int num_layers, int hidden, int head_
         add_dense(p + ".norm2.weight", {hidden}, 1.0f, boundary_dtype);
         add_dense(p + ".q_norm.weight", {head_dim}, 1.0f, boundary_dtype);
         add_dense(p + ".k_norm.weight", {head_dim}, 1.0f, boundary_dtype);
+        w.tensors.emplace(p + ".comfy_attention.config", attn_cfg);
     }
     add_dense("time_embedding.0.weight", {hidden, 256}, 0.03f, boundary_dtype);
     add_dense("time_embedding.0.bias", {hidden}, 0.01f, boundary_dtype);
@@ -655,7 +667,7 @@ bool test_convrot_w8a8_parity() {
         }
     }
 
-    // 6. Non-.comfy_quant uint8 weight tensor must fail closed.
+    // 6. Non-metadata uint8 weight tensor must fail closed.
     {
         Weights bad_w = clone_weights(raw);
         auto bad_u8 = mx::zeros({16, 16}, mx::uint8);
@@ -669,10 +681,10 @@ bool test_convrot_w8a8_parity() {
             rejected = true;
         }
         if (!rejected) {
-            std::fprintf(stderr, "FAIL convrot_reject_u8: expected non-.comfy_quant uint8 rejection\n");
+            std::fprintf(stderr, "FAIL convrot_reject_u8: expected non-metadata uint8 rejection\n");
             return false;
         }
-        std::printf("convrot_reject_non_comfy_u8: rejected as expected\n");
+        std::printf("convrot_reject_non_metadata_u8: rejected as expected\n");
     }
 
     // 7. Dense BF16 precast_f32 staged exact restore must not re-run BF16-only
