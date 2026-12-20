@@ -330,7 +330,10 @@ void test_nax_poisoned_pool(Shape shape) {
                 } while (mx::get_cache_memory() < old_cache);
             };
             seed(rows * n, uint16_t(0x7fc0), half_buffers);
-            seed(gpu::nax_scratch_size(n, rows, splits, xgroups), uint32_t(0x7fc00000), float_buffers);
+            if (splits > 1) {
+                seed(gpu::nax_scratch_size(n, rows, splits, xgroups), uint32_t(0x7fc00000), float_buffers);
+                seed(n / 128, uint32_t(0xdeadbeefu), float_buffers);
+            }
             if (!fused) {
                 seed(rows * k, uint16_t(0x7fc0), half_buffers);
                 seed(rows * xgroups, uint32_t(0x7fc00000), float_buffers);
@@ -345,10 +348,11 @@ void test_nax_poisoned_pool(Shape shape) {
             return std::find(seeds.begin(), seeds.end(), reinterpret_cast<uintptr_t>(ptr)) != seeds.end();
         };
         require(reused(output[0].data<Bf>(), half_buffers), label + " output must reuse poisoned memory");
-        require(reused(output[1].data<float>(), float_buffers), label + " scratch must reuse poisoned memory");
         if (splits == 1) {
-            require(std::bit_cast<uint32_t>(output[1].data<float>()[0]) == 0x7fc00000u,
-                    label + " single-split scratch must stay untouched");
+            require(output.size() == 1u, label + " single-split must not allocate scratch");
+        } else {
+            require(output.size() == 2u, label + " multi-split must return scratch");
+            require(reused(output[1].data<float>(), float_buffers), label + " scratch must reuse poisoned memory");
         }
         if (!fused) {
             require(reused(rotated[0].data<mx::float16_t>(), half_buffers), label + " FP16 rotation buffer reuse");
@@ -755,6 +759,22 @@ void test_nax_size_bounds() {
     };
     require(!gpu::nax_rows_supported(extreme),
             "extreme K=32896 rot=128 exceeding 32 KiB xsum_t TG SRAM must be rejected");
+    vf::TrellisLinearEntry wide_extreme{
+        TrellisCode::T2, 65536, 33024, 128,
+        Array(0), Array(0), Array(0), Array(0), Array(0),
+    };
+    require(!gpu::nax_rows_supported(wide_extreme),
+            "wide extreme N=65536 K=33024 rot=128 exceeding TG SRAM must skip nax_rows");
+    require(gpu::dense_prefill_nax_fallback(wide_extreme, 4),
+            "wide extreme N=65536 K=33024 rot=128 M=4 must fall back to dense_prefill_nax");
+    require(gpu::dense_prefill_nax_fallback(wide_extreme, 16),
+            "wide extreme N=65536 K=33024 rot=128 M=16 must fall back to dense_prefill_nax");
+    vf::TrellisLinearEntry normal_shape{
+        TrellisCode::T2p5, 5120, 5120, 1024,
+        Array(0), Array(0), Array(0), Array(0), Array(0),
+    };
+    require(!gpu::dense_prefill_nax_fallback(normal_shape, 16),
+            "normal 5120x5120 shape must not trigger oversized-partial prefill fallback");
     std::cout << "NAX scratch overflow and TG SRAM size bounds passed\n";
 }
 
@@ -767,7 +787,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     require(gpu::nax_fuses_rotation(3, 2048, 512), "m_cap=3 kr=2048 must fuse rotation");
     require(!gpu::nax_fuses_rotation(4, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
     require(!gpu::nax_fuses_rotation(6, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
-    // Verify nax_split_k and nax_rows_supported fixes (K=2304 -> KR=768, N=128, rot=512/2048/8192).
+    // Verify nax_split_k and nax_rows_supported (K=2304 -> KR=2304, N=128, rot=512/2048/8192).
     {
         std::mt19937 rng(777);
         for (const auto& [shape, want_kr] : {
@@ -775,16 +795,57 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
                  std::pair{Shape{128, 1024, 512}, 1024},
                  std::pair{Shape{128, 1280, 256}, 1280},
                  std::pair{Shape{128, 2048, 2048}, 2048},
-                 std::pair{Shape{128, 2304, 256}, 768},
+                 std::pair{Shape{128, 2304, 256}, 2304},
                  std::pair{Shape{128, 5120, 1024}, 1024},
                  std::pair{Shape{128, 8192, 4096}, 2048},
                  std::pair{Shape{128, 8192, 8192}, 2048},
+                 std::pair{Shape{5120, 2304, 256}, 2304},
              }) {
-            auto w = make_weights(TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
-            const auto& tr = *w.trellis_linear("proj");
+            vf::TrellisLinearEntry tr{
+                TrellisCode::T2p5, shape.n, shape.k, shape.rot,
+                Array(0), Array(0), Array(0), Array(0), Array(0),
+            };
             require(gpu::nax_split_k(tr) == want_kr, "nax_split_k mismatch");
             require(gpu::nax_rows_supported(tr), "nax_rows_supported must accept all legal Trellis dense shapes");
         }
+        // Repeated consecutive nax_rows calls (batched in one eval and sequential evals) must not
+        // suffer stale atomic arrival counters or uninitialized scratch corruption.
+        for (const Shape shape : {Shape{5120, 2304, 256}, Shape{2048, 5120, 1024}, Shape{5120, 8192, 4096}}) {
+            auto w = make_weights(TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
+            const auto& tr = *w.trellis_linear("proj");
+            for (const int rows : {1, 4}) {
+                std::vector<Array> xs;
+                std::vector<Array> refs;
+                std::vector<Array> batched;
+                xs.reserve(8);
+                refs.reserve(8);
+                batched.reserve(8);
+                for (int iter = 0; iter < 8; ++iter) {
+                    std::vector<Bf> vals(size_t(rows) * shape.k);
+                    for (auto& v : vals) v = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+                    xs.emplace_back(vals.data(), mx::Shape{rows, shape.k}, mx::bfloat16);
+                    refs.push_back(gpu::dense_decode(tr, xs.back()));
+                    batched.push_back(gpu::nax_rows(tr, xs.back()));
+                }
+                mx::eval(refs);
+                mx::eval(batched);
+                for (int iter = 0; iter < 8; ++iter) {
+                    equal_bits({batched[iter].data<Bf>(), batched[iter].size()},
+                               {refs[iter].data<Bf>(), refs[iter].size()},
+                               "batched consecutive nax_rows N=" + std::to_string(shape.n) +
+                                   " K=" + std::to_string(shape.k) + " M=" + std::to_string(rows) +
+                                   " iter=" + std::to_string(iter));
+                    const auto seq = gpu::nax_rows(tr, xs[iter]);
+                    mx::eval(seq);
+                    equal_bits({seq.data<Bf>(), seq.size()},
+                               {refs[iter].data<Bf>(), refs[iter].size()},
+                               "sequential consecutive nax_rows N=" + std::to_string(shape.n) +
+                                   " K=" + std::to_string(shape.k) + " M=" + std::to_string(rows) +
+                                   " iter=" + std::to_string(iter));
+                }
+            }
+        }
+        std::cout << "NAX split_k (KR=2304) and consecutive atomic counter parity passed\n";
     }
     constexpr Shape shapes[] = {
         {128, 512, 128},
@@ -800,6 +861,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
         for (const auto code : codes) test_nax_widths(code, shape);
     }
     for (const auto index : {2, 3, 4, 5, 7}) test_nax_poisoned_pool(shapes[index]);
+    test_nax_poisoned_pool(Shape{5120, 5120, 1024});
     test_nax_signed_zero_bits();
 }
 
