@@ -630,6 +630,7 @@ fn commit_retirement(
         seq: None,
         applied: Some(*applied),
         diff_stats: Some(*stats),
+        error: None,
     };
     envs.push(mail::member_event(
         tx,

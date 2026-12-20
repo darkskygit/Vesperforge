@@ -192,6 +192,7 @@
       "activity": null,
       "brief_summary": "Coordinate the release",
       "context_effective": null,
+      "context_ratio": 60,
       "context_used": 0,
       "context_window": null,
       "diff_stats": {
@@ -213,6 +214,7 @@
       "activity": null,
       "brief_summary": "Check the result",
       "context_effective": null,
+      "context_ratio": 60,
       "context_used": 0,
       "context_window": null,
       "diff_stats": {
@@ -234,6 +236,7 @@
       "activity": null,
       "brief_summary": "Write the notes",
       "context_effective": null,
+      "context_ratio": 60,
       "context_used": 0,
       "context_window": null,
       "diff_stats": {

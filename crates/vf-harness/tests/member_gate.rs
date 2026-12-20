@@ -110,10 +110,6 @@ fn commands(addr: &SessionAddr, call: i64, at: i64) -> Vec<KernelCommand> {
             },
             decision: ApprovalDecision::Allow,
         },
-        KernelCommand::Compact {
-            addr: addr.clone(),
-            op: op("compact"),
-        },
         KernelCommand::Fork {
             addr: addr.clone(),
             op: op("fork"),
@@ -340,6 +336,25 @@ async fn all_fronts_reject_member_mutation() {
         }
     }
     assert_eq!(checked, 2 * commands(&member, member_call, member_at).len());
+
+    // Compact on a running member waiting for approval returns 409 busy and leaves DB untouched.
+    let busy_compact = KernelCommand::Compact {
+        addr: member.clone(),
+        op: OpId("member-busy-compact".to_owned()),
+    };
+    let err = kernel.dispatch(busy_compact.clone()).await.unwrap_err();
+    assert_eq!(err.code(), "busy", "{err}");
+    let resp = http
+        .post(format!("{base}/v1/commands"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_string(&busy_compact).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    assert_eq!(body["code"], "busy", "{body}");
+    assert_eq!(state(&conn, member_id), before);
 
     // Host entry points: attach, safe mode and ACP load, resume and new prompts.
     for addr in [&member, &lead] {
@@ -621,13 +636,6 @@ async fn recovery_keeps_members_linear() {
                 .rollback_undo_preflight(addr, FileRollbackUndoPreflight { record: tip })
                 .unwrap_err(),
             kernel
-                .dispatch(KernelCommand::Compact {
-                    addr: addr.clone(),
-                    op: OpId(format!("{}-compact", addr.session)),
-                })
-                .await
-                .unwrap_err(),
-            kernel
                 .dispatch(KernelCommand::FileRollback {
                     addr: addr.clone(),
                     op: OpId(format!("{}-rollback", addr.session)),
@@ -641,6 +649,14 @@ async fn recovery_keeps_members_linear() {
         for err in errors {
             assert_eq!(err.code(), "member_session", "{err}");
         }
+        let compact_err = kernel
+            .dispatch(KernelCommand::Compact {
+                addr: addr.clone(),
+                op: OpId(format!("{}-compact", addr.session)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(compact_err.code(), "conflict", "{compact_err}");
         kernel.refresh_workspace_plugins(addr).await.unwrap();
         kernel.restore_host_overlay(addr).unwrap();
     }
@@ -760,4 +776,142 @@ async fn member_runs_never_branch_or_park() {
             assert_eq!(errors, vec!["member_session".to_owned()]);
         }
     }
+}
+
+#[tokio::test]
+async fn member_context_control_and_idle_handoff_boundaries() {
+    struct HandoffModel;
+    impl Model for HandoffModel {
+        fn family(&self) -> &str { "handoff" }
+        fn complete<'a>(
+            &'a self,
+            _: ModelRequest,
+            _: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(async {
+                Ok(ModelTurn {
+                    text: "## Goal\nContinue work.\n## Corrections in force\nNone.\n## Done and evidence\nDone.\n## Files and side effects\nNone.\n## Open items and waits\nWaiting on request #9.\n## Next step\nShip.\n## Do not redo\nNone.".to_owned(),
+                    ..ModelTurn::default()
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: dir.path().join("data"),
+        model: Arc::new(HandoffModel),
+        registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
+        log_poll: None,
+    }).unwrap();
+    let lead = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+    let worker = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+    let exited = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let (lead_id, worker_id, exited_id) = (
+        session_id(&conn, &lead),
+        session_id(&conn, &worker),
+        session_id(&conn, &exited),
+    );
+    db::write_tx(&mut conn, |tx| {
+        for id in [lead_id, worker_id, exited_id] {
+            tx.execute("INSERT INTO node (session_id, kind, body, created_ms) VALUES (?1, 'user', 'brief', 1)", [id])?;
+            tx.execute("UPDATE branch SET head_node_id = ?1, rev = 1 WHERE session_id = ?2", params![tx.last_insert_rowid(), id])?;
+        }
+        tx.execute("INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')", [lead_id])?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead_id])?;
+        tx.execute("INSERT INTO member (session_id, team_id, status, wait_for) VALUES (?1, 1, 'active', '{\"kind\":\"inbox\",\"request_id\":9}')", [worker_id])?;
+        tx.execute("INSERT INTO member (session_id, team_id, status) VALUES (?1, 1, 'exited')", [exited_id])?;
+        Ok(())
+    }).unwrap();
+
+    // Active member SetConfig("context") succeeds on main, fails on non-main and exited.
+    kernel.dispatch(KernelCommand::SetConfig {
+        addr: worker.clone(),
+        op: OpId("ctx-ok".into()),
+        key: "context".into(),
+        value: json!({ "ratio": 70 }),
+    }).await.unwrap();
+    let off_main = SessionAddr { session: worker.session.clone(), branch: "side".into() };
+    let err = kernel.dispatch(KernelCommand::SetConfig {
+        addr: off_main.clone(),
+        op: OpId("ctx-side".into()),
+        key: "context".into(),
+        value: json!({ "ratio": 70 }),
+    }).await.unwrap_err();
+    assert_eq!(err.code(), "member_session");
+    let err = kernel.dispatch(KernelCommand::SetConfig {
+        addr: exited.clone(),
+        op: OpId("ctx-exited".into()),
+        key: "context".into(),
+        value: json!({ "ratio": 70 }),
+    }).await.unwrap_err();
+    assert_eq!(err.code(), "member_session");
+    let err = kernel.dispatch(KernelCommand::Compact {
+        addr: exited.clone(),
+        op: OpId("compact-exited".into()),
+    }).await.unwrap_err();
+    assert_eq!(err.code(), "member_session");
+
+    // Idle active member with pending delivered mail rejects Compact with busy.
+    db::write_tx(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO message (id, sender_scope, op, body, target, created_ms) VALUES (1, 'person:1', 'op1', 'ping', ?1, 2)",
+            [&worker.session],
+        )?;
+        tx.execute("INSERT INTO delivery (message_id, recipient, status) VALUES (1, ?1, 'delivered')", [worker_id])?;
+        Ok(())
+    }).unwrap();
+    let err = kernel.dispatch(KernelCommand::Compact {
+        addr: worker.clone(),
+        op: OpId("compact-mail".into()),
+    }).await.unwrap_err();
+    assert_eq!(err.code(), "busy");
+
+    // Once mail is adopted, idle Compact succeeds and preserves member.wait_for in checkpoint meta.
+    db::write_tx(&mut conn, |tx| {
+        let head: i64 = tx.query_row("SELECT head_node_id FROM branch WHERE session_id = ?1", [worker_id], |r| r.get(0))?;
+        tx.execute("UPDATE delivery SET status = 'picked_up', adopted_node = ?1 WHERE message_id = 1 AND recipient = ?2", params![head, worker_id])?;
+        Ok(())
+    }).unwrap();
+    let ack = kernel.dispatch(KernelCommand::Compact {
+        addr: worker.clone(),
+        op: OpId("compact-ok".into()),
+    }).await.unwrap();
+    let node_id = ack.node.unwrap();
+    let meta_raw: String = conn.query_row("SELECT meta_json FROM node WHERE id = ?1", [node_id], |r| r.get(0)).unwrap();
+    let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+    assert_eq!(meta["refs"]["wait_for"]["request_id"], 9);
+    let handoff_logged: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM change_log WHERE session_id = ?1 AND json_extract(payload_json, '$.ev.value.status') = 'team_handoff')",
+        [worker_id],
+        |r| r.get(0),
+    ).unwrap();
+    assert!(handoff_logged);
+
+    // Archived team rejects both SetConfig("context") and Compact with member_session.
+    db::write_tx(&mut conn, |tx| {
+        tx.execute("UPDATE session SET archived = 1 WHERE id = ?1", [lead_id])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        kernel.dispatch(KernelCommand::SetConfig {
+            addr: worker.clone(),
+            op: OpId("ctx-archived".into()),
+            key: "context".into(),
+            value: json!({ "ratio": 55 }),
+        }).await.unwrap_err().code(),
+        "member_session"
+    );
+    assert_eq!(
+        kernel.dispatch(KernelCommand::Compact {
+            addr: worker.clone(),
+            op: OpId("compact-archived".into()),
+        }).await.unwrap_err().code(),
+        "member_session"
+    );
 }

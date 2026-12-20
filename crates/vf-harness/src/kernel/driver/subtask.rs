@@ -102,7 +102,7 @@ pub(in crate::kernel) fn interrupt(
                 run_state(&target, id, epoch, "fenced", None),
             )?);
         } else {
-            envs.extend(kernel.close_run(tx, &target, id, epoch, "interrupted", Some("forked"))?);
+            envs.extend(kernel.close_run(tx, &target, id, epoch, "interrupted", Some("forked"), None)?);
         }
     }
     Ok((envs, fenced_self))

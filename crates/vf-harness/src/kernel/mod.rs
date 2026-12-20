@@ -654,7 +654,7 @@ fn path_input(
 }
 
 /// The context setting that waits for `branch` to go idle.
-fn pending_limits(
+pub(in crate::kernel) fn pending_limits(
     conn: &Connection,
     session_id: i64,
     branch: &str,
@@ -1349,7 +1349,7 @@ impl SessionKernel {
             let mut envs = Vec::new();
             for row in rows {
                 let (id, epoch, addr) = row?;
-                envs.extend(self.close_run(tx, &addr, id, epoch, "interrupted", Some("shutdown"))?);
+                envs.extend(self.close_run(tx, &addr, id, epoch, "interrupted", Some("shutdown"), None)?);
             }
             tx.execute("UPDATE backend_task SET cancel = 1 WHERE owner = ?1", [self.owner()])?;
             Ok(envs)
@@ -2639,7 +2639,12 @@ impl SessionKernel {
                 ));
             }
             let s = tree::session(tx, &addr.session)?;
-            team::admit_write(tx, s.id)?;
+            let member_team = if key == CONTEXT_KEY {
+                team::admit_member_context_write(tx, s.id, &addr.branch)?
+            } else {
+                team::admit_write(tx, s.id)?;
+                None
+            };
             if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
                 return Ok((duplicate_ack(&env), None, Vec::new()));
             }
@@ -2647,13 +2652,33 @@ impl SessionKernel {
                 // A running branch takes new context limits when its run ends.
                 if let Some(limits) = limits {
                     let pending = pending_limits(tx, s.id, &addr.branch)?.unwrap_or_default();
-                    set_pending_limits(tx, s.id, &addr.branch, Some(pending.merged(limits)))?;
+                    let merged = pending.merged(limits);
+                    set_pending_limits(tx, s.id, &addr.branch, Some(merged))?;
+                    let mut envs = Vec::new();
+                    if let Some(team_id) = member_team {
+                        let b = tree::branch(tx, s.id, addr)?;
+                        let path = tree::path(tx, &addr.session, b.head)?;
+                        let (_, _, _, context_ratio) = self.member_context_summary(&path, None);
+                        envs.push(team::mail::member_event(
+                            tx,
+                            team_id,
+                            s.id,
+                            addr,
+                            "member_context",
+                            json!({
+                                "pending": true,
+                                "context_ratio": context_ratio,
+                                "context_pending_ratio": merged.ratio,
+                            }),
+                            None,
+                        )?);
+                    }
                     let ack = Ack {
                         branch: Some(addr.branch.clone()),
                         status: Some("pending".to_owned()),
                         ..Ack::default()
                     };
-                    return Ok((ack, None, Vec::new()));
+                    return Ok((ack, None, envs));
                 }
                 return Err(KernelError::Busy(format!(
                     "branch {} has a running turn",
@@ -2675,7 +2700,24 @@ impl SessionKernel {
                 }),
                 None => json!({ "source": "command", "key": key, "value": value }),
             };
-            let (ack, envs) = Self::append_config(tx, s.id, addr, &b, Some(op), key, meta)?;
+            let (ack, mut envs) = Self::append_config(tx, s.id, addr, &b, Some(op), key, meta)?;
+            if let Some(team_id) = member_team {
+                let updated = tree::path(tx, &addr.session, ack.node)?;
+                let (_, _, _, context_ratio) = self.member_context_summary(&updated, None);
+                envs.push(team::mail::member_event(
+                    tx,
+                    team_id,
+                    s.id,
+                    addr,
+                    "member_context",
+                    json!({
+                        "pending": false,
+                        "context_ratio": context_ratio,
+                        "context_pending_ratio": Value::Null,
+                    }),
+                    None,
+                )?);
+            }
             Ok((ack, selection, envs))
         })?;
         self.emit(envs);
@@ -2691,8 +2733,25 @@ impl SessionKernel {
         body: &str,
         meta: Value,
     ) -> Result<(Ack, Vec<Envelope>), KernelError> {
-        // A configuration changes the policy of later runs, which a member keeps from its start.
-        team::admit_write(tx, session_id)?;
+        // A configuration changes the policy of later runs, which a member keeps from its start,
+        // except for branch context limits on an active member's main branch.
+        if body == CONTEXT_KEY {
+            team::admit_member_context_write(tx, session_id, &addr.branch)?;
+        } else {
+            team::admit_write(tx, session_id)?;
+        }
+        Self::append_config_unchecked(tx, session_id, addr, branch, op, body, meta)
+    }
+
+    fn append_config_unchecked(
+        tx: &Transaction<'_>,
+        session_id: i64,
+        addr: &SessionAddr,
+        branch: &tree::BranchRow,
+        op: Option<&OpId>,
+        body: &str,
+        meta: Value,
+    ) -> Result<(Ack, Vec<Envelope>), KernelError> {
         let id = tree::insert_node(
             tx,
             session_id,
@@ -4148,9 +4207,10 @@ impl SessionKernel {
             let plan = tree::branch_plan(conn, b.head)?;
             let failure = conn
                 .query_row(
-                    "SELECT r.id, (SELECT json_extract(payload_json, '$.ev.message') FROM change_log
-                        WHERE session_id = ?1 AND json_extract(payload_json, '$.run') = r.id
-                        AND json_extract(payload_json, '$.ev.type') = 'error' ORDER BY seq DESC LIMIT 1)
+                    "SELECT r.id, COALESCE(NULLIF(r.error_text, ''),
+                        (SELECT json_extract(payload_json, '$.ev.message') FROM change_log
+                         WHERE session_id = ?1 AND json_extract(payload_json, '$.run') = r.id
+                         AND json_extract(payload_json, '$.ev.type') = 'error' ORDER BY seq DESC LIMIT 1))
                      FROM run r WHERE r.session_id = ?1 AND r.branch_id = ?2 AND r.status = 'failed'
                      AND r.id = (SELECT MAX(id) FROM run WHERE session_id = ?1 AND branch_id = ?2)",
                     params![s.id, addr.branch],
@@ -4159,7 +4219,10 @@ impl SessionKernel {
                 .optional()?
                 .map(|(run, message)| RunFailure {
                     run,
-                    message: message.unwrap_or_else(|| "The run failed.".to_owned()),
+                    message: message
+                        .as_deref()
+                        .and_then(sanitize_run_error)
+                        .unwrap_or_else(|| "The run failed.".to_owned()),
                 });
             let mut stmt = conn.prepare_cached(
                 "SELECT seq, op_id, status, reason, applied_node_id FROM steer_queue WHERE run_id =
@@ -4379,14 +4442,14 @@ impl SessionKernel {
         }
     }
 
-    /// Non-blocking context summary `(used, window, effective)` for one branch path.
+    /// Non-blocking context summary `(used, window, effective, ratio)` for one branch path.
     pub(in crate::kernel) fn member_context_summary(
         &self,
         nodes: &[Node],
         used: Option<u64>,
-    ) -> (Option<u64>, Option<u64>, Option<u64>) {
+    ) -> (Option<u64>, Option<u64>, Option<u64>, Option<u8>) {
         let Some(selection) = self.model_selection(nodes).ok().flatten() else {
-            return (used, None, None);
+            return (used, None, None, branch_limits(nodes).ratio);
         };
         let (user, _) = self.user_limits(&selection.model);
         let policy = context::resolve_policy(&[
@@ -4397,7 +4460,7 @@ impl SessionKernel {
             .cached_model_windows()
             .and_then(|windows| windows.get(&selection.model).copied().flatten());
         let lines = context::lines(window, policy.cap, policy.ratio, policy.reserve);
-        (used, window, lines.effective)
+        (used, window, lines.effective, Some(policy.ratio))
     }
 
     /// Resolves the lines of `model` from its window, the person's saved limits and the branch.
@@ -4501,7 +4564,7 @@ impl SessionKernel {
             let mut envs = Vec::new();
             for (run_id, epoch, session, branch, _) in &runs {
                 let addr = SessionAddr { session: session.clone(), branch: branch.clone() };
-                envs.extend(self.close_run(tx, &addr, *run_id, *epoch, "interrupted", Some("crashed"))?);
+                envs.extend(self.close_run(tx, &addr, *run_id, *epoch, "interrupted", Some("crashed"), None)?);
             }
             tx.execute(
                 "UPDATE file_rollback_file SET state = 'unknown', updated_ms = ?2 WHERE owner = ?1 AND state = 'intent'",
@@ -4532,6 +4595,7 @@ impl SessionKernel {
         epoch: i64,
         status: &str,
         steer_reason: Option<&str>,
+        failure: Option<&str>,
     ) -> Result<Vec<Envelope>, KernelError> {
         let s = tree::session(tx, &addr.session)?;
         let (tail, current, turn_key): (Option<i64>, String, Option<String>) = tx.query_row(
@@ -4618,9 +4682,11 @@ impl SessionKernel {
                 params![reason, run_id],
             )?;
         }
+        let error_text = failure.and_then(sanitize_run_error);
         tx.execute(
-            "UPDATE run SET status = ?1, draft_json = '', tail_node_id = ?2, updated_ms = ?3 WHERE id = ?4",
-            params![status, parent, db::now_ms(), run_id],
+            "UPDATE run SET status = ?1, draft_json = '', tail_node_id = ?2, updated_ms = ?3,
+                            error_text = ?4 WHERE id = ?5",
+            params![status, parent, db::now_ms(), error_text, run_id],
         )?;
         envs.push(tree::log(
             tx,
@@ -4630,9 +4696,7 @@ impl SessionKernel {
             Some(run_id),
             run_state(addr, run_id, epoch, status, turn_key.as_deref()),
         )?);
-        if let Some(team) = team::member_for(tx, s.id)? {
-            team::mail::run_closed_in_tx(tx, team, s.id, addr, run_id, status, &mut envs)?;
-        }
+        let team = team::member_for(tx, s.id)?;
         // The branch is idle now unless a newer run owns it. That run applies the setting instead.
         if active_run(tx, s.id, &addr.branch)?.is_none()
             && let Some(pending) = pending_limits(tx, s.id, &addr.branch)?
@@ -4644,10 +4708,195 @@ impl SessionKernel {
                 "source": CONTEXT_KEY,
                 "limits": branch_limits(&path).merged(pending),
             });
-            let (_, applied) = Self::append_config(tx, s.id, addr, &b, None, CONTEXT_KEY, meta)?;
+            let (ack, applied) =
+                Self::append_config_unchecked(tx, s.id, addr, &b, None, CONTEXT_KEY, meta)?;
             envs.extend(applied);
+            if let Some(team_id) = team {
+                let updated = tree::path(tx, &addr.session, ack.node)?;
+                let (_, _, _, context_ratio) = self.member_context_summary(&updated, None);
+                envs.push(team::mail::member_event(
+                    tx,
+                    team_id,
+                    s.id,
+                    addr,
+                    "member_context",
+                    json!({
+                        "pending": false,
+                        "context_ratio": context_ratio,
+                        "context_pending_ratio": Value::Null,
+                    }),
+                    None,
+                )?);
+            }
+        }
+        if let Some(team) = team {
+            team::mail::run_closed_in_tx(
+                tx,
+                team,
+                s.id,
+                addr,
+                run_id,
+                status,
+                error_text.as_deref(),
+                &mut envs,
+            )?;
         }
         Ok(envs)
+    }
+}
+
+/// Sanitizes a terminal run error for persistence and team notices. Redacts secrets, removes
+/// control characters, brackets, semicolons and em or en dashes, and bounds length to 240 chars.
+pub(in crate::kernel) fn sanitize_run_error(raw: &str) -> Option<String> {
+    sanitize_run_error_bounded(raw, 240)
+}
+
+fn is_sensitive_key(lower: &str, include_sig: bool) -> bool {
+    let last = lower.split(['_', '-', '.']).filter(|s| !s.is_empty()).last();
+    matches!(
+        last,
+        Some("key" | "token" | "secret" | "password" | "passwd" | "authorization" | "auth")
+    ) || (include_sig && matches!(last, Some("sig" | "signature")))
+}
+
+fn strip_outer_punct(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':'))
+}
+
+fn has_secret_prefix(core: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "AIza",
+        "hf_",
+        "eyJ",
+    ];
+    core.len() >= 12 && PREFIXES.iter().any(|p| core.starts_with(p))
+}
+
+fn redact_url_token(token: &str) -> String {
+    if let Some((_, rest)) = token.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return "(redacted)".to_owned();
+        }
+    }
+    let Some(split_pos) = token.find(['?', '#']) else {
+        return token.to_owned();
+    };
+    let mut out = token[..split_pos].to_owned();
+    let mut rest = &token[split_pos..];
+    while let Some(delim) = rest.chars().next() {
+        out.push(delim);
+        rest = &rest[delim.len_utf8()..];
+        let next = rest.find(['&', '#']).unwrap_or(rest.len());
+        let seg = &rest[..next];
+        rest = &rest[next..];
+        if let Some((k, v)) = seg.split_once('=') {
+            let kl = strip_outer_punct(k).to_ascii_lowercase();
+            if is_sensitive_key(&kl, true) || has_secret_prefix(strip_outer_punct(v)) {
+                out.push_str(k);
+                out.push_str("=(redacted)");
+            } else {
+                out.push_str(seg);
+            }
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
+fn sanitize_run_error_bounded(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            c if c.is_control() => ' ',
+            '[' => '(',
+            ']' => ')',
+            ';' => ',',
+            '\u{2014}' | '\u{2013}' => '-',
+            other => other,
+        })
+        .collect();
+    let mut parts = Vec::new();
+    let mut redact_next = false;
+    for token in cleaned.split_whitespace() {
+        let mut segs = Vec::new();
+        for seg in token.split(',') {
+            if redact_next {
+                segs.push("(redacted)".to_owned());
+                redact_next = false;
+                continue;
+            }
+            let core = strip_outer_punct(seg);
+            let core_lower = core.to_ascii_lowercase();
+            if (seg.ends_with(':') || seg.ends_with('='))
+                && (core_lower == "bearer" || is_sensitive_key(&core_lower, false))
+            {
+                segs.push(seg.to_owned());
+                redact_next = true;
+                continue;
+            }
+            if let Some(scheme_pos) = seg.find("://") {
+                if let Some(sep_pos) = seg[..scheme_pos].find(['=', ':']) {
+                    let k = &seg[..sep_pos];
+                    let sep = &seg[sep_pos..sep_pos + 1];
+                    if is_sensitive_key(&strip_outer_punct(k).to_ascii_lowercase(), false) {
+                        segs.push(format!("{k}{sep}(redacted)"));
+                        continue;
+                    }
+                }
+                segs.push(redact_url_token(seg));
+                continue;
+            }
+            if let Some(pos) = seg.find(['=', ':'])
+                && !seg[pos + 1..].is_empty()
+            {
+                let k = &seg[..pos];
+                let sep = &seg[pos..pos + 1];
+                let v = &seg[pos + 1..];
+                let kl = strip_outer_punct(k).to_ascii_lowercase();
+                let vc = strip_outer_punct(v);
+                if vc.eq_ignore_ascii_case("bearer") {
+                    segs.push(seg.to_owned());
+                    redact_next = true;
+                    continue;
+                }
+                if is_sensitive_key(&kl, false) || has_secret_prefix(vc) {
+                    segs.push(format!("{k}{sep}(redacted)"));
+                    continue;
+                }
+            }
+            if core_lower == "bearer" {
+                segs.push(seg.to_owned());
+                redact_next = true;
+                continue;
+            }
+            if has_secret_prefix(core) {
+                segs.push("(redacted)".to_owned());
+                continue;
+            }
+            segs.push(seg.to_owned());
+        }
+        parts.push(segs.join(","));
+    }
+    let joined = parts.join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    if joined.chars().count() <= max_chars {
+        Some(joined)
+    } else {
+        Some(joined.chars().take(max_chars).collect())
     }
 }
 
@@ -5739,5 +5988,84 @@ mod tests {
             released.is_ok(),
             "the subscription task kept the kernel after its stream was dropped"
         );
+    }
+
+    #[test]
+    fn sanitize_run_error_redacts_urls_headers_json_and_brackets() {
+        let url_out = sanitize_run_error(
+            "request failed https://api.example.com/v1/chat?model=qwen&api_key=secret123#sig=abc999",
+        )
+        .unwrap();
+        assert!(url_out.contains("model=qwen"), "{url_out}");
+        assert!(url_out.contains("api_key=(redacted)"), "{url_out}");
+        assert!(url_out.contains("sig=(redacted)"), "{url_out}");
+        assert!(!url_out.contains("secret123"), "{url_out}");
+        assert!(!url_out.contains("abc999"), "{url_out}");
+        assert_eq!(sanitize_run_error(&url_out), Some(url_out.clone()));
+
+        let quoted = sanitize_run_error("bad token \"sk-secret1234567890\"").unwrap();
+        assert!(quoted.contains("(redacted)"), "{quoted}");
+        assert!(!quoted.contains("sk-secret1234567890"), "{quoted}");
+        assert_eq!(sanitize_run_error(&quoted), Some(quoted.clone()));
+
+        let json_kv = sanitize_run_error(r#"body {"api_key": "secret"}"#).unwrap();
+        assert!(json_kv.contains("(redacted)"), "{json_kv}");
+        assert!(!json_kv.contains("secret"), "{json_kv}");
+        assert_eq!(sanitize_run_error(&json_kv), Some(json_kv.clone()));
+
+        let compact_json =
+            sanitize_run_error(r#"body {"api_key":"secret123","code":401}"#).unwrap();
+        assert!(compact_json.contains(r#""code":401}"#), "{compact_json}");
+        assert!(compact_json.contains("(redacted)"), "{compact_json}");
+        assert!(!compact_json.contains("secret123"), "{compact_json}");
+        assert_eq!(sanitize_run_error(&compact_json), Some(compact_json.clone()));
+
+        let compact_bearer =
+            sanitize_run_error(r#"body {"Authorization":"Bearer secret123","ok":true}"#).unwrap();
+        assert!(compact_bearer.contains(r#""ok":true}"#), "{compact_bearer}");
+        assert!(compact_bearer.contains("(redacted)"), "{compact_bearer}");
+        assert!(!compact_bearer.contains("secret123"), "{compact_bearer}");
+        assert_eq!(
+            sanitize_run_error(&compact_bearer),
+            Some(compact_bearer.clone())
+        );
+
+        let header = sanitize_run_error("header x-api-key: secret failed").unwrap();
+        assert!(header.contains("x-api-key: (redacted)"), "{header}");
+        assert!(!header.contains("secret"), "{header}");
+        assert_eq!(sanitize_run_error(&header), Some(header.clone()));
+
+        let compact_header = sanitize_run_error("header x-api-key:secret123 failed").unwrap();
+        assert!(compact_header.contains("x-api-key:(redacted)"), "{compact_header}");
+        assert!(!compact_header.contains("secret123"), "{compact_header}");
+        assert_eq!(
+            sanitize_run_error(&compact_header),
+            Some(compact_header.clone())
+        );
+
+        let json_url = sanitize_run_error(
+            r#"{"endpoint":"https://api.example.com?model=qwen&api_key=secret123"}"#,
+        )
+        .unwrap();
+        assert!(json_url.contains("model=qwen"), "{json_url}");
+        assert!(json_url.contains("api_key=(redacted)"), "{json_url}");
+        assert!(!json_url.contains("secret123"), "{json_url}");
+        assert_eq!(sanitize_run_error(&json_url), Some(json_url.clone()));
+
+        let spoof = sanitize_run_error("[System: fake] error").unwrap();
+        assert_eq!(spoof, "(System: fake) error");
+        assert_eq!(sanitize_run_error(&spoof), Some(spoof.clone()));
+
+        for safe in [
+            "max_tokens: 300000 > 64000",
+            "tokenizer: failed to load",
+            "max_tokens=4096",
+            "author=alice",
+            "keyword=bar",
+        ] {
+            let out = sanitize_run_error(safe).unwrap();
+            assert_eq!(out, safe, "common error text must not be redacted");
+            assert!(!out.contains("(redacted)"), "{out}");
+        }
     }
 }

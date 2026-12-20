@@ -331,6 +331,39 @@ pub(super) fn admit_write(conn: &Connection, session: i64) -> Result<(), KernelE
     }
 }
 
+/// Admits context configuration and manual idle handoff on branch `"main"` of an active member
+/// in an unarchived team. Returns `Ok(None)` for a solo session, `Ok(Some(team_id))` for an
+/// admitted member, and `member_session` for retired, archived or off-main calls.
+pub(super) fn admit_member_context_write(
+    conn: &Connection,
+    session: i64,
+    branch: &str,
+) -> Result<Option<i64>, KernelError> {
+    let row: Option<(i64, String, bool, bool)> = conn
+        .query_row(
+            "SELECT m.team_id, m.status, s.archived, ls.archived
+             FROM member m
+             JOIN session s ON s.id = m.session_id
+             JOIN team t ON t.id = m.team_id
+             JOIN session ls ON ls.id = t.lead_session_id
+             WHERE m.session_id = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((team_id, status, member_archived, lead_archived)) = row else {
+        return Ok(None);
+    };
+    if branch == "main" && status == "active" && !member_archived && !lead_archived {
+        Ok(Some(team_id))
+    } else {
+        Err(KernelError::Rejected {
+            code: "member_session",
+            message: "a team member session only changes through its own run and its team",
+        })
+    }
+}
+
 /// Returns the preset every run of a member session works under, or `None` for a fine-grained
 /// session. The team sets it once for all its members, the lead included. Read-only and
 /// workspace write keep the network off. Full access keeps it, since an unconfined command can

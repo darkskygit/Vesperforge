@@ -85,6 +85,13 @@ pub fn build_pulse_state(
     }
     if let Some(prog) = run.progress.as_ref() {
         match prog.stage {
+            vf_harness_proto::events::RunProgressStage::Queued => {
+                return PulseState::WaitingJob {
+                    stage: "Queued",
+                    target: prog.detail.clone().unwrap_or_default(),
+                    elapsed_ms,
+                };
+            }
             vf_harness_proto::events::RunProgressStage::LoadingWeights => {
                 let pct = prog.percent.unwrap_or_else(|| {
                     match (prog.completed, prog.total) {

@@ -2077,3 +2077,58 @@ async fn tree_folds_a_handoff_followed_by_more_steps_into_the_turn() {
     assert_eq!(detail.summary, *receipt);
     assert_eq!(detail.steps.last().unwrap().text_node_id, parent);
 }
+
+#[tokio::test]
+async fn team_mail_inject_starts_turn_for_turn_detail_and_summaries() {
+    let store = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        model: Arc::new(ScriptedModel::default()),
+        registry: core_registry(),
+        streams: None,
+        log_poll: None,
+    }).unwrap();
+    let addr = kernel.open(workspace.path().to_owned(), HostInjection::default()).await.unwrap();
+    let conn = db::open(&store.path().join("harness.sqlite")).unwrap();
+    let gen_id: i64 = conn.query_row(
+        "INSERT INTO generation (session_id, registry_rev, provider, protocol, model, tokens_in, tokens_out, cache_read, prefill_tokens, prefill_ms, decode_ms, duration_ms)
+         VALUES ((SELECT id FROM session WHERE uid = ?1), 0, 'local', 'responses', 'm1', 120, 30, 80, 120, 50, 300, 350)
+         RETURNING id",
+        [&addr.session], |row| row.get(0),
+    ).unwrap();
+    let inject_id: i64 = conn.query_row(
+        "INSERT INTO node (session_id, parent_id, kind, body, meta_json, created_ms)
+         VALUES ((SELECT id FROM session WHERE uid = ?1), NULL, 'inject', 'Check parser', '{\"message\":42,\"from\":\"lead\"}', 1)
+         RETURNING id",
+        [&addr.session], |row| row.get(0),
+    ).unwrap();
+    let reply_id: i64 = conn.query_row(
+        "INSERT INTO node (session_id, parent_id, kind, gen_id, body, created_ms)
+         VALUES ((SELECT id FROM session WHERE uid = ?1), ?2, 'assistant', ?3, 'Parser clean', 2)
+         RETURNING id",
+        rusqlite::params![addr.session, inject_id, gen_id], |row| row.get(0),
+    ).unwrap();
+    conn.execute("UPDATE branch SET head_node_id = ?1, rev = 1 WHERE session_id = (SELECT id FROM session WHERE uid = ?2)", rusqlite::params![reply_id, addr.session]).unwrap();
+
+    let snap = kernel.snapshot(&addr).unwrap();
+    assert_eq!(snap.turn_summaries.len(), 1);
+    assert_eq!(snap.turn_summaries[0].turn_node_id, inject_id);
+    assert_eq!(snap.turn_summaries[0].tip_node_id, reply_id);
+    assert_eq!(snap.turn_summaries[0].cache_read, 80);
+
+    let detail = kernel.turn_detail(&addr, inject_id, None).unwrap();
+    assert_eq!(detail.summary.turn_node_id, inject_id);
+    assert_eq!(detail.steps.len(), 1);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = vf_harness::front::web::router(kernel.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/v1/sessions/{}/turns/{inject_id}", addr.session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+}

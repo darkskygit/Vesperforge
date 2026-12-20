@@ -68,6 +68,16 @@ pub struct TeamMemberView {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub context_effective: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_ratio: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_pending_ratio: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_speed: Option<crate::session::SpeedTotals>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
@@ -175,6 +185,8 @@ pub enum TeamFeedEntry {
         applied: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff_stats: Option<TeamDiffStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -275,7 +287,30 @@ pub enum TeamPatchState {
     Conflict,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamLiveStage {
+    Queued,
+    LoadingWeights,
+    Prefilling,
+    Decoding,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TeamLiveTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<TeamLiveStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_completed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_tok_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tg_tok_s: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamMemberActivityEvent {
     pub seq: u64,
     pub kind: TeamActivityEventKind,
@@ -289,7 +324,7 @@ pub enum TeamActivityEventKind {
     MemberActivity,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TeamMemberActivityUpdate {
     pub session_uid: String,
     pub member: String,
@@ -297,4 +332,6 @@ pub struct TeamMemberActivityUpdate {
     pub diff_stats: TeamDiffStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<crate::session::SpeedTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TeamLiveTelemetry>,
 }

@@ -37,6 +37,9 @@ const PROGRESS_EVENT: &str = "response.vf.progress";
 /// How long a request may wait for its response head before the model snapshot is read, and how
 /// often it is read after that. A backend that answers at once is never asked.
 const LOAD_POLL: Duration = Duration::from_millis(250);
+const MAX_TRANSIENT_RETRIES: u8 = 2;
+const MAX_QUEUE_WAIT_RETRIES: u8 = 1;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(90);
 pub(crate) const STREAM_ERROR: &str = "the model stream reported an error";
 
 /// One configured chat endpoint, such as a local `vesperforge serve` instance or a remote API.
@@ -384,6 +387,8 @@ impl AdapterModel {
                 message: "The model endpoint lists no models".to_owned(),
             });
         };
+        let started = tokio::time::Instant::now();
+        let mut retries: u8 = 0;
         let mut response = loop {
             let http = self.encode(&req, &selected)?;
             let HttpBody::Json(body) = &http.body else {
@@ -408,21 +413,42 @@ impl AdapterModel {
                 429 => "rate_limit",
                 _ => "model",
             };
-            let detail = if matches!(status.as_u16(), 401 | 403) {
-                None
+            let parsed = if matches!(status.as_u16(), 401 | 403) {
+                ParsedHttpError::default()
             } else {
-                read_error_detail(response).await
+                read_http_error(response).await
             };
             if req.disable_reasoning
                 && matches!(status.as_u16(), 400 | 422)
-                && detail
+                && parsed
+                    .detail
                     .as_deref()
                     .is_some_and(|detail| rejects_reasoning_override(self.protocol, body, detail))
             {
                 req.disable_reasoning = false;
                 continue;
             }
-            let message = match detail {
+            if matches!(status.as_u16(), 429 | 503) && parsed.retryable == Some(true) {
+                let max_retries = if parsed.stage.as_deref() == Some("queue_wait") {
+                    MAX_QUEUE_WAIT_RETRIES
+                } else {
+                    MAX_TRANSIENT_RETRIES
+                };
+                let wait = Duration::from_secs(parsed.retry_after_seconds.unwrap_or(1).clamp(1, 5));
+                if retries < max_retries
+                    && started.elapsed().saturating_add(wait) <= MAX_RETRY_WAIT
+                {
+                    retries += 1;
+                    let detail = is_memory_wait(&parsed).then(|| "Waiting for memory".to_owned());
+                    sink(Delta::Progress(Progress {
+                        detail,
+                        ..Progress::stage(RunProgressStage::Queued)
+                    }));
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            }
+            let message = match parsed.detail {
                 Some(text) => format!("HTTP {}: {text}", status.as_u16()),
                 None => format!("the model endpoint returned HTTP {}", status.as_u16()),
             };
@@ -715,13 +741,24 @@ fn load_percent(snapshot: &Value) -> Option<f32> {
     percent(&snapshot["load_progress_pct"])
 }
 
-/// The load stage a model snapshot reports. `None` means the snapshot has no lifecycle `state`.
+/// The load or queue stage a model snapshot reports. `None` means the snapshot has no lifecycle `state`.
 fn load_progress(snapshot: &Value) -> Option<Option<Progress>> {
     let state = snapshot["state"].as_str()?;
-    Some((state == "loading").then(|| Progress {
-        percent: load_percent(snapshot),
-        ..Progress::stage(RunProgressStage::LoadingWeights)
-    }))
+    if state == "loading" {
+        return Some(Some(Progress {
+            percent: load_percent(snapshot),
+            ..Progress::stage(RunProgressStage::LoadingWeights)
+        }));
+    }
+    if snapshot["queued_requests"].as_u64().is_some_and(|n| n > 0) {
+        let detail = (state == "cold" || snapshot["draining_for_evict"].as_bool() == Some(true))
+            .then(|| "Waiting for memory".to_owned());
+        return Some(Some(Progress {
+            detail,
+            ..Progress::stage(RunProgressStage::Queued)
+        }));
+    }
+    Some(None)
 }
 
 /// `Some` when `frame` is a progress event, holding the progress if it is well formed. A
@@ -876,9 +913,30 @@ fn net(_: reqwest::Error) -> ModelError {
     }
 }
 
-/// Reads a bounded error body from a non-2xx model response and extracts a short message.
-async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
+#[derive(Default)]
+struct ParsedHttpError {
+    code: Option<String>,
+    detail: Option<String>,
+    retryable: Option<bool>,
+    retry_after_seconds: Option<u64>,
+    stage: Option<String>,
+}
+
+fn is_memory_wait(err: &ParsedHttpError) -> bool {
+    matches!(
+        err.code.as_deref(),
+        Some("memory_pressure" | "insufficient_memory")
+    ) || matches!(err.stage.as_deref(), Some("lane_growth" | "model_load"))
+}
+
+/// Reads a bounded error body and Retry-After header from a non-2xx model response.
+async fn read_http_error(mut response: reqwest::Response) -> ParsedHttpError {
     const MAX_BYTES: usize = 4096;
+    let header_retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let mut bytes = Vec::new();
     while let Ok(Some(chunk)) = response.chunk().await {
         let remain = MAX_BYTES.saturating_sub(bytes.len());
@@ -892,8 +950,23 @@ async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
         }
     }
     let text = String::from_utf8_lossy(&bytes);
-    let extracted = serde_json::from_str::<Value>(&text)
-        .ok()
+    let parsed_json = serde_json::from_str::<Value>(&text).ok();
+    let error_obj = parsed_json.as_ref().and_then(|j| j.get("error"));
+    let code = error_obj
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let retryable = error_obj.and_then(|e| e.get("retryable")).and_then(Value::as_bool);
+    let retry_after_seconds = error_obj
+        .and_then(|e| e.get("retry_after_seconds"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f.ceil() as u64)))
+        .or(header_retry_after);
+    let stage = error_obj
+        .and_then(|e| e.get("stage"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let extracted = parsed_json
+        .as_ref()
         .and_then(|json| {
             json.get("error")
                 .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
@@ -903,7 +976,13 @@ async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
         })
         .unwrap_or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_owned());
     let detail = sanitize_error_text(&extracted);
-    (detail != STREAM_ERROR).then_some(detail)
+    ParsedHttpError {
+        code,
+        detail: (detail != STREAM_ERROR).then_some(detail),
+        retryable,
+        retry_after_seconds,
+        stage,
+    }
 }
 
 fn sanitize_error_text(text: &str) -> String {
@@ -2427,5 +2506,160 @@ mod tests {
         assert_eq!(turn.usage.prefill_ms, Some(150));
         assert_eq!(turn.usage.decode_ms, Some(250));
         assert!((turn.usage.decode_tok_s.unwrap() - 40.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn load_progress_reports_queued_with_memory_detail() {
+        let queued_cold = json!({"state": "cold", "queued_requests": 2});
+        assert_eq!(
+            load_progress(&queued_cold),
+            Some(Some(Progress {
+                detail: Some("Waiting for memory".to_owned()),
+                ..Progress::stage(RunProgressStage::Queued)
+            }))
+        );
+        let queued_loaded = json!({"state": "loaded", "queued_requests": 1});
+        assert_eq!(
+            load_progress(&queued_loaded),
+            Some(Some(Progress::stage(RunProgressStage::Queued)))
+        );
+        let idle = json!({"state": "loaded", "queued_requests": 0});
+        assert_eq!(load_progress(&idle), Some(None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_header_retry_respects_retryable_stage_and_cancel() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_sequence(responses: Vec<String>) -> (String, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            tokio::spawn(async move {
+                let mut iter = responses.into_iter();
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                    if head.starts_with("GET ") {
+                        let body = r#"{"state":"loaded"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        continue;
+                    }
+                    let Some(resp) = iter.next() else { break };
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            (base, hits)
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let ok_sse = concat!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        );
+        let retry_503 = |stage: &str, retryable: bool, retry_after: u64| {
+            let body = json!({
+                "error": {
+                    "code": "memory_pressure",
+                    "message": "waiting for memory",
+                    "retryable": retryable,
+                    "retry_after_seconds": retry_after,
+                    "stage": stage
+                }
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nretry-after: {retry_after}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let req = || ModelRequest {
+            selection: Some(ModelSelection {
+                model: "m1".into(),
+                effort: Effort::Auto,
+            }),
+            messages: vec![Message::User { text: "hi".into(), steered: false, images: Vec::new() }],
+            tools: Vec::new(),
+            cache_key: None,
+            disable_tool_calls: false,
+            max_tokens: None,
+            disable_reasoning: false,
+            ephemeral_store: false,
+        };
+
+        // 1. Transient retryable 503 retries twice and succeeds on attempt 3 with Queued progress.
+        let (base, hits) = serve_sequence(vec![
+            retry_503("lane_growth", true, 2),
+            retry_503("lane_growth", true, 2),
+            ok_sse.to_owned(),
+        ]).await;
+        let model = AdapterModel::new(
+            ChatProtocol::OpenaiResponses, base, vec!["m1".into()], Secret::new(String::new()), client.clone(),
+        ).unwrap();
+        let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stages_cb = stages.clone();
+        let turn = model.run(req(), &move |delta| {
+            if let Delta::Progress(p) = delta {
+                stages_cb.lock().unwrap().push(p);
+            }
+        }).await.unwrap();
+        assert_eq!(turn.text, "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let queued: Vec<_> = stages.lock().unwrap().iter().filter(|p| p.stage == RunProgressStage::Queued).cloned().collect();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].detail.as_deref(), Some("Waiting for memory"));
+
+        // 2. Non-retryable 503 fails immediately with 0 retries.
+        let (base, hits) = serve_sequence(vec![retry_503("l3_exhausted", false, 2), ok_sse.to_owned()]).await;
+        let model = AdapterModel::new(
+            ChatProtocol::OpenaiResponses, base, vec!["m1".into()], Secret::new(String::new()), client.clone(),
+        ).unwrap();
+        let err = model.run(req(), &|_| {}).await.unwrap_err();
+        assert!(err.message.contains("HTTP 503"), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3. queue_wait stage retries at most once (2 total attempts).
+        let (base, hits) = serve_sequence(vec![
+            retry_503("queue_wait", true, 1),
+            retry_503("queue_wait", true, 1),
+            ok_sse.to_owned(),
+        ]).await;
+        let model = AdapterModel::new(
+            ChatProtocol::OpenaiResponses, base, vec!["m1".into()], Secret::new(String::new()), client.clone(),
+        ).unwrap();
+        assert!(model.run(req(), &|_| {}).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 4. Dropping the future during retry backoff aborts immediately without a second request.
+        let (base, hits) = serve_sequence(vec![retry_503("lane_growth", true, 5), ok_sse.to_owned()]).await;
+        let model = AdapterModel::new(
+            ChatProtocol::OpenaiResponses, base, vec!["m1".into()], Secret::new(String::new()), client.clone(),
+        ).unwrap();
+        let queued_hit = Arc::new(tokio::sync::Notify::new());
+        let queued_cb = queued_hit.clone();
+        let on_delta = move |delta| {
+            if matches!(delta, Delta::Progress(Progress { stage: RunProgressStage::Queued, .. })) {
+                queued_cb.notify_one();
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = queued_hit.notified() => {}
+            _ = model.run(req(), &on_delta) => panic!("retry wait should have been cancelled before completing"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

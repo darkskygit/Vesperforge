@@ -1163,9 +1163,19 @@ pub(in crate::kernel) fn run_closed_in_tx(
     addr: &SessionAddr,
     run: i64,
     status: &str,
+    error: Option<&str>,
     envs: &mut Vec<Envelope>,
 ) -> Result<(), KernelError> {
     let seq = next_seq(tx, team)?;
+    let mut value = json!({
+        "seq": seq,
+        "status": "run_closed",
+        "run": run,
+        "run_status": status,
+    });
+    if let Some(error) = error {
+        value["error"] = json!(error);
+    }
     envs.push(tree::log(
         tx,
         session,
@@ -1178,12 +1188,7 @@ pub(in crate::kernel) fn run_closed_in_tx(
             plugin_id: TEAM_TOOLS.to_owned(),
             branch_id: Some(addr.branch.clone()),
             key: Some(addr.session.clone()),
-            value: json!({
-                "seq": seq,
-                "status": "run_closed",
-                "run": run,
-                "run_status": status,
-            }),
+            value,
         },
     )?);
     acknowledge_closed_recipients(tx, None, Some(session), envs)?;
@@ -1234,7 +1239,8 @@ pub(super) fn acknowledge_closed_recipients(
         "SELECT request.id, waiter.session_id, ws.uid, waiter.team_id,
                 recipient.session_id, recipient.team_id, rs.title,
                 CASE WHEN recipient.status = 'exited' THEN 'exited' ELSE r.status END,
-                COALESCE(r.tail_node_id, b.head_node_id)
+                COALESCE(r.tail_node_id, b.head_node_id),
+                CASE WHEN recipient.status = 'exited' OR r.status <> 'failed' THEN NULL ELSE NULLIF(r.error_text, '') END
          FROM member waiter JOIN session ws ON ws.id = waiter.session_id
          JOIN message request ON request.id = json_extract(waiter.wait_for, '$.request_id')
          JOIN delivery d ON d.message_id = request.id
@@ -1269,6 +1275,9 @@ pub(super) fn acknowledge_closed_recipients(
         let member: i64 = row.get(4)?;
         let name: String = row.get(6)?;
         let status: String = row.get(7)?;
+        let error_summary = row
+            .get::<_, Option<String>>(9)?
+            .and_then(|raw| super::super::sanitize_run_error(&raw));
         let name = if name.is_empty() { "lead" } else { &name };
         let status = if status == "done" {
             "completed"
@@ -1281,11 +1290,17 @@ pub(super) fn acknowledge_closed_recipients(
             team: row.get(3)?,
             refused: None,
         };
-        let args = SendArgs {
-            to: to.uid.clone(),
-            body: format!(
+        let body = match error_summary {
+            Some(summary) => format!(
+                "[System: member {name} ended run ({status}: {summary}) without replying to message #{request}]"
+            ),
+            None => format!(
                 "[System: member {name} ended run ({status}) without replying to message #{request}]"
             ),
+        };
+        let args = SendArgs {
+            to: to.uid.clone(),
+            body,
             reply_to: Some(request),
             needs_reply: false,
             details: PostDetails::default(),
@@ -1461,7 +1476,7 @@ fn node(post: &Waiting) -> ChainNode {
     (NodeKind::Inject, None, None, None, body, Some(meta))
 }
 
-pub(super) fn member_event(
+pub(in crate::kernel) fn member_event(
     tx: &Transaction<'_>,
     team: i64,
     session: i64,

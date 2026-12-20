@@ -818,11 +818,18 @@ pub(crate) fn session_send_detail(meta: Option<&Value>) -> String {
     }
 }
 
-/// Whether a node opens a new turn (excluding mid-run steering, job wakeups and team mail).
+/// Whether a node is an adopted team mail `NodeKind::Inject`.
+pub(crate) fn is_team_mail_inject(kind: NodeKind, meta: Option<&Value>) -> bool {
+    kind == NodeKind::Inject
+        && meta.is_some_and(|m| m["message"].is_i64() && m.get("from").is_some_and(|v| !v.is_null()))
+}
+
+/// Whether a node opens a new turn (excluding mid-run steering and job wakeups).
 pub(crate) fn is_turn_start(kind: NodeKind, meta: Option<&Value>) -> bool {
     (kind == NodeKind::User
         && !meta.is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some()))
         || is_solo_session_send(kind, meta)
+        || is_team_mail_inject(kind, meta)
 }
 
 fn is_turn_boundary(chain: &[Node], idx: usize) -> bool {
@@ -2057,6 +2064,8 @@ fn load_turn_slice(
                         AND json_extract(n.meta_json, '$.job_wake') IS NULL)
                AND NOT (n.kind = 'inject' AND json_type(n.meta_json, '$.from_session') = 'text'
                         AND COALESCE(json_type(n.meta_json, '$.message'), 'text') = 'text')
+               AND NOT (n.kind = 'inject' AND json_type(n.meta_json, '$.message') = 'integer'
+                        AND json_extract(n.meta_json, '$.from') IS NOT NULL)
                AND n.kind != 'summary'
          )
          SELECT {NODE_COLUMNS} FROM node n JOIN down ON n.id = down.id ORDER BY n.id"

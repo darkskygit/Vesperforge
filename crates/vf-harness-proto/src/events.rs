@@ -27,6 +27,7 @@ pub enum RunPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunProgressStage {
+    Queued,
     LoadingWeights,
     Prefilling,
     Decoding,
@@ -764,6 +765,10 @@ mod tests {
             wire
         };
         let cases = [
+            (
+                progress(RunProgressStage::Queued, None, None, None, Some("Waiting for memory")),
+                with(json!({"stage": "queued", "detail": "Waiting for memory"})),
+            ),
             (
                 progress(RunProgressStage::LoadingWeights, None, None, Some(74.0), None),
                 with(json!({"stage": "loading_weights", "percent": 74.0})),

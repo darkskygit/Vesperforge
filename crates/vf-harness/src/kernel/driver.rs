@@ -20,7 +20,7 @@ use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, ContentPart, Envelope, RunPhase, RunProgressStage, ServerEvent,
 };
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
-use vf_harness_proto::team::TeamActivityKind;
+use vf_harness_proto::team::{TeamActivityKind, TeamLiveStage, TeamLiveTelemetry};
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, OpId, SessionAddr};
 
 use super::context;
@@ -135,6 +135,78 @@ pub(super) enum IdleFinish {
 /// The shortest decode window a step's output rate is measured over, in seconds.
 const MIN_RATE_WINDOW_S: f64 = 0.05;
 
+/// In-memory 1-second monotonic sliding window for live team telemetry rates.
+#[derive(Default)]
+struct LiveRateWindow {
+    decode_samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+    prefill_samples: std::collections::VecDeque<(tokio::time::Instant, u64)>,
+    last_pp_tok_s: Option<f32>,
+}
+
+impl LiveRateWindow {
+    fn record_prefill(&mut self, completed: u64, now: tokio::time::Instant) -> Option<f32> {
+        if self
+            .prefill_samples
+            .back()
+            .is_some_and(|&(_, prev)| completed < prev)
+        {
+            self.prefill_samples.clear();
+            self.last_pp_tok_s = None;
+        }
+        if self
+            .prefill_samples
+            .back()
+            .is_some_and(|&(_, prev)| prev == completed)
+        {
+            return self.last_pp_tok_s;
+        }
+        self.prefill_samples.push_back((now, completed));
+        while self.prefill_samples.len() > 2
+            && self
+                .prefill_samples
+                .front()
+                .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > Duration::from_secs(1))
+        {
+            self.prefill_samples.pop_front();
+        }
+        if let (Some(&(oldest_t, oldest_c)), Some(&(newest_t, newest_c))) =
+            (self.prefill_samples.front(), self.prefill_samples.back())
+            && self.prefill_samples.len() >= 2
+            && newest_t > oldest_t
+        {
+            let dt = newest_t.saturating_duration_since(oldest_t).as_secs_f32();
+            if dt > 0.0 {
+                self.last_pp_tok_s = Some(newest_c.saturating_sub(oldest_c) as f32 / dt);
+            }
+        }
+        self.last_pp_tok_s
+    }
+
+    fn record_decode(&mut self, now: tokio::time::Instant) -> Option<f32> {
+        self.decode_samples.push_back((now, 1));
+        while self.decode_samples.len() > 2
+            && self
+                .decode_samples
+                .front()
+                .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > Duration::from_secs(1))
+        {
+            self.decode_samples.pop_front();
+        }
+        self.tg_tok_s()
+    }
+
+    fn tg_tok_s(&self) -> Option<f32> {
+        let (&(oldest_t, first), &(newest_t, _)) =
+            (self.decode_samples.front()?, self.decode_samples.back()?);
+        if self.decode_samples.len() < 2 || newest_t <= oldest_t {
+            return None;
+        }
+        let sum: u64 = self.decode_samples.iter().map(|&(_, n)| n).sum();
+        let dt = newest_t.saturating_duration_since(oldest_t).as_secs_f32();
+        (dt > 0.0).then(|| sum.saturating_sub(first) as f32 / dt)
+    }
+}
+
 #[derive(Default)]
 struct Draft {
     /// Set once the step reported or streamed its first output.
@@ -144,6 +216,7 @@ struct Draft {
     /// When the request left, and when its first text or reasoning delta arrived.
     sent: Option<Instant>,
     first_output: Option<Instant>,
+    live_rate: LiveRateWindow,
 }
 
 pub(super) struct LiveDraft {
@@ -301,7 +374,10 @@ async fn finish_drive(
         let (writer, addr, start) = (kernel.clone(), addr.clone(), start.clone());
         let closed = kernel.write_async(move |tx| {
             let mut envs = Vec::new();
-            if let Some(err) = &error {
+            let failure = error
+                .as_ref()
+                .map(|err| super::sanitize_run_error(&err.to_string()).unwrap_or_else(|| "The run failed.".to_owned()));
+            if let (Some(err), Some(message)) = (&error, &failure) {
                 envs.push(tree::log(
                     tx,
                     start.session_id,
@@ -310,12 +386,20 @@ async fn finish_drive(
                     Some(start.run_id),
                     ServerEvent::Error {
                         code: err.code().to_owned(),
-                        message: err.to_string(),
+                        message: message.clone(),
                         pointer: None,
                     },
                 )?);
             }
-            envs.extend(writer.close_run(tx, &addr, start.run_id, start.epoch, status, reason)?);
+            envs.extend(writer.close_run(
+                tx,
+                &addr,
+                start.run_id,
+                start.epoch,
+                status,
+                reason,
+                failure.as_deref(),
+            )?);
             Ok(envs)
         }).await;
         match closed {
@@ -785,6 +869,9 @@ async fn step_loop(
     let mut step = 0_u64;
     let mut first = true;
     let root_main = principal.is_root() && addr.branch == "main";
+    let team_ctx = root_main
+        .then(|| kernel.member_team_ctx(start.session_id))
+        .flatten();
     // The lane of a team member, found on its first piece of work, and the tokens its last
     // model step used.
     let mut lane: Option<Arc<RunLane>> = None;
@@ -944,8 +1031,13 @@ async fn step_loop(
                     )], &[], &mut envs)?;
                 }
                 envs.extend(kernel.close_run(
-                    tx, addr, start.run_id, start.epoch,
-                    if max_turns { "failed" } else { "done" }, Some("driver_budget"),
+                    tx,
+                    addr,
+                    start.run_id,
+                    start.epoch,
+                    if max_turns { "failed" } else { "done" },
+                    Some("driver_budget"),
+                    max_turns.then_some(limit),
                 )?);
                 Ok(Some(envs))
             })?;
@@ -1000,13 +1092,16 @@ async fn step_loop(
                     },
                     (None, _) => None,
                 };
-                if root_main {
-                kernel.member_activity(
-                    addr,
-                    start,
-                    Some((TeamActivityKind::Thinking, "Thinking")),
-                    None,
-                );
+                if let Some((team, name)) = team_ctx.as_ref() {
+                    kernel.member_activity_cached(
+                        *team,
+                        &addr.session,
+                        name,
+                        start.run_id,
+                        Some((TeamActivityKind::Thinking, "Thinking")),
+                        None,
+                        false,
+                    );
                 }
                 let mut parse_retry_hint: Option<String> = None;
                 let mut attempt = 0;
@@ -1028,14 +1123,35 @@ async fn step_loop(
                     let draft = kernel.begin_live_draft(addr, start, step_base_seq, tail);
                     let writing = std::sync::atomic::AtomicBool::new(false);
                     let sink = |delta| {
-                        if root_main && matches!(&delta, Delta::Text(text) if !text.is_empty())
+                        if let Some((team, name)) = team_ctx.as_ref()
+                            && matches!(&delta, Delta::Text(text) if !text.is_empty())
                             && !writing.swap(true, std::sync::atomic::Ordering::Relaxed)
                         {
-                            kernel.member_activity(addr, start, Some((TeamActivityKind::Writing, "Writing")), None);
+                            kernel.member_activity_cached(
+                                *team,
+                                &addr.session,
+                                name,
+                                start.run_id,
+                                Some((TeamActivityKind::Writing, "Writing")),
+                                None,
+                                false,
+                            );
                         }
-                        kernel.on_delta(addr, start, &draft, step_base_seq, delta);
+                        kernel.on_delta_with_team(addr, start, &draft, step_base_seq, team_ctx.as_ref(), delta);
                     };
                     kernel.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Prefilling));
+                    if let Some((team, name)) = team_ctx.as_ref() {
+                        kernel.member_telemetry(
+                            *team,
+                            &addr.session,
+                            name,
+                            start.run_id,
+                            Some(TeamLiveTelemetry {
+                                stage: Some(TeamLiveStage::Prefilling),
+                                ..TeamLiveTelemetry::default()
+                            }),
+                        );
+                    }
                     let result = tokio::select! {
                         biased;
                         interrupt = wait_model_interrupt(cancel, kernel, start.run_id, start.session_id) => {
@@ -1051,6 +1167,9 @@ async fn step_loop(
                         }
                         turn = kernel.inner.model.complete(req, &sink) => turn,
                     };
+                    if let Some((team, name)) = team_ctx.as_ref() {
+                        kernel.member_telemetry(*team, &addr.session, name, start.run_id, None);
+                    }
                     match result {
                         Ok(turn) => break (turn, draft),
                         Err(_) if *cancel.borrow() => return Ok(End::Cancelled),
@@ -1081,6 +1200,9 @@ async fn step_loop(
                     reply_meta,
                     step_timing,
                 ).await?;
+                if let Some((team, name)) = team_ctx.as_ref() {
+                    kernel.member_refresh_speed(*team, &addr.session, name, start.run_id, start.session_id);
+                }
                 if let Some(hold) = hold {
                     estimate = hold.settle(budget::spent_tokens(&turn.usage));
                 }
@@ -1142,13 +1264,20 @@ async fn step_loop(
                         (index, summary)
                     })
                     .collect::<std::collections::BTreeMap<_, _>>();
-                if root_main && let Some((_, summary)) = activity.first_key_value() {
-                    kernel.member_activity(
-                        addr,
-                        start,
-                        Some((TeamActivityKind::Tool, summary)),
-                        None,
-                    );
+                if let Some((team, name)) = team_ctx.as_ref() {
+                    if let Some((_, summary)) = activity.first_key_value() {
+                        kernel.member_activity_cached(
+                            *team,
+                            &addr.session,
+                            name,
+                            start.run_id,
+                            Some((TeamActivityKind::Tool, summary)),
+                            None,
+                            true,
+                        );
+                    } else {
+                        kernel.member_telemetry(*team, &addr.session, name, start.run_id, None);
+                    }
                 }
                 let writes = calls.iter().any(|(_, call)| {
                     snap.tool_with_origin(&call.name)
@@ -1196,19 +1325,39 @@ async fn step_loop(
                         .first_key_value()
                         .is_some_and(|(key, _)| *key == index);
                     activity.remove(&index);
-                    if root_main && displayed {
+                    if let Some((team, name)) = team_ctx.as_ref()
+                        && displayed
+                    {
                         let next = activity
                             .first_key_value()
                             .map(|(_, summary)| (TeamActivityKind::Tool, summary.as_str()));
-                        kernel.member_activity(addr, start, next, None);
+                        kernel.member_activity_cached(
+                            *team,
+                            &addr.session,
+                            name,
+                            start.run_id,
+                            next,
+                            None,
+                            true,
+                        );
                     }
                 }
                 // The batch has ended, so its writer lease goes before any hook, model step or
                 // subtask can make the run wait.
                 drop(writers);
-                if root_main && writes {
+                if let Some((team, name)) = team_ctx.as_ref()
+                    && writes
+                {
                     let stats = kernel.member_write_stats(addr, start).await;
-                    kernel.member_activity(addr, start, None, stats);
+                    kernel.member_activity_cached(
+                        *team,
+                        &addr.session,
+                        name,
+                        start.run_id,
+                        None,
+                        stats,
+                        true,
+                    );
                 }
                 if *cancel.borrow() {
                     return Ok(End::Cancelled);
@@ -2957,12 +3106,25 @@ impl SessionKernel {
         draft
     }
 
+    #[cfg(test)]
     fn on_delta(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
         draft: &Mutex<LiveDraft>,
         step_base_seq: u64,
+        delta: Delta,
+    ) {
+        self.on_delta_with_team(addr, start, draft, step_base_seq, None, delta);
+    }
+
+    fn on_delta_with_team(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        draft: &Mutex<LiveDraft>,
+        step_base_seq: u64,
+        team_ctx: Option<&(i64, String)>,
         delta: Delta,
     ) {
         let mut d = lock(draft);
@@ -2972,8 +3134,41 @@ impl SessionKernel {
         let (text, reasoning) = match delta {
             Delta::Progress(progress) => {
                 d.timing.decoding |= progress.stage == RunProgressStage::Decoding;
+                let telemetry = match progress.stage {
+                    RunProgressStage::Queued => Some(TeamLiveTelemetry {
+                        stage: Some(TeamLiveStage::Queued),
+                        ..TeamLiveTelemetry::default()
+                    }),
+                    RunProgressStage::LoadingWeights => Some(TeamLiveTelemetry {
+                        stage: Some(TeamLiveStage::LoadingWeights),
+                        ..TeamLiveTelemetry::default()
+                    }),
+                    RunProgressStage::Prefilling => {
+                        let pp_tok_s = progress.completed.and_then(|c| {
+                            d.timing.live_rate.record_prefill(c, tokio::time::Instant::now())
+                        });
+                        Some(TeamLiveTelemetry {
+                            stage: Some(TeamLiveStage::Prefilling),
+                            pp_completed: progress.completed,
+                            pp_total: progress.total,
+                            pp_tok_s,
+                            tg_tok_s: None,
+                        })
+                    }
+                    RunProgressStage::Decoding => Some(TeamLiveTelemetry {
+                        stage: Some(TeamLiveStage::Decoding),
+                        pp_completed: None,
+                        pp_total: None,
+                        pp_tok_s: d.timing.live_rate.last_pp_tok_s,
+                        tg_tok_s: d.timing.live_rate.tg_tok_s(),
+                    }),
+                    RunProgressStage::RunningTool | RunProgressStage::WaitingJob { .. } => None,
+                };
                 drop(d);
                 self.send_progress(addr, start, Some(step_base_seq), progress);
+                if let Some((team, name)) = team_ctx {
+                    self.member_telemetry(*team, &addr.session, name, start.run_id, telemetry);
+                }
                 return;
             }
             Delta::Text(text) => (text, false),
@@ -2984,6 +3179,8 @@ impl SessionKernel {
             d.timing.decoding = true;
             self.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Decoding));
         }
+        let tg_tok_s = d.timing.live_rate.record_decode(tokio::time::Instant::now());
+        let pp_tok_s = d.timing.live_rate.last_pp_tok_s;
         d.timing.first_output.get_or_insert(now);
         if reasoning {
             d.timing.thinking.get_or_insert((now, None));
@@ -2996,6 +3193,21 @@ impl SessionKernel {
         }
         d.dirty = true;
         drop(d);
+        if let Some((team, name)) = team_ctx {
+            self.member_telemetry(
+                *team,
+                &addr.session,
+                name,
+                start.run_id,
+                Some(TeamLiveTelemetry {
+                    stage: Some(TeamLiveStage::Decoding),
+                    pp_completed: None,
+                    pp_total: None,
+                    pp_tok_s,
+                    tg_tok_s,
+                }),
+            );
+        }
         self.inner.bus.sessions.send(addr.session.as_str(), || super::BusEvent::Draft {
             addr: addr.clone(),
             run_id: start.run_id,
@@ -3536,7 +3748,7 @@ impl SessionKernel {
                     },
                 )?);
             }
-            envs.extend(kernel.close_run(tx, addr, start.run_id, start.epoch, "done", None)?);
+            envs.extend(kernel.close_run(tx, addr, start.run_id, start.epoch, "done", None, None)?);
             let title_claim = if is_root {
                 match kernel.claim_title_in_tx(tx, addr, start.session_id) {
                     Ok(claim) => claim,

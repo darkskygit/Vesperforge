@@ -585,7 +585,14 @@ impl TeamState {
         // Run state and waits can change between post adoption and the next snapshot.
         needs_refresh |= matches!(
             event.kind.as_str(),
-            "picked_up" | "run_closed" | "wait" | "member_retired" | "archived" | "unarchived"
+            "picked_up"
+                | "run_closed"
+                | "wait"
+                | "member_retired"
+                | "member_context"
+                | "team_handoff"
+                | "archived"
+                | "unarchived"
         );
         if self.snapshot.archived || (self.active_runs().next().is_none() && self.snapshot.wait_for.is_empty()) {
             self.snapshot.wave_started_ms = None;

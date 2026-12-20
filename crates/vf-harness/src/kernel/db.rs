@@ -194,7 +194,8 @@ CREATE TABLE IF NOT EXISTS run (
     draft_json      TEXT NOT NULL DEFAULT '',
     started_ms      INTEGER,
     updated_ms      INTEGER NOT NULL,
-    lock_protocol   INTEGER NOT NULL DEFAULT 1
+    lock_protocol   INTEGER NOT NULL DEFAULT 1,
+    error_text      TEXT
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_run_active_branch
     ON run(session_id, branch_id) WHERE status IN ('running', 'parked');
@@ -1004,6 +1005,7 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
             if !has_column(tx, "run", "started_ms")? {
                 tx.execute_batch("ALTER TABLE run ADD COLUMN started_ms INTEGER")?;
             }
+            add_column(tx, "run", "error_text", "TEXT")?;
             for (col, ty) in [
                 ("ttft_ms", "INTEGER"),
                 ("prefill_tokens", "INTEGER"),

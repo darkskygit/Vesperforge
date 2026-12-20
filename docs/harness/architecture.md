@@ -173,15 +173,15 @@ An in-place parse retry or streaming human steer preemption can raise an active 
 7. **Member admission**. A session is a team member when the `member` table names it. The row
    is written with the session and never changes, so the kernel reads the identity from the
    database and never from a request. Every change a person or a host asks for passes
-   `team::admit_write` in its write transaction: prompts, steering, cancel, configuration and
+   `team::admit_write` in its write transaction: prompts, steering, cancel, non-context configuration and
    model selection, approvals (looked up from the call's own session), forks, head moves, stage
-   layouts, file rollbacks, manual compaction, attach and every host action, including tool
+   layouts, file rollbacks, attach and every host action, including tool
    retries, adopted receipts and sandbox decisions. A member, the lead included, rejects all of
-   them with `member_session` (HTTP 409). Cross-session agent tools never bypass this rule for direct host writes. They allow only a team `lead` as the team entry point: `session_send` writes a team `message` with the caller's `source_node`, respects `receive_external`, and charges `team.wakes`, while `session_archive` archives a team only when every member is idle and has no unapplied copy. Subordinate members refuse every cross-session read and write tool. Reads such as snapshots, subscriptions and exports stay
+   them with `member_session` (HTTP 409). Two branch-local context controls pass `team::admit_member_context_write` instead: `SetConfig` with key `context` and manual `Compact` on branch `main` of an active member in an unarchived team. Manual `Compact` still requires an idle branch with no pending delivered mail (returning HTTP 409 `busy` otherwise), preserves `member.wait_for`, uses the team stream budget, and emits a `team_handoff` event. Cross-session agent tools never bypass this rule for direct host writes. They allow only a team `lead` as the team entry point: `session_send` writes a team `message` with the caller's `source_node`, respects `receive_external`, and charges `team.wakes`, while `session_archive` archives a team only when every member is idle and has no unapplied copy. Subordinate members refuse every cross-session read and write tool. Reads such as snapshots, subscriptions and exports stay
    open. Safe mode without an explicit session picks the newest session outside a team.
 8. **Member line**. A member session keeps one line of work. Each path that could leave it reads
-   the member identity again from the database: a subtask spawn and a manual compaction fail with
-   `member_session`, a configuration append and every rollback plan or rollback refuse a member,
+   the member identity again from the database: a subtask spawn fails with
+   `member_session`, a non-context configuration append and every rollback plan or rollback refuse a member,
    and a driver that asks to park a member's run falls back to the core driver, because a member
    never waits for a person. Crash recovery seals the draft of a member's run on `main` like any
    other run, and since only that run moves the head, the sealed nodes extend the same line.

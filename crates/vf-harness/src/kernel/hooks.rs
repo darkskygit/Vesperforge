@@ -520,6 +520,14 @@ fn checkpoint_meta(base: &HandoffBase, note: &HandoffNote<'_>) -> Value {
     meta
 }
 
+fn has_pending_team_mail(conn: &Connection, session: i64) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM delivery WHERE recipient = ?1 AND status = 'delivered')",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
 impl SessionKernel {
     // Pin with the caller's connection so a queued writer sees changes made
     // while it waited. Checking identity must not invoke the provider.
@@ -551,17 +559,21 @@ impl SessionKernel {
     /// that fails its check, or a branch that changed meanwhile, leaves the branch as it was.
     pub(super) async fn compact(&self, addr: &SessionAddr, op: &OpId) -> Result<Ack, KernelError> {
         let fingerprint = op_fingerprint("compact", json!(addr));
-        let base = self.with_db(|conn| {
+        let prepared = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let session = tree::session(&tx, &addr.session)?.id;
-            // A member compacts only by the automatic handoff inside its own run.
-            super::team::admit_write(&tx, session)?;
+            let team_id = super::team::admit_member_context_write(&tx, session, &addr.branch)?;
             let branch = tree::branch(&tx, session, addr)?;
             if let Some(env) = tree::find_op(&tx, session, &op.0, &fingerprint)? {
                 return Ok(Err(duplicate_ack(&env)));
             }
             if active_run(&tx, session, &addr.branch)?.is_some() {
                 return Err(KernelError::Busy("cannot compact an active branch".into()));
+            }
+            if team_id.is_some() && has_pending_team_mail(&tx, session)? {
+                return Err(KernelError::Busy(
+                    "cannot compact while team mail is waiting".into(),
+                ));
             }
             let path = tree::model_path(&tx, addr, branch.head)?;
             if !tree::dangling_calls(&tx, &path)?.is_empty() {
@@ -570,6 +582,13 @@ impl SessionKernel {
                 ));
             }
             let full = tree::path(&tx, &addr.session, branch.head)?;
+            let wait_for: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT wait_for FROM member WHERE session_id = ?1",
+                    [session],
+                    |row| row.get(0),
+                )
+                .optional()?;
             Ok(Ok(HandoffBase {
                 session,
                 head: branch.head,
@@ -584,20 +603,26 @@ impl SessionKernel {
                 before: tree::latest_usage(&tx, session, &addr.branch)?
                     .map(|usage| usage.used)
                     .or(super::path_input(&tx, addr, branch.head)?.0),
-                wait_for: None,
+                wait_for: wait_for
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok()),
             }))
         })?;
-        let base = match base {
+        let base = match prepared {
             Ok(base) => base,
             Err(ack) => return Ok(ack),
         };
         self.refresh_workspace_plugins(addr).await?;
         let snap = self.pin_workspace(addr)?;
-        let note = self.generate_handoff(addr, &snap, &[], &base, None, None).await?;
+        let note = self
+            .generate_handoff(addr, &snap, &[], &base, None, None)
+            .await?;
         let (ack, envs) = self.write(|tx| {
             if let Some(env) = tree::claim_op(tx, base.session, &op.0, &fingerprint)? {
                 return Ok((duplicate_ack(&env), Vec::new()));
             }
+            let commit_team =
+                super::team::admit_member_context_write(tx, base.session, &addr.branch)?;
             if let Some((provider, grant)) = &note.provider
                 && self.hook_grant_in(tx, addr, provider).ok() != Some(*grant)
             {
@@ -613,7 +638,24 @@ impl SessionKernel {
                     "compaction needs an unchanged idle branch".into(),
                 ));
             }
-            Self::commit_handoff(tx, addr, Some(op), &base, &note)
+            if commit_team.is_some() && has_pending_team_mail(tx, base.session)? {
+                return Err(KernelError::Busy(
+                    "cannot compact while team mail is waiting".into(),
+                ));
+            }
+            let (ack, mut envs) = Self::commit_handoff(tx, addr, Some(op), &base, &note)?;
+            if let Some(team_id) = commit_team {
+                envs.push(super::team::mail::member_event(
+                    tx,
+                    team_id,
+                    base.session,
+                    addr,
+                    "team_handoff",
+                    json!({ "node": ack.node }),
+                    None,
+                )?);
+            }
+            Ok((ack, envs))
         })?;
         self.emit(envs);
         Ok(ack)
@@ -701,6 +743,17 @@ impl SessionKernel {
                 return Err(KernelError::Stale(
                     "the run lost its branch during the handoff".into(),
                 ));
+            }
+            if let Some(team_id) = super::team::member_for(tx, base.session)? {
+                envs.push(super::team::mail::member_event(
+                    tx,
+                    team_id,
+                    base.session,
+                    addr,
+                    "team_handoff",
+                    json!({ "node": ids[0] }),
+                    None,
+                )?);
             }
             Ok(envs)
         })?;

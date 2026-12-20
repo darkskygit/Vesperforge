@@ -148,6 +148,87 @@ fn member_speeds(conn: &Connection, team: i64) -> Result<HashMap<i64, SpeedTotal
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+#[derive(Default)]
+struct MemberLastGen {
+    cache_read_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    last_turn_speed: Option<SpeedTotals>,
+}
+
+fn member_last_turn_gen(
+    conn: &Connection,
+    nodes: &[vf_harness_proto::tree::Node],
+) -> Result<MemberLastGen, KernelError> {
+    use vf_harness_proto::tree::NodeKind;
+    let Some(last_idx) = nodes.iter().rposition(|n| {
+        n.gen_id.is_some() && !matches!(n.kind, NodeKind::Compaction | NodeKind::Summary)
+    }) else {
+        return Ok(MemberLastGen::default());
+    };
+    let turn_start = nodes[..=last_idx]
+        .iter()
+        .rposition(|n| tree::is_turn_start(n.kind, n.meta.as_ref()) || n.kind == NodeKind::Summary)
+        .unwrap_or(0);
+    let mut seen = std::collections::HashSet::new();
+    let mut gen_ids = Vec::new();
+    for n in &nodes[turn_start..=last_idx] {
+        if !matches!(n.kind, NodeKind::Compaction | NodeKind::Summary)
+            && let Some(gid) = n.gen_id
+            && seen.insert(gid)
+        {
+            gen_ids.push(gid);
+        }
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT tokens_in, cache_read, cache_write, prefill_tokens, prefill_ms, tokens_out, decode_ms
+         FROM generation WHERE id = ?1",
+    )?;
+    let last_gid = nodes[last_idx].gen_id;
+    let mut cache_read_tokens = None;
+    let mut prompt_tokens = None;
+    let mut speed = SpeedTotals::default();
+    for gid in gen_ids {
+        let mut rows = stmt.query([gid])?;
+        if let Some(row) = rows.next()? {
+            let opt_u64 = |idx: usize| -> rusqlite::Result<Option<u64>> {
+                Ok(row.get::<_, Option<i64>>(idx)?.and_then(|v| u64::try_from(v).ok()))
+            };
+            let tokens_in = opt_u64(0)?;
+            let cache_read = opt_u64(1)?;
+            let cache_write = opt_u64(2)?;
+            if Some(gid) == last_gid {
+                cache_read_tokens = cache_read;
+                prompt_tokens = (tokens_in.is_some() || cache_read.is_some() || cache_write.is_some())
+                    .then(|| {
+                        tokens_in
+                            .unwrap_or(0)
+                            .saturating_add(cache_read.unwrap_or(0))
+                            .saturating_add(cache_write.unwrap_or(0))
+                    });
+            }
+            if let (Some(pt), Some(pm)) = (opt_u64(3)?, opt_u64(4)?)
+                && pt > 0
+                && pm > 0
+            {
+                speed.prefill_tokens = speed.prefill_tokens.saturating_add(pt);
+                speed.prefill_ms = speed.prefill_ms.saturating_add(pm);
+            }
+            if let (Some(dt), Some(dm)) = (opt_u64(5)?, opt_u64(6)?)
+                && dt > 0
+                && dm > 0
+            {
+                speed.decode_tokens = speed.decode_tokens.saturating_add(dt);
+                speed.decode_ms = speed.decode_ms.saturating_add(dm);
+            }
+        }
+    }
+    Ok(MemberLastGen {
+        cache_read_tokens,
+        prompt_tokens,
+        last_turn_speed: speed.nonzero(),
+    })
+}
+
 fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     let lead = lead_of(conn, team)?;
     let (last_seq, receive_external, lead_title, preset, archived, workspace): (
@@ -228,6 +309,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 branch: "main".to_owned(),
             };
             let nodes = tree::path(conn, &session, head)?;
+            let last_gen = member_last_turn_gen(conn, &nodes)?;
             let (used, _) = path_input(conn, &addr, head)?;
             let (applied, applied_paths) = super::copies::applied_patch(conn, session_id)?;
             member_contexts.push(MemberContextInput {
@@ -243,6 +325,8 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                     .next()
                     .map(|line| line.trim().chars().take(80).collect())
             });
+            let pending_ratio =
+                crate::kernel::pending_limits(conn, session_id, "main")?.and_then(|p| p.ratio);
             members.push(MemberView {
                 lead: session == lead,
                 session,
@@ -252,6 +336,10 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 context_used: used,
                 context_window: None,
                 context_effective: None,
+                context_pending_ratio: pending_ratio,
+                cache_read_tokens: last_gen.cache_read_tokens,
+                prompt_tokens: last_gen.prompt_tokens,
+                last_turn_speed: last_gen.last_turn_speed,
                 role: row.get(9)?,
                 brief_summary,
                 speed: speeds.get(&session_id).copied().and_then(SpeedTotals::nonzero),
@@ -353,13 +441,18 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
         .map(|post| ((0, post.message), MainEntry::Post(post))).collect();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT * FROM (SELECT s.uid, r.id, r.status, r.updated_ms FROM run r
+            "SELECT * FROM (SELECT s.uid, r.id, r.status, r.updated_ms,
+                    CASE WHEN r.status = 'failed' THEN NULLIF(r.error_text, '') ELSE NULL END
+                FROM run r
                 JOIN member m ON m.session_id = r.session_id JOIN session s ON s.id = r.session_id
                 WHERE m.team_id = ?1 AND r.status IN ('aborted', 'failed')
                 ORDER BY r.id DESC LIMIT ?2) ORDER BY 2",
         )?;
         let runs = stmt.query_map(params![team, RUNS as i64], |row| {
             let run = row.get(1)?;
+            let error = row
+                .get::<_, Option<String>>(4)?
+                .and_then(|raw| crate::kernel::sanitize_run_error(&raw));
             Ok(((1, run), MainEntry::Run {
                 member: row.get(0)?,
                 run,
@@ -368,6 +461,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 seq: None,
                 applied: None,
                 diff_stats: None,
+                error,
             }))
         })?;
         for run in runs {
@@ -392,6 +486,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 seq: None,
                 applied: Some(row.get(2)?),
                 diff_stats: Some(stats),
+                error: None,
             }));
         }
     }
@@ -646,10 +741,15 @@ fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamJournalEve
                     event.subject["status"].as_str(),
                 )
             {
-                let at_ms =
-                    conn.query_row("SELECT updated_ms FROM run WHERE id = ?1", [run], |row| {
-                        row.get(0)
-                    })?;
+                let (at_ms, db_error): (i64, Option<String>) = conn.query_row(
+                    "SELECT updated_ms, error_text FROM run WHERE id = ?1",
+                    [run],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let error = event.subject["error"]
+                    .as_str()
+                    .and_then(crate::kernel::sanitize_run_error)
+                    .or_else(|| db_error.and_then(|raw| crate::kernel::sanitize_run_error(&raw)));
                 event.subject["entry"] = json!(MainEntry::Run {
                     member: member.to_owned(),
                     run,
@@ -658,6 +758,7 @@ fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamJournalEve
                     seq: Some(commit),
                     applied: None,
                     diff_stats: None,
+                    error,
                 });
             }
             Ok(event)
@@ -704,6 +805,9 @@ fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamJournalEvent {
                 if let Some(run_status) = value.get("run_status") {
                     subject.insert("status".to_owned(), run_status.clone());
                 }
+                if let Some(error) = value.get("error") {
+                    subject.insert("error".to_owned(), error.clone());
+                }
             }
             "wait" => {
                 kind = "wait".to_owned();
@@ -725,6 +829,9 @@ fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamJournalEvent {
                     "entry",
                     "diff_stats",
                     "patch_state",
+                    "pending",
+                    "context_ratio",
+                    "context_pending_ratio",
                 ] {
                     if let Some(field) = value.get(key) {
                         subject.insert(key.to_owned(), field.clone());
@@ -786,10 +893,12 @@ impl SessionKernel {
         let mut claimed = HashMap::<String, usize>::new();
         let mut copy_paths = Vec::with_capacity(snapshot.members.len());
         for (member, ctx) in snapshot.members.iter_mut().zip(member_contexts.iter()) {
-            let (used, window, effective) = self.member_context_summary(&ctx.nodes, ctx.used);
+            let (used, window, effective, ratio) =
+                self.member_context_summary(&ctx.nodes, ctx.used);
             member.context_used = used;
             member.context_window = window;
             member.context_effective = effective;
+            member.context_ratio = ratio;
             member.model = self
                 .model_selection(&ctx.nodes)
                 .ok()

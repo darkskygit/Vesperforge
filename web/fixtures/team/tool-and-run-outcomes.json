@@ -95,6 +95,7 @@
     },
     {
       "at_ms": 1781532005000,
+      "error": "model fixture_failure: The manifest could not be verified",
       "member": "s-reviewer",
       "run": 201,
       "status": "failed",
