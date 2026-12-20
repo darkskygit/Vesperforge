@@ -9,6 +9,7 @@
 #include "metal_kernel.hpp"
 #include "deepseek41_attention.hpp"
 #include "deepseek41_engram.hpp"
+#include "dsv41_mhc_fused.hpp"
 #include "dsv41_moe_fused.hpp"
 #include "dsv41_prefill_seg.hpp"
 #include "dsv41_shared_ffn.hpp"
@@ -35,6 +36,10 @@ struct HcMixes {
 };
 
 inline Array make_identity_pre_mix(int n_tokens, int hc_mult) {
+    if (hc_mult == 4) {
+        const float vals[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        return mx::broadcast_to(Array(vals, {1, 4}, mx::float32), {n_tokens, 4});
+    }
     auto one_hot = mx::zeros({1, hc_mult}, mx::float32);
     one_hot = mx::slice_update(one_hot, mx::ones({1, 1}, mx::float32), {0, 0}, {1, 1});
     return mx::broadcast_to(one_hot, {n_tokens, hc_mult});
@@ -319,8 +324,12 @@ inline int validate_hc_mixes_inputs(const Array& x,
     return x.shape(0);
 }
 
-// Stock-0-ULP fused mHC projection + RMS norm + Sinkhorn-20 in a single Metal dispatch.
+// Stock-0-ULP tiled mHC projection + RMS norm + Sinkhorn-20.
 // Matches hc_mixes_stock bit-for-bit for BF16 x with N >= 1 when hc == 4 and K_DIM is divisible by 4096.
+inline bool hc_fn_is_row_contiguous(const Array& hc_fn) {
+    return hc_fn.status() != Array::unscheduled && hc_fn.flags().row_contiguous;
+}
+
 inline HcMixes hc_mixes(const Array& x,
                         const Array& hc_fn,
                         const Array& hc_scale,
@@ -333,198 +342,16 @@ inline HcMixes hc_mixes(const Array& x,
     const int dim = cfg.hidden_size;
     const int k_dim = hc * dim;
     if (hc != 4 || (k_dim % 4096) != 0 || x.dtype() != mx::bfloat16 ||
+        !hc_fn_is_row_contiguous(hc_fn) ||
         mx::default_device() == mx::Device::cpu || n == 0) {
         return hc_mixes_stock(x, hc_fn, hc_scale, hc_base, cfg);
     }
 
     auto x_bf = mx::contiguous(x);
     auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
-    auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
-    auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
-
-    // Matches MLX stock mean(square) (1024-virtual-thread simd_sum + inv_k + precise::rsqrt),
-    // stock M=1 GEMV (256-thread x4 stride + Metal FMA + simd_shuffle_down + partial[0..7]),
-    // and hc_split_sinkhorn_scalar at 0 ULP in one dispatch using 3 col-groups of 256 threads.
-    static const auto fused_kernel = vf::metal_kernel(
-        "vf_dsv41_hc_mixes_fused",
-        {"x", "hc_fn", "hc_scale", "hc_base", "n_tokens", "norm_eps", "hc_eps"},
-        {"pre_out", "post_out", "comb_out"},
-        R"metal(
-        const uint lid = thread_position_in_threadgroup.x;
-        const uint simd_lid = thread_index_in_simdgroup;
-        const uint simd_gid = simdgroup_index_in_threadgroup;
-        const uint rt = threadgroup_position_in_grid.y;
-
-        const uint n = uint(n_tokens);
-        const uint t0 = rt * uint(ROWS_PER_TG);
-        if (t0 >= n) return;
-        const uint rows = min(uint(ROWS_PER_TG), n - t0);
-
-        constexpr uint KSZ = uint(K_DIM);
-        constexpr uint k4 = KSZ >> 2;
-        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + size_t(t0) * k4;
-        const device packed_float4* fn4 = (const device packed_float4*)hc_fn;
-
-        threadgroup float local_sums[ROWS_PER_TG][32];
-        threadgroup float rsqrt_tg[ROWS_PER_TG];
-        threadgroup float proj_tg[ROWS_PER_TG][24];
-        threadgroup float partial[ROWS_PER_TG][24][8];
-
-        const float inv_k = 1.0f / float(KSZ);
-        if (lid < 256u) {
-            for (uint r_i = 0u; r_i < rows; ++r_i) {
-                const device packed_bfloat4* xr4 = x4 + size_t(r_i) * k4;
-                for (uint v = 0u; v < 4u; ++v) {
-                    const uint vt = v * 256u + lid;
-                    float acc = 0.0f;
-                    for (uint r = 0u; r < k4; r += 1024u) {
-                        const float4 xv = float4(xr4[r + vt]);
-                        acc += xv.x * xv.x;
-                        acc += xv.y * xv.y;
-                        acc += xv.z * xv.z;
-                        acc += xv.w * xv.w;
-                    }
-                    acc = simd_sum(acc);
-                    if (simd_lid == 0u) local_sums[r_i][v * 8u + simd_gid] = acc;
-                }
-            }
-        }
-
-        const uint cg = lid >> 8;
-        const uint sub_lid = lid & 255u;
-        const uint sub_sg = sub_lid >> 5;
-        const uint c0 = cg * 8u;
-
-        float acc[ROWS_PER_TG][8];
-        #pragma unroll
-        for (uint r_i = 0u; r_i < uint(ROWS_PER_TG); ++r_i) {
-            #pragma unroll
-            for (uint c_i = 0u; c_i < 8u; ++c_i) {
-                acc[r_i][c_i] = 0.0f;
-            }
-        }
-
-        if (rows == uint(ROWS_PER_TG)) {
-            for (uint k = sub_lid; k < k4; k += 256u) {
-                float4 w[8];
-                #pragma unroll
-                for (uint c_i = 0u; c_i < 8u; ++c_i) {
-                    w[c_i] = float4(fn4[size_t(c0 + c_i) * k4 + k]);
-                }
-                #pragma unroll
-                for (uint r_i = 0u; r_i < uint(ROWS_PER_TG); ++r_i) {
-                    const float4 xv = float4(x4[size_t(r_i) * k4 + k]);
-                    #pragma unroll
-                    for (uint c_i = 0u; c_i < 8u; ++c_i) {
-                        acc[r_i][c_i] += w[c_i].x * xv.x;
-                        acc[r_i][c_i] += w[c_i].y * xv.y;
-                        acc[r_i][c_i] += w[c_i].z * xv.z;
-                        acc[r_i][c_i] += w[c_i].w * xv.w;
-                    }
-                }
-            }
-        } else {
-            for (uint k = sub_lid; k < k4; k += 256u) {
-                float4 w[8];
-                #pragma unroll
-                for (uint c_i = 0u; c_i < 8u; ++c_i) {
-                    w[c_i] = float4(fn4[size_t(c0 + c_i) * k4 + k]);
-                }
-                for (uint r_i = 0u; r_i < rows; ++r_i) {
-                    const float4 xv = float4(x4[size_t(r_i) * k4 + k]);
-                    #pragma unroll
-                    for (uint c_i = 0u; c_i < 8u; ++c_i) {
-                        acc[r_i][c_i] += w[c_i].x * xv.x;
-                        acc[r_i][c_i] += w[c_i].y * xv.y;
-                        acc[r_i][c_i] += w[c_i].z * xv.z;
-                        acc[r_i][c_i] += w[c_i].w * xv.w;
-                    }
-                }
-            }
-        }
-
-        for (uint r_i = 0u; r_i < rows; ++r_i) {
-            #pragma unroll
-            for (uint c_i = 0u; c_i < 8u; ++c_i) {
-                float rr = acc[r_i][c_i];
-                for (ushort sn = 16; sn >= 1; sn >>= 1) {
-                    rr += simd_shuffle_down(rr, sn);
-                }
-                if (simd_lid == 0u) partial[r_i][c0 + c_i][sub_sg] = rr;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_gid < rows) {
-            const float total = simd_sum(local_sums[simd_gid][simd_lid]);
-            if (simd_lid == 0u) {
-                rsqrt_tg[simd_gid] = metal::precise::rsqrt(total * inv_k + norm_eps);
-            }
-            if (simd_lid < 24u) {
-                float tot = partial[simd_gid][simd_lid][0];
-                for (uint s = 1u; s < 8u; ++s) tot += partial[simd_gid][simd_lid][s];
-                proj_tg[simd_gid][simd_lid] = tot;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_gid < rows && simd_lid < 16u) {
-            #pragma clang fp reassociate(off) contract(off)
-            const uint t = t0 + simd_gid;
-            const ushort lane = simd_lid;
-            const threadgroup float* m = proj_tg[simd_gid];
-            const float rs = rsqrt_tg[simd_gid];
-            const float eps = hc_eps;
-            const ushort row = lane / 4u;
-            const ushort col = lane % 4u;
-            const ushort row_start = row * 4u;
-
-            if (lane < 4u) {
-                const float vp = (m[lane] * rs) * hc_scale[0] + hc_base[lane];
-                pre_out[size_t(t) * 4u + lane] = (1.0f / (1.0f + exp(-vp))) + eps;
-                const float vq = (m[lane + 4u] * rs) * hc_scale[1] + hc_base[lane + 4u];
-                post_out[size_t(t) * 4u + lane] = 2.0f * (1.0f / (1.0f + exp(-vq)));
-            }
-
-            const ushort idx = lane + 8u;
-            float v = (m[idx] * rs) * hc_scale[2] + hc_base[idx];
-            float rmax = simd_shuffle(v, row_start);
-            rmax = max(rmax, simd_shuffle(v, row_start + 1u));
-            rmax = max(rmax, simd_shuffle(v, row_start + 2u));
-            rmax = max(rmax, simd_shuffle(v, row_start + 3u));
-            v = exp(v - rmax);
-            v = v / sinkhorn_sum4(v, row_start, 1u) + eps;
-            v /= sinkhorn_sum4(v, col, 4u) + eps;
-            for (int it = 1; it < ITERS; ++it) {
-                v /= sinkhorn_sum4(v, row_start, 1u) + eps;
-                v /= sinkhorn_sum4(v, col, 4u) + eps;
-            }
-            comb_out[size_t(t) * 16u + lane] = v;
-        }
-        )metal",
-        R"metal(
-        inline float sinkhorn_sum4(float v, ushort first, ushort stride) {
-            #pragma clang fp reassociate(off) contract(off)
-            float sum = 0.0f;
-            sum += simd_shuffle(v, first);
-            sum += simd_shuffle(v, first + stride);
-            sum += simd_shuffle(v, first + 2 * stride);
-            sum += simd_shuffle(v, first + 3 * stride);
-            return sum;
-        }
-        )metal");
-
-    const int rows_per_tg = (n == 1) ? 1 : 4;
-    const uint32_t num_rt = static_cast<uint32_t>((n + rows_per_tg - 1) / rows_per_tg);
-    auto res = fused_kernel(
-        {x_bf, fn_f32, sc_f32, bs_f32, Array(n, mx::int32),
-         Array(cfg.norm_eps, mx::float32), Array(cfg.hc_eps, mx::float32)},
-        {{n, hc}, {n, hc}, {n, hc, hc}},
-        {mx::float32, mx::float32, mx::float32},
-        {768u, num_rt, 1u}, {768u, 1u, 1u},
-        {{"K_DIM", k_dim}, {"ROWS_PER_TG", rows_per_tg}, {"ITERS", cfg.hc_sinkhorn_iters}},
-        std::nullopt, false, {});
-    return {res[0], res[1], res[2]};
+    auto rsqrt_val = detail::hc_rms_rsqrt_gpu(x_bf, n, k_dim, cfg.norm_eps);
+    auto proj = detail::hc_proj_tiled_gpu(x_bf, fn_f32, n, k_dim);
+    return hc_split_sinkhorn(proj, rsqrt_val, hc_scale, hc_base, n, cfg);
 }
 
 inline Array hc_pre_stock(const Array& x, const Array& pre_mix) {
@@ -674,8 +501,7 @@ struct HcMixAndPreNorm {
     Array x_norm;
 };
 
-// Single-dispatch fused hc_mixes + hc_pre_norm for narrow decode batches (1 <= N <= 8).
-// Falls back to separate hc_mixes + hc_pre_norm for wider batches and non-production shapes.
+// Unified fused hc_pre_norm + exact RMS + tiled mHC projection for all N >= 1.
 inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
                                              const Array& hc_fn,
                                              const Array& hc_scale,
@@ -688,9 +514,9 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
     constexpr int dim = 5120;
     constexpr int k_dim = hc * dim;
     const int n = validate_hc_mixes_inputs(h, hc_fn, hc_scale, hc_base, cfg);
-    if (n <= 0 || n > 8 || cfg.hc_mult != hc || cfg.hidden_size != dim ||
+    if (n <= 0 || cfg.hc_mult != hc || cfg.hidden_size != dim ||
         mx::default_device() != mx::Device::gpu ||
-        h.dtype() != mx::bfloat16 ||
+        h.dtype() != mx::bfloat16 || !hc_fn_is_row_contiguous(hc_fn) ||
         (pre_in.dtype() != mx::bfloat16 && pre_in.dtype() != mx::float32) ||
         pre_in.ndim() != 2 || pre_in.shape(0) != n || pre_in.shape(1) != hc ||
         (norm_weight.dtype() != mx::bfloat16 && norm_weight.dtype() != mx::float32) ||
@@ -699,260 +525,22 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
                 hc_pre_norm(h, pre_in, norm_weight, cfg.norm_eps)};
     }
 
-    const bool bf16_w = norm_weight.dtype() == mx::bfloat16;
     auto h_bf = mx::contiguous(h);
+    auto pre_c = mx::contiguous(pre_in);
+    auto w_c = mx::contiguous(norm_weight);
     auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
-    auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
-    auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
 
-    static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_hc_mixes_and_pre_norm",
-        {"x", "hc_fn", "hc_scale", "hc_base", "pre_in", "weight", "n_tokens", "norm_eps", "hc_eps"},
-        {"pre_out", "post_out", "comb_out", "x_out"},
-        R"metal(
-        const uint lid = thread_position_in_threadgroup.x;
-        const uint simd_lid = thread_index_in_simdgroup;
-        const uint simd_gid = simdgroup_index_in_threadgroup;
-        const uint rt = threadgroup_position_in_grid.y;
+    if (n > 8) {
+        auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
+        auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
+        auto res = detail::hc_pre_mixes_prefill_gpu(
+            h_bf, fn_f32, sc_f32, bs_f32, pre_c, w_c, n, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+        return {{res[0], res[1], res[2]}, res[3]};
+    }
 
-        const uint n = uint(n_tokens);
-        const uint t0 = rt * uint(ROWS_PER_TG);
-        if (t0 >= n) return;
-        const uint rows = min(uint(ROWS_PER_TG), n - t0);
-
-        constexpr uint KSZ = uint(K_DIM);
-        constexpr uint k4 = KSZ >> 2;
-        constexpr uint DIM4 = uint(DIM) >> 2;
-        const device packed_bfloat4* x4 = (const device packed_bfloat4*)x + size_t(t0) * k4;
-        const device packed_float4* fn4 = (const device packed_float4*)hc_fn;
-
-        threadgroup float local_sums[ROWS_PER_TG][32];
-        threadgroup float pn_sums[32];
-        threadgroup float pn_inv_rms;
-        threadgroup float rsqrt_tg[ROWS_PER_TG];
-        threadgroup float proj_tg[ROWS_PER_TG][24];
-        threadgroup float partial[ROWS_PER_TG][24][8];
-
-        {
-            #pragma clang fp reassociate(off) contract(off)
-            const uint col4 = lid;
-            const bool has_tail = col4 + 1024u < DIM4;
-            float4 w0, wt;
-            if (BF16_W) {
-                const device packed_bfloat4* w4 = (const device packed_bfloat4*)weight;
-                w0 = float4(w4[col4]);
-                if (has_tail) wt = float4(w4[col4 + 1024u]);
-            } else {
-                const uint col = col4 * 4u;
-                w0 = float4(float(weight[col + 0u]), float(weight[col + 1u]),
-                            float(weight[col + 2u]), float(weight[col + 3u]));
-                if (has_tail) {
-                    const uint tcol = (col4 + 1024u) * 4u;
-                    wt = float4(float(weight[tcol + 0u]), float(weight[tcol + 1u]),
-                                float(weight[tcol + 2u]), float(weight[tcol + 3u]));
-                }
-            }
-            for (uint r_i = 0u; r_i < rows; ++r_i) {
-                const size_t row = size_t(t0 + r_i);
-                const float p0 = float(pre_in[row * 4u + 0u]);
-                const float p1 = float(pre_in[row * 4u + 1u]);
-                const float p2 = float(pre_in[row * 4u + 2u]);
-                const float p3 = float(pre_in[row * 4u + 3u]);
-                const device packed_bfloat4* h4 = x4 + size_t(r_i) * k4;
-                float4 m = float4(0.0f);
-                m += p0 * float4(h4[0u * DIM4 + col4]);
-                m += p1 * float4(h4[1u * DIM4 + col4]);
-                m += p2 * float4(h4[2u * DIM4 + col4]);
-                m += p3 * float4(h4[3u * DIM4 + col4]);
-                const float4 val = float4(bfloat4(m));
-                float sum = 0.0f;
-                sum += val.x * val.x;
-                sum += val.y * val.y;
-                sum += val.z * val.z;
-                sum += val.w * val.w;
-                float4 tval = float4(0.0f);
-                if (has_tail) {
-                    const uint tcol4 = col4 + 1024u;
-                    float4 mt = float4(0.0f);
-                    mt += p0 * float4(h4[0u * DIM4 + tcol4]);
-                    mt += p1 * float4(h4[1u * DIM4 + tcol4]);
-                    mt += p2 * float4(h4[2u * DIM4 + tcol4]);
-                    mt += p3 * float4(h4[3u * DIM4 + tcol4]);
-                    tval = float4(bfloat4(mt));
-                    sum += tval.x * tval.x;
-                    sum += tval.y * tval.y;
-                    sum += tval.z * tval.z;
-                    sum += tval.w * tval.w;
-                }
-                const float gsum = simd_sum(sum);
-                if (simd_lid == 0u) pn_sums[simd_gid] = gsum;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (simd_gid == 0u) {
-                    const float rsum = simd_sum(pn_sums[simd_lid]);
-                    if (simd_lid == 0u) {
-                        pn_inv_rms = metal::precise::rsqrt(rsum * (1.0f / float(DIM)) + norm_eps);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                device packed_bfloat4* out4 = (device packed_bfloat4*)x_out + row * DIM4;
-                out4[col4] = packed_bfloat4(bfloat4((val * pn_inv_rms) * w0));
-                if (has_tail) {
-                    out4[col4 + 1024u] = packed_bfloat4(bfloat4((tval * pn_inv_rms) * wt));
-                }
-            }
-        }
-
-        const float inv_k = 1.0f / float(KSZ);
-        for (uint r_i = 0u; r_i < rows; ++r_i) {
-            const device packed_bfloat4* xr4 = x4 + size_t(r_i) * k4;
-            float acc = 0.0f;
-            for (uint r = 0u; r < k4; r += 1024u) {
-                const float4 xv = float4(xr4[r + lid]);
-                acc += xv.x * xv.x;
-                acc += xv.y * xv.y;
-                acc += xv.z * xv.z;
-                acc += xv.w * xv.w;
-            }
-            acc = simd_sum(acc);
-            if (simd_lid == 0u) local_sums[r_i][simd_gid] = acc;
-        }
-
-        const uint cg = lid >> 8;
-        const uint sub_lid = lid & 255u;
-        const uint sub_sg = sub_lid >> 5;
-        const uint c0 = cg * 6u;
-
-        float acc[ROWS_PER_TG][6];
-        #pragma unroll
-        for (uint r_i = 0u; r_i < uint(ROWS_PER_TG); ++r_i) {
-            #pragma unroll
-            for (uint c_i = 0u; c_i < 6u; ++c_i) {
-                acc[r_i][c_i] = 0.0f;
-            }
-        }
-
-        if (rows == uint(ROWS_PER_TG)) {
-            for (uint k = sub_lid; k < k4; k += 256u) {
-                float4 w[6];
-                #pragma unroll
-                for (uint c_i = 0u; c_i < 6u; ++c_i) {
-                    w[c_i] = float4(fn4[size_t(c0 + c_i) * k4 + k]);
-                }
-                #pragma unroll
-                for (uint r_i = 0u; r_i < uint(ROWS_PER_TG); ++r_i) {
-                    const float4 xv = float4(x4[size_t(r_i) * k4 + k]);
-                    #pragma unroll
-                    for (uint c_i = 0u; c_i < 6u; ++c_i) {
-                        acc[r_i][c_i] += w[c_i].x * xv.x;
-                        acc[r_i][c_i] += w[c_i].y * xv.y;
-                        acc[r_i][c_i] += w[c_i].z * xv.z;
-                        acc[r_i][c_i] += w[c_i].w * xv.w;
-                    }
-                }
-            }
-        } else {
-            for (uint k = sub_lid; k < k4; k += 256u) {
-                float4 w[6];
-                #pragma unroll
-                for (uint c_i = 0u; c_i < 6u; ++c_i) {
-                    w[c_i] = float4(fn4[size_t(c0 + c_i) * k4 + k]);
-                }
-                for (uint r_i = 0u; r_i < rows; ++r_i) {
-                    const float4 xv = float4(x4[size_t(r_i) * k4 + k]);
-                    #pragma unroll
-                    for (uint c_i = 0u; c_i < 6u; ++c_i) {
-                        acc[r_i][c_i] += w[c_i].x * xv.x;
-                        acc[r_i][c_i] += w[c_i].y * xv.y;
-                        acc[r_i][c_i] += w[c_i].z * xv.z;
-                        acc[r_i][c_i] += w[c_i].w * xv.w;
-                    }
-                }
-            }
-        }
-
-        for (uint r_i = 0u; r_i < rows; ++r_i) {
-            #pragma unroll
-            for (uint c_i = 0u; c_i < 6u; ++c_i) {
-                float rr = acc[r_i][c_i];
-                for (ushort sn = 16; sn >= 1; sn >>= 1) {
-                    rr += simd_shuffle_down(rr, sn);
-                }
-                if (simd_lid == 0u) partial[r_i][c0 + c_i][sub_sg] = rr;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_gid < rows) {
-            const float total = simd_sum(local_sums[simd_gid][simd_lid]);
-            if (simd_lid == 0u) {
-                rsqrt_tg[simd_gid] = metal::precise::rsqrt(total * inv_k + norm_eps);
-            }
-            if (simd_lid < 24u) {
-                float tot = partial[simd_gid][simd_lid][0];
-                for (uint s = 1u; s < 8u; ++s) tot += partial[simd_gid][simd_lid][s];
-                proj_tg[simd_gid][simd_lid] = tot;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_gid < rows && simd_lid < 16u) {
-            #pragma clang fp reassociate(off) contract(off)
-            const uint t = t0 + simd_gid;
-            const ushort lane = simd_lid;
-            const threadgroup float* m = proj_tg[simd_gid];
-            const float rs = rsqrt_tg[simd_gid];
-            const float eps = hc_eps;
-            const ushort row = lane / 4u;
-            const ushort col = lane % 4u;
-            const ushort row_start = row * 4u;
-
-            if (lane < 4u) {
-                const float vp = (m[lane] * rs) * hc_scale[0] + hc_base[lane];
-                pre_out[size_t(t) * 4u + lane] = (1.0f / (1.0f + exp(-vp))) + eps;
-                const float vq = (m[lane + 4u] * rs) * hc_scale[1] + hc_base[lane + 4u];
-                post_out[size_t(t) * 4u + lane] = 2.0f * (1.0f / (1.0f + exp(-vq)));
-            }
-
-            const ushort idx = lane + 8u;
-            float v = (m[idx] * rs) * hc_scale[2] + hc_base[idx];
-            float rmax = simd_shuffle(v, row_start);
-            rmax = max(rmax, simd_shuffle(v, row_start + 1u));
-            rmax = max(rmax, simd_shuffle(v, row_start + 2u));
-            rmax = max(rmax, simd_shuffle(v, row_start + 3u));
-            v = exp(v - rmax);
-            v = v / sinkhorn_sum4(v, row_start, 1u) + eps;
-            v /= sinkhorn_sum4(v, col, 4u) + eps;
-            for (int it = 1; it < ITERS; ++it) {
-                v /= sinkhorn_sum4(v, row_start, 1u) + eps;
-                v /= sinkhorn_sum4(v, col, 4u) + eps;
-            }
-            comb_out[size_t(t) * 16u + lane] = v;
-        }
-        )metal",
-        R"metal(
-        inline float sinkhorn_sum4(float v, ushort first, ushort stride) {
-            #pragma clang fp reassociate(off) contract(off)
-            float sum = 0.0f;
-            sum += simd_shuffle(v, first);
-            sum += simd_shuffle(v, first + stride);
-            sum += simd_shuffle(v, first + 2 * stride);
-            sum += simd_shuffle(v, first + 3 * stride);
-            return sum;
-        }
-        )metal");
-
-    const int rows_per_tg = (n == 1) ? 1 : 4;
-    const uint32_t num_rt = static_cast<uint32_t>((n + rows_per_tg - 1) / rows_per_tg);
-    auto res = kernel(
-        {h_bf, fn_f32, sc_f32, bs_f32, pre_in, norm_weight, Array(n, mx::int32),
-         Array(cfg.norm_eps, mx::float32), Array(cfg.hc_eps, mx::float32)},
-        {{n, hc}, {n, hc}, {n, hc, hc}, {n, dim}},
-        {mx::float32, mx::float32, mx::float32, mx::bfloat16},
-        {1024u, num_rt, 1u}, {1024u, 1u, 1u},
-        {{"K_DIM", k_dim}, {"DIM", dim}, {"ROWS_PER_TG", rows_per_tg},
-         {"ITERS", cfg.hc_sinkhorn_iters}, {"BF16_W", bf16_w}},
-        std::nullopt, false, {});
-    return {{res[0], res[1], res[2]}, res[3]};
+    auto [x_out, rsqrt_val] = detail::hc_pre_norm_rms_gpu(h_bf, pre_c, w_c, n, cfg.norm_eps);
+    auto proj = detail::hc_proj_tiled_gpu(h_bf, fn_f32, n, k_dim);
+    return {hc_split_sinkhorn(proj, rsqrt_val, hc_scale, hc_base, n, cfg), x_out};
 }
 
 inline Array hc_post_stock(const Array& x, const Array& residual, const Array& post, const Array& comb) {
@@ -982,6 +570,78 @@ inline Array hc_post(const Array& x, const Array& residual, const Array& post, c
     return kernel({x, residual, post, comb},
                   {{n, hc_post_streams, hc_post_dim}}, {mx::bfloat16},
                   {hc_post_dim / 4, n, 1}, {128, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+struct HcPostMixAndPreNorm {
+    Array h_mid;
+    HcMixes mix;
+    Array x_norm;
+};
+
+struct AttnPostInput {
+    Array attn_out;
+    Array post;
+    Array comb;
+};
+
+// Cross-sublayer boundary fusion: hc_post + hc_pre_norm + exact RMS in registers, followed by tiled projection.
+inline HcPostMixAndPreNorm hc_post_mixes_and_pre_norm(const Array& attn_out,
+                                                      const Array& residual,
+                                                      const Array& attn_post,
+                                                      const Array& attn_comb,
+                                                      const Array& hc_fn,
+                                                      const Array& hc_scale,
+                                                      const Array& hc_base,
+                                                      const Array& pre_in,
+                                                      const Array& norm_weight,
+                                                      const Config& cfg,
+                                                      bool exact_lanes) {
+    constexpr int hc = 4;
+    constexpr int dim = 5120;
+    constexpr int k_dim = hc * dim;
+    const int n = validate_hc_mixes_inputs(residual, hc_fn, hc_scale, hc_base, cfg);
+    if (n <= 0 || cfg.hc_mult != hc || cfg.hidden_size != dim ||
+        mx::default_device() != mx::Device::gpu ||
+        attn_out.dtype() != mx::bfloat16 || attn_out.ndim() != 2 ||
+        attn_out.shape(0) != n || attn_out.shape(1) != dim ||
+        residual.dtype() != mx::bfloat16 || !hc_fn_is_row_contiguous(hc_fn) ||
+        attn_post.dtype() != mx::float32 || attn_post.ndim() != 2 ||
+        attn_post.shape(0) != n || attn_post.shape(1) != hc ||
+        attn_comb.dtype() != mx::float32 || attn_comb.ndim() != 3 ||
+        attn_comb.shape(0) != n || attn_comb.shape(1) != hc || attn_comb.shape(2) != hc ||
+        (pre_in.dtype() != mx::bfloat16 && pre_in.dtype() != mx::float32) ||
+        pre_in.ndim() != 2 || pre_in.shape(0) != n || pre_in.shape(1) != hc ||
+        (norm_weight.dtype() != mx::bfloat16 && norm_weight.dtype() != mx::float32) ||
+        norm_weight.ndim() != 1 || norm_weight.shape(0) != dim) {
+        Array h_mid = hc_post(attn_out, residual, attn_post, attn_comb);
+        auto [mix, x_norm] = hc_mixes_and_pre_norm(
+            h_mid, hc_fn, hc_scale, hc_base, pre_in, norm_weight, cfg, exact_lanes);
+        return {std::move(h_mid), std::move(mix), std::move(x_norm)};
+    }
+
+    auto x_bf = mx::contiguous(attn_out);
+    auto r_bf = mx::contiguous(residual);
+    auto post_c = mx::contiguous(attn_post);
+    auto comb_c = mx::contiguous(attn_comb);
+    auto pre_c = mx::contiguous(pre_in);
+    auto w_c = mx::contiguous(norm_weight);
+    auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
+
+    if (n > 8) {
+        auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
+        auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
+        auto res = detail::hc_post_pre_mixes_prefill_gpu(
+            x_bf, r_bf, post_c, comb_c, fn_f32, sc_f32, bs_f32, pre_c, w_c,
+            n, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+        return {res[0], {res[1], res[2], res[3]}, res[4]};
+    }
+
+    auto fused = detail::hc_post_pre_norm_rms_gpu(
+        x_bf, r_bf, post_c, comb_c, pre_c, w_c, n, cfg.norm_eps);
+    auto proj = detail::hc_proj_tiled_gpu(fused.h_mid, fn_f32, n, k_dim);
+    return {std::move(fused.h_mid),
+            hc_split_sinkhorn(proj, fused.rsqrt_val, hc_scale, hc_base, n, cfg),
+            std::move(fused.x_out)};
 }
 
 inline Array swiglu_clamped(const Array& gate_raw, const Array& up_raw, float limit) {
@@ -2047,12 +1707,24 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 HessianTap* tap = nullptr,
                                                 bool verify_nax = false,
                                                 const Array* bias_non_bos = nullptr,
-                                                bool all_non_bos = false) {
-    auto [ffn_mix, x_ffn] = hc_mixes_and_pre_norm(
-        h, weights.get(lp + ".hc_ffn_fn"),
-        weights.get(lp + ".hc_ffn_scale"),
-        weights.get(lp + ".hc_ffn_base"),
-        attn_pre, weights.get(lp + ".ffn_norm.weight"), cfg, exact_lanes);
+                                                bool all_non_bos = false,
+                                                const AttnPostInput* attn_post = nullptr) {
+    auto [h_mid, ffn_mix, x_ffn] = [&]() -> HcPostMixAndPreNorm {
+        if (attn_post != nullptr) {
+            return hc_post_mixes_and_pre_norm(
+                attn_post->attn_out, h, attn_post->post, attn_post->comb,
+                weights.get(lp + ".hc_ffn_fn"),
+                weights.get(lp + ".hc_ffn_scale"),
+                weights.get(lp + ".hc_ffn_base"),
+                attn_pre, weights.get(lp + ".ffn_norm.weight"), cfg, exact_lanes);
+        }
+        auto [mix, x_norm] = hc_mixes_and_pre_norm(
+            h, weights.get(lp + ".hc_ffn_fn"),
+            weights.get(lp + ".hc_ffn_scale"),
+            weights.get(lp + ".hc_ffn_base"),
+            attn_pre, weights.get(lp + ".ffn_norm.weight"), cfg, exact_lanes);
+        return {h, std::move(mix), std::move(x_norm)};
+    }();
 
     profile_materialize(x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb);
     auto combined = moe_gate_cohort(x_ffn, lane_lengths, lane_row_kinds, weights,
@@ -2069,11 +1741,11 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         tap->indices = combined.indices;
         tap->route_weights = combined.weights;
     }
-    const HcPostInput post{h, ffn_mix.post, ffn_mix.comb};
+    const HcPostInput post{h_mid, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
                                     min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post);
     if (tap && tap->pass_a_only) {
-        return {h, ffn_mix.pre};
+        return {h_mid, ffn_mix.pre};
     }
     profile_materialize(h_next);
     return {h_next, ffn_mix.pre};

@@ -448,11 +448,12 @@ void test_hc_mixes_zero_ulp() {
             const auto label = "hc_mixes_and_pre_norm R=" + std::to_string(rows) +
                                (use_bf16_w ? " BF16w" : " FP32w");
             const auto combined = hc_mixes_and_pre_norm(x, fn, sc, bs, pre_in, nw, cfg, true);
-            if (rows >= 1 && rows <= 8) {
+            if (rows >= 1) {
+                const size_t expected_siblings = (rows <= 8) ? 1u : 3u;
                 require_true(combined.x_norm.has_primitive() &&
                                  std::string_view(combined.x_norm.primitive().name()) == "CustomKernel" &&
-                                 combined.x_norm.siblings().size() == 3,
-                             label + " must dispatch fused 4-output CustomKernel");
+                                 combined.x_norm.siblings().size() == expected_siblings,
+                             label + " must dispatch fused CustomKernel");
             }
             check(combined.mix, exp_mix, label);
             if (rows == 0) {

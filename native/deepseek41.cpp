@@ -1036,11 +1036,10 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
                                                   model.woa8_policy(layer), verify_nax, fused_woa_input);
     profile_eval(ProfilePhase::attn_dense, attn_out);
-    h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
-
+    const AttnPostInput attn_post{attn_out, attn_mix.post, attn_mix.comb};
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax,
-                            model.bos_sink_bias_for_layer(layer), all_non_bos);
+                            model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
