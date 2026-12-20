@@ -551,14 +551,16 @@ void check_decode_union() {
             }
         }
     }
-    std::cout << "PASS decode_union 0-ULP across all 7 codes, M={1,2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
+    const char* route_tag = mx::metal::is_nax_available() ? "NAX" : "scalar fallback";
+    std::cout << "PASS decode_union (" << route_tag
+              << ") 0-ULP across all 7 codes, M={1,2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
 }
 
 void check_decode_union_fp32_rot_and_hits() {
-    constexpr int hidden = 1024, inter = 512, k_topk = 2, k_experts = 16;
+    constexpr int hidden = 1024, inter = 512, k_topk = 4, k_experts = 16;
     std::mt19937 rng(9102);
-    for (const int rot_gu : {512, 1024}) {
-        const int rot_dn = 512;
+    for (const int rot_gu : {128, 256, 512, 1024}) {
+        const int rot_dn = rot_gu <= 512 ? rot_gu : 512;
         for (const bool shared : {true, false}) {
             vf::Weights weights;
             add_projection(weights, "rbank.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
@@ -568,7 +570,7 @@ void check_decode_union_fp32_rot_and_hits() {
             weights.finalize_trellis();
             const auto& bank = *weights.trellis_experts("rbank");
 
-            constexpr int max_m = 16;
+            constexpr int max_m = 32;
             std::vector<Bf> xs(size_t(max_m) * hidden);
             for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
             std::vector<float> ws(size_t(max_m) * k_topk);
@@ -576,12 +578,14 @@ void check_decode_union_fp32_rot_and_hits() {
             const Array x_all(xs.data(), {max_m, hidden}, mx::bfloat16);
             const Array w_all(ws.data(), {max_m, k_topk}, mx::float32);
 
-            // Cover M=1 (single row) and exact 2 to 16 same-expert hits on expert 0.
-            for (const int m : {1, 2, 3, 4, 5, 8, 16}) {
-                std::vector<uint32_t> ids(size_t(m) * k_topk);
-                for (int r = 0; r < m; ++r) {
-                    ids[size_t(r) * k_topk] = 0u; // exact m hits on expert 0
-                    ids[size_t(r) * k_topk + 1] = uint32_t(1 + (r % (k_experts - 1)));
+            // Cover rows in {1, 4, 5, 6, 12, 16, 32} and exact same-expert n_hits in {1, 7, 16, 17, 33}.
+            for (const auto& [m, target_hits] : {
+                     std::pair{1, 1}, std::pair{4, 7}, std::pair{5, 16},
+                     std::pair{6, 17}, std::pair{12, 33}, std::pair{16, 17}, std::pair{32, 33}}) {
+                const int total_routes = m * k_topk;
+                std::vector<uint32_t> ids(total_routes);
+                for (int i = 0; i < total_routes; ++i) {
+                    ids[i] = i < target_hits ? 0u : uint32_t(1 + (i % (k_experts - 1)));
                 }
                 const Array x = mx::contiguous(mx::slice(x_all, {0, 0}, {m, hidden}));
                 const Array rw = mx::contiguous(mx::slice(w_all, {0, 0}, {m, k_topk}));
@@ -590,37 +594,148 @@ void check_decode_union_fp32_rot_and_hits() {
                 const auto flat_w = mx::contiguous(mx::reshape(rw, {-1}));
                 const gpu::Routes routes{flat_ids, flat_ids, flat_w, k_topk};
 
-                // Direct FP32 0-ULP check on fused gate_up output.
-                const bool single_row = (m == 1);
-                const Array table = single_row ? flat_ids : vf::dsv41::moe_fused::expert_union(flat_ids);
-                const int u_cap = single_row ? (m * k_topk) : std::min(m * k_topk, bank.num_experts);
-                const int sign_stride = shared ? 0 : hidden / 32;
-                const int h_tile = single_row ? 1 : (m <= 4 ? 4 : 8);
-                const auto ref_gu = gpu::decode(bank.gu, x, routes, false, sign_stride, limit);
-                const auto got_gu = gpu::decode_union(bank.gu, x, routes, false, sign_stride, limit,
-                                                      u_cap, table, table, false, single_row, h_tile);
-
-                // Full gate_up + down BF16 0-ULP check.
                 const auto ref_out = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit),
                                                  {m, k_topk, hidden});
-                const auto got_out = gpu::forward_routed(bank, x, ix, rw, limit);
-                mx::eval({ref_gu, got_gu, ref_out, got_out});
-
-                const auto* rg = ref_gu.data<float>();
-                const auto* gg = got_gu.data<float>();
-                for (size_t i = 0; i < ref_gu.size(); ++i) {
-                    require(std::bit_cast<uint32_t>(gg[i]) == std::bit_cast<uint32_t>(rg[i]),
-                            "decode_union gu FP32 0-ULP mismatch rot_gu=" + std::to_string(rot_gu) +
-                            " shared=" + std::to_string(shared) + " m=" + std::to_string(m) +
-                            " idx=" + std::to_string(i));
+                const auto got_out = mx::reshape(gpu::trellis_moe_decode_union(bank, x, ix, rw, limit),
+                                                 {m, k_topk, hidden});
+                if (mx::metal::is_nax_available()) {
+                    const bool single_row = (m == 1);
+                    const bool compact = !single_row &&
+                        (m > 8 || total_routes > vf::dsv41::moe_fused::kSmallMaxRoutes);
+                    Array table(0.0f);
+                    Array route_hits(0.0f);
+                    if (single_row) {
+                        table = flat_ids;
+                        route_hits = flat_ids;
+                    } else if (compact) {
+                        auto ct = vf::dsv41::moe_fused::expert_union_compact(flat_ids, bank.num_experts);
+                        table = std::move(ct.meta);
+                        route_hits = std::move(ct.hits);
+                    } else {
+                        table = vf::dsv41::moe_fused::expert_union(flat_ids);
+                        route_hits = table;
+                    }
+                    const int u_cap = single_row ? total_routes : std::min(total_routes, bank.num_experts);
+                    const int sign_stride = shared ? 0 : hidden / 32;
+                    const auto xh_gu = shared
+                        ? gpu::rotate_shared_prefill(bank.gu, x)
+                        : gpu::rotate(bank.gu, x, routes, false, false, sign_stride, limit);
+                    const auto ref_gu = gpu::decode(bank.gu, x, routes, false, sign_stride, limit);
+                    const auto got_gu = gpu::decode_union(bank.gu, xh_gu, routes, shared, false,
+                                                          u_cap, table, route_hits, compact, single_row);
+                    mx::eval({ref_gu, got_gu, ref_out, got_out});
+                    const auto* rg = ref_gu.data<float>();
+                    const auto* gg = got_gu.data<float>();
+                    for (size_t i = 0; i < ref_gu.size(); ++i) {
+                        require(std::bit_cast<uint32_t>(gg[i]) == std::bit_cast<uint32_t>(rg[i]),
+                                "decode_union gu FP32 0-ULP mismatch rot_gu=" + std::to_string(rot_gu) +
+                                " shared=" + std::to_string(shared) + " m=" + std::to_string(m) +
+                                " hits=" + std::to_string(target_hits) + " idx=" + std::to_string(i));
+                    }
+                } else {
+                    mx::eval({ref_out, got_out});
                 }
                 equal_bits(got_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(),
                            "decode_union rot_gu=" + std::to_string(rot_gu) +
-                           " shared=" + std::to_string(shared) + " hits=" + std::to_string(m));
+                           " shared=" + std::to_string(shared) + " m=" + std::to_string(m) +
+                           " hits=" + std::to_string(target_hits));
             }
         }
     }
-    std::cout << "PASS decode_union FP32 gu 0-ULP, ROT={512,1024} M={1,2,3,4,5,8,16} exact same-expert hits\n";
+    if (mx::metal::is_nax_available()) {
+        auto& dev = mx::metal::device(mx::Device::gpu);
+        for (const bool dn : {false, true}) {
+            const std::string lib_name = std::string("vf_test_decode_union_sram_") + (dn ? "dn" : "gu");
+            auto* lib = dev.get_library(lib_name, [&] {
+                const auto spec = vf::trellis::parameters(TrellisCode::T3);
+                const int k = dn ? 2304 : 5120;
+                const int n = dn ? 5120 : 4608;
+                const int xg = dn ? 256 : 512;
+                const float rs_scale = vf::trellis::rscale_normalizer(dn ? 256 : 1024);
+                std::string src =
+                    "#include <metal_stdlib>\n"
+                    "using namespace metal;\n" +
+                    gpu::decode_union_header() +
+                    "using Y = " + std::string(dn ? "bfloat" : "float") + ";\n"
+                    "constexpr constant int K = " + std::to_string(k) + ";\n"
+                    "constexpr constant int N = " + std::to_string(n) + ";\n"
+                    "constexpr constant int XG = " + std::to_string(xg) + ";\n"
+                    "constexpr constant int W = " + std::to_string(static_cast<int>(TrellisCode::T3)) + ";\n"
+                    "constexpr constant int STEP = " + std::to_string(spec.step) + ";\n"
+                    "constexpr constant int FINE = " + std::to_string(spec.fine) + ";\n"
+                    "constexpr constant int TOPK = 6;\n"
+                    "constexpr constant bool SHARED_X = " + std::string(dn ? "false" : "true") + ";\n"
+                    "constexpr constant bool DN = " + std::string(dn ? "true" : "false") + ";\n"
+                    "constexpr constant bool COMPACT = false;\n"
+                    "constexpr constant bool SINGLE_ROW = false;\n"
+                    "constexpr constant int TABLE_STRIDE = " +
+                    std::to_string(vf::dsv41::moe_fused::kMaxTableStride) + ";\n"
+                    "constexpr constant int CENTRE_BITS = " +
+                    std::to_string(std::bit_cast<int>(spec.centre)) + ";\n"
+                    "constexpr constant int RS_SCALE_BITS = " +
+                    std::to_string(std::bit_cast<int>(rs_scale)) + ";\n"
+                    "kernel void check_sram(\n"
+                    "    const device uint* w [[buffer(0)]],\n"
+                    "    const device half* xh [[buffer(1)]],\n"
+                    "    const device float* xsum [[buffer(2)]],\n"
+                    "    const device float* rs [[buffer(3)]],\n"
+                    "    const device uint* osign [[buffer(4)]],\n"
+                    "    const device float* route_w [[buffer(5)]],\n"
+                    "    const device uint* table [[buffer(6)]],\n"
+                    "    const device uint* route_hits [[buffer(7)]],\n"
+                    "    device Y* y [[buffer(8)]],\n"
+                    "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],\n"
+                    "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
+                    "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],\n"
+                    "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {\n" +
+                    std::string(gpu::decode_union_source) + "\n}\n";
+                return src;
+            });
+            auto* pso = dev.get_kernel("check_sram", lib);
+            const size_t tg_bytes = pso->staticThreadgroupMemoryLength();
+            require(tg_bytes <= 10368u,
+                    "decode_union staticThreadgroupMemoryLength exceeds 10368 bytes: " +
+                    std::to_string(tg_bytes));
+            std::cout << "PASS decode_union " << (dn ? "dn" : "gu")
+                      << " staticThreadgroupMemoryLength=" << tg_bytes << " B (<= 10368 B)\n";
+        }
+        std::cout << "PASS decode_union NAX FP32 gu 0-ULP, ROT={128,256,512,1024}, rows={1,4,5,6,12,16,32}, n_hits={1,7,16,17,33}\n";
+    } else {
+        std::cout << "SKIP decode_union NAX FP32 gu and SRAM checks (NAX unavailable)\n";
+        std::cout << "PASS decode_union scalar fallback 0-ULP, ROT={128,256,512,1024}, rows={1,4,5,6,12,16,32}, n_hits={1,7,16,17,33}\n";
+    }
+}
+
+void check_constant_address_space_small_bank() {
+    constexpr int hidden = 128, inter = 128, k_topk = 1, rot = 128, m = 1;
+    std::mt19937 rng(9104);
+    for (const int k_experts : {1, 2}) {
+        vf::Weights weights;
+        add_projection(weights, "csbank.gate_up_proj", TrellisCode::T3, 2 * inter, hidden,
+                       rot, k_experts, true, rng);
+        add_projection(weights, "csbank.down_proj", TrellisCode::T3, hidden, inter,
+                       rot, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("csbank");
+
+        std::vector<Bf> xs(size_t(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<uint32_t> ids(size_t(m) * k_topk, 0u);
+        std::vector<float> ws(size_t(m) * k_topk, 0.375f);
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+
+        const auto ref = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit), {m, k_topk, hidden});
+        const auto got_du = mx::reshape(gpu::trellis_moe_decode_union(bank, x, ix, rw, limit),
+                                        {m, k_topk, hidden});
+        mx::eval({ref, got_du});
+        equal_bits(got_du.data<Bf>(), ref.data<Bf>(), ref.size(),
+                   "small-bank decode_union experts=" + std::to_string(k_experts));
+    }
+    const char* route_tag = mx::metal::is_nax_available() ? "NAX" : "scalar fallback";
+    std::cout << "PASS small-bank constant/device address space 0-ULP (experts={1,2}, "
+              << route_tag << " decode_union)\n";
 }
 
 void check_decode_union_poisoned_pool() {
@@ -669,7 +784,10 @@ void check_decode_union_poisoned_pool() {
                 const Array nan_val(std::numeric_limits<float>::quiet_NaN());
                 const auto p1 = mx::contiguous(mx::full({total_routes, 2 * inter}, nan_val, mx::float32));
                 const auto p2 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::bfloat16));
-                mx::eval({p1, p2});
+                const auto p3 = mx::contiguous(mx::full({m, hidden}, nan_val, mx::float16));
+                const auto p4 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::float16));
+                const auto p5 = mx::contiguous(mx::full({total_routes, inter}, nan_val, mx::float16));
+                mx::eval({p1, p2, p3, p4, p5});
                 mx::synchronize();
             }
 
@@ -684,7 +802,9 @@ void check_decode_union_poisoned_pool() {
                        " shared=" + std::to_string(shared));
         }
     }
-    std::cout << "PASS decode_union NaN-poisoned pool reuse 0-ULP (M={1,5}, shared_gu_isign={0,1})\n";
+    const char* route_tag = mx::metal::is_nax_available() ? "NAX" : "scalar fallback";
+    std::cout << "PASS decode_union (" << route_tag
+              << ") NaN-poisoned pool reuse 0-ULP (M={1,5}, shared_gu_isign={0,1})\n";
 }
 
 void check_prefill_nax() {
@@ -1148,6 +1268,7 @@ int main(int argc, char** argv) {
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
         check_decode_union();
         check_decode_union_fp32_rot_and_hits();
+        check_constant_address_space_small_bank();
         check_decode_union_poisoned_pool();
         check_prefill_exact_routing_patterns();
         check_prefill_exact_poisoned_pool();

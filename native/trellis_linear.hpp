@@ -69,61 +69,220 @@ inline constexpr auto rotate_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     constexpr int XG = ROT < 512 ? ROT : 512;
     constexpr int GROUPS = ROT / XG;
-    const int tid = int(thread_position_in_threadgroup.x);
-    const int m = int(threadgroup_position_in_grid.y);
-    const int first = int(threadgroup_position_in_grid.x) * ROT;
-    device half* out = xh + size_t(m) * K + first;
-    device float* sums = xsum + size_t(m) * (K / XG) + first / XG;
+    if constexpr (ROT <= 256) {
+        constexpr int VPL = ROT / 32;
+        constexpr int NB = K / ROT;
+        const uint lane = thread_index_in_simdgroup;
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const size_t tg_idx = size_t(threadgroup_position_in_grid.y) * 32768u +
+                              size_t(threadgroup_position_in_grid.x);
+        const size_t blk = tg_idx * 8u + size_t(sg);
+        if (blk >= size_t(rows) * size_t(NB)) return;
+        const size_t m = blk / size_t(NB);
+        const int b = int(blk % size_t(NB));
+        const int first = b * ROT;
+        device half* out = xh + m * K + first;
+        device float* sums = xsum + m * NB + b;
 
-    // The prefill matrix instructions read every row of the tile.
-    if (m >= rows) {
-        for (int i = tid; i < ROT; i += 128) out[i] = half(0);
-        if (tid < GROUPS) sums[tid] = 0.0f;
-        return;
-    }
+        #ifdef VF_TRELLIS_MOE
+        const size_t source = DN ? m : (ORDERED_X ? size_t(order[m]) : m) / size_t(TOPK);
+        const device X* in = x + source * (DN ? 2 * K : K) + first;
+        const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
+        #else
+        const device X* in = x + m * K + first;
+        const auto mask = signs;
+        #endif
 
-    #ifdef VF_TRELLIS_MOE
-    const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
-    const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
-    const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
-    auto read = [&](int i) {
-        if constexpr (DN) return trellis_swiglu(float(in[i]), float(in[K + i]), limit);
-        return float(in[i]);
-    };
-    #else
-    const device X* in = x + size_t(m) * K + first;
-    const auto mask = signs;
-    auto read = [&](int i) { return float(in[i]); };
-    #endif
-    threadgroup float values[ROT];
-    for (int i = tid; i < ROT; i += 128) values[i] = with_sign(read(i), mask, first + i);
-    // Summing a split of the FWHT before rounding keeps only the first
-    // column of its inner transform. Apply the remaining butterflies to it.
-    if (tid < GROUPS) {
-        float v[GROUPS];
-        for (int i = 0; i < GROUPS; ++i) v[i] = with_sign(read(i * XG), mask, first + i * XG);
-        for (int h = 1; h < GROUPS; h *= 2) {
-            for (int j = 0; j < GROUPS; j += 2 * h) {
-                for (int i = j; i < j + h; ++i) {
-                    const float a = v[i], b = v[i + h];
-                    v[i] = a + b;
-                    v[i + h] = a - b;
+        const int base = int(lane) * VPL;
+        const uint s_word = mask[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[VPL];
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            const vec<X, 4> g4 = *(const device vec<X, 4>*)(in + base + r);
+            #ifdef VF_TRELLIS_MOE
+            vec<X, 4> u4 = vec<X, 4>(0);
+            if constexpr (DN) u4 = *(const device vec<X, 4>*)(in + K + base + r);
+            #endif
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #ifdef VF_TRELLIS_MOE
+                const float val = DN ? trellis_swiglu(float(g4[c]), float(u4[c]), limit) : float(g4[c]);
+                #else
+                const float val = float(g4[c]);
+                #endif
+                u[r + c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(r + c))) & 1u) << 31));
+            }
+        }
+        if (lane == 0u) sums[0] = float(ROT) * u[0];
+        #pragma unroll
+        for (int h = 1; h < VPL; h <<= 1) {
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                if ((r & h) == 0) {
+                    const float a = u[r], b2 = u[r + h];
+                    u[r] = a + b2;
+                    u[r + h] = a - b2;
                 }
             }
         }
-        sums[tid] = float(XG) * v[tid];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int h = 1; h < ROT; h *= 2) {
-        for (int p = tid; p < ROT / 2; p += 128) {
-            const int i = (p / h) * (2 * h) + p % h;
-            const float a = values[i], b = values[i + h];
-            values[i] = a + b;
-            values[i + h] = a - b;
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            *(device half4*)(out + base + r) = half4(
+                half(u[r] / 64.0f), half(u[r + 1] / 64.0f),
+                half(u[r + 2] / 64.0f), half(u[r + 3] / 64.0f));
+        }
+    } else if constexpr (ROT == 512 || ROT == 1024) {
+        const int tid = int(thread_position_in_threadgroup.x);
+        const uint lane = thread_index_in_simdgroup;
+        const int m = int(threadgroup_position_in_grid.y);
+        const int first = int(threadgroup_position_in_grid.x) * ROT;
+        device half* out = xh + size_t(m) * K + first;
+        device float* sums = xsum + size_t(m) * (K / XG) + first / XG;
+
+        #ifdef VF_TRELLIS_MOE
+        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
+        const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
+        const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
+        #else
+        const device X* in = x + size_t(m) * K + first;
+        const auto mask = signs;
+        #endif
+
+        constexpr int VPL = ROT / 128;
+        constexpr int Q = ROT / 4;
+        const int base = tid * VPL;
+        const uint s_word = mask[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[VPL];
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            const vec<X, 4> g4 = *(const device vec<X, 4>*)(in + base + r);
+            #ifdef VF_TRELLIS_MOE
+            vec<X, 4> u4 = vec<X, 4>(0);
+            if constexpr (DN) u4 = *(const device vec<X, 4>*)(in + K + base + r);
+            #endif
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                #ifdef VF_TRELLIS_MOE
+                const float val = DN ? trellis_swiglu(float(g4[c]), float(u4[c]), limit) : float(g4[c]);
+                #else
+                const float val = float(g4[c]);
+                #endif
+                u[r + c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(r + c))) & 1u) << 31));
+            }
+        }
+        if constexpr (ROT == 512) {
+            if (tid == 0) sums[0] = 512.0f * u[0];
+        } else {
+            if (tid < 2) {
+                #ifdef VF_TRELLIS_MOE
+                const float x0 = with_sign(DN ? trellis_swiglu(float(in[0]), float(in[K]), limit) : float(in[0]), mask, first);
+                const float x1 = with_sign(DN ? trellis_swiglu(float(in[512]), float(in[K + 512]), limit) : float(in[512]), mask, first + 512);
+                #else
+                const float x0 = with_sign(float(in[0]), mask, first);
+                const float x1 = with_sign(float(in[512]), mask, first + 512);
+                #endif
+                sums[tid] = 512.0f * (tid == 0 ? (x0 + x1) : (x0 - x1));
+            }
+        }
+        #pragma unroll
+        for (int h = 1; h < VPL; h <<= 1) {
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                if ((r & h) == 0) {
+                    const float a = u[r], b2 = u[r + h];
+                    u[r] = a + b2;
+                    u[r + h] = a - b2;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+        alignas(16) threadgroup float rot_tmp[ROT];
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            *(threadgroup float4*)(rot_tmp + base + r) = float4(u[r], u[r + 1], u[r + 2], u[r + 3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < Q; i += 128) {
+            const float o0 = rot_tmp[i];
+            const float o1 = rot_tmp[i + Q];
+            const float o2 = rot_tmp[i + 2 * Q];
+            const float o3 = rot_tmp[i + 3 * Q];
+            const float t0 = o0 + o1, t1 = o0 - o1;
+            const float t2 = o2 + o3, t3 = o2 - o3;
+            out[i] = half((t0 + t2) / 64.0f);
+            out[i + Q] = half((t1 + t3) / 64.0f);
+            out[i + 2 * Q] = half((t0 - t2) / 64.0f);
+            out[i + 3 * Q] = half((t1 - t3) / 64.0f);
+        }
+    } else {
+        const int tid = int(thread_position_in_threadgroup.x);
+        const int m = int(threadgroup_position_in_grid.y);
+        const int first = int(threadgroup_position_in_grid.x) * ROT;
+        device half* out = xh + size_t(m) * K + first;
+        device float* sums = xsum + size_t(m) * (K / XG) + first / XG;
+
+        #ifdef VF_TRELLIS_MOE
+        const int source = DN ? m : (ORDERED_X ? int(order[m]) : m) / TOPK;
+        const device X* in = x + size_t(source) * (DN ? 2 * K : K) + first;
+        const auto mask = signs + size_t(experts[m]) * SIGN_STRIDE;
+        auto read = [&](int i) {
+            if constexpr (DN) return trellis_swiglu(float(in[i]), float(in[K + i]), limit);
+            return float(in[i]);
+        };
+        #else
+        const device X* in = x + size_t(m) * K + first;
+        const auto mask = signs;
+        auto read = [&](int i) { return float(in[i]); };
+        #endif
+        threadgroup float values[ROT];
+        for (int i = tid; i < ROT; i += 128) values[i] = with_sign(read(i), mask, first + i);
+        // Summing a split of the FWHT before rounding keeps only the first
+        // column of its inner transform. Apply the remaining butterflies to it.
+        if (tid < GROUPS) {
+            float v[GROUPS];
+            for (int i = 0; i < GROUPS; ++i) v[i] = with_sign(read(i * XG), mask, first + i * XG);
+            for (int h = 1; h < GROUPS; h *= 2) {
+                for (int j = 0; j < GROUPS; j += 2 * h) {
+                    for (int i = j; i < j + h; ++i) {
+                        const float a = v[i], b = v[i + h];
+                        v[i] = a + b;
+                        v[i + h] = a - b;
+                    }
+                }
+            }
+            sums[tid] = float(XG) * v[tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int h = 1; h < ROT; h *= 2) {
+            for (int p = tid; p < ROT / 2; p += 128) {
+                const int i = (p / h) * (2 * h) + p % h;
+                const float a = values[i], b = values[i + h];
+                values[i] = a + b;
+                values[i + h] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int i = tid; i < ROT; i += 128) out[i] = half(values[i] / 64.0f);
     }
-    for (int i = tid; i < ROT; i += 128) out[i] = half(values[i] / 64.0f);
 )metal";
 
 inline constexpr auto codes_header = R"metal(
@@ -320,6 +479,22 @@ inline CodeParameters parameters(TrellisCode code) {
     throw std::invalid_argument("unknown trellis code");
 }
 
+inline std::tuple<int, int, int> rotate_grid(int rows, int k, int rot) {
+    if (rot <= 256) {
+        const size_t total_blocks = size_t(rows) * size_t(k / rot);
+        const size_t total_tgs = (total_blocks + 7u) / 8u;
+        constexpr size_t max_x_tgs = 32768u;
+        const int gx_tgs = total_tgs > max_x_tgs ? int(max_x_tgs) : int(total_tgs);
+        const int gy_tgs = total_tgs > max_x_tgs ? int((total_tgs + max_x_tgs - 1u) / max_x_tgs) : 1;
+        return {256 * gx_tgs, gy_tgs, 1};
+    }
+    return {threads * (k / rot), rows, 1};
+}
+
+inline std::tuple<int, int, int> rotate_tgroup(int rot) {
+    return {rot <= 256 ? 256 : threads, 1, 1};
+}
+
 inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
     static const auto kernel = vf::metal_kernel(
         "trellis_rotate", {"x", "signs", "rows"}, {"xh", "xsum"}, rotate_source, signs_header);
@@ -327,7 +502,7 @@ inline std::vector<array> rotate(const TrellisLinearEntry& tr, const array& x) {
     return kernel(
         {x, tr.signs_concat, array(rows)},
         {{rows, tr.k}, {rows, tr.k / rotation_group(tr.rot_in)}},
-        {mx::float16, mx::float32}, {threads * (tr.k / tr.rot_in), rows, 1}, {threads, 1, 1},
+        {mx::float16, mx::float32}, rotate_grid(rows, tr.k, tr.rot_in), rotate_tgroup(tr.rot_in),
         {{"X", x.dtype()}, {"K", tr.k}, {"ROT", tr.rot_in}},
         std::nullopt, false, mx::Device::gpu);
 }

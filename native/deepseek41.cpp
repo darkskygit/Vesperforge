@@ -2989,8 +2989,9 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         // Compile each Trellis geometry once. NAX GPUs run nax_rows (buckets
         // 1, 3, 6, 16) and dense_prefill_nax, skipping scalar dense_decode.
         // Non-NAX GPUs compile scalar dense_decode and dense_prefill_exact.
-        // Routed MoE compiles decode_union for single-row (rows=1), non-compact
-        // H_TILE=4/8 (rows=2, 5) and compact (rows=9) modes plus routed prefill.
+        // Routed MoE compiles NAX decode_union for single-row (rows=1),
+        // non-compact (rows=2) and compact (rows=9) modes on NAX GPUs, or
+        // scalar trellis_moe_decode (rows=1) without NAX, plus routed prefill.
         std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_shapes;
         constexpr std::string_view suffix = ".tq_words";
         const bool has_nax = mx::metal::is_nax_available();
@@ -3025,10 +3026,16 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             const auto* bank = weights.trellis_experts(model.layer_key(layer) + ".ffn.experts");
             if (bank && trellis_moe_shapes.emplace(bank->gu.code, bank->dn.code, bank->hidden, bank->inter,
                                                    bank->rot_gu, bank->rot_dn, bank->shared_gu_isign).second) {
-                for (const int rows : {1, 2, 5, 9}) {
+                if (has_nax) {
+                    for (const int rows : {1, 2, 9}) {
+                        roots.push_back(trellis_moe::trellis_moe_decode_union(
+                            *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
+                            sw_for(rows, cfg.moe_topk), cfg.swiglu_limit));
+                    }
+                } else {
                     roots.push_back(trellis_moe::trellis_moe_decode_union(
-                        *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
-                        sw_for(rows, cfg.moe_topk), cfg.swiglu_limit));
+                        *bank, zeros_for(1, bank->hidden), idx_for(1, cfg.moe_topk),
+                        sw_for(1, cfg.moe_topk), cfg.swiglu_limit));
                 }
                 if (trellis::prefill_tile_aligned(bank->gu) &&
                     trellis::prefill_tile_aligned(bank->dn)) {

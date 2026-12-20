@@ -206,11 +206,12 @@ with no candidate flag, across all legal input rotations (`128` to `8,192`) with
 threadgroup floor. On NAX GPUs, dense Trellis runs `half x uchar -> float` tensor-unit
 row kernels (`nax_rows`) up to 16 rows when alignment and threadgroup SRAM bounds pass
 (`nax_rows_supported`) and `dense_prefill_nax` above 16 rows when tile-aligned
-(`N % 128 == 0`, `K % 64 == 0`), falling back to scalar kernels otherwise. Routed MoE
-runs `decode_union` for narrow batches and `trellis_moe_prefill_nax_fused` for prefill
-above 32 rows (or from 5 rows on small expert banks where `rows * topk >= 4 * experts`).
-GPUs without NAX run scalar `dense_decode` / `dense_prefill_exact` and
-`decode_union` / `trellis_moe_prefill_exact` with bit-identical reduction order.
+(`N % 128 == 0`, `K % 64 == 0`), falling back to scalar kernels otherwise. On NAX GPUs,
+routed MoE runs NAX `decode_union` for narrow batches and `trellis_moe_prefill_nax_fused`
+for prefill above 32 rows (or from 5 rows on small expert banks where
+`rows * topk >= 4 * experts`). GPUs without NAX run scalar `dense_decode` /
+`dense_prefill_exact` and `trellis_moe_decode` / `trellis_moe_prefill_exact` with
+bit-identical reduction order.
 The explicit
 `Plan::C_DS41_VERIFY_NAX` candidate (`VESPERFORGE_CANDIDATE_PLAN=C_DS41_VERIFY_NAX`, never
 enabled by default `--precision auto` without an explicit candidate override, and never

@@ -212,6 +212,90 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
     std::cout << " decode rel_L2=" << decode_error << " prefill rel_L2=" << prefill_error << '\n';
 }
 
+void test_rotate_register_fwht() {
+    std::mt19937 rng(4242);
+    for (const int rot : {128, 256, 512, 1024, 2048}) {
+        const int k = std::max(rot * 2, 1024);
+        const int xg = gpu::rotation_group(rot);
+        const int groups = k / xg;
+        auto weights = make_weights(TrellisCode::T3, 128, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        mx::eval({tr.isign, tr.signs_concat});
+        for (const int rows : {1, 5, 13, 33}) {
+            std::vector<Bf> bx(size_t(rows) * k);
+            for (auto& value : bx) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+            const Array x(bx.data(), {rows, k}, mx::bfloat16);
+            const auto out = gpu::rotate(tr, x);
+            mx::eval(out);
+            const auto* got_xh = out[0].data<mx::float16_t>();
+            const auto* got_xsum = out[1].data<float>();
+            const auto* signs = tr.isign.data<uint32_t>();
+            for (int r = 0; r < rows; ++r) {
+                std::vector<float> fx(k);
+                for (int c = 0; c < k; ++c) fx[c] = float(bx[size_t(r) * k + c]);
+                ref::apply_signs(fx, {signs, size_t(k / 32)});
+                std::vector<float> sums(groups);
+                for (int s = 0; s < groups; ++s) sums[s] = fx[size_t(s) * xg];
+                ref::fwht(sums, rot / xg);
+                for (auto& s : sums) s *= float(xg);
+                ref::fwht(fx, rot);
+                for (int s = 0; s < groups; ++s) {
+                    const uint32_t a = std::bit_cast<uint32_t>(got_xsum[size_t(r) * groups + s]);
+                    const uint32_t b = std::bit_cast<uint32_t>(sums[s]);
+                    require(a == b, "rotate xsum 0-ULP mismatch rot=" + std::to_string(rot) +
+                            " rows=" + std::to_string(rows) + " row=" + std::to_string(r) +
+                            " s=" + std::to_string(s));
+                }
+                for (int c = 0; c < k; ++c) {
+                    const uint16_t a = std::bit_cast<uint16_t>(got_xh[size_t(r) * k + c]);
+                    const uint16_t b = std::bit_cast<uint16_t>(mx::float16_t(fx[c] / 64.0f));
+                    require(a == b, "rotate xh 0-ULP mismatch rot=" + std::to_string(rot) +
+                            " rows=" + std::to_string(rows) + " row=" + std::to_string(r) +
+                            " c=" + std::to_string(c));
+                }
+            }
+        }
+    }
+    auto& dev = mx::metal::device(mx::Device::gpu);
+    for (const int rot : {128, 256, 512, 1024}) {
+        const std::string lib_name = "vf_test_rotate_sram_r" + std::to_string(rot);
+        auto* lib = dev.get_library(lib_name, [&] {
+            std::string src =
+                "#include <metal_stdlib>\n"
+                "using namespace metal;\n" +
+                std::string(gpu::signs_header) +
+                "using X = bfloat;\n"
+                "constexpr constant int K = 2048;\n"
+                "constexpr constant int ROT = " + std::to_string(rot) + ";\n"
+                "kernel void check_rot_sram(\n"
+                "    const device X* x [[buffer(0)]],\n"
+                "    const device uint* signs [[buffer(1)]],\n"
+                "    constant int& rows [[buffer(2)]],\n"
+                "    device half* xh [[buffer(3)]],\n"
+                "    device float* xsum [[buffer(4)]],\n"
+                "    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],\n"
+                "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
+                "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],\n"
+                "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {\n" +
+                std::string(gpu::rotate_source) + "\n}\n";
+            return src;
+        });
+        auto* pso = dev.get_kernel("check_rot_sram", lib);
+        const size_t tg_bytes = pso->staticThreadgroupMemoryLength();
+        if (rot <= 256) {
+            require(tg_bytes == 0u, "rotate ROT=" + std::to_string(rot) +
+                    " must use 0 B TG SRAM, got " + std::to_string(tg_bytes));
+        } else if (rot == 512) {
+            require(tg_bytes <= 2048u, "rotate ROT=512 must use <= 2048 B TG SRAM, got " +
+                    std::to_string(tg_bytes));
+        } else {
+            require(tg_bytes <= 4096u, "rotate ROT=1024 must use <= 4096 B TG SRAM, got " +
+                    std::to_string(tg_bytes));
+        }
+    }
+    std::cout << "Register FWHT rotate 0-ULP (ROT=128..2048) and TG SRAM bounds passed\n";
+}
+
 void test_poisoned_padding() {
     static const auto poison = vf::metal_kernel(
         "trellis_poison_test", {}, {"out"}, "out[thread_position_in_grid.x] = as_type<half>(ushort(0x7fc0));");
@@ -921,6 +1005,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             if (std::string_view(argv[i]) == "--bench") run_bench = true;
         }
+        test_rotate_register_fwht();
         test_poisoned_padding();
         test_exact_prefill_poisoned_pool();
         if (run_bench) bench_exact_prefill_2048();
