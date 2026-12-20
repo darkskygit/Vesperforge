@@ -2314,8 +2314,7 @@ mod tests {
         let limits_256 = [240_000 << 20, 238 * GIB, 1, 0];
         let limits_256_high_reclaim = [240_000 << 20, 246 * GIB, 1, 0];
         let limits_512 = [400 * GIB, 460 * GIB, 1, 0];
-        for streams in [1usize, 4] {
-            let chunk_rows = if streams <= 2 { 2048 } else { 1024 };
+        for (streams, chunk_rows) in [(1, 4096), (4, 1024)] {
             let lane = deepseek41_lane_memory_with_chunk(
                 &prod_cfg,
                 true,
@@ -2537,7 +2536,7 @@ mod tests {
             let config = deepseek41_test_config(40);
             let mini = deepseek41_test_config(4);
             for (streams, default_rows) in [
-                (1, 2048), (2, 2048), (3, 1024), (4, 1024), (16, 1024), (32, 1024),
+                (1, 4096), (2, 2048), (3, 1024), (4, 1024), (16, 1024), (32, 1024),
             ] {
                 let rows = if expected == 0 { default_rows } else { expected };
                 assert_eq!(

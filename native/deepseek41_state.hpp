@@ -40,7 +40,7 @@ inline int prefill_chunk_rows_for_streams(size_t max_streams) {
     if (value == "1024") return 1024;
     if (value == "2048") return 2048;
     if (value == "4096") return 4096;
-    return max_streams <= 2 ? 2048 : 1024;
+    return max_streams <= 1 ? 4096 : (max_streams == 2 ? 2048 : 1024);
 }
 
 struct Config {

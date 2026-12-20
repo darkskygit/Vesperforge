@@ -122,8 +122,9 @@ verifies every proposed token with the exact decode path.
 
 DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
 take up to four lanes and size their chunk width once at load time from the
-configured concurrency: 2,048-token chunks for one or two streams, and
-1,024-token chunks for three to 32 streams (up to 4,096 rows per cohort).
+configured concurrency: 4,096-token chunks for one stream, 2,048-token
+chunks for two, and 1,024-token chunks for three to 32 streams (up to
+4,096 rows per cohort).
 When a 40-layer, 384-expert DeepSeek-V4.1 checkpoint with `bos_token_id == 0`
 matches the known `ffn.gate.bias` BF16 SHA-256 fingerprint, `--precision auto`
 and `--precision fast` guard non-BOS text tokens against the 22 known BOS sink
@@ -294,10 +295,9 @@ values and the stock output probe bit for bit. When a checkpoint includes the
 3-layer DSpark drafter (`mtp.0..2.*`) and the host keeps at least `16 GiB` of
 working-set headroom above trunk plus drafter weights, Vesperforge injects
 trailing `256`-token context KV rings during prefill and decode and drafts up
-to `4` speculative tokens below `65,536` context tokens or `3` at `>= 65,536`
-tokens on `W = 1` steps (default cutoff `0.15` on the cumulative confidence
-product of the drafts so far, overrideable up to `5` drafts) after checking the
-`0 ms` n-gram copy cache (`0 ULP` verification, controlled by
+to `5` speculative tokens on `W = 1` steps at any context length (default
+cutoff `0.15` on the cumulative confidence product of the drafts so far)
+after checking the `0 ms` n-gram copy cache (`0 ULP` verification, controlled by
 `VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,
 `VESPERFORGE_DSV41_DSPARK_CONF`, and `VESPERFORGE_DSV41_DSPARK_BATCH_K`, which
 defaults to `0` and accepts `1..5` to enable `W = 2..32` batched neural DSpark

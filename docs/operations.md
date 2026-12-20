@@ -265,8 +265,9 @@ The DeepSeek-V4.1-Flash wired estimate covers the adopted checkpoint
 tensors, each lane's SWA rings, and about 890 bytes per leased token for
 global buffers. Decoder-cone replay reserves rolling midpoint rings for up
 to four prefilling lanes, even when more lanes decode. On the production
-checkpoint, the default chunk width is 2,048 tokens for one or two streams
-(193,242,816 bytes, or 184.29 MiB, per ring) and 1,024 tokens for three to
+checkpoint, the default chunk width is 4,096 tokens for one stream
+(277,161,664 bytes, or 264.32 MiB, per ring), 2,048 tokens for two streams
+(193,242,816 bytes, or 184.29 MiB, per ring), and 1,024 tokens for three to
 32 streams (151,283,392 bytes, or 144.28 MiB, per ring). Set
 `VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS=1024|2048|4096` to override the chunk
 width.

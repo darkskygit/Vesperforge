@@ -290,10 +290,10 @@ bool deepseek_dspark_enabled() {
     return !env || std::strcmp(env, "0") != 0;
 }
 
-// Maximum draft tokens per W=1 DSpark step (default 4 below 64K cursor, 3 at >= 64K,
-// bounded to [0, 5]). Explicit VESPERFORGE_DSV41_DSPARK_K overrides the cursor default.
-int deepseek_dspark_k(int cursor = 0) {
-    const int fallback = (cursor < 65536) ? 4 : 3;
+// Five drafts and the current token fit the prewarmed six-row Trellis kernel.
+// VESPERFORGE_DSV41_DSPARK_K sets the single-stream draft limit from 0 to 5.
+int deepseek_dspark_k() {
+    constexpr int fallback = 5;
     const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_K");
     if (!env || !*env) {
         return fallback;
@@ -8341,7 +8341,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         const bool dspark_ready = !sampled && !multimodal && ds.config.has_dspark() &&
                                   vf::deepseek_dspark_enabled() && ds.dspark_warm() && !ds.active_step;
         const int dspark_limit = dspark_ready
-            ? std::min({vf::deepseek_dspark_k(ds.cursor), ds.config.dspark_block_size,
+            ? std::min({vf::deepseek_dspark_k(), ds.config.dspark_block_size,
                         max_emit - 1, cap_left - 1, ring_slack - 1, 5})
             : 0;
         std::array<uint32_t, vf::dsv41::MAX_SINGLE_VERIFY_ROWS> u32_tokens{};

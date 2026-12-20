@@ -79,8 +79,8 @@ unsafe extern "C" {
     fn vf_dsv41_prefill_chunk_rows(max_streams: usize) -> u32;
 }
 
-/// Production prefill uses 2048 rows for up to two streams and 1024 for three
-/// or more. `VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS` can select 1024, 2048, or 4096.
+/// Production prefill uses 4096 rows for one stream, 2048 for two, and 1024 for
+/// three or more. `VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS` can select 1024, 2048, or 4096.
 pub fn deepseek41_prefill_chunk_for_streams(max_streams: usize) -> usize {
     // The native policy reads the process environment and takes no pointers.
     unsafe { vf_dsv41_prefill_chunk_rows(max_streams) as usize }

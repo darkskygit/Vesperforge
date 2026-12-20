@@ -7505,17 +7505,17 @@ void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
         };
         try {
             unsetenv(override_name);
-            require_true(Config::production_40().prefill_chunk_rows == 2048,
-                         "production default prefill_chunk_rows must be 2048");
+            require_true(Config::production_40().prefill_chunk_rows == 4096,
+                         "production default prefill_chunk_rows must be 4096");
             require_true(Config::mini_4().prefill_chunk_rows == 256,
                          "mini_4 prefill_chunk_rows must remain 256");
             for (const auto& [val, expected] : std::array<std::pair<const char*, int>, 6>{{
                      {"1024", 1024},
                      {"2048", 2048},
                      {"4096", 4096},
-                     {"512", 2048},
-                     {"", 2048},
-                     {" 1024", 2048},
+                     {"512", 4096},
+                     {"", 4096},
+                     {" 1024", 4096},
                  }}) {
                 setenv(override_name, val, 1);
                 require_true(Config::production_40().prefill_chunk_rows == expected,
