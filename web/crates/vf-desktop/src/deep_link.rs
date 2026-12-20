@@ -28,7 +28,6 @@ pub enum DeepLink {
     },
     NewSession {
         path: Option<String>,
-        worktree: bool,
         new_window: bool,
     },
 }
@@ -54,8 +53,10 @@ pub fn parse_deep_link(raw: &str) -> Result<DeepLink, String> {
     if trimmed.len() > MAX_DEEP_LINK_LEN {
         return Err(format!("deep link URL exceeds {MAX_DEEP_LINK_LEN} bytes"));
     }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("deep link URL contains control characters".to_owned());
+    if trimmed.chars().any(is_disallowed_char) {
+        return Err(
+            "deep link URL contains disallowed control or formatting characters".to_owned(),
+        );
     }
 
     let Some(prefix) = trimmed.get(..SCHEME_PREFIX.len()) else {
@@ -209,7 +210,6 @@ fn parse_new_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, Strin
     }
 
     let mut path: Option<String> = None;
-    let mut worktree: Option<bool> = None;
     let mut new_window: Option<bool> = None;
     for_each_query_pair(query, |k, v| match k {
         "path" => {
@@ -218,14 +218,6 @@ fn parse_new_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, Strin
             }
             let decoded = percent_decode(v)?;
             path = Some(validate_abs_dir_path(&decoded)?);
-            Ok(())
-        }
-        "worktree" => {
-            if worktree.is_some() {
-                return Err("duplicate deep link query key: worktree".to_owned());
-            }
-            let decoded = percent_decode(v)?;
-            worktree = Some(parse_worktree_param(&decoded)?);
             Ok(())
         }
         "window" => {
@@ -241,7 +233,6 @@ fn parse_new_link(path_raw: &str, query: Option<&str>) -> Result<DeepLink, Strin
 
     Ok(DeepLink::NewSession {
         path,
-        worktree: worktree.unwrap_or(false),
         new_window: new_window.unwrap_or(false),
     })
 }
@@ -276,12 +267,17 @@ fn parse_window_param(val: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_worktree_param(val: &str) -> Result<bool, String> {
-    match val {
-        "1" | "true" => Ok(true),
-        "0" | "false" => Ok(false),
-        _ => Err(format!("invalid worktree parameter: {val}")),
-    }
+pub(crate) fn is_disallowed_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 fn validate_identifier(val: &str, label: &str) -> Result<(), String> {
@@ -307,6 +303,9 @@ fn validate_abs_dir_path(decoded: &str) -> Result<String, String> {
     let trimmed = decoded.trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("deep link path must not be root '/'".to_owned());
+    }
+    if trimmed.contains("//") {
+        return Err("deep link path must not contain empty path segments".to_owned());
     }
     if trimmed.split('/').any(|seg| seg == "." || seg == "..") {
         return Err("deep link path must not contain '.' or '..' segments".to_owned());
@@ -349,8 +348,11 @@ fn percent_decode(raw: &str) -> Result<String, String> {
     }
     let decoded =
         String::from_utf8(out).map_err(|_| "deep link contains invalid UTF-8".to_owned())?;
-    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("decoded deep link value contains control characters".to_owned());
+    if decoded.chars().any(is_disallowed_char) {
+        return Err(
+            "decoded deep link value contains disallowed control or formatting characters"
+                .to_owned(),
+        );
     }
     Ok(decoded)
 }
@@ -409,39 +411,20 @@ mod tests {
             parse_deep_link("vesperforge://new"),
             Ok(DeepLink::NewSession {
                 path: None,
-                worktree: false,
                 new_window: false,
             })
         );
         assert_eq!(
-            parse_deep_link("vesperforge://new/?path=/Users/dev/c++&worktree=1&window=new"),
+            parse_deep_link("vesperforge://new/?path=/Users/dev/c++&window=new"),
             Ok(DeepLink::NewSession {
                 path: Some("/Users/dev/c++".to_owned()),
-                worktree: true,
                 new_window: true,
             })
         );
         assert_eq!(
-            parse_deep_link("vesperforge://new?worktree=true"),
+            parse_deep_link("vesperforge://new?window=current"),
             Ok(DeepLink::NewSession {
                 path: None,
-                worktree: true,
-                new_window: false,
-            })
-        );
-        assert_eq!(
-            parse_deep_link("vesperforge://new?worktree=false&window=current"),
-            Ok(DeepLink::NewSession {
-                path: None,
-                worktree: false,
-                new_window: false,
-            })
-        );
-        assert_eq!(
-            parse_deep_link("vesperforge://new?worktree=0"),
-            Ok(DeepLink::NewSession {
-                path: None,
-                worktree: false,
                 new_window: false,
             })
         );
@@ -453,6 +436,58 @@ mod tests {
                 new_window: false,
             })
         );
+        assert_eq!(
+            parse_deep_link("vesperforge://session/s1#frag?token=evil"),
+            Ok(DeepLink::Session {
+                uid: "s1".to_owned(),
+                branch: "main".to_owned(),
+                new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_deep_link("vesperforge://session/..."),
+            Ok(DeepLink::Session {
+                uid: "...".to_owned(),
+                branch: "main".to_owned(),
+                new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_deep_link("vesperforge://open?path=/Users/%252e%252e/dir"),
+            Ok(DeepLink::OpenWorkspace {
+                path: "/Users/%2e%2e/dir".to_owned(),
+                new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_deep_link(&format!("vesperforge://team/{}", i64::MAX)),
+            Ok(DeepLink::Team {
+                team_id: i64::MAX,
+                new_window: false,
+            })
+        );
+        assert_eq!(
+            parse_deep_link("vesperforge://team/007"),
+            Ok(DeepLink::Team {
+                team_id: 7,
+                new_window: false,
+            })
+        );
+
+        let max_uid = "a".repeat(128);
+        assert_eq!(
+            parse_deep_link(&format!("vesperforge://session/{max_uid}")),
+            Ok(DeepLink::Session {
+                uid: max_uid,
+                branch: "main".to_owned(),
+                new_window: false,
+            })
+        );
+
+        let prefix = "vesperforge://open?path=/";
+        let exact_max = format!("{prefix}{}", "a".repeat(MAX_DEEP_LINK_LEN - prefix.len()));
+        assert_eq!(exact_max.len(), MAX_DEEP_LINK_LEN);
+        assert!(parse_deep_link(&exact_max).is_ok());
     }
 
     #[test]
@@ -461,6 +496,8 @@ mod tests {
             "",
             "   ",
             "https://example.com/session/abc",
+            "vesperforge:///session/x",
+            "vesperforge:session/x",
             "vesperforge://unknown/abc",
             "vesperforge://user@session/abc",
             "vesperforge://session:8080/abc",
@@ -470,6 +507,9 @@ mod tests {
             "vesperforge://session/abc//",
             "vesperforge://session/.",
             "vesperforge://session/..",
+            "vesperforge://session/%2e%2e",
+            "vesperforge://session/a%2Fb",
+            "vesperforge://session/%252e%252e",
             "vesperforge://session/abc?token=evil",
             "vesperforge://session/abc?bearer=evil",
             "vesperforge://session/abc?auth=evil",
@@ -481,25 +521,63 @@ mod tests {
             "vesperforge://session/abc?prompt=hello",
             "vesperforge://session/abc?cmd=rm",
             "vesperforge://session/abc?branch=a&branch=b",
+            "vesperforge://session/abc?branch=",
+            "vesperforge://session/abc?branch=a&&window=new",
+            "vesperforge://session/abc?branch=a&",
             "vesperforge://session/abc?window=new&window=current",
+            "vesperforge://session/abc?window=NEW",
+            "vesperforge://session/abc?window=",
             "vesperforge://session/abc?window=popup",
             "vesperforge://session/abc?flagonly",
             "vesperforge://session/abc?=val",
             "vesperforge://team/0",
             "vesperforge://team/-1",
+            "vesperforge://team/+1",
             "vesperforge://team/12a",
+            "vesperforge://team/9223372036854775808",
             "vesperforge://team/12345678901234567890",
             "vesperforge://open",
+            "vesperforge://open#?path=/Users/dev/repo",
             "vesperforge://open/extra?path=/Users/dev/repo",
+            "vesperforge://open?path=",
+            "vesperforge://open?p%61th=/Users/dev/repo",
+            "vesperforge://open?Path=/Users/dev/repo",
+            "vesperforge://open?path=/Users/dev/a&path=/Users/dev/b",
             "vesperforge://open?path=/",
             "vesperforge://open?path=///",
+            "vesperforge://open?path=//double/slash",
+            "vesperforge://open?path=/Users/dev//repo",
             "vesperforge://open?path=relative/dir",
             "vesperforge://open?path=~/repo",
             "vesperforge://open?path=/Users/dev/../etc",
+            "vesperforge://open?path=/Users/dev/%2e%2e/etc",
             "vesperforge://open?path=/Users/dev/./repo",
             "vesperforge://open?path=%2FUsers%2Fdev%2F%00bad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%0Abad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%7Fbad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%1Bbad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%C2%9Bbad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%E2%80%AEbad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%E2%80%8Bbad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%E2%80%A8bad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%E2%80%A9bad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%E2%81%A6bad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%EF%BB%BFbad",
+            "vesperforge://open?path=/Users/dev/\u{200B}bad",
+            "vesperforge://open?path=/Users/dev/\u{202E}bad",
+            "vesperforge://open?path=/Users/dev/\u{009B}bad",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%FF",
+            "vesperforge://open?path=%2FUsers%2Fdev%2F%C0%AF",
+            "vesperforge://open?path=/Users/dev/%",
+            "vesperforge://open?path=/Users/dev/%4",
             "vesperforge://open?path=%ZZ",
             "vesperforge://new/extra",
+            "vesperforge://new?path=",
+            "vesperforge://new?path=/Users/dev/a&path=/Users/dev/b",
+            "vesperforge://new?worktree=1",
+            "vesperforge://new?worktree=true",
+            "vesperforge://new?worktree=0",
+            "vesperforge://new?worktree=false",
             "vesperforge://new?worktree=yes",
             "vesperforge://session/abc\n",
             "vesperforge://session/abc\r",
@@ -513,8 +591,16 @@ mod tests {
             );
         }
 
-        let oversized = format!("vesperforge://open?path=/{}", "a".repeat(MAX_DEEP_LINK_LEN));
-        assert!(parse_deep_link(&oversized).is_err());
+        let too_long_uid = format!("vesperforge://session/{}", "a".repeat(129));
+        assert!(parse_deep_link(&too_long_uid).is_err());
+
+        let prefix = "vesperforge://open?path=/";
+        let one_over_max = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_DEEP_LINK_LEN - prefix.len() + 1)
+        );
+        assert_eq!(one_over_max.len(), MAX_DEEP_LINK_LEN + 1);
+        assert!(parse_deep_link(&one_over_max).is_err());
 
         let oversized_with_nl = format!(
             "vesperforge://open?path=/{}\n",

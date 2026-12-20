@@ -25,6 +25,8 @@ pub(super) enum AfterLoad {
     TeamLaunchpad,
     /// Settles the page run that waits for this conversation.
     PluginRun(String),
+    /// Restores a danger toast after fallback boot finishes loading the default snapshot.
+    DangerToast(String),
 }
 
 impl LiveTransport {
@@ -359,6 +361,7 @@ impl LiveTransport {
                             message: None,
                         },
                     ),
+                    AfterLoad::DangerToast(msg) => push_danger_toast(app, &msg),
                 }
                 this.flush_drafts(app, false);
                 this.spawn_sse_slot(

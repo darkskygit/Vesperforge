@@ -1,7 +1,6 @@
 use std::time::Instant;
 
 use vf_web::app::UiEvent;
-use vf_web::state::ToastTone;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -23,6 +22,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                     if win.transport.handle_event(&mut win.app, ev) {
                         win.dirty = true;
                     }
+                    win.reapply_pending_deep_link_confirm_if_needed();
                     let frame_intents = win.app.take_frame_intents();
                     if !frame_intents.is_empty() {
                         win.execute_intents(frame_intents);
@@ -37,22 +37,23 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                 self.execute_desktop_action(event_loop, None, action, false);
             }
             DesktopEvent::OpenUrlsPending => {
-                self.drain_pending_urls(event_loop);
+                self.drain_pending_urls(event_loop, false);
             }
         }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.windows.is_empty() {
-            let (initial_target, boot_err) = self.consume_initial_boot_target();
+            let (initial_target, initial_confirm_cwd, initial_consumed_budget) =
+                self.consume_initial_boot_target();
             if let Some(win_id) = self.spawn_window(event_loop, initial_target)
-                && let Some(err) = boot_err
+                && let Some(cwd) = initial_confirm_cwd
                 && let Some(win) = self.windows.get_mut(&win_id)
             {
-                win.push_toast(&err, ToastTone::Danger);
+                win.arm_deep_link_confirm(cwd);
             }
             if self.has_pending_urls() {
-                self.drain_pending_urls(event_loop);
+                self.drain_pending_urls(event_loop, initial_consumed_budget);
             }
             return;
         }
@@ -234,7 +235,12 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                         (ElementState::Pressed, btn) => {
                             let clicks = win.clicks.register(x, y);
                             let shift = win.modifiers.shift_key();
-                            if win.native_input && btn == MouseButton::Left {
+                            if btn == MouseButton::Left
+                                && win.try_handle_deep_link_toast_click(x, y)
+                            {
+                                consumed = true;
+                            }
+                            if !consumed && win.native_input && btn == MouseButton::Left {
                                 let outcome = win.input_host.handle_pointer_down(
                                     x,
                                     y,

@@ -10,7 +10,7 @@ use vf_gpui::input::{CursorKind, HitRegion, hit_test};
 use vf_gpui::scene::DrawCommand;
 use vf_gpui::theme::ThemeMode;
 use vf_web::app::{RenderedAppFrame, UiEvent, VfWebApp};
-use vf_web::state::{ClientIntent, ToastMessage, ToastTone};
+use vf_web::state::{ClientIntent, ToastAction, ToastMessage, ToastTone};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::keyboard::ModifiersState;
 use winit::window::{Theme, Window};
@@ -25,9 +25,11 @@ use crate::live_transport::{BootTarget, HostEffect, MAX_BLOB_BYTES, PendingUploa
 use crate::renderer::MetalRenderer;
 
 use super::policy::{
-    ClickTracker, FrameSchedule, ScheduleAction, WindowBadgeEntry, WindowDeepLinkSummary,
-    apply_clock_offset, cursor_icon, format_window_title, next_app_visibility_event,
-    percent_encode,
+    ClickTracker, DEEP_LINK_CONFIRM_ACTION, DEEP_LINK_CONFIRM_TTL_MS, FrameSchedule,
+    PendingDeepLinkConfirm, ScheduleAction, WindowBadgeEntry, WindowDeepLinkSummary,
+    apply_clock_offset, arm_deep_link_open_confirm, confirm_deep_link_open_toast, cursor_icon,
+    expire_deep_link_open_confirm_if_needed, format_deep_link_open_prompt, format_window_title,
+    next_app_visibility_event, percent_encode,
 };
 use super::{ActiveTransport, CrossWindowEffect};
 
@@ -62,6 +64,8 @@ pub(super) struct WindowSession {
     pub(super) dirty: bool,
     pub(super) next_deadline: Option<Instant>,
     pub(super) pending_cross_effects: Vec<CrossWindowEffect>,
+    pub(super) pending_deep_link_confirm: Option<PendingDeepLinkConfirm>,
+    pub(super) deep_link_confirm_seq: u64,
 }
 
 impl WindowSession {
@@ -118,12 +122,121 @@ impl WindowSession {
     }
 
     pub(super) fn push_toast(&mut self, text: &str, tone: ToastTone) {
+        self.pending_deep_link_confirm = None;
         self.app.state.toast_action = None;
         self.app.state.toast = Some(ToastMessage {
             text: text.to_owned(),
             tone,
         });
         self.dirty = true;
+    }
+
+    pub(super) fn clear_deep_link_confirm(&mut self) {
+        if let Some(pending) = self.pending_deep_link_confirm.take()
+            && self.app.state.toast_action.as_ref().is_some_and(|act| {
+                act.action == DEEP_LINK_CONFIRM_ACTION && act.payload == pending.token
+            })
+        {
+            self.app.state.toast = None;
+            self.app.state.toast_action = None;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn arm_deep_link_confirm(&mut self, cwd: String) {
+        self.sync_clocks();
+        let now = self.now_ms();
+        self.clear_deep_link_confirm();
+        self.deep_link_confirm_seq = self.deep_link_confirm_seq.saturating_add(1);
+        let token = format!("dl-{}", self.deep_link_confirm_seq);
+        let defer_until_loaded = self.transport.is_address_loading()
+            || (self.app.state.session.is_none() && self.app.team.is_none());
+        if defer_until_loaded {
+            self.pending_deep_link_confirm = Some(PendingDeepLinkConfirm {
+                cwd,
+                token,
+                expires_at_ms: now.saturating_add(DEEP_LINK_CONFIRM_TTL_MS),
+                reapply_after_boot: true,
+            });
+        } else {
+            let pending = arm_deep_link_open_confirm(&mut self.app, cwd, now, token, false);
+            self.pending_deep_link_confirm = Some(pending);
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn reapply_pending_deep_link_confirm_if_needed(&mut self) {
+        let now = self.now_ms();
+        if self
+            .pending_deep_link_confirm
+            .as_ref()
+            .is_some_and(|p| p.reapply_after_boot)
+        {
+            if !self.transport.is_address_loading()
+                && (self.app.state.session.is_some() || self.app.team.is_some())
+            {
+                if self.app.state.toast.is_some() {
+                    self.pending_deep_link_confirm = None;
+                } else if let Some(pending) = self.pending_deep_link_confirm.as_mut() {
+                    pending.reapply_after_boot = false;
+                    pending.expires_at_ms = now.saturating_add(DEEP_LINK_CONFIRM_TTL_MS);
+                    self.app.state.toast = Some(ToastMessage {
+                        text: format_deep_link_open_prompt(&pending.cwd),
+                        tone: ToastTone::Default,
+                    });
+                    self.app.state.toast_action = Some(ToastAction {
+                        label: "Open".to_owned(),
+                        action: DEEP_LINK_CONFIRM_ACTION.to_owned(),
+                        payload: pending.token.clone(),
+                        expires_at_ms: pending.expires_at_ms,
+                    });
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+        if expire_deep_link_open_confirm_if_needed(
+            &mut self.app,
+            &mut self.pending_deep_link_confirm,
+            now,
+        ) {
+            self.dirty = true;
+            return;
+        }
+        if let Some(pending) = &self.pending_deep_link_confirm {
+            let still_active = self.app.state.toast_action.as_ref().is_some_and(|act| {
+                act.action == DEEP_LINK_CONFIRM_ACTION && act.payload == pending.token
+            });
+            if !still_active {
+                self.pending_deep_link_confirm = None;
+            }
+        }
+    }
+
+    pub(super) fn try_handle_deep_link_toast_click(&mut self, x: f32, y: f32) -> bool {
+        let Some(hit) = hit_test(&self.last_hit_regions, x, y).cloned() else {
+            return false;
+        };
+        if hit.action == "toast:dismiss" {
+            self.pending_deep_link_confirm = None;
+            return false;
+        }
+        if hit.action != DEEP_LINK_CONFIRM_ACTION {
+            return false;
+        }
+        let now = self.now_ms();
+        if let Some(intent) = confirm_deep_link_open_toast(
+            &mut self.app,
+            &mut self.pending_deep_link_confirm,
+            &hit.action,
+            &hit.payload,
+            now,
+        ) {
+            self.transport.flush_drafts(&mut self.app, true);
+            self.execute_intents(vec![intent]);
+        }
+        self.dirty = true;
+        true
     }
 
     pub(super) fn drain_host_effects(&mut self) {
@@ -562,25 +675,16 @@ impl WindowSession {
     }
 
     pub(super) fn open_deep_link_branch(&mut self, uid: &str, branch: &str) {
+        self.clear_deep_link_confirm();
         self.transport.flush_drafts(&mut self.app, true);
         self.transport.open_branch(&mut self.app, uid, branch);
         self.dirty = true;
     }
 
     pub(super) fn open_deep_link_team(&mut self, team_id: i64) {
+        self.clear_deep_link_confirm();
         self.transport.flush_drafts(&mut self.app, true);
         self.transport.open_team(&mut self.app, team_id);
-        self.dirty = true;
-    }
-
-    pub(super) fn open_deep_link_new_session(&mut self, cwd: String, worktree: bool) {
-        self.transport.flush_drafts(&mut self.app, true);
-        let intent = if worktree {
-            ClientIntent::NewWorktreeSession { cwd }
-        } else {
-            ClientIntent::NewSession { cwd }
-        };
-        self.execute_intents(vec![intent]);
         self.dirty = true;
     }
 
@@ -652,6 +756,11 @@ impl WindowSession {
         let logical_h = (size.height as f32 / dpr).max(1.0);
         self.sync_clocks();
         let now = self.now_ms();
+        let _ = expire_deep_link_open_confirm_if_needed(
+            &mut self.app,
+            &mut self.pending_deep_link_confirm,
+            now,
+        );
         let mut frame = self.app.render_frame(logical_w, logical_h, dpr);
         let frame_intents = std::mem::take(&mut frame.intents);
         if !frame_intents.is_empty() {

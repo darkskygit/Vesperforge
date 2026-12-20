@@ -108,6 +108,13 @@ impl ActiveTransport {
         }
     }
 
+    fn is_address_loading(&self) -> bool {
+        match self {
+            Self::Offline(_) => false,
+            Self::Live(live) => live.is_address_loading(),
+        }
+    }
+
     fn flush_drafts(&mut self, app: &mut VfWebApp, force: bool) {
         if let Self::Live(live) = self {
             live.flush_drafts(app, force);

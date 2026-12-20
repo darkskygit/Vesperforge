@@ -122,7 +122,7 @@ pub fn classify_navigate_url(url: &str, auth_required: bool) -> NavigateAction {
 pub enum BootTarget {
     Branch { session: String, branch: String },
     Team { team_id: i64 },
-    NewSession { cwd: String, worktree: bool },
+    NewSession { cwd: String },
 }
 
 /// Native desktop side effect produced by `LiveTransport` for the window shell to execute.
@@ -860,13 +860,10 @@ impl LiveTransport {
                 self.fetch_session_list(g, false);
                 return;
             }
-            Some(BootTarget::NewSession { cwd, worktree }) => {
-                if cwd != "." {
-                    self.default_cwd = Some(cwd.clone());
-                }
+            Some(BootTarget::NewSession { cwd }) => {
                 self.address_generation = self.address_generation.saturating_add(1);
                 let g = self.address_generation;
-                self.open_new_session(g, cwd, worktree, AfterLoad::Nothing);
+                self.open_new_session(g, cwd, false, AfterLoad::Nothing);
                 self.fetch_model_catalog(g, None);
                 self.fetch_global_settings(g);
                 self.fetch_session_list(g, false);
@@ -874,13 +871,20 @@ impl LiveTransport {
             }
             None => {}
         }
+        self.boot_default_session(None);
+    }
+
+    /// Boots the window into the default workspace session, optionally restoring a danger toast
+    /// after the snapshot loads.
+    pub(super) fn boot_default_session(&mut self, fallback_toast: Option<String>) {
         self.address_generation = self.address_generation.saturating_add(1);
         let g = self.address_generation;
+        let cwd = self.default_cwd.as_deref().unwrap_or(".");
         self.post(
             g,
             FenceScope::Generation,
             "/v1/sessions",
-            to_json_bytes(&json!({ "cwd": default_cwd.unwrap_or(".") })),
+            to_json_bytes(&json!({ "cwd": cwd })),
             false,
             Box::new(move |this, app, res| {
                 let d: Option<Value> = serde_json::from_str(&res.text).ok();
@@ -889,6 +893,10 @@ impl LiveTransport {
                     .and_then(|v| v.get("session"))
                     .and_then(Value::as_str)
                 {
+                    let after = match fallback_toast {
+                        Some(msg) => AfterLoad::DangerToast(msg),
+                        None => AfterLoad::Nothing,
+                    };
                     this.load_branch_snapshot(
                         app,
                         sid,
@@ -896,7 +904,7 @@ impl LiveTransport {
                             .and_then(|v| v.get("branch"))
                             .and_then(Value::as_str)
                             .unwrap_or("main"),
-                        AfterLoad::Nothing,
+                        after,
                     );
                 } else {
                     this.show_connection_error(

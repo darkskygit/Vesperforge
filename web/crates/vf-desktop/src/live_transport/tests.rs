@@ -462,6 +462,25 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
         }
         return;
     }
+    if method == "POST" && path == "/v1/sessions" {
+        let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+        let req_cwd = parsed
+            .as_ref()
+            .and_then(|v| v.get("cwd"))
+            .and_then(Value::as_str)
+            .unwrap_or(".");
+        if req_cwd == "/nonexistent/bad" {
+            let err = r#"{"message":"Directory does not exist"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{err}",
+                err.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        } else {
+            send_json(&mut sock, r#"{"session":"sess-1","branch":"main"}"#);
+        }
+        return;
+    }
     send_json(&mut sock, "{}");
 }
 
@@ -2028,4 +2047,47 @@ fn shared_ui_state_preserves_drafts_and_preferences_across_windows() {
 
     win1.shutdown();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cold_start_new_session_failure_falls_back_to_default_session_with_toast() {
+    let (base_url, _harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_now_ms(1000);
+    app.set_local_clock_ms(1_735_689_600_000);
+
+    transport.boot_with_target(
+        &mut app,
+        Some("/Users/dev/default-ws"),
+        Some(super::BootTarget::NewSession {
+            cwd: "/nonexistent/bad".to_owned(),
+        }),
+    );
+
+    pump_until(&rx, &mut transport, &mut app, |a, _| {
+        matches!(a.state.connection, ConnectionStatus::Connected)
+            && a.state.session.as_ref().is_some_and(|s| s.uid == "sess-1")
+    });
+
+    let toast = app
+        .state
+        .toast
+        .as_ref()
+        .expect("error toast should remain visible after fallback boot");
+    assert_eq!(toast.tone, vf_web::state::ToastTone::Danger);
+    assert!(
+        toast.text.contains("Directory does not exist"),
+        "unexpected toast text: {}",
+        toast.text
+    );
+    transport.shutdown();
 }

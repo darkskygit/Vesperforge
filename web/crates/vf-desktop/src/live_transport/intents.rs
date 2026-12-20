@@ -264,7 +264,15 @@ impl LiveTransport {
                         },
                     ),
                     (None, _) => {
-                        this.dispatch_and_execute(app, UiEvent::SessionCreateFailed { message })
+                        this.dispatch_and_execute(
+                            app,
+                            UiEvent::SessionCreateFailed {
+                                message: message.clone(),
+                            },
+                        );
+                        if res.status != 401 && app.state.session.is_none() && app.team.is_none() {
+                            this.boot_default_session(Some(message));
+                        }
                     }
                 }
                 true

@@ -4,15 +4,19 @@ use std::time::{Duration, Instant};
 use vf_gpui::input::CursorKind;
 use vf_gpui::theme::ThemeMode;
 use vf_web::app::{AwayMark, VfWebApp};
+use vf_web::state::{ClientIntent, ToastMessage, ToastTone};
 use winit::window::CursorIcon;
 
 use super::{
-    AWAY_NOTIFY_DEDUP_WINDOW, ClosePolicy, DeepLinkDispatchDecision, FrameSchedule, ScheduleAction,
-    WindowBadgeEntry, WindowDeepLinkSummary, WindowOrder, aggregate_multi_window_dock_badge,
-    cascade_window_position, classify_raw_deep_link, classify_window_close, cursor_icon,
-    format_window_title, match_existing_window_for_deep_link, next_app_visibility_event,
-    next_multi_window_deadline, parse_window_config, resolve_existing_dir, resolve_initial_cwd,
-    should_post_away_notification,
+    AWAY_NOTIFY_DEDUP_WINDOW, ClosePolicy, DEEP_LINK_CONFIRM_ACTION, DEEP_LINK_CONFIRM_TTL_MS,
+    DeepLinkBatchLimiter, DeepLinkDispatchDecision, FrameSchedule, MAX_DEEP_LINK_LABEL_CHARS,
+    ScheduleAction, WindowBadgeEntry, WindowDeepLinkSummary, WindowOrder,
+    aggregate_multi_window_dock_badge, arm_deep_link_open_confirm, cascade_window_position,
+    classify_raw_deep_link, classify_window_close, confirm_deep_link_open_toast, cursor_icon,
+    deep_link_requires_open_confirmation, expire_deep_link_open_confirm_if_needed,
+    find_known_session_for_workspace, format_deep_link_open_prompt, format_window_title,
+    match_existing_window_for_deep_link, next_app_visibility_event, next_multi_window_deadline,
+    parse_window_config, resolve_initial_cwd, should_post_away_notification,
 };
 use crate::deep_link::{DeepLink, MAX_PENDING_DEEP_LINKS};
 
@@ -419,7 +423,6 @@ fn deep_link_window_matching_respects_mru_and_new_window_overrides() {
 
     let link_new_session = DeepLink::NewSession {
         path: Some("/Users/dev/repo-a".to_owned()),
-        worktree: false,
         new_window: false,
     };
     assert_eq!(
@@ -429,7 +432,7 @@ fn deep_link_window_matching_respects_mru_and_new_window_overrides() {
 }
 
 #[test]
-fn classify_raw_deep_link_silently_drops_untrusted_and_toasts_missing_dir() {
+fn classify_raw_deep_link_silently_drops_untrusted_and_routes_nonexistent_path_without_disk_io() {
     assert!(matches!(
         classify_raw_deep_link("vesperforge://session/abc?token=evil"),
         DeepLinkDispatchDecision::SilentDrop(_)
@@ -438,68 +441,283 @@ fn classify_raw_deep_link_silently_drops_untrusted_and_toasts_missing_dir() {
         classify_raw_deep_link("https://example.com/session/abc"),
         DeepLinkDispatchDecision::SilentDrop(_)
     ));
-    assert!(matches!(
-        classify_raw_deep_link("vesperforge://open?path=/nonexistent-vf-m2-3a-dir-xyz"),
-        DeepLinkDispatchDecision::ActivateAndToast(_)
-    ));
+    assert_eq!(
+        classify_raw_deep_link("vesperforge://open?path=/nonexistent-vf-dir-xyz/"),
+        DeepLinkDispatchDecision::Route(DeepLink::OpenWorkspace {
+            path: "/nonexistent-vf-dir-xyz".to_owned(),
+            new_window: false,
+        })
+    );
 }
 
 #[test]
-fn resolve_existing_dir_canonicalizes_symlinks_for_mru_match_and_rejects_root_symlink() {
-    use std::os::unix::fs::symlink;
-
-    let base = std::env::temp_dir().join(format!("vf-deeplink-canon-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let real_dir = base.join("real-repo");
-    let link_dir = base.join("link-repo");
-    let root_link = base.join("link-root");
-    assert!(std::fs::create_dir_all(&real_dir).is_ok());
-    assert!(symlink(&real_dir, &link_dir).is_ok());
-    assert!(symlink("/", &root_link).is_ok());
-
-    let Ok(canon_real) = std::fs::canonicalize(&real_dir) else {
-        let _ = std::fs::remove_dir_all(&base);
-        panic!("canonicalize real_dir failed");
+fn deep_link_workspace_open_and_new_path_require_confirmation_and_bound_toast_text() {
+    let long_tail = "x".repeat(120);
+    let long_path = format!("/Users/dev/{}/{long_tail}", "seg/".repeat(200));
+    let open_unmatched = DeepLink::OpenWorkspace {
+        path: long_path.clone(),
+        new_window: false,
     };
-    let canon_real_str = canon_real.to_string_lossy().into_owned();
-    let link_str = link_dir.to_string_lossy().into_owned();
-    let root_link_str = root_link.to_string_lossy().into_owned();
-
-    let decision = classify_raw_deep_link(&format!("vesperforge://open?path={link_str}"));
-    let DeepLinkDispatchDecision::Route(link) = decision else {
-        let _ = std::fs::remove_dir_all(&base);
-        panic!("expected canonicalized Route, got {decision:?}");
+    let new_with_path = DeepLink::NewSession {
+        path: Some("/Users/dev/untrusted-repo".to_owned()),
+        new_window: false,
     };
+    let new_without_path = DeepLink::NewSession {
+        path: None,
+        new_window: false,
+    };
+
+    // Unmatched open?path and all new links require explicit confirmation.
     assert_eq!(
-        link,
-        DeepLink::OpenWorkspace {
-            path: canon_real_str.clone(),
-            new_window: false,
-        }
+        deep_link_requires_open_confirmation(&open_unmatched, false, false),
+        Some(long_path.as_str())
+    );
+    assert_eq!(
+        deep_link_requires_open_confirmation(&new_with_path, false, true),
+        Some("/Users/dev/untrusted-repo")
+    );
+    assert_eq!(
+        deep_link_requires_open_confirmation(&new_without_path, false, false),
+        Some(".")
+    );
+    // Matched window or known unarchived session for open?path routes directly without prompt.
+    assert_eq!(
+        deep_link_requires_open_confirmation(&open_unmatched, true, false),
+        None
+    );
+    assert_eq!(
+        deep_link_requires_open_confirmation(&open_unmatched, false, true),
+        None
+    );
+    assert_eq!(
+        find_known_session_for_workspace(
+            "/Users/dev/repo-a",
+            [
+                ("s-arch", "/Users/dev/repo-a", true),
+                ("s-live", "/Users/dev/repo-a/", false),
+            ]
+        ),
+        Some("s-live".to_owned())
+    );
+    assert_eq!(
+        find_known_session_for_workspace(
+            "/Users/dev/repo-b",
+            [("s-live", "/Users/dev/repo-a", false)]
+        ),
+        None
     );
 
-    let mut order = WindowOrder::default();
-    order.touch(10u64);
-    let matched = match_existing_window_for_deep_link(
-        order.iter_mru(),
-        |id| {
-            (id == 10).then_some(WindowDeepLinkSummary {
-                active_session_uid: Some("s1"),
-                active_team_id: None,
-                workspace_root: Some(canon_real_str.as_str()),
-            })
-        },
-        &link,
+    // Top-level prefix disambiguates same-name directories under different mounts.
+    assert_eq!(
+        format_deep_link_open_prompt("/Volumes/Evil/my-repo"),
+        "Open workspace \"/Volumes/.../my-repo\"?"
     );
-    assert_eq!(matched, Some(10));
+    assert_eq!(
+        format_deep_link_open_prompt("/Users/my-repo"),
+        "Open workspace \"/Users/my-repo\"?"
+    );
+    assert_eq!(
+        format_deep_link_open_prompt("/my-repo"),
+        "Open workspace \"/my-repo\"?"
+    );
 
-    assert!(resolve_existing_dir(&root_link_str).is_err());
-    assert!(matches!(
-        classify_raw_deep_link(&format!("vesperforge://open?path={root_link_str}")),
-        DeepLinkDispatchDecision::ActivateAndToast(_)
+    // Arming confirmation produces 0 ClientIntents and bounds toast text (no 4 KB path echo).
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let mut pending = Some(arm_deep_link_open_confirm(
+        &mut app,
+        long_path.clone(),
+        10_000,
+        "dl-1".to_owned(),
+        false,
+    ));
+    assert!(app.take_frame_intents().is_empty());
+    let toast = app.state.toast.as_ref().expect("confirmation toast armed");
+    assert!(
+        toast.text.chars().count() <= MAX_DEEP_LINK_LABEL_CHARS + 20,
+        "toast text must be bounded and never echo full 4 KB path: len={}",
+        toast.text.chars().count()
+    );
+    assert!(toast.text.contains("/Users/.../"));
+    assert!(!toast.text.contains("seg/"));
+    let action = app.state.toast_action.as_ref().expect("toast action armed");
+    assert_eq!(action.label, "Open");
+    assert_eq!(action.action, DEEP_LINK_CONFIRM_ACTION);
+    assert_eq!(action.payload, "dl-1");
+    assert_eq!(action.expires_at_ms, 10_000 + DEEP_LINK_CONFIRM_TTL_MS);
+
+    // Forged payload or wrong action yields 0 intents and preserves pending state.
+    assert_eq!(
+        confirm_deep_link_open_toast(
+            &mut app,
+            &mut pending,
+            DEEP_LINK_CONFIRM_ACTION,
+            "forged",
+            12_000
+        ),
+        None
+    );
+    assert!(pending.is_some());
+
+    // Clicking Open with the matching token before expiry emits ClientIntent::NewSession.
+    assert_eq!(
+        confirm_deep_link_open_toast(
+            &mut app,
+            &mut pending,
+            DEEP_LINK_CONFIRM_ACTION,
+            "dl-1",
+            12_000
+        ),
+        Some(ClientIntent::NewSession { cwd: long_path })
+    );
+    assert!(pending.is_none());
+    assert!(app.state.toast.is_none());
+    assert!(app.state.toast_action.is_none());
+
+    // Expired confirmation click produces 0 intents and clears both pending state and toast UI.
+    let mut expired = Some(arm_deep_link_open_confirm(
+        &mut app,
+        "/Users/dev/untrusted-repo".to_owned(),
+        20_000,
+        "dl-2".to_owned(),
+        false,
+    ));
+    assert_eq!(
+        confirm_deep_link_open_toast(
+            &mut app,
+            &mut expired,
+            DEEP_LINK_CONFIRM_ACTION,
+            "dl-2",
+            20_000 + DEEP_LINK_CONFIRM_TTL_MS
+        ),
+        None
+    );
+    assert!(expired.is_none());
+    assert!(app.state.toast.is_none());
+    assert!(app.state.toast_action.is_none());
+
+    // Overwritten toast text invalidates confirmation even if a stale Open action remains.
+    let mut mismatched = Some(arm_deep_link_open_confirm(
+        &mut app,
+        "/Users/dev/untrusted-repo".to_owned(),
+        30_000,
+        "dl-3".to_owned(),
+        false,
+    ));
+    app.state.toast = Some(ToastMessage {
+        text: "Unrelated error notice".to_owned(),
+        tone: ToastTone::Danger,
+    });
+    assert_eq!(
+        confirm_deep_link_open_toast(
+            &mut app,
+            &mut mismatched,
+            DEEP_LINK_CONFIRM_ACTION,
+            "dl-3",
+            32_000
+        ),
+        None
+    );
+    assert!(mismatched.is_none());
+    assert!(app.state.toast_action.is_none());
+}
+
+#[test]
+fn expire_deep_link_open_confirm_clears_matching_toast_and_preserves_others() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let mut pending = Some(arm_deep_link_open_confirm(
+        &mut app,
+        "/Users/dev/repo".to_owned(),
+        5_000,
+        "dl-10".to_owned(),
+        false,
     ));
 
-    let _ = std::fs::remove_dir_all(&base);
+    // Before the 15s deadline, expiration is a no-op.
+    assert!(!expire_deep_link_open_confirm_if_needed(
+        &mut app,
+        &mut pending,
+        5_000 + DEEP_LINK_CONFIRM_TTL_MS - 1
+    ));
+    assert!(pending.is_some());
+    assert!(app.state.toast.is_some());
+    assert!(app.state.toast_action.is_some());
+
+    // At the 15s deadline, both pending state and matching toast disappear automatically.
+    assert!(expire_deep_link_open_confirm_if_needed(
+        &mut app,
+        &mut pending,
+        5_000 + DEEP_LINK_CONFIRM_TTL_MS
+    ));
+    assert!(pending.is_none());
+    assert!(app.state.toast.is_none());
+    assert!(app.state.toast_action.is_none());
+
+    // If another toast replaced the confirmation toast, expiration must not clear it.
+    let mut replaced = Some(arm_deep_link_open_confirm(
+        &mut app,
+        "/Users/dev/repo".to_owned(),
+        10_000,
+        "dl-11".to_owned(),
+        false,
+    ));
+    app.state.toast = Some(ToastMessage {
+        text: "Copied".to_owned(),
+        tone: ToastTone::Default,
+    });
+    app.state.toast_action = None;
+    assert!(expire_deep_link_open_confirm_if_needed(
+        &mut app,
+        &mut replaced,
+        10_000 + DEEP_LINK_CONFIRM_TTL_MS
+    ));
+    assert!(replaced.is_none());
+    assert_eq!(
+        app.state.toast.as_ref().map(|t| t.text.as_str()),
+        Some("Copied")
+    );
+}
+
+#[test]
+fn deep_link_batch_limiter_caps_window_and_session_creation_to_one_per_batch() {
+    let mut limiter = DeepLinkBatchLimiter::default();
+    let new_win_a = DeepLink::Session {
+        uid: "s1".to_owned(),
+        branch: "main".to_owned(),
+        new_window: true,
+    };
+    let new_win_b = DeepLink::Team {
+        team_id: 2,
+        new_window: true,
+    };
+    let new_session = DeepLink::NewSession {
+        path: Some("/Users/dev/repo".to_owned()),
+        new_window: false,
+    };
+    let read_only_session = DeepLink::Session {
+        uid: "s3".to_owned(),
+        branch: "main".to_owned(),
+        new_window: false,
+    };
+    let matched_open = DeepLink::OpenWorkspace {
+        path: "/Users/dev/repo".to_owned(),
+        new_window: false,
+    };
+
+    // First creation-class link succeeds and subsequent ones in the same batch are dropped.
+    assert!(limiter.allow(&new_win_a, false));
+    assert!(!limiter.allow(&new_win_b, false));
+    assert!(!limiter.allow(&new_session, false));
+    assert!(!limiter.allow(&matched_open, false));
+
+    // Read-only focus/switch links remain unaffected in the same batch.
+    assert!(limiter.allow(&read_only_session, false));
+    assert!(limiter.allow(&matched_open, true));
+
+    // Cold-start budget carryover blocks creation links in the immediate follow-up drain.
+    let mut carried = DeepLinkBatchLimiter::with_creation_used(true);
+    assert!(!carried.allow(&new_win_a, false));
+    assert!(!carried.allow(&new_session, false));
+    assert!(carried.allow(&read_only_session, false));
 }
 
 #[test]

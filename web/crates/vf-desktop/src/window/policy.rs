@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use vf_gpui::input::CursorKind;
 use vf_harness_proto::session::SessionStatus;
 use vf_web::app::{AwayMark, VfWebApp};
+use vf_web::state::{ClientIntent, ToastAction, ToastMessage, ToastTone};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::CursorIcon;
 
-use crate::deep_link::DeepLink;
+use crate::deep_link::{DeepLink, is_disallowed_char};
 
 pub const MIN_WINDOW_WIDTH: u32 = 390;
 pub const MIN_WINDOW_HEIGHT: u32 = 480;
@@ -121,47 +122,279 @@ pub struct WindowDeepLinkSummary<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeepLinkDispatchDecision {
     SilentDrop(String),
-    ActivateAndToast(String),
     Route(DeepLink),
 }
 
-/// Verifies that `path` exists as a directory, canonicalizes symlinks, and rejects root `/`.
-pub fn resolve_existing_dir(path: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|_| format!("Directory does not exist: {path}"))?;
-    if !meta.is_dir() {
-        return Err(format!("Directory does not exist: {path}"));
-    }
-    let canon =
-        std::fs::canonicalize(path).map_err(|_| format!("Cannot resolve directory: {path}"))?;
-    if canon.parent().is_none() {
-        return Err("Workspace directory cannot be root '/'".to_owned());
-    }
-    canon
-        .into_os_string()
-        .into_string()
-        .map_err(|_| "Workspace path is not valid UTF-8".to_owned())
+/// Toast action identifier used to confirm opening a workspace from an external deep link.
+pub const DEEP_LINK_CONFIRM_ACTION: &str = "deeplink:open";
+
+/// Expiration window in milliseconds for a deep link workspace confirmation toast.
+pub const DEEP_LINK_CONFIRM_TTL_MS: u64 = 15_000;
+
+/// Maximum displayed character count for a sanitized workspace directory name in a toast.
+pub const MAX_DEEP_LINK_LABEL_CHARS: usize = 80;
+
+/// Pending workspace open request awaiting explicit user confirmation via the toast action button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDeepLinkConfirm {
+    pub cwd: String,
+    pub token: String,
+    pub expires_at_ms: u64,
+    pub reapply_after_boot: bool,
 }
 
-/// Validates a raw deep link URL and canonicalizes any target directory path.
+/// Normalizes a workspace path string for comparison by stripping trailing slashes.
+pub fn normalize_workspace_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_path_segment(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| !is_disallowed_char(c))
+        .take(max_chars)
+        .collect()
+}
+
+/// Formats a compact, sanitized directory label for deep link confirmation toasts.
+/// Multi-segment paths keep the top-level and final segments (`/<first>/.../<last>`) so users can
+/// distinguish mount points without echoing 4 KB raw paths, capped at 80 characters.
+pub fn sanitize_deep_link_dir_name(path: &str) -> String {
+    let trimmed = normalize_workspace_path(path);
+    let leading_slash = trimmed.starts_with('/');
+    let segments: Vec<String> = trimmed
+        .split('/')
+        .map(|s| sanitize_path_segment(s, MAX_DEEP_LINK_LABEL_CHARS))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let prefix_slash = if leading_slash { "/" } else { "" };
+    let label = match segments.as_slice() {
+        [] => return "workspace".to_owned(),
+        [only] => {
+            let cap = MAX_DEEP_LINK_LABEL_CHARS.saturating_sub(prefix_slash.len());
+            let tail: String = only.chars().take(cap).collect();
+            format!("{prefix_slash}{tail}")
+        }
+        [first, last] => {
+            let first_cap = 24usize;
+            let first_part: String = first.chars().take(first_cap).collect();
+            let overhead = prefix_slash.len() + first_part.chars().count() + 1;
+            let last_cap = MAX_DEEP_LINK_LABEL_CHARS.saturating_sub(overhead);
+            let last_part: String = last.chars().take(last_cap).collect();
+            format!("{prefix_slash}{first_part}/{last_part}")
+        }
+        [first, .., last] => {
+            let first_cap = 24usize;
+            let first_part: String = first.chars().take(first_cap).collect();
+            let overhead = prefix_slash.len() + first_part.chars().count() + 5;
+            let last_cap = MAX_DEEP_LINK_LABEL_CHARS.saturating_sub(overhead);
+            let last_part: String = last.chars().take(last_cap).collect();
+            format!("{prefix_slash}{first_part}/.../{last_part}")
+        }
+    };
+    if label.is_empty() {
+        "workspace".to_owned()
+    } else {
+        label
+    }
+}
+
+/// Formats the confirmation toast prompt for opening a workspace from an external deep link.
+pub fn format_deep_link_open_prompt(path: &str) -> String {
+    format!("Open workspace \"{}\"?", sanitize_deep_link_dir_name(path))
+}
+
+/// Finds the first unarchived session UID whose workspace matches `path` after trailing-slash
+/// trimming so known-workspace links can route directly without creating a new session.
+pub fn find_known_session_for_workspace<'a>(
+    path: &str,
+    sessions: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+) -> Option<String> {
+    let target = normalize_workspace_path(path);
+    if target.is_empty() {
+        return None;
+    }
+    sessions.into_iter().find_map(|(uid, ws, archived)| {
+        (!archived && !uid.is_empty() && !ws.is_empty() && normalize_workspace_path(ws) == target)
+            .then(|| uid.to_owned())
+    })
+}
+
+/// Returns the target directory path when a deep link requires explicit user confirmation before
+/// creating a session, or `None` when it may route directly.
+pub fn deep_link_requires_open_confirmation(
+    link: &DeepLink,
+    matched_existing_window: bool,
+    known_session_found: bool,
+) -> Option<&str> {
+    match link {
+        DeepLink::OpenWorkspace { path, .. } => {
+            if matched_existing_window || known_session_found {
+                None
+            } else {
+                Some(path.as_str())
+            }
+        }
+        DeepLink::NewSession {
+            path: Some(path), ..
+        } => Some(path.as_str()),
+        DeepLink::NewSession { path: None, .. } => Some("."),
+        DeepLink::Session { .. } | DeepLink::Team { .. } => None,
+    }
+}
+
+/// Clears an expired deep link confirmation pending state and its matching toast without touching
+/// unrelated toasts.
+pub fn expire_deep_link_open_confirm_if_needed(
+    app: &mut VfWebApp,
+    pending: &mut Option<PendingDeepLinkConfirm>,
+    now_ms: u64,
+) -> bool {
+    let is_expired = pending.as_ref().is_some_and(|p| now_ms >= p.expires_at_ms);
+    if !is_expired {
+        return false;
+    }
+    let Some(expired) = pending.take() else {
+        return false;
+    };
+    if app
+        .state
+        .toast_action
+        .as_ref()
+        .is_some_and(|act| act.action == DEEP_LINK_CONFIRM_ACTION && act.payload == expired.token)
+    {
+        app.state.toast = None;
+        app.state.toast_action = None;
+    }
+    true
+}
+
+/// Attaches a confirmation toast with an `Open` action button to `app` without emitting any intent.
+pub fn arm_deep_link_open_confirm(
+    app: &mut VfWebApp,
+    cwd: String,
+    now_ms: u64,
+    token: String,
+    reapply_after_boot: bool,
+) -> PendingDeepLinkConfirm {
+    let expires_at_ms = now_ms.saturating_add(DEEP_LINK_CONFIRM_TTL_MS);
+    app.state.toast = Some(ToastMessage {
+        text: format_deep_link_open_prompt(&cwd),
+        tone: ToastTone::Default,
+    });
+    app.state.toast_action = Some(ToastAction {
+        label: "Open".to_owned(),
+        action: DEEP_LINK_CONFIRM_ACTION.to_owned(),
+        payload: token.clone(),
+        expires_at_ms,
+    });
+    PendingDeepLinkConfirm {
+        cwd,
+        token,
+        expires_at_ms,
+        reapply_after_boot,
+    }
+}
+
+/// Validates a clicked toast action against the pending confirmation state and visible toast text,
+/// returning `ClientIntent::NewSession { cwd }` only when the token, prompt text, and TTL match.
+pub fn confirm_deep_link_open_toast(
+    app: &mut VfWebApp,
+    pending: &mut Option<PendingDeepLinkConfirm>,
+    action: &str,
+    payload: &str,
+    now_ms: u64,
+) -> Option<ClientIntent> {
+    if action != DEEP_LINK_CONFIRM_ACTION {
+        return None;
+    }
+    if expire_deep_link_open_confirm_if_needed(app, pending, now_ms) {
+        return None;
+    }
+    if app.state.toast_action.as_ref().is_some_and(|act| {
+        act.action == DEEP_LINK_CONFIRM_ACTION
+            && act.payload == payload
+            && now_ms >= act.expires_at_ms
+    }) {
+        app.state.toast = None;
+        app.state.toast_action = None;
+        return None;
+    }
+    let matches_toast = app.state.toast_action.as_ref().is_some_and(|act| {
+        act.action == DEEP_LINK_CONFIRM_ACTION
+            && act.payload == payload
+            && now_ms < act.expires_at_ms
+    });
+    let matches_pending = pending.as_ref().is_some_and(|p| p.token == payload);
+    if !matches_toast || !matches_pending {
+        return None;
+    }
+    let matches_text = pending.as_ref().is_some_and(|p| {
+        app.state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text == format_deep_link_open_prompt(&p.cwd))
+    });
+    if !matches_text {
+        *pending = None;
+        app.state.toast_action = None;
+        return None;
+    }
+    let confirmed = pending.take()?;
+    app.state.toast = None;
+    app.state.toast_action = None;
+    Some(ClientIntent::NewSession { cwd: confirmed.cwd })
+}
+
+/// Returns whether routing `link` creates a window, starts a new session, or prompts for workspace
+/// confirmation, consuming the per-batch creation budget of one.
+pub fn deep_link_consumes_batch_budget(link: &DeepLink, matched_existing_window: bool) -> bool {
+    if link.requests_new_window() {
+        return true;
+    }
+    match link {
+        DeepLink::Session { .. } | DeepLink::Team { .. } => false,
+        DeepLink::OpenWorkspace { .. } => !matched_existing_window,
+        DeepLink::NewSession { .. } => true,
+    }
+}
+
+/// Enforces the per-batch cap of at most one window-creating or session-creating deep link.
+#[derive(Clone, Debug, Default)]
+pub struct DeepLinkBatchLimiter {
+    creation_used: bool,
+}
+
+impl DeepLinkBatchLimiter {
+    /// Creates a limiter initialized with whether the cold-start link already spent the budget.
+    pub fn with_creation_used(creation_used: bool) -> Self {
+        Self { creation_used }
+    }
+
+    /// Returns `true` when `link` may execute, or `false` when the batch creation cap is reached.
+    pub fn allow(&mut self, link: &DeepLink, matched_existing_window: bool) -> bool {
+        if !deep_link_consumes_batch_budget(link, matched_existing_window) {
+            return true;
+        }
+        if self.creation_used {
+            return false;
+        }
+        self.creation_used = true;
+        true
+    }
+}
+
+/// Validates a raw deep link URL without performing any filesystem I/O.
 /// Malformed or disallowed URLs return `SilentDrop` so untrusted callers cannot steal focus.
 pub fn classify_raw_deep_link(raw: &str) -> DeepLinkDispatchDecision {
-    let mut link = match crate::deep_link::parse_deep_link(raw) {
-        Ok(link) => link,
-        Err(err) => return DeepLinkDispatchDecision::SilentDrop(err),
-    };
-    match &mut link {
-        DeepLink::OpenWorkspace { path, .. }
-        | DeepLink::NewSession {
-            path: Some(path), ..
-        } => match resolve_existing_dir(path) {
-            Ok(canon) => *path = canon,
-            Err(err) => return DeepLinkDispatchDecision::ActivateAndToast(err),
-        },
-        DeepLink::Session { .. }
-        | DeepLink::Team { .. }
-        | DeepLink::NewSession { path: None, .. } => {}
+    match crate::deep_link::parse_deep_link(raw) {
+        Ok(link) => DeepLinkDispatchDecision::Route(link),
+        Err(err) => DeepLinkDispatchDecision::SilentDrop(err),
     }
-    DeepLinkDispatchDecision::Route(link)
 }
 
 /// Picks the most-recently-used existing window that already shows `link`.
@@ -190,11 +423,15 @@ pub fn match_existing_window_for_deep_link<'a, Id: Copy>(
         DeepLink::OpenWorkspace {
             path,
             new_window: false,
-        } => order_mru.into_iter().find(|&id| {
-            candidates(id).is_some_and(|s| {
-                s.active_team_id.is_none() && s.workspace_root == Some(path.as_str())
+        } => {
+            let target = normalize_workspace_path(path);
+            order_mru.into_iter().find(|&id| {
+                candidates(id).is_some_and(|s| {
+                    s.active_team_id.is_none()
+                        && s.workspace_root.map(normalize_workspace_path) == Some(target)
+                })
             })
-        }),
+        }
         DeepLink::Session {
             new_window: true, ..
         }
