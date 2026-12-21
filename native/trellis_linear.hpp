@@ -2176,15 +2176,21 @@ inline void trellis_prefill_load_b_tile(const device uint* w, int col, int k, in
     }
 }
 
-template <int PAD_K>
-inline void trellis_prefill_load_b_unpacked(const device uint4* src, int tid, threadgroup uchar* b) {
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx = i * 128 + tid;
-        const int nr = idx >> 2;
-        const int kv = idx & 3;
-        *(threadgroup uint4*)(b + nr * PAD_K + kv * 16) = src[idx];
-    }
+// SWIZZLE 0 walks N tiles along x, 1 walks M tiles along x, and G > 1 visits G N tiles per M tile.
+template <int SWIZZLE, int BM, int BN, int N>
+inline int2 trellis_prefill_tile(uint3 tg, int rows) {
+    if constexpr (SWIZZLE == 0) return int2(int(tg.x), int(tg.y));
+    if constexpr (SWIZZLE == 1) return int2(int(tg.y), int(tg.x));
+    const int n_tiles_total = N / BN;
+    const int m_tiles_total = (rows + BM - 1) / BM;
+    const int linear = int(tg.y) * n_tiles_total + int(tg.x);
+    const int group_size = SWIZZLE * m_tiles_total;
+    const int g_id = linear / group_size;
+    const int rem = linear - g_id * group_size;
+    const int n_start = g_id * SWIZZLE;
+    const int gn_eff = min(SWIZZLE, n_tiles_total - n_start);
+    const int m_tile = rem / gn_eff;
+    return int2(n_start + (rem - m_tile * gn_eff), m_tile);
 }
 
 inline void trellis_store_bf16_quad(device bfloat* dst, const thread float* zz) {
@@ -2234,28 +2240,9 @@ inline constexpr auto nax_prefill_source = R"metal(
     const int sg = int(simdgroup_index_in_threadgroup);
     const int sg_m = sg >> 2;
     const int sg_n = sg & 3;
-    int n_tile, m_tile;
-    if constexpr (SWIZZLE == 0) {
-        n_tile = int(threadgroup_position_in_grid.x);
-        m_tile = int(threadgroup_position_in_grid.y);
-    } else if constexpr (SWIZZLE == 1) {
-        m_tile = int(threadgroup_position_in_grid.x);
-        n_tile = int(threadgroup_position_in_grid.y);
-    } else {
-        constexpr int GN = SWIZZLE;
-        const int n_tiles_total = N / BN;
-        const int m_tiles_total = (rows + BM - 1) / BM;
-        const int linear = int(threadgroup_position_in_grid.y) * n_tiles_total + int(threadgroup_position_in_grid.x);
-        const int group_size = GN * m_tiles_total;
-        const int g_id = linear / group_size;
-        const int rem = linear - g_id * group_size;
-        const int n_start = g_id * GN;
-        const int gn_eff = min(GN, n_tiles_total - n_start);
-        m_tile = rem / gn_eff;
-        n_tile = n_start + (rem - m_tile * gn_eff);
-    }
-    const int col = n_tile * BN;
-    const int row = m_tile * BM;
+    const int2 tile = trellis_prefill_tile<SWIZZLE, BM, BN, N>(threadgroup_position_in_grid, rows);
+    const int col = tile.x * BN;
+    const int row = tile.y * BM;
 
     union alignas(16) PrefillSmem {
         struct {
@@ -2297,14 +2284,8 @@ inline constexpr auto nax_prefill_source = R"metal(
         const int first = split * XG;
         for (int k = first; k < first + XG; k += BK) {
             if (tid < 128) {
-                if constexpr (PREUNPACK != 0) {
-                    const device uint4* u_tile = (const device uint4*)w +
-                        (size_t(n_tile) * size_t(K / 64) + size_t(k >> 6)) * 512u;
-                    trellis_prefill_load_b_unpacked<PAD_K_B>(u_tile, tid, smem.ab.b);
-                } else {
-                    trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B>(
-                        (const device uint*)w, col, k, tid, smem.ab.b);
-                }
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B>(
+                    (const device uint*)w, col, k, tid, smem.ab.b);
             } else {
                 #pragma unroll
                 for (int mr = m_base; mr < BM; mr += 16) {
@@ -2374,10 +2355,86 @@ inline constexpr auto nax_prefill_source = R"metal(
     }
 )metal";
 
+// Each simdgroup owns 32 output columns of a 32 x 128 tile. A comes straight from the
+// rotated activation and B from the pre-unpacked tiles, so the K loop has no threadgroup
+// staging and no barrier. The last tile moves back to end at the last row, recomputes the
+// rows of the tile before it and stores only its own rows. It needs at least 32 rows.
+inline constexpr auto nax_prefill_preunpacked_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int BM = 32;
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int SN = 32;
+    constexpr int S = K / XG;
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
+
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int2 tile = trellis_prefill_tile<SWIZZLE, BM, BN, N>(threadgroup_position_in_grid, rows);
+    const int col = tile.x * BN;
+    const int row = min(tile.y * BM, rows - BM);
+    const int own = tile.y * BM - row;
+
+    threadgroup float c[BM * BN];
+
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputA = metal::tensor<device half, Extents, metal::tensor_inline>;
+    using InputB = metal::tensor<device uchar, Extents, metal::tensor_inline>;
+    using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+    InputA ta((device half*)xh + size_t(row) * K, Extents(K, BM), Strides{1, K});
+    InputB tb((device uchar*)w + size_t(tile.x) * size_t(K / BK) * size_t(BN * BK),
+              Extents(BK, (K / BK) * BN), Strides{1, BK});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, SN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    using SliceA = decltype(ta.template slice<32, BM>(0, 0));
+    using SliceB = decltype(tb.template slice<32, SN>(0, 0));
+    auto total = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    auto acc = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
+
+    for (int split = 0; split < S; ++split) {
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+        const int first = split * XG;
+        for (int k = first; k < first + XG; k += BK) {
+            const int b_row = (k / BK) * BN + sg * SN;
+            auto a0 = ta.template slice<32, BM>(k, 0);
+            auto b0 = tb.template slice<32, SN>(0, b_row);
+            op.run(a0, b0, acc);
+            auto a1 = ta.template slice<32, BM>(k + 32, 0);
+            auto b1 = tb.template slice<32, SN>(32, b_row);
+            op.run(a1, b1, acc);
+        }
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            const int m_loc = int(acc.get_multidimensional_index(i)[1]);
+            const float partial_s = (acc[i] * 64.0f) - (centre * xsum[size_t(row + m_loc) * S + split]);
+            total[i] = total[i] + partial_s;
+        }
+    }
+
+    Output out(c, Extents(BN, BM), Strides{1, BN});
+    total.store(out.template slice<SN, BM>(sg * SN, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const auto osign = signs + K / 32;
+    const int rb = 4 * int(lane);
+    #pragma unroll
+    for (int r = 0; r < BM / 4; ++r) {
+        const int mr = sg + 4 * r;
+        if (mr >= own) {
+            float zz[4];
+            trellis_exact_fwht128_row(c + mr * BN, rs, rs_scale, osign, col, lane, zz);
+            trellis_store_bf16_quad(y + size_t(row + mr) * N + col + rb, zz);
+        }
+    }
+)metal";
+
 inline bool dense_prefill_uses_preunpack(const TrellisLinearEntry& tr, int rows) {
     if (rows < nax_prefill_preunpack_min_rows || tr.n <= 0 || tr.k <= 0) return false;
-    const auto spec = parameters(tr.code);
-    return spec.fine > 0 && size_t(tr.n) <= nax_prefill_preunpack_max_bytes / size_t(tr.k);
+    return size_t(tr.n) <= nax_prefill_preunpack_max_bytes / size_t(tr.k);
 }
 
 inline array preunpack_b_tiles(const TrellisLinearEntry& tr) {
@@ -2395,39 +2452,63 @@ inline array preunpack_b_tiles(const TrellisLinearEntry& tr) {
         std::nullopt, false, mx::Device::gpu)[0];
 }
 
-inline array dense_prefill_nax(const TrellisLinearEntry& tr, const std::vector<array>& rotated,
-                               int rows, bool force_long) {
+inline const std::string& nax_prefill_kernel_header() {
     static const std::string header = std::string(
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
         signs_header + codes_header + nax_rows_header + exact_prefill_header + nax_prefill_header;
+    return header;
+}
+
+inline array dense_prefill_preunpacked(const TrellisLinearEntry& tr, const std::vector<array>& rotated,
+                                       int rows) {
+    static const auto kernel = vf::metal_kernel(
+        "trellis_dense_prefill_preunpacked", {"w", "xh", "xsum", "rs", "signs", "rows"}, {"y"},
+        nax_prefill_preunpacked_source, nax_prefill_kernel_header());
+    constexpr int bm = 32;
+    constexpr int bn = 128;
+    constexpr int threads = 128;
+    const int m_tiles = (rows + bm - 1) / bm;
+    const int n_tiles = tr.n / bn;
+    const auto spec = parameters(tr.code);
+    const float rs_scale = rscale_normalizer(tr.rot_in);
+    const int swizzle = tr.k <= 2048 && n_tiles >= 16 ? 16 : 1;
+    const int gx = swizzle == 1 ? threads * m_tiles : threads * n_tiles;
+    const int gy = swizzle == 1 ? n_tiles : m_tiles;
+    ++nax_prefill_preunpack_calls;
+    return kernel(
+        {preunpack_b_tiles(tr), rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
+        {{rows, tr.n}}, {mx::bfloat16}, {gx, gy, 1}, {threads, 1, 1},
+        {{"N", tr.n}, {"K", tr.k}, {"XG", rotation_group(tr.rot_in)},
+         {"SWIZZLE", swizzle},
+         {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
+inline array dense_prefill_nax(const TrellisLinearEntry& tr, const std::vector<array>& rotated,
+                               int rows, bool force_long) {
     static const auto kernel = vf::metal_kernel(
         "trellis_dense_prefill_nax", {"w", "xh", "xsum", "rs", "signs", "rows"}, {"y"},
-        nax_prefill_source, header);
+        nax_prefill_source, nax_prefill_kernel_header());
+    const bool long_route = force_long || rows >= nax_prefill_preunpack_min_rows;
+    ++nax_prefill_calls;
+    if (long_route && rows >= 32 && dense_prefill_uses_preunpack(tr, nax_prefill_preunpack_min_rows)) {
+        return dense_prefill_preunpacked(tr, rotated, rows);
+    }
     const int bm = rows <= 32 ? 32 : 64;
     constexpr int bn = 128;
     const int m_tiles = (rows + bm - 1) / bm;
     const int n_tiles = tr.n / bn;
-    const int xg = rotation_group(tr.rot_in);
     const auto spec = parameters(tr.code);
     const float rs_scale = rscale_normalizer(tr.rot_in);
-    const bool long_route = force_long || rows >= nax_prefill_preunpack_min_rows;
-    const bool preunpack = long_route && dense_prefill_uses_preunpack(tr, nax_prefill_preunpack_min_rows);
-    const int swizzle = long_route
-        ? (preunpack && tr.k <= 2048 && n_tiles >= 8 ? 8 : 1)
-        : 0;
-    const array weight = preunpack ? preunpack_b_tiles(tr) : tr.words;
+    const int swizzle = long_route ? 1 : 0;
     const int gx = swizzle == 1 ? nax_threads * m_tiles : nax_threads * n_tiles;
     const int gy = swizzle == 1 ? n_tiles : m_tiles;
-    ++nax_prefill_calls;
-    if (preunpack) ++nax_prefill_preunpack_calls;
     return kernel(
-        {weight, rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
+        {tr.words, rotated[0], rotated[1], tr.rscale, tr.signs_concat, array(rows)},
         {{rows, tr.n}}, {mx::bfloat16}, {gx, gy, 1}, {nax_threads, 1, 1},
-        {{"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", xg},
-         {"W", preunpack ? 16 : static_cast<int>(tr.code)},
-         {"STEP", preunpack ? 8 : spec.step},
-         {"FINE", preunpack ? 0 : spec.fine},
-         {"PREUNPACK", preunpack ? 1 : 0},
+        {{"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", rotation_group(tr.rot_in)},
+         {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
          {"SWIZZLE", swizzle},
          {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
          {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},

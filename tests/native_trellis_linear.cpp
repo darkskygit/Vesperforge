@@ -503,9 +503,7 @@ void test_nax_prefill_poisoned_pool() {
         std::cout << "NaN-poisoned NAX prefill pool N=" << n << " K=" << k
                   << " M={17,31,33,63,65,99} 0-ULP passed\n";
     }
-    for (const Shape shape : {Shape{1024, 1280, 256}, Shape{512, 2304, 256}}) {
-        const auto [n, k, rot] = shape;
-        constexpr int rows = 1025;
+    for (const auto [n, k, rot, rows] : {std::array{1024, 1280, 256, 1025}, std::array{512, 2304, 256, 1533}}) {
         std::mt19937 rng(1937u + uint32_t(n));
         auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
         const auto& tr = *weights.trellis_linear("proj");
@@ -555,7 +553,7 @@ void test_nax_prefill_poisoned_pool() {
         for (const auto value : got) require(std::isfinite(float(value)), label + " finite output");
         equal_bits(got, {clean.data<Bf>(), clean.size()}, label);
         std::cout << "NaN-poisoned NAX prefill preunpack pool N=" << n << " K=" << k
-                  << " M=1025 0-ULP passed\n";
+                  << " M=" << rows << " 0-ULP passed\n";
     }
 }
 
@@ -842,17 +840,26 @@ void test_nax_prefill(std::span<const TrellisCode> codes) {
         run_shape(TrellisCode::T2p5, shape, wide_widths);
     }
     // Verify M>=1024 pre-unpack and swizzled grid 0-ULP parity across all 7 codes and tail rows,
-    // including a non-multiple-of-8 N-tile count (n_tiles=11) to exercise SWIZZLE=8 tail groups.
+    // including a non-multiple-of-16 N-tile count (n_tiles=17) to exercise SWIZZLE=16 tail groups.
     {
         constexpr int long_widths[] = {1024, 1025, 2048, 4095, 4096};
-        for (const Shape shape : {Shape{1024, 1280, 256}, Shape{1408, 1280, 256}, Shape{512, 2304, 256}}) {
+        for (const Shape shape : {Shape{1024, 1280, 256}, Shape{2176, 1280, 256}, Shape{512, 2304, 256}}) {
             for (const auto code : codes) {
                 const uint64_t before = gpu::nax_prefill_preunpack_calls;
                 run_shape(code, shape, long_widths);
-                const bool expect_preunpack = gpu::parameters(code).fine > 0;
-                const uint64_t expected_delta = expect_preunpack ? std::size(long_widths) : 0u;
-                require(gpu::nax_prefill_preunpack_calls - before == expected_delta,
+                require(gpu::nax_prefill_preunpack_calls - before == std::size(long_widths),
                         "NAX prefill preunpack dispatch count mismatch");
+            }
+        }
+        // The dense projection geometries of the DeepSeek-V4.1 attention and shared expert.
+        constexpr int tail_widths[] = {1027, 1533};
+        for (const Shape shape : {Shape{1280, 5120, 1024}, Shape{512, 5120, 1024}, Shape{32768, 1280, 256},
+                                  Shape{5120, 8192, 4096}, Shape{2304, 5120, 1024}, Shape{5120, 2304, 256}}) {
+            for (const auto code : {TrellisCode::T3, TrellisCode::T4, TrellisCode::T6}) {
+                const uint64_t before = gpu::nax_prefill_preunpack_calls;
+                run_shape(code, shape, tail_widths);
+                require(gpu::nax_prefill_preunpack_calls - before == std::size(tail_widths),
+                        "dense projection tail rows must hit the preunpack path");
             }
         }
         constexpr int m2048_widths[] = {2048};
@@ -866,7 +873,7 @@ void test_nax_prefill(std::span<const TrellisCode> codes) {
                 "oversized >84 MiB matrix must skip preunpack");
     }
     test_nax_prefill_poisoned_pool();
-    std::cout << "NAX prefill 100.0% 0-ULP passed (7 codes x 6 shapes M=1..256, 7 codes M=1024..4096 tail rows, 5 wide shapes T2p5, M=2048 T2p5 on 512x512 & 5120x5120, NaN pool)\n";
+    std::cout << "NAX prefill 100.0% 0-ULP passed (7 codes x 6 shapes M=1..256, 7 codes M=1024..4096 tail rows, 6 dense projections T3/T4/T6 M=1027,1533, 5 wide shapes T2p5, M=2048 T2p5 on 512x512 & 5120x5120, NaN pool)\n";
 }
 
 void test_nax_signed_zero_bits() {
