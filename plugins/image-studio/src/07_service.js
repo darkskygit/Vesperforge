@@ -505,7 +505,7 @@ function runNext() {
   drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
-    if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && (task.args?.from_workbench || task.args?.base === "workbench"))) && !result.is_error &&
+    if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
       !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })

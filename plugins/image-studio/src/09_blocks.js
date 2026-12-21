@@ -311,7 +311,7 @@ function samplingProjection(resolved, controls, draft, effective) {
     seedPart,
     `${imgCount} ${imgCount === 1 ? "image" : "images"}`,
     steps != null ? `${steps} steps` : null,
-    cfg != null ? `CFG ${cfgText(cfg)}` : null,
+    cfg != null && cfg !== caps.cfg?.default ? `CFG ${cfgText(cfg)}` : null,
   ].filter(Boolean)
   const overrides = draft.param_overrides ?? {}
   const samplingModified = ["steps", "cfg", "sampler", "seed", "seed_policy", "count", "upscale"]
@@ -342,15 +342,16 @@ function pickersProjection(data, catalog) {
     if (badge) entry.badge = badge
     return entry
   }
-  return {
+  return capLists({
     recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => {
       const entry = { value: row.id, label: row.label }
       const badge = recipeSubjectBadge(data, row.doc.value)
       if (badge) entry.badge = badge
       return entry
     })],
+    // Parts shown in Create, then the rest. Together they are every part.
     parts: blockDocs.filter(row => row.doc.value.overlayable === true).map(partEntry),
-    all_parts: blockDocs.map(partEntry),
+    hidden_parts: blockDocs.filter(row => row.doc.value.overlayable !== true).map(partEntry),
     shared_slots: sharedSlotDocs.map(row => {
       const entry = { value: row.id, label: row.label }
       if (row.doc.value.auto_attach) entry.badge = "every recipe"
@@ -360,16 +361,44 @@ function pickersProjection(data, catalog) {
       value: row.id, label: row.path, badge: (row.doc.value.aliases ?? []).slice(0, 2).join(", "),
     })),
     models: models(catalog).map(model => ({ value: model.id, label: modelLabel(model) })),
-    gallery_recipes: [{ value: "", label: "All recipes" }, ...recipeDocs.map(row => ({ value: row.id, label: row.label }))],
-    gallery_models: [{ value: "", label: "All models" }, ...models(catalog).map(model => ({ value: model.id, label: modelLabel(model) }))],
     gallery_adapters: [{ value: "", label: "All adapters" }, ...galleryAdapters.values()],
+  }, [["subjects", "shared_slots", "hidden_parts"], ["parts", "recipes"]],
+  (key, row) => key === "recipes" && (row.value === "-untitled" || row.value === (activeRecipe(data).id ?? "-untitled")))
+}
+
+const PUBLISH_LIMIT = 60000
+// Trim lists, one group at a time and evenly within a group, until the published state fits the host limit.
+// `keep` names rows that stay in any case. `capped` maps each trimmed list to its full length.
+function capLists(state, groups, keep = () => false, limit = PUBLISH_LIMIT) {
+  if (utf8Size(JSON.stringify(state)) <= limit) return state
+  const full = Object.fromEntries(groups.flat().map(key => [key, state[key]]))
+  const capped = {}
+  for (const group of groups) {
+    const fits = ratio => {
+      for (const key of group) {
+        const count = Math.floor(full[key].length * ratio)
+        state[key] = full[key].filter((row, index) => index < count || keep(key, row))
+      }
+      return utf8Size(JSON.stringify({ ...state, capped: { ...capped, ...Object.fromEntries(group.map(key => [key, full[key].length])) } })) <= limit
+    }
+    let [low, high] = [0, 1]
+    for (let step = 0; step < 12; step++) {
+      const mid = (low + high) / 2
+      if (fits(mid)) low = mid
+      else high = mid
+    }
+    fits(low)
+    for (const key of group) if (state[key].length < full[key].length) capped[key] = full[key].length
+    state.capped = capped
+    if (utf8Size(JSON.stringify(state)) <= limit) return state
   }
+  fail("State is too large to display")
 }
 
 function libraryProjection(data, catalog) {
   const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
   const files = adapterFiles(data, catalog)
-  return {
+  return capLists({
     recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
       key: id, label, route: `recipe:${id}`,
       count: countLabel(Array.isArray(value.sequence) ? value.sequence.filter(n => n.kind === "slot").length : (value.slots ?? []).length, "slot"),
@@ -390,7 +419,7 @@ function libraryProjection(data, catalog) {
     })),
     adapter_total: files.length,
     catalog_incomplete: catalog.loras_complete === false,
-  }
+  }, [["recipes", "subjects", "parts", "slots", "adapters"]])
 }
 
 function diffLines(mutation, change) {

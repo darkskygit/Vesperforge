@@ -844,11 +844,11 @@ fn assert_reference_bindings(
 
 fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &str, cache: &mut ExprParseCache) {
     let views = views.as_array().unwrap();
-    assert_eq!(views.len(), 9);
+    assert_eq!(views.len(), 10);
     for view in views {
         let param = match view["id"].as_str().unwrap() {
             "issues" => Some("footer"),
-            "save-recipe" => Some("create"),
+            "save-recipe" | "new-part" => Some("create"),
             "library-asset" => {
                 for asset in ["recipe:portraits", "slot:style", "adapter:fixture.safetensors", "all-adapters"] {
                     assert_reference_bindings(view, state, Some(asset), local, Some(false), cache);
@@ -1026,7 +1026,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
             json!({"stage":"upscaling"}),
         ]);
     }
-    kernel.dispatch(run("studio-generate", "generate", json!({"from_workbench":true}))).await.unwrap();
+    kernel.dispatch(run("studio-generate", "generate", json!({"base":"workbench"}))).await.unwrap();
     let mut progress = Vec::new();
     for (expected, copy) in [("loading_weights", "Loading weights"), ("denoising", "Step 4/8"), ("upscaling", "Upscaling")] {
         loop {
@@ -1109,7 +1109,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["length"] == 2 && state["live_state"]["workbench"]["ready"] == true
     ).await;
-    kernel.dispatch(run("studio-compare", "generate", json!({"from_workbench":true}))).await.unwrap();
+    kernel.dispatch(run("studio-compare", "generate", json!({"base":"workbench"}))).await.unwrap();
     next_done(&mut events).await;
     let compare = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     let group = compare["recent_media_receipts"][0]["attachments"].as_array().unwrap();
@@ -1353,7 +1353,7 @@ async fn start_studio(kernel: &SessionKernel, addr: &SessionAddr, serial: &mut u
     studio_call(kernel, serial, "workbench", json!({"op":"set_param","field":"count","value":count})).await;
     kernel.dispatch(KernelCommand::RunPluginTool {
         addr: addr.clone(), op: OpId(op.into()), plugin: STUDIO.into(), tool: "studio.generate".into(),
-        summary: "Generate a studio image".into(), args: json!({"from_workbench":true}),
+        summary: "Generate a studio image".into(), args: json!({"base":"workbench"}),
     }).await.unwrap();
 }
 
@@ -1443,7 +1443,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     assert_eq!(live["workbench"]["controls"]["size_choice"], "1:1");
     assert_eq!(live["workbench"]["controls"]["single_model"], REAL_SCALE_MODEL);
     assert_eq!(live["adapter_search"]["create"]["total"], 257);
-    assert_eq!(live["adapter_search"]["create"]["items"].as_array().unwrap().len(), 50);
+    assert_eq!(live["adapter_search"]["create"]["results"].as_array().unwrap().len(), 50);
     assert_eq!(live["library"]["adapters"].as_array().unwrap().len(), 1);
     assert_eq!(live["library"]["adapters"][0]["uses"], "1 use");
     assert_eq!(live["library"]["adapter_total"], 257);
@@ -1488,7 +1488,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     }).await;
     assert_eq!(models["recent_media_receipts"][0]["attachments"][0]["meta"]["result"]["effective"]["model"],
         REAL_SCALE_SECOND_MODEL);
-    assert_eq!(models["live_state"]["pickers"]["gallery_models"].as_array().unwrap().len(), 3);
+    assert_eq!(models["live_state"]["pickers"]["models"].as_array().unwrap().len(), 2);
     kernel.shutdown().await;
 
     let overlay = |state: Value, sources: &[&str], media: bool| {
@@ -2446,7 +2446,7 @@ fn studio_gallery_failure_expressions_match_contract() {
     let workbench_fail = json!({
         "call_node_id": 12,
         "tool_name": "studio.generate",
-        "summary": { "args": { "from_workbench": true }, "task": { "total": 1, "done": 0, "cancelled": false, "error": "OOM" } }
+        "summary": { "args": { "base": "workbench" }, "task": { "total": 1, "done": 0, "cancelled": false, "error": "OOM" } }
     });
     let partial_fail = json!({
         "call_node_id": 14,

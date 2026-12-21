@@ -178,7 +178,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const legacyNote = [switchNote?.text, changedNote, orphan && `${orphan.note}: ${orphan.label}`].filter(Boolean).join(" · ") || null
     const structuredNote = switchNote
       ?? (changedNote ? { tone: "warning", text: changedNote, action: { op: "use_old_words", path, label: "Use old words" } }
-        : orphan ? { tone: "warning", text: `${orphan.note}: ${orphan.label}`, action: null } : null)
+        : orphan ? orphanNote(`${orphan.note}: ${orphan.label}`, orphan) : null)
     const row = {
       key: path, row_kind: mode, depth: indent, label, slot_id: slot.id, options, modified, allow_none: allowNone,
       varies: varied, value: mode === "multi" ? selectedIds : selectedIds[0] ?? NONE,
@@ -194,13 +194,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       })
     }
     slotRows.push(...removed)
-    for (const orph of removed) {
-      rows.push({
-        key: orph.key, section, owner_key: ownerKey, row_kind: "orphan_field", label: orph.label,
-        slot_id: slot.id, value: orph.detail ?? "", options: [], depth: orph.depth, modified: true,
-        note: { tone: "warning", text: orph.note, action: null }, edit: null,
-      })
-    }
+    rows.push(...removed.map(orph => orphanRow(orph, section, ownerKey, slot.id)))
     if ((pinned || varied) && changedNote) {
       slotRows.push({ ...row, key: `history:${path}`, path, row_kind: "history_field", note: changedNote })
     }
@@ -271,7 +265,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       negative: node.neg_join_before !== undefined ? node.neg_join_before : ctx.pendingJoin?.negative,
     }
     const allowRepeat = Boolean(node.allow_repeat || ctx.allowRepeat)
-    const bodySource = { path: `block:${block.id}`, depth: ctx.baseIndent ?? 0, label: `Part · ${block.name}`, route: `block:${block.id}`, scope: ctx.section ?? "recipe" }
+    const bodySource = { path: `block:${block.id}`, depth: Math.max(0, (ctx.baseIndent ?? 0) - 1), label: `Part · ${block.name}`, route: `block:${block.id}`, scope: ctx.section ?? "recipe" }
     const blockDefaultsHost = { defaults: block.defaults ?? {} }
     for (const inner of blockSequence(block)) {
       if (inner.kind === "block_body") {
@@ -332,30 +326,23 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       for (const [idx, blockId] of overlays.entries()) {
         const partKey = `part:${idx}`
         const block = data.blocks?.[blockId]?.value
+        const label = block?.name ?? draft.part_names?.[blockId] ?? blockId
+        // The part menu lists only parts shown in Create, so a row keeps its own value as an option.
+        const partRow = (tone, text) => partRows.push({
+          key: partKey, value: blockId, label, depth: 0, can_remove: true, can_edit: Boolean(block),
+          current_option: block?.overlayable === true ? [] : [{ value: blockId, label }],
+          note: tone ? { tone, text, action: { op: "remove_part", path: partKey, label: "Remove" } } : null,
+        })
         if (!block) {
-          partRows.push({
-            key: partKey, value: blockId, label: blockId, depth: 0, can_remove: true,
-            note: { tone: "warning", text: `Part '${blockId}' is missing.`, action: { op: "remove_part", path: partKey, label: "Remove" } },
-          })
-          continue
+          partRow("warning", draft.locked_from_image ? `Deleted since ${draft.locked_from_image}: ${label}` : `Part '${blockId}' is missing.`)
+        } else if (embeddedBlocks.has(block.id)) {
+          partRow("info", `${block.name} is already in ${recipe.name}.`)
+        } else if (!blockMatchesModel(block, activeModel)) {
+          partRow("warning", `${block.name} does not work with ${modelLabel(model) ?? modelId}.`)
+        } else {
+          partRow(null, null)
+          visitBlock(block.id, {}, { section: "part", ownerKey: partKey, baseIndent: 1, pendingJoin: overlaysPending })
         }
-        if (embeddedBlocks.has(block.id)) {
-          partRows.push({
-            key: partKey, value: block.id, label: block.name, depth: 0, can_remove: true,
-            note: { tone: "info", text: `${block.name} is already in ${recipe.name}.`, action: { op: "remove_part", path: partKey, label: "Remove" } },
-          })
-          continue
-        }
-        if (!blockMatchesModel(block, activeModel)) {
-          const textMsg = `${block.name} does not work with ${modelLabel(model) ?? modelId}.`
-          partRows.push({
-            key: partKey, value: block.id, label: block.name, depth: 0, can_remove: true,
-            note: { tone: "warning", text: textMsg, action: { op: "remove_part", path: partKey, label: "Remove" } },
-          })
-          continue
-        }
-        partRows.push({ key: partKey, value: block.id, label: block.name, depth: 0, can_remove: true, note: null })
-        visitBlock(block.id, {}, { section: "part", ownerKey: partKey, baseIndent: 1, pendingJoin: overlaysPending })
       }
       partRows.push({ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false })
     } else if (node.kind === "run_prompt") {
@@ -363,13 +350,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         if (orphan.path.includes("/") || explicitMountIds.has(orphan.path)) continue
         const topOrphans = takeOrphanRows(orphan.path, orphan.depth)
         slotRows.push(...topOrphans)
-        for (const orph of topOrphans) {
-          rows.push({
-            key: orph.key, section: "recipe", owner_key: recipe.id ?? "-untitled", row_kind: "orphan_field",
-            label: orph.label, slot_id: orphan.slot_id, value: orph.detail ?? "", options: [], depth: orph.depth,
-            modified: true, note: { tone: "warning", text: orph.note, action: null }, edit: null,
-          })
-        }
+        rows.push(...topOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", orphan.slot_id)))
       }
       promptEmitted = true
       slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
@@ -386,13 +367,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   }
   const tailOrphans = takeOrphanRows(null, 0)
   slotRows.push(...tailOrphans)
-  for (const orph of tailOrphans) {
-    rows.push({
-      key: orph.key, section: "recipe", owner_key: recipe.id ?? "-untitled", row_kind: "orphan_field",
-      label: orph.label, slot_id: null, value: orph.detail ?? "", options: [], depth: orph.depth,
-      modified: true, note: { tone: "warning", text: orph.note, action: null }, edit: null,
-    })
-  }
+  rows.push(...tailOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", null)))
   const layoutRes = finalizeLayout(data, { layoutBlocks, build, rows, partRows, active, overrides, model, modelId, params, issues, addSegment, binding })
   for (const [file, override] of Object.entries(adapterOverrides)) {
     const source = { path: `adapter:${file}`, depth: 0, label: "This run", route: `adapter:${file}` }
@@ -590,4 +565,13 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
     })
   }
   return { resolved, cells, summary, issues }
+}
+function orphanNote(text, orph) {
+  return { tone: "warning", text, action: { op: "dismiss_orphan", path: orph.key, label: "Dismiss" }, recreate: orph.can_recreate ? orph.key : null }
+}
+function orphanRow(orph, section, ownerKey, slotId) {
+  return {
+    key: orph.key, section, owner_key: ownerKey, row_kind: "orphan_field", label: orph.label, slot_id: slotId,
+    value: orph.detail ?? "", options: [], depth: orph.depth, modified: true, note: orphanNote(orph.note, orph), edit: null,
+  }
 }

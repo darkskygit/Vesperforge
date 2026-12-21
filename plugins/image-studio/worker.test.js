@@ -687,6 +687,8 @@ test("Use settings preserves changed and orphaned choices and only recreates one
   eq(removed.label, "Outfit")
   eq(removed.depth, 1)
   assert(removed.orphan.detail.includes("Wool coat"))
+  const orphanNote = fixture.state.workbench.rows.find(row => row.note?.action?.op === "dismiss_orphan").note
+  eq([orphanNote.action.path, orphanNote.recreate], [draft.orphaned_picks[0].key, draft.orphaned_picks[0].key])
   assert(fixture.state.workbench.positive.includes("Wool coat"))
   assert(fixture.state.workbench.slot_rows.some(row => row.note === "Changed since #1284"))
   wb("use_old_words",{path:"character"})
@@ -770,14 +772,14 @@ test("Create projects distinct footer details and restores fixed seed and custom
   wb("set_seed_mode", { value: "fixed" })
   wb("set_param", { field: "seed", value: 8208 })
   eq(fixture.state.workbench.controls.seed_mode, "fixed")
-  eq(ok("generate", { from_workbench: true }).backend_task.items[0].request.seed, 8208)
+  eq(ok("generate", { base: "workbench" }).backend_task.items[0].request.seed, 8208)
   wb("set_seed_mode", { value: "random" })
   eq(fixture.state.workbench.controls.seed_mode, "random")
-  assert(ok("generate", { from_workbench: true }).backend_task.items[0].request.seed !== 8208)
+  assert(ok("generate", { base: "workbench" }).backend_task.items[0].request.seed !== 8208)
   wb("mode", { value: "compare" })
   wb("vary_target", { value: "steps" })
   wb("vary_values", { value: [10, 20] })
-  const compared = ok("generate", { from_workbench: true }).backend_task.items
+  const compared = ok("generate", { base: "workbench" }).backend_task.items
   assert(Number.isSafeInteger(compared[0].request.seed))
   eq(compared[1].request.seed, compared[0].request.seed)
 })
@@ -870,15 +872,16 @@ test("257 adapter files search top 50 on backend without bloating workbench or d
   eq(fixture.state.detail.adapter_options, undefined)
   const search = fixture.state.adapter_search.create
   eq(search.total, 257)
-  eq(search.items.length, 50)
-  eq(search.items[0].file, "r12-style.safetensors")
-  eq(search.items[0].uses, "1 use")
+  eq(search.results.length, 50)
+  eq(search.items, undefined)
+  eq(search.results[0].file, "r12-style.safetensors")
+  eq(search.results[0].uses, "1 use")
   wb("search_adapters", { target: "create", value: "catalog-255" })
   eq(fixture.state.adapter_search.create.total, 1)
-  eq(fixture.state.adapter_search.create.items[0].file, "catalog-255.safetensors")
+  eq(fixture.state.adapter_search.create.results[0].file, "catalog-255.safetensors")
   wb("set_param", { field: "model", value: "image-b" })
   wb("search_adapters", { target: "create", value: "" })
-  eq(fixture.state.adapter_search.create.items.length, 0)
+  eq(fixture.state.adapter_search.create.results.length, 0)
   for (const entity of ["workbench", "library", "pickers", "detail", "adapter_search"]) {
     assert(utf8Size(JSON.stringify(fixture.state[entity])) <= 60_000, `${entity} exceeds 60 KB`)
   }
@@ -958,7 +961,7 @@ test("Size names the preset that matches stored pixels and keeps Custom for othe
   eq([controls().params.width, controls().params.height], [768, 1024])
   wb("set_param", { field: "width", value: 1024 })
   eq(controls().size_choice, "Custom")
-  eq(ok("generate", { from_workbench: true, prompt: "Pier" }).backend_task.items[0].request.size, { mode: "exact", width: 1024, height: 1024 })
+  eq(ok("generate", { base: "workbench", prompt: "Pier" }).backend_task.items[0].request.size, { mode: "exact", width: 1024, height: 1024 })
   wb("save")
   eq(fixture.collections.recipes.portraits.value.params.size_mode, "pixels")
   eq(controls().size_choice, "1:1")
@@ -968,7 +971,7 @@ test("Size names the preset that matches stored pixels and keeps Custom for othe
   eq(controls().size_choice, "3:4")
   wb("set_size", { value: "1:1" })
   eq(controls().size_choice, "1:1")
-  eq(ok("generate", { from_workbench: true, prompt: "Pier" }).backend_task.items[0].request.size.mode, "aspect_preset")
+  eq(ok("generate", { base: "workbench", prompt: "Pier" }).backend_task.items[0].request.size.mode, "aspect_preset")
   fixture.catalog.models[0].image_capabilities.size_multiple = 64
   wb("refresh")
   eq(controls().aspect_options[3].label, "16:9 · 1024 × 576")
@@ -980,7 +983,7 @@ test("Size resets in one step and planned pixels reach each item's provenance", 
   const overrides = () => fixture.state.workbench.draft.param_overrides
   wb("set_size", { value: "Custom" })
   wb("set_param", { field: "width", value: 896 })
-  const item = ok("generate", { from_workbench: true, prompt: "Pier" }).backend_task.items[0]
+  const item = ok("generate", { base: "workbench", prompt: "Pier" }).backend_task.items[0]
   eq([item.provenance.width, item.provenance.height], [896, 1024])
   eq([overrides().size_mode, overrides().width, overrides().height], ["custom", 896, 1024])
   wb("reset_size")
@@ -1000,7 +1003,10 @@ test("Model, Upscale and CFG show one settled value", () => {
   for (const [cfg, text] of [[1, "CFG 1.0"], [4.5, "CFG 4.5"]]) {
     wb("set_param", { field: "cfg", value: cfg })
     assert(fixture.state.workbench.controls.sampling_summary.includes(text), fixture.state.workbench.controls.sampling_summary)
+    assert(fixture.state.workbench.sampling_summary.includes(text), fixture.state.workbench.sampling_summary)
   }
+  wb("set_param", { field: "cfg", value: 4 })
+  assert(!fixture.state.workbench.sampling_summary.includes("CFG"), fixture.state.workbench.sampling_summary)
   fixture.catalog.models = fixture.catalog.models.filter(model => model.id !== "image-b")
   wb("refresh")
   eq(fixture.state.workbench.controls.single_model, "image-a")
@@ -1113,7 +1119,7 @@ test("replay_of and vary_of reject conflicting parameters and enforce digest blo
   for (const extra of [
     { prompt: "override" }, { negative_prompt: "bad" }, { picks: { Scene: "market" } },
     { recipe: "portraits" }, { adapters: [{ file: "mix.safetensors" }] },
-    { vary: { target: "seed", values: [1, 2] } }, { from_workbench: true },
+    { vary: { target: "seed", values: [1, 2] } }, { base: "workbench" },
   ]) {
     bad("generate", { replay_of: "#10", ...extra }, /replay_of keeps the image's settings.*generate without replay_of/)
     bad("generate", { vary_of: "#10", ...extra }, /vary_of keeps the image's settings.*generate without vary_of/)
@@ -1865,7 +1871,7 @@ test("Full scale 219 recipes, 1118 adapters, 35 parts and 1023 slot items keep e
   assert(fixture.state.library.adapters.length <= 40)
   eq(fixture.state.library.parts.length, 35)
   eq(fixture.state.pickers.parts.length, 25)
-  eq(fixture.state.pickers.all_parts.length, 35)
+  eq(fixture.state.pickers.parts.length + fixture.state.pickers.hidden_parts.length, 35)
   eq(fixture.state.library.adapter_total, 1118)
   assert(fixture.state.pickers.gallery_adapters.length <= 200)
   print(`# full-scale state bytes: ${JSON.stringify(sizes)}`)
@@ -1908,11 +1914,11 @@ test("Adapter with weights off keeps explicitly requested use_sets words without
   })
   assert(!silent.content.includes("knit texture"))
 })
-test("from_workbench true respects explicit args.recipe instead of swallowing it", () => {
+test("base workbench respects explicit args.recipe instead of swallowing it", () => {
   composition()
   ok("save", { target: "recipe", recipe: { name: "Landscapes", prefix: { positive: "misty mountains" } } })
   wb("switch", { value: "portraits" })
-  const planned = ok("plan", { from_workbench: true, recipe: "landscapes" })
+  const planned = ok("plan", { base: "workbench", recipe: "landscapes" })
   assert(planned.content.includes("misty mountains"), `expected landscapes prompt, got: ${planned.content}`)
   assert(!planned.content.includes("editorial portrait"), `should not use active workbench recipe: ${planned.content}`)
 })
@@ -1964,7 +1970,7 @@ test("Adapter search scopes create, detail and files stay independent", () => {
   wb("search_adapters", { target: "detail", value: "catalog-002" })
   wb("search_adapters", { target: "files", value: "catalog-003" })
   eq(fixture.state.adapter_search.create.query, "catalog-001")
-  eq(fixture.state.adapter_search.create.items[0].file, "catalog-001.safetensors")
+  eq(fixture.state.adapter_search.create.results[0].file, "catalog-001.safetensors")
   eq(fixture.state.adapter_search.detail.query, "catalog-002")
   eq(fixture.state.adapter_search.detail.items[0].file, "catalog-002.safetensors")
   eq(fixture.state.adapter_search.files.query, "catalog-003")
@@ -1989,14 +1995,14 @@ test("Persistent scale 0 adapter with use_sets borrows words offline without mis
   assert(planned.content.includes("heavy wool coat"), `expected borrowed words, got: ${planned.content}`)
   assert(!planned.content.includes("uninstalled.safetensors"), `should not load uninstalled lora: ${planned.content}`)
 })
-test("from_workbench true with a different recipe switches cleanly while base defaults stays fresh", () => {
+test("base workbench with a different recipe switches cleanly while base defaults stays fresh", () => {
   composition()
   ok("save", { target: "recipe", recipe: { name: "Landscapes", prefix: { positive: "misty mountains" } } })
   wb("switch", { value: "landscapes" })
   wb("prompt", { value: "workbench run note" })
   wb("set_param", { field: "steps", value: 33 })
   wb("switch", { value: "portraits" })
-  const fromWb = ok("plan", { from_workbench: true, recipe: "landscapes" })
+  const fromWb = ok("plan", { base: "workbench", recipe: "landscapes" })
   assert(fromWb.content.includes("misty mountains"), `expected landscapes prompt, got: ${fromWb.content}`)
   assert(fromWb.content.includes("workbench run note"), `expected sticky workbench run note, got: ${fromWb.content}`)
   const fromDef = ok("plan", { base: "defaults", recipe: "landscapes" })
@@ -2013,7 +2019,7 @@ test("blocks CRUD, undo, cycle guard, overlayable picker split and detail projec
   assert(list.content.includes("MOSS Quality (moss-quality)"))
   assert(list.content.includes("Rain Stop (rain-stop) · shown in Create"))
   eq(fixture.state.pickers.parts.map(p => p.value), ["rain-stop"])
-  eq(fixture.state.pickers.all_parts.map(p => p.value).sort(), ["moss-quality", "rain-stop"])
+  eq([...fixture.state.pickers.parts, ...fixture.state.pickers.hidden_parts].map(p => p.value).sort(), ["moss-quality", "rain-stop"])
   eq(fixture.state.library.parts.length, 2)
   wb("open", { value: { route: "block:rain-stop" } })
   eq(fixture.state.detail.target, "block")
@@ -2295,6 +2301,16 @@ test("stage switch preserves overlays and compatible picks, shows fallback note,
   assert(part0.note.text.startsWith("Rain stop does not work with "))
   eq(part0.note.action.op, "remove_part")
   eq(fixture.state.workbench.positive, "anima")
+  // Save defaults on a recipe that embeds the part keeps its edited picks for later overlays
+  ok("save", { target: "recipe", recipe: {
+    id: "rain-rec", name: "Rain recipe", model: "image-a",
+    sequence: [{ kind: "inline", positive: "rain" }, { kind: "block", block_id: "rain-stop" }, { kind: "overlays" }],
+  } })
+  wb("switch", { value: "rain-rec" })
+  fixture.collections.workbench.stage.value.overlay_memory = {}
+  wb("set_pick", { path: "@rain-stop/rain", value: "heavy" })
+  wb("save")
+  eq(fixture.collections.workbench.stage.value.overlay_memory["rain-stop"], { "@rain-stop/rain": ["heavy"] })
 })
 
 test("R2: embedded part scoped defaults, auto_attach Save defaults/Save as, and sequence anchor guards", () => {
@@ -2489,7 +2505,7 @@ test("R2: provenance.overlays, imageRows and Use settings keep included items an
   wb("add_part", { value: "rain-stop" })
   wb("set_pick", { path: "outfit", value: "parka" })
   wb("set_pick", { path: "@rain-stop/rain-level", value: "heavy" })
-  const item = ok("generate", { from_workbench: true, params: { seed: 42 } }).backend_task.items[0]
+  const item = ok("generate", { base: "workbench", params: { seed: 42 } }).backend_task.items[0]
   eq(item.provenance.overlays.map(o => o.id), ["rain-stop"])
   receiptFrom(item)
   wb("open", { value: { target: "image", path: "#1284" } })
@@ -2582,9 +2598,9 @@ test("R2: auto_attach before overlays, overlays join_before once, generate clear
   assert(Boolean(fixture.collections.workbench.stage.value.switch_notes["only-a"]))
   // Agent generate must NOT clear switch_notes; UI generate clears switch_notes
   wb("mode", { value: "single" })
-  ok("generate", { from_workbench: true, params: { seed: 9 } }, "agent")
+  ok("generate", { base: "workbench", params: { seed: 9 } }, "agent")
   assert(Boolean(fixture.collections.workbench.stage.value.switch_notes["only-a"]))
-  ok("generate", { from_workbench: true, params: { seed: 9 } }, "ui")
+  ok("generate", { base: "workbench", params: { seed: 9 } }, "ui")
   eq(fixture.collections.workbench.stage.value.switch_notes, {})
   // Compare target invalid in target recipe gets cleared on switch
   ok("save", { target: "recipe", recipe: { name: "Rec C", model: "image-a", prefix: { positive: "c" } } })
@@ -2739,10 +2755,11 @@ test("offline adapters, recommended_scale, aliases, weights/use_sets decoupling 
   } })
   wb("switch", { value: "r-mix" })
   eq(fixture.state.workbench.ready, false)
-  eq(fixture.state.workbench.adapters_summary, "1 on · 1 words only · 1 missing")
+  eq(fixture.state.workbench.adapters_summary, "1 missing · 1 on · 1 words only")
   const missIssue = fixture.state.workbench.issues.find(i => i.message === "missing-style.safetensors is not on disk.")
   assert(missIssue && missIssue.severity === "error")
   eq(missIssue.action, { op: "set_adapter", file: "missing-style.safetensors", value: { weights: false }, label: "Turn off weights" })
+  eq(fixture.state.workbench.adapter_rows.filter(r => r.row_kind === "missing").map(r => r.text), ["missing-style.safetensors is not on disk."])
   const offRow = fixture.state.workbench.adapter_rows.find(r => r.file === "characters/jia_v2.safetensors" && r.row_kind === "controls")
   eq(offRow.weights, false)
   eq(offRow.subtitle, "Not on disk")
@@ -2783,16 +2800,16 @@ test("subject and adapter projections: pickers, library subjects, detail links, 
   }
   wb("search_adapters", { target: "create", value: "" })
   eq(fixture.state.adapter_search.create.more, true)
-  eq(fixture.state.adapter_search.create.items.length, 50)
-  assert("on_disk" in fixture.state.adapter_search.create.items[0])
-  assert("model" in fixture.state.adapter_search.create.items[0])
+  eq(fixture.state.adapter_search.create.results.length, 50)
+  assert("on_disk" in fixture.state.adapter_search.create.results[0])
+  assert("model" in fixture.state.adapter_search.create.results[0])
   wb("search_adapters", { target: "create", value: "甲" })
   eq(fixture.state.adapter_search.create.more, false)
-  eq(fixture.state.adapter_search.create.items[0].file, "characters/jia_v2.safetensors")
-  eq(fixture.state.adapter_search.create.items[0].on_disk, false)
+  eq(fixture.state.adapter_search.create.results[0].file, "characters/jia_v2.safetensors")
+  eq(fixture.state.adapter_search.create.results[0].on_disk, false)
   wb("switch", { value: "jia-moss" })
   wb("add_part", { value: "rain-stop" })
-  const gen = ok("generate", { from_workbench: true })
+  const gen = ok("generate", { base: "workbench" })
   receiptFrom(gen.backend_task.items[0], 3101)
   wb("gallery_filter", { field: "query", value: "Rain Stop" })
   eq(fixture.state.gallery.images.length, 1)
@@ -2804,67 +2821,118 @@ test("subject and adapter projections: pickers, library subjects, detail links, 
   eq(fixture.state.gallery.images.length, 0)
 })
 
-test("Full scale 219 recipes, 1118 offline adapters, 35 parts, 1023 slot items and 153 subjects stay under 60 KB", () => {
+test("Use settings keeps the row of a part deleted since the image with a note", () => {
+  reset()
+  ok("save", { target: "block", block: { id: "gone", name: "Gone", overlayable: true, positive: "gone words" } })
+  ok("save", { target: "recipe", recipe: { id: "r", name: "R", model: "image-a", sequence: [{ kind: "inline", positive: "r" }, { kind: "overlays" }] } })
+  wb("switch", { value: "r" })
+  wb("add_part", { value: "gone" })
+  receiptFrom(ok("generate", { base: "workbench", params: { seed: 5 } }).backend_task.items[0], 7)
+  ok("delete", { target: "block", path: "gone" })
+  wb("use_settings", { image: "#7" })
+  const row = fixture.state.workbench.part_rows[0]
+  eq(row.note, { tone: "warning", action: { op: "remove_part", path: "part:0", label: "Remove" }, text: "Deleted since #7: Gone" })
+  eq([row.label, row.can_edit, row.current_option], ["Gone", false, [{ value: "gone", label: "Gone" }]])
+})
+test("Part rows keep a hidden part as an option and removing a varied part clears Compare", () => {
+  reset()
+  ok("save", { target: "slot", slot: { id: "light", label: "Light", default: ["soft"], items: [{ id: "soft", label: "Soft", positive: "soft" }, { id: "hard", label: "Hard", positive: "hard" }] } })
+  ok("save", { target: "block", block: { id: "hidden", name: "Hidden", positive: "hidden words", slots: [{ slot_id: "light", mount_id: "light" }] } })
+  ok("save", { target: "recipe", recipe: { id: "r", name: "R", model: "image-a", sequence: [{ kind: "inline", positive: "r" }, { kind: "overlays" }] } })
+  wb("switch", { value: "r" })
+  fixture.collections.workbench.stage.value.overlays = ["hidden"]
+  wb("mode", { value: "compare" })
+  wb("vary_target", { value: "@hidden/light" })
+  eq(fixture.collections.workbench.stage.value.vary.target, "@hidden/light")
+  const row = fixture.state.workbench.part_rows[0]
+  eq([row.label, row.can_edit, row.current_option], ["Hidden", true, [{ value: "hidden", label: "Hidden" }]])
+  eq(fixture.state.workbench.parts_token, "hidden")
+  wb("remove_part", { path: "part:0" })
+  eq(fixture.collections.workbench.stage.value.vary, null)
+  eq(fixture.state.workbench.parts_token, "")
+})
+test("Every worker module stays within 600 lines", () => {
+  if (typeof require !== "function") return
+  const { readdirSync, readFileSync } = require("node:fs")
+  const dir = require("node:path").join(__dirname, "src")
+  const modules = readdirSync(dir).filter(name => name.endsWith(".js"))
+  assert(modules.length >= 11, `found ${modules.length} modules`)
+  for (const name of modules) {
+    const lines = readFileSync(`${dir}/${name}`, "utf8").split("\n").length - 1
+    assert(lines <= 600, `src/${name} has ${lines} lines (limit 600)`)
+  }
+})
+for (const scale of [1, 2]) test(`Full scale x${scale} recipes, offline adapters, parts, slot items and subjects stay under 60 KB`, () => {
   reset()
   fixture.catalog.loras = []
-  for (let sub = 0; sub < 153; sub++) {
-    put("subjects", `subj-${String(sub).padStart(3, "0")}`, {
-      schema: 1, id: `subj-${String(sub).padStart(3, "0")}`, name: `Hero ${sub}`,
+  const pad = (n, w) => String(n).padStart(w, "0")
+  const [nSubjects, nParts, nSlots, nRecipes, nAdapters] = [153, 35, 35, 219, 1118].map(n => n * scale)
+  for (let sub = 0; sub < nSubjects; sub++) {
+    put("subjects", `subj-${pad(sub, 3)}`, {
+      schema: 1, id: `subj-${pad(sub, 3)}`, name: `Hero ${sub}`,
       series: `Series ${sub % 12}`, aliases: [`H${sub}`, `Alias${sub}`],
     })
   }
-  for (let b = 0; b < 35; b++) {
-    put("blocks", `part-${String(b).padStart(2, "0")}`, {
-      schema: 1, id: `part-${String(b).padStart(2, "0")}`, name: `Scene Part ${b}`,
-      overlayable: b < 25, positive: `cinematic scene ${b}`, negative: "",
-      adapters: [], slots: [], defaults: {}, sequence: null, subject_ids: [`subj-${String(b % 153).padStart(3, "0")}`],
+  for (let b = 0; b < nParts; b++) {
+    put("blocks", `part-${pad(b, 2)}`, {
+      schema: 1, id: `part-${pad(b, 2)}`, name: `Scene Part ${b}`,
+      overlayable: b % 35 < 25, positive: `cinematic scene ${b}`, negative: "",
+      adapters: [], slots: [], defaults: {}, sequence: null, subject_ids: [`subj-${pad(b % nSubjects, 3)}`],
       model_families: [], layout: b === 0 ? { regions: [] } : null,
     })
   }
-  for (let s = 0; s < 35; s++) {
-    const cnt = s < 8 ? 30 : 29
-    const items = Array.from({ length: cnt }, (_, j) => ({
+  for (let s = 0; s < nSlots; s++) {
+    const items = Array.from({ length: s % 35 < 8 ? 30 : 29 }, (_, j) => ({
       id: `item-${s}-${j}`, label: `Option ${s}-${j}`,
       positive: `prompt clause ${s} ${j}`, negative: "", loras: [], slots: [],
     }))
-    put("slots", `slot-${String(s).padStart(2, "0")}`, {
-      schema: 1, id: `slot-${String(s).padStart(2, "0")}`, label: `Slot ${s}`, shared: true,
+    put("slots", `slot-${pad(s, 2)}`, {
+      schema: 1, id: `slot-${pad(s, 2)}`, label: `Slot ${s}`, shared: true,
       selection: "single", allow_none: true, none_label: "None", default: [], items,
-      subject_ids: [`subj-${String(s % 153).padStart(3, "0")}`],
+      subject_ids: [`subj-${pad(s % nSubjects, 3)}`],
     })
   }
-  for (let r = 0; r < 219; r++) {
-    put("recipes", `recipe-${String(r).padStart(3, "0")}`, {
-      schema: 1, id: `recipe-${String(r).padStart(3, "0")}`, name: `Character Preset ${r}`,
-      model: "image-a", subject_ids: [`subj-${String(r % 153).padStart(3, "0")}`],
+  for (let r = 0; r < nRecipes; r++) {
+    put("recipes", `recipe-${pad(r, 3)}`, {
+      schema: 1, id: `recipe-${pad(r, 3)}`, name: `Character Preset ${r}`,
+      model: "image-a", subject_ids: [`subj-${pad(r % nSubjects, 3)}`],
       prefix: { positive: `portrait preset ${r}`, loras: [] },
-      slots: [{ slot_id: `slot-${String(r % 35).padStart(2, "0")}` }],
+      slots: [{ slot_id: `slot-${pad(r % nSlots, 2)}` }],
       defaults: {}, suffix_positive: "", params: {},
     })
   }
-  for (let a = 0; a < 1118; a++) {
-    put("adapters", `prof-${String(a).padStart(4, "0")}`, {
-      schema: 1, id: `prof-${String(a).padStart(4, "0")}`,
-      file: `offline-${String(a).padStart(4, "0")}.safetensors`,
+  for (let a = 0; a < nAdapters; a++) {
+    put("adapters", `prof-${pad(a, 4)}`, {
+      schema: 1, id: `prof-${pad(a, 4)}`,
+      file: `offline-${pad(a, 4)}.safetensors`,
       label: `Offline Adapter ${a}`, model: "image-a", default_scale: 0.8, recommended_scale: 0.7,
-      aliases: [`oa-${a}`], subject_ids: [`subj-${String(a % 153).padStart(3, "0")}`],
+      aliases: [`oa-${a}`], subject_ids: [`subj-${pad(a % nSubjects, 3)}`],
       default_sets: ["main"], prompt_sets: [{ id: "main", label: "Main", positive: `trigger ${a}`, negative: "" }],
     })
   }
-  wb("refresh")
+  const totalItems = Object.values(fixture.collections.slots).reduce((sum, doc) => sum + doc.value.items.length, 0)
+  eq(totalItems, 1023 * scale)
+  wb("switch", { value: `recipe-${pad(nRecipes - 1, 3)}` })
   wb("open", { value: { route: "subject:subj-000" } })
   wb("search_adapters", { target: "create", value: "offline-00" })
   wb("search_adapters", { target: "files", value: "offline-01" })
+  wb("gallery_filter", { field: "query", value: "preset" })
   const sizes = {}
   for (const [entity, payload] of Object.entries(fixture.state)) {
     const bytes = utf8Size(JSON.stringify(payload))
     sizes[entity] = bytes
     assert(bytes <= 60_000, `state.${entity} is ${bytes} bytes (limit 60000)`)
   }
-  eq(fixture.state.library.subjects.length, 153)
-  eq(fixture.state.pickers.subjects.length, 153)
+  eq(fixture.state.pickers.capped?.subjects ?? fixture.state.pickers.subjects.length, nSubjects)
+  eq(fixture.state.pickers.recipes.length, nRecipes + 1)
+  eq(fixture.state.library.capped?.recipes ?? fixture.state.library.recipes.length, nRecipes)
+  eq(Boolean(fixture.state.pickers.capped), scale > 1)
+  // Trimming keeps the rows a picker must still show.
+  const rows = Array.from({ length: 40 }, (_, i) => ({ value: `r${i}`, label: `Recipe ${i}` }))
+  const trimmed = capLists({ recipes: rows }, [["recipes"]], (key, row) => row.value === "r39", 600)
+  assert(trimmed.recipes.length < 40 && trimmed.recipes.at(-1).value === "r39" && trimmed.capped.recipes === 40)
   eq(fixture.state.adapter_search.create.more, true)
-  print(`# full-scale 153-subjects state bytes: ${JSON.stringify(sizes)}`)
+  print(`# full-scale x${scale} state bytes: ${JSON.stringify(sizes)}`)
 })
 
 test("R2: gallery query and studio.read images handle shared aliases and multi-model adapters without throwing", () => {
@@ -2966,8 +3034,7 @@ test("R2: same-file multi-model profiles isolate routes, disk siblings, search d
   ok("save", { target: "recipe", recipe: { id: "rb", name: "Rec B", model: "image-b", prefix: { positive: "b", loras: [{ file: "dual.safetensors" }] } } })
   wb("switch", { value: "rb" })
   wb("search_adapters", { target: "create", value: "dual" })
-  eq(fixture.state.adapter_search.create.items[0].label, "Dual B")
-  eq(fixture.state.adapter_search.create.results, fixture.state.adapter_search.create.items)
+  eq(fixture.state.adapter_search.create.results[0].label, "Dual B")
   assert(fixture.state.pickers.models.some(m => m.value === "image-a"))
   // Relink image-a profile only rewrites image-a recipe and image-a block, leaving image-b recipe and block untouched.
   ok("save", { target: "block", block: { id: "blk-a", name: "Part A", positive: "pa", model_families: ["image-a"], adapters: [{ file: "dual.safetensors" }] } })
@@ -3442,6 +3509,7 @@ test("R2 regressions: embedded layout Save defaults, region #N restore, empty ba
   const genLora = ok("generate", { base: "workbench", params: { seed: 92 } })
   eq(genLora.backend_task.items[0].request.loras.map(l => l.path), ["fixture.safetensors"])
   assert(genLora.content.includes("does not place regions"))
+  assert(!ok("generate", { base: "workbench", params: { seed: 92 } }, "ui").content.includes("does not place regions"))
   wb("set_region_bind", { path: "lay-2", field: "b", value: "slot:unmounted-empty" })
   eq(fixture.collections.blocks["lay-2"].value.layout.regions[0].bind, "slot:unmounted-empty")
   // 5. generate summary and read(compose) content carry Dropped: lines and display names.

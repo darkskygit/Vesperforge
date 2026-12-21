@@ -256,6 +256,7 @@ function* workbenchProjection(data, catalog) {
       subtitle: subtitle ?? (on_disk ? file : "Not on disk"), missing: Boolean(missing),
       on_disk: Boolean(on_disk), recommended_scale: recommended_scale ?? null,
     })]
+    if (missing) rows.push(adapterRow(file, "missing", { text: `${file} is not on disk.` }))
     if (sources.length) rows.push(adapterRow(file, "sources", {
       source_summary: sources.map(source => source.label.replaceAll(" · ", " / ")).join(", "),
     }))
@@ -272,6 +273,7 @@ function* workbenchProjection(data, catalog) {
     adapters_modified: adaptersModified,
     run_positive: draft.run_positive, run_negative: draft.run_negative,
     sampling_summary: sampling.sampling_summary, sampling_modified: sampling.sampling_modified,
+    parts_token: (draft.overlays ?? []).join("/"),
     part_rows: resolved.part_rows ?? [{ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false }],
     rows: resolved.rows ?? [],
     layout_note: resolved.layout_note ?? "",

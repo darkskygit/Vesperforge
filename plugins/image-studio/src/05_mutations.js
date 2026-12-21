@@ -580,8 +580,14 @@ function saveDraft(mutation, recipe, draft, args) {
   if (Array.isArray(recipe.sequence)) patch.sequence = recipe.sequence
   saveRecipe(mutation, { path: targetId, recipe: patch })
   const saved = mutation.data.recipes[targetId].value
+  // Keep the edited picks of embedded parts so they return when a part is added on top of another recipe.
+  const overlayMemory = { ...draft.overlay_memory }
+  for (const id of embeddedBlocks) {
+    const edited = Object.entries(recipePicks).filter(([path]) => path.startsWith(`@${id}/`))
+    if (edited.length) overlayMemory[id] = { ...overlayMemory[id], ...clone(Object.fromEntries(edited)) }
+  }
   const nextStage = {
-    ...stageFor(mutation.data), ...draft, active_recipe_id: saved.id,
+    ...stageFor(mutation.data), ...draft, active_recipe_id: saved.id, overlay_memory: overlayMemory,
     picks: overlayPicks, switch_notes: {}, param_overrides: {}, orphaned_picks: [],
     frozen_word_overrides: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
   }

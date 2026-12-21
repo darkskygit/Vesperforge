@@ -27,7 +27,7 @@ function* deleteImages(args, sessionUid = null) {
   return { content: `Deleted ${ordinals.length} ${ordinals.length === 1 ? "image" : "images"}` }
 }
 
-const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "from_workbench", "base", "overlays", "lock_seed"]
+const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "base", "overlays", "lock_seed"]
 function* historicalItems(args, catalog, preview) {
   const replay = Boolean(args.replay_of)
   const mode = replay ? "replay_of" : "vary_of"
@@ -102,7 +102,7 @@ function* planItems(generation) {
   const peak = Math.max(0, ...reports.map(report => report.estimated_memory?.peak_bytes ?? 0))
   return { valid: !unique.some(note => note.severity === "error"), issues: unique, peak_bytes: peak, reports }
 }
-const MODIFY_CONFLICTS = ["recipe", "picks", "from_workbench", "base", "overlays", "lock_seed"]
+const MODIFY_CONFLICTS = ["recipe", "picks", "base", "overlays", "lock_seed"]
 function* modifyItems(data, catalog, args, preview) {
   const conflicts = MODIFY_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
   if (conflicts.length) {
@@ -215,8 +215,7 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   const report = yield* planItems(generation)
   if (planOnly) return formatPlanResult(generation, report, droppedPicks)
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
-  const fromWorkbench = Boolean(args.from_workbench || args.base === "workbench")
-  if (caller === "ui" && fromWorkbench && !args.replay_of && !args.vary_of && !args.modify_of) {
+  if (caller === "ui" && args.base === "workbench" && !args.replay_of && !args.vary_of && !args.modify_of) {
     const currentStage = stageFor(data)
     if (Object.keys(currentStage.switch_notes ?? {}).length) {
       const mutation = new Mutation(data)
@@ -225,7 +224,8 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
     }
   }
   const firstLayoutNote = generation.cells[0]?.resolved?.layout_note ?? generation.resolved?.layout_note ?? ""
-  const extraLines = [
+  // Create shows these notes on its own rows, so only tool callers get them in the summary.
+  const extraLines = caller === "ui" ? [] : [
     ...(firstLayoutNote ? [firstLayoutNote] : []),
     ...droppedPicks.map(drop => `Dropped: ${drop.reason}`),
   ]

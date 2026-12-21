@@ -209,7 +209,9 @@ function searchAdapters(files, catalog, query = "", model = null, scope = "creat
     return item
   })
   const more = matched.length > 50
-  return { query: typeof query === "string" ? query : "", scope, total: matched.length, truncated: more, more, items, results: items }
+  const out = { query: typeof query === "string" ? query : "", scope, total: matched.length, truncated: more, more, results: items }
+  if (scope !== "create") out.items = items
+  return out
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }

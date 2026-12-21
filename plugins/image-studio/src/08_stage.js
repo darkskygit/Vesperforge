@@ -257,6 +257,7 @@ function writeStage(mutation, stage) {
 
 function saveOverlayPicks(stage, blockId) {
   const prefix = `@${blockId}/`
+  if (stage.vary?.target?.startsWith(prefix)) stage.vary = null
   const saved = {}
   for (const [path, val] of Object.entries(stage.picks ?? {})) {
     if (path.startsWith(prefix)) {
@@ -492,12 +493,15 @@ function settingsFromImage(data, image) {
   const recipe = data.recipes[snapshot.recipe_id]?.value ?? EMPTY_RECIPE
   const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
   const restoredOverlays = []
+  const partNames = {}
   for (const entry of snapshot.overlays ?? []) {
     const id = typeof entry === "string" ? entry : entry?.id
     if (!id) continue
     const block = data.blocks?.[id]?.value
+    // A deleted part keeps its row and its name so Create can say so and offer Remove.
+    restoredOverlays.push(id)
+    if (!block && entry?.name) partNames[id] = entry.name
     if (block) {
-      restoredOverlays.push(id)
       for (const row of blockSlotPaths(data, block, `@${block.id}/`)) known.set(row.key, row)
     }
   }
@@ -510,7 +514,7 @@ function settingsFromImage(data, image) {
     steps: request.steps, cfg: request.cfg, sampler: request.sampler,
   }
   const restored = {
-    ...emptyStage(recipe.id), overlays: restoredOverlays,
+    ...emptyStage(recipe.id), overlays: restoredOverlays, part_names: partNames,
     locked_from_image: image.label, source_blob: image.blob_hash,
     picks, changed_picks: changes, orphaned_picks: orphans, param_overrides: params,
     run_positive: snapshot.run_positive ?? request.prompt, run_negative: snapshot.run_negative ?? request.negative_prompt ?? "",

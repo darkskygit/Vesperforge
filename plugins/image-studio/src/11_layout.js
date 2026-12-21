@@ -382,10 +382,7 @@ function resolveOverlayIds(data, list) {
 }
 
 function* resolveBaseState(data, catalog, args) {
-  if (args.from_workbench && args.base != null && args.base !== "workbench") {
-    fail("Pass either base or from_workbench, not both")
-  }
-  const base = args.base ?? (args.from_workbench ? "workbench" : "defaults")
+  const base = args.base ?? "defaults"
   let recipe
   let draft
   const droppedPicks = []

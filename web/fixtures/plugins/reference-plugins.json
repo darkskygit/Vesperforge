@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "a2bacff9d8943c16547b7876142b3e5c17333b8d8d9e6affcb5b46a909f4b2aa",
+      "content_hash": "69eb1596a77bc941bacc636c3e95d2f426ba9b9ea49665d067ad150e66fd2ad8",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -232,9 +232,6 @@
                   "base": {
                     "type": "string"
                   },
-                  "from_workbench": {
-                    "type": "boolean"
-                  },
                   "lock_seed": {
                     "type": "boolean"
                   },
@@ -308,9 +305,6 @@
                   "base": {
                     "description": "defaults, workbench or #N",
                     "type": "string"
-                  },
-                  "from_workbench": {
-                    "type": "boolean"
                   },
                   "lock_seed": {
                     "type": "boolean"
@@ -529,7 +523,7 @@
                 },
                 "primary": {
                   "action": {
-                    "args": "object(\"from_workbench\", true)",
+                    "args": "object(\"base\", \"workbench\")",
                     "kind": "run",
                     "summary": "Generate {$doc.workbench.recipe_name}",
                     "tool": "studio.generate"
@@ -630,34 +624,16 @@
                 {
                   "actions": [
                     {
-                      "kind": "choice",
-                      "multiple": false,
-                      "on_change": {
-                        "args": "object(\"op\", \"mode\", \"value\", $local.value)",
-                        "kind": "invoke",
-                        "tool": "studio.workbench"
-                      },
-                      "options": [
-                        {
-                          "label": "Single",
-                          "value": "single"
-                        },
-                        {
-                          "label": "Compare",
-                          "value": "compare"
-                        }
-                      ],
-                      "value": "$doc.workbench.draft.mode"
-                    },
-                    {
                       "action": {
                         "args": "object(\"op\", \"save\")",
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
                       "kind": "button",
-                      "label": "Save",
-                      "primary": false
+                      "label": "Save defaults",
+                      "primary": false,
+                      "variant": "ghost",
+                      "when": "$doc.workbench.can_save_defaults"
                     },
                     {
                       "action": {
@@ -683,11 +659,34 @@
                       "label": "{$doc.workbench.draft.locked_from_image}",
                       "value": "Seed locked",
                       "when": "$doc.workbench.draft.locked_from_image != null"
+                    },
+                    {
+                      "actions": [],
+                      "detail": null,
+                      "kind": "notice",
+                      "text": "{$doc.workbench.layout_note}",
+                      "tone": "info",
+                      "when": "$doc.workbench.layout_note != \"\" && len(filter($doc.workbench.part_rows, $item.note.text == $doc.workbench.layout_note)) == 0"
                     }
                   ],
                   "collapsible": false,
                   "kind": "section",
                   "lead": {
+                    "footer_actions": [
+                      {
+                        "action": {
+                          "kind": "open",
+                          "target": {
+                            "id": "save-recipe",
+                            "kind": "page",
+                            "param": "create"
+                          }
+                        },
+                        "kind": "button",
+                        "label": "New recipe…",
+                        "primary": false
+                      }
+                    ],
                     "kind": "choice",
                     "multiple": false,
                     "on_change": {
@@ -706,26 +705,6 @@
                 {
                   "actions": [
                     {
-                      "kind": "choice",
-                      "multiple": false,
-                      "on_change": {
-                        "args": "object(\"op\", \"mode\", \"value\", $local.value)",
-                        "kind": "invoke",
-                        "tool": "studio.workbench"
-                      },
-                      "options": [
-                        {
-                          "label": "Single",
-                          "value": "single"
-                        },
-                        {
-                          "label": "Compare",
-                          "value": "compare"
-                        }
-                      ],
-                      "value": "$doc.workbench.draft.mode"
-                    },
-                    {
                       "action": {
                         "kind": "open",
                         "target": {
@@ -736,7 +715,8 @@
                       },
                       "kind": "button",
                       "label": "Save…",
-                      "primary": false
+                      "primary": false,
+                      "variant": "ghost"
                     }
                   ],
                   "children": [
@@ -748,11 +728,34 @@
                       "label": "{$doc.workbench.draft.locked_from_image}",
                       "value": "Seed locked",
                       "when": "$doc.workbench.draft.locked_from_image != null"
+                    },
+                    {
+                      "actions": [],
+                      "detail": null,
+                      "kind": "notice",
+                      "text": "{$doc.workbench.layout_note}",
+                      "tone": "info",
+                      "when": "$doc.workbench.layout_note != \"\" && len(filter($doc.workbench.part_rows, $item.note.text == $doc.workbench.layout_note)) == 0"
                     }
                   ],
                   "collapsible": false,
                   "kind": "section",
                   "lead": {
+                    "footer_actions": [
+                      {
+                        "action": {
+                          "kind": "open",
+                          "target": {
+                            "id": "save-recipe",
+                            "kind": "page",
+                            "param": "create"
+                          }
+                        },
+                        "kind": "button",
+                        "label": "New recipe…",
+                        "primary": false
+                      }
+                    ],
                     "kind": "choice",
                     "multiple": false,
                     "on_change": {
@@ -831,7 +834,7 @@
                   ],
                   "collapsible": false,
                   "kind": "section",
-                  "title": null,
+                  "title": "Compare",
                   "when": "$doc.workbench.draft.mode == \"compare\""
                 },
                 {
@@ -841,8 +844,283 @@
                       "key": "$item.key",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "$doc.workbench.slot_rows",
+                      "source": "concat(sort(sort(concat($doc.workbench.part_rows, filter($doc.workbench.rows, $item.section == \"part\")), $item.owner_key != null ? $item.owner_key : $item.key), len($item.owner_key != null ? $item.owner_key : $item.key)), filter($doc.workbench.rows, $item.section == \"recipe\"))",
                       "templates": [
+                        {
+                          "control": {
+                            "clearable": true,
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-part",
+                                    "kind": "page",
+                                    "param": "create"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New part…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"route\", `block:${$item.value}`))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "library-asset",
+                                    "kind": "page",
+                                    "param": "{`block:${$item.value}`}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected part…",
+                                "primary": false,
+                                "when": "$item.can_edit == true"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_part\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "concat($item.current_option, $doc.pickers.parts)",
+                            "placeholder": "Choose a part",
+                            "value": "$item.value"
+                          },
+                          "kind": "field",
+                          "label": "Part",
+                          "notice": {
+                            "actions": [
+                              {
+                                "action": {
+                                  "args": "object(\"op\", $item.note.action.op, \"path\", $item.note.action.path)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "{$item.note.action.label}",
+                                "primary": false,
+                                "when": "$item.note.action != null"
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Recreate item",
+                                "primary": false,
+                                "when": "$item.note.recreate != null"
+                              }
+                            ],
+                            "detail": null,
+                            "text": "{$item.note.text}",
+                            "tone": "info",
+                            "when": null
+                          },
+                          "when": "$item.section == null && $item.key != \"part:new\" && $item.note.tone == \"info\""
+                        },
+                        {
+                          "control": {
+                            "clearable": true,
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-part",
+                                    "kind": "page",
+                                    "param": "create"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New part…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"route\", `block:${$item.value}`))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "library-asset",
+                                    "kind": "page",
+                                    "param": "{`block:${$item.value}`}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected part…",
+                                "primary": false,
+                                "when": "$item.can_edit == true"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_part\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "concat($item.current_option, $doc.pickers.parts)",
+                            "placeholder": "Choose a part",
+                            "value": "$item.value"
+                          },
+                          "kind": "field",
+                          "label": "Part",
+                          "notice": {
+                            "actions": [
+                              {
+                                "action": {
+                                  "args": "object(\"op\", $item.note.action.op, \"path\", $item.note.action.path)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "{$item.note.action.label}",
+                                "primary": false,
+                                "when": "$item.note.action != null"
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Recreate item",
+                                "primary": false,
+                                "when": "$item.note.recreate != null"
+                              }
+                            ],
+                            "detail": null,
+                            "text": "{$item.note.text}",
+                            "tone": "warning",
+                            "when": null
+                          },
+                          "when": "$item.section == null && $item.key != \"part:new\" && $item.note.tone == \"warning\""
+                        },
+                        {
+                          "control": {
+                            "clearable": true,
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-part",
+                                    "kind": "page",
+                                    "param": "create"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New part…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"route\", `block:${$item.value}`))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "library-asset",
+                                    "kind": "page",
+                                    "param": "{`block:${$item.value}`}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected part…",
+                                "primary": false,
+                                "when": "$item.can_edit == true"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_part\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "concat($item.current_option, $doc.pickers.parts)",
+                            "placeholder": "Choose a part",
+                            "value": "$item.value"
+                          },
+                          "kind": "field",
+                          "label": "Part",
+                          "when": "$item.section == null && $item.key != \"part:new\" && $item.note == null"
+                        },
+                        {
+                          "control": {
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-part",
+                                    "kind": "page",
+                                    "param": "create"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New part…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "key": "add_part",
+                                  "kind": "set_local",
+                                  "value": "null"
+                                },
+                                "kind": "button",
+                                "label": "Cancel",
+                                "primary": false,
+                                "when": "len($doc.workbench.part_rows) > 1"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_part\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "$doc.pickers.parts",
+                            "placeholder": "Choose a part",
+                            "value": "\"\""
+                          },
+                          "kind": "field",
+                          "label": "Part",
+                          "when": "$item.key == \"part:new\" && (len($doc.workbench.part_rows) == 1 || $local.add_part == $doc.workbench.parts_token)"
+                        },
+                        {
+                          "control": {
+                            "action": {
+                              "key": "add_part",
+                              "kind": "set_local",
+                              "value": "$doc.workbench.parts_token"
+                            },
+                            "kind": "button",
+                            "label": "+ Part",
+                            "primary": false,
+                            "variant": "ghost"
+                          },
+                          "kind": "field",
+                          "label": "",
+                          "when": "$item.key == \"part:new\""
+                        },
+                        {
+                          "action": null,
+                          "badge": null,
+                          "indent": "$item.depth",
+                          "kind": "caption",
+                          "label": "{$item.label}",
+                          "value": "Varies",
+                          "when": "$doc.workbench.draft.mode == \"compare\" && $doc.workbench.draft.vary.target == $item.key"
+                        },
                         {
                           "control": {
                             "footer_actions": [
@@ -894,49 +1172,176 @@
                             "actions": [
                               {
                                 "action": {
-                                  "args": "object(\"op\", \"use_old_words\", \"path\", $item.key)",
+                                  "args": "object(\"op\", $item.note.action.op, \"path\", $item.note.action.path)",
                                   "kind": "invoke",
                                   "tool": "studio.workbench"
                                 },
                                 "kind": "button",
-                                "label": "Use old words",
+                                "label": "{$item.note.action.label}",
                                 "primary": false,
-                                "when": "$item.use_old_words"
+                                "when": "$item.note.action != null"
                               },
                               {
                                 "action": {
-                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.orphan.key)",
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
                                   "kind": "invoke",
                                   "tool": "studio.workbench"
                                 },
                                 "kind": "button",
                                 "label": "Recreate item",
                                 "primary": false,
-                                "when": "$item.orphan.can_recreate"
-                              },
-                              {
-                                "action": {
-                                  "args": "object(\"op\", \"dismiss_orphan\", \"path\", $item.orphan.key)",
-                                  "kind": "invoke",
-                                  "tool": "studio.workbench"
-                                },
-                                "kind": "button",
-                                "label": "Dismiss",
-                                "primary": false,
-                                "when": "$item.orphan != null"
+                                "when": "$item.note.recreate != null"
                               }
                             ],
-                            "detail": "{$item.orphan.detail}",
-                            "text": "{$item.note}",
-                            "tone": "warning",
-                            "when": "$item.note != null"
+                            "detail": null,
+                            "text": "{$item.note.text}",
+                            "tone": "info",
+                            "when": null
                           },
                           "on_reset": {
                             "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
                             "kind": "invoke",
                             "tool": "studio.workbench"
                           },
-                          "when": "$item.row_kind == \"single\" && !$item.varies"
+                          "when": "$item.row_kind == \"single\" && $item.note.tone == \"info\""
+                        },
+                        {
+                          "control": {
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-item",
+                                    "kind": "page",
+                                    "param": "{$item.slot_id}"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New item…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"item\", \"path\", $item.edit))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "asset-item",
+                                    "kind": "page",
+                                    "param": "{$item.edit}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected item…",
+                                "primary": false,
+                                "when": "$item.edit != null"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_pick\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "$item.options",
+                            "value": "$item.value"
+                          },
+                          "indent": "$item.depth",
+                          "kind": "field",
+                          "label": "{$item.label}",
+                          "modified": "$item.modified",
+                          "notice": {
+                            "actions": [
+                              {
+                                "action": {
+                                  "args": "object(\"op\", $item.note.action.op, \"path\", $item.note.action.path)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "{$item.note.action.label}",
+                                "primary": false,
+                                "when": "$item.note.action != null"
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Recreate item",
+                                "primary": false,
+                                "when": "$item.note.recreate != null"
+                              }
+                            ],
+                            "detail": null,
+                            "text": "{$item.note.text}",
+                            "tone": "warning",
+                            "when": null
+                          },
+                          "on_reset": {
+                            "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "when": "$item.row_kind == \"single\" && $item.note.tone == \"warning\""
+                        },
+                        {
+                          "control": {
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-item",
+                                    "kind": "page",
+                                    "param": "{$item.slot_id}"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New item…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"item\", \"path\", $item.edit))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "asset-item",
+                                    "kind": "page",
+                                    "param": "{$item.edit}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected item…",
+                                "primary": false,
+                                "when": "$item.edit != null"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_pick\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "$item.options",
+                            "value": "$item.value"
+                          },
+                          "indent": "$item.depth",
+                          "kind": "field",
+                          "label": "{$item.label}",
+                          "modified": "$item.modified",
+                          "on_reset": {
+                            "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "when": "$item.row_kind == \"single\" && $item.note == null"
                         },
                         {
                           "control": {
@@ -989,58 +1394,176 @@
                             "actions": [
                               {
                                 "action": {
-                                  "args": "object(\"op\", \"use_old_words\", \"path\", $item.key)",
+                                  "args": "object(\"op\", $item.note.action.op, \"path\", $item.note.action.path)",
                                   "kind": "invoke",
                                   "tool": "studio.workbench"
                                 },
                                 "kind": "button",
-                                "label": "Use old words",
+                                "label": "{$item.note.action.label}",
                                 "primary": false,
-                                "when": "$item.use_old_words"
+                                "when": "$item.note.action != null"
                               },
                               {
                                 "action": {
-                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.orphan.key)",
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
                                   "kind": "invoke",
                                   "tool": "studio.workbench"
                                 },
                                 "kind": "button",
                                 "label": "Recreate item",
                                 "primary": false,
-                                "when": "$item.orphan.can_recreate"
-                              },
-                              {
-                                "action": {
-                                  "args": "object(\"op\", \"dismiss_orphan\", \"path\", $item.orphan.key)",
-                                  "kind": "invoke",
-                                  "tool": "studio.workbench"
-                                },
-                                "kind": "button",
-                                "label": "Dismiss",
-                                "primary": false,
-                                "when": "$item.orphan != null"
+                                "when": "$item.note.recreate != null"
                               }
                             ],
-                            "detail": "{$item.orphan.detail}",
-                            "text": "{$item.note}",
-                            "tone": "warning",
-                            "when": "$item.note != null"
+                            "detail": null,
+                            "text": "{$item.note.text}",
+                            "tone": "info",
+                            "when": null
                           },
                           "on_reset": {
                             "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
                             "kind": "invoke",
                             "tool": "studio.workbench"
                           },
-                          "when": "$item.row_kind == \"multi\" && !$item.varies"
+                          "when": "$item.row_kind == \"multi\" && $item.note.tone == \"info\""
                         },
                         {
-                          "action": null,
-                          "badge": null,
+                          "control": {
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-item",
+                                    "kind": "page",
+                                    "param": "{$item.slot_id}"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New item…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"item\", \"path\", $item.edit))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "asset-item",
+                                    "kind": "page",
+                                    "param": "{$item.edit}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected item…",
+                                "primary": false,
+                                "when": "$item.edit != null"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": true,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_pick\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "$item.options",
+                            "value": "$item.value"
+                          },
                           "indent": "$item.depth",
-                          "kind": "caption",
+                          "kind": "field",
                           "label": "{$item.label}",
-                          "value": "Varies",
-                          "when": "$item.varies && $item.row_kind != \"history_field\""
+                          "modified": "$item.modified",
+                          "notice": {
+                            "actions": [
+                              {
+                                "action": {
+                                  "args": "object(\"op\", $item.note.action.op, \"path\", $item.note.action.path)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "{$item.note.action.label}",
+                                "primary": false,
+                                "when": "$item.note.action != null"
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
+                                  "kind": "invoke",
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Recreate item",
+                                "primary": false,
+                                "when": "$item.note.recreate != null"
+                              }
+                            ],
+                            "detail": null,
+                            "text": "{$item.note.text}",
+                            "tone": "warning",
+                            "when": null
+                          },
+                          "on_reset": {
+                            "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "when": "$item.row_kind == \"multi\" && $item.note.tone == \"warning\""
+                        },
+                        {
+                          "control": {
+                            "footer_actions": [
+                              {
+                                "action": {
+                                  "kind": "open",
+                                  "target": {
+                                    "id": "new-item",
+                                    "kind": "page",
+                                    "param": "{$item.slot_id}"
+                                  }
+                                },
+                                "kind": "button",
+                                "label": "New item…",
+                                "primary": false
+                              },
+                              {
+                                "action": {
+                                  "args": "object(\"op\", \"open\", \"value\", object(\"target\", \"item\", \"path\", $item.edit))",
+                                  "kind": "invoke",
+                                  "then_open": {
+                                    "id": "asset-item",
+                                    "kind": "page",
+                                    "param": "{$item.edit}"
+                                  },
+                                  "tool": "studio.workbench"
+                                },
+                                "kind": "button",
+                                "label": "Edit selected item…",
+                                "primary": false,
+                                "when": "$item.edit != null"
+                              }
+                            ],
+                            "kind": "choice",
+                            "multiple": true,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_pick\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "$item.options",
+                            "value": "$item.value"
+                          },
+                          "indent": "$item.depth",
+                          "kind": "field",
+                          "label": "{$item.label}",
+                          "modified": "$item.modified",
+                          "on_reset": {
+                            "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "when": "$item.row_kind == \"multi\" && $item.note == null"
                         },
                         {
                           "action": {
@@ -1053,21 +1576,53 @@
                             },
                             "tool": "studio.workbench"
                           },
-                          "badge": "{$item.badge}",
+                          "badge": null,
                           "indent": "$item.depth",
                           "kind": "caption",
-                          "label": "{$item.slot_label}",
+                          "label": "{$item.label}",
                           "value": "{$item.value}",
                           "when": "$item.row_kind == \"caption\" && $item.edit != null"
                         },
                         {
                           "action": null,
-                          "badge": "{$item.badge}",
+                          "badge": null,
                           "indent": "$item.depth",
                           "kind": "caption",
-                          "label": "{$item.slot_label}",
+                          "label": "{$item.label}",
                           "value": "{$item.value}",
-                          "when": "$item.row_kind == \"caption\" && $item.edit == null"
+                          "when": "$item.row_kind == \"caption\""
+                        },
+                        {
+                          "control": {
+                            "kind": "choice",
+                            "multiple": false,
+                            "on_change": {
+                              "args": "object(\"op\", \"set_pick\", \"path\", $item.key, \"value\", $local.value)",
+                              "kind": "invoke",
+                              "tool": "studio.workbench"
+                            },
+                            "options_source": "$item.options",
+                            "value": "$item.value"
+                          },
+                          "indent": "$item.depth",
+                          "kind": "field",
+                          "label": "{$item.label}",
+                          "modified": "$item.modified",
+                          "on_reset": {
+                            "args": "object(\"op\", \"reset_pick\", \"path\", $item.key)",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "when": "$item.row_kind == \"region\""
+                        },
+                        {
+                          "action": null,
+                          "badge": null,
+                          "indent": "$item.depth",
+                          "kind": "caption",
+                          "label": "",
+                          "value": "{$item.value}",
+                          "when": "$item.row_kind == \"region_area\""
                         },
                         {
                           "control": {
@@ -1078,7 +1633,8 @@
                             },
                             "kind": "button",
                             "label": "Dismiss",
-                            "primary": false
+                            "primary": false,
+                            "variant": "ghost"
                           },
                           "indent": "$item.depth",
                           "kind": "field",
@@ -1087,68 +1643,54 @@
                             "actions": [
                               {
                                 "action": {
-                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.key)",
+                                  "args": "object(\"op\", \"recreate_item\", \"path\", $item.note.recreate)",
                                   "kind": "invoke",
                                   "tool": "studio.workbench"
                                 },
                                 "kind": "button",
                                 "label": "Recreate item",
                                 "primary": false,
-                                "when": "$item.can_recreate"
+                                "when": "$item.note.recreate != null"
                               }
                             ],
-                            "detail": "{$item.detail}",
-                            "text": "{$item.note}",
+                            "detail": "{$item.value}",
+                            "text": "{$item.note.text}",
                             "tone": "warning",
                             "when": null
                           },
                           "when": "$item.row_kind == \"orphan_field\""
-                        },
-                        {
-                          "control": {
-                            "action": {
-                              "args": "object(\"op\", \"use_old_words\", \"path\", $item.path)",
-                              "kind": "invoke",
-                              "tool": "studio.workbench"
-                            },
-                            "kind": "button",
-                            "label": "Use old words",
-                            "primary": false
-                          },
-                          "indent": "$item.depth",
-                          "kind": "field",
-                          "label": "{$item.label}",
-                          "notice": {
-                            "actions": [],
-                            "detail": null,
-                            "text": "{$item.note}",
-                            "tone": "warning",
-                            "when": null
-                          },
-                          "when": "$item.row_kind == \"history_field\""
-                        },
-                        {
-                          "control": {
-                            "kind": "input",
-                            "multiline": true,
-                            "on_change": {
-                              "args": "object(\"op\", \"prompt\", \"value\", $local.value)",
-                              "kind": "invoke",
-                              "tool": "studio.workbench"
-                            },
-                            "on_submit": {
-                              "args": "object(\"op\", \"prompt\", \"value\", $local.value)",
-                              "kind": "invoke",
-                              "tool": "studio.workbench"
-                            },
-                            "placeholder": "Describe the image",
-                            "value": "$doc.workbench.draft.run_positive"
-                          },
-                          "kind": "field",
-                          "label": "",
-                          "when": "$item.row_kind == \"prompt\" && !$item.varies"
                         }
                       ]
+                    },
+                    {
+                      "control": {
+                        "kind": "input",
+                        "multiline": true,
+                        "on_change": {
+                          "args": "object(\"op\", \"prompt\", \"value\", $local.value)",
+                          "kind": "invoke",
+                          "tool": "studio.workbench"
+                        },
+                        "on_submit": {
+                          "args": "object(\"op\", \"prompt\", \"value\", $local.value)",
+                          "kind": "invoke",
+                          "tool": "studio.workbench"
+                        },
+                        "placeholder": "Add words for this run",
+                        "value": "$doc.workbench.run_positive"
+                      },
+                      "kind": "field",
+                      "label": "",
+                      "when": "!($doc.workbench.draft.mode == \"compare\" && $doc.workbench.draft.vary.target == \"prompt\")"
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "This run",
+                      "value": "Varies",
+                      "when": "$doc.workbench.draft.mode == \"compare\" && $doc.workbench.draft.vary.target == \"prompt\""
                     }
                   ],
                   "collapsible": false,
@@ -1170,6 +1712,24 @@
                       "layout": "rows",
                       "source": "filter($doc.workbench.build, $item.channel == \"positive\")",
                       "templates": [
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"open\", \"value\", object(\"route\", $item.route))",
+                            "kind": "invoke",
+                            "then_open": {
+                              "id": "library-asset",
+                              "kind": "page",
+                              "param": "{$item.route}"
+                            },
+                            "tool": "studio.workbench"
+                          },
+                          "badge": "{$item.badge}",
+                          "indent": "$item.depth",
+                          "kind": "caption",
+                          "label": "{$item.label}",
+                          "value": "{$item.text}",
+                          "when": "$item.route != \"\""
+                        },
                         {
                           "action": null,
                           "badge": "{$item.badge}",
@@ -1197,6 +1757,24 @@
                       "source": "filter($doc.workbench.build, $item.channel == \"negative\")",
                       "templates": [
                         {
+                          "action": {
+                            "args": "object(\"op\", \"open\", \"value\", object(\"route\", $item.route))",
+                            "kind": "invoke",
+                            "then_open": {
+                              "id": "library-asset",
+                              "kind": "page",
+                              "param": "{$item.route}"
+                            },
+                            "tool": "studio.workbench"
+                          },
+                          "badge": "{$item.badge}",
+                          "indent": "$item.depth",
+                          "kind": "caption",
+                          "label": "{$item.label}",
+                          "value": "{$item.text}",
+                          "when": "$item.route != \"\""
+                        },
+                        {
                           "action": null,
                           "badge": "{$item.badge}",
                           "indent": "$item.depth",
@@ -1222,7 +1800,7 @@
                           "tool": "studio.workbench"
                         },
                         "placeholder": "Add negative words for this run",
-                        "value": "$doc.workbench.draft.run_negative"
+                        "value": "$doc.workbench.run_negative"
                       },
                       "kind": "field",
                       "label": "",
@@ -1373,7 +1951,6 @@
                   ],
                   "collapsible": false,
                   "kind": "section",
-                  "modified": "$doc.workbench.draft.param_overrides.model != null",
                   "title": null
                 },
                 {
@@ -1400,6 +1977,63 @@
                       "when": "$doc.workbench.catalog_incomplete"
                     },
                     {
+                      "kind": "input",
+                      "multiline": false,
+                      "on_change": {
+                        "args": "object(\"op\", \"search_adapters\", \"target\", \"create\", \"value\", $local.value)",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "on_submit": {
+                        "args": "object(\"op\", \"search_adapters\", \"target\", \"create\", \"value\", $local.value)",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "placeholder": "Search adapters",
+                      "value": "$doc.adapter_search.create.query != null ? $doc.adapter_search.create.query : \"\"",
+                      "when": "$local.add_adapter"
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "",
+                      "value": "Showing the first 50",
+                      "when": "$local.add_adapter && $doc.adapter_search.create.more"
+                    },
+                    {
+                      "key": "$item.file",
+                      "kind": "list",
+                      "layout": "rows",
+                      "source": "$local.add_adapter ? $doc.adapter_search.create.results : null",
+                      "templates": [
+                        {
+                          "action": {
+                            "args": "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"weights\", $item.on_disk == true))",
+                            "kind": "invoke",
+                            "tool": "studio.workbench"
+                          },
+                          "image": null,
+                          "kind": "item",
+                          "progress": null,
+                          "status": null,
+                          "subtitle": "{$item.file}",
+                          "title": "{$item.label}",
+                          "value": "{$item.on_disk ? ($item.model != null ? $item.model : \"\") : \"Not on disk\"}"
+                        }
+                      ]
+                    },
+                    {
+                      "action": null,
+                      "badge": null,
+                      "indent": null,
+                      "kind": "caption",
+                      "label": "",
+                      "value": "No matching adapters",
+                      "when": "$local.add_adapter && len($doc.adapter_search.create.results) == 0"
+                    },
+                    {
                       "group_by": "$item.file",
                       "key": "$item.key",
                       "kind": "list",
@@ -1413,11 +2047,11 @@
                             {
                               "kind": "toggle",
                               "on_change": {
-                                "args": "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"enabled\", $local.value))",
+                                "args": "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"weights\", $local.value))",
                                 "kind": "invoke",
                                 "tool": "studio.workbench"
                               },
-                              "value": "$item.enabled"
+                              "value": "$item.weights"
                             },
                             {
                               "kind": "number",
@@ -1450,9 +2084,28 @@
                           "kind": "item",
                           "progress": null,
                           "status": null,
-                          "subtitle": "{$item.file}",
+                          "subtitle": "{$item.subtitle}",
                           "title": "{$item.label}",
                           "when": "$item.row_kind == \"controls\""
+                        },
+                        {
+                          "actions": [
+                            {
+                              "action": {
+                                "args": "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"weights\", false))",
+                                "kind": "invoke",
+                                "tool": "studio.workbench"
+                              },
+                              "kind": "button",
+                              "label": "Turn off weights",
+                              "primary": false
+                            }
+                          ],
+                          "detail": null,
+                          "kind": "notice",
+                          "text": "{$item.text}",
+                          "tone": "error",
+                          "when": "$item.row_kind == \"missing\""
                         },
                         {
                           "action": null,
@@ -1473,6 +2126,7 @@
                               "tool": "studio.workbench"
                             },
                             "options_source": "$item.set_options",
+                            "placeholder": "No words",
                             "value": "$item.active_sets"
                           },
                           "kind": "field",
@@ -1480,54 +2134,6 @@
                           "when": "$item.row_kind == \"words\""
                         }
                       ]
-                    },
-                    {
-                      "kind": "input",
-                      "multiline": false,
-                      "on_change": {
-                        "args": "object(\"op\", \"search_adapters\", \"target\", \"create\", \"value\", $local.value)",
-                        "kind": "invoke",
-                        "tool": "studio.workbench"
-                      },
-                      "on_submit": {
-                        "args": "object(\"op\", \"search_adapters\", \"target\", \"create\", \"value\", $local.value)",
-                        "kind": "invoke",
-                        "tool": "studio.workbench"
-                      },
-                      "placeholder": "Search adapters",
-                      "value": "$doc.adapter_search.create.query != null ? $doc.adapter_search.create.query : \"\"",
-                      "when": "$local.add_adapter"
-                    },
-                    {
-                      "key": "$item.file",
-                      "kind": "list",
-                      "layout": "rows",
-                      "source": "$local.add_adapter ? $doc.adapter_search.create.items : null",
-                      "templates": [
-                        {
-                          "action": {
-                            "args": "object(\"op\", \"set_adapter\", \"file\", $item.file, \"value\", object(\"enabled\", true))",
-                            "kind": "invoke",
-                            "tool": "studio.workbench"
-                          },
-                          "image": null,
-                          "kind": "item",
-                          "progress": null,
-                          "status": null,
-                          "subtitle": "{$item.file}",
-                          "title": "{$item.label}",
-                          "value": "{$item.uses}"
-                        }
-                      ]
-                    },
-                    {
-                      "action": null,
-                      "badge": null,
-                      "indent": null,
-                      "kind": "caption",
-                      "label": "",
-                      "value": "No matching adapters",
-                      "when": "$local.add_adapter && len($doc.adapter_search.create.items) == 0"
                     }
                   ],
                   "collapsible": true,
@@ -1605,7 +2211,32 @@
                   "title": null
                 },
                 {
-                  "actions": [],
+                  "actions": [
+                    {
+                      "action": {
+                        "args": "object(\"op\", \"mode\", \"value\", \"compare\")",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "kind": "button",
+                      "label": "Compare",
+                      "primary": false,
+                      "variant": "ghost",
+                      "when": "$doc.workbench.draft.mode == \"single\""
+                    },
+                    {
+                      "action": {
+                        "args": "object(\"op\", \"mode\", \"value\", \"single\")",
+                        "kind": "invoke",
+                        "tool": "studio.workbench"
+                      },
+                      "kind": "button",
+                      "label": "Exit compare",
+                      "primary": false,
+                      "variant": "ghost",
+                      "when": "$doc.workbench.draft.mode == \"compare\""
+                    }
+                  ],
                   "children": [
                     {
                       "action": null,
@@ -1689,17 +2320,7 @@
                         "tool": "studio.workbench"
                       },
                       "when": "$doc.workbench.controls.has_sampler"
-                    }
-                  ],
-                  "collapsible": true,
-                  "kind": "section",
-                  "open": false,
-                  "summary": "{$doc.workbench.controls.sampling_summary}",
-                  "title": "Sampling"
-                },
-                {
-                  "actions": [],
-                  "children": [
+                    },
                     {
                       "control": {
                         "kind": "choice",
@@ -1722,7 +2343,8 @@
                         "value": "$doc.workbench.controls.seed_mode"
                       },
                       "kind": "field",
-                      "label": "Seed"
+                      "label": "Seed",
+                      "when": "$doc.workbench.draft.mode == \"single\""
                     },
                     {
                       "control": {
@@ -1747,7 +2369,7 @@
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
-                      "when": "$doc.workbench.controls.seed_mode == \"fixed\""
+                      "when": "$doc.workbench.controls.seed_mode == \"fixed\" && $doc.workbench.draft.mode == \"single\""
                     },
                     {
                       "control": {
@@ -1769,17 +2391,9 @@
                         "args": "object(\"op\", \"reset_param\", \"field\", \"count\")",
                         "kind": "invoke",
                         "tool": "studio.workbench"
-                      }
-                    }
-                  ],
-                  "collapsible": false,
-                  "kind": "section",
-                  "title": null,
-                  "when": "$doc.workbench.draft.mode == \"single\""
-                },
-                {
-                  "actions": [],
-                  "children": [
+                      },
+                      "when": "$doc.workbench.draft.mode == \"single\""
+                    },
                     {
                       "control": {
                         "kind": "choice",
@@ -1802,9 +2416,12 @@
                       }
                     }
                   ],
-                  "collapsible": false,
+                  "collapsible": true,
                   "kind": "section",
-                  "title": null
+                  "modified": "$doc.workbench.sampling_modified",
+                  "open": false,
+                  "summary": "{$doc.workbench.sampling_summary}",
+                  "title": "Sampling"
                 }
               ]
             },
@@ -1987,6 +2604,61 @@
               ]
             },
             "title": "Save as recipe"
+          },
+          {
+            "data": {
+              "workbench": "state.workbench"
+            },
+            "id": "new-part",
+            "kind": "spec",
+            "param": "from",
+            "spec": {
+              "sections": [
+                {
+                  "actions": [
+                    {
+                      "action": {
+                        "kind": "open",
+                        "target": {
+                          "id": "create",
+                          "kind": "page",
+                          "param": null
+                        }
+                      },
+                      "kind": "button",
+                      "label": "Back to Create",
+                      "primary": false
+                    }
+                  ],
+                  "children": [
+                    {
+                      "control": {
+                        "kind": "input",
+                        "multiline": false,
+                        "on_submit": {
+                          "args": "object(\"target\", \"block\", \"block\", object(\"name\", $local.value, \"overlayable\", true))",
+                          "kind": "invoke",
+                          "then_open": {
+                            "id": "create",
+                            "kind": "page",
+                            "param": null
+                          },
+                          "tool": "studio.save"
+                        },
+                        "placeholder": "Part name",
+                        "value": "\"\""
+                      },
+                      "kind": "field",
+                      "label": "Name"
+                    }
+                  ],
+                  "collapsible": false,
+                  "kind": "section",
+                  "title": null
+                }
+              ]
+            },
+            "title": "New part"
           },
           {
             "data": {
@@ -4235,7 +4907,7 @@
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
-                      "options_source": "$doc.pickers.gallery_recipes",
+                      "options_source": "flat_map($doc.pickers.recipes, $item.value == \"-untitled\" ? object(\"value\", \"\", \"label\", \"All recipes\") : object(\"value\", $item.value, \"label\", $item.label))",
                       "placeholder": "Recipe",
                       "value": "$doc.gallery.recipe != null ? $doc.gallery.recipe : \"\""
                     },
@@ -4247,7 +4919,7 @@
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },
-                      "options_source": "$doc.pickers.gallery_models",
+                      "options_source": "concat(flat_map(take($doc.pickers.models, 1), object(\"value\", \"\", \"label\", \"All models\")), $doc.pickers.models)",
                       "placeholder": "Model",
                       "value": "$doc.gallery.model != null ? $doc.gallery.model : \"\"",
                       "when": "$doc.workbench.controls.single_model == null || $doc.gallery.model != null"
@@ -4449,7 +5121,7 @@
                           "kind": "notice",
                           "text": "{$item.summary.task.error != null && $item.summary.task.error != \"\" ? $item.summary.task.error : ($item.tool_name == \"studio.upscale\" ? \"Upscale failed\" : \"Generation failed\")}",
                           "tone": "error",
-                          "when": "$item.summary.task.done == 0 && $item.summary.args.from_workbench != true"
+                          "when": "$item.summary.task.done == 0 && $item.summary.args.base != \"workbench\""
                         },
                         {
                           "actions": [
@@ -4483,7 +5155,7 @@
                           "kind": "notice",
                           "text": "{$item.summary.task.error != null && $item.summary.task.error != \"\" ? $item.summary.task.error : \"Generation failed\"}",
                           "tone": "error",
-                          "when": "$item.summary.task.done == 0 && $item.summary.args.from_workbench == true"
+                          "when": "$item.summary.task.done == 0 && $item.summary.args.base == \"workbench\""
                         },
                         {
                           "actions": [
@@ -5736,7 +6408,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -6656,7 +7328,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -6808,6 +7480,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "",
           "primary_issue": {
             "action": null,
@@ -6822,7 +7495,7 @@
           "run_negative": "",
           "run_positive": "",
           "sampling_modified": false,
-          "sampling_summary": "Random · 1 image · 24 steps · CFG 4.0",
+          "sampling_summary": "Random · 1 image · 24 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -7997,7 +8670,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -8917,7 +9590,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -10378,7 +11051,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -11298,7 +11971,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -11649,6 +12322,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, coarse wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window",
           "primary_issue": {
             "action": {
@@ -11830,7 +12504,7 @@
           "run_negative": "",
           "run_positive": "Seated by a rain-streaked window",
           "sampling_modified": true,
-          "sampling_summary": "8208 · 1 image · 99 steps · CFG 4.0",
+          "sampling_summary": "8208 · 1 image · 99 steps",
           "show_notes": true,
           "slot_rows": [
             {
@@ -12395,6 +13069,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, coarse wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window",
           "primary_issue": null,
           "ready": true,
@@ -12567,7 +13242,7 @@
           "run_negative": "",
           "run_positive": "Seated by a rain-streaked window",
           "sampling_modified": true,
-          "sampling_summary": "8208 · 1 image · 24 steps · CFG 4.0",
+          "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -13359,7 +14034,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -14279,7 +14954,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -14608,6 +15283,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "editorial portrait, silver hair, amber eyes, coarse wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window",
           "primary_issue": {
             "action": null,
@@ -17635,6 +18311,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "silk scarf, leather gloves, Seated by a rain-streaked window",
           "primary_issue": {
             "action": null,
@@ -17686,7 +18363,7 @@
           "run_negative": "",
           "run_positive": "Seated by a rain-streaked window",
           "sampling_modified": true,
-          "sampling_summary": "8208 · 1 image · 24 steps · CFG 4.0",
+          "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": true,
           "slot_rows": [
             {
@@ -18084,6 +18761,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, coarse wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window",
           "primary_issue": null,
           "ready": true,
@@ -18256,7 +18934,7 @@
           "run_negative": "",
           "run_positive": "Seated by a rain-streaked window",
           "sampling_modified": true,
-          "sampling_summary": "8208 · 1 image · 24 steps · CFG 4.0",
+          "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -18826,6 +19504,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, coarse wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
           "primary_issue": {
             "action": null,
@@ -19000,7 +19679,12 @@
               "label": "Scene",
               "modified": true,
               "note": {
-                "action": null,
+                "action": {
+                  "label": "Dismiss",
+                  "op": "dismiss_orphan",
+                  "path": "orphan:scene=market"
+                },
+                "recreate": "orphan:scene=market",
                 "text": "Deleted since #1: Scene · Night market",
                 "tone": "warning"
               },
@@ -19025,7 +19709,7 @@
           "run_negative": "",
           "run_positive": "Seated by a rain-streaked window",
           "sampling_modified": true,
-          "sampling_summary": "8208 · 1 image · 24 steps · CFG 4.0",
+          "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": true,
           "slot_rows": [
             {
@@ -19293,359 +19977,6 @@
       "live_state": {
         "adapter_search": {
           "create": {
-            "items": [
-              {
-                "file": "r12-style.safetensors",
-                "label": "r12-style.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:r12-style.safetensors",
-                "uses": "1 use"
-              },
-              {
-                "file": "catalog-000.safetensors",
-                "label": "catalog-000.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-000.safetensors"
-              },
-              {
-                "file": "catalog-001.safetensors",
-                "label": "catalog-001.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-001.safetensors"
-              },
-              {
-                "file": "catalog-002.safetensors",
-                "label": "catalog-002.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-002.safetensors"
-              },
-              {
-                "file": "catalog-003.safetensors",
-                "label": "catalog-003.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-003.safetensors"
-              },
-              {
-                "file": "catalog-004.safetensors",
-                "label": "catalog-004.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-004.safetensors"
-              },
-              {
-                "file": "catalog-005.safetensors",
-                "label": "catalog-005.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-005.safetensors"
-              },
-              {
-                "file": "catalog-006.safetensors",
-                "label": "catalog-006.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-006.safetensors"
-              },
-              {
-                "file": "catalog-007.safetensors",
-                "label": "catalog-007.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-007.safetensors"
-              },
-              {
-                "file": "catalog-008.safetensors",
-                "label": "catalog-008.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-008.safetensors"
-              },
-              {
-                "file": "catalog-009.safetensors",
-                "label": "catalog-009.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-009.safetensors"
-              },
-              {
-                "file": "catalog-010.safetensors",
-                "label": "catalog-010.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-010.safetensors"
-              },
-              {
-                "file": "catalog-011.safetensors",
-                "label": "catalog-011.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-011.safetensors"
-              },
-              {
-                "file": "catalog-012.safetensors",
-                "label": "catalog-012.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-012.safetensors"
-              },
-              {
-                "file": "catalog-013.safetensors",
-                "label": "catalog-013.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-013.safetensors"
-              },
-              {
-                "file": "catalog-014.safetensors",
-                "label": "catalog-014.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-014.safetensors"
-              },
-              {
-                "file": "catalog-015.safetensors",
-                "label": "catalog-015.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-015.safetensors"
-              },
-              {
-                "file": "catalog-016.safetensors",
-                "label": "catalog-016.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-016.safetensors"
-              },
-              {
-                "file": "catalog-017.safetensors",
-                "label": "catalog-017.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-017.safetensors"
-              },
-              {
-                "file": "catalog-018.safetensors",
-                "label": "catalog-018.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-018.safetensors"
-              },
-              {
-                "file": "catalog-019.safetensors",
-                "label": "catalog-019.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-019.safetensors"
-              },
-              {
-                "file": "catalog-020.safetensors",
-                "label": "catalog-020.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-020.safetensors"
-              },
-              {
-                "file": "catalog-021.safetensors",
-                "label": "catalog-021.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-021.safetensors"
-              },
-              {
-                "file": "catalog-022.safetensors",
-                "label": "catalog-022.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-022.safetensors"
-              },
-              {
-                "file": "catalog-023.safetensors",
-                "label": "catalog-023.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-023.safetensors"
-              },
-              {
-                "file": "catalog-024.safetensors",
-                "label": "catalog-024.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-024.safetensors"
-              },
-              {
-                "file": "catalog-025.safetensors",
-                "label": "catalog-025.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-025.safetensors"
-              },
-              {
-                "file": "catalog-026.safetensors",
-                "label": "catalog-026.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-026.safetensors"
-              },
-              {
-                "file": "catalog-027.safetensors",
-                "label": "catalog-027.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-027.safetensors"
-              },
-              {
-                "file": "catalog-028.safetensors",
-                "label": "catalog-028.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-028.safetensors"
-              },
-              {
-                "file": "catalog-029.safetensors",
-                "label": "catalog-029.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-029.safetensors"
-              },
-              {
-                "file": "catalog-030.safetensors",
-                "label": "catalog-030.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-030.safetensors"
-              },
-              {
-                "file": "catalog-031.safetensors",
-                "label": "catalog-031.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-031.safetensors"
-              },
-              {
-                "file": "catalog-032.safetensors",
-                "label": "catalog-032.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-032.safetensors"
-              },
-              {
-                "file": "catalog-033.safetensors",
-                "label": "catalog-033.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-033.safetensors"
-              },
-              {
-                "file": "catalog-034.safetensors",
-                "label": "catalog-034.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-034.safetensors"
-              },
-              {
-                "file": "catalog-035.safetensors",
-                "label": "catalog-035.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-035.safetensors"
-              },
-              {
-                "file": "catalog-036.safetensors",
-                "label": "catalog-036.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-036.safetensors"
-              },
-              {
-                "file": "catalog-037.safetensors",
-                "label": "catalog-037.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-037.safetensors"
-              },
-              {
-                "file": "catalog-038.safetensors",
-                "label": "catalog-038.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-038.safetensors"
-              },
-              {
-                "file": "catalog-039.safetensors",
-                "label": "catalog-039.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-039.safetensors"
-              },
-              {
-                "file": "catalog-040.safetensors",
-                "label": "catalog-040.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-040.safetensors"
-              },
-              {
-                "file": "catalog-041.safetensors",
-                "label": "catalog-041.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-041.safetensors"
-              },
-              {
-                "file": "catalog-042.safetensors",
-                "label": "catalog-042.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-042.safetensors"
-              },
-              {
-                "file": "catalog-043.safetensors",
-                "label": "catalog-043.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-043.safetensors"
-              },
-              {
-                "file": "catalog-044.safetensors",
-                "label": "catalog-044.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-044.safetensors"
-              },
-              {
-                "file": "catalog-045.safetensors",
-                "label": "catalog-045.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-045.safetensors"
-              },
-              {
-                "file": "catalog-046.safetensors",
-                "label": "catalog-046.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-046.safetensors"
-              },
-              {
-                "file": "catalog-047.safetensors",
-                "label": "catalog-047.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-047.safetensors"
-              },
-              {
-                "file": "catalog-048.safetensors",
-                "label": "catalog-048.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-048.safetensors"
-              }
-            ],
             "more": true,
             "query": "",
             "results": [
@@ -21680,7 +22011,6 @@
           "subjects": []
         },
         "pickers": {
-          "all_parts": [],
           "gallery_adapters": [
             {
               "label": "All adapters",
@@ -21692,34 +22022,7 @@
               "value": "r12-style.safetensors"
             }
           ],
-          "gallery_models": [
-            {
-              "label": "All models",
-              "value": ""
-            },
-            {
-              "label": "anima-turbo",
-              "value": "anima-turbo"
-            }
-          ],
-          "gallery_recipes": [
-            {
-              "label": "All recipes",
-              "value": ""
-            },
-            {
-              "label": "Night Ferry",
-              "value": "ferry"
-            },
-            {
-              "label": "Pier Study",
-              "value": "pier"
-            },
-            {
-              "label": "R12 Harbor",
-              "value": "r12"
-            }
-          ],
+          "hidden_parts": [],
           "models": [
             {
               "label": "anima-turbo",
@@ -21956,6 +22259,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "harbor at dusk, harbor light, yellow rain coat, Lanterns on the deck",
           "primary_issue": null,
           "ready": true,
@@ -21990,7 +22294,7 @@
           "run_negative": "",
           "run_positive": "Lanterns on the deck",
           "sampling_modified": true,
-          "sampling_summary": "Random · 4 images · 28 steps · CFG 1.0",
+          "sampling_summary": "Random · 4 images · 28 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -22329,7 +22633,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2013,
             "session_archived": false,
@@ -22604,7 +22908,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2009,
             "session_archived": false,
@@ -23047,7 +23351,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2005,
             "session_archived": false,
@@ -23175,7 +23479,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -23303,7 +23607,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -23536,7 +23840,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -23761,6 +24065,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "harbor at dusk, harbor light, yellow rain coat, Lanterns on the deck",
           "primary_issue": null,
           "ready": true,
@@ -23795,7 +24100,7 @@
           "run_negative": "",
           "run_positive": "Lanterns on the deck",
           "sampling_modified": true,
-          "sampling_summary": "Random · 1 image · 28 steps · CFG 1.0",
+          "sampling_summary": "Random · 1 image · 28 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -23876,359 +24181,6 @@
       "live_state": {
         "adapter_search": {
           "create": {
-            "items": [
-              {
-                "file": "r12-style.safetensors",
-                "label": "r12-style.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:r12-style.safetensors",
-                "uses": "1 use"
-              },
-              {
-                "file": "catalog-000.safetensors",
-                "label": "catalog-000.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-000.safetensors"
-              },
-              {
-                "file": "catalog-001.safetensors",
-                "label": "catalog-001.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-001.safetensors"
-              },
-              {
-                "file": "catalog-002.safetensors",
-                "label": "catalog-002.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-002.safetensors"
-              },
-              {
-                "file": "catalog-003.safetensors",
-                "label": "catalog-003.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-003.safetensors"
-              },
-              {
-                "file": "catalog-004.safetensors",
-                "label": "catalog-004.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-004.safetensors"
-              },
-              {
-                "file": "catalog-005.safetensors",
-                "label": "catalog-005.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-005.safetensors"
-              },
-              {
-                "file": "catalog-006.safetensors",
-                "label": "catalog-006.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-006.safetensors"
-              },
-              {
-                "file": "catalog-007.safetensors",
-                "label": "catalog-007.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-007.safetensors"
-              },
-              {
-                "file": "catalog-008.safetensors",
-                "label": "catalog-008.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-008.safetensors"
-              },
-              {
-                "file": "catalog-009.safetensors",
-                "label": "catalog-009.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-009.safetensors"
-              },
-              {
-                "file": "catalog-010.safetensors",
-                "label": "catalog-010.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-010.safetensors"
-              },
-              {
-                "file": "catalog-011.safetensors",
-                "label": "catalog-011.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-011.safetensors"
-              },
-              {
-                "file": "catalog-012.safetensors",
-                "label": "catalog-012.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-012.safetensors"
-              },
-              {
-                "file": "catalog-013.safetensors",
-                "label": "catalog-013.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-013.safetensors"
-              },
-              {
-                "file": "catalog-014.safetensors",
-                "label": "catalog-014.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-014.safetensors"
-              },
-              {
-                "file": "catalog-015.safetensors",
-                "label": "catalog-015.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-015.safetensors"
-              },
-              {
-                "file": "catalog-016.safetensors",
-                "label": "catalog-016.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-016.safetensors"
-              },
-              {
-                "file": "catalog-017.safetensors",
-                "label": "catalog-017.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-017.safetensors"
-              },
-              {
-                "file": "catalog-018.safetensors",
-                "label": "catalog-018.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-018.safetensors"
-              },
-              {
-                "file": "catalog-019.safetensors",
-                "label": "catalog-019.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-019.safetensors"
-              },
-              {
-                "file": "catalog-020.safetensors",
-                "label": "catalog-020.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-020.safetensors"
-              },
-              {
-                "file": "catalog-021.safetensors",
-                "label": "catalog-021.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-021.safetensors"
-              },
-              {
-                "file": "catalog-022.safetensors",
-                "label": "catalog-022.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-022.safetensors"
-              },
-              {
-                "file": "catalog-023.safetensors",
-                "label": "catalog-023.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-023.safetensors"
-              },
-              {
-                "file": "catalog-024.safetensors",
-                "label": "catalog-024.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-024.safetensors"
-              },
-              {
-                "file": "catalog-025.safetensors",
-                "label": "catalog-025.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-025.safetensors"
-              },
-              {
-                "file": "catalog-026.safetensors",
-                "label": "catalog-026.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-026.safetensors"
-              },
-              {
-                "file": "catalog-027.safetensors",
-                "label": "catalog-027.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-027.safetensors"
-              },
-              {
-                "file": "catalog-028.safetensors",
-                "label": "catalog-028.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-028.safetensors"
-              },
-              {
-                "file": "catalog-029.safetensors",
-                "label": "catalog-029.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-029.safetensors"
-              },
-              {
-                "file": "catalog-030.safetensors",
-                "label": "catalog-030.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-030.safetensors"
-              },
-              {
-                "file": "catalog-031.safetensors",
-                "label": "catalog-031.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-031.safetensors"
-              },
-              {
-                "file": "catalog-032.safetensors",
-                "label": "catalog-032.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-032.safetensors"
-              },
-              {
-                "file": "catalog-033.safetensors",
-                "label": "catalog-033.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-033.safetensors"
-              },
-              {
-                "file": "catalog-034.safetensors",
-                "label": "catalog-034.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-034.safetensors"
-              },
-              {
-                "file": "catalog-035.safetensors",
-                "label": "catalog-035.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-035.safetensors"
-              },
-              {
-                "file": "catalog-036.safetensors",
-                "label": "catalog-036.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-036.safetensors"
-              },
-              {
-                "file": "catalog-037.safetensors",
-                "label": "catalog-037.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-037.safetensors"
-              },
-              {
-                "file": "catalog-038.safetensors",
-                "label": "catalog-038.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-038.safetensors"
-              },
-              {
-                "file": "catalog-039.safetensors",
-                "label": "catalog-039.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-039.safetensors"
-              },
-              {
-                "file": "catalog-040.safetensors",
-                "label": "catalog-040.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-040.safetensors"
-              },
-              {
-                "file": "catalog-041.safetensors",
-                "label": "catalog-041.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-041.safetensors"
-              },
-              {
-                "file": "catalog-042.safetensors",
-                "label": "catalog-042.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-042.safetensors"
-              },
-              {
-                "file": "catalog-043.safetensors",
-                "label": "catalog-043.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-043.safetensors"
-              },
-              {
-                "file": "catalog-044.safetensors",
-                "label": "catalog-044.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-044.safetensors"
-              },
-              {
-                "file": "catalog-045.safetensors",
-                "label": "catalog-045.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-045.safetensors"
-              },
-              {
-                "file": "catalog-046.safetensors",
-                "label": "catalog-046.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-046.safetensors"
-              },
-              {
-                "file": "catalog-047.safetensors",
-                "label": "catalog-047.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-047.safetensors"
-              },
-              {
-                "file": "catalog-048.safetensors",
-                "label": "catalog-048.safetensors",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:catalog-048.safetensors"
-              }
-            ],
             "more": true,
             "query": "",
             "results": [
@@ -26451,7 +26403,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2005,
             "session_archived": false,
@@ -26579,7 +26531,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -26707,7 +26659,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -26940,7 +26892,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -27158,7 +27110,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -27286,7 +27238,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -27519,7 +27471,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -27800,7 +27752,6 @@
           "images": null
         },
         "pickers": {
-          "all_parts": [],
           "gallery_adapters": [
             {
               "label": "All adapters",
@@ -27812,42 +27763,7 @@
               "value": "r12-style.safetensors"
             }
           ],
-          "gallery_models": [
-            {
-              "label": "All models",
-              "value": ""
-            },
-            {
-              "label": "anima-turbo",
-              "value": "anima-turbo"
-            },
-            {
-              "label": "anima-xl",
-              "value": "anima-xl"
-            }
-          ],
-          "gallery_recipes": [
-            {
-              "label": "All recipes",
-              "value": ""
-            },
-            {
-              "label": "Night Ferry",
-              "value": "ferry"
-            },
-            {
-              "label": "Lamp Study",
-              "value": "lamp"
-            },
-            {
-              "label": "Pier Study",
-              "value": "pier"
-            },
-            {
-              "label": "R12 Harbor",
-              "value": "r12"
-            }
-          ],
+          "hidden_parts": [],
           "models": [
             {
               "label": "anima-turbo",
@@ -28043,6 +27959,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "lighthouse lamp, Fog rolls past the lamp",
           "primary_issue": null,
           "ready": true,
@@ -28052,7 +27969,7 @@
           "run_negative": "",
           "run_positive": "Fog rolls past the lamp",
           "sampling_modified": true,
-          "sampling_summary": "Random · 2 images · 28 steps · CFG 1.0",
+          "sampling_summary": "Random · 2 images · 28 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -28238,7 +28155,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2018,
             "session_archived": false,
@@ -28369,7 +28286,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2017,
             "session_archived": false,
@@ -28644,7 +28561,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2013,
             "session_archived": false,
@@ -28919,7 +28836,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2009,
             "session_archived": false,
@@ -29362,7 +29279,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2005,
             "session_archived": false,
@@ -29490,7 +29407,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -29618,7 +29535,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -29851,7 +29768,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -29983,7 +29900,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -30216,7 +30133,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -30439,6 +30356,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "harbor at dusk, harbor light, yellow rain coat, Lanterns on the deck",
           "primary_issue": null,
           "ready": true,
@@ -30473,7 +30391,7 @@
           "run_negative": "",
           "run_positive": "Lanterns on the deck",
           "sampling_modified": true,
-          "sampling_summary": "Random · 1 image · 28 steps · CFG 1.0",
+          "sampling_summary": "Random · 1 image · 28 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -30668,7 +30586,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2017,
             "session_archived": false,
@@ -30943,7 +30861,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2013,
             "session_archived": false,
@@ -31218,7 +31136,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2009,
             "session_archived": false,
@@ -31661,7 +31579,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2005,
             "session_archived": false,
@@ -31789,7 +31707,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -31917,7 +31835,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -32150,7 +32068,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -32282,7 +32200,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2004,
             "session_archived": false,
@@ -32410,7 +32328,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2003,
             "session_archived": false,
@@ -32643,7 +32561,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -32880,7 +32798,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,
@@ -34149,17 +34067,6 @@
       "live_state": {
         "adapter_search": {
           "create": {
-            "items": [
-              {
-                "file": "fixture.safetensors",
-                "key": "film",
-                "label": "Portrait studies",
-                "model": null,
-                "on_disk": true,
-                "route": "adapter:film",
-                "uses": "3 uses"
-              }
-            ],
             "more": false,
             "query": "",
             "results": [
@@ -34613,7 +34520,6 @@
           "subjects": []
         },
         "pickers": {
-          "all_parts": [],
           "gallery_adapters": [
             {
               "label": "All adapters",
@@ -34625,38 +34531,7 @@
               "value": "fixture.safetensors"
             }
           ],
-          "gallery_models": [
-            {
-              "label": "All models",
-              "value": ""
-            },
-            {
-              "label": "image-model",
-              "value": "image-model"
-            },
-            {
-              "label": "fixed-model",
-              "value": "fixed-model"
-            }
-          ],
-          "gallery_recipes": [
-            {
-              "label": "All recipes",
-              "value": ""
-            },
-            {
-              "label": "Fixed Steps",
-              "value": "fixed"
-            },
-            {
-              "label": "Pinned Portrait",
-              "value": "pinned"
-            },
-            {
-              "label": "Winter Portraits",
-              "value": "portraits"
-            }
-          ],
+          "hidden_parts": [],
           "models": [
             {
               "label": "image-model",
@@ -35000,6 +34875,7 @@
               "value": ""
             }
           ],
+          "parts_token": "",
           "positive": "editorial portrait, warm colour grade, soft film grain, silver hair, amber eyes, wool coat, burgundy beret, gold embroidery, holding a book, Seated by a rain-streaked window, paper lanterns",
           "primary_issue": null,
           "ready": true,
@@ -35186,7 +35062,7 @@
           "run_negative": "",
           "run_positive": "Seated by a rain-streaked window",
           "sampling_modified": false,
-          "sampling_summary": "8208 · 1 image · 24 steps · CFG 4.0",
+          "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
           "slot_rows": [
             {
@@ -35740,7 +35616,7 @@
           "status": "done",
           "summary": {
             "args": {
-              "from_workbench": true
+              "base": "workbench"
             },
             "result_node_id": 2001,
             "session_archived": false,

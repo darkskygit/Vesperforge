@@ -422,9 +422,9 @@ function adaptersSummary(adapters) {
     else if ((row.active_sets?.length ?? 0) > 0) wordsOnly++
   }
   return [
+    missing ? `${missing} missing` : null,
     on ? `${on} on` : null,
     wordsOnly ? `${wordsOnly} words only` : null,
-    missing ? `${missing} missing` : null,
   ].filter(Boolean).join(" · ")
 }
 
