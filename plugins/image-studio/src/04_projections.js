@@ -246,7 +246,7 @@ function* workbenchProjection(data, catalog) {
   ].filter(Boolean)
   const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
   const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
-  const recipePicksModified = Object.keys(draft.picks ?? {}).some(key => !isOverlayPath(draft, key, embeddedBlocks))
+  const recipePicksModified = Object.keys(draft.picks ?? {}).some(key => !isOverlayPath(draft, key, embeddedBlocks) && !/\/region:/.test(key))
   const modified = recipePicksModified || Object.keys(draft.param_overrides ?? {}).length > 0 || adaptersModified
   const sampling = samplingProjection(resolved, controls, draft, effective)
   const adapterRows = resolved.adapters.flatMap(row => {
@@ -264,12 +264,7 @@ function* workbenchProjection(data, catalog) {
     }))
     return rows
   })
-  const buildRows = resolved.build.map((row, index) => ({
-    key: `word-${index}`, channel: row.channel, label: row.label, text: row.text,
-    badge: row.badge ?? (row.once ? "once" : row.pinned ? "pinned" : null),
-    once: Boolean(row.once), deduped: Boolean(row.deduped), depth: row.depth ?? 0, route: row.route ?? "",
-    ...(row.caption ? { caption: true } : {}), ...(row.pinned ? { pinned: true } : {}),
-  }))
+  const buildRows = buildRowsFromResolved(resolved)
   const sourceCount = resolved.build.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
@@ -279,6 +274,7 @@ function* workbenchProjection(data, catalog) {
     sampling_summary: sampling.sampling_summary, sampling_modified: sampling.sampling_modified,
     part_rows: resolved.part_rows ?? [{ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false }],
     rows: resolved.rows ?? [],
+    layout_note: resolved.layout_note ?? "",
     draft: {
       mode: draft.mode, locked_from_image: draft.locked_from_image,
       run_positive: draft.run_positive, run_negative: draft.run_negative,
@@ -460,6 +456,7 @@ function* detail(data, args, catalog) {
       parent_label: parent?.label ?? (!upscale ? null
         : provenance.parent_ordinal ? `#${provenance.parent_ordinal} unavailable` : "Unavailable"),
       compare_hashes: compareHashes,
+      ...imageDetailLayout(provenance),
     }
     shownImageState = value
   } else if (target === "new_item") {
@@ -552,6 +549,7 @@ function* detail(data, args, catalog) {
       order: target === "recipe" ? orderProjection(data, recipeSequence(asset), asset)
         : (target === "block" && Array.isArray(asset.sequence) ? orderProjection(data, asset.sequence, asset) : []),
       everywhere: target === "recipe" ? everywhereProjection(data, asset, catalog) : [],
+      regions: target === "block" ? blockDetailRegions(data, asset) : [],
       used_in: target === "slot" ? mountedIn(data, row.id).join(", ")
         : target === "block" ? blockMountedIn(data, row.id).join(", ") : "",
       shared_options: documents(data, "slots").filter(row => row.doc.value.shared)

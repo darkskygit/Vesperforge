@@ -186,7 +186,8 @@ function assetLinksProjection(data, catalog, target, row, asset) {
     }
     for (const { value } of Object.values(data.blocks ?? {})) {
       if ((value.slots ?? []).some(m => m.slot_id === row.id)
-        || (value.sequence ?? []).some(n => n.kind === "slot" && n.slot_id === row.id)) {
+        || (value.sequence ?? []).some(n => n.kind === "slot" && n.slot_id === row.id)
+        || (value.layout?.regions ?? []).some(r => r.bind === `slot:${row.id}`)) {
         parts.push({ label: value.name, route: `block:${value.id}`, note: "" })
       }
     }
@@ -449,7 +450,7 @@ function recipeSubjectBadge(data, recipe) {
 }
 
 function partSubjectBadge(data, block) {
-  if (block.layout) return "regions"
+  if (block.layout?.regions?.length) return "regions"
   const names = (block.subject_ids ?? []).map(id => data.subjects?.[id]?.value?.name).filter(Boolean)
   return names.join(", ")
 }

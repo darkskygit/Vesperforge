@@ -145,6 +145,20 @@ function* editWorkbench(data, args, caller) {
     writeStage(mutation, nextStage)
     return yield* commit(mutation, { lines: [nextRecipe.name] }, caller, false)
   }
+  if (args.op === "set_region_bind") {
+    const found = assetPath(data, args.path, "block")
+    const block = found.doc.value
+    if (!block.layout) fail(`Part '${block.name}' has no regions`)
+    const layout = normalizeLayout(block.layout)
+    const regionId = idOf(args.field)
+    const idx = layout.regions.findIndex(r => r.id === regionId)
+    if (idx < 0) fail(`Unknown region '${regionId}' in part '${block.name}'`)
+    const bound = resolveRegionBindInput(data, args.value, regionBindOptions(data, [], null, true))
+    const nextRegions = layout.regions.map((r, i) => i === idx ? { ...r, bind: bound === "self" ? null : bound } : r)
+    mutation.set("blocks", block.id, { ...block, layout: { ...layout, regions: nextRegions } })
+    checkGraph(data)
+    return yield* commit(mutation, { path: block.name, lines: [`~ ${block.name}`] }, caller)
+  }
   const recipe = activeRecipe(data)
   let draft = clone(stageFor(data))
   switch (args.op) {
@@ -167,6 +181,13 @@ function* editWorkbench(data, args, caller) {
     case "set_pick": {
       const catalog = yield* imageCatalog(true)
       const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
+      const reg = resolved.active_regions?.find(r => r.key === args.path)
+      if (reg) {
+        const bound = resolveRegionBindInput(data, args.value, reg.options)
+        if (bound === reg.defaultBind) delete draft.picks[reg.key]
+        else draft.picks[reg.key] = bound
+        break
+      }
       const row = choose(args.path, resolved.active, "slot")
       if (row.pinned) fail(`Slot '${row.path}' is pinned in this recipe`)
       if (draft.mode === "compare" && draft.vary?.target === row.key) fail("Use Compare to change this slot")
@@ -430,10 +451,6 @@ function* toolCall(name, args, caller, sessionUid = null) {
     if (caller === "agent" && !activeSession) fail("Image upscale requires an active chat session")
     return yield* upscaleImage(args, caller === "agent" ? activeSession : null)
   }
-  if (name === "studio.delete_images") {
-    if (caller === "agent" && !activeSession) fail("Deleting images requires an active chat session")
-    return yield* deleteImages(args, caller === "agent" ? activeSession : null)
-  }
   if (name === "studio.look") return yield* lookImages(args, activeSession)
   if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
   if (name === "studio.save" && args.target === "keep") {
@@ -446,6 +463,10 @@ function* toolCall(name, args, caller, sessionUid = null) {
       if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
       return yield* withCasRetry(data => saveTool(data, args, caller))
     case "studio.delete":
+      if (args.target === "images") {
+        if (caller === "agent" && !activeSession) fail("Deleting images requires an active chat session")
+        return yield* deleteImages(args, caller === "agent" ? activeSession : null)
+      }
       return yield* withCasRetry(function* (data) {
         const mutation = new Mutation(data)
         const change = deleteAsset(mutation, args)
@@ -484,7 +505,7 @@ function runNext() {
   drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
-    if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.from_workbench)) && !result.is_error &&
+    if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && (task.args?.from_workbench || task.args?.base === "workbench"))) && !result.is_error &&
       !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })

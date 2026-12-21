@@ -27,7 +27,7 @@ function* deleteImages(args, sessionUid = null) {
   return { content: `Deleted ${ordinals.length} ${ordinals.length === 1 ? "image" : "images"}` }
 }
 
-const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "from_workbench"]
+const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "from_workbench", "base", "overlays", "lock_seed"]
 function* historicalItems(args, catalog, preview) {
   const replay = Boolean(args.replay_of)
   const mode = replay ? "replay_of" : "vary_of"
@@ -75,8 +75,8 @@ function* historicalItems(args, catalog, preview) {
   }, image.provenance?.picks ?? [])}` }
 }
 function planKey(item) {
-  const { operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors } = item.request
-  return JSON.stringify([operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors, item.input_blob])
+  const { operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors, regions } = item.request
+  return JSON.stringify([operation, model, prompt, negative_prompt, size, steps, cfg, sampler, scale, loras, post_processors, regions, item.input_blob])
 }
 function* planItems(generation) {
   const reports = []
@@ -102,7 +102,7 @@ function* planItems(generation) {
   const peak = Math.max(0, ...reports.map(report => report.estimated_memory?.peak_bytes ?? 0))
   return { valid: !unique.some(note => note.severity === "error"), issues: unique, peak_bytes: peak, reports }
 }
-const MODIFY_CONFLICTS = ["recipe", "picks", "from_workbench"]
+const MODIFY_CONFLICTS = ["recipe", "picks", "from_workbench", "base", "overlays", "lock_seed"]
 function* modifyItems(data, catalog, args, preview) {
   const conflicts = MODIFY_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
   if (conflicts.length) {
@@ -202,47 +202,21 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   const modes = ["replay_of", "vary_of", "modify_of"].filter(key => Boolean(args[key]))
   if (modes.length > 1) fail("Choose only one of replay_of, vary_of or modify_of")
   let generation
+  let droppedPicks = []
   if (args.replay_of || args.vary_of) {
     generation = yield* historicalItems(args, catalog, planOnly)
   } else if (args.modify_of) {
     generation = yield* modifyItems(data, catalog, args, planOnly)
   } else {
-    const active = args.from_workbench ? activeRecipe(data) : null
-    const recipe = args.recipe != null ? recipeByName(data, args.recipe) : (active ?? EMPTY_RECIPE)
-    const useSavedDraft = Boolean(args.from_workbench) && (!active || recipe.id === active.id)
-    let draft = useSavedDraft ? stageFor(data) : emptyStage(recipe.id)
-    draft = {
-      ...draft, mode: args.vary ? "compare" : draft.mode, vary: args.vary ?? draft.vary,
-      run_positive: args.prompt ?? draft.run_positive, run_negative: args.negative_prompt ?? draft.run_negative,
-      param_overrides: { ...draft.param_overrides, ...args.params },
-      adapter_overrides: adapterOptions(draft.adapter_overrides, args.adapters, data, args.params?.model ?? draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null),
-    }
-    draft = draftWithPicks(data, catalog, recipe, draft, args.picks)
-    generation = generationItems(data, catalog, recipe, draft, Math.random, planOnly)
+    const resolvedBase = yield* resolveBaseState(data, catalog, args)
+    droppedPicks = resolvedBase.dropped_picks
+    generation = generationItems(data, catalog, resolvedBase.recipe, resolvedBase.draft, Math.random, planOnly)
   }
   const report = yield* planItems(generation)
-  if (planOnly) {
-    const lines = [report.valid ? "Ready" : "Blocked", ...report.issues.map(note => note.message), generation.summary]
-    if (!generation.summary.includes("(seed ") && generation.cells.some(cell => cell.item.request.operation !== "upscale")) {
-      const seeds = generation.cells.map(cell => cell.item.request.seed)
-      if (seeds.every(value => value == null)) lines.push("Seed: random")
-      else if (seeds.every(value => value === seeds[0])) lines.push(`Seed: ${seeds[0]}`)
-      else if (seeds.every(value => value != null)) lines.push(`Seed: ${seeds.join(", ")}`)
-    }
-    if (report.peak_bytes) lines.push(`Peak memory ${report.peak_bytes} bytes`)
-    for (const { resolved, item } of generation.cells) {
-      if (item.label) lines.push(item.label)
-      if (resolved) {
-        for (const row of resolved.build) {
-          lines.push(`${"  ".repeat(row.depth)}${row.label} · ${row.channel === "negative" ? "Avoid: " : ""}${row.text}${row.deduped ? " (duplicate)" : ""}`)
-        }
-        for (const adapter of resolved.request.loras) lines.push(`  Adapter ${adapter.path} × ${adapter.scale}`)
-      }
-    }
-    return { content: lines.join("\n") }
-  }
+  if (planOnly) return formatPlanResult(generation, report, droppedPicks)
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
-  if (caller === "ui" && args.from_workbench && !args.replay_of && !args.vary_of && !args.modify_of) {
+  const fromWorkbench = Boolean(args.from_workbench || args.base === "workbench")
+  if (caller === "ui" && fromWorkbench && !args.replay_of && !args.vary_of && !args.modify_of) {
     const currentStage = stageFor(data)
     if (Object.keys(currentStage.switch_notes ?? {}).length) {
       const mutation = new Mutation(data)
@@ -250,7 +224,14 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
       yield* commit(mutation, { lines: ["Cleared switch notes"] }, "ui", false)
     }
   }
-  return backendTask(generation.cells.map(cell => cell.item), generation.summary)
+  const firstLayoutNote = generation.cells[0]?.resolved?.layout_note ?? generation.resolved?.layout_note ?? ""
+  const extraLines = [
+    ...(firstLayoutNote ? [firstLayoutNote] : []),
+    ...droppedPicks.map(drop => `Dropped: ${drop.reason}`),
+  ]
+  const summary = extraLines.length ? `${generation.summary}\n${extraLines.join("\n")}` : generation.summary
+  const task = backendTask(generation.cells.map(cell => cell.item), summary)
+  return droppedPicks.length ? { ...task, dropped_picks: droppedPicks } : task
 }
 function backendTask(items, summary) {
   const key = `studio-${Date.now()}-${nextSerial()}-${randomSeed()}`
@@ -306,8 +287,10 @@ function* upscaleImage(args, sessionUid = null) {
   const items = images.map(image => {
     const request = { operation: "upscale", model: args.model, scale: args.scale }
     const source = image.provenance ?? {}
+    const hasRegionsPrompt = Array.isArray(source.frozen_request?.regions)
+      && source.frozen_request.regions.some(r => typeof r?.prompt === "string" && r.prompt.trim())
     const generated = source.frozen_request?.operation !== "upscale"
-      && Boolean(image.result?.effective?.prompt ?? source.frozen_request?.prompt)
+      && (Boolean(image.result?.effective?.prompt ?? source.frozen_request?.prompt) || hasRegionsPrompt)
     return { request, input_blob: image.blob_hash, provenance: {
       ...source, frozen_request: request, parent_blob_hash: image.blob_hash, parent_ordinal: image.ordinal ?? null,
       origin_blob_hash: source.derivation === "upscale" ? source.origin_blob_hash ?? null : image.blob_hash,
@@ -507,6 +490,7 @@ function* readTool(data, args, sessionUid = null) {
     }
     return { content: [...change.lines, `${count} historical images unchanged`, preflight].join("\n") }
   }
+  if (section === "compose") return yield* readCompose(data, yield* imageCatalog(true), args)
   const catalog = ["overview", "adapters", "lookup", "models", "workbench"].includes(section) ? yield* imageCatalog(true) : null
   if (section === "lookup") return lookupSubjects(data, catalog, args)
   const depth = args.depth == null ? MAX_SLOT_DEPTH : integer(args.depth, 1, MAX_SLOT_DEPTH, "Depth")

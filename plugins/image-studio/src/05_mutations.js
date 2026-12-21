@@ -356,7 +356,8 @@ function mountedIn(data, slotId) {
   }
   for (const { value: block } of Object.values(data.blocks ?? {})) {
     if ((block.slots ?? []).some(mount => mount.slot_id === slotId)
-      || (block.sequence ?? []).some(node => node.kind === "slot" && node.slot_id === slotId)) references.push(block.name)
+      || (block.sequence ?? []).some(node => node.kind === "slot" && node.slot_id === slotId)
+      || (block.layout?.regions ?? []).some(region => region.bind === `slot:${slotId}`)) references.push(block.name)
   }
   for (const { value: slot } of Object.values(data.slots)) {
     if ((slot.include_slots ?? []).includes(slotId)) references.push(slot.label)
@@ -556,8 +557,9 @@ function saveDraft(mutation, recipe, draft, args) {
   delete params.model
   if (params.size_mode === "custom") params.size_mode = "pixels"
   const embeddedBlocks = recipeEmbeddedBlockIds(mutation.data, recipe)
-  const recipePicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => !isOverlayPath(draft, path, embeddedBlocks)))
-  const overlayPicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => isOverlayPath(draft, path, embeddedBlocks)))
+  const isStageOnly = path => isOverlayPath(draft, path, embeddedBlocks) || /\/region:/.test(path)
+  const recipePicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => !isStageOnly(path)))
+  const overlayPicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => isStageOnly(path)))
   const defaults = { ...recipe.defaults, ...recipePicks }
   // A deleted image pick is temporary. Retain the persisted default for that path.
   for (const orphan of draft.orphaned_picks ?? []) {

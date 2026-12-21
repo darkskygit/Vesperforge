@@ -745,12 +745,12 @@ test("Gallery keeps attachment filters and protects the whole selection from del
   eq(fixture.state.gallery_selection.hashes, [kept, other])
   eq(fixture.state.gallery_selection.labels, ["#1", "#2"])
   eq(fixture.state.gallery_selection.protected, true)
-  bad("delete_images", { ordinals: [1, 2] }, /Kept images cannot be deleted/, "ui")
+  bad("delete", { target: "images", ordinals: [1, 2] }, /Kept images cannot be deleted/, "ui")
   eq(batch.attachments.length, 2)
   assert(!fixture.calls.some(frame => frame.method === "receipts.delete_attachments"))
   wb("keep_image", { image: "#1", value: false })
   eq(fixture.state.gallery_selection.protected, false)
-  ok("delete_images", { ordinals: [1, 2] }, "ui")
+  ok("delete", { target: "images", ordinals: [1, 2] }, "ui")
   const deletions = fixture.calls.filter(frame => frame.method === "receipts.delete_attachments")
   eq(deletions.map(frame => frame.params.selectors), [[{ ordinal: 1 }, { ordinal: 2 }]])
   eq(batch.attachments.length, 0)
@@ -1087,14 +1087,14 @@ test("Deleting an original clears its shown detail and turns off settings and re
   receiptFrom(ok("upscale", { image: "#1", model: "upscale-a" }, "ui").backend_task.items[0], 2)
   receiptFrom(ok("upscale", { image: "#2", model: "upscale-a" }, "ui").backend_task.items[0], 3)
   wb("open", { value: { target: "image", path: "#3" } })
-  ok("delete_images", { ordinals: [1] }, "ui")
+  ok("delete", { target: "images", ordinals: [1] }, "ui")
   eq(fixture.state.image, {})
   wb("open", { value: { target: "image", path: "#3" } })
   eq([fixture.state.image.parent_available, fixture.state.image.settings_available, fixture.state.image.replay_available],
     [true, false, true])
   bad("workbench", { op: "use_settings", image: "#3" }, /Original image is unavailable/, "ui")
   bad("workbench", { op: "save_as_recipe", image: "#3", value: "Lost" }, /Original image is unavailable/, "ui")
-  ok("delete_images", { ordinals: [2] }, "ui")
+  ok("delete", { target: "images", ordinals: [2] }, "ui")
   eq(fixture.state.image, {})
   wb("open", { value: { target: "image", path: "#3" } })
   const shown = fixture.state.image
@@ -1103,7 +1103,7 @@ test("Deleting an original clears its shown detail and turns off settings and re
   eq(shown.replay_note, "Original image is unavailable")
   bad("generate", { replay_of: "#3" }, /Original image is unavailable/)
   receiptFrom({ request: { seed: 9 }, provenance: { recipe_id: "r" } }, 4)
-  ok("delete_images", { ordinals: [4] }, "ui")
+  ok("delete", { target: "images", ordinals: [4] }, "ui")
   eq(fixture.state.image, shown)
 })
 test("replay_of and vary_of reject conflicting parameters and enforce digest blockers", () => {
@@ -1177,9 +1177,9 @@ test("ordinal routing separates identical blob hashes on open and delete", () =>
   }] })
   wb("open", { value: { target: "image", path: "#1" } })
   eq([fixture.state.image.ordinal, fixture.state.image.ref], [1, "#1"])
-  ok("delete_images", { ordinals: [2] }, "ui")
+  ok("delete", { target: "images", ordinals: [2] }, "ui")
   eq(fixture.state.image.ordinal, 1)
-  ok("delete_images", { ordinals: [1] }, "ui")
+  ok("delete", { target: "images", ordinals: [1] }, "ui")
   eq(fixture.state.image, {})
 })
 test("parallel incremental saves preserve sibling items, word groups and recipe fields with CAS retry", () => {
@@ -1414,21 +1414,23 @@ test("multi-model @<model> adapter keys support acknowledge and narrow-screen de
   ok("save", { target: "adapter", path: "shared@image-a", adapter: { file: "shared.safetensors", default_scale: 0.55 } }, "ui")
   eq(fixture.collections.adapters.shared.value.default_scale, 0.55)
 })
-test("agent studio.delete_images enforces calling session fence while ui gallery deletes globally", () => {
+test("agent studio.delete target images enforces calling session fence while ui gallery deletes globally", () => {
   composition()
   const gen = ok("generate", { recipe: "portraits", params: { seed: 91 } }).backend_task.items[0]
   const h1 = receiptFrom(gen, 51)
   const h2 = receiptFrom(gen, 52)
   assert(h1 && h2)
+  // Removed studio.delete_images tool is rejected.
+  bad("delete_images", { ordinals: [51] }, /Unknown Image Studio tool/, "agent", "session-51")
   // Agent without sessionUid fails closed and never falls back to global deletion.
-  bad("delete_images", { ordinals: [52] }, /active chat session/, "agent", null)
-  bad("delete_images", { ordinals: [52] }, /active chat session/, "agent", "   ")
+  bad("delete", { target: "images", ordinals: [52] }, /active chat session/, "agent", null)
+  bad("delete", { target: "images", ordinals: [52] }, /active chat session/, "agent", "   ")
   // Agent in session-51 cannot delete session-52's image.
-  bad("delete_images", { ordinals: [52] }, /unavailable in this chat/, "agent", "session-51")
+  bad("delete", { target: "images", ordinals: [52] }, /unavailable in this chat/, "agent", "session-51")
   // Agent in session-51 can delete session-51's own image.
-  ok("delete_images", { ordinals: [51] }, "agent", "session-51")
+  ok("delete", { target: "images", ordinals: [51] }, "agent", "session-51")
   // UI caller can still delete session-52's image globally.
-  ok("delete_images", { ordinals: [52] }, "ui", null)
+  ok("delete", { target: "images", ordinals: [52] }, "ui", null)
 })
 test("agent studio.upscale and studio.save keep enforce calling session fence while ui remains global", () => {
   composition()
@@ -1987,17 +1989,20 @@ test("Persistent scale 0 adapter with use_sets borrows words offline without mis
   assert(planned.content.includes("heavy wool coat"), `expected borrowed words, got: ${planned.content}`)
   assert(!planned.content.includes("uninstalled.safetensors"), `should not load uninstalled lora: ${planned.content}`)
 })
-test("from_workbench true with a different recipe uses a fresh empty draft instead of stale hidden draft", () => {
+test("from_workbench true with a different recipe switches cleanly while base defaults stays fresh", () => {
   composition()
   ok("save", { target: "recipe", recipe: { name: "Landscapes", prefix: { positive: "misty mountains" } } })
   wb("switch", { value: "landscapes" })
-  wb("prompt", { value: "stale hidden landscape note" })
+  wb("prompt", { value: "workbench run note" })
   wb("set_param", { field: "steps", value: 33 })
   wb("switch", { value: "portraits" })
-  const planned = ok("plan", { from_workbench: true, recipe: "landscapes" })
-  assert(planned.content.includes("misty mountains"), `expected landscapes prompt, got: ${planned.content}`)
-  assert(!planned.content.includes("stale hidden landscape note"), `leaked stale draft note: ${planned.content}`)
-  assert(!planned.content.includes("33 steps"), `leaked stale draft steps: ${planned.content}`)
+  const fromWb = ok("plan", { from_workbench: true, recipe: "landscapes" })
+  assert(fromWb.content.includes("misty mountains"), `expected landscapes prompt, got: ${fromWb.content}`)
+  assert(fromWb.content.includes("workbench run note"), `expected sticky workbench run note, got: ${fromWb.content}`)
+  const fromDef = ok("plan", { base: "defaults", recipe: "landscapes" })
+  assert(fromDef.content.includes("misty mountains"), `expected landscapes prompt, got: ${fromDef.content}`)
+  assert(!fromDef.content.includes("workbench run note"), `leaked workbench note into defaults: ${fromDef.content}`)
+  assert(!fromDef.content.includes("33 steps"), `leaked workbench steps into defaults: ${fromDef.content}`)
 })
 
 test("blocks CRUD, undo, cycle guard, overlayable picker split and detail projection", () => {
@@ -2753,7 +2758,7 @@ test("subject and adapter projections: pickers, library subjects, detail links, 
   reset()
   ok("save", { target: "subject", subject: { id: "jia", name: "Jia", series: "Starport Chronicle", aliases: ["甲", "Jia v2", "Extra"] } })
   ok("save", { target: "block", block: { id: "rain-stop", name: "Rain Stop", overlayable: true, positive: "rainy bus stop", subject_ids: ["jia"] } })
-  ok("save", { target: "block", block: { id: "win-layout", name: "Two at Window", overlayable: true, positive: "window", subject_ids: ["jia"], layout: { regions: [] } } })
+  ok("save", { target: "block", block: { id: "win-layout", name: "Two at Window", overlayable: true, positive: "window", subject_ids: ["jia"], layout: { regions: [{ id: "main", label: "Main", rect: [0, 0, 1, 1] }] } } })
   ok("save", { target: "adapter", path: "jia-off", adapter: { file: "characters/jia_v2.safetensors", label: "Jia (Anima v2)", recommended_scale: 0.7, aliases: ["甲"], subject_ids: ["jia"] } })
   ok("save", { target: "recipe", recipe: { id: "jia-moss", name: "Jia · MOSS", model: "image-a", subject_ids: ["jia"], prefix: { positive: "portrait" } } })
   ok("save", { target: "recipe", recipe: { id: "plain-rec", name: "Plain", model: "image-a", prefix: { positive: "landscape" } } })
@@ -3010,6 +3015,449 @@ test("R2: deleteSubject with 70 linked assets chunks commit and undo, Rename sup
   bad("save", { target: "subject", path: "mega-dup", subject: { name: "Mega Prime", series: "Saga" } }, /already exists/)
   ok("save", { target: "subject", subject: { name: "Mega Prime", series: "Other Saga" } })
   bad("save", { target: "subject", subject: { name: "Mega Prime", aliases: ["X"] } }, /Ambiguous subject/)
+})
+
+test("L1 migration parity: multiline, trailing comma, explicit join_before/neg_join_before, empty block zero dangling sep, origin_key dedup", () => {
+  reset()
+  ok("save", { target: "block", block: { id: "lead", name: "Lead", positive: "line one\nline two,", negative: "blurry," } })
+  ok("save", { target: "block", block: { id: "empty-blk", name: "Empty", positive: "   ", negative: "" } })
+  ok("save", { target: "block", block: { id: "tail", name: "Tail", positive: "soft light", negative: "lowres" } })
+  ok("save", { target: "block", block: { id: "wrap-lead", name: "Wrap Lead", sequence: [{ kind: "block", block_id: "lead" }] } })
+  ok("save", { target: "recipe", recipe: {
+    id: "l1-rec", name: "L1 Parity", model: "image-a",
+    sequence: [
+      { kind: "block", block_id: "lead" },
+      { kind: "block", block_id: "empty-blk", join_before: "\n\n", neg_join_before: " | " },
+      { kind: "block", block_id: "tail" },
+      { kind: "inline", positive: "explicit break", negative: "bad hands", join_before: "\n", neg_join_before: ", " },
+      { kind: "block", block_id: "wrap-lead" },
+      { kind: "inline", positive: "explicit break", join_before: " " },
+      { kind: "run_prompt" },
+    ],
+  } })
+  const planned = ok("plan", { base: "defaults", recipe: "l1-rec", prompt: "extra note" })
+  // Default join strips boundary trailing comma on non-empty join; empty block emits zero dangling separator;
+  // explicit join_before/neg_join_before preserved byte-for-byte; duplicate origin_key (block:lead) deduped; inline repeats allowed.
+  eq(planned.positive, "line one\nline two, soft light\nexplicit break explicit break, extra note")
+  eq(planned.negative, "blurry, lowres, bad hands")
+  assert(planned.build.some(row => row.label === "Part · Lead" && row.once === true && row.deduped === true))
+  // Explicit join_before preserves trailing comma byte-for-byte when not using default ", ".
+  ok("save", { target: "recipe", recipe: {
+    id: "l1-explicit", name: "L1 Explicit", model: "image-a",
+    sequence: [
+      { kind: "inline", positive: "alpha," },
+      { kind: "inline", positive: "beta", join_before: "\n" },
+    ],
+  } })
+  const exp = ok("plan", { base: "defaults", recipe: "l1-explicit" })
+  eq(exp.positive, "alpha,\nbeta")
+})
+
+test("L2 migration parity: include_slots disambiguation, auto_attach suppression, @block/slot isolation, recipe switch, subjects lookup and offline adapter words", () => {
+  reset()
+  ok("save", { target: "subject", subject: { id: "jia", name: "Jia", series: "Starport", aliases: ["Jia-S"] } })
+  ok("save", { target: "slot", slot: {
+    id: "common-outfits", label: "Common Outfits", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", default_none: true },
+    items: [
+      { id: "coat", label: "Rain Coat", positive: "yellow rain coat" },
+      { id: "uniform", label: "Common Uniform", positive: "standard uniform" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "jia-outfits", label: "Outfit", shared: true, allow_none: false, default: ["coat"],
+    include_slots: ["common-outfits"], subject_ids: ["jia"],
+    items: [
+      { id: "coat", label: "Cruise Coat", positive: "navy cruise coat" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "expr", label: "Expression", shared: true, allow_none: true, default: [],
+    auto_attach: { scope: "all", default_none: true },
+    items: [
+      { id: "smile", label: "Smile", positive: "gentle smile" },
+      { id: "serious", label: "Serious", positive: "serious gaze" },
+    ],
+  } })
+  ok("save", { target: "block", block: {
+    id: "rain-scene", name: "Rain Scene", overlayable: true, positive: "rainy street",
+    slots: [{ slot_id: "expr", mount_id: "expr" }], defaults: { expr: ["serious"] },
+  } })
+  ok("save", { target: "adapter", path: "jia-off", adapter: {
+    file: "offline/jia_v2.safetensors", label: "Jia Offline", aliases: ["jia-lora"],
+    subject_ids: ["jia"], default_scale: 0.8, recommended_scale: 0.7, default_sets: ["look"],
+    prompt_sets: [{ id: "look", label: "Look", positive: "silver braids, blue eyes" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "jia-rec", name: "Jia", model: "image-a", subject_ids: ["jia"],
+    sequence: [
+      { kind: "inline", positive: "portrait of Jia" },
+      { kind: "slot", slot_id: "jia-outfits", mount_id: "outfit" },
+      { kind: "overlays" },
+      { kind: "run_prompt" },
+    ],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "yi-rec", name: "Yi", model: "image-a",
+    sequence: [
+      { kind: "inline", positive: "portrait of Yi" },
+      { kind: "slot", slot_id: "common-outfits", mount_id: "outfit", default: ["uniform"] },
+      { kind: "overlays" },
+      { kind: "run_prompt" },
+    ],
+  } })
+  // include_slots disambiguates colliding id via common-outfits:coat; auto_attach suppresses common-outfits on jia-rec.
+  wb("switch", { value: "jia-rec" })
+  const outfitRow = fixture.state.workbench.rows.find(r => r.key === "outfit")
+  assert(outfitRow.options.some(o => o.value === "coat" && o.label === "Cruise Coat"))
+  assert(outfitRow.options.some(o => o.value === "common-outfits:coat" && o.label === "Rain Coat"))
+  assert(!fixture.state.workbench.rows.some(r => r.key === "common-outfits"))
+  // Overlay same-name slot @rain-scene/expr isolated from recipe auto_attach expr.
+  wb("add_part", { value: "rain-scene" })
+  wb("set_pick", { path: "expr", value: "smile" })
+  assert(fixture.state.workbench.positive.includes("gentle smile"))
+  assert(fixture.state.workbench.positive.includes("serious gaze"))
+  // Switch recipe: exclusive Cruise Coat falls back with note; overlay & shared expr preserved.
+  wb("switch", { value: "yi-rec" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "expr").value, "smile")
+  assert(fixture.state.workbench.part_rows.some(p => p.value === "rain-scene"))
+  // Lookup by subject alias aggregates recipes, slots, adapters.
+  const lookup = ok("read", { section: "lookup", query: "Jia-S" })
+  assert(lookup.content.includes("Jia · Starport"))
+  assert(lookup.content.includes("Jia Offline (Not on disk)"))
+  // Offline adapter borrows words with weights: false and passes planning cleanly.
+  const offPlan = ok("plan", {
+    base: "defaults", recipe: "jia-rec",
+    adapters: [{ file: "jia-lora", weights: false, use_sets: ["look"] }],
+  })
+  assert(offPlan.content.startsWith("Ready"), offPlan.content)
+  assert(offPlan.positive.includes("silver braids, blue eyes"))
+})
+
+test("L3 migration parity: stateless studio.plan/generate, read(compose) == workbench.rows, dropped_picks, lock_seed, zero stage mutation and delete fence", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "shared-wear", label: "Common", shared: true, allow_none: true, default: [],
+    items: [{ id: "scarf", label: "Scarf", positive: "red scarf" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "a-only", label: "Style", shared: true, allow_none: false, default: ["velvet"],
+    include_slots: ["shared-wear"],
+    items: [{ id: "velvet", label: "Velvet", positive: "velvet cloak" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "b-only", label: "Style", shared: true, allow_none: false, default: ["linen"],
+    include_slots: ["shared-wear"],
+    items: [{ id: "linen", label: "Linen", positive: "linen shirt" }],
+  } })
+  ok("save", { target: "block", block: { id: "hidden-part", name: "Hidden Lens", overlayable: false, positive: "50mm lens" } })
+  ok("save", { target: "block", block: {
+    id: "rain-part", name: "Rain", overlayable: true, positive: "raindrops",
+    slots: [{ slot_id: "shared-wear", mount_id: "acc" }], defaults: { acc: [] },
+  } })
+  ok("save", { target: "adapter", path: "film-a", adapter: {
+    file: "mix.safetensors", label: "Film A", aliases: ["film-alias"], default_scale: 0.6,
+    default_sets: ["grain"], prompt_sets: [{ id: "grain", label: "Grain", positive: "film grain" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "rec-a", name: "Alpha", model: "image-a",
+    sequence: [{ kind: "inline", positive: "hero A" }, { kind: "slot", slot_id: "a-only", mount_id: "style" }, { kind: "overlays" }, { kind: "run_prompt" }],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "rec-b", name: "Beta", model: "image-a",
+    sequence: [{ kind: "inline", positive: "hero B" }, { kind: "slot", slot_id: "b-only", mount_id: "style" }, { kind: "overlays" }, { kind: "run_prompt" }],
+  } })
+  wb("switch", { value: "rec-a" })
+  wb("add_part", { value: "rain-part" })
+  wb("set_pick", { path: "@rain-part/acc", value: "scarf" })
+  const stageBefore = clone(fixture.collections.workbench.stage.value)
+  // studio.read(section: "compose") matches workbench.rows 1:1.
+  const composed = ok("read", { section: "compose", base: "workbench" })
+  eq(composed.rows, fixture.state.workbench.rows)
+  // Agent studio.plan with base: workbench + recipe: rec-b preserves overlays & drops incompatible velvet with explicit dropped_picks.
+  const switchedPlan = ok("plan", {
+    base: "workbench", recipe: "rec-b",
+    picks: { style: "scarf" },
+    adapters: [{ file: "film-alias", scale: 0.7 }],
+  })
+  assert(switchedPlan.positive.includes("hero B"))
+  assert(switchedPlan.positive.includes("raindrops"))
+  assert(switchedPlan.positive.includes("red scarf"))
+  assert(switchedPlan.positive.includes("film grain"))
+  // Agent can name non-overlayable block in overlays, and pass [] to clear overlays.
+  const hiddenPlan = ok("plan", { base: "defaults", recipe: "rec-a", overlays: ["hidden-part"] })
+  assert(hiddenPlan.positive.includes("50mm lens"))
+  const clearedPlan = ok("plan", { base: "workbench", overlays: [] })
+  assert(!clearedPlan.positive.includes("raindrops"))
+  // Switch recipe dropping exclusive pick reports dropped_picks explicitly.
+  wb("set_pick", { path: "style", value: "velvet" })
+  // Force an explicit pick on stage (velvet is default, so test with a non-default exclusive item).
+  ok("save", { target: "item", path: "a-only / Silk", item: { id: "silk", label: "Silk", positive: "silk robe" } })
+  wb("set_pick", { path: "style", value: "silk" })
+  const stageWithSilk = clone(fixture.collections.workbench.stage.value)
+  const dropPlan = ok("plan", { base: "workbench", recipe: "rec-b" })
+  eq(dropPlan.dropped_picks.length, 1)
+  assert(dropPlan.dropped_picks[0].reason.includes("Silk is not in Beta. Using Linen."))
+  // Generate #10 with seed 4242, then test base: "#10" with lock_seed true vs false.
+  const gen10 = ok("generate", { base: "defaults", recipe: "rec-a", overlays: ["rain-part"], params: { seed: 4242 } }).backend_task.items[0]
+  receiptFrom(gen10, 10)
+  const lockedGen = ok("generate", { base: "#10", lock_seed: true }).backend_task.items[0]
+  eq(lockedGen.request.seed, 4242)
+  assert(lockedGen.request.prompt.includes("raindrops"))
+  const unlockedPlan = ok("plan", { base: "#10" })
+  assert(unlockedPlan.content.includes("Seed: random"))
+  // Zero side effects on workbench stage from any agent plan/generate call.
+  eq(fixture.collections.workbench.stage.value, stageWithSilk)
+  assert(stageBefore)
+  // Cross-session and no-session delete(target: "images") hard-rejected.
+  bad("delete", { target: "images", ordinals: [10] }, /active chat session/, "agent", null)
+  bad("delete", { target: "images", ordinals: [10] }, /unavailable in this chat/, "agent", "other-session")
+  ok("delete", { target: "images", ordinals: [10] }, "agent", "session-10")
+})
+
+test("L4 migration parity: block.layout validation, region binding/override, zero residue, provenance.layout, unsupported_by_model and supports_regions", () => {
+  reset()
+  ok("save", { target: "slot", slot: {
+    id: "guest", label: "Guest", shared: true, allow_none: false, default: ["cat"],
+    items: [
+      { id: "cat", label: "Window Cat", positive: "tabby cat on sill" },
+      { id: "dog", label: "Guard Dog", positive: "corgi by window" },
+    ],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "jia-win", name: "Jia", model: "image-a",
+    sequence: [
+      { kind: "inline", positive: "Jia in sweater", negative: "blurry face" },
+      { kind: "slot", slot_id: "guest", mount_id: "guest" },
+      { kind: "overlays" },
+      { kind: "run_prompt" },
+    ],
+  } })
+  // Validation rejects bad rect, duplicate region id, empty label, missing bound slot.
+  bad("save", { target: "block", block: { id: "bad-rect", name: "Bad", layout: { regions: [{ id: "l", label: "Left", rect: [0.5, 0, 0.5, 1] }] } } }, /0 <= x0 < x1 <= 1/)
+  bad("save", { target: "block", block: { id: "bad-dup", name: "Bad", layout: { regions: [{ id: "r", label: "A", rect: [0, 0, 0.5, 1] }, { id: "r", label: "B", rect: [0.5, 0, 1, 1] }] } } }, /Duplicate region/)
+  bad("save", { target: "block", block: { id: "bad-slot", name: "Bad", layout: { regions: [{ id: "r", label: "A", rect: [0, 0, 1, 1], bind: "slot:nope" }] } } }, /missing slot/)
+  ok("save", { target: "block", block: {
+    id: "two-window", name: "Two at Window", overlayable: true,
+    layout: {
+      aspect: "16:9", background: "sunlit cafe window",
+      regions: [
+        { id: "left", label: "Left", rect: [0, 0, 0.5, 1], bind: "recipe" },
+        { id: "right", label: "Right", rect: [0.5, 0, 1, 1], bind: "slot:guest", positive: "potted fern" },
+      ],
+    },
+  } })
+  ok("save", { target: "block", block: { id: "plain-part", name: "Plain Scene", overlayable: true, positive: "quiet hall" } })
+  // Detail projection for block exposes detail.regions with read-only ASCII area (no dashes or semicolons).
+  wb("open", { value: { target: "block", path: "two-window" } })
+  eq(fixture.state.detail.regions.length, 2)
+  eq(fixture.state.detail.regions[0].area, "x 0% to 50%, y 0% to 100%")
+  eq(fixture.state.detail.regions[1].filled_by, "slot:guest")
+  assert(!/[—–;]/.test(fixture.state.detail.regions[0].area))
+  // Model without supports_regions: unsupported_by_model, ordered merge, NO fabricated spatial words, NO aspect warning, recipe not duplicated.
+  wb("switch", { value: "jia-win" })
+  wb("add_part", { value: "two-window" })
+  wb("set_size", { value: "3:4" })
+  eq(fixture.state.workbench.layout_note, "image-a does not place regions. Region words are added in order.")
+  assert(!fixture.state.workbench.issues.some(i => /aspect|squeeze|ratio/i.test(i.message)))
+  eq(fixture.state.workbench.positive, "sunlit cafe window, Jia in sweater, tabby cat on sill")
+  assert(!/\b(left|right|top|bottom)\b/i.test(fixture.state.workbench.positive))
+  // workbench.rows contains region and region_area rows.
+  const regionRow = fixture.state.workbench.rows.find(r => r.key === "@two-window/region:right")
+  const areaRow = fixture.state.workbench.rows.find(r => r.key === "@two-window/region:right:area")
+  eq([regionRow.row_kind, regionRow.value, areaRow.row_kind, areaRow.value], ["region", "slot:guest", "region_area", "x 50% to 100%, y 0% to 100%"])
+  // Per-run override changes right region to Its own words without mutating block default; switching to plain part leaves 0 residue.
+  wb("set_pick", { path: "@two-window/region:right", value: "self" })
+  eq(fixture.collections.blocks["two-window"].value.layout.regions[1].bind, "slot:guest")
+  assert(fixture.state.workbench.positive.includes("potted fern"))
+  wb("set_part", { path: "part:0", value: "plain-part" })
+  eq(fixture.state.workbench.layout_note, "")
+  assert(!fixture.state.workbench.rows.some(r => r.row_kind === "region" || r.row_kind === "region_area"))
+  assert(!fixture.state.workbench.positive.includes("potted fern"))
+  // Switching back restores overlay_memory region override.
+  wb("set_part", { path: "part:0", value: "two-window" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "@two-window/region:right").value, "self")
+  // Generate with unsupported_by_model freezes provenance.layout and image detail projects regions + layout_executed: false.
+  const genDeg = ok("generate", { base: "workbench", params: { seed: 77 } }).backend_task.items[0]
+  eq(genDeg.provenance.layout.layout_execution, "unsupported_by_model")
+  eq(genDeg.provenance.layout.regions.length, 2)
+  receiptFrom(genDeg, 20)
+  wb("open", { value: { target: "image", path: "#20" } })
+  eq(fixture.state.image.layout_executed, false)
+  eq(fixture.state.image.regions.map(r => r.label), ["Left", "Right"])
+  // Model WITH supports_regions: true passes structured request.regions and sets layout_execution: "regions" & layout_executed: true.
+  fixture.catalog.models.push({
+    id: "image-regions", kind: "image", display_name: "Region Model",
+    image_capabilities: { supports_regions: true, supports_negative_prompt: true, supports_loras: true },
+  })
+  const planReg = ok("plan", { base: "defaults", recipe: "jia-win", overlays: ["two-window"], params: { model: "image-regions" } })
+  eq(planReg.layout_execution, "regions")
+  eq(planReg.layout_note, "")
+  const genReg = ok("generate", { base: "defaults", recipe: "jia-win", overlays: ["two-window"], params: { model: "image-regions", seed: 88 } }).backend_task.items[0]
+  eq(genReg.request.prompt, "sunlit cafe window")
+  eq(genReg.request.regions, [
+    { id: "left", rect: [0, 0, 0.5, 1], prompt: "Jia in sweater", negative_prompt: "blurry face" },
+    { id: "right", rect: [0.5, 0, 1, 1], prompt: "tabby cat on sill" },
+  ])
+  receiptFrom(genReg, 21)
+  wb("open", { value: { target: "image", path: "#21" } })
+  eq(fixture.state.image.layout_executed, true)
+  eq(fixture.state.image.regions[0], { label: "Left", filled_by: "This recipe", area: "x 0% to 50%, y 0% to 100%" })
+})
+
+test("R2 regressions: embedded layout Save defaults, region #N restore, empty background, Create options, placement, multi-region note, summary/compose text and set_region_bind", () => {
+  reset()
+  fixture.catalog.models.push({
+    id: "image-regions", kind: "image", display_name: "Region Model",
+    image_capabilities: { supports_regions: true, supports_negative_prompt: true, supports_loras: true },
+  })
+  ok("save", { target: "slot", slot: {
+    id: "guest", label: "Guest", shared: true, allow_none: false, default: ["cat"],
+    items: [
+      { id: "cat", label: "Window Cat", positive: "tabby cat," },
+      { id: "dog", label: "Guard Dog", positive: "corgi dog" },
+    ],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "unmounted-empty", label: "Unmounted Empty", shared: true, allow_none: true, default: [],
+    items: [{ id: "u1", label: "Extra", positive: "extra prop" }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "unmounted-lora", label: "Unmounted Lora", shared: true, allow_none: false, default: ["ul1"],
+    items: [{ id: "ul1", label: "With Lora", positive: "glowing trim,", loras: [{ file: "fixture.safetensors", scale: 0.6 }] }],
+  } })
+  ok("save", { target: "slot", slot: {
+    id: "only-in-a", label: "Only A", shared: true, allow_none: false, default: ["a1"],
+    items: [
+      { id: "a1", label: "Alpha", positive: "alpha glow" },
+      { id: "a2", label: "Beta", positive: "beta glow" },
+    ],
+  } })
+  ok("save", { target: "block", block: {
+    id: "empty-layout", name: "Empty Layout", overlayable: true, layout: { regions: [] },
+  } })
+  eq(fixture.state.pickers.parts.find(p => p.value === "empty-layout").badge, undefined)
+  ok("save", { target: "block", block: {
+    id: "emb-layout", name: "Embedded Split", positive: "frame border",
+    slots: [{ slot_id: "guest", mount_id: "guest" }],
+    layout: {
+      aspect: "16:9", background: "",
+      regions: [
+        { id: "left", label: "Left", rect: [0, 0, 0.5, 1], bind: "recipe" },
+        { id: "right", label: "Right", rect: [0.5, 0, 1, 1], bind: "slot:guest", positive: "fern" },
+      ],
+    },
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "rec-emb", name: "Embedded Rec", model: "image-regions",
+    sequence: [
+      { kind: "inline", positive: "Jia portrait" },
+      { kind: "slot", slot_id: "only-in-a", mount_id: "only-in-a" },
+      { kind: "block", block_id: "emb-layout" },
+      { kind: "overlays" },
+      { kind: "run_prompt" },
+    ],
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "rec-other", name: "Other Rec", model: "image-a",
+    sequence: [{ kind: "inline", positive: "Solo scene" }, { kind: "overlays" }, { kind: "run_prompt" }],
+  } })
+  // 1. Embedded layout block does NOT swallow its own body into bind: "recipe", and Save defaults does not crash or persist /region:.
+  wb("switch", { value: "rec-emb" })
+  const planEmb = ok("plan", { base: "workbench" })
+  assert(planEmb.positive.includes("frame border"))
+  assert(!planEmb.build.some(b => b.text === "Jia portrait"))
+  wb("set_pick", { path: "@emb-layout/region:right", value: "self" })
+  eq(fixture.state.workbench.can_save_defaults, false)
+  wb("set_param", { field: "steps", value: 25 })
+  eq(fixture.state.workbench.can_save_defaults, true)
+  wb("save")
+  eq(fixture.collections.recipes["rec-emb"].value.defaults["@emb-layout/region:right"], undefined)
+  eq(fixture.state.workbench.rows.find(r => r.key === "@emb-layout/region:right").value, "self")
+  // 2. Create dropdown excludes unmounted shared slots while block detail includes them.
+  const createOpts = fixture.state.workbench.rows.find(r => r.key === "@emb-layout/region:right").options.map(o => o.value)
+  assert(!createOpts.includes("slot:unmounted-empty"))
+  wb("open", { value: { target: "block", path: "emb-layout" } })
+  assert(fixture.state.detail.regions[0].filled_by_options.some(o => o.value === "slot:unmounted-empty"))
+  // 3. Empty background (request.prompt === "") + supports_regions: true -> generate -> #N restore + Use settings + replay_of + upscale + aspect warning.
+  ok("save", { target: "block", block: {
+    id: "empty-bg-layout", name: "Empty BG Split", overlayable: true,
+    layout: {
+      aspect: "16:9", background: "",
+      regions: [
+        { id: "left", label: "Left", rect: [0, 0, 0.5, 1], bind: "recipe" },
+        { id: "right", label: "Right", rect: [0.5, 0, 1, 1], bind: "slot:guest", positive: "fern" },
+      ],
+    },
+  } })
+  ok("save", { target: "recipe", recipe: {
+    id: "rec-empty-bg", name: "Empty BG Rec", model: "image-regions",
+    sequence: [{ kind: "inline", positive: "Jia portrait" }, { kind: "slot", slot_id: "guest", mount_id: "guest" }, { kind: "overlays" }, { kind: "run_prompt" }],
+  } })
+  wb("switch", { value: "rec-empty-bg" })
+  wb("add_part", { value: "empty-bg-layout" })
+  wb("set_pick", { path: "@empty-bg-layout/region:right", value: "self" })
+  wb("set_size", { value: "3:4" })
+  assert(fixture.state.workbench.issues.some(i => i.severity === "warning" && /16:9/.test(i.message) && !/[;—–]/.test(i.message)))
+  const genEmptyBg = ok("generate", { base: "workbench", params: { seed: 91 } })
+  const emptyItem = genEmptyBg.backend_task.items[0]
+  eq(emptyItem.request.prompt, "")
+  eq(emptyItem.provenance.layout.regions[1].bind, "self")
+  receiptFrom(emptyItem, 30, { effective: { model: "image-regions", steps: 24, cfg: 4, sampler: "euler" } })
+  const fromImgPlan = ok("plan", { base: "#30" })
+  assert(fromImgPlan.layout_execution === "regions")
+  wb("reset_pick", { path: "@empty-bg-layout/region:right" })
+  wb("use_settings", { image: "#30" })
+  eq(fixture.state.workbench.rows.find(r => r.key === "@empty-bg-layout/region:right").value, "self")
+  ok("plan", { replay_of: "#30" })
+  const upRes = ok("upscale", { image: "#30", scale: 2 }, "agent", "session-30")
+  assert(upRes.backend_task.items[0].provenance.origin_request != null)
+  wb("remove_part", { path: "part:0" })
+  // 4. Region rows placed right after owning part, multi-region note, unsupported part note, and set_region_bind.
+  ok("save", { target: "block", block: {
+    id: "lay-1", name: "First Layout", overlayable: true,
+    slots: [{ slot_id: "guest", mount_id: "guest" }],
+    layout: { regions: [{ id: "a", label: "A", rect: [0, 0, 1, 1], positive: "first" }] },
+  } })
+  ok("save", { target: "block", block: {
+    id: "plain-after", name: "Plain After", overlayable: true,
+    slots: [{ slot_id: "guest", mount_id: "guest" }],
+  } })
+  ok("save", { target: "block", block: {
+    id: "lay-2", name: "Second Layout", overlayable: true,
+    layout: { regions: [{ id: "b", label: "B", rect: [0, 0, 1, 1], bind: "slot:unmounted-lora", positive: "second" }] },
+  } })
+  wb("switch", { value: "rec-other" })
+  wb("add_part", { value: "lay-1" })
+  wb("add_part", { value: "plain-after" })
+  const rowKeys = fixture.state.workbench.rows.map(r => r.key)
+  assert(rowKeys.indexOf("@lay-1/region:a") > rowKeys.indexOf("@lay-1/guest"))
+  assert(rowKeys.indexOf("@lay-1/region:a:area") < rowKeys.indexOf("@plain-after/guest"))
+  assert(fixture.state.workbench.part_rows[0].note?.text.includes("does not place regions"))
+  wb("add_part", { value: "lay-2" })
+  eq(fixture.state.workbench.part_rows[0].note?.text, "First Layout regions are replaced by Second Layout.")
+  // Unmounted slot with LoRA triggers disk validation, and once on disk registers adapter; empty default does not throw.
+  bad("generate", { base: "workbench", params: { seed: 92 } }, /fixture\.safetensors is not on disk/)
+  fixture.catalog.loras.push({ model: "image-a", name: "fixture.safetensors", sha256: "lora-1" })
+  const genLora = ok("generate", { base: "workbench", params: { seed: 92 } })
+  eq(genLora.backend_task.items[0].request.loras.map(l => l.path), ["fixture.safetensors"])
+  assert(genLora.content.includes("does not place regions"))
+  wb("set_region_bind", { path: "lay-2", field: "b", value: "slot:unmounted-empty" })
+  eq(fixture.collections.blocks["lay-2"].value.layout.regions[0].bind, "slot:unmounted-empty")
+  // 5. generate summary and read(compose) content carry Dropped: lines and display names.
+  wb("switch", { value: "rec-emb" })
+  wb("set_pick", { path: "only-in-a", value: "a2" })
+  const genDrop = ok("generate", { base: "workbench", recipe: "rec-other", params: { seed: 93 } })
+  assert(genDrop.content.includes("Dropped:") && genDrop.backend_task.summary_header.includes("Dropped:"))
+  const comp = ok("read", { section: "compose", base: "workbench", recipe: "rec-other" })
+  assert(comp.content.includes("Dropped:") && comp.content.includes("Window Cat"))
+  // 6. Persisted stale region override falls back safely without breaking refreshViews.
+  wb("remove_part", { path: "part:2" })
+  wb("remove_part", { path: "part:1" })
+  wb("remove_part", { path: "part:0" })
+  fixture.collections.workbench.stage.value.picks["@emb-layout/region:right"] = "slot:deleted-slot"
+  wb("refresh")
+  eq(fixture.state.workbench.rows.find(r => r.key === "@emb-layout/region:right").value, "slot:guest")
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

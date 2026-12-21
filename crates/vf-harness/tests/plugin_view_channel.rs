@@ -735,20 +735,38 @@ async fn studio_view(kernel: &SessionKernel, addr: &SessionAddr, ready: impl Fn(
     reference_view(kernel, addr, STUDIO, async || kernel.global_plugin_view_state(STUDIO).await, ready).await
 }
 
-fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, local: &Value, split: Option<bool>) {
-    use vf_harness_proto::expr::{EvalBudget, EvalContext, TemplateSegment, eval_expr, eval_parsed, parse_template};
+#[derive(Default)]
+struct ExprParseCache {
+    exprs: std::collections::HashMap<String, vf_harness_proto::expr::Expr>,
+    templates: std::collections::HashMap<String, Vec<vf_harness_proto::expr::TemplateSegment>>,
+}
 
-    fn eval(expression: &str, ctx: &EvalContext<'_>, path: &str) -> Value {
-        eval_expr(expression, ctx, &EvalBudget::default())
+fn assert_reference_bindings(
+    view: &Value,
+    data: &Value,
+    param: Option<&str>,
+    local: &Value,
+    split: Option<bool>,
+    cache: &mut ExprParseCache,
+) {
+    use vf_harness_proto::expr::{EvalBudget, EvalContext, TemplateSegment, eval_parsed, parse_expr, parse_template};
+
+    fn eval(expression: &str, ctx: &EvalContext<'_>, path: &str, cache: &mut ExprParseCache) -> Value {
+        let budget = EvalBudget::default();
+        let parsed = cache.exprs.entry(expression.to_owned()).or_insert_with(|| {
+            parse_expr(expression, &budget)
+                .unwrap_or_else(|error| panic!("{path}: {expression}: {error}"))
+        });
+        eval_parsed(parsed, ctx, &budget)
             .unwrap_or_else(|error| panic!("{path}: {expression}: {error}"))
     }
 
-    fn check(node: &Value, ctx: &EvalContext<'_>, path: &str) {
+    fn check(node: &Value, ctx: &EvalContext<'_>, path: &str, cache: &mut ExprParseCache) {
         match node {
             Value::Object(fields) => {
                 let kind = node["kind"].as_str().unwrap_or("");
                 if let Some(when) = node["when"].as_str() {
-                    let visible = eval(when, ctx, path);
+                    let visible = eval(when, ctx, path, cache);
                     if visible == Value::Null || visible == false { return; }
                 }
                 let list = kind == "list";
@@ -761,37 +779,39 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, lo
                         || kind == "viewer" && matches!(key.as_str(), "hashes" | "labels" | "index")
                         || key == "value" && matches!(kind, "choice" | "toggle" | "input" | "number" | "set_local" | "text");
                     if let Some(text) = value.as_str().filter(|_| expr) {
-                        eval(text, ctx, &field_path);
+                        eval(text, ctx, &field_path, cache);
                     } else {
-                        check(value, ctx, &field_path);
+                        check(value, ctx, &field_path, cache);
                     }
                 }
                 if list {
-                    let source = eval(node["source"].as_str().unwrap(), ctx, path);
+                    let source = eval(node["source"].as_str().unwrap(), ctx, path, cache);
                     assert!(source.is_null() || source.is_array(), "{path}: list source is not an array");
                     for item in source.as_array().into_iter().flatten() {
                         let row = EvalContext { item: Some(item), ..*ctx };
                         for key in ["key", "group_by", "group_meta"] {
-                            if let Some(expr) = node[key].as_str() { eval(expr, &row, path); }
+                            if let Some(expr) = node[key].as_str() { eval(expr, &row, path, cache); }
                         }
-                        check(&node["template"], &row, &format!("{path}/template"));
-                        check(&node["templates"], &row, &format!("{path}/templates"));
+                        check(&node["template"], &row, &format!("{path}/template"), cache);
+                        check(&node["templates"], &row, &format!("{path}/templates"), cache);
                     }
                 }
             }
             Value::Array(items) => {
                 for (index, value) in items.iter().enumerate() {
-                    check(value, ctx, &format!("{path}/{index}"));
+                    check(value, ctx, &format!("{path}/{index}"), cache);
                 }
             }
             Value::String(text) if text.contains('{') => {
                 let budget = EvalBudget::default();
-                let source = text.replace("${", "{").replace('{', "${");
-                let parts = parse_template(&source, &budget)
-                    .unwrap_or_else(|error| panic!("{path}: {text}: {error}"));
-                for part in parts {
+                let parts = cache.templates.entry(text.clone()).or_insert_with(|| {
+                    let source = text.replace("${", "{").replace('{', "${");
+                    parse_template(&source, &budget)
+                        .unwrap_or_else(|error| panic!("{path}: {text}: {error}"))
+                });
+                for part in parts.iter() {
                     if let TemplateSegment::Expr(expression) = part {
-                        eval_parsed(&expression, ctx, &budget)
+                        eval_parsed(expression, ctx, &budget)
                             .unwrap_or_else(|error| panic!("{path}: {text}: {error}"));
                     }
                 }
@@ -818,11 +838,11 @@ fn assert_reference_bindings(view: &Value, data: &Value, param: Option<&str>, lo
     if let Some(split) = split { doc["viewport"] = json!({"split":split}); }
     let ctx = EvalContext { doc: &doc, local, item: None };
     let page = view["id"].as_str().unwrap();
-    check(&view["title"], &ctx, page);
-    check(&view["spec"], &ctx, page);
+    check(&view["title"], &ctx, page, cache);
+    check(&view["spec"], &ctx, page, cache);
 }
 
-fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &str) {
+fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &str, cache: &mut ExprParseCache) {
     let views = views.as_array().unwrap();
     assert_eq!(views.len(), 9);
     for view in views {
@@ -831,7 +851,7 @@ fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &s
             "save-recipe" => Some("create"),
             "library-asset" => {
                 for asset in ["recipe:portraits", "slot:style", "adapter:fixture.safetensors", "all-adapters"] {
-                    assert_reference_bindings(view, state, Some(asset), local, Some(false));
+                    assert_reference_bindings(view, state, Some(asset), local, Some(false), cache);
                 }
                 continue;
             }
@@ -842,7 +862,7 @@ fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &s
             id => panic!("missing bindings case for {id}"),
         };
         for split in [None, Some(false), Some(true)] {
-            assert_reference_bindings(view, state, param, local, split);
+            assert_reference_bindings(view, state, param, local, split, cache);
         }
     }
 }
@@ -907,12 +927,11 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(global["manifest"]["views"].as_array().unwrap().iter().filter(|view| view["param"].is_null())
         .map(|view| view["id"].as_str().unwrap()).collect::<Vec<_>>(), ["create", "library", "gallery"]);
     let declarations = global["manifest"]["capabilities"]["tools"].as_array().unwrap();
-    assert_eq!(declarations.len(), 9);
+    assert_eq!(declarations.len(), 8);
     assert!(declarations.iter().any(|tool| tool["name"] == "studio.look" && tool["class"] == "read"));
     assert!(declarations.iter().any(|tool| tool["name"] == "studio.workbench" && tool["ui_only"] == true));
-    for name in ["studio.delete", "studio.delete_images"] {
-        assert!(declarations.iter().any(|tool| tool["name"] == name && tool["confirm"] == true));
-    }
+    assert!(declarations.iter().any(|tool| tool["name"] == "studio.delete" && tool["confirm"] == true));
+    assert!(!declarations.iter().any(|tool| tool["name"] == "studio.delete_images"));
 
     let gallery_empty = studio_view(&kernel, &addr, |state| {
         let live = &state["live_state"];
@@ -1122,7 +1141,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(selection["labels"], json!(["#1 / Night market", "#4 / Beret"]));
     assert_eq!(selection["protected"], true);
     let delete = |op_id: &str, confirmed, ordinals: Value| vf_harness::kernel::plugin_views::UiCall {
-        tool: "studio.delete_images".into(), op_id: op_id.into(), args: json!({"ordinals":ordinals}), confirmed,
+        tool: "studio.delete".into(), op_id: op_id.into(), args: json!({"target":"images","ordinals":ordinals}), confirmed,
     };
     let protected = kernel.global_plugin_ui_call(STUDIO.into(), delete("studio-delete-protected", true, json!([1,4]))).await.unwrap();
     assert_eq!(protected["is_error"], true);
@@ -1244,17 +1263,18 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let studio = &view_state[STUDIO];
     let views = &global["manifest"]["views"];
     let image = "a0".repeat(32);
-    assert_studio_bindings(views, studio, &local, &image);
+    let mut expr_cache = ExprParseCache::default();
+    assert_studio_bindings(views, studio, &local, &image, &mut expr_cache);
     for (name, overlay) in overlays.as_object().unwrap() {
         if name.starts_with("studio_rs") {
             let base = apply_reference_overlay(studio, &overlays["studio_rs"]);
             let state = apply_reference_overlay(&base, overlay);
-            assert_studio_bindings(views, &state, &local, &real_scale_hash(&json!({"meta":{"ordinal":5}})));
+            assert_studio_bindings(views, &state, &local, &real_scale_hash(&json!({"meta":{"ordinal":5}})), &mut expr_cache);
             continue;
         }
         let mut state = apply_reference_overlay(studio, overlay);
         if name == "gallery_older" { state["recent_media_receipts"] = json!([]); }
-        assert_studio_bindings(views, &state, &local, &image);
+        assert_studio_bindings(views, &state, &local, &image, &mut expr_cache);
     }
     let home = plugins.iter().find(|entry| entry["plugin_id"] == HOME).unwrap();
     let views = home["views"].as_array().unwrap();
@@ -1263,7 +1283,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         let state = apply_reference_overlay(&view_state[HOME], &overlay);
         for view in views {
             let param = view["param"].as_str().map(|_| "lock.front_door");
-            assert_reference_bindings(view, &state, param, &local, None);
+            assert_reference_bindings(view, &state, param, &local, None, &mut expr_cache);
         }
     }
     let rendered = format!("{}\n", serde_json::to_string_pretty(&json!({
@@ -1288,6 +1308,7 @@ const STUDIO_MODULES: &[(&str, &str)] = &[
     ("src/08_stage.js", include_str!("../../../plugins/image-studio/src/08_stage.js")),
     ("src/09_blocks.js", include_str!("../../../plugins/image-studio/src/09_blocks.js")),
     ("src/10_subjects.js", include_str!("../../../plugins/image-studio/src/10_subjects.js")),
+    ("src/11_layout.js", include_str!("../../../plugins/image-studio/src/11_layout.js")),
 ];
 
 fn write_studio_plugin(dir: &Path, prefix_first: &str) {
@@ -2488,7 +2509,8 @@ fn studio_agent_tool_schema_stays_within_byte_budget() {
         .iter()
         .filter(|tool| tool.get("ui_only").and_then(Value::as_bool) != Some(true))
         .collect();
-    assert_eq!(agent_tools.len(), 8);
+    assert_eq!(agent_tools.len(), 7);
+    assert!(!agent_tools.iter().any(|tool| tool["name"] == "studio.delete_images"));
 
     let params_only: Vec<&Value> = agent_tools.iter().map(|tool| &tool["parameters"]).collect();
     let params_bytes = serde_json::to_string(&params_only).unwrap().len();
@@ -2608,5 +2630,119 @@ async fn studio_upscale_fences_agent_across_sessions_while_direct_run_uses_ui_ca
     assert_eq!(submitted.len(), 2);
     assert_eq!(submitted[1]["operation"], "upscale");
     drop(submitted);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn studio_delete_images_via_delete_tool_fences_agent_across_sessions() {
+    const CHILD: &str = "VF_TEST_STUDIO_DELETE_FENCE_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "studio_delete_images_via_delete_tool_fences_agent_across_sessions", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("VESPERFORGE_HOME", dir.path())
+            .env("RUST_MIN_STACK", (16 << 20).to_string())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
+            .expect("studio delete fence subprocess did not exit").unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+
+    let root = home.join("workspace");
+    let data = home.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let studio = home.join("plugins").join(STUDIO);
+    write_studio_plugin(&studio, "");
+
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(Scripted { distinct_images: true, ..Scripted::default() });
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: backend.clone(), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+
+    let addr_a = kernel.open(root.clone(), HostInjection::default()).await.unwrap();
+    let addr_b = kernel.open(root, HostInjection::default()).await.unwrap();
+    let mut events_a = kernel.subscribe(&addr_a, Cursor::Live).unwrap();
+    let mut events_b = kernel.subscribe(&addr_b, Cursor::Live).unwrap();
+
+    studio_view(&kernel, &addr_a, |state| state["live_state"]["workbench"]["recipe_name"] == "Untitled").await;
+
+    // Generate image #1 in session A.
+    kernel.dispatch(KernelCommand::RunPluginTool {
+        addr: addr_a.clone(),
+        op: OpId("studio-gen-del-a".into()),
+        plugin: STUDIO.into(),
+        tool: "studio.generate".into(),
+        args: json!({"prompt": "harbor dusk"}),
+        summary: "Generate".into(),
+    }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase: RunPhase::Done, .. } = events_a.next().await.unwrap().ev {
+            break;
+        }
+    }
+
+    // Agent in session B cannot delete session A's image #1 via studio.delete(target: "images").
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: addr_b.clone(),
+        op: OpId("agent-del-b".into()),
+        content: vec![ContentPart::Text {
+            text: json!({"studio_fixture_tool": "studio.delete", "target": "images", "ordinals": [1]}).to_string(),
+        }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    }).await.unwrap();
+    loop {
+        match events_b.next().await.unwrap().ev {
+            ServerEvent::ApprovalRequested { approval, .. } => {
+                kernel.dispatch(KernelCommand::Resolve {
+                    approval,
+                    decision: ApprovalDecision::AllowSession,
+                }).await.unwrap();
+            }
+            ServerEvent::RunState { phase: RunPhase::Done, .. } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        kernel.snapshot(&addr_b).unwrap().nodes.iter().any(|node| node.body.contains("unavailable in this chat")),
+        "expected cross-session agent studio.delete(images) to be rejected by session fence"
+    );
+
+    // Agent in session A can delete its own image #1.
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: addr_a.clone(),
+        op: OpId("agent-del-a".into()),
+        content: vec![ContentPart::Text {
+            text: json!({"studio_fixture_tool": "studio.delete", "target": "images", "ordinals": [1]}).to_string(),
+        }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    }).await.unwrap();
+    loop {
+        match events_a.next().await.unwrap().ev {
+            ServerEvent::ApprovalRequested { approval, .. } => {
+                kernel.dispatch(KernelCommand::Resolve {
+                    approval,
+                    decision: ApprovalDecision::AllowSession,
+                }).await.unwrap();
+            }
+            ServerEvent::RunState { phase: RunPhase::Done, .. } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        kernel.snapshot(&addr_a).unwrap().nodes.iter().any(|node| node.body.contains("Deleted 1 image")),
+        "expected same-session agent studio.delete(images) to succeed"
+    );
+
     kernel.shutdown().await;
 }

@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "27eaa9abc70381e199dce9ea04bf059e355e015ab0b3d7c1dfc8c25da29b95c5",
+      "content_hash": "a2bacff9d8943c16547b7876142b3e5c17333b8d8d9e6affcb5b46a909f4b2aa",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -54,18 +54,20 @@
           "tools": [
             {
               "class": "read",
-              "description": "Read assets, images, models, changes, workbench or delete preview.",
+              "description": "Read assets, compose rows, images, models, changes, workbench or delete preview.",
               "name": "studio.read",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
+                  "base": {
+                    "type": "string"
+                  },
                   "depth": {
                     "maximum": 4,
                     "minimum": 1,
                     "type": "integer"
                   },
                   "images": {
-                    "description": "Diff 2 to 4 #images.",
                     "items": {
                       "type": "string"
                     },
@@ -73,11 +75,22 @@
                     "minItems": 2,
                     "type": "array"
                   },
+                  "overlays": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "path": {
-                    "description": "ID, path or #12 for an image.",
                     "type": "string"
                   },
+                  "picks": {
+                    "type": "object"
+                  },
                   "query": {
+                    "type": "string"
+                  },
+                  "recipe": {
                     "type": "string"
                   },
                   "section": {
@@ -89,6 +102,7 @@
                       "adapters",
                       "subjects",
                       "lookup",
+                      "compose",
                       "models",
                       "changes",
                       "workbench",
@@ -109,11 +123,9 @@
                 "additionalProperties": false,
                 "properties": {
                   "adapter": {
-                    "description": "file, label, aliases, subject_ids, default_scale, recommended_scale, default_sets, prompt_sets",
                     "type": "object"
                   },
                   "block": {
-                    "description": "Part fields",
                     "type": "object"
                   },
                   "change_id": {
@@ -126,26 +138,21 @@
                     "type": "array"
                   },
                   "item": {
-                    "description": "label, positive, negative, loras, slots, index",
                     "type": "object"
                   },
                   "keep": {
                     "type": "boolean"
                   },
                   "path": {
-                    "description": "ID or asset path.",
                     "type": "string"
                   },
                   "recipe": {
-                    "description": "name, model, sequence, slots, defaults, params",
                     "type": "object"
                   },
                   "slot": {
-                    "description": "label, shared, selection, items, include_slots, auto_attach",
                     "type": "object"
                   },
                   "subject": {
-                    "description": "name, series, aliases",
                     "type": "object"
                   },
                   "target": {
@@ -171,11 +178,20 @@
             {
               "class": "write",
               "confirm": true,
-              "description": "Delete an asset or unmount a slot.",
+              "description": "Delete an asset, unmount a slot or delete unkept images.",
               "name": "studio.delete",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
+                  "ordinals": {
+                    "items": {
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "maxItems": 64,
+                    "minItems": 1,
+                    "type": "array"
+                  },
                   "path": {
                     "type": "string"
                   },
@@ -188,33 +204,38 @@
                       "adapter",
                       "adapter_set",
                       "subject",
-                      "unmount_slot"
+                      "unmount_slot",
+                      "images"
                     ],
                     "type": "string"
                   }
                 },
                 "required": [
-                  "target",
-                  "path"
+                  "target"
                 ],
                 "type": "object"
               }
             },
             {
               "class": "read",
-              "description": "Plan settings and memory without running jobs. Same inputs as studio.generate.",
+              "description": "Dry-run plan without running jobs. Same inputs as studio.generate.",
               "name": "studio.plan",
               "parameters": {
                 "additionalProperties": false,
                 "properties": {
                   "adapters": {
-                    "description": "{file, weights, scale, use_sets}",
                     "items": {
                       "type": "object"
                     },
                     "type": "array"
                   },
+                  "base": {
+                    "type": "string"
+                  },
                   "from_workbench": {
+                    "type": "boolean"
+                  },
+                  "lock_seed": {
                     "type": "boolean"
                   },
                   "modify_of": {
@@ -223,8 +244,13 @@
                   "negative_prompt": {
                     "type": "string"
                   },
+                  "overlays": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "params": {
-                    "description": "model, aspect, width, height, steps, cfg, sampler, upscale, seed, count",
                     "type": "object"
                   },
                   "picks": {
@@ -267,7 +293,7 @@
             {
               "class": "write",
               "costly": true,
-              "description": "Generate from a recipe, prompt, sweep or prior image.",
+              "description": "Generate from a recipe, parts, prompt, sweep or prior image.",
               "name": "studio.generate",
               "parameters": {
                 "additionalProperties": false,
@@ -279,22 +305,34 @@
                     },
                     "type": "array"
                   },
+                  "base": {
+                    "description": "defaults, workbench or #N",
+                    "type": "string"
+                  },
                   "from_workbench": {
                     "type": "boolean"
                   },
+                  "lock_seed": {
+                    "type": "boolean"
+                  },
                   "modify_of": {
-                    "description": "#12 or hash. Edit settings, new seed.",
                     "type": "string"
                   },
                   "negative_prompt": {
                     "type": "string"
+                  },
+                  "overlays": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   },
                   "params": {
                     "description": "model, aspect, width, height, steps, cfg, sampler, upscale, seed, count",
                     "type": "object"
                   },
                   "picks": {
-                    "description": "Slot to item, none or array for multi-select.",
+                    "description": "Slot or @part/path pick.",
                     "type": "object"
                   },
                   "prompt": {
@@ -304,14 +342,12 @@
                     "type": "string"
                   },
                   "replay_of": {
-                    "description": "#12 or hash. Same seed.",
                     "type": "string"
                   },
                   "vary": {
                     "additionalProperties": false,
                     "properties": {
                       "target": {
-                        "description": "Slot, adapter:<file>, prompt, cfg, steps, sampler, model or seed.",
                         "type": "string"
                       },
                       "values": {
@@ -327,7 +363,6 @@
                     "type": "object"
                   },
                   "vary_of": {
-                    "description": "#12 or hash. New seeds.",
                     "type": "string"
                   }
                 },
@@ -364,30 +399,6 @@
                     "type": "integer"
                   }
                 },
-                "type": "object"
-              }
-            },
-            {
-              "class": "write",
-              "confirm": true,
-              "description": "Delete unkept images from this chat by image number.",
-              "name": "studio.delete_images",
-              "parameters": {
-                "additionalProperties": false,
-                "properties": {
-                  "ordinals": {
-                    "items": {
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "maxItems": 64,
-                    "minItems": 1,
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "ordinals"
-                ],
                 "type": "object"
               }
             },
@@ -474,7 +485,8 @@
             "src/07_service.js",
             "src/08_stage.js",
             "src/09_blocks.js",
-            "src/10_subjects.js"
+            "src/10_subjects.js",
+            "src/11_layout.js"
           ],
           "kind": "js_worker"
         },
@@ -4346,9 +4358,9 @@
                     },
                     {
                       "action": {
-                        "args": "object(\"ordinals\", $doc.selection.ordinals)",
+                        "args": "object(\"target\", \"images\", \"ordinals\", $doc.selection.ordinals)",
                         "kind": "invoke",
-                        "tool": "studio.delete_images"
+                        "tool": "studio.delete"
                       },
                       "disabled": "$doc.selection.protected",
                       "kind": "button",
@@ -6783,6 +6795,7 @@
               "severity": "error"
             }
           ],
+          "layout_note": "",
           "length": 1,
           "modified": false,
           "part_rows": [
@@ -11622,6 +11635,7 @@
               "severity": "error"
             }
           ],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "negative": "flat light",
@@ -11859,7 +11873,11 @@
               "pinned": true,
               "route": "item:character=mira",
               "row_kind": "caption",
+              "scope": "recipe",
               "shared": true,
+              "slot_ids": [
+                "character"
+              ],
               "slot_label": "Character",
               "value": "Mira"
             },
@@ -12363,6 +12381,7 @@
           "fixed_message": null,
           "generate_label": "Generate 2",
           "issues": [],
+          "layout_note": "",
           "length": 2,
           "modified": true,
           "negative": "flat light",
@@ -12591,7 +12610,11 @@
               "pinned": true,
               "route": "item:character=mira",
               "row_kind": "caption",
+              "scope": "recipe",
               "shared": true,
+              "slot_ids": [
+                "character"
+              ],
               "slot_label": "Character",
               "value": "Mira"
             },
@@ -14571,6 +14594,7 @@
               "severity": "warning"
             }
           ],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "negative": "flat light",
@@ -14985,6 +15009,7 @@
           "height": 1152,
           "is_upscale": false,
           "label": "#1",
+          "layout_executed": false,
           "meta": {
             "ordinal": 1,
             "provenance": {
@@ -15528,6 +15553,7 @@
           },
           "recipe_name": "Winter Portraits",
           "ref": "#1",
+          "regions": [],
           "replay_available": true,
           "replay_note": "",
           "result": {
@@ -15797,6 +15823,7 @@
           "order": [],
           "parent_slot": "character",
           "path": "character=mira",
+          "regions": [],
           "route": "item:character=mira",
           "shared_options": [
             {
@@ -16652,6 +16679,7 @@
           ],
           "parent_slot": null,
           "path": "portraits",
+          "regions": [],
           "route": "recipe:portraits",
           "shared_options": [
             {
@@ -17043,6 +17071,7 @@
           ],
           "parent_slot": null,
           "path": "portraits",
+          "regions": [],
           "route": "recipe:portraits",
           "shared_options": [
             {
@@ -17322,6 +17351,7 @@
           "order": [],
           "parent_slot": null,
           "path": "style",
+          "regions": [],
           "route": "slot:style",
           "shared_options": [
             {
@@ -17592,6 +17622,7 @@
               "severity": "error"
             }
           ],
+          "layout_note": "",
           "length": 0,
           "modified": true,
           "part_rows": [
@@ -18039,6 +18070,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "negative": "flat light",
@@ -18267,7 +18299,11 @@
               "pinned": true,
               "route": "item:character=mira",
               "row_kind": "caption",
+              "scope": "recipe",
               "shared": true,
+              "slot_ids": [
+                "character"
+              ],
               "slot_label": "Character",
               "value": "Mira"
             },
@@ -18776,6 +18812,7 @@
               "severity": "warning"
             }
           ],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "negative": "flat light",
@@ -21581,6 +21618,7 @@
           ],
           "parent_slot": null,
           "path": "r12",
+          "regions": [],
           "route": "recipe:r12",
           "shared_options": [
             {
@@ -21905,6 +21943,7 @@
           "fixed_message": null,
           "generate_label": "Generate 4",
           "issues": [],
+          "layout_note": "",
           "length": 4,
           "modified": true,
           "part_rows": [
@@ -23709,6 +23748,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "part_rows": [
@@ -27518,6 +27558,7 @@
           "height": 1024,
           "is_upscale": false,
           "label": "#5",
+          "layout_executed": false,
           "meta": {
             "ordinal": 5,
             "provenance": {
@@ -27705,6 +27746,7 @@
           },
           "recipe_name": "R12 Harbor",
           "ref": "#5",
+          "regions": [],
           "replay_available": true,
           "replay_note": "",
           "result": {
@@ -27988,6 +28030,7 @@
           "fixed_message": null,
           "generate_label": "Generate 2",
           "issues": [],
+          "layout_note": "",
           "length": 2,
           "modified": true,
           "part_rows": [
@@ -30383,6 +30426,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "part_rows": [
@@ -34487,6 +34531,7 @@
           ],
           "parent_slot": null,
           "path": "portraits",
+          "regions": [],
           "route": "recipe:portraits",
           "shared_options": [
             {
@@ -34941,6 +34986,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "layout_note": "",
           "length": 1,
           "modified": true,
           "negative": "flat light",

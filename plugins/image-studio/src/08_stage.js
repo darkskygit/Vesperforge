@@ -340,7 +340,7 @@ function applyStagePartOp(data, stage, args) {
   }
 }
 
-function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe) {
+function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, droppedOut = null) {
   const prevModel = prevStage.param_overrides?.model ?? prevRecipe.params?.model ?? prevRecipe.model ?? null
   const nextModel = nextRecipe.params?.model ?? nextRecipe.model ?? null
   const nextParams = clone(prevStage.param_overrides ?? {})
@@ -373,6 +373,16 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe) {
   if (!prevEntries.length || !nextRecipe.id) return nextStage
   const prevResolved = resolveGeneration(data, catalog, prevRecipe, prevStage, { allowEmpty: true })
   for (const [path, rawVal] of prevEntries) {
+    if (/\/region:/.test(path)) {
+      const targetReg = nextResolved?.active_regions?.find(r => r.key === path)
+      if (targetReg) {
+        try {
+          const bound = resolveRegionBindInput(data, rawVal, targetReg.options)
+          if (bound !== targetReg.defaultBind) nextStage.picks[path] = bound
+        } catch {}
+      }
+      continue
+    }
     const prevSlot = prevResolved.active.find(s => s.key === path)
     const prevPick = prevResolved.picks.find(p => p.path === path)
     if (!prevSlot || !prevPick) continue
@@ -383,7 +393,16 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe) {
       target = nextResolved.active.find(s => !s.pinned && !isOverlayPath(nextStage, s.key, nextEmbedded)
         && (originSlots.has(s.slot.id) || (s.slot.include_slots ?? []).some(id => originSlots.has(id))))
     }
-    if (!target) continue
+    if (!target) {
+      if (droppedOut) {
+        droppedOut.push({
+          path, slot_label: prevSlot.label,
+          dropped: prevPick.items.map(i => i.label), fallback: null,
+          reason: `${prevSlot.label} is not in ${nextRecipe.name}.`,
+        })
+      }
+      continue
+    }
     const targetItems = effectiveSlotItems(data, target.slot)
     if (!prevPick.items.length) {
       if (target.mount.allow_none ?? target.slot.allow_none) {
@@ -407,10 +426,13 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe) {
     } else if (dropped.length) {
       const targetPick = nextResolved.picks.find(p => p.path === target.key)
       const defLabel = targetPick?.items.map(i => i.label).join(", ") || "None"
-      nextStage.switch_notes[target.key] = {
-        tone: "info",
-        text: `${dropped[0].label} is not in ${nextRecipe.name}. Using ${defLabel}.`,
-        action: null,
+      const reason = `${dropped[0].label} is not in ${nextRecipe.name}. Using ${defLabel}.`
+      nextStage.switch_notes[target.key] = { tone: "info", text: reason, action: null }
+      if (droppedOut) {
+        droppedOut.push({
+          path: target.key, slot_label: target.label,
+          dropped: dropped.map(d => d.label), fallback: defLabel, reason,
+        })
       }
     }
   }
@@ -422,12 +444,13 @@ function frozenRequest(image) {
   const effective = result.effective ?? {}
   const saved = image.provenance?.frozen_request ?? {}
   const prompt = effective.prompt ?? saved.prompt
-  if (!prompt && saved.operation !== "upscale") fail(`The original request for ${image.label} is unavailable`)
+  const hasRegionsPrompt = Array.isArray(saved.regions) && saved.regions.some(r => typeof r?.prompt === "string" && r.prompt.trim())
+  if (!prompt && !hasRegionsPrompt && saved.operation !== "upscale") fail(`The original request for ${image.label} is unavailable`)
   if (saved.operation === "upscale") return { ...saved }
   const width = effective.width ?? result.width
   const height = effective.height ?? result.height
   return {
-    ...saved, operation: "generate", model: effective.model ?? saved.model, prompt,
+    ...saved, operation: "generate", model: effective.model ?? saved.model, prompt: prompt ?? "",
     negative_prompt: effective.negative_prompt ?? saved.negative_prompt,
     size: width && height ? { mode: "exact", width, height } : saved.size,
     steps: effective.steps ?? saved.steps, cfg: effective.cfg ?? saved.cfg, sampler: effective.sampler ?? saved.sampler,
@@ -492,6 +515,23 @@ function settingsFromImage(data, image) {
     picks, changed_picks: changes, orphaned_picks: orphans, param_overrides: params,
     run_positive: snapshot.run_positive ?? request.prompt, run_negative: snapshot.run_negative ?? request.negative_prompt ?? "",
     adapter_overrides: snapshot.adapter_overrides ?? {},
+  }
+  const snapLayout = snapshot.layout
+  if (snapLayout?.block_id && Array.isArray(snapLayout.regions)) {
+    const liveBlock = data.blocks?.[snapLayout.block_id]?.value
+    const activeIds = new Set([...restoredOverlays, ...recipeEmbeddedBlockIds(data, recipe)])
+    if (liveBlock?.layout && activeIds.has(liveBlock.id)) {
+      const liveLayout = normalizeLayout(liveBlock.layout)
+      const liveById = new Map(liveLayout.regions.map(r => [r.id, r]))
+      for (const savedReg of snapLayout.regions) {
+        const liveReg = liveById.get(savedReg.id)
+        const savedBind = savedReg.bind
+        if (!liveReg || typeof savedBind !== "string") continue
+        if (!isValidRegionBind(data, savedBind, null)) continue
+        const defaultBind = liveReg.bind ?? "self"
+        if (savedBind !== defaultBind) picks[`@${liveBlock.id}/region:${liveReg.id}`] = savedBind
+      }
+    }
   }
   if (!snapshot.picks) return restored
   for (const entry of snapshot.picks) {

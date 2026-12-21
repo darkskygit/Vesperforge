@@ -56,6 +56,9 @@ function saveBlock(mutation, args, options = {}) {
       block.sequence = input.sequence.map(node => normalizeSequenceNode(node, true))
     }
   }
+  if (owns(input, "layout")) {
+    block.layout = input.layout == null ? null : normalizeLayout(input.layout)
+  }
   mutation.set("blocks", block.id, block)
   return { path: block.name, lines: [`${current ? "~" : "+"} ${block.name}`] }
 }
@@ -167,6 +170,7 @@ function checkBlockGraph(data, blockId, ancestors = []) {
     if (!entry) fail(`Unknown default path '${path}' in part '${block.id}'`)
     selection(entry.doc.value, entry.mount, selected, path, data)
   }
+  if (block.layout != null) checkBlockLayout(data, block)
 }
 
 function checkIncludeSlots(data, slot) {

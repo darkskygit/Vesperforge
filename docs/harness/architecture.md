@@ -792,7 +792,7 @@ stages directly from the host task source.
 
 Chat can call `studio.read`, `studio.save`, `studio.delete`, `studio.plan`,
 `studio.generate`, `studio.upscale` and `studio.look`. The workbench uses a separate UI-only tool.
-`studio.delete_images` requires confirmation and deletes the selected attachment
+`studio.delete` with `target = "images"` requires confirmation and deletes the selected attachment
 ordinals in one transaction. If any image is kept, the whole operation is refused.
 Recipes, slots, adapter profiles and workbench drafts use SQLite user documents.
 Related edits commit through a single document batch.
