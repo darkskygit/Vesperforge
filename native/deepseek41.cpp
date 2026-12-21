@@ -2460,7 +2460,7 @@ std::vector<DsparkProposal> forward_dspark_propose_batch(
 
 namespace {
 
-// Set VESPERFORGE_DSV41_DECODE_PREWARM=0 to disable load-time decode kernel prewarm.
+// Set VESPERFORGE_DSV41_DECODE_PREWARM=0 to disable load-time decode and request kernel prewarm.
 bool decode_prewarm_enabled() {
     const char* env = std::getenv("VESPERFORGE_DSV41_DECODE_PREWARM");
     return env == nullptr || std::strcmp(env, "0") != 0;
@@ -2500,6 +2500,46 @@ struct RestorePrewarmCalls {
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
         trellis::nax_prefill_preunpack_calls = saved_trellis_nax_prefill_preunpack;
     }
+};
+
+// Keeps the thread-local dispatch counters of every route a request prewarm can reach.
+struct RestoreRequestCalls {
+    RestorePrewarmCalls prewarm;
+    uint64_t saved_bf16 = bf16_gemv::calls;
+    uint64_t saved_bf16_woa8 = bf16_gemv::woa8_calls;
+    uint64_t saved_mxfp8 = mxfp8_gemv::calls;
+    uint64_t saved_markov = dspark_markov_fused_calls;
+    uint64_t saved_route_maps = seg_route_maps_single_tg_calls;
+    uint64_t saved_verify_dense = verify_nax_dense_calls;
+    uint64_t saved_verify_seg = verify_nax_seg_calls;
+    uint64_t saved_woa8 = woa8_qmm_calls;
+    uint64_t saved_sparse_split = nax_sparse_split_calls();
+    uint64_t saved_seg_down = dsv41_prefill_seg::down_calls;
+    uint64_t saved_paired_four = row_exact_qmv::paired_four_calls;
+    uint64_t saved_fast_hot = fast_hot_weight_calls;
+    SelectTopkStats saved_select_topk = g_select_topk_stats;
+    ~RestoreRequestCalls() noexcept {
+        bf16_gemv::calls = saved_bf16;
+        bf16_gemv::woa8_calls = saved_bf16_woa8;
+        mxfp8_gemv::calls = saved_mxfp8;
+        dspark_markov_fused_calls = saved_markov;
+        seg_route_maps_single_tg_calls = saved_route_maps;
+        verify_nax_dense_calls = saved_verify_dense;
+        verify_nax_seg_calls = saved_verify_seg;
+        woa8_qmm_calls = saved_woa8;
+        nax_sparse_split_calls() = saved_sparse_split;
+        dsv41_prefill_seg::down_calls = saved_seg_down;
+        row_exact_qmv::paired_four_calls = saved_paired_four;
+        fast_hot_weight_calls = saved_fast_hot;
+        g_select_topk_stats = saved_select_topk;
+    }
+};
+
+// Pauses the process-wide dispatch counters on this thread while a request prewarm runs.
+struct PauseProcessCounters {
+    bool saved = process_counters_paused;
+    PauseProcessCounters() noexcept { process_counters_paused = true; }
+    ~PauseProcessCounters() noexcept { process_counters_paused = saved; }
 };
 
 }  // namespace
@@ -3195,6 +3235,77 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
         std::fprintf(stderr, "vesperforge: DeepSeek decode prewarm failed: %s\n", error.what());
         return {};
+    }
+}
+
+size_t prewarm_request(const Model& model, bool use_cone) {
+    const auto& cfg = model.config;
+    // The prompt passes the attention window, gives ratio-2 indexers 256 visible keys
+    // and reaches the long dense prefill tiles, so the paths a real prompt takes compile here.
+    constexpr int prompt_rows = 1040;
+    // Each verify step commits at most one row, so the session grows by under 32 rows.
+    constexpr int decode_slack = 4 * MAX_SINGLE_VERIFY_ROWS;
+    if (!decode_prewarm_enabled() || mx::default_device() != mx::Device::gpu || cfg.vocab_size < 2 ||
+        cfg.prefill_chunk_rows <= 0 || cfg.max_position_embeddings < prompt_rows + decode_slack) {
+        return 0;
+    }
+    const RestoreRequestCalls restore;
+    const PauseProcessCounters pause_process_counters;
+    const auto token = [&](int i) { return static_cast<int32_t>(1 + i % (cfg.vocab_size - 1)); };
+    size_t steps = 0;
+    try {
+        {
+            Session session(cfg, prompt_rows + decode_slack);
+            // Keep the scratch request out of the phase profile records.
+            session.profiling = false;
+            std::vector<Session*> lanes{&session};
+            const auto prefill_plan = mx::metal::is_nax_available() ? vf::precision::c_ds41_prefill
+                                                                    : vf::precision::exact;
+            // Follow the model's chunk grid as a real prompt does.
+            for (int start = 0; start < prompt_rows; start += cfg.prefill_chunk_rows) {
+                const int rows = std::min(cfg.prefill_chunk_rows, prompt_rows - start);
+                const bool last = start + rows == prompt_rows;
+                std::vector<int32_t> chunk(static_cast<size_t>(rows));
+                for (int i = 0; i < rows; ++i) chunk[static_cast<size_t>(i)] = token((start + i) * 7919);
+                const std::vector<PrefillSegment> segments{
+                    PrefillSegment{.tokens = std::move(chunk), .flush_cone = last, .emit_logits = last}};
+                std::vector<Array> logits;
+                forward_prefill_cohort(model, lanes, segments, nullptr, prefill_plan, use_cone, logits);
+                mx::eval(logits);
+            }
+            const uint32_t anchor = 1;
+            if (cfg.has_dspark()) {
+                for (int drafts = 1; drafts <= cfg.dspark_block_size; ++drafts) {
+                    (void)forward_dspark_propose(model, session, anchor, drafts);
+                    ++steps;
+                }
+            }
+            Array decode_logits(0.0f);
+            forward_decode_batch(model, lanes, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                                 vf::precision::exact, decode_logits);
+            mx::eval(decode_logits);
+            ++steps;
+            for (int rows = 1; rows <= MAX_SINGLE_VERIFY_ROWS; ++rows) {
+                std::vector<int32_t> tokens(static_cast<size_t>(rows));
+                for (int i = 0; i < rows; ++i) tokens[static_cast<size_t>(i)] = token(1 + i);
+                (void)forward_verify_step(model, session, tokens, nullptr, nullptr, vf::precision::exact, 1);
+                ++steps;
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        return steps;
+    } catch (const std::exception& error) {
+        try {
+            mx::synchronize();
+        } catch (...) {
+        }
+        try {
+            mx::clear_cache();
+        } catch (...) {
+        }
+        std::fprintf(stderr, "vesperforge: DeepSeek request prewarm failed: %s\n", error.what());
+        return 0;
     }
 }
 

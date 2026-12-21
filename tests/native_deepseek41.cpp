@@ -9478,6 +9478,62 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     const auto prewarm_stats = prewarm_decode(model);
     require_true(prewarm_stats.dispatches > 0, "Trellis model prewarm_decode must dispatch kernels");
 
+    // Request prewarm runs a scratch session without changing outputs, memory or dispatch counters.
+    {
+        const std::vector<int32_t> probe{3, 1, 4, 1, 5, 9, 2, 6};
+        const auto probe_logits = [&] {
+            Session s(cfg, 64);
+            std::vector<Session*> lanes{&s};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, lanes, {{probe, {}, true, false, true}}, nullptr,
+                                   vf::precision::exact, false, out);
+            mx::eval(out[0]);
+            return out[0];
+        };
+        const Array before = probe_logits();
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active_before = mx::get_active_memory();
+        const auto counters = [] {
+            return std::array<uint64_t, 11>{
+                vf::trellis::nax_rows_calls, vf::trellis_moe::nax_launches, verify_nax_dense_calls,
+                woa8_qmm_calls, nax_sparse_split_calls(), nax_sparse_prefill_calls().load(),
+                bf16_gemv::calls, bf16_gemv::woa8_calls, g_select_topk_stats.calls,
+                indexer_shard_stats(false).calls.load(), indexer_shard_stats(true).calls.load()};
+        };
+        auto counters_expected = counters();
+        // Another thread keeps counting while the prewarm runs, and its increments must survive.
+        constexpr uint64_t side_increments = 1000;
+        std::thread side([] {
+            for (uint64_t i = 0; i < side_increments; ++i) {
+                nax_sparse_prefill_calls().fetch_add(1, std::memory_order_relaxed);
+                indexer_shard_stats(false).calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        const size_t steps = prewarm_request(model, true);
+        side.join();
+        counters_expected[5] += side_increments;
+        counters_expected[9] += side_increments;
+        require_true(steps == static_cast<size_t>(cfg.dspark_block_size + 1 + MAX_SINGLE_VERIFY_ROWS),
+                     "request prewarm must propose every DSpark block, decode one row and verify 1..16 rows");
+        require_true(counters() == counters_expected,
+                     "request prewarm must restore its own counters and keep other threads' increments");
+        require_true(!process_counters_paused, "request prewarm must resume process-wide counters");
+        require_true(mx::get_active_memory() <= active_before, "request prewarm must free its scratch session");
+        require_true(compare_exact_f32(before, probe_logits(), "request prewarm logits").equal,
+                     "request prewarm must not change model outputs");
+        const char* prior = std::getenv("VESPERFORGE_DSV41_DECODE_PREWARM");
+        const std::optional<std::string> saved = prior ? std::optional<std::string>(prior) : std::nullopt;
+        setenv("VESPERFORGE_DSV41_DECODE_PREWARM", "0", 1);
+        const size_t disabled_steps = prewarm_request(model, true);
+        if (saved) {
+            setenv("VESPERFORGE_DSV41_DECODE_PREWARM", saved->c_str(), 1);
+        } else {
+            unsetenv("VESPERFORGE_DSV41_DECODE_PREWARM");
+        }
+        require_true(disabled_steps == 0, "VESPERFORGE_DSV41_DECODE_PREWARM=0 must skip request prewarm");
+    }
+
     // 1. Prefill at M = {1, 4, 64, 2048}: finite and 0-ULP deterministic.
     for (const int m : {1, 4, 64, 2048}) {
         std::vector<int32_t> tokens(static_cast<size_t>(m));

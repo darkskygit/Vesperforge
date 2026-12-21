@@ -2735,6 +2735,10 @@ struct IndexerShardStats {
     std::atomic<uint64_t> rows{0};
 };
 
+// Load-time prewarm sets this on its own thread so the process-wide dispatch counters
+// below count only real requests, from any thread.
+inline thread_local bool process_counters_paused = false;
+
 inline IndexerShardStats& indexer_shard_stats(bool masked) {
     static std::array<IndexerShardStats, 2> stats;
     return stats[masked ? 1 : 0];
@@ -3243,9 +3247,11 @@ inline Array select_indexer_tile(const Array& iq, const Array& iw, const Array& 
             iq_flat, iw, packed, mask, rows, iq.shape(1), iq.shape(2), k_chunk,
             start, ratio, cfg.candidate_block_size, mask.shape(1), uses_cands, cfg.index_k_group_size, pre_dequant_k);
         auto result = select_indexer_shards(parts.keys, cfg.index_topk);
-        auto& stats = indexer_shard_stats(uses_cands);
-        stats.calls.fetch_add(1, std::memory_order_relaxed);
-        stats.rows.fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
+        if (!process_counters_paused) {
+            auto& stats = indexer_shard_stats(uses_cands);
+            stats.calls.fetch_add(1, std::memory_order_relaxed);
+            stats.rows.fetch_add(static_cast<uint64_t>(rows), std::memory_order_relaxed);
+        }
         return result;
     }
     auto [scores, keys] = indexer_score_and_keys_gpu(
@@ -3854,7 +3860,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
             {static_cast<uint32_t>(seqlen) * 256u, static_cast<uint32_t>(num_heads / 16), 1u},
             {256u, 1u, 1u}, {{"NUM_HEADS", num_heads}, {"SWA_STRIDE", swa_stride}, {"MAIN_STRIDE", main_stride}},
             std::nullopt, false, {})[0];
-        nax_sparse_prefill_calls().fetch_add(1, std::memory_order_relaxed);
+        if (!process_counters_paused) nax_sparse_prefill_calls().fetch_add(1, std::memory_order_relaxed);
         return out;
     }
 

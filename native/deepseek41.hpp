@@ -424,6 +424,12 @@ struct DecodePrewarmStats {
 // Compile deduplicated multi-row affine decode and shared FFN kernels at load time.
 DecodePrewarmStats prewarm_decode(const Model& model);
 
+// Compile the length and row dependent kernels of a single-lane request at load time: run a
+// scratch session past the attention window and the indexer thresholds, then propose every
+// DSpark block size, decode one row and verify 1 to MAX_SINGLE_VERIFY_ROWS rows. Returns the
+// decode steps run and leaves no memory or dispatch counter behind.
+size_t prewarm_request(const Model& model, bool use_cone);
+
 // Compile the narrow sparse attention variants when a session installs the candidate plan.
 size_t prewarm_decode(const Config& cfg, vf::precision::Plan plan);
 
