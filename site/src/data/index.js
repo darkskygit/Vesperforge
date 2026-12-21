@@ -27,6 +27,7 @@ import m6_q27 from "../../../benchmarks/results/m6/q27.json" with { type: "json"
 import m6_krea2 from "../../../benchmarks/results/m6/krea2.json" with { type: "json" };
 import m6_anima_turbo from "../../../benchmarks/results/m6/anima-turbo.json" with { type: "json" };
 import m6_anima_base from "../../../benchmarks/results/m6/anima-base.json" with { type: "json" };
+import m6_moss from "../../../benchmarks/results/m6/moss.json" with { type: "json" };
 
 const results = new Map([
   ["m5-ultra/qwen4", m5_ultra_qwen4],
@@ -56,6 +57,7 @@ const results = new Map([
   ["m6/krea2", m6_krea2],
   ["m6/anima-turbo", m6_anima_turbo],
   ["m6/anima-base", m6_anima_base],
+  ["m6/moss", m6_moss],
 ]);
 
 export const { abortGiB, catalogExtras, engines, hero, machine, machines, models, ogReadouts } =

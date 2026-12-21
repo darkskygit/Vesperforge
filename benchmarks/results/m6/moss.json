@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "machine": "m6",
+  "model": "moss",
+  "series": {
+    "vf": {
+      "display": "curve_and_table",
+      "streams": {
+        "1": {
+          "512×512": {
+            "metrics": {
+              "seconds": 58.793089791,
+              "memory": 7.113728515803814
+            },
+            "status": "ok",
+            "engineVersion": "0.0.62",
+            "checkpoint": "Comfy-Org/MOSS-Image",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.62",
+              "tarballSha256": "36bbee922ef07650ffb4f21fb269de36c05e352db96c71886cb6f2d4fc8bc5a8",
+              "binarySha256": "1f6566951f7e684152a02296b095ac90ad609abae5cdf1f141138d143541d17a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 59.18260791600915,
+              "measuredAt": "2026-12-21T04:13:01.835247Z",
+              "cellDigest": "4894259c9d86cb660168872fe6983305a99a6e43834f163fb518f23a28f588e4"
+            }
+          },
+          "768×768": {
+            "metrics": {
+              "seconds": 197.723948583,
+              "memory": 7.457890771329403
+            },
+            "status": "ok",
+            "engineVersion": "0.0.62",
+            "checkpoint": "Comfy-Org/MOSS-Image",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.62",
+              "tarballSha256": "36bbee922ef07650ffb4f21fb269de36c05e352db96c71886cb6f2d4fc8bc5a8",
+              "binarySha256": "1f6566951f7e684152a02296b095ac90ad609abae5cdf1f141138d143541d17a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 197.8988038340467,
+              "measuredAt": "2026-12-21T04:18:42.806838Z",
+              "cellDigest": "c745aa90c394d1aff3b1b2e9319598f23e24ad70674f029f8ef2dad929fecbe4"
+            }
+          },
+          "1024×1024": {
+            "metrics": {
+              "seconds": 439.08699175,
+              "memory": 8.568879246711731
+            },
+            "status": "ok",
+            "engineVersion": "0.0.62",
+            "checkpoint": "Comfy-Org/MOSS-Image",
+            "provenance": {
+              "source": "measured",
+              "releaseTag": "v0.0.62",
+              "tarballSha256": "36bbee922ef07650ffb4f21fb269de36c05e352db96c71886cb6f2d4fc8bc5a8",
+              "binarySha256": "1f6566951f7e684152a02296b095ac90ad609abae5cdf1f141138d143541d17a",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 439.66702979197726,
+              "measuredAt": "2026-12-21T04:26:02.511491Z",
+              "cellDigest": "e64e15fee1564340cd4e258287cbada230d8160d9eaa8b8ed01fc5b8403a8e83"
+            }
+          }
+        }
+      }
+    }
+  }
+}

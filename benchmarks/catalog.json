@@ -1559,6 +1559,46 @@
           "readme": {
             "readmeModel": "Anima Base, 30 steps"
           }
+        },
+        {
+          "id": "moss",
+          "name": "MOSS-Image",
+          "shortFamily": "MOSS",
+          "modality": "image",
+          "kind": "Image generation",
+          "inputs": "Text to image",
+          "weights": null,
+          "context": "1024 × 1024",
+          "contextNote": "512² to 1024², 50 steps (CFG 3, Euler) on 16 GB unified memory",
+          "checkpoint": "Comfy-Org/MOSS-Image (rotated 8-bit)",
+          "publicCheckpoints": {
+            "vf": [
+              "Comfy-Org/MOSS-Image"
+            ]
+          },
+          "seriesCheckpoint": {},
+          "seriesFormat": {},
+          "stops": [
+            "512×512",
+            "768×768",
+            "1024×1024"
+          ],
+          "streamTargets": {
+            "1": "1024×1024"
+          },
+          "defaultStop": "1024×1024",
+          "methodologyNotes": [
+            "All measured runs execute every layer on each denoising step.",
+            "Vesperforge uses rotated weights, streaming text encoder layers and staged unloading without swap."
+          ],
+          "readme": {
+            "readmeModel": "MOSS-Image, 50 steps",
+            "readmeRuntime": {
+              "mflux": "`mflux 0.24.0` (`BF16`)"
+            }
+          },
+          "capExcludedStop": "1536×1536",
+          "capExcludedSeconds": 1200
         }
       ]
     }

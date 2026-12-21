@@ -364,6 +364,7 @@ oMLX Lightning).
 | M6 (16 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 157.4 | 7.7 |
 | M6 (16 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 68.7 | 4.5 |
 | M6 (16 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 263.0 | 7.8 |
+| M6 (16 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 439.1 | 8.6 |
 <!-- /benchmarks:images -->
 
 All rows run the release binaries with default flags (`--precision auto`) and
