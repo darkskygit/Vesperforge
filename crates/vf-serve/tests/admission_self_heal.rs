@@ -560,8 +560,11 @@ impl TextEngineBackend for NoopTextBackend {
     }
 }
 
+static PROCESS_PAUSE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn coordinator_virtual_clock_drives_l3_fast_fail_deterministically_without_sleep() {
+    let _pause_guard = PROCESS_PAUSE_LOCK.lock().await;
     let clock_ms = Arc::new(AtomicU64::new(1_000));
     let clock = {
         let clock_ms = clock_ms.clone();
@@ -659,6 +662,8 @@ async fn coordinator_virtual_clock_drives_l3_fast_fail_deterministically_without
     );
 
     server.abort();
+    let _ = server.await;
+    drop(app);
 }
 
 #[test]
@@ -809,6 +814,8 @@ fn single_tick_admit_deducts_os_headroom_per_granted_lane() {
 #[test]
 fn memory_store_pause_is_refcounted_and_inherited_by_new_stores() {
     use vesperforge::context_store::memory::{MemoryStore, set_paused_all};
+
+    let _pause_guard = PROCESS_PAUSE_LOCK.blocking_lock();
 
     let s1 = MemoryStore::process(1024);
     assert!(!s1.paused());
