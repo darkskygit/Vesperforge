@@ -248,10 +248,10 @@ existing routes.
 DSpark drafting, sampled lanes and zero-copy
 `SessionTransaction` rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
-midpoint ring before a canonical anchor, decode or a savepoint. Earlier chunks
-keep their original cohort grids and stop once every lane is outside the
-remaining layers' SWA and DSpark dependencies. The last chunk replays a
-shorter suffix per layer while keeping the original Indexer tile boundaries.
+midpoint ring before a canonical anchor, decode or a savepoint. Each retained
+chunk replays a suffix per layer based on the final position of each lane.
+Replay keeps the SWA rollback slots and DSpark taps. It aligns each suffix to
+64 rows, or to the original wide Indexer grid on layers that use it.
 Stock projections keep their original row counts so MLX uses the same reduction
 order. A layer masks any gap before its first replayed chunk. Set
 `VESPERFORGE_DSV41_CONE=0` to evaluate the full trunk on every chunk for A/B
@@ -306,7 +306,7 @@ prompt rows, chunks, and deferred decoder replay rows. `cone_replay_rows` counts
 the rows entering the first decoder layer after any trimming.
 `cone_replay_layer_rows` sums the actual replay rows across all layers. Set
 `VESPERFORGE_DSV41_FULL_CONE_REPLAY=1` to
-replay the last chunk on its original grid for comparison. Generation counts target
+replay retained chunks on their original grids for comparison. Generation counts target
 steps, target rows, proposed drafts, and committed output from those steps.
 Its expert mean counts distinct selected experts across all rows of each target
 layer and averages over those layers and steps. DSpark draft work is timed

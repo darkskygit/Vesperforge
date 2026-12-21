@@ -9658,6 +9658,7 @@ void test_sliced_cone_replay(bool benchmark = false) {
         bool bos_sink_guard;
         bool trellis;
         bool small_ring = false;
+        int prefix_rows = 0;
     };
     const std::vector<Case> cases{
         {{4096}, false, false, true},
@@ -9665,11 +9666,15 @@ void test_sliced_cone_replay(bool benchmark = false) {
         {{4096, 4096, 4096, 4096}, false, true, false},
         {{4096, 3999, 3113, 129}, true, true, true},
         {{4096}, false, true, true, true},
+        {{1024}, false, false, true, false, 4096},
+        {{1024}, true, true, false, false, 4096},
+        {{512}, false, false, true, false, 8192},
+        {{512}, true, true, false, false, 8192},
     };
     for (const auto& test : cases) {
         if (benchmark && test.small_ring) continue;
         const size_t width = test.lengths.size();
-        const bool wide_weights = width == 1 && !test.small_ring;
+        const bool wide_weights = width == 1 && !test.small_ring && !test.prefix_rows;
         auto cfg = Config::production_40();
         cfg.hidden_size = cfg.q_lora_rank = cfg.moe_inter_dim = wide_weights ? 1024 : 128;
         cfg.num_heads = 4;
@@ -9682,8 +9687,8 @@ void test_sliced_cone_replay(bool benchmark = false) {
         cfg.index_topk = 16;
         cfg.candidate_topk_blocks = 32;
         cfg.engram_layers.clear();
-        cfg.prefill_chunk_rows = 4096;
-        cfg.max_position_embeddings = 8192;
+        cfg.prefill_chunk_rows = std::max(4096, test.prefix_rows);
+        cfg.max_position_embeddings = cfg.prefill_chunk_rows + 4096;
         if (test.small_ring) {
             cfg.window_size = 48;
             cfg.swa_ring_size = 64;
@@ -9743,8 +9748,13 @@ void test_sliced_cone_replay(bool benchmark = false) {
 
         std::vector<PrefillSegment> prefix, tail;
         for (size_t lane = 0; lane < width; ++lane) {
-            prefix.push_back({.tokens = std::vector<int32_t>(151 + lane * 11, 7), .is_image = {},
-                              .flush_cone = false, .emit_logits = false});
+            auto& first = prefix.emplace_back();
+            first.flush_cone = false;
+            first.emit_logits = false;
+            const int prefix_rows = test.prefix_rows ? test.prefix_rows : 151 + static_cast<int>(lane) * 11;
+            for (int i = 0; i < prefix_rows; ++i) {
+                first.tokens.push_back(test.prefix_rows ? 1 + i * 29 % (cfg.vocab_size - 1) : 7);
+            }
             auto& segment = tail.emplace_back();
             segment.flush_cone = !benchmark;
             segment.emit_logits = !benchmark;
@@ -9806,7 +9816,7 @@ void test_sliced_cone_replay(bool benchmark = false) {
             continue;
         }
         const auto expected = run(true);
-        const auto actual = run(false);
+        auto actual = run(false);
         const auto eager = run(false, false);
         require_true(actual.layer_rows * 4 <= expected.layer_rows * 3 && actual.layer_rows > 0,
                      "sliced cone did not reduce replay layer-rows by at least 25 percent");
@@ -9835,8 +9845,39 @@ void test_sliced_cone_replay(bool benchmark = false) {
                 }
             }
         }
-        std::printf("[cone replay] W=%zu K=%d SWA=%d DSpark=%d guard=%d Trellis=%d layer-rows=%llu->%llu 0 ULP\n",
+        if (test.prefix_rows) {
+            const SnapshotIdentity identity{8110u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+            const auto& reference = eager.sessions.front();
+            const auto blocks = export_blocks(reference, identity);
+            const auto anchor = export_anchor(reference, identity);
+            auto& session = actual.sessions.front();
+            const auto check_snapshot = [&] {
+                require_true(export_blocks(session, identity) == blocks &&
+                             export_anchor(session, identity) == anchor, "sliced cone snapshot changed");
+            };
+            check_snapshot();
+            const auto mark = vf::transaction::savepoint(session, model, false);
+            Array discarded(0.0f);
+            std::vector<Session*> lanes{&session};
+            forward_decode_batch(model, lanes, {31}, nullptr, nullptr, vf::precision::exact, discarded, true);
+            mx::eval(discarded);
+            vf::transaction::rollback(session, mark);
+            vf::transaction::commit(session, mark);
+            check_snapshot();
+
+            Session restored(cfg);
+            restored.bos_sink_guard = test.bos_sink_guard;
+            import_snapshot(restored, blocks, anchor, identity);
+            std::vector<Session*> restored_lanes{&restored};
+            Array resumed(0.0f), want(0.0f);
+            forward_decode_batch(model, lanes, {37}, nullptr, nullptr, vf::precision::exact, resumed, true);
+            forward_decode_batch(model, restored_lanes, {37}, nullptr, nullptr, vf::precision::exact, want, true);
+            require_true(compare_exact_f32(want, resumed, "sliced cone rollback and snapshot continuation").equal,
+                         "sliced cone rollback and snapshot continuation changed");
+        }
+        std::printf("[cone replay] W=%zu K=%d SWA=%d DSpark=%d guard=%d Trellis=%d prompt=%d+%d layer-rows=%llu->%llu 0 ULP\n",
                     width, cfg.hidden_size, cfg.swa_ring_size, test.dspark, test.bos_sink_guard, test.trellis,
+                    static_cast<int>(prefix.front().tokens.size()), test.lengths.front(),
                     static_cast<unsigned long long>(expected.layer_rows),
                     static_cast<unsigned long long>(actual.layer_rows));
         std::fflush(stdout);

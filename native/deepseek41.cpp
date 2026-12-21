@@ -1094,7 +1094,7 @@ void adopt_cone(Session& session) {
 }
 
 // Attention at every layer expands its input dependency by window_size - 1.
-// An SWA write and a DSpark tap both consume the input of their own layer.
+// SWA writes and DSpark taps consume their layer input.
 int cone_input_rows(const Config& cfg, int layer) {
     const int halo = cfg.window_size - 1;
     const int swa_rows = cfg.window_size + (cfg.num_layers - 1 - layer) * halo;
@@ -1126,15 +1126,6 @@ std::optional<size_t> expired_cone_chunks(const Config& cfg, const ConeCohort& c
     return expired;
 }
 
-// Keep the physical SWA ring, including its rollback slots, and all DSpark taps.
-int cone_replay_input_rows(const Config& cfg, int layer) {
-    const int halo = cfg.window_size - 1;
-    return std::max(cone_input_rows(cfg, layer),
-                    cfg.swa_ring_size + (cfg.num_layers - 1 - layer) * halo);
-}
-
-// Keep the Indexer's original tile boundaries and the MoE sorted QMM route.
-// Older chunks still run on their original grids to preserve SWA carry.
 void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                          const std::vector<PrefillSegment>* segments = nullptr,
                          std::vector<Array>* out_logits = nullptr,
@@ -1145,10 +1136,9 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
     const size_t width = cohort.lanes.size();
     // VESPERFORGE_DSV41_FULL_CONE_REPLAY=1 keeps the original grids for comparison.
     const char* full_replay = std::getenv("VESPERFORGE_DSV41_FULL_CONE_REPLAY");
-    const bool slice_tail = !full_replay || std::string_view(full_replay) != "1";
+    const bool slice_replay = !full_replay || std::string_view(full_replay) != "1";
     const bool rank_tiles = cohort.shard_prefill && indexer_nax_wide_prefill() &&
         indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size);
-    const int replay_tile = rank_tiles ? indexer_rank_tile_rows : 64;
     const int qmm_rows = (std::max(16, 4 * cfg.moe_experts) + cfg.moe_topk - 1) / cfg.moe_topk;
     const int min_rows = std::max({65, qmm_rows, cfg.swa_ring_size - cfg.window_size + 1});
     std::vector<Session*> sessions;
@@ -1169,14 +1159,24 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         while (layer_end > mid && distance_to_end >= cone_input_rows(cfg, layer_end - 1)) --layer_end;
         if (layer_end == mid) continue;
 
-        const bool slice_chunk = slice_tail && &chunk == &cohort.chunks.back();
-        const auto layer_start = [&](size_t lane, int layer) {
-            const auto& rows = chunk[lane];
-            if (!slice_chunk) return rows.start;
-            const int required = std::max(min_rows, cone_replay_input_rows(cfg, layer));
-            const int excess = std::max(0, rows.end - rows.start - required);
-            return rows.start + excess / replay_tile * replay_tile;
-        };
+        std::vector<std::vector<int>> replay_starts(layer_end - mid, std::vector<int>(width));
+        for (int l = layer_end - 1; l >= mid; --l) {
+            // Preserve the rollback slots when slicing an existing replay grid.
+            const int rollback_rows = cfg.swa_ring_size + (cfg.num_layers - 1 - l) * (cfg.window_size - 1);
+            const int required = std::max(cone_input_rows(cfg, l), rollback_rows);
+            const int tile = rank_tiles && cfg.compress_ratio(l) > 0 && cfg.is_index_source(l)
+                ? indexer_rank_tile_rows : 64;
+            for (size_t i = 0; i < width; ++i) {
+                const auto& rows = chunk[i];
+                const int cutoff = std::min(final_ends[i] - required, rows.end - min_rows);
+                const int excess = slice_replay ? std::max(0, cutoff - rows.start) : 0;
+                int start = rows.start + excess / tile * tile;
+                // A wider Indexer tile in the next layer can start earlier.
+                // Keep that prefix in the preceding layer too.
+                if (l + 1 < layer_end) start = std::min(start, replay_starts[l + 1 - mid][i]);
+                replay_starts[l - mid][i] = start;
+            }
+        }
         std::vector<Array> h_parts, pre_parts;
         std::vector<int> starts, lengths, original_lengths;
         std::vector<std::vector<uint8_t>> row_kinds(width);
@@ -1188,11 +1188,11 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         bool need_dspark_taps = false;
         for (size_t i = 0; i < width; ++i) {
             const auto& rows = chunk[i];
-            const int start = layer_start(i, mid);
+            const int start = replay_starts.front()[i];
             const int len = rows.end - start;
             starts.push_back(start);
             lengths.push_back(len);
-            if (slice_chunk) original_lengths.push_back(rows.end - rows.start);
+            if (slice_replay) original_lengths.push_back(rows.end - rows.start);
             h_parts.emplace_back(0.0f);
             pre_parts.emplace_back(0.0f);
             cohort.lanes[i].midpoint.read_range_gpu(start, len, h_parts.back(), pre_parts.back(), row_kinds[i]);
@@ -1220,15 +1220,12 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         std::vector<std::vector<Array>> lane_taps(need_dspark_taps ? width : 0);
         const rope::LayerInvFreqs rope_freqs(cfg);
         for (int l = mid; l < layer_end; ++l) {
-            bool crop = false;
-            if (l > mid && slice_chunk) {
-                for (size_t i = 0; i < width; ++i) crop |= layer_start(i, l) != starts[i];
-            }
-            if (crop) {
+            const auto& next_starts = replay_starts[l - mid];
+            if (next_starts != starts) {
                 int offset = 0;
                 for (size_t i = 0; i < width; ++i) {
                     const int end = offset + lengths[i];
-                    const int start = layer_start(i, l);
+                    const int start = next_starts[i];
                     const int skip = start - starts[i];
                     if (skip && masks[i]) {
                         row_kinds[i].erase(row_kinds[i].begin(), row_kinds[i].begin() + skip);
