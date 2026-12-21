@@ -731,27 +731,27 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
         {"x", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
          "suw", "sus", "sub", "sw", "ss", "sb", "dense"}, {"out"},
         R"metal(
-        const uint request = threadgroup_position_in_grid.z;
+        const uint request = threadgroup_position_in_grid.y;
         const device T* x_row = x + request * H;
         flash_decode_gate_up_body<GB, RG, SB, SG, SELB, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
             x_row, x_row, ids + request * K, gw, gs, gb, uw, us, ub,
             sgw, sgs, sgb, suw, sus, sub, sw, ss, sb, dense,
             out + request * (SLOTS * I + SHARED),
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
-            threadgroup_position_in_grid.y);
+            threadgroup_position_in_grid.x);
         )metal", header);
     static const auto rotated_kernel = vf::metal_kernel(
         "vf_flash_decode_expert_gate_up_rotated",
         {"x", "xr", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
          "suw", "sus", "sub", "sw", "ss", "sb", "dense"}, {"out"},
         R"metal(
-        const uint request = threadgroup_position_in_grid.z;
+        const uint request = threadgroup_position_in_grid.y;
         flash_decode_gate_up_body<GB, RG, SB, SG, SELB, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
             x + request * H, xr + request * H, ids + request * K, gw, gs, gb, uw, us, ub,
             sgw, sgs, sgb, suw, sus, sub, sw, ss, sb, dense,
             out + request * (SLOTS * I + SHARED),
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
-            threadgroup_position_in_grid.y);
+            threadgroup_position_in_grid.x);
         )metal", header);
     const bool use_shared = shared && plan.fuse_shared();
     std::vector<Array> inputs;
@@ -773,9 +773,10 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
     const int k = ids.shape(1);
     const int slots = k + static_cast<int>(use_shared);
     const int inner = plan.intermediate;
+    const int n_tiles = static_cast<int>(use_shared) + slots * inner / 4;
     const auto& kernel = x_routed ? rotated_kernel : plain_kernel;
     return kernel(inputs, {{requests, slots * inner + use_shared}}, {x.dtype()},
-                  {32, 2 * (use_shared + slots * inner / 4), requests}, {32, 2, 1},
+                  {32 * n_tiles, 2 * requests, 1}, {32, 2, 1},
                   {{"T", x.dtype()}, {"H", plan.hidden}, {"I", inner}, {"K", k},
                    {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
                    {"GB", plan.gu_bits}, {"RG", plan.gu_group},
@@ -791,27 +792,27 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
         "vf_flash_decode_expert_down_reduce",
         {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
         R"metal(
-        const uint request = threadgroup_position_in_grid.z;
+        const uint request = threadgroup_position_in_grid.y;
         const device T* x_row = x + request * (SLOTS * I + SHARED);
         threadgroup T projected[SLOTS * 2];
         flash_decode_down_reduce_body<DB, DG, SB, SG, H, I, K, SLOTS, SHARED, T>(
             x_row, x_row, ids + request * K, scores + request * K,
             dw, ds, db, sw, ss, sb, out + request * H, projected,
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
-            threadgroup_position_in_grid.y * 2);
+            threadgroup_position_in_grid.x * 2);
         )metal", metal_header);
     static const auto rotated_kernel = vf::metal_kernel(
         "vf_flash_decode_expert_down_reduce_rotated",
         {"x", "xr", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
         R"metal(
-        const uint request = threadgroup_position_in_grid.z;
+        const uint request = threadgroup_position_in_grid.y;
         threadgroup T projected[SLOTS * 2];
         flash_decode_down_reduce_body<DB, DG, SB, SG, H, I, K, SLOTS, SHARED, T>(
             x + request * (SLOTS * I + SHARED), xr + request * (K * I),
             ids + request * K, scores + request * K,
             dw, ds, db, sw, ss, sb, out + request * H, projected,
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
-            threadgroup_position_in_grid.y * 2);
+            threadgroup_position_in_grid.x * 2);
         )metal", metal_header);
     const bool use_shared = shared && plan.fuse_shared();
     std::vector<Array> inputs;
@@ -832,7 +833,7 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
     const int hidden = plan.hidden;
     const auto& kernel = routed_activations ? rotated_kernel : plain_kernel;
     return kernel(inputs, {{requests, hidden}}, {activations.dtype()},
-                  {32, slots * hidden / 2, requests}, {32, slots, 1},
+                  {32 * (hidden / 2), slots * requests, 1}, {32, slots, 1},
                   {{"T", activations.dtype()}, {"H", hidden}, {"I", plan.intermediate}, {"K", k},
                    {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
                    {"DB", plan.down_bits}, {"DG", plan.down_group},

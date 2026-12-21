@@ -72,8 +72,8 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
 
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const int q_block = int(threadgroup_position_in_grid.x);
-    const int head = int(threadgroup_position_in_grid.y);
+    const int head = int(threadgroup_position_in_grid.x);
+    const int q_block = int(threadgroup_position_in_grid.y);
 
     const int q_tg_start = q_block * BQ;
     const int q_tg_end = min(q_tg_start + BQ, seq_q) - 1;
@@ -335,8 +335,8 @@ inline constexpr auto kFlashMlaStepSimdSource = R"metal(
     const uint tid = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const int q_block = int(threadgroup_position_in_grid.x);
-    const int head = int(threadgroup_position_in_grid.y);
+    const int head = int(threadgroup_position_in_grid.x);
+    const int q_block = int(threadgroup_position_in_grid.y);
     const device bfloat* kv_head = kv_exp + size_t(head) * size_t(sub_rows) * KV_STRIDE;
 
     // simdgroup_matrix<T, 8, 8> element coordinates for this lane.
@@ -619,7 +619,7 @@ inline std::vector<Array> flash_mla_page_step(const Array& q_nope_h, const Array
     Array scale_buf(&scale, {1}, mx::float32);
 
     const int n_qblocks = (seq_q + kBlockQ - 1) / kBlockQ;
-    const auto grid = std::tuple<int, int, int>{n_qblocks * kThreadsPerTg, num_heads, 1};
+    const auto grid = std::tuple<int, int, int>{num_heads * kThreadsPerTg, n_qblocks, 1};
     const auto tg = std::tuple<int, int, int>{kThreadsPerTg, 1, 1};
 
     const auto& kernel = mx::metal::is_nax_available() ? nax_kernel : simd_kernel;
