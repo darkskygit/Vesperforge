@@ -173,13 +173,14 @@ inline constexpr auto nax_header = R"metal(
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 )metal";
 
-// 8-SG (256-thread) H=32 geometry: shares each KV block across 32 heads in one TG,
-// while multi-query batches dispatch one TG per query along grid.x for SLC reuse and
-// full GPU core occupancy at both short and 1M contexts.
+// 8-SG (256-thread) H=32 geometry: shares each KV block across 32 heads in one TG.
+// KV blocks run along grid.x and (head group, query) pairs along grid.y. This order
+// measured faster than the transposed grid for two or more queries at 32K to 1M
+// contexts and matched it for one query.
 inline constexpr auto nax_geometry = R"metal(
-    const int block = int(threadgroup_position_in_grid.y);
+    const int block = int(threadgroup_position_in_grid.x);
     const int head_groups = dims[0] / 32;
-    const int group = int(threadgroup_position_in_grid.x);
+    const int group = int(threadgroup_position_in_grid.y);
     const int head_base = (group % head_groups) * 32;
     const int query = group / head_groups;
     const int heads = dims[0];
@@ -687,7 +688,7 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
         for (int p = real_pages; p < batch_pages; ++p) {
             inputs.push_back(inputs[4]);
         }
-        const auto grid = use_nax ? std::tuple{256 * (heads / 32) * queries, blocks, 1} :
+        const auto grid = use_nax ? std::tuple{256 * blocks, (heads / 32) * queries, 1} :
             q8 ? std::tuple{256 * ((heads + 7) / 8) * queries, blocks, 1} :
             std::tuple{32 * queries, heads, blocks};
         const auto group = use_nax ? std::tuple{256, 1, 1} : q8 ? std::tuple{256, 1, 1} : std::tuple{32, 4, 1};
