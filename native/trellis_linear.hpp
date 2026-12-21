@@ -779,21 +779,21 @@ inline constexpr auto nax_rows_source = R"metal(
     using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
     InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
     using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    // One MMA covers a whole 128-column step. The fused route reads the rotated
+    // rows in place, so its slice keeps the live row count as a dynamic extent.
 #ifdef TRELLIS_NAX_FUSED
-    InputA ta(xh_tile, Extents(64, 16), Strides{1, 64});
+    InputA ta(xh, Extents(KR, rows), Strides{1, XHS});
+    using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
 #else
     InputA ta(xh_tile, Extents(128, 16), Strides{1, 128});
+    using SliceA = decltype(ta.template slice<128, 16>(0, 0));
 #endif
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 16, 32, false, true, false,
+        16, 16, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto ct_a = op.template get_left_input_cooperative_tensor<half, uchar, float>();
-    auto ct_b = op.template get_right_input_cooperative_tensor<half, uchar, float>();
-    auto ct_c = op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
-    auto total_c = op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    auto total_c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
     if constexpr (NSPLIT == 1) {
         #pragma unroll
         for (uint16_t i = 0; i < total_c.get_capacity(); ++i) total_c[i] = 0.0f;
@@ -817,38 +817,13 @@ inline constexpr auto nax_rows_source = R"metal(
                 words = trellis_load_row_group<K, W, STEP, FINE>(wrow, (k0 + kb) / 16 + 8 + dt, dg);
             }
 #ifdef TRELLIS_NAX_FUSED
+            // The B tile is private to this SIMD group and A is read-only here.
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             {
-                const int mr = int(tid) >> 4;
-                const int kv = int(tid) & 15;
-                const uint2 v = (mr < rows)
-                    ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + kv * 4)
-                    : uint2(0u);
-                *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
+                auto a = ta.template slice<128, metal::dynamic_extent>(kb, 0);
+                op.run(a, tb, ct_c);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                ct_a.load(ta.template slice<32, 16>(32 * j, 0));
-                ct_b.load(tb.template slice<32, 16>(32 * j, 0));
-                op.run(ct_a, ct_b, ct_c);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            {
-                const int mr = int(tid) >> 4;
-                const int kv = int(tid) & 15;
-                const uint2 v = (mr < rows)
-                    ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + 64 + kv * 4)
-                    : uint2(0u);
-                *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                ct_a.load(ta.template slice<32, 16>(32 * j, 0));
-                ct_b.load(tb.template slice<32, 16>(64 + 32 * j, 0));
-                op.run(ct_a, ct_b, ct_c);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
             {
                 const int mr = int(tid) >> 4;
@@ -859,11 +834,9 @@ inline constexpr auto nax_rows_source = R"metal(
                 *(threadgroup uint4*)(xh_tile + mr * 128 + kv * 8) = v;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                ct_a.load(ta.template slice<32, 16>(32 * j, 0));
-                ct_b.load(tb.template slice<32, 16>(32 * j, 0));
-                op.run(ct_a, ct_b, ct_c);
+            {
+                auto a = ta.template slice<128, 16>(0, 0);
+                op.run(a, tb, ct_c);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
@@ -973,10 +946,7 @@ inline constexpr auto nax_rows_source = R"metal(
 inline constexpr auto nax_fused_source = R"metal(
 #define TRELLIS_NAX_FUSED 1
     alignas(16) threadgroup half xh[M_CAP * XHS];
-    alignas(16) threadgroup half xh_tile[16 * 64];
     trellis_rotate_rows<K, KR, ROT, XG, XHS>(x, signs, k0, rows, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
-    const threadgroup half* xa_base = xh;
-    constexpr size_t xa_stride = XHS;
 )metal";
 
 inline constexpr auto nax_device_source = R"metal(
@@ -1014,9 +984,8 @@ inline int nax_row_bucket(int rows) {
 
 inline bool nax_fuses_rotation(int rows, int kr, int xg = 512) {
     constexpr int stage_bytes = 8 * 128 * 16;
-    constexpr int xh_tile_bytes = 16 * 64 * 2;
     const int groups = kr / xg;
-    return stage_bytes + xh_tile_bytes + nax_row_bucket(rows) * (2 * (kr + 8) + 4 * groups) <= nax_tg_bytes;
+    return stage_bytes + nax_row_bucket(rows) * (2 * (kr + 8) + 4 * groups) <= nax_tg_bytes;
 }
 
 inline bool nax_can_fuse_rotation(const TrellisLinearEntry& tr, int rows, int kr) {
@@ -1541,10 +1510,7 @@ kernel void trellis_nax_paired_swiglu(
             if (fused) {
                 src += R"metal(
     alignas(16) threadgroup half xh[M_CAP * XHS];
-    alignas(16) threadgroup half xh_tile[16 * 64];
     trellis_rotate_rows<K, KR, ROT, XG, XHS>(x, signs1, k0, rows, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
-    const threadgroup half* xa_base = xh;
-    constexpr size_t xa_stride = XHS;
 )metal";
             } else {
                 src += R"metal(
@@ -1568,25 +1534,23 @@ kernel void trellis_nax_paired_swiglu(
             if (fused) {
                 src += R"metal(
     using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
-    InputA ta(xh_tile, Extents(64, 16), Strides{1, 64});
+    InputA ta(xh, Extents(KR, rows), Strides{1, XHS});
+    using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
 )metal";
             } else {
                 src += R"metal(
     using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
     InputA ta(xh_tile, Extents(128, 16), Strides{1, 128});
+    using SliceA = decltype(ta.template slice<128, 16>(0, 0));
 )metal";
             }
             src += R"metal(
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 16, 32, false, true, false,
+        16, 16, 128, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto ct_a = op.template get_left_input_cooperative_tensor<half, uchar, float>();
-    auto ct_b = op.template get_right_input_cooperative_tensor<half, uchar, float>();
-    auto ct_c = op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
-    auto total_c = op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    auto total_c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
 
     float z1[MS][4];
     float z3[MS][4];
@@ -1653,38 +1617,12 @@ kernel void trellis_nax_paired_swiglu(
 )metal";
                 if (fused) {
                     src += R"metal(
+                simdgroup_barrier(mem_flags::mem_threadgroup);
                 {
-                    const int mr = int(tid) >> 4;
-                    const int kv = int(tid) & 15;
-                    const uint2 v = (mr < rows)
-                        ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + kv * 4)
-                        : uint2(0u);
-                    *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
+                    auto a = ta.template slice<128, metal::dynamic_extent>(kb, 0);
+                    op.run(a, tb, ct_c);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    ct_a.load(ta.template slice<32, 16>(32 * j, 0));
-                    ct_b.load(tb.template slice<32, 16>(32 * j, 0));
-                    op.run(ct_a, ct_b, ct_c);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
-                    const int mr = int(tid) >> 4;
-                    const int kv = int(tid) & 15;
-                    const uint2 v = (mr < rows)
-                        ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + 64 + kv * 4)
-                        : uint2(0u);
-                    *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    ct_a.load(ta.template slice<32, 16>(32 * j, 0));
-                    ct_b.load(tb.template slice<32, 16>(64 + 32 * j, 0));
-                    op.run(ct_a, ct_b, ct_c);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
 )metal";
                 } else {
                     src += R"metal(
@@ -1697,11 +1635,9 @@ kernel void trellis_nax_paired_swiglu(
                     *(threadgroup uint4*)(xh_tile + mr * 128 + kv * 8) = v;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    ct_a.load(ta.template slice<32, 16>(32 * j, 0));
-                    ct_b.load(tb.template slice<32, 16>(32 * j, 0));
-                    op.run(ct_a, ct_b, ct_c);
+                {
+                    auto a = ta.template slice<128, 16>(0, 0);
+                    op.run(a, tb, ct_c);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 )metal";
