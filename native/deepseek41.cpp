@@ -3238,7 +3238,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
     }
 }
 
-size_t prewarm_request(const Model& model, bool use_cone) {
+size_t prewarm_request(const Model& model, bool use_cone, bool fp8_engram) {
     const auto& cfg = model.config;
     // The prompt passes the attention window, gives ratio-2 indexers 256 visible keys
     // and reaches the long dense prefill tiles, so the paths a real prompt takes compile here.
@@ -3252,8 +3252,32 @@ size_t prewarm_request(const Model& model, bool use_cone) {
     const RestoreRequestCalls restore;
     const PauseProcessCounters pause_process_counters;
     const auto token = [&](int i) { return static_cast<int32_t>(1 + i % (cfg.vocab_size - 1)); };
+    const bool warm_engram = fp8_engram && !cfg.engram_layers.empty();
+    const auto scratch_engram = [&](int rows) {
+        const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+        return EngramLayerInput{
+            .fp8_weights = mx::zeros({rows, width}, mx::uint8),
+            .ue8m0_scales = mx::full({rows, width / 32}, Array(127), mx::uint8),
+            .token_mask = mx::ones({rows}, mx::bool_),
+        };
+    };
+    const auto engram_for_rows = [&](int rows) -> EngramBatchInput {
+        if (!warm_engram) return {};
+        return {{}, [input = scratch_engram(rows)](int, int, std::span<const size_t>)
+                         -> std::optional<EngramLayerInput> { return input; }, {}};
+    };
     size_t steps = 0;
     try {
+        if (warm_engram) {
+            // The unpack and merge kernels use a runtime row count. Use a small
+            // aligned matrix for the prefill projection without reading a table.
+            constexpr int rows = 32;
+            const auto input = scratch_engram(rows);
+            const auto h = mx::zeros({rows, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16);
+            for (int layer : cfg.engram_layers) {
+                mx::eval(apply_engram(h, input, model.weights, model.layer_key(layer), cfg));
+            }
+        }
         {
             Session session(cfg, prompt_rows + decode_slack);
             // Keep the scratch request out of the phase profile records.
@@ -3276,20 +3300,39 @@ size_t prewarm_request(const Model& model, bool use_cone) {
             const uint32_t anchor = 1;
             if (cfg.has_dspark()) {
                 for (int drafts = 1; drafts <= cfg.dspark_block_size; ++drafts) {
-                    (void)forward_dspark_propose(model, session, anchor, drafts);
+                    (void)forward_dspark_propose(model, session, anchor, drafts, 0.0f,
+                                                 drafts > 1, false, true);
                     ++steps;
                 }
             }
             Array decode_logits(0.0f);
-            forward_decode_batch(model, lanes, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+            const auto decode_engram = engram_for_rows(1);
+            forward_decode_batch(model, lanes, {static_cast<int32_t>(anchor)}, nullptr,
+                                 warm_engram ? &decode_engram : nullptr,
                                  vf::precision::exact, decode_logits);
             mx::eval(decode_logits);
             ++steps;
             for (int rows = 1; rows <= MAX_SINGLE_VERIFY_ROWS; ++rows) {
                 std::vector<int32_t> tokens(static_cast<size_t>(rows));
                 for (int i = 0; i < rows; ++i) tokens[static_cast<size_t>(i)] = token(1 + i);
-                (void)forward_verify_step(model, session, tokens, nullptr, nullptr, vf::precision::exact, 1);
+                const auto verify_engram = engram_for_rows(rows);
+                (void)forward_verify_step(model, session, tokens, nullptr,
+                                          warm_engram ? &verify_engram : nullptr,
+                                          vf::precision::exact, 1);
                 ++steps;
+            }
+            if (cfg.has_dspark()) {
+                // Verification above keeps one row to bound the scratch session.
+                // An accepted draft can commit more rows to the DSpark rings.
+                for (int rows = 2; rows <= MAX_SINGLE_VERIFY_ROWS; ++rows) {
+                    const std::vector<Array> taps(cfg.dspark_target_layer_ids.size(),
+                                                  mx::zeros({rows, cfg.hidden_size}, mx::bfloat16));
+                    inject_dspark_context_kv(model.weights, model.prefix, cfg, session,
+                                             taps, session.cursor, true);
+                }
+                std::vector<Array> rings;
+                for (const auto& ring : session.dspark_rings) rings.push_back(ring.ring_array());
+                mx::eval(rings);
             }
         }
         mx::synchronize();

@@ -7382,7 +7382,8 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 }
             }
             (void)vf::dsv41::prewarm_decode(deepseek);
-            (void)vf::dsv41::prewarm_request(deepseek, model.deepseek_cone);
+            (void)vf::dsv41::prewarm_request(deepseek, model.deepseek_cone,
+                                             model.deepseek_read && model.deepseek_engram_bits == 0);
             return;
         }
         if (model.weights.oqh && model.dense_27b) {

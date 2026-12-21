@@ -9440,7 +9440,6 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     cfg.window_size = 16;
     cfg.swa_ring_size = 32;
     cfg.prefill_chunk_rows = 2048;
-    cfg.engram_layers.clear();
     cfg.dspark_num_stages = 1;
     cfg.dspark_noise_token_id = cfg.vocab_size - 1;
     cfg.dspark_target_layer_ids = {2, 3};
@@ -9481,11 +9480,19 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     // Request prewarm runs a scratch session without changing outputs, memory or dispatch counters.
     {
         const std::vector<int32_t> probe{3, 1, 4, 1, 5, 9, 2, 6};
+        const int rows = static_cast<int>(probe.size());
+        const int engram_width = cfg.engram_n_cols * cfg.engram_head_dim;
+        EngramBatchInput engram;
+        engram.by_layer.emplace(cfg.engram_layers.front(), EngramLayerInput{
+            .fp8_weights = mx::full({rows, engram_width}, Array(48), mx::uint8),
+            .ue8m0_scales = mx::full({rows, engram_width / 32}, Array(127), mx::uint8),
+            .token_mask = mx::ones({rows}, mx::bool_),
+        });
         const auto probe_logits = [&] {
             Session s(cfg, 64);
             std::vector<Session*> lanes{&s};
             std::vector<Array> out;
-            forward_prefill_cohort(model, lanes, {{probe, {}, true, false, true}}, nullptr,
+            forward_prefill_cohort(model, lanes, {{probe, {}, true, false, true}}, &engram,
                                    vf::precision::exact, false, out);
             mx::eval(out[0]);
             return out[0];
@@ -9510,12 +9517,12 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
                 indexer_shard_stats(false).calls.fetch_add(1, std::memory_order_relaxed);
             }
         });
-        const size_t steps = prewarm_request(model, true);
+        const size_t steps = prewarm_request(model, true, true);
         side.join();
         counters_expected[5] += side_increments;
         counters_expected[9] += side_increments;
         require_true(steps == static_cast<size_t>(cfg.dspark_block_size + 1 + MAX_SINGLE_VERIFY_ROWS),
-                     "request prewarm must propose every DSpark block, decode one row and verify 1..16 rows");
+                     "request prewarm must propose every DSpark block size, decode one row and verify 1..16 rows");
         require_true(counters() == counters_expected,
                      "request prewarm must restore its own counters and keep other threads' increments");
         require_true(!process_counters_paused, "request prewarm must resume process-wide counters");
@@ -9525,7 +9532,7 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
         const char* prior = std::getenv("VESPERFORGE_DSV41_DECODE_PREWARM");
         const std::optional<std::string> saved = prior ? std::optional<std::string>(prior) : std::nullopt;
         setenv("VESPERFORGE_DSV41_DECODE_PREWARM", "0", 1);
-        const size_t disabled_steps = prewarm_request(model, true);
+        const size_t disabled_steps = prewarm_request(model, true, true);
         if (saved) {
             setenv("VESPERFORGE_DSV41_DECODE_PREWARM", saved->c_str(), 1);
         } else {

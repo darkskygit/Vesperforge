@@ -482,9 +482,10 @@ DecodePrewarmStats prewarm_decode(const Model& model);
 
 // Compile the length and row dependent kernels of a single-lane request at load time: run a
 // scratch session past the attention window and the indexer thresholds, then propose every
-// DSpark block size, decode one row and verify 1 to MAX_SINGLE_VERIFY_ROWS rows. Returns the
-// decode steps run and leaves no memory or dispatch counter behind.
-size_t prewarm_request(const Model& model, bool use_cone);
+// DSpark block size, decode one row and verify 1 to MAX_SINGLE_VERIFY_ROWS rows. Include
+// synthetic Engram inputs for FP8 tables. Returns the decode steps run and frees the
+// scratch session without changing dispatch counters.
+size_t prewarm_request(const Model& model, bool use_cone, bool fp8_engram);
 
 // Compile the narrow sparse attention variants when a session installs the candidate plan.
 size_t prewarm_decode(const Config& cfg, vf::precision::Plan plan);

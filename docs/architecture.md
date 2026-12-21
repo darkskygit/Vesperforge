@@ -268,12 +268,16 @@ candidate leaves projection, routed MoE and readout dispatch to their existing
 plans. Installing it prewarms sparse attention variants for cohorts of up to six
 lanes. Default `auto`, default `fast` and `--precision exact` keep their
 existing routes.
-After the decode kernel prewarm, load runs one scratch single-lane request without
-Engram inputs: a 1,040-token prompt on the model's chunk grid, every DSpark block size,
-one decode row and verification of 1 to 16 rows. It then frees the session and restores
-the dispatch counters. Kernels outside these paths still compile on first use, among
-them the compact candidate cone above 16,384 visible index keys, Engram and multi-lane
-cohorts. Set `VESPERFORGE_DSV41_DECODE_PREWARM=0` to skip both load-time prewarms.
+After the decode kernel prewarm, load runs one scratch single-lane request.
+It prefills 1,040 tokens on the model's chunk grid, proposes every DSpark block
+size with confidence and row-exact projections where used, decodes one row and
+verifies 1 to 16 rows. It also warms DSpark context injection for each accepted
+row count. Load uses small synthetic Engram inputs for the prefill projection,
+decode and verification only when the Engram reader is configured for FP8
+tables (`deepseek_engram_bits == 0`). Load then frees the scratch session
+and restores its dispatch counters. The compact candidate cone above 16,384 visible
+index keys and multi-lane cohorts can still compile kernels on first use. Set
+`VESPERFORGE_DSV41_DECODE_PREWARM=0` to skip both load-time prewarms.
 DSpark drafting, sampled lanes and zero-copy
 `SessionTransaction` rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the
