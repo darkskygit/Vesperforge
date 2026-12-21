@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       MACOSX_DEPLOYMENT_TARGET: '26.2'
     steps:
       - uses: actions/checkout@v7

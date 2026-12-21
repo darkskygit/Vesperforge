@@ -47,7 +47,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: harness-ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: harness-ci-${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -355,7 +355,7 @@ jobs:
   harness-macos:
     needs: changes
     if: >-
-      (needs.changes.outputs.macos == 'true' || needs.changes.outputs.desktop == 'true') &&
+      needs.changes.outputs.macos == 'true' &&
       (github.event_name != 'workflow_dispatch' || (inputs.macos && (inputs.suite == 'all' || inputs.suite == 'rust')))
     runs-on: macos-26
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
@@ -374,13 +374,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            web -> target
+          workspaces: . -> target
           shared-key: harness-macos
 
       - name: Test the harness
-        if: needs.changes.outputs.macos == 'true'
         run: |
           for ((run = 1; run <= REPEAT; run++)); do (
             TMPDIR="$(mktemp -d /tmp/vfm.XXXXXX)"
@@ -389,8 +386,32 @@ jobs:
             cargo test -p vf-harness-proto -p vf-harness --locked
           ); done
 
+  harness-desktop:
+    needs: changes
+    if: >-
+      needs.changes.outputs.desktop == 'true' &&
+      (github.event_name != 'workflow_dispatch' || (inputs.macos && (inputs.suite == 'all' || inputs.suite == 'rust')))
+    runs-on: macos-26
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
+    env:
+      RUSTFLAGS: '-D warnings'
+      REPEAT: ${{ needs.changes.outputs.repeat }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web -> target
+          shared-key: harness-desktop-macos
+
       - name: Test the desktop crate
-        if: needs.changes.outputs.desktop == 'true'
         run: |
           for ((run = 1; run <= REPEAT; run++)); do (
             TMPDIR="$(mktemp -d /tmp/vfd.XXXXXX)"
