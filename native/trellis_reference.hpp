@@ -89,13 +89,14 @@ inline uint32_t value_word(std::span<const uint32_t> tile, CodeSpec spec, int qu
     return spec.coarse_scale * coarse + spec.fine_scale * fine;
 }
 
-// Read one canonical FITQ tile from the on-disk group order without modifying the input.
+// Read one canonical FITQ tile from disk or the routed T2p5 group order.
 inline void read_tile(std::span<const uint32_t> packed, std::span<uint32_t> tile, CodeSpec spec,
-                      int k, int row_tile, int col_tile) {
+                      int k, int row_tile, int col_tile, bool grouped = false) {
     const int tile_words = static_cast<int>(tile.size());
     const int tiles = k / 16;
-    const int start = col_tile / 32 * 32;
-    const int stride = std::min(32, tiles - start);
+    const int block_cols = grouped ? 4 : 32;
+    const int start = col_tile / block_cols * block_cols;
+    const int stride = std::min(block_cols, tiles - start);
     const int lane = col_tile - start;
     const size_t base = (size_t(row_tile) * tiles + start) * tile_words;
     const int group_words = tile_words / 4;
@@ -114,7 +115,8 @@ inline void read_tile(std::span<const uint32_t> packed, std::span<uint32_t> tile
     }
 }
 
-inline std::vector<uint8_t> unpack(TrellisCode code, int n, int k, std::span<const uint32_t> words) {
+inline std::vector<uint8_t> unpack(TrellisCode code, int n, int k, std::span<const uint32_t> words,
+                                   bool grouped = false) {
     const auto tile_words = static_cast<uint32_t>(code);
     const auto spec = code_spec(code);
     if (n <= 0 || k <= 0 || n % 16 != 0 || k % 16 != 0 ||
@@ -126,7 +128,7 @@ inline std::vector<uint8_t> unpack(TrellisCode code, int n, int k, std::span<con
     auto tile = std::span(storage).first(tile_words);
     for (int row = 0; row < n / 16; ++row) {
         for (int col = 0; col < k / 16; ++col) {
-            read_tile(words, tile, spec, k, row, col);
+            read_tile(words, tile, spec, k, row, col, grouped);
             for (int quad = 0; quad < 64; ++quad) {
                 const auto value = value_word(tile, spec, quad);
                 const size_t offset = (size_t(16) * row + quad / 4) * k + 16 * col + 4 * (quad % 4);
@@ -186,13 +188,13 @@ inline float h1_dot(std::span<const float> a, std::span<const uint8_t> b) {
 inline std::vector<mx::bfloat16_t> project(
     TrellisCode code, int n, int k, int rot_in, std::span<const uint32_t> words,
     std::span<const float> rscale, std::span<const uint32_t> isign,
-    std::span<const uint32_t> osign, std::span<const float> input) {
+    std::span<const uint32_t> osign, std::span<const float> input, bool grouped = false) {
     if (n <= 0 || n % 128 != 0 || k <= 0 || rot_in < 128 || rot_in > 8192 ||
         (rot_in & (rot_in - 1)) != 0 || k % rot_in != 0 || input.size() != size_t(k) ||
         rscale.size() != size_t(n) || isign.size() != size_t(k / 32) || osign.size() != size_t(n / 32)) {
         throw std::invalid_argument("invalid trellis projection size");
     }
-    const auto q = unpack(code, n, k, words);
+    const auto q = unpack(code, n, k, words, grouped);
     std::vector<float> x(input.begin(), input.end());
     apply_signs(x, isign);
     // Each unrounded Hadamard block sums to its signed first input times its width.
@@ -290,7 +292,8 @@ inline std::span<const uint32_t> expert_words(const TrellisLinearEntry& entry, i
 
 inline std::vector<uint8_t> unpack(const TrellisLinearEntry& entry, int expert = 0) {
     mx::eval(entry.words);
-    return unpack(entry.code, entry.n, entry.k, expert_words(entry, expert));
+    return unpack(entry.code, entry.n, entry.k, expert_words(entry, expert),
+                  entry.code == TrellisCode::T2p5 && entry.words.ndim() == 3);
 }
 
 inline std::vector<mx::bfloat16_t> project(
@@ -302,7 +305,7 @@ inline std::vector<mx::bfloat16_t> project(
                    {entry.rscale.data<float>() + size_t(expert) * entry.n, size_t(entry.n)},
                    {entry.isign.data<uint32_t>() + size_t(sign_expert) * (entry.k / 32), size_t(entry.k / 32)},
                    {entry.osign.data<uint32_t>() + size_t(expert) * (entry.n / 32), size_t(entry.n / 32)},
-                   input);
+                   input, entry.code == TrellisCode::T2p5 && entry.words.ndim() == 3);
 }
 
 inline std::vector<mx::bfloat16_t> project_h1(
@@ -324,14 +327,8 @@ inline std::vector<mx::bfloat16_t> project_h1(
 
 inline std::vector<mx::bfloat16_t> project_h1(
     const TrellisLinearEntry& entry, std::span<const float> input, int expert = 0) {
-    mx::eval({entry.words, entry.rscale, entry.isign, entry.osign});
-    const auto words = expert_words(entry, expert);
-    const int sign_expert = entry.isign.ndim() == 3 ? expert : 0;
-    return project_h1(entry.code, entry.n, entry.k, entry.rot_in, words,
-                      {entry.rscale.data<float>() + size_t(expert) * entry.n, size_t(entry.n)},
-                      {entry.isign.data<uint32_t>() + size_t(sign_expert) * (entry.k / 32), size_t(entry.k / 32)},
-                      {entry.osign.data<uint32_t>() + size_t(expert) * (entry.n / 32), size_t(entry.n / 32)},
-                      input);
+    const auto bytes = unpack(entry, expert);
+    return project_h1(entry, bytes, input, expert);
 }
 
 } // namespace vf::trellis_reference

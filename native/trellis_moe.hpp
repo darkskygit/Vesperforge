@@ -199,7 +199,7 @@ inline constexpr auto decode_union_source = R"metal(
         #pragma unroll
         for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
 
-        auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, kc_tile, group);
+        auto words = trellis_load_row_group<K, W, STEP, FINE, W == 20>(wrow, kc_tile, group);
         for (int split = 0; split < S; ++split) {
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
@@ -219,7 +219,7 @@ inline constexpr auto decode_union_source = R"metal(
                 }
                 const int next_k = k + BK;
                 if (next_k < K) {
-                    words = trellis_load_row_group<K, W, STEP, FINE>(wrow, next_k / 16 + kc_tile, group);
+                    words = trellis_load_row_group<K, W, STEP, FINE, W == 20>(wrow, next_k / 16 + kc_tile, group);
                 }
                 uint4 aval = uint4(0u);
                 if (a_m < n_hits) {
@@ -508,9 +508,9 @@ inline constexpr auto prefill_nax_source = R"metal(
         const int first = split * XG;
         for (int k = first; k < first + XG; k += BK_B) {
             if constexpr (BK_B == 128) {
-                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 8>(bank, col, k, tid, smem.ab.b);
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 8, W == 20>(bank, col, k, tid, smem.ab.b);
             } else if (tid < 128) {
-                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B>(bank, col, k, tid, smem.ab.b);
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 4, W == 20>(bank, col, k, tid, smem.ab.b);
             }
 
             #pragma unroll
@@ -926,7 +926,7 @@ inline constexpr auto prefill_exact_source = R"metal(
         const int first = split * XG;
         for (int c = first; c < first + XG; c += BK) {
             if (tid < 128) {
-                trellis_exact_load_b_tile<K, W, STEP, FINE>(bank, col, c, tid, smem.tile.b);
+                trellis_exact_load_b_tile<K, W, STEP, FINE, W == 20>(bank, col, c, tid, smem.tile.b);
             } else {
                 #pragma unroll
                 for (int mr = m_base; mr < BM; mr += 16) {

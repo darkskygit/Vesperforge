@@ -36,6 +36,7 @@ struct TrellisLinearEntry {
     int n;
     int k;
     int rot_in;
+    // Routed T2p5 words store five planes per four-column group after load.
     mlx::core::array words;
     mlx::core::array rscale;
     mlx::core::array isign;
@@ -358,9 +359,13 @@ inline uchar4 decode_quad(Words words, int q) {
     }
 }
 
-template <int K, int W, int STEP, int FINE>
+template <int K, int W, int STEP, int FINE, bool GROUPED = false>
 inline Tile<W, STEP, FINE> open_tile(const device uint* w, int r, int c) {
     constexpr int KT = K / 16;
+    if constexpr (GROUPED) {
+        const size_t packet = (size_t(r) * KT + c / 4 * 4) * W + (c % 4) * 4;
+        return {w + packet, 4};
+    }
     constexpr int REM = KT % 32;
     const int g = c / 32;
     const int stride = REM != 0 && g == KT / 32 ? REM : 32;
@@ -379,11 +384,13 @@ inline constexpr auto decode_source = R"metal(
     const int first = split * XG;
     #ifdef VF_TRELLIS_MOE
     const device uint* bank = w + size_t(experts[first_row]) * (size_t(N / 16) * (K / 16) * W);
+    constexpr bool grouped = W == 20;
     #else
     const device uint* bank = w;
+    constexpr bool grouped = false;
     #endif
     for (int c = first; c < first + XG; c += 16) {
-        const auto tile = open_tile<K, W, STEP, FINE>(bank, n / 16, c / 16);
+        const auto tile = open_tile<K, W, STEP, FINE, grouped>(bank, n / 16, c / 16);
         const int r4 = (n % 16) * 4;
         #pragma unroll
         for (int pair = 0; pair < 2; ++pair) {
@@ -694,11 +701,12 @@ struct TrellisRowGroup {
     }
 };
 
-template <int K, int W, int STEP, int FINE>
+template <int K, int W, int STEP, int FINE, bool GROUPED = false>
 inline TrellisRowGroup<W, STEP, FINE> trellis_load_row_group(const device uint4* row, int col, int group) {
     constexpr int NB = W / 4 - 4, REM = (K / 16) % 32;
-    const int stride = REM > 0 && col / 32 == K / 512 ? REM : 32;
-    const device uint4* tile = row + (col / 32) * (W / 4 * 32) + col % 32;
+    const int stride = GROUPED ? 4 : (REM > 0 && col / 32 == K / 512 ? REM : 32);
+    constexpr int block_cols = GROUPED ? 4 : 32;
+    const device uint4* tile = row + (col / block_cols) * (W / 4 * block_cols) + col % block_cols;
     TrellisRowGroup<W, STEP, FINE> words;
     words.first = tile[group * stride];
     if constexpr (NB > 0) {
@@ -1894,14 +1902,14 @@ inline constexpr auto exact_prefill_header = R"metal(
 inline uint4 trellis_exact_load_half8(const device half* p) { return *(const device uint4*)p; }
 inline uint4 trellis_exact_load_half8(const constant half* p) { return *(const constant uint4*)p; }
 
-template <int K, int W, int STEP, int FINE>
+template <int K, int W, int STEP, int FINE, bool GROUPED = false>
 inline void trellis_exact_load_b_tile(const device uint* bank, int col, int k, int tid,
                                       threadgroup uchar4 (*b_tg)[4][129]) {
     const int kc_tile = tid & 3;
     const int group = (tid >> 2) & 3;
     const int nr_tile = tid >> 4;
     const device uint4* wrow = (const device uint4*)bank + size_t(col / 16 + nr_tile) * (K / 16) * (W / 4);
-    const auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k / 16 + kc_tile, group);
+    const auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, k / 16 + kc_tile, group);
     const int n_local_base = nr_tile * 16 + group * 4;
     #pragma unroll
     for (int rl = 0; rl < 4; ++rl) {
@@ -2147,14 +2155,14 @@ inline constexpr auto nax_prefill_header = R"metal(
 inline uint4 trellis_load_half8_bits(const device half* p) { return *(const device uint4*)p; }
 inline uint4 trellis_load_half8_bits(const constant half* p) { return *(const constant uint4*)p; }
 
-template <int K, int W, int STEP, int FINE, int PAD_K, int K_TILES = 4>
+template <int K, int W, int STEP, int FINE, int PAD_K, int K_TILES = 4, bool GROUPED = false>
 inline void trellis_prefill_load_b_tile(const device uint* w, int col, int k, int tid,
                                         threadgroup uchar* b) {
     const int kc_tile = tid % K_TILES;
     const int group = (tid / K_TILES) & 3;
     const int nr_tile = tid / (K_TILES * 4);
     const device uint4* wrow = (const device uint4*)w + size_t(col / 16 + nr_tile) * (K / 16) * (W / 4);
-    const auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k / 16 + kc_tile, group);
+    const auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, k / 16 + kc_tile, group);
     const int n_local_base = nr_tile * 16 + group * 4;
     const int k_local_base = kc_tile * 16;
     #pragma unroll

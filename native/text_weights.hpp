@@ -12,6 +12,7 @@
 
 #include <mlx/mlx.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -447,9 +448,16 @@ struct Weights {
                 gu.k != dn.n || dn.isign.ndim() != 3) {
                 throw std::runtime_error("invalid trellis expert geometry for " + bank);
             }
-            trellis_banks_.emplace(bank, TrellisExpertBank{
+            if (trellis_banks_.contains(bank)) {
+                continue;
+            }
+            make_trellis_words_writable(prefix, gu);
+            make_trellis_words_writable(down_prefix, dn);
+            const auto it = trellis_banks_.emplace(bank, TrellisExpertBank{
                 experts, gu.k, dn.k, gu.rot_in, dn.rot_in, gu.isign.ndim() == 2,
-                std::move(gu), std::move(dn)});
+                std::move(gu), std::move(dn)}).first;
+            group_trellis_words(it->second.gu);
+            group_trellis_words(it->second.dn);
         }
         trellis_codes_.clear();
     }
@@ -536,6 +544,52 @@ private:
     std::unordered_map<std::string, TrellisCode> trellis_codes_;
     std::unordered_map<std::string, TrellisLinearEntry> trellis_linears_;
     std::unordered_map<std::string, TrellisExpertBank> trellis_banks_;
+
+    void make_trellis_words_writable(const std::string& prefix, TrellisLinearEntry& entry) {
+        if (entry.code != TrellisCode::T2p5) return;
+        auto& stored = tensors.at(prefix + ".tq_words");
+        mx::eval(stored);
+        // Drop the map's alias so an owned checkpoint buffer can be rewritten in place.
+        (void)Array(std::move(stored));
+        try {
+            if (!entry.words.is_donatable()) {
+                entry.words = Array(entry.words.data<uint32_t>(), entry.words.shape(), mx::uint32);
+            }
+        } catch (...) {
+            stored = entry.words;
+            throw;
+        }
+        stored = entry.words;
+    }
+
+    static void group_trellis_words(TrellisLinearEntry& entry) {
+        if (entry.code != TrellisCode::T2p5) return;
+        // Each block has five packet planes. Interleave groups of four columns
+        // within the block using at most 2,560 bytes of scratch.
+        constexpr int word_count = static_cast<int>(TrellisCode::T2p5);
+        constexpr int block_cols = 32;
+        constexpr int group_cols = 4;
+        constexpr int packet_words = 4;
+        constexpr int planes = word_count / packet_words;
+        std::array<uint32_t, block_cols * word_count> scratch;
+        const int cols = entry.k / 16;
+        const size_t row_words = size_t(cols) * word_count;
+        auto* words = entry.words.data<uint32_t>();
+        for (size_t row = 0; row < entry.words.size(); row += row_words) {
+            for (int col = 0; col < cols; col += block_cols) {
+                const int width = std::min(block_cols, cols - col);
+                auto* block = words + row + size_t(col) * word_count;
+                for (int group = 0; group < width / group_cols; ++group) {
+                    for (int plane = 0; plane < planes; ++plane) {
+                        const auto* src = block + (plane * width + group * group_cols) * packet_words;
+                        auto* dst = scratch.data() + (group * planes + plane) * group_cols * packet_words;
+                        std::memcpy(dst, src, group_cols * packet_words * sizeof(uint32_t));
+                    }
+                }
+                std::memcpy(block, scratch.data(), size_t(width) * word_count * sizeof(uint32_t));
+            }
+        }
+    }
 
     TrellisLinearEntry validate_trellis(const std::string& prefix, TrellisCode code, bool bank) const {
         const auto& words = get(prefix + ".tq_words");

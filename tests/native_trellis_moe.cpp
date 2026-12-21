@@ -72,6 +72,35 @@ vf::Weights make_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int
     return weights;
 }
 
+void check_grouped_weight_load() {
+    constexpr int hidden = 640, inter = 768;
+    std::mt19937 rng(129);
+    vf::Weights weights;
+    add_bank(weights, "layout", TrellisCode::T2p5, TrellisCode::T2p5, hidden, inter, 128, 256, true, rng);
+    const auto original_gu = weights.get("layout.gate_up_proj.tq_words");
+    const auto& original_dn = weights.get("layout.down_proj.tq_words");
+    const auto dn_id = original_dn.id();
+    const auto* dn_data = original_dn.data<uint32_t>();
+    const std::vector<uint32_t> dn_words(dn_data, dn_data + original_dn.size());
+    const auto* gu_data = original_gu.data<uint32_t>();
+    const std::vector<uint32_t> gu_words(gu_data, gu_data + original_gu.size());
+
+    weights.finalize_trellis();
+    const auto& bank = *weights.trellis_experts("layout");
+    require(bank.dn.words.id() == dn_id, "owned routed T2p5 words must keep their allocation");
+    require(bank.gu.words.id() != original_gu.id(), "shared routed T2p5 words must copy before writing");
+    require(std::equal(gu_words.begin(), gu_words.end(), gu_data), "shared checkpoint words changed");
+    for (const auto& [entry, raw] : {std::pair{&bank.gu, &gu_words}, std::pair{&bank.dn, &dn_words}}) {
+        const size_t count = raw->size() / experts;
+        for (int e = 0; e < experts; ++e) {
+            const auto expected = ref::unpack(entry->code, entry->n, entry->k,
+                                               std::span(*raw).subspan(size_t(e) * count, count));
+            require(ref::unpack(*entry, e) == expected, "grouped routed T2p5 words differ from checkpoint");
+        }
+    }
+    std::cout << "PASS routed T2p5 load preserves checkpoint values through full blocks and tails\n";
+}
+
 std::vector<float> project_reference(const TrellisLinearEntry& tr, int expert, bool shared,
                                      std::span<const float> input) {
     #pragma clang fp reassociate(off) contract(off)
@@ -1307,6 +1336,7 @@ int main(int argc, char** argv) {
             mx::synchronize();
             return 0;
         }
+        check_grouped_weight_load();
         check_bank(TrellisCode::T2, TrellisCode::T2p5, 256, 256, 256, 256, true, true);
         check_bank(TrellisCode::T2p5, TrellisCode::T3, 256, 384, 256, 128, false, true);
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
