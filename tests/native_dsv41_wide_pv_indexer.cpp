@@ -148,42 +148,61 @@ void test_split_pv_all_heads() {
     const Array sink = synth_array({kHeads}, mx::float32, 7301u, 0.6f);
     const Array inv_freqs = synth_array({32}, mx::float32, 7302u, 0.01f);
     int checked = 0;
-    for (int lanes_n : {1, 2, 3, 5, 8, 16, 23, 24}) {
-        for (int top : {512, 77}) {
-            constexpr int pool_rows = 4096;
-            std::vector<SplitLaneData> data;
-            std::vector<SparseAttnLane> lanes;
-            for (int i = 0; i < lanes_n; ++i) {
-                const uint32_t seed = 7400u + static_cast<uint32_t>(i) * 11u + static_cast<uint32_t>(top);
-                std::vector<int32_t> ids(static_cast<size_t>(top));
-                std::vector<uint8_t> poison(pool_rows, 1);
-                for (int j = 0; j < top; ++j) {
-                    const int id = (j % 23 == 5) ? -1 : (j * 131 + i * 17) % pool_rows;
-                    ids[static_cast<size_t>(j)] = id;
-                    if (id >= 0) poison[static_cast<size_t>(id)] = 0;
-                }
-                auto pool = quant::pack_fp4_e4m3_gpu(
-                    synth_array({pool_rows, kDim}, mx::bfloat16, seed + 2u, 0.5f), kGlobalGs);
-                data.push_back({synth_array({1, kHeads, kDim}, mx::bfloat16, seed, 0.4f),
-                                quant::pack_fp8_ue8m0_gpu(synth_array({kRing, kDim}, mx::bfloat16, seed + 1u, 0.5f),
-                                                          kSwaGs),
-                                poison_rows(pool, poison)});
-                const int pos = 66000 + i * 3;
-                lanes.push_back(SparseAttnLane{data.back().q, data.back().ring, data.back().pool,
-                                               Array(ids.begin(), {1, top}, mx::int32), Array(0.0f), pos, kWindow,
-                                               kRing, 0, 0, true, true});
+    // Unset picks the shape by GPU core count, 0 forces 16-head and 1 all-head threadgroups.
+    for (const char* shape : {static_cast<const char*>(nullptr), "0", "1"}) {
+        const ScopedEnv env("VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS", shape);
+        const std::string shape_name = shape ? shape : "auto";
+        for (int lanes_n : {1, 2, 3, 5, 7, 8, 16, 24}) {
+            const bool all_heads = sparse_split_pv_all_heads(lanes_n, kHeads, kDim, true);
+            if (shape || lanes_n >= 8) {
+                const bool want = lanes_n < 8 && shape && std::string_view(shape) == "1";
+                require_true(all_heads == want, "shape=" + shape_name + " lanes=" + std::to_string(lanes_n) +
+                                                    " selected the wrong PV threadgroup shape");
             }
-            const auto chunks = sparse_attn_split_qk_chunks(lanes, kSwaGs, kGlobalGs);
-            for (bool rope : {false, true}) {
-                const Array* freqs = rope ? &inv_freqs : nullptr;
-                const int rope_dim = rope ? 64 : 0;
-                const auto stock = sparse_attn_split_pv_chunks(chunks, sink, kHeads, kDim, false, freqs, rope_dim);
-                const auto wide = sparse_attn_split_pv_chunks(chunks, sink, kHeads, kDim, true, freqs, rope_dim);
-                const std::string label = "lanes=" + std::to_string(lanes_n) + " top=" + std::to_string(top) +
-                                          (rope ? " rope" : "");
-                require_equal_bits(stock, wide, label + " all heads vs 8 heads");
-                require_finite_bf16(wide, label);
-                ++checked;
+            require_true(!sparse_split_pv_all_heads(lanes_n, kHeads, kDim, false),
+                         "the 8-head PV path never selects all-head threadgroups");
+        }
+        if (!shape && device_gpu_cores() >= 10) {
+            require_true(!sparse_split_pv_all_heads(1, kHeads, kDim, true),
+                         "one lane must use the 16-head threadgroups on a GPU with at least 10 cores");
+        }
+        for (int lanes_n : {1, 2, 3, 5, 8, 16, 23, 24}) {
+            for (int top : {512, 77}) {
+                constexpr int pool_rows = 4096;
+                std::vector<SplitLaneData> data;
+                std::vector<SparseAttnLane> lanes;
+                for (int i = 0; i < lanes_n; ++i) {
+                    const uint32_t seed = 7400u + static_cast<uint32_t>(i) * 11u + static_cast<uint32_t>(top);
+                    std::vector<int32_t> ids(static_cast<size_t>(top));
+                    std::vector<uint8_t> poison(pool_rows, 1);
+                    for (int j = 0; j < top; ++j) {
+                        const int id = (j % 23 == 5) ? -1 : (j * 131 + i * 17) % pool_rows;
+                        ids[static_cast<size_t>(j)] = id;
+                        if (id >= 0) poison[static_cast<size_t>(id)] = 0;
+                    }
+                    auto pool = quant::pack_fp4_e4m3_gpu(
+                        synth_array({pool_rows, kDim}, mx::bfloat16, seed + 2u, 0.5f), kGlobalGs);
+                    data.push_back({synth_array({1, kHeads, kDim}, mx::bfloat16, seed, 0.4f),
+                                    quant::pack_fp8_ue8m0_gpu(synth_array({kRing, kDim}, mx::bfloat16, seed + 1u, 0.5f),
+                                                              kSwaGs),
+                                    poison_rows(pool, poison)});
+                    const int pos = 66000 + i * 3;
+                    lanes.push_back(SparseAttnLane{data.back().q, data.back().ring, data.back().pool,
+                                                   Array(ids.begin(), {1, top}, mx::int32), Array(0.0f), pos, kWindow,
+                                                   kRing, 0, 0, true, true});
+                }
+                const auto chunks = sparse_attn_split_qk_chunks(lanes, kSwaGs, kGlobalGs);
+                for (bool rope : {false, true}) {
+                    const Array* freqs = rope ? &inv_freqs : nullptr;
+                    const int rope_dim = rope ? 64 : 0;
+                    const auto stock = sparse_attn_split_pv_chunks(chunks, sink, kHeads, kDim, false, freqs, rope_dim);
+                    const auto wide = sparse_attn_split_pv_chunks(chunks, sink, kHeads, kDim, true, freqs, rope_dim);
+                    const std::string label = "shape=" + shape_name + " lanes=" + std::to_string(lanes_n) +
+                                              " top=" + std::to_string(top) + (rope ? " rope" : "");
+                    require_equal_bits(stock, wide, label + " all heads vs 8 heads");
+                    require_finite_bf16(wide, label);
+                    ++checked;
+                }
             }
         }
     }

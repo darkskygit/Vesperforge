@@ -4845,13 +4845,46 @@ inline constexpr const char* kSparseSplitQkBody = R"metal(
                     } else {
                         for (uint i = 0u; i < uint(D_PER_T); ++i) kv_reg[i] = float(kv_row[i]);
                     }
-                    for (uint hg = 0u; hg < uint(NUM_HEADS / 8); ++hg) {
-                        float p_dot = 0.0f;
-                        for (uint i = 0u; i < uint(D_PER_T); ++i) {
-                            p_dot += float(q_reg[hg][i]) * kv_reg[i];
+                    if (NUM_HEADS == 64) {
+                        // simd_sum adds across lanes in xor order 1, 2, 4, 8, 16. A reduce-scatter in the
+                        // same order builds the same sums for all eight heads with 9 shuffles, not 40.
+                        // Lane l ends with head group l % 8.
+                        float v[8];
+                        for (uint hg = 0u; hg < 8u; ++hg) {
+                            float p_dot = 0.0f;
+                            for (uint i = 0u; i < uint(D_PER_T); ++i) {
+                                p_dot += float(q_reg[hg][i]) * kv_reg[i];
+                            }
+                            v[hg] = p_dot;
                         }
-                        const float sg_sum = simd_sum(p_dot);
-                        if (lane == 0u) dots_stage[hg * 8u + w][uint(r) * 2u + sg] = sg_sum;
+                        const bool b0 = (lane & 1u) != 0u;
+                        const bool b1 = (lane & 2u) != 0u;
+                        const bool b2 = (lane & 4u) != 0u;
+                        float u[4];
+                        for (uint k = 0u; k < 4u; ++k) {
+                            const float keep = b0 ? v[2u * k + 1u] : v[2u * k];
+                            const float send = b0 ? v[2u * k] : v[2u * k + 1u];
+                            u[k] = keep + simd_shuffle_xor(send, ushort(1));
+                        }
+                        float t[2];
+                        for (uint m = 0u; m < 2u; ++m) {
+                            const float keep = b1 ? u[2u * m + 1u] : u[2u * m];
+                            const float send = b1 ? u[2u * m] : u[2u * m + 1u];
+                            t[m] = keep + simd_shuffle_xor(send, ushort(2));
+                        }
+                        float z = (b2 ? t[1] : t[0]) + simd_shuffle_xor(b2 ? t[0] : t[1], ushort(4));
+                        z += simd_shuffle_xor(z, ushort(8));
+                        z += simd_shuffle_xor(z, ushort(16));
+                        if (lane < 8u) dots_stage[lane * 8u + w][uint(r) * 2u + sg] = z;
+                    } else {
+                        for (uint hg = 0u; hg < uint(NUM_HEADS / 8); ++hg) {
+                            float p_dot = 0.0f;
+                            for (uint i = 0u; i < uint(D_PER_T); ++i) {
+                                p_dot += float(q_reg[hg][i]) * kv_reg[i];
+                            }
+                            const float sg_sum = simd_sum(p_dot);
+                            if (lane == 0u) dots_stage[hg * 8u + w][uint(r) * 2u + sg] = sg_sum;
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4886,7 +4919,8 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
                 bfloat v_tile[V_ROWS][PV_SLICE];
             } smem;
             threadgroup float sg_max[8 * H_PER_T][2];
-            threadgroup bfloat blk_p_bf16[8 * H_PER_T][64];
+            // The BF16 weights are slot-major, so one row's H_PER_T weights load as one vector.
+            alignas(16) threadgroup bfloat blk_p_bf16[8 * H_PER_T * 64];
             threadgroup float denom[8 * H_PER_T];
 
             const float sm_scale = rsqrt(float(HEAD_DIM));
@@ -4967,7 +5001,7 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
 
                     const float p_f32 = exp(score_j[hh] - scores_max[hh]);
                     smem.blk_p_f32[hw][j] = p_f32;
-                    blk_p_bf16[hw][j] = bfloat(p_f32);
+                    blk_p_bf16[j * uint(8 * H_PER_T) + hw] = bfloat(p_f32);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -5032,13 +5066,34 @@ inline constexpr const char* kSparseSplitPvBody = R"metal(
                                 v_val[v * 4u + 2u] = f4.z;
                                 v_val[v * 4u + 3u] = f4.w;
                             }
+                        } else if (DPT == 2u) {
+                            const float2 f2 = float2(*(const threadgroup bfloat2*)(&smem.v_tile[r][j * DPT]));
+                            v_val[0] = f2.x;
+                            v_val[DPT - 1u] = f2.y;
                         } else {
                             for (uint i = 0u; i < DPT; ++i) {
                                 v_val[i] = float(smem.v_tile[r][j * DPT + i]);
                             }
                         }
+                        float p_row[H_PER_T];
+                        if ((H_PER_T % 4) == 0) {
+                            const threadgroup bfloat4* p4 = (const threadgroup bfloat4*)(
+                                &blk_p_bf16[uint(sb + r) * uint(8 * H_PER_T) + w * uint(H_PER_T)]);
+                            for (uint v = 0u; v < uint(H_PER_T) / 4u; ++v) {
+                                const float4 f4 = float4(p4[v]);
+                                p_row[v * 4u + 0u] = f4.x;
+                                p_row[v * 4u + 1u] = f4.y;
+                                p_row[v * 4u + 2u] = f4.z;
+                                p_row[v * 4u + 3u] = f4.w;
+                            }
+                        } else {
+                            for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
+                                const uint hw = w * uint(H_PER_T) + hh;
+                                p_row[hh] = float(blk_p_bf16[uint(sb + r) * uint(8 * H_PER_T) + hw]);
+                            }
+                        }
                         for (uint hh = 0u; hh < uint(H_PER_T); ++hh) {
-                            const float p_b = float(blk_p_bf16[w * uint(H_PER_T) + hh][sb + r]);
+                            const float p_b = p_row[hh];
                             for (uint i = 0u; i < DPT; ++i) {
                                 acc[hh][i] += p_b * v_val[i];
                             }
@@ -5485,15 +5540,23 @@ inline constexpr int sparse_split_pv_slice(int total_lanes, int head_dim, bool w
     return (head_dim % 128) == 0 ? 128 : 64;
 }
 
-// Below eight lanes one threadgroup holds all 64 heads with eight heads per thread, so pass 2 reads
-// each BF16 row once per output slice instead of once per head group. One lane splits the row into
-// four 128-wide slices and more lanes into two 256-wide slices. The threadgroup takes 25,344 bytes.
-// From eight lanes on the 32-head threadgroups run as fast and keep more threadgroups per core.
-// VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS=0 selects the 16-head threadgroups for an A/B run.
+// Below eight lanes one threadgroup can hold all 64 heads with eight heads per thread, so pass 2
+// reads each BF16 row once per output slice instead of once per head group. One lane splits the row
+// into four 128-wide slices and more lanes into two 256-wide slices. The threadgroup takes 25,344
+// bytes. That launch leaves most GPU cores idle at few lanes, so the 16-head threadgroups run
+// instead while their launch fits in 1.6 threadgroups per GPU core. From eight lanes on the 32-head
+// threadgroups run as fast and keep more threadgroups per core.
+// VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS=0 selects the 16-head threadgroups and =1 the all-head
+// threadgroups below eight lanes for an A/B run.
 inline bool sparse_split_pv_all_heads(int total_lanes, int num_heads, int head_dim, bool wide_pv) {
     if (!wide_pv || num_heads != 64 || (head_dim % 256) != 0 || total_lanes >= 8) return false;
     const auto* value = std::getenv("VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS");
-    return !(value && std::string_view(value) == "0");
+    if (value && std::string_view(value) == "0") return false;
+    if (value && std::string_view(value) == "1") return true;
+    const int narrow_groups =
+        total_lanes * (num_heads / 16) * (head_dim / sparse_split_pv_slice(total_lanes, head_dim, wide_pv));
+    const int cores = device_gpu_cores();
+    return cores <= 0 || 5 * narrow_groups > 8 * cores;
 }
 
 inline Array sparse_attn_split_pv_chunks(std::span<const SparseSplitQkChunk> chunks,

@@ -206,6 +206,101 @@ void test_cancellation_counterexample() {
     std::printf("[split] 2^24, 1, -2^24 cancellation keeps stock order (0, not 1/129) in 1-lane and W=32 wide PV\n");
 }
 
+std::vector<uint32_t> f32_bits(const Array& x) {
+    auto c = mx::contiguous(x);
+    mx::eval(c);
+    const auto* p = reinterpret_cast<const uint32_t*>(c.data<float>());
+    return std::vector<uint32_t>(p, p + c.size());
+}
+
+// The 64-head QK pass reduces eight heads at once with a reduce-scatter in the simd_sum lane order.
+// Two 32-head launches of the same Q and KV take the per-head simd_sum path. Their FP32 scores must
+// match bit for bit, including lane partials 2^24, 1, -2^24 inside one SIMD group, masked slots and
+// a tail block, so every GPU that runs this suite checks that the two reduction trees agree.
+void test_qk_reduce_scatter_matches_simd_sum() {
+    const Geometry g = kProduction;
+    const int stride = g.head_dim + g.head_dim / g.swa_gs;
+    // Every SWA row dequantizes to 1.0 in every channel (FP8 0x38 with a UE8M0 scale of 2^0).
+    std::vector<uint8_t> ones(static_cast<size_t>(g.ring * stride), 0x38);
+    for (int r = 0; r < g.ring; ++r) {
+        for (int c = 0; c < g.head_dim / g.swa_gs; ++c) ones[static_cast<size_t>(r * stride + g.head_dim + c)] = 127;
+    }
+    const Array ring(ones.begin(), {g.ring, stride}, mx::uint8);
+    constexpr int pool_rows = 300;
+    constexpr int topk_k = 77;
+    int checked = 0;
+    // Widths 1, 3 and 12 run QK tiles of 8, 16 and 32 slots.
+    for (int width : {1, 3, 12}) {
+        std::vector<LaneData> data;
+        std::vector<SparseAttnLane> full;
+        for (int i = 0; i < width; ++i) {
+            auto d = make_lane_data(g, pool_rows, 6100u + static_cast<uint32_t>(i));
+            // Lanes 0, 1 and 2 of a SIMD group hold channels 0..7, 8..15 and 16..23 of their half.
+            std::vector<float> q(static_cast<size_t>(g.num_heads * g.head_dim));
+            const Array q_rand = mx::astype(d.q, mx::float32);
+            mx::eval(q_rand);
+            std::copy(q_rand.data<float>(), q_rand.data<float>() + q.size(), q.begin());
+            for (int h : {0, 9, 37, 63}) {
+                const int base = h * g.head_dim + ((h & 1) ? g.head_dim / 2 : 0);
+                std::fill(q.begin() + h * g.head_dim, q.begin() + (h + 1) * g.head_dim, 0.0f);
+                q[static_cast<size_t>(base)] = 16777216.0f;
+                q[static_cast<size_t>(base + 8)] = 1.0f;
+                q[static_cast<size_t>(base + 16)] = -16777216.0f;
+            }
+            d.q = mx::astype(Array(q.begin(), {1, g.num_heads, g.head_dim}, mx::float32), mx::bfloat16);
+            d.ring = ring;
+            mx::eval(d.q);
+            data.push_back(std::move(d));
+        }
+        for (int i = 0; i < width; ++i) {
+            const Array topk = make_topk(topk_k, pool_rows, 31 * i + 7);
+            full.push_back(make_lane(data[static_cast<size_t>(i)], topk, 500 + i, 0, true, g));
+        }
+        const auto chunks = sparse_attn_split_qk_chunks(full, g.swa_gs, g.global_gs);
+        require_true(chunks.size() == 1, "reduce-scatter case must fit one QK chunk");
+        const int half = g.num_heads / 2;
+        std::vector<Array> half_scores;
+        std::vector<Array> half_kv;
+        for (int part = 0; part < 2; ++part) {
+            std::vector<SparseAttnLane> lanes = full;
+            for (auto& l : lanes) {
+                l.q = mx::contiguous(mx::slice(l.q, {0, part * half, 0}, {1, (part + 1) * half, g.head_dim}));
+            }
+            const auto c = sparse_attn_split_qk_chunks(lanes, g.swa_gs, g.global_gs);
+            require_true(c.size() == 1, "32-head case must fit one QK chunk");
+            half_scores.push_back(c[0].scores);
+            half_kv.push_back(c[0].kv);
+        }
+        const Array ref = mx::concatenate(half_scores, 1);
+        require_true(ref.shape() == chunks[0].scores.shape(), "64-head and 2x32-head score shapes differ");
+        const auto got = f32_bits(chunks[0].scores);
+        const auto want = f32_bits(ref);
+        const int score_stride = ref.shape(2);
+        const int total_slots = g.window + topk_k;
+        for (int l = 0; l < width; ++l) {
+            for (int h = 0; h < g.num_heads; ++h) {
+                for (int slot = 0; slot < total_slots; ++slot) {
+                    const size_t idx = (static_cast<size_t>(l) * g.num_heads + h) * score_stride + slot;
+                    if (got[idx] != want[idx]) {
+                        std::fprintf(stderr, "FAIL [W=%d lane=%d head=%d slot=%d] 64h=0x%08x 2x32h=0x%08x\n", width, l,
+                                     h, slot, got[idx], want[idx]);
+                        throw std::runtime_error("reduce-scatter scores diverged from simd_sum");
+                    }
+                    ++checked;
+                }
+            }
+        }
+        const auto live_kv = [&](const Array& kv) {
+            return mx::slice(kv, {0, 0, 0}, {width, total_slots, g.head_dim});
+        };
+        require_equal_bits(live_kv(half_kv[0]), live_kv(chunks[0].kv),
+                           "W=" + std::to_string(width) + " dequantized KV rows");
+    }
+    std::printf("[split] 64-head reduce-scatter QK scores match 2x32-head simd_sum at 0 ULP (%d scores, "
+                "2^24/1/-2^24 lanes, masked slots, tail block)\n",
+                checked);
+}
+
 // W=13/14 chunk boundary and W=16/32 full selection (SWA 128 + Global 512 unmasked): assert strict
 // 0-ULP between the wide PV pass and the 8-head per-chunk PV path, including the env toggle
 // through sparse_attn_split_gpu and multi-batch wide PV tails (9 and 10 chunks).
@@ -1850,6 +1945,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_cancellation_counterexample();
+        test_qk_reduce_scatter_matches_simd_sum();
         test_wide_pv_full_selection();
         test_single_lane_table();
         test_ragged_lanes();
