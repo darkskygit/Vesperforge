@@ -1171,6 +1171,45 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     }
 }
 
+void test_t6_paired_swiglu_split_k() {
+    constexpr int n = 2304, k = 5120, rot = 1024;
+    constexpr float limit = 10.0f;
+    std::mt19937 rng(5191);
+    vf::Weights weights;
+    add_trellis_weights(weights, "w1", TrellisCode::T6, n, k, rot, rng);
+    add_trellis_weights(weights, "w3", TrellisCode::T6, n, k, rot, rng);
+    const auto& w1 = *weights.trellis_linear("w1");
+    auto w3 = *weights.trellis_linear("w3");
+    w3.isign = w1.isign;
+    w3.signs_concat = mx::concatenate({mx::reshape(w1.isign, {k / 32}),
+                                       mx::reshape(w3.osign, {n / 32})});
+    mx::eval({w1.signs_concat, w3.signs_concat});
+    require(gpu::same_input_signs(w1, w3) && gpu::nax_split_k(w1) < k,
+            "T6 paired SwiGLU needs shared input signs and split K");
+    for (int rows : {1, 4, 5, 6}) {
+        std::vector<Array> actual, expected;
+        // Queue independent projections together to exercise the scratch and arrival counter lifetimes.
+        for (int i = 0; i < 3; ++i) {
+            std::vector<Bf> values(size_t(rows) * k);
+            for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 64.0f);
+            const Array x(values.data(), {rows, k}, mx::bfloat16);
+            const auto paired = gpu::project_paired_swiglu(w1, w3, x, limit);
+            require(paired.has_value(), "T6 paired SwiGLU must dispatch");
+            actual.push_back(*paired);
+            expected.push_back(vf::dsv41::swiglu_clamped_bf16(
+                gpu::dense_decode(w1, x), gpu::dense_decode(w3, x), limit, mx::bfloat16));
+        }
+        mx::eval(actual);
+        mx::eval(expected);
+        for (size_t i = 0; i < actual.size(); ++i) {
+            equal_bits({actual[i].data<Bf>(), actual[i].size()},
+                       {expected[i].data<Bf>(), expected[i].size()},
+                       "T6 paired SwiGLU rows=" + std::to_string(rows) + " batch=" + std::to_string(i));
+        }
+    }
+    std::cout << "T6 paired SwiGLU split-K 0-ULP parity passed\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1184,6 +1223,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nax-rows-only") {
             require(nax, "NAX rows test needs a NAX GPU");
             test_nax_rows(codes);
+            test_t6_paired_swiglu_split_k();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--nax-prefill-only") {
@@ -1193,6 +1233,7 @@ int main(int argc, char** argv) {
         }
         if (nax) {
             test_nax_rows(codes);
+            test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);
         }
         test_trellis_decode_readout();

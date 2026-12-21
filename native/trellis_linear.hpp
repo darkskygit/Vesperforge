@@ -724,6 +724,30 @@ inline TrellisRowGroup<W, STEP, FINE> trellis_load_row_group(const device uint4*
     return words;
 }
 
+struct T6RegWords {
+    uint4 f0, f1, c;
+    uint prev;
+
+    inline uint coarse(int i) const { return i == 15 ? prev : c[i]; }
+    inline uint fine(int i) const { return i < 4 ? f0[i] : f1[i - 4]; }
+};
+
+template <int K, int W, int STEP, int FINE>
+inline auto trellis_load_nax_row_group(const device uint4* row, int col, int group, uint lane) {
+    if constexpr (W == 48 && STEP == 8 && FINE == 4) {
+        constexpr int REM = (K / 16) % 32;
+        const int stride = REM > 0 && col / 32 == K / 512 ? REM : 32;
+        const device uint4* tile = row + (col / 32) * (12 * 32) + col % 32;
+        const uint4 f0 = tile[group * stride];
+        const uint4 f1 = tile[(4 + 2 * group) * stride];
+        const uint4 c = tile[(5 + 2 * group) * stride];
+        // Eight lanes share a four-row group. Read the last coarse word of the previous group.
+        return T6RegWords{f0, f1, c, simd_shuffle(c.w, (lane + 24u) & 31u)};
+    } else {
+        return trellis_load_row_group<K, W, STEP, FINE>(row, col, group);
+    }
+}
+
 inline uint f2bf(float f) {
     const uint u = as_type<uint>(f);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
@@ -770,7 +794,7 @@ inline constexpr auto nax_rows_setup = R"metal(
     const int dg = int(lane) >> 3, dt = int(lane) & 7;
     const device uint4* wrow = (const device uint4*)w + size_t(blk * 8 + int(sg)) * (K / 16) * W4;
 
-    auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k0 / 16 + dt, dg);
+    auto words = trellis_load_nax_row_group<K, W, STEP, FINE>(wrow, k0 / 16 + dt, dg, lane);
 )metal";
 
 inline constexpr auto nax_rows_source = R"metal(
@@ -814,7 +838,8 @@ inline constexpr auto nax_rows_source = R"metal(
                 }
             }
             if (step_idx + 1 < STEPS) {
-                words = trellis_load_row_group<K, W, STEP, FINE>(wrow, (k0 + kb) / 16 + 8 + dt, dg);
+                words = trellis_load_nax_row_group<K, W, STEP, FINE>(
+                    wrow, (k0 + kb) / 16 + 8 + dt, dg, lane);
             }
 #ifdef TRELLIS_NAX_FUSED
             // The B tile is private to this SIMD group and A is read-only here.
@@ -1589,7 +1614,8 @@ kernel void trellis_nax_paired_swiglu(
                 src += "    {\n";
                 src += "        const device uint4* wrow = (const device uint4*)" + wname +
                        " + size_t(blk * 8 + int(sg)) * (K / 16) * W4;\n";
-                src += "        auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k0 / 16 + dt, dg);\n";
+                src += "        auto words = trellis_load_nax_row_group<K, W, STEP, FINE>("
+                       "wrow, k0 / 16 + dt, dg, lane);\n";
                 if (splits == 1) {
                     src += R"metal(
         #pragma unroll
@@ -1612,7 +1638,8 @@ kernel void trellis_nax_paired_swiglu(
                     }
                 }
                 if (step_idx + 1 < STEPS) {
-                    words = trellis_load_row_group<K, W, STEP, FINE>(wrow, (k0 + kb) / 16 + 8 + dt, dg);
+                    words = trellis_load_nax_row_group<K, W, STEP, FINE>(
+                    wrow, (k0 + kb) / 16 + 8 + dt, dg, lane);
                 }
 )metal";
                 if (fused) {
