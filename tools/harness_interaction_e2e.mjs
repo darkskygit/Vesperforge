@@ -132,8 +132,23 @@ function observeFrames(observeWasmEvents) {
     if (query === "(hover: hover)") Object.defineProperty(media, "matches", { value: true });
     return media;
   };
-  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "", snapshotLoads: 0 };
+  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "", snapshotLoads: 0, pendingHttp: 0 };
   globalThis.vfObserved = observed;
+  // Counts each fetch until its headers arrive and each whole-body read until it ends. The app
+  // handles a response in the microtasks that follow, so a zero count seen by a later evaluation
+  // means every answer already reached the client. An event stream counts only until it opens.
+  const track = promise => {
+    observed.pendingHttp += 1;
+    const done = () => { observed.pendingHttp -= 1; };
+    promise.then(done, done);
+    return promise;
+  };
+  const fetch = window.fetch;
+  window.fetch = function (...args) { return track(fetch.apply(this, args)); };
+  for (const name of ["text", "json", "blob", "arrayBuffer"]) {
+    const read = Response.prototype[name];
+    Response.prototype[name] = function () { return track(read.call(this)); };
+  }
   observeWasmEvents(({ ev }) => {
     if (ev.type === "exec_output_delta") observed.lastOutput = ev.chunk;
   }, ({ WasmClient }) => {
@@ -578,13 +593,15 @@ async function main() {
         })()`);
       }
     };
+    // Settled means no request is in flight, no timer is armed and two frames pass without a render.
+    // Frames alone are not enough: a response that lands after a quiet gap still renders.
     const waitIdleFrames = async label => {
+      const settledRenders = "vfObserved.frame && vfObserved.frame.next_timer_ms == null && vfObserved.pendingHttp === 0 ? vfObserved.renders : -1";
       await until(`${label} settled`, async () => {
-        const before = await evaluate("vfObserved.frame && vfObserved.frame.next_timer_ms == null ? vfObserved.renders : -1");
+        const before = await evaluate(settledRenders);
         if (before < 0) return false;
         await waitFrames(2);
-        const after = await evaluate("vfObserved.frame && vfObserved.frame.next_timer_ms == null ? vfObserved.renders : -1");
-        return after === before;
+        return await evaluate(settledRenders) === before;
       }, 5000);
       const before = await evaluate("vfObserved.renders");
       await waitFrames(4);
