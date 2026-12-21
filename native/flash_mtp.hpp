@@ -393,10 +393,12 @@ inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
 }
 
 // Committed trunk inputs of one session and an n-gram index over them. A verification step
-// copies the tokens that followed the newest earlier match of the current n-gram as extra
-// draft rows. Anchored `propose` starts only where the token after the match equals the head
-// draft. Unanchored `propose_unanchored` starts directly at the first successor token. Drafts
-// never change the output, only how many rows a step commits.
+// copies the tokens that followed an earlier match of the current n-gram as extra draft rows.
+// Each index slot chains its earlier entries, and a lookup takes the newest of the first
+// `chain_depth` entries that passes its checks. Anchored `propose` starts only where the
+// tokens after the match equal the head drafts. Unanchored `propose_unanchored` starts
+// directly at the first successor token. Drafts never change the output, only how many rows
+// a step commits.
 class CopyHistory {
 public:
     static constexpr int64_t window = int64_t{1} << 18;  // Most recent tokens kept.
@@ -405,8 +407,19 @@ public:
     static constexpr int max_ngram = 8;
     static constexpr int slot_bits = 19;                 // Index slots (newest match each).
     static constexpr size_t slots = size_t{1} << slot_bits;
+    static constexpr int chain_depth = 8;                // Entries of one slot a lookup visits.
+    static constexpr int max_splice_back = 16;           // Committed inputs a splice compares.
     // Row counts of a copy step. Fixed even widths keep every multi-row kernel shape warm.
     static constexpr std::array<int, 3> levels{4, 6, 8};
+
+    // A history position for the current input `tok0`. The `kept` tokens after `start` equal
+    // the leading drafts and the `back` tokens before it equal the newest committed inputs.
+    // At least one history token follows the kept drafts.
+    struct Splice {
+        int64_t start = 0;
+        int kept = 0;
+        int back = 0;
+    };
 
     explicit CopyHistory(int match_ngram = ngram) : ngram_(match_ngram) {
         if (ngram_ < min_ngram || ngram_ > max_ngram) {
@@ -425,6 +438,7 @@ public:
         level_ = levels.front();
         if (!index_.empty()) {
             std::fill(index_.begin(), index_.end(), 0u);
+            std::fill(prev_.begin(), prev_.end(), 0u);
         }
     }
 
@@ -435,8 +449,10 @@ public:
 
     // Allocate storage before a caller commits the corresponding model state.
     void prepare_append() {
+        // The ring goes last: a failed allocation leaves it empty, so the next call retries.
         if (ring_.empty()) {
             index_.resize(slots);
+            prev_.resize(static_cast<size_t>(window));
             ring_.resize(static_cast<size_t>(window));
         }
     }
@@ -455,13 +471,14 @@ public:
                 for (int j = 0; j < ngram_; ++j) {
                     key[static_cast<size_t>(j)] = at(end - (ngram_ - 1) + j);
                 }
-                index_[slot_tokens({key.data(), static_cast<size_t>(ngram_)})] =
-                    static_cast<uint32_t>(end + 1);
+                auto& slot = index_[slot_tokens({key.data(), static_cast<size_t>(ngram_)})];
+                prev_[static_cast<size_t>(end % window)] = slot;
+                slot = static_cast<uint32_t>(end + 1);
             }
         }
     }
 
-    // Copy rows after [tok0, draft1]: tokens that followed the newest earlier occurrence of
+    // Copy rows after [tok0, draft1]: tokens that followed an earlier occurrence of
     // (last ngram-1 committed inputs, tok0) when the token after it equals draft1. Writes at
     // most `limit` tokens to `out` and stops before the first token `stops` accepts.
     template<class Stops>
@@ -471,62 +488,89 @@ public:
 
     // Extend only when every leading draft token matches the historical continuation.
     // A longer `min_prefix` confirms additional historical prefix tokens before `tok0`.
+    // `depth` bounds the slot entries the lookup visits.
     template<class Stops>
     int propose(uint32_t tok0, std::span<const uint32_t> anchor, int limit,
-                std::span<uint32_t> out, Stops&& stops, size_t min_prefix = 0) const {
+                std::span<uint32_t> out, Stops&& stops, size_t min_prefix = 0,
+                int depth = chain_depth) const {
         if (anchor.empty() || limit <= 0) {
             return 0;
         }
-        const auto match = find_match(tok0, static_cast<int64_t>(anchor.size()) + 1);
+        const auto match = find_match(tok0, static_cast<int64_t>(anchor.size()) + 1, min_prefix, depth,
+                                      [&](int64_t end) {
+                                          for (size_t i = 0; i < anchor.size(); ++i) {
+                                              if (at(end + 1 + static_cast<int64_t>(i)) != anchor[i]) {
+                                                  return false;
+                                              }
+                                          }
+                                          return true;
+                                      });
         if (!match) {
             return 0;
         }
-        if (min_prefix > static_cast<size_t>(ngram_)) {
-            const int64_t oldest = std::max<int64_t>(0, length_ - window);
-            if (min_prefix > static_cast<size_t>(*match - oldest + 1)) {
-                return 0;
-            }
-            for (int64_t p = ngram_; p < static_cast<int64_t>(min_prefix); ++p) {
-                if (at(*match - p) != at(length_ - p)) {
-                    return 0;
-                }
-            }
-        }
-        int64_t next = *match + 1;
-        for (uint32_t token : anchor) {
-            if (at(next++) != token) {
-                return 0;
-            }
-        }
-        return copy_from(next, limit, out, std::forward<Stops>(stops));
+        return copy_from(*match + 1 + static_cast<int64_t>(anchor.size()), limit, out,
+                         std::forward<Stops>(stops));
     }
 
-    // Copy rows after [tok0] without a draft anchor: tokens that followed the newest earlier
+    // Copy rows after [tok0] without a draft anchor: tokens that followed an earlier
     // occurrence of (last ngram-1 committed inputs, tok0). Writes at most `limit` tokens to
     // `out` and stops before the first token `stops` accepts. A longer `min_prefix`
-    // confirms the remaining prefix tokens in the ring before copying a draft.
+    // confirms the remaining prefix tokens in the ring before copying a draft. `depth` bounds
+    // the slot entries the lookup visits.
     template<class Stops>
     int propose_unanchored(uint32_t tok0, int limit, std::span<uint32_t> out, Stops&& stops,
-                           size_t min_prefix = 0) const {
+                           size_t min_prefix = 0, int depth = chain_depth) const {
         if (limit <= 0) {
             return 0;
         }
-        const auto match = find_match(tok0, 1);
+        const auto match = find_match(tok0, 1, min_prefix, depth, [](int64_t) { return true; });
         if (!match) {
             return 0;
         }
-        if (min_prefix > static_cast<size_t>(ngram_)) {
-            const int64_t oldest = std::max<int64_t>(0, length_ - window);
-            if (min_prefix > static_cast<size_t>(*match - oldest + 1)) {
-                return 0;
-            }
-            for (int64_t p = ngram_; p < static_cast<int64_t>(min_prefix); ++p) {
-                if (at(*match - p) != at(length_ - p)) {
-                    return 0;
-                }
-            }
-        }
         return copy_from(*match + 1, limit, out, std::forward<Stops>(stops));
+    }
+
+    // Visit each history position of `tok0` that the backward key (last ngram-1 committed
+    // inputs, tok0) or the forward key (tok0, first ngram-1 drafts) finds, newest first per
+    // key. A position can appear under both keys.
+    template<class Visit>
+    void visit_splices(uint32_t tok0, std::span<const uint32_t> drafts, Visit&& visit) const {
+        if (ring_.empty()) {
+            return;
+        }
+        const int64_t oldest = std::max<int64_t>(0, length_ - window);
+        const auto measure = [&](int64_t start) {
+            Splice splice{start, 0, 0};
+            while (static_cast<size_t>(splice.kept) < drafts.size() && start + 1 + splice.kept < length_ &&
+                   at(start + 1 + splice.kept) == drafts[static_cast<size_t>(splice.kept)]) {
+                ++splice.kept;
+            }
+            if (start + 1 + splice.kept >= length_) {
+                return false;
+            }
+            while (splice.back < max_splice_back && start - 1 - splice.back >= oldest &&
+                   at(start - 1 - splice.back) == at(length_ - 1 - splice.back)) {
+                ++splice.back;
+            }
+            visit(splice);
+            return false;
+        };
+        std::array<uint32_t, max_ngram> key{};
+        if (length_ >= ngram_ - 1) {
+            visit_matches(suffix_key(tok0, key), measure);
+        }
+        if (drafts.size() >= static_cast<size_t>(ngram_ - 1)) {
+            key[0] = tok0;
+            std::copy_n(drafts.begin(), ngram_ - 1, key.begin() + 1);
+            visit_matches({key.data(), static_cast<size_t>(ngram_)},
+                          [&](int64_t end) { return measure(end - (ngram_ - 1)); });
+        }
+    }
+
+    // Copy the history tokens after the kept drafts of `splice`.
+    template<class Stops>
+    int copy_splice(const Splice& splice, int limit, std::span<uint32_t> out, Stops&& stops) const {
+        return copy_from(splice.start + 1 + splice.kept, limit, out, std::forward<Stops>(stops));
     }
 
     // Record how a step of `rows` rows ended with `committed` rows kept.
@@ -539,30 +583,71 @@ public:
 private:
     uint32_t at(int64_t i) const { return ring_[static_cast<size_t>(i % window)]; }
 
-    std::optional<int64_t> find_match(uint32_t tok0, int64_t min_suffix) const {
-        if (length_ < ngram_ - 1 || ring_.empty()) {
-            return std::nullopt;
-        }
-        std::array<uint32_t, max_ngram> key{};
+    std::span<const uint32_t> suffix_key(uint32_t tok0, std::array<uint32_t, max_ngram>& key) const {
         for (int j = 0; j < ngram_ - 1; ++j) {
             key[static_cast<size_t>(j)] = at(length_ - (ngram_ - 1) + j);
         }
         key[static_cast<size_t>(ngram_ - 1)] = tok0;
-        const auto stored = index_[slot_tokens({key.data(), static_cast<size_t>(ngram_)})];
-        if (!stored) {
-            return std::nullopt;
-        }
-        // `end` is the match's last token. Every token read must still be in the window.
-        const int64_t end = static_cast<int64_t>(stored) - 1;
-        if (end - (ngram_ - 1) < length_ - window || end + min_suffix >= length_) {
-            return std::nullopt;
-        }
-        for (int j = 0; j < ngram_; ++j) {
-            if (at(end - (ngram_ - 1) + j) != key[static_cast<size_t>(j)]) {
-                return std::nullopt;
+        return {key.data(), static_cast<size_t>(ngram_)};
+    }
+
+    // Call `visit(end)` for each occurrence of `key` whose tokens are all in the window, where
+    // `end` is the position of its last token, newest first through at most `depth` entries
+    // of its slot. Stop once `visit` returns true.
+    template<class Visit>
+    void visit_matches(std::span<const uint32_t> key, Visit&& visit, int depth = chain_depth) const {
+        const int64_t oldest = std::max<int64_t>(0, length_ - window);
+        uint32_t stored = index_[slot_tokens(key)];
+        for (int hop = 0; hop < depth && stored != 0; ++hop) {
+            const int64_t end = static_cast<int64_t>(stored) - 1;
+            if (end - (ngram_ - 1) < oldest) {
+                return;
             }
+            bool same = true;
+            for (int j = 0; j < ngram_ && same; ++j) {
+                same = at(end - (ngram_ - 1) + j) == key[static_cast<size_t>(j)];
+            }
+            if (same && visit(end)) {
+                return;
+            }
+            stored = prev_[static_cast<size_t>(end % window)];
         }
-        return end;
+    }
+
+    // The newest occurrence of (last ngram-1 committed inputs, tok0) within `depth` slot
+    // entries that is followed by at least `min_suffix` history tokens, whose newest
+    // `min_prefix` tokens up to tok0 equal the committed inputs and whose position `accept`
+    // takes.
+    template<class Accept>
+    std::optional<int64_t> find_match(uint32_t tok0, int64_t min_suffix, size_t min_prefix, int depth,
+                                      Accept&& accept) const {
+        if (length_ < ngram_ - 1 || ring_.empty()) {
+            return std::nullopt;
+        }
+        const int64_t oldest = std::max<int64_t>(0, length_ - window);
+        std::array<uint32_t, max_ngram> key{};
+        std::optional<int64_t> found;
+        visit_matches(suffix_key(tok0, key), [&](int64_t end) {
+            if (end + min_suffix >= length_) {
+                return false;
+            }
+            if (min_prefix > static_cast<size_t>(ngram_)) {
+                if (min_prefix > static_cast<size_t>(end - oldest + 1)) {
+                    return false;
+                }
+                for (int64_t p = ngram_; p < static_cast<int64_t>(min_prefix); ++p) {
+                    if (at(end - p) != at(length_ - p)) {
+                        return false;
+                    }
+                }
+            }
+            if (!accept(end)) {
+                return false;
+            }
+            found = end;
+            return true;
+        }, depth);
+        return found;
     }
 
     template<class Stops>
@@ -597,7 +682,8 @@ private:
 
     int ngram_ = ngram;
     std::vector<uint32_t> ring_;
-    std::vector<uint32_t> index_;  // Match end + 1, 0 for an empty slot.
+    std::vector<uint32_t> index_;  // Newest match end + 1 per slot, 0 for an empty slot.
+    std::vector<uint32_t> prev_;   // Per ring position: the slot's previous entry, 0 at the end.
     int64_t length_ = 0;
     int level_ = levels.front();
 };

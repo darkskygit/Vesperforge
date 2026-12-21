@@ -1294,9 +1294,11 @@ void run_copy_history() {
         CHECK(std::vector<uint32_t>(out.begin(), out.begin() + count) == c.expected,
               "copy rows after (%u, %u) limit %d", c.tok0, c.draft1, c.limit);
     }
-    // A newer occurrence of the 6-gram replaces the older one.
+    // A newer occurrence of the 6-gram takes priority. The slot chain still reaches the older
+    // occurrence when only its continuation repeats the draft.
     h.append(std::vector<uint32_t>{9, 40, 4, 5, 6, 7, 8});
-    CHECK(h.propose(9, 10, 6, out, none) == 0, "an older match outlived a newer one");
+    const int older = h.propose(9, 10, 6, out, none);
+    CHECK(older == 6 && out[0] == 11 && out[5] == 4, "the older match behind a newer one copied %d rows", older);
     const int newest = h.propose(9, 40, 6, out, none);
     CHECK(newest == 5 && out[0] == 4 && out[1] == 5 && out[2] == 6 && out[3] == 7 && out[4] == 8,
           "the newest match copied %d rows", newest);
@@ -1588,6 +1590,11 @@ int run_copy_draft(const Geo& g, int ctx) {
     };
     for (const auto& c : copy_cases) {
         const uint32_t tok0 = G[at], draft1 = G[at + 1];
+        if (!c.anchored) {
+            // Earlier plants repeat this 6-gram with the head's draft, and the slot chain would
+            // reach them behind the wrong plant. Keep only the committed inputs.
+            copy->flash_mtp->copy.rebuild(inputs);
+        }
         std::vector<uint32_t> plant(inputs.end() - 5, inputs.end());
         plant.push_back(tok0);
         plant.push_back(c.anchored ? draft1 : wrong(draft1));

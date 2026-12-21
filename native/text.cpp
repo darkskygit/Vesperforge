@@ -341,7 +341,8 @@ float deepseek_dspark_conf_threshold() {
 // Single-lane total draft ceiling for anchored copy extension after DSpark
 // (default MAX_SINGLE_VERIFY_ROWS - 1 = 15, i.e. 16 verify rows).
 // Set VESPERFORGE_DSV41_COPY_EXT_MAX=0 to select the stock control
-// (capped at min(draft_limit, dspark_limit) with stock CopyDraftWindow reset),
+// (capped at min(draft_limit, dspark_limit) with stock CopyDraftWindow reset, single-lane
+// copy lookups of the newest slot entry only and no eight-draft first unanchored step),
 // or 1..15 to cap total drafts explicitly.
 int deepseek_copy_ext_max() {
     constexpr int max_drafts = dsv41::MAX_SINGLE_VERIFY_ROWS - 1;
@@ -8411,6 +8412,8 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         const auto target_plan = sampled ? (effective_plan & ~vf::precision::ds41_decode_nax) : effective_plan;
         const bool multimodal = ds.is_multimodal();
         const auto fixed_copy_k = vf::deepseek_copy_draft_k();
+        const int copy_ext_max = vf::deepseek_copy_ext_max();
+        const bool stock_copy = copy_ext_max == 0;
         const int copy_k = fixed_copy_k.value_or(state.deepseek_copy_window.drafts());
         const int cap_left = ds.context_limit - ds.cursor;
         const int ring_slack = static_cast<int>(ds.swa_rings[0].ring_size()) - ds.config.window_size;
@@ -8431,8 +8434,11 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         int draft_count = 0;
         if (draft_limit > 0 && state.deepseek_copy && !ds.active_step) {
             if (const auto prefix = state.deepseek_copy_window.unanchored_prefix(dspark_limit)) {
+                const int limit = vf::dsv41::CopyDraftWindow::unanchored_limit(
+                    *prefix, draft_limit, single_draft_cap, fixed_copy_k.has_value() || stock_copy);
                 draft_count = state.deepseek_copy->propose_unanchored(
-                    token, draft_limit, drafts, stops, *prefix);
+                    token, limit, drafts, stops, *prefix,
+                    stock_copy ? 1 : vf::flash_mtp::CopyHistory::chain_depth);
             }
         }
 
@@ -8443,7 +8449,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             .draft_limit = draft_limit,
             .dspark_limit = dspark_limit,
             .fixed_copy_k = fixed_copy_k.has_value(),
-            .ext_max = vf::deepseek_copy_ext_max(),
+            .ext_max = copy_ext_max,
         };
         if (draft_count == 0 && dspark_limit > 0) {
             auto proposal = vf::dsv41::forward_dspark_propose(
@@ -8455,11 +8461,12 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
                 }
                 drafts[static_cast<size_t>(dspark_count++)] = dt;
             }
-            const int extension = state.deepseek_copy
-                ? vf::dsv41::extend_dspark_with_anchored_copy(
-                    *state.deepseek_copy, token, drafts, dspark_count,
-                    proposal.draft_tokens.size(), copy_ext_cfg, stops)
-                : 0;
+            const auto splice = state.deepseek_copy
+                ? vf::dsv41::splice_and_extend(*state.deepseek_copy, token, drafts, dspark_count,
+                                               proposal.draft_tokens.size(), copy_ext_cfg, stops)
+                : vf::dsv41::DsparkCopySplice{dspark_count, 0};
+            dspark_count = splice.kept;
+            const int extension = splice.copied;
             dspark_confidence = std::move(proposal.confidence_probs);
             // An explicit draft budget or a copy extension keeps the whole neural block.
             if (extension == 0 && !vf::deepseek_dspark_fixed_k()) {
@@ -8565,7 +8572,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             state.deepseek_dspark_stats.accepted += static_cast<uint64_t>(std::min(dspark_count, result.accepted_drafts));
             state.deepseek_dspark_stats.committed += static_cast<uint64_t>(result.emitted.size());
         } else {
-            state.deepseek_copy_window.settle(draft_count, result.accepted_drafts, dspark_limit > 0);
+            state.deepseek_copy_window.settle(draft_count, result.accepted_drafts, dspark_limit > 0, !stock_copy);
             ++state.deepseek_copy_stats.steps;
             ++state.deepseek_copy_stats.draft_steps;
             state.deepseek_copy_stats.draft_tokens += static_cast<uint64_t>(draft_count);

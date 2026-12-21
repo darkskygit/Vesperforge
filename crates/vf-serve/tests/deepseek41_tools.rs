@@ -1393,7 +1393,7 @@ fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
     let on = make_budget(true).memory(8192).unwrap();
     assert_eq!(on.wired, off.wired);
     assert_eq!(on.peak - off.peak, vesperforge::load_policy::DEEPSEEK41_COPY_HISTORY_HOST_BYTES);
-    assert_eq!(4 * (on.peak - off.peak), 12 * (1 << 20));
+    assert_eq!(4 * (on.peak - off.peak), 16 * (1 << 20));
     let mut caps = DualGateBudget {
         metal_cap_bytes: 4 * off.wired,
         policy_cap_bytes: 4 * on.peak - 1,

@@ -2009,7 +2009,9 @@ void test_dspark_anchored_copy16_zero_ulp() {
                                int expected_total_drafts,
                                int expected_accepted,
                                int expected_kept,
-                               int expected_window_after) {
+                               int expected_window_after,
+                               std::span<const uint32_t> neural = {},
+                               int expected_neural_kept = -1) {
         require(static_cast<int>(draft_seq.size()) == MAX_SINGLE_VERIFY_ROWS - 1,
                 std::string(label) + ": expected 15 draft entries");
 
@@ -2027,9 +2029,11 @@ void test_dspark_anchored_copy16_zero_ulp() {
         std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS> buf{};
         buf[0] = anchor;
         const auto drafts = std::span{buf}.subspan(1);
-        const int anchor_len = std::min(dspark_count, 5);
+        // The neural block repeats the history drafts unless a case supplies its own block.
+        const int anchor_len = neural.empty() ? std::min(dspark_count, 5) : static_cast<int>(neural.size());
         for (int i = 0; i < anchor_len; ++i) {
-            drafts[static_cast<size_t>(i)] = draft_seq[static_cast<size_t>(i)];
+            drafts[static_cast<size_t>(i)] =
+                neural.empty() ? draft_seq[static_cast<size_t>(i)] : neural[static_cast<size_t>(i)];
         }
 
         CopyDraftWindow window;
@@ -2040,11 +2044,13 @@ void test_dspark_anchored_copy16_zero_ulp() {
             .fixed_copy_k = false,
             .ext_max = ext_max,
         };
-        const int ext_got = extend_dspark_with_anchored_copy(
+        const auto splice = splice_and_extend(
             hist, anchor, drafts, anchor_len, static_cast<size_t>(anchor_len), ext_cfg, stop_fn);
-        const int total_drafts = anchor_len + ext_got;
+        const int total_drafts = splice.kept + splice.copied;
         require(total_drafts == expected_total_drafts,
-                std::string(label) + ": unexpected total draft count after anchored copy extension");
+                std::string(label) + ": unexpected total draft count after copy splice");
+        require(splice.kept == (expected_neural_kept < 0 ? anchor_len : expected_neural_kept),
+                std::string(label) + ": unexpected kept neural draft count after copy splice");
 
         auto [s_ver, _vl] = make_warm_session();
         auto [s_ref, _rl] = make_warm_session();
@@ -2062,7 +2068,7 @@ void test_dspark_anchored_copy16_zero_ulp() {
         require(static_cast<int>(res.emitted.size()) == expected_kept,
                 std::string(label) + ": emitted count mismatch");
 
-        settle_dspark_copy_window(window, total_drafts, anchor_len, res.accepted_drafts, ext_cfg);
+        settle_dspark_copy_window(window, total_drafts, splice.kept, res.accepted_drafts, ext_cfg);
         require(window.drafts() == expected_window_after,
                 std::string(label) + ": CopyDraftWindow width after settle mismatch");
 
@@ -2098,10 +2104,21 @@ void test_dspark_anchored_copy16_zero_ulp() {
                     MAX_SINGLE_VERIFY_ROWS - 1, MAX_SINGLE_VERIFY_ROWS - 1, MAX_SINGLE_VERIFY_ROWS, 15);
 
     // Case 2: Partial acceptance inside copy extension (accept 9 drafts, reject suffix).
+    // The window keeps the accepted width.
     std::vector<uint32_t> partial_drafts = full_oracle;
     partial_drafts[9] = (partial_drafts[9] + 1u) % static_cast<uint32_t>(cfg.vocab_size);
     run_copy16_case("copy16_partial_accept", partial_drafts, {}, MAX_SINGLE_VERIFY_ROWS - 1,
-                    MAX_SINGLE_VERIFY_ROWS - 1, 9, 10, 4);
+                    MAX_SINGLE_VERIFY_ROWS - 1, 9, 10, 9);
+
+    // Case 2b: The neural block diverges from history after two drafts. Five confirmed inputs
+    // splice the history continuation after the two kept drafts, and every row stays 0-ULP.
+    std::array<uint32_t, 5> diverged{full_oracle[0], full_oracle[1], 0u, 0u, 0u};
+    for (size_t i = 2; i < diverged.size(); ++i) {
+        diverged[i] = (full_oracle[i] + 7u) % static_cast<uint32_t>(cfg.vocab_size);
+    }
+    run_copy16_case("copy16_splice_partial_neural", full_oracle, {}, MAX_SINGLE_VERIFY_ROWS - 1,
+                    MAX_SINGLE_VERIFY_ROWS - 1, MAX_SINGLE_VERIFY_ROWS - 1, MAX_SINGLE_VERIFY_ROWS, 15,
+                    diverged, 2);
 
     // Case 3: Full rejection (0 accepted drafts -> rollback 15 rows across wrapped SWA ring).
     std::vector<uint32_t> reject_drafts = full_oracle;

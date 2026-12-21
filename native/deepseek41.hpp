@@ -256,10 +256,20 @@ public:
     std::optional<size_t> unanchored_prefix(int dspark_limit) const {
         if (dspark_limit <= 0) return 0;
         if (cooldown_ > 0) return std::nullopt;
-        return 12;
+        return CONFIRMED_PREFIX;
     }
 
-    void settle(int proposed, int accepted, bool preempted_dspark = false) {
+    // Draft limit of an unanchored copy that needs `min_prefix` confirmed tokens. A match
+    // confirmed over twelve tokens raises the adaptive limit to at least eight drafts. A fixed
+    // limit or the stock control keeps `draft_limit`.
+    static int unanchored_limit(size_t min_prefix, int draft_limit, int single_draft_cap, bool keep) {
+        if (keep || min_prefix < CONFIRMED_PREFIX) return draft_limit;
+        return std::min(std::max(draft_limit, CONFIRMED_DRAFTS), single_draft_cap);
+    }
+
+    // `keep_partial` keeps the accepted width after a partial hit of at least four drafts.
+    // The stock control passes false and resets to four after any rejection.
+    void settle(int proposed, int accepted, bool preempted_dspark = false, bool keep_partial = true) {
         if (cooldown_ > 0) {
             --cooldown_;
         } else if (preempted_dspark) {
@@ -269,14 +279,20 @@ public:
                 cooldown_ = 8;
             }
         }
-        if (proposed == 0 || accepted < proposed) {
+        if (proposed == 0 || (accepted < proposed && (accepted < 4 || !keep_partial))) {
             drafts_ = 4;
+        } else if (accepted < proposed) {
+            // A copy that held for at least four drafts keeps the accepted width.
+            drafts_ = std::min(accepted, MAX_SINGLE_VERIFY_ROWS - 1);
         } else if (proposed >= drafts_) {
             drafts_ = std::min(std::max(drafts_ * 2, proposed), MAX_SINGLE_VERIFY_ROWS - 1);
         }
     }
 
 private:
+    static constexpr size_t CONFIRMED_PREFIX = 12;
+    static constexpr int CONFIRMED_DRAFTS = 8;
+
     int drafts_ = 4;
     int first_draft_misses_ = 0;
     int cooldown_ = 0;
@@ -376,24 +392,57 @@ inline int dspark_copy_ext_ceiling(const DsparkCopyExtConfig& cfg) {
     return std::min(base, cfg.ext_max);
 }
 
+struct DsparkCopySplice {
+    int kept = 0;    // Leading neural drafts kept in place.
+    int copied = 0;  // History tokens written after them.
+};
+
+// Continue a neural DSpark block with history tokens. The stock control appends copy rows
+// only when every neural draft continues the newest slot entry of the committed suffix. Otherwise
+// each history position of the current input found by the backward key (committed suffix,
+// input) or the forward key (input, leading drafts) scores the `kept` drafts it repeats plus
+// the `back` committed inputs before it. A position qualifies when it repeats the whole block
+// over at least six tokens, at least two drafts over at least seven tokens, or at least four
+// drafts. The highest score wins, then the most kept drafts, then the newest position. The
+// drafts after the kept prefix are replaced by history tokens up to the copy ceiling.
 template <class CopyIndex, class Stops>
-inline int extend_dspark_with_anchored_copy(const CopyIndex& copy,
-                                            uint32_t anchor_token,
-                                            std::span<uint32_t> drafts,
-                                            int dspark_count,
-                                            size_t proposal_size,
-                                            const DsparkCopyExtConfig& cfg,
-                                            Stops&& stops) {
-    const int extension = dspark_copy_ext_ceiling(cfg) - dspark_count;
-    if (extension <= 0 || dspark_count <= 0 || static_cast<size_t>(dspark_count) != proposal_size) {
-        return 0;
+inline DsparkCopySplice splice_and_extend(const CopyIndex& copy,
+                                          uint32_t anchor_token,
+                                          std::span<uint32_t> drafts,
+                                          int dspark_count,
+                                          size_t proposal_size,
+                                          const DsparkCopyExtConfig& cfg,
+                                          Stops&& stops) {
+    const DsparkCopySplice none{dspark_count, 0};
+    const int ceiling = dspark_copy_ext_ceiling(cfg);
+    if (dspark_count <= 0 || static_cast<size_t>(dspark_count) != proposal_size) {
+        return none;
     }
-    const size_t min_prefix = (dspark_copy_ext_is_stock(cfg) || dspark_count >= 3)
-        ? 0
-        : static_cast<size_t>(6 - dspark_count);
-    return copy.propose(anchor_token, drafts.first(static_cast<size_t>(dspark_count)),
-                        extension, drafts.subspan(static_cast<size_t>(dspark_count)),
-                        std::forward<Stops>(stops), min_prefix);
+    const auto block = drafts.first(static_cast<size_t>(dspark_count));
+    if (dspark_copy_ext_is_stock(cfg)) {
+        const int extension = ceiling - dspark_count;
+        if (extension <= 0) return none;
+        return {dspark_count, copy.propose(anchor_token, block, extension,
+                                           drafts.subspan(static_cast<size_t>(dspark_count)),
+                                           std::forward<Stops>(stops), 0, 1)};
+    }
+    std::optional<typename CopyIndex::Splice> best;
+    int best_span = 0;
+    copy.visit_splices(anchor_token, block, [&](const typename CopyIndex::Splice& at) {
+        const int span = at.back + 1 + at.kept;
+        const bool qualifies = (at.kept == dspark_count && span >= 6) ||
+                               (at.kept >= 2 && span >= 7) || at.kept >= 4;
+        if (!qualifies || at.kept >= ceiling) return;
+        if (!best || span > best_span || (span == best_span && at.kept > best->kept)) {
+            best = at;
+            best_span = span;
+        }
+    });
+    if (!best) return none;
+    const int copied = copy.copy_splice(*best, ceiling - best->kept,
+                                        drafts.subspan(static_cast<size_t>(best->kept)),
+                                        std::forward<Stops>(stops));
+    return copied > 0 ? DsparkCopySplice{best->kept, copied} : none;
 }
 
 inline void settle_dspark_copy_window(CopyDraftWindow& window,

@@ -70,7 +70,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   - The CLI can attach one standalone Flash-Next or Qwen4 MoE GGUF head with `--mtp-file PATH`. The main GGUF supplies the trunk depth, tokenizer and model configuration. The loader checks the head's layer number, required weights and geometry before planning placement and repacking the combined weights. It checks the shape of any shared embedding, output or output norm copies and loads the shared weights from the main GGUF. The converted weight cache and disk snapshots bind the external head's path and file digest.
   - `flash_batch_qsa` batches both 1-row (`W` rows) and 2-row verify-pair (`2W` rows) sparse block selection (`pair_tokens`) and strided indexed attention (`grid.z = heads * rows`, reading packed selector rows in place without padding or slicing).
   - `GLM-5.3-Flash` `W=1` MTP fuses 2-row `hc_decode_v2`, 2-row `kda_decode_v2`, and batched `absorb_key` / `absorb_value` inside `trunk_pair`. `W=2..4` uses `1R+1W` deferred rank-1 KDA `step_pairs`.
-  - `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` `W=1` MTP extends the draft pair with copy rows (`flash_mtp::CopyHistory`): when the last five committed inputs, the current input and the head's draft repeat an earlier span of the session (prompt, restored snapshot prefix and committed tokens, 262,144-token window, 6-gram index), the step verifies the tokens that followed it as well, in `4`, `6` or `8` rows. The width starts at `4`, grows after a step keeps every row and drops back to `4` after a rejection. Every row runs the exact one-token route, so the output does not change. `VESPERFORGE_COPY_DRAFT=0` verifies only the pair.
+  - `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` `W=1` MTP extends the draft pair with copy rows (`flash_mtp::CopyHistory`): when the last five committed inputs, the current input and the head's draft repeat an earlier span of the session (prompt, restored snapshot prefix and committed tokens, 262,144-token window, 6-gram index whose slots chain up to eight earlier spans), the step verifies the tokens that followed it as well, in `4`, `6` or `8` rows. The width starts at `4`, grows after a step keeps every row and drops back to `4` after a rejection. Every row runs the exact one-token route, so the output does not change. `VESPERFORGE_COPY_DRAFT=0` verifies only the pair.
   - On affine `lm_head` projections with 248,320 vocabulary rows across `W=1..4` exact-lane and `C_VERIFY_NAX_QMV` plans, the shared MTP draft head reads row views of a prefix and the final 320 rows (`Qwen3.8-27B` uses a 384-row aligned tail `[247936, 248320)`). The two prefixes contain 98,304 or 148,480 rows. Each session starts from the last 64 ordinary prompt tokens, widens immediately on a committed token outside the current tier and narrows after 24 consecutive ordinary target tokens fit the smaller tier. The verifier still reads the full vocabulary. `VESPERFORGE_MTP_FULL_VOCAB=1` selects the stock draft readout for comparison.
   - Rejected drafts roll back in $O(1)$ via `SessionTransaction` without copying KV caches, and `gdn_multi_step` records compact per-step `(gt, k, delta)` replay vectors (`rs_replay`, `0 ULP`) instead of writing full `FP32` intermediate recurrent state checkpoints on every speculative step.
 - **Release of ended lanes (`Retired`)**: The session of a lane that ends while `Qwen4-35B-A3B` or `Qwen3.8-Flash-Next` lanes decode waits on the device thread. The engine frees it before any admission, prefill step, snapshot capture or image step, before a decode step that can grow a cache, under memory pressure or below the stream low watermark, and once no lane decodes. The other families free it before the next decode step. Batch summaries report retired session counts and release milliseconds by reason.
@@ -150,7 +150,8 @@ to release their midpoint buffers. The MLX buffer cache limit drops from
 `1.5 GiB` during prefill to `1.0 GiB` during decode.
 The wide single-lane interface and CLI start with a four-token copy draft
 limit. Accepting the full limit advances it to eight and then fifteen drafts.
-A rejection or a miss resets it to four. Verification includes the current
+A partial hit that accepts at least four drafts keeps the accepted count.
+A shorter hit or a miss resets it to four. Verification includes the current
 input and fits within sixteen rows, the context, the output budget and SWA
 ring slack. The `TextEngine` service path uses up to eight rows, including at
 most seven drafts. `VESPERFORGE_DSV41_COPY_DRAFT_K` selects a fixed single-lane
@@ -163,7 +164,8 @@ probability. If the target draws another token, that draw has the conditional
 residual distribution and the verifier discards the remaining draft inputs.
 This preserves the seeded token sequence with temperature, top-k and top-p.
 Neural DSpark drafting remains greedy. When DSpark can draft on one lane, an
-unanchored copy needs a 12-token match to take its place. Four consecutive
+unanchored copy needs a 12-token match to take its place, and such a match
+raises the adaptive limit to at least eight drafts. Four consecutive
 first-draft rejections across these copy attempts suspend unanchored copy for
 eight steps. Neural drafting starts with a five-token budget. After each
 verified neural proposal, one quarter of the acceptance estimate comes from
@@ -185,13 +187,20 @@ decays back toward its mean confidence and is verified again once later
 drafts are confident enough. The trim keeps at least one draft and leaves the block whole when copy extends
 it or when `VESPERFORGE_DSV41_DSPARK_K` is set. Verification is `0 ULP` at
 every width, so trimming changes only the row count.
-Copy can extend the draft past the neural block up to the 16-row single-lane
-verify ceiling (15 drafts) when the entire proposed neural prefix plus the
-preceding history span match at least six consecutive tokens in the history
-ring. Accepting a full anchored copy extension widens the adaptive copy window
-to that draft count. `VESPERFORGE_DSV41_COPY_EXT_MAX=0` selects the stock
+Copy can splice history into the neural block up to the 16-row single-lane
+verify ceiling (15 drafts). Candidate history positions of the current input
+come from the committed suffix and from the current input with the leading
+drafts, up to eight per index slot. Each candidate repeats some leading drafts
+and some committed inputs before the current input. It qualifies when it
+repeats the whole block over at least six tokens, at least two drafts over at
+least seven tokens, or at least four drafts. The longest repeated span wins.
+The lane keeps the repeated drafts and replaces the rest with the tokens that
+followed in history. Accepting a full copy splice widens the adaptive copy
+window to that draft count. `VESPERFORGE_DSV41_COPY_EXT_MAX=0` selects the stock
 control capped at `min(draft_limit, dspark_limit)` with the stock copy window
-reset, and `1..15` sets an explicit total draft ceiling.
+reset. Its single-lane copy lookups read only the newest index entry, and it
+keeps the adaptive limit for a 12-token match. `1..15` sets an explicit total
+draft ceiling.
 
 Greedy decode with two to 32 lanes verifies copy or neural DSpark drafts in
 one trunk pass. It can verify up to 128 rows total, including one current

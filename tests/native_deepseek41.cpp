@@ -4141,8 +4141,10 @@ void test_copy_history_unanchored() {
     CopyDraftWindow width;
     for (const auto& [proposed, accepted, next] : std::array{
              std::array{4, 4, 8}, std::array{4, 4, 8}, std::array{8, 8, 15},
-             std::array{15, 15, 15}, std::array{15, 14, 4}, std::array{4, 4, 8},
-             std::array{0, 0, 4}, std::array{3, 3, 4},
+             std::array{15, 15, 15}, std::array{15, 3, 4}, std::array{4, 4, 8},
+             std::array{0, 0, 4}, std::array{3, 3, 4}, std::array{4, 4, 8},
+             std::array{8, 8, 15}, std::array{15, 14, 14}, std::array{14, 4, 4},
+             std::array{4, 4, 8}, std::array{8, 6, 6}, std::array{6, 0, 4},
          }) {
         width.settle(proposed, accepted);
         require_true(width.drafts() == next, "adaptive copy window chose the wrong width");
@@ -4153,8 +4155,23 @@ void test_copy_history_unanchored() {
     width.settle(15, 15);
     require_true(width.drafts() == 15, "accepted 15-draft anchored copy extension must widen directly to 15");
     width.settle(15, 7);
-    require_true(width.drafts() == 4, "partial rejection must reset copy window to 4");
-    std::puts("[copy window] 4, 8 and 15 drafts with immediate rejection and miss backoff");
+    require_true(width.drafts() == 7, "a partial hit of at least four drafts must keep the accepted width");
+    width.settle(7, 3);
+    require_true(width.drafts() == 4, "a partial hit below four drafts must reset copy window to 4");
+    width.settle(4, 4);
+    width.settle(8, 6, false, false);
+    require_true(width.drafts() == 4, "the stock control must reset copy window to 4 after a partial hit");
+    std::puts("[copy window] 4, 8 and 15 drafts, partial-hit width and miss backoff");
+
+    // A confirmed twelve-token unanchored match drafts at least eight tokens.
+    for (const auto& [prefix, draft_limit, cap, fixed, want] : std::array{
+             std::tuple{size_t{12}, 4, 15, false, 8}, std::tuple{size_t{12}, 4, 6, false, 6},
+             std::tuple{size_t{12}, 15, 15, false, 15}, std::tuple{size_t{12}, 4, 15, true, 4},
+             std::tuple{size_t{0}, 4, 15, false, 4}, std::tuple{size_t{6}, 4, 15, false, 4},
+         }) {
+        require_true(CopyDraftWindow::unanchored_limit(prefix, draft_limit, cap, fixed) == want,
+                     "unanchored copy limit mismatch (a fixed limit or the stock control keeps it)");
+    }
 
     const auto never_stop = [](uint32_t) { return false; };
 
@@ -4294,6 +4311,192 @@ void test_copy_history_unanchored() {
     }
 
     std::puts("[CopyHistory] suffix confirmation, wrap, stop, reset and anchored parity PASS");
+}
+
+void test_copy_history_chain_and_splice() {
+    using vf::flash_mtp::CopyHistory;
+    const auto never_stop = [](uint32_t) { return false; };
+
+    // 1. The slot chain recovers a match that a colliding n-gram displaced from its slot.
+    //    (1, 2, 3) and (7, 8, 559040) share one index slot.
+    {
+        CopyHistory h(3);
+        h.append(std::array<uint32_t, 5>{1, 2, 3, 71, 72});
+        h.append(std::array<uint32_t, 4>{7, 8, 559040, 900});
+        h.append(std::array<uint32_t, 2>{1, 2});
+        std::array<uint32_t, 2> out{};
+        require_true(h.propose_unanchored(3, 2, out, never_stop) == 2 && out == std::array<uint32_t, 2>{71, 72},
+                     "chain must find a match behind a colliding slot entry");
+        h.append(std::array<uint32_t, 2>{3, 7});
+        h.append(std::array<uint32_t, 1>{8});
+        require_true(h.propose_unanchored(559040, 1, out, never_stop) == 1 && out[0] == 900,
+                     "the colliding n-gram must keep its own match");
+    }
+
+    // 2. A twelve-token prefix check skips newer short matches up to the chain depth.
+    for (const int decoys : {CopyHistory::chain_depth - 1, CopyHistory::chain_depth}) {
+        CopyHistory h(3);
+        std::vector<uint32_t> prefix(12);
+        std::iota(prefix.begin(), prefix.end(), 100u);
+        h.append(prefix);
+        h.append(std::array<uint32_t, 3>{70, 71, 72});
+        for (int i = 0; i < decoys; ++i) {
+            h.append(std::array<uint32_t, 6>{500, 109, 110, 111, 900, 901});
+        }
+        h.append(std::span{prefix}.first(11));
+        std::array<uint32_t, 3> out{};
+        const int got = h.propose_unanchored(111, 3, out, never_stop, 12);
+        if (decoys < CopyHistory::chain_depth) {
+            require_true(got == 3 && out == std::array<uint32_t, 3>{70, 71, 72},
+                         "chain must reach the confirmed match behind newer short matches");
+            require_true(h.propose_unanchored(111, 3, out, never_stop, 12, 1) == 0,
+                         "a one-entry lookup must not reach the confirmed match");
+        } else {
+            require_true(got == 0, "chain must stop after its depth");
+        }
+        require_true(h.propose_unanchored(111, 2, out, never_stop) == 2 && out[0] == 900,
+                     "an unconfirmed lookup must keep the newest match");
+    }
+
+    // 3. Anchored copy takes an older match whose continuation equals the anchor.
+    {
+        CopyHistory h(3);
+        h.append(std::array<uint32_t, 8>{1, 2, 3, 40, 41, 42, 43, 44});
+        h.append(std::array<uint32_t, 5>{1, 2, 3, 50, 51});
+        h.append(std::array<uint32_t, 2>{1, 2});
+        std::array<uint32_t, 3> out{};
+        require_true(h.propose(3u, 40u, 3, out, never_stop) == 3 && out == std::array<uint32_t, 3>{41, 42, 43},
+                     "anchored copy must use the older match that repeats the anchor");
+        require_true(h.propose(3u, 50u, 3, out, never_stop) == 3 && out == std::array<uint32_t, 3>{51, 1, 2},
+                     "anchored copy must keep the newest matching continuation");
+        require_true(h.propose(3u, std::span<const uint32_t>{std::array<uint32_t, 1>{40}}, 3, out, never_stop, 0,
+                               1) == 0,
+                     "a one-entry anchored lookup must not reach the older match");
+
+        // The stock DSpark extension keeps the one-entry lookup.
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> drafts{40};
+        const DsparkCopyExtConfig stock{15, 4, 5, false, 0};
+        const auto got = splice_and_extend(h, 3u, drafts, 1, 1, stock, never_stop);
+        require_true(got.kept == 1 && got.copied == 0 && drafts[1] == 0,
+                     "the stock control must not extend from an older anchored match");
+    }
+
+    // 4. DSpark splice: backward and forward keys, partial neural prefixes and negative controls.
+    struct SpliceCase {
+        const char* name;
+        std::vector<uint32_t> history;  // Ends with the committed inputs before tok0 = 50.
+        std::vector<uint32_t> block;    // Neural drafts.
+        int ext_max;
+        int kept;
+        std::vector<uint32_t> copied;
+    };
+    std::vector<uint32_t> tail(16);
+    std::iota(tail.begin(), tail.end(), 300u);
+    const auto with = [](std::initializer_list<std::span<const uint32_t>> parts) {
+        std::vector<uint32_t> out;
+        for (const auto part : parts) out.insert(out.end(), part.begin(), part.end());
+        return out;
+    };
+    const std::array<uint32_t, 5> ctx{10, 11, 12, 13, 14};
+    const std::array<uint32_t, 1> tok0{50};
+    const std::array<uint32_t, 2> other{900, 901};
+    const auto tail_after = [&](size_t from, size_t n) {
+        return std::vector<uint32_t>(tail.begin() + static_cast<ptrdiff_t>(from),
+                                     tail.begin() + static_cast<ptrdiff_t>(from + n));
+    };
+    const std::vector<SpliceCase> cases{
+        // Backward key, the block diverges after two drafts, five confirmed inputs: span 8.
+        {"backward_partial", with({ctx, tok0, tail, other, ctx}), {300, 301, 77, 78, 79}, 15, 2, tail_after(2, 13)},
+        // Backward key, whole block repeated: classic anchored extension.
+        {"backward_full", with({ctx, tok0, tail, other, ctx}), {300, 301, 302}, 15, 3, tail_after(3, 12)},
+        // Forward key only, four drafts repeated, the fifth replaced by history.
+        {"forward_four", with({other, tok0, tail, ctx}), {300, 301, 302, 303, 99}, 15, 4, tail_after(4, 11)},
+        // Forward key only, whole five-draft block repeated: span 6.
+        {"forward_full", with({other, tok0, tail, ctx}), {300, 301, 302, 303, 304}, 15, 5, tail_after(5, 10)},
+        // Forward key only, three drafts repeated: span 4 is too short.
+        {"forward_short", with({other, tok0, tail, ctx}), {300, 301, 302, 99, 98}, 15, 5, {}},
+        // Backward key with two confirmed inputs and two drafts: span 5 is too short.
+        {"backward_short", with({std::array<uint32_t, 3>{1, 13, 14}, tok0, tail, other, ctx}),
+         {300, 301, 77, 78, 79}, 15, 5, {}},
+        // The copy ceiling bounds the spliced block.
+        {"ceiling", with({ctx, tok0, tail, other, ctx}), {300, 301, 77, 78, 79}, 6, 2, tail_after(2, 4)},
+        // Stock control extends only a whole repeated block.
+        {"stock_partial", with({ctx, tok0, tail, other, ctx}), {300, 301, 77, 78, 79}, 0, 5, {}},
+    };
+    for (const auto& c : cases) {
+        CopyHistory h(3);
+        h.append(c.history);
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> drafts{};
+        std::copy(c.block.begin(), c.block.end(), drafts.begin());
+        const DsparkCopyExtConfig cfg{
+            .single_draft_cap = MAX_SINGLE_VERIFY_ROWS - 1,
+            .draft_limit = 4,
+            .dspark_limit = 5,
+            .fixed_copy_k = false,
+            .ext_max = c.ext_max,
+        };
+        const int count = static_cast<int>(c.block.size());
+        const auto got = splice_and_extend(h, tok0[0], drafts, count, c.block.size(), cfg, never_stop);
+        require_true(got.kept == c.kept && got.copied == static_cast<int>(c.copied.size()),
+                     std::string("splice count mismatch: ") + c.name);
+        for (int i = 0; i < got.kept; ++i) {
+            require_true(drafts[static_cast<size_t>(i)] == c.block[static_cast<size_t>(i)],
+                         std::string("splice must keep the neural prefix: ") + c.name);
+        }
+        for (size_t i = 0; i < c.copied.size(); ++i) {
+            require_true(drafts[static_cast<size_t>(got.kept) + i] == c.copied[i],
+                         std::string("splice copied the wrong history: ") + c.name);
+        }
+        if (c.copied.empty()) {
+            require_true(std::equal(c.block.begin(), c.block.end(), drafts.begin()),
+                         std::string("a rejected splice must leave the block intact: ") + c.name);
+        }
+    }
+
+    // 5. A truncated neural block and a stop token in the history continuation.
+    {
+        CopyHistory h(3);
+        h.append(with({ctx, tok0, tail, other, ctx}));
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> drafts{300, 301, 77};
+        const DsparkCopyExtConfig cfg{MAX_SINGLE_VERIFY_ROWS - 1, 4, 5, false, MAX_SINGLE_VERIFY_ROWS - 1};
+        require_true(splice_and_extend(h, 50u, drafts, 3, 4, cfg, never_stop).copied == 0,
+                     "a block cut by a stop token must not splice");
+        const auto got = splice_and_extend(h, 50u, drafts, 3, 3, cfg, [](uint32_t t) { return t == 305; });
+        require_true(got.kept == 2 && got.copied == 3 && drafts[4] == 304,
+                     "splice must stop before a stop token");
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> early{300, 301, 77};
+        const auto none = splice_and_extend(h, 50u, early, 3, 3, cfg, [](uint32_t t) { return t == 302; });
+        require_true(none.kept == 3 && none.copied == 0 && early[2] == 77,
+                     "a splice that copies nothing must keep the neural block");
+    }
+
+    // 6. High-entropy history without repeats never proposes a copy or a splice.
+    {
+        CopyHistory h(3);
+        uint64_t state = 0x243F6A8885A308D3ull;
+        const auto next = [&] {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            return static_cast<uint32_t>(state >> 40);
+        };
+        std::vector<uint32_t> history(200'000);
+        for (auto& t : history) t = next();
+        h.append(history);
+        const DsparkCopyExtConfig cfg{MAX_SINGLE_VERIFY_ROWS - 1, 4, 5, false, MAX_SINGLE_VERIFY_ROWS - 1};
+        int triggered = 0;
+        for (int i = 0; i < 4096; ++i) {
+            std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> drafts{};
+            for (int j = 0; j < 5; ++j) drafts[static_cast<size_t>(j)] = next();
+            const uint32_t t0 = next();
+            std::array<uint32_t, 8> out{};
+            triggered += h.propose_unanchored(t0, 8, out, never_stop) > 0;
+            triggered += h.propose_unanchored(t0, 8, out, never_stop, 12) > 0;
+            triggered += splice_and_extend(h, t0, drafts, 5, 5, cfg, never_stop).copied > 0;
+            h.append(std::array<uint32_t, 1>{t0});
+        }
+        require_true(triggered == 0, "high-entropy history must not trigger copy or splice");
+    }
+
+    std::puts("[CopyHistory chain] collision recovery, chain depth, anchored fallback and DSpark splice PASS");
 }
 
 void test_dspark_copy_priority() {
@@ -10024,6 +10227,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
             test_copy_history_unanchored();
+            test_copy_history_chain_and_splice();
             test_dspark_copy_priority();
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
@@ -10083,6 +10287,7 @@ int main(int argc, char** argv) {
         test_split_attn_decode_batch();
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
+        test_copy_history_chain_and_splice();
         test_dspark_copy_priority();
         test_decode_engram_prefetch_order_and_zero_ulp();
         test_prefill_cone_width_transition_and_engram_async_eval();
