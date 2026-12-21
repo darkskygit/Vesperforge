@@ -9316,7 +9316,7 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
             require_true(vf::trellis::nax_prefill_calls > before_nax_prefill,
                          "M=2048 Trellis prefill on NAX GPU must hit dense_prefill_nax");
             require_true(vf::trellis_moe::nax_launches > before_moe_nax,
-                         "M=2048 Trellis prefill on NAX GPU must hit trellis_moe_prefill_nax_fused");
+                         "M=2048 Trellis prefill on NAX GPU must hit trellis_moe_prefill_nax");
         }
     }
 

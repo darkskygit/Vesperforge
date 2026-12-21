@@ -9,6 +9,8 @@
 #include "glm_prefill_moe.hpp"
 #include "text_weights.hpp"
 
+#include <array>
+
 namespace vf::trellis_moe {
 
 inline constexpr int decode_rows = 32;
@@ -411,6 +413,8 @@ inline std::pair<Array, Array> sort_routes(const Array& flat_ids, int num_expert
     return {mx::take(flat_ids, order, 0), std::move(order)};
 }
 
+// One kernel per row bucket BM in {64, 32}. Each bucket reads its tile count and first
+// tile from meta[bucket] and meta[2 + bucket].
 inline constexpr auto prefill_nax_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     constexpr int BN = 128;
@@ -420,12 +424,13 @@ inline constexpr auto prefill_nax_source = R"metal(
     constexpr int S = K / XG;
     constexpr int SM = BM / 2;
     constexpr int SN = 32;
+    constexpr int BUCKET = BM == 64 ? 0 : 1;
     constexpr float centre = as_type<float>(uint(CENTRE_BITS));
     constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
 
     const int tile_id = int(threadgroup_position_in_grid.y);
-    if (uint(tile_id) >= count[0]) return;
-    const device uint* tile_info = tiles + tile_id * 4;
+    if (uint(tile_id) >= meta[BUCKET]) return;
+    const device uint* tile_info = tiles + (meta[2 + BUCKET] + uint(tile_id)) * 4;
     const int tile_begin = int(tile_info[0]);
     const int expert = int(tile_info[1]);
     const int len = int(tile_info[2]);
@@ -589,36 +594,229 @@ inline constexpr auto prefill_nax_source = R"metal(
     }
 )metal";
 
+// Row buckets of the NAX prefill tiles. Above 256 routes (two_level) an expert takes
+// 64-row tiles while more than 32 rows remain and puts the rest in one 32-row tile, so
+// a 1..32 row tail runs every simdgroup on 16-row slices instead of leaving half of a
+// 64-row tile idle. At 256 routes or fewer every expert takes 32-row tiles.
+inline constexpr int bucket_rows[2] = {64, 32};
+
+struct BucketTiles {
+    Array tiles;      // (row_start, expert, rows, 0) per tile, bucket after bucket
+    Array meta;       // tile count of each bucket, then its first tile
+    int max_tiles[2]; // tile capacity of each bucket
+};
+
+inline BucketTiles scan_bucket_tiles(const Array& sorted_ids, int experts, bool two_level) {
+    static const auto scan = vf::metal_kernel(
+        "trellis_moe_bucket_tiles", {"idx", "params"}, {"tiles", "meta"},
+        R"metal(
+        threadgroup uint run_start[MAXE];
+        threadgroup uint run_end[MAXE];
+        threadgroup uint simd_tot[32];
+        constexpr uint rows_of[2] = {64u, 32u};
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint tg = threads_per_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint m = uint(params[0]);
+        const uint e_count = uint(params[1]);
+        const uint cap[2] = {uint(params[2]), uint(params[3])};
+        for (uint e = lid; e < e_count; e += tg) {
+            run_start[e] = 0u;
+            run_end[e] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lid; i < m; i += tg) {
+            const uint e = idx[i];
+            if (e < e_count) {
+                if (i == 0u || idx[i - 1u] != e) run_start[e] = i;
+                if (i + 1u == m || idx[i + 1u] != e) run_end[e] = i + 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint n_simd = (tg + 31u) / 32u;
+        uint running[2] = {0u, 0u};
+        for (uint base = 0u; base < e_count; base += tg) {
+            const uint e = base + lid;
+            uint start = 0u;
+            uint cnt = 0u;
+            if (e < e_count) {
+                start = run_start[e];
+                cnt = run_end[e] - start;
+            }
+            uint n[2];
+            n[0] = TWO_LEVEL && cnt > 32u ? (cnt - 32u + 63u) / 64u : 0u;
+            n[1] = (cnt - min(cnt, n[0] * 64u) + 31u) / 32u;
+            uint consumed = 0u;
+            for (int b = 0; b < 2; ++b) {
+                const uint local = simd_prefix_exclusive_sum(n[b]);
+                const uint tot = simd_sum(n[b]);
+                if (lane == 0u) simd_tot[sg] = tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint prefix = 0u;
+                uint total = 0u;
+                for (uint s = 0u; s < n_simd; ++s) {
+                    const uint v = simd_tot[s];
+                    prefix += s < sg ? v : 0u;
+                    total += v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint off = running[b] + prefix + local;
+                for (uint j = 0u; j < n[b]; ++j) {
+                    const uint rows = min(rows_of[b], cnt - consumed);
+                    if (off + j < cap[b]) {
+                        *((device uint4*)tiles + (b == 0 ? 0u : cap[0]) + off + j) =
+                            uint4(start + consumed, e, rows, 0u);
+                    }
+                    consumed += rows;
+                }
+                running[b] += total;
+            }
+        }
+        if (lid == 0u) {
+            meta[0] = min(running[0], cap[0]);
+            meta[1] = min(running[1], cap[1]);
+            meta[2] = 0u;
+            meta[3] = cap[0];
+        }
+        )metal");
+    const int routes = sorted_ids.shape(0);
+    // Every 64-row tile holds more than 32 rows. A two-level expert has at most one
+    // 32-row tile, a single-level one at most one partial 32-row tile.
+    const int cap64 = two_level ? routes / 33 : 0;
+    const int cap32 = two_level ? std::min(experts, routes)
+                                : (routes + 31) / 32 + std::min(experts, routes);
+    auto res = scan(
+        {sorted_ids, Array({routes, experts, cap64, cap32})},
+        {{(cap64 + cap32) * 4}, {4}}, {mx::uint32, mx::uint32}, {1024, 1, 1}, {1024, 1, 1},
+        {{"MAXE", experts}, {"TWO_LEVEL", two_level}}, std::nullopt, false, mx::Device::gpu);
+    return {std::move(res[0]), std::move(res[1]), {cap64, cap32}};
+}
+
+// Runs the bucket kernels into one output so each bucket writes its own rows.
+class PrefillNaxPrimitive : public mx::Primitive {
+public:
+    PrefillNaxPrimitive(mx::Stream stream, int n, int k, TrellisCode code, int rot_in, int topk,
+                        bool shared_x, bool dn, int routes, std::array<int, 2> max_tiles)
+        : Primitive(stream), n_(n), k_(k), code_(code), rot_in_(rot_in), topk_(topk),
+          shared_x_(shared_x), dn_(dn), routes_(routes), max_tiles_(max_tiles) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("trellis moe NAX prefill requires Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        auto& d = mx::metal::device(stream().device);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+        auto* lib = library(d);
+        outputs[0].set_data(mx::allocator::malloc(outputs[0].nbytes()));
+        for (int b = 0; b < 2; ++b) {
+            if (max_tiles_[b] == 0) continue;
+            constexpr int threads = trellis::nax_threads;
+            auto* pso = d.get_kernel("trellis_moe_prefill_nax_bm" + std::to_string(bucket_rows[b]), lib);
+            if (pso->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(threads)) {
+                throw std::runtime_error("trellis_moe_prefill_nax: pipeline maxTotalThreadsPerThreadgroup is below 256");
+            }
+            encoder.set_compute_pipeline_state(pso);
+            for (int i = 0; i < static_cast<int>(inputs.size()); ++i) encoder.set_input_array(inputs[i], i);
+            encoder.set_output_array(outputs[0], static_cast<int>(inputs.size()));
+            encoder.dispatch_threadgroups(MTL::Size(n_ / 128, max_tiles_[b], 1), MTL::Size(threads, 1, 1));
+        }
+    }
+
+    DEFINE_NAME(TrellisMoePrefillNax)
+
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>&) override {
+        return {{routes_, n_}};
+    }
+
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const PrefillNaxPrimitive&>(other);
+        return n_ == rhs.n_ && k_ == rhs.k_ && code_ == rhs.code_ && rot_in_ == rhs.rot_in_ &&
+               topk_ == rhs.topk_ && shared_x_ == rhs.shared_x_ && dn_ == rhs.dn_ &&
+               routes_ == rhs.routes_ && max_tiles_ == rhs.max_tiles_;
+    }
+
+private:
+    MTL::Library* library(mx::metal::Device& device) const {
+        const int w = static_cast<int>(code_);
+        const std::string name = std::string("vf_trellis_moe_prefill_nax_") + (dn_ ? "d" : "g") +
+                                 (shared_x_ ? "s" : "r") + "_n" + std::to_string(n_) +
+                                 "_k" + std::to_string(k_) + "_w" + std::to_string(w) +
+                                 "_r" + std::to_string(rot_in_) + "_t" + std::to_string(topk_);
+        return device.get_library(name, [&] {
+            const auto spec = trellis::parameters(code_);
+            const float rs_scale = trellis::rscale_normalizer(rot_in_);
+            std::string src =
+                "#include <metal_stdlib>\n"
+                "#include <metal_tensor>\n"
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                "using namespace metal;\n";
+            src += trellis::signs_header;
+            src += trellis::codes_header;
+            src += trellis::nax_rows_header;
+            src += trellis::exact_prefill_header;
+            src += trellis::nax_prefill_header;
+            src += "constexpr constant int N = " + std::to_string(n_) + ";\n"
+                   "constexpr constant int K = " + std::to_string(k_) + ";\n"
+                   "constexpr constant int XG = " + std::to_string(trellis::rotation_group(rot_in_)) + ";\n"
+                   "constexpr constant int W = " + std::to_string(w) + ";\n"
+                   "constexpr constant int STEP = " + std::to_string(spec.step) + ";\n"
+                   "constexpr constant int FINE = " + std::to_string(spec.fine) + ";\n"
+                   "constexpr constant int TOPK = " + std::to_string(topk_) + ";\n"
+                   "constexpr constant bool SHARED_X = " + (shared_x_ ? "true" : "false") + ";\n"
+                   "constexpr constant bool DN = " + (dn_ ? "true" : "false") + ";\n"
+                   "constexpr constant int CENTRE_BITS = " +
+                   std::to_string(std::bit_cast<int>(spec.centre)) + ";\n"
+                   "constexpr constant int RS_SCALE_BITS = " +
+                   std::to_string(std::bit_cast<int>(rs_scale)) + ";\n";
+            for (const int bm : bucket_rows) {
+                src += "[[kernel]] void trellis_moe_prefill_nax_bm" + std::to_string(bm) + R"metal((
+    const device uint* w [[buffer(0)]],
+    const device half* xh [[buffer(1)]],
+    const device float* xsum [[buffer(2)]],
+    const device float* rs [[buffer(3)]],
+    const device uint* osign [[buffer(4)]],
+    const device uint* tiles [[buffer(5)]],
+    const device uint* meta [[buffer(6)]],
+    const device uint* order [[buffer(7)]],
+    const device float* route_w [[buffer(8)]],
+    device uchar* y [[buffer(9)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr int BM = )metal" + std::to_string(bm) + ";\n";
+                src += "{\n";
+                src += prefill_nax_source;
+                src += "}\n}\n";
+            }
+            return src;
+        });
+    }
+
+    int n_;
+    int k_;
+    TrellisCode code_;
+    int rot_in_;
+    int topk_;
+    bool shared_x_;
+    bool dn_;
+    int routes_;
+    std::array<int, 2> max_tiles_;
+};
+
 inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<Array>& rotated,
-                               const Routes& routes, const glm_prefill_moe::Tiles& tiles,
+                               const Routes& routes, const BucketTiles& tiles,
                                bool shared_x, bool dn) {
-    static const std::string header = std::string(
-        "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
-        trellis::signs_header + trellis::codes_header + trellis::nax_rows_header +
-        trellis::exact_prefill_header + trellis::nax_prefill_header;
-    static const auto kernel = vf::metal_kernel(
-        "trellis_moe_prefill_nax_fused",
-        {"w", "xh", "xsum", "rs", "osign", "tiles", "count", "order", "route_w"},
-        {"y"}, prefill_nax_source, header);
     const int total_routes = routes.experts.shape(0);
-    const int bm = tiles.plan.bm;
-    constexpr int bn = 128;
-    const int n_tiles = tr.n / bn;
-    const int xg = trellis::rotation_group(tr.rot_in);
-    const auto spec = trellis::parameters(tr.code);
-    const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
-    const auto output_type = dn ? mx::bfloat16 : mx::float32;
-    auto out = kernel(
-        {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign,
-         tiles.tiles, tiles.count, routes.order, routes.weights},
-        {{total_routes, tr.n}}, {output_type},
-        {trellis::nax_threads * n_tiles, tiles.max_tiles, 1}, {trellis::nax_threads, 1, 1},
-        {{"Y", output_type}, {"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", xg},
-         {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
-         {"TOPK", routes.topk}, {"SHARED_X", shared_x}, {"DN", dn},
-         {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
-         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
-        std::nullopt, false, mx::Device::gpu)[0];
+    auto out = Array(
+        {total_routes, tr.n}, dn ? mx::bfloat16 : mx::float32,
+        std::make_shared<PrefillNaxPrimitive>(
+            mx::to_stream(mx::Device::gpu), tr.n, tr.k, tr.code, tr.rot_in, routes.topk, shared_x, dn,
+            total_routes, std::array<int, 2>{tiles.max_tiles[0], tiles.max_tiles[1]}),
+        {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign, tiles.tiles, tiles.meta,
+         routes.order, routes.weights});
     ++nax_launches;
     return out;
 }
@@ -627,14 +825,12 @@ inline Array trellis_moe_prefill_nax(const TrellisExpertBank& bank, const Array&
                                      const Array& ids, const Array& weights, float limit) {
     auto x_in = mx::contiguous(x);
     auto flat_ids = mx::contiguous(mx::reshape(ids, {-1}));
-    auto flat_weights = mx::contiguous(mx::reshape(weights, {-1}));
+    auto flat_weights = mx::contiguous(mx::astype(mx::reshape(weights, {-1}), mx::float32));
     const int topk = ids.shape(1);
     const int total_routes = flat_ids.shape(0);
     auto [sorted_experts, order] = sort_routes(flat_ids, bank.num_experts);
     const Routes routes{std::move(sorted_experts), std::move(order), std::move(flat_weights), topk};
-    const int nax_bm = total_routes <= 256 ? 32 : 64;
-    const auto tiles = glm_prefill_moe::scan_tiles(
-        routes.experts, bank.num_experts, {0, nax_bm, 64, 0, 0}, mx::Device::gpu);
+    const auto tiles = scan_bucket_tiles(routes.experts, bank.num_experts, total_routes > 256);
     const auto xh = bank.shared_gu_isign
         ? rotate_shared_prefill(bank.gu, x_in)
         : rotate(bank.gu, x_in, routes, false, true, bank.hidden / 32, limit);

@@ -7,6 +7,7 @@
 #include "deepseek41_fixture.hpp"
 #include "../native/trellis_reference.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <iostream>
@@ -236,7 +237,7 @@ void check_bank(TrellisCode gu, TrellisCode dn, int hidden, int inter, int rot_g
         }
     }
     if (mx::metal::is_nax_available()) {
-        require(gpu::nax_launches > before, "NAX GPU prefill rows must launch trellis_moe_prefill_nax_fused");
+        require(gpu::nax_launches > before, "NAX GPU prefill rows must launch trellis_moe_prefill_nax");
     } else {
         require(gpu::exact_prefill_calls > before_exact, "non-NAX prefill rows must launch trellis_moe_prefill_exact");
     }
@@ -331,14 +332,57 @@ void check_prefill_nax_poisoned_pool() {
                                              {m, k_topk, hidden});
             mx::eval(actual);
             for (size_t i = 0; i < actual.size(); ++i) {
-                require(std::isfinite(float(actual.data<Bf>()[i])), "poisoned prefill_nax_fused output must be finite");
+                require(std::isfinite(float(actual.data<Bf>()[i])), "poisoned prefill_nax output must be finite");
             }
             equal_bits(actual.data<Bf>(), expected.data<Bf>(), actual.size(),
-                       "poisoned pool prefill_nax_fused m=" + std::to_string(m) +
+                       "poisoned pool prefill_nax m=" + std::to_string(m) +
                        " shared=" + std::to_string(shared));
         }
     }
-    std::cout << "PASS prefill_nax_fused NaN-poisoned pool reuse 100.0% 0-ULP (M={33,65}, shared_gu_isign={0,1})\n";
+    std::cout << "PASS prefill_nax NaN-poisoned pool reuse 100.0% 0-ULP (M={33,65}, shared_gu_isign={0,1})\n";
+}
+
+void check_prefill_nax_buckets() {
+    if (!mx::metal::is_nax_available()) {
+        std::cout << "SKIP prefill_nax_buckets (NAX unavailable)\n";
+        return;
+    }
+    constexpr int hidden = 256, inter = 256, k_topk = 5, k_experts = 12;
+    // Per-expert route counts at every bucket edge. Two experts stay empty.
+    constexpr int counts[] = {1, 16, 31, 32, 33, 64, 65, 128, 129, 256};
+    std::mt19937 rng(2711);
+    std::vector<uint32_t> ids;
+    for (int e = 0; e < 10; ++e) ids.insert(ids.end(), counts[e], uint32_t(2 * e % k_experts + e / 6));
+    std::shuffle(ids.begin(), ids.end(), rng);
+    const int m = static_cast<int>(ids.size()) / k_topk;
+    require(m * k_topk == static_cast<int>(ids.size()), "bucket edge routes must fill whole rows");
+    for (const bool shared : {true, false}) {
+        vf::Weights weights;
+        add_projection(weights, "bbank.gate_up_proj", TrellisCode::T3, 2 * inter, hidden, 128, k_experts, shared, rng);
+        add_projection(weights, "bbank.down_proj", TrellisCode::T2p5, hidden, inter, 128, k_experts, false, rng);
+        weights.finalize_trellis();
+        const auto& bank = *weights.trellis_experts("bbank");
+        std::vector<Bf> xs(size_t(m) * hidden);
+        for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+        std::vector<float> ws(ids.size());
+        for (auto& v : ws) v = float(313 + rng() % 509) / 997.0f;
+        const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+        const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+        const Array rw(ws.data(), {m, k_topk}, mx::float32);
+        const auto ref_out = gpu::trellis_moe_decode(bank, x, ix, rw, limit);
+        const auto exact_out = gpu::trellis_moe_prefill_exact(bank, x, ix, rw, limit);
+        mx::eval({ref_out, exact_out});
+        equal_bits(exact_out.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), "prefill_exact bucket edges vs decode");
+        const auto got = gpu::trellis_moe_prefill_nax(bank, x, ix, rw, limit);
+        mx::eval(got);
+        equal_bits(got.data<Bf>(), ref_out.data<Bf>(), ref_out.size(),
+                   "prefill_nax buckets shared=" + std::to_string(shared) + " vs decode");
+        const auto routed = mx::reshape(gpu::forward_routed(bank, x, ix, rw, limit), {m * k_topk, hidden});
+        mx::eval(routed);
+        equal_bits(routed.data<Bf>(), ref_out.data<Bf>(), ref_out.size(), "forward_routed bucket edges vs decode");
+    }
+    std::cout << "PASS prefill_nax buckets {64,32} 100.0% 0-ULP, expert routes "
+                 "{1,16,31,32,33,64,65,128,129,256}, shared_gu_isign={0,1}\n";
 }
 
 void check_prefill_model() {
@@ -473,7 +517,7 @@ void check_prefill_model() {
     const auto last33 = prefill(split65, {.tokens = tokens33, .is_image = {}, .full_logits = true}, false);
     compare(logits65, mx::concatenate({first32, last33}, 0), "exact model prefill 65 vs 32+33 must be bit-exact");
     if (mx::metal::is_nax_available()) {
-        require(gpu::nax_launches > nax_65, "exact 65-row prefill on NAX GPU must launch trellis_moe_prefill_nax_fused");
+        require(gpu::nax_launches > nax_65, "exact 65-row prefill on NAX GPU must launch trellis_moe_prefill_nax");
     } else {
         require(gpu::exact_prefill_calls > exact_calls_65, "exact 65-row prefill on non-NAX GPU must launch trellis_moe_prefill_exact");
     }
@@ -844,7 +888,7 @@ void check_prefill_nax() {
                 const auto ref_out = gpu::trellis_moe_decode(bank, x, ix, rw, limit);
                 const auto routed_out = mx::reshape(gpu::forward_routed(bank, x, ix, rw, limit),
                                                     {m * k_topk, hidden});
-                const std::string tag = "prefill_nax_fused code=" +
+                const std::string tag = "prefill_nax code=" +
                     std::to_string(static_cast<int>(gu_code)) + "/" +
                     std::to_string(static_cast<int>(dn_code)) +
                     " shared=" + std::to_string(shared) +
@@ -854,7 +898,7 @@ void check_prefill_nax() {
                     const auto got = gpu::trellis_moe_prefill_nax(bank, x, ix, rw, limit);
                     const auto exact_out = gpu::trellis_moe_prefill_exact(bank, x, ix, rw, limit);
                     mx::eval({got, exact_out, ref_out, routed_out});
-                    require(gpu::nax_launches - before == 2u, "prefill_nax_fused must launch twice");
+                    require(gpu::nax_launches - before == 2u, "prefill_nax must launch twice");
                     equal_bits(got.data<Bf>(), exact_out.data<Bf>(), got.size(), tag + " vs prefill_exact");
                     equal_bits(got.data<Bf>(), ref_out.data<Bf>(), got.size(), tag + " vs decode");
                 } else {
@@ -911,7 +955,7 @@ void check_prefill_nax() {
         }
     }
 
-    // M=2048 0-ULP parity on prefill_nax_fused vs prefill_exact and decode.
+    // M=2048 0-ULP parity on prefill_nax vs prefill_exact and decode.
     {
         constexpr int m2048 = 2048;
         vf::Weights weights;
@@ -936,11 +980,11 @@ void check_prefill_nax() {
         const auto exact_out = gpu::trellis_moe_prefill_exact(bank, x, ix, rw, limit);
         const auto ref_out = gpu::trellis_moe_decode(bank, x, ix, rw, limit);
         mx::eval({got, exact_out, ref_out});
-        equal_bits(got.data<Bf>(), exact_out.data<Bf>(), got.size(), "prefill_nax_fused M=2048 vs prefill_exact");
-        equal_bits(got.data<Bf>(), ref_out.data<Bf>(), got.size(), "prefill_nax_fused M=2048 vs decode");
+        equal_bits(got.data<Bf>(), exact_out.data<Bf>(), got.size(), "prefill_nax M=2048 vs prefill_exact");
+        equal_bits(got.data<Bf>(), ref_out.data<Bf>(), got.size(), "prefill_nax M=2048 vs decode");
     }
 
-    std::cout << "PASS prefill_nax_fused 100.0% 0-ULP across all 7 codes, shared_gu_isign={0,1}, "
+    std::cout << "PASS prefill_nax 100.0% 0-ULP across all 7 codes, shared_gu_isign={0,1}, "
               << "M=1..32,33,64,65,128,256,2048, uniform/skewed/sparse-len1/duplicate-in-row\n";
 }
 
@@ -1274,6 +1318,7 @@ int main(int argc, char** argv) {
         check_prefill_exact_poisoned_pool();
         check_prefill_nax();
         check_prefill_nax_poisoned_pool();
+        check_prefill_nax_buckets();
         check_prefill_model();
         if (run_bench) {
             bench_decode_union();

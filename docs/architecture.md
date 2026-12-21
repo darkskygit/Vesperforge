@@ -207,9 +207,11 @@ threadgroup floor. On NAX GPUs, dense Trellis runs `half x uchar -> float` tenso
 row kernels (`nax_rows`) up to 16 rows when alignment and threadgroup SRAM bounds pass
 (`nax_rows_supported`) and `dense_prefill_nax` above 16 rows when tile-aligned
 (`N % 128 == 0`, `K % 64 == 0`), falling back to scalar kernels otherwise. On NAX GPUs,
-routed MoE runs NAX `decode_union` for narrow batches and `trellis_moe_prefill_nax_fused`
+routed MoE runs NAX `decode_union` for narrow batches and `trellis_moe_prefill_nax`
 for prefill above 32 rows (or from 5 rows on small expert banks where
-`rows * topk >= 4 * experts`). GPUs without NAX run scalar `dense_decode` /
+`rows * topk >= 4 * experts`). Above 256 routes each expert takes 64-row tiles while
+more than 32 rows remain and one 32-row tile for the rest. At `<= 256` routes every
+expert takes 32-row tiles. GPUs without NAX run scalar `dense_decode` /
 `dense_prefill_exact` and `trellis_moe_decode` / `trellis_moe_prefill_exact` with
 bit-identical reduction order.
 The explicit
