@@ -694,6 +694,52 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
     let copy_logits = sampled_copy.decode(tok).unwrap().logits;
     assert!(plain_logits.iter().map(|v| v.to_bits()).eq(copy_logits.iter().map(|v| v.to_bits())));
 
+    // ModelDevice::decode_one matches the stock token draw under a grammar mask.
+    {
+        use std::sync::Arc;
+        use vesperforge::{
+            grammar::TokenMask,
+            precision::Plan,
+            text_engine::{Device, ModelDevice, Readout, SessionOpen},
+        };
+
+        let mut stock = model.session(2048).unwrap();
+        let mut token = stock.prefill(&prompt).unwrap().token_id;
+        let mut device = ModelDevice::new(&model);
+        device.open(0, SessionOpen {
+            prompt: prompt.clone(),
+            context: Some(2048),
+            stop_ids: Vec::new(),
+            mode: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+            mtp: false,
+            snapshots: None,
+            media: Vec::new(),
+        }).unwrap();
+        let greedy = Readout { spec: SamplingSpec::default(), mask: None };
+        loop {
+            if let Some(seed) = device.prefill(0, &greedy).unwrap() {
+                assert_eq!(seed, token);
+                break;
+            }
+        }
+        assert!(device.facts(0).copy_ready);
+        let constrained = SamplingSpec { contract: OutputContract::JsonObject, ..sampling.clone() };
+        for row in 0..12u32 {
+            let mut mask = TokenMask::empty(model.vocab_size());
+            for id in [row + 80, row + 96, row + 112, row + 128] {
+                mask.set(id);
+            }
+            let readout = Readout { spec: constrained.clone(), mask: Some(Arc::new(mask)) };
+            let words = &readout.mask.as_ref().unwrap().words;
+            let expected = stock.decode_sampled(token, &constrained, Some(words), None).unwrap();
+            let actual = device.decode_one(0, token, &readout).unwrap();
+            assert_eq!(actual, expected);
+            assert!(readout.mask.as_ref().unwrap().allows(actual));
+            token = actual;
+        }
+    }
+
     // 2. Stop-token truncation stops cleanly on an early stop ID without over-emitting.
     let stop_idx = (2..expected_tokens.len())
         .find(|&i| !expected_tokens[..i].contains(&expected_tokens[i]))
@@ -1038,6 +1084,94 @@ fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
         String::from_utf8_lossy(&k3_out.stdout),
         String::from_utf8_lossy(&k3_out.stderr)
     );
+}
+
+#[test]
+fn dspark_single_lane_adapts_after_rejected_drafts_and_honors_fixed_k() {
+    use vesperforge::precision::Plan;
+
+    const TEST: &str = "dspark_single_lane_adapts_after_rejected_drafts_and_honors_fixed_k";
+    const ROOT: &str = "VF_TEST_DSPARK_SINGLE_ROOT";
+    const K: &str = "VESPERFORGE_DSV41_DSPARK_K";
+    const STEPS: usize = 10;
+
+    let prompt: Vec<u32> = (3..35).collect();
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = Path::new(&root);
+        let (stock_tokens, stock_logits): (Vec<u32>, Vec<u32>) =
+            serde_json::from_slice(&fs::read(root.join("stock.json")).unwrap()).unwrap();
+        let rows = match std::env::var(K).as_deref() {
+            Ok("0") => [1; STEPS],
+            Ok("5") => [6; STEPS],
+            Err(std::env::VarError::NotPresent) => [6, 6, 6, 6, 6, 4, 4, 3, 3, 3],
+            other => panic!("unexpected draft budget: {other:?}"),
+        };
+        let model = TextModel::load_batch(root).unwrap();
+        let mut session = model.session(128).unwrap();
+        session.set_precision_mode(PrecisionMode::Exact);
+        session.set_plan(Plan::EXACT).unwrap();
+        assert!(session.deepseek_dspark_stats().dspark_loaded);
+        let mut token = session.prefill(&prompt).unwrap().token_id;
+        assert_eq!(token, stock_tokens[0]);
+        for (step, (expected_rows, &stock_next)) in rows.into_iter().zip(&stock_tokens[1..]).enumerate() {
+            let (result, verify_rows) = session.copy_step_wide_with_rows(token, 16).unwrap();
+            assert_eq!(verify_rows, expected_rows, "verification rows at step {step}");
+            assert_eq!(result.committed(), &[stock_next], "emitted tokens at step {step}");
+            token = stock_next;
+        }
+        let stats = session.deepseek_dspark_stats();
+        assert_eq!(stats.draft_tokens, (rows.iter().sum::<usize>() - STEPS) as u64);
+        assert_eq!(stats.accepted, 0);
+        assert_eq!(session.deepseek_copy_stats().draft_steps, 0);
+        let next = session.decode(token).unwrap();
+        assert!(next.logits.into_iter().map(f32::to_bits).eq(stock_logits));
+        return;
+    }
+
+    let (fixture, _) = Fixture::new();
+    let (stock_tokens, stock_logits, forced_draft) = {
+        let model = TextModel::load_batch(&fixture.0).unwrap();
+        let mut stock = model.session(128).unwrap();
+        stock.set_precision_mode(PrecisionMode::Exact);
+        stock.set_plan(Plan::EXACT).unwrap();
+        let mut token = stock.prefill(&prompt).unwrap().token_id;
+        let mut tokens = vec![token];
+        for _ in 0..STEPS {
+            token = stock.decode_greedy(token).unwrap();
+            tokens.push(token);
+        }
+        let logits: Vec<u32> = stock.decode(token).unwrap().logits.into_iter().map(f32::to_bits).collect();
+        // The same draft must be rejected at every position without changing the target weights.
+        let forced = (3..model.vocab_size() as u32).find(|id| !tokens.contains(id)).unwrap();
+        (tokens, logits, forced)
+    };
+    fixture.add_dspark_with_constant_draft(forced_draft);
+    fs::write(
+        fixture.0.join("stock.json"),
+        serde_json::to_vec(&(stock_tokens, stock_logits)).unwrap(),
+    ).unwrap();
+
+    for fixed_k in [None, Some("0"), Some("5")] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", TEST])
+            .env(ROOT, &fixture.0)
+            .env("VESPERFORGE_DSV41_DSPARK", "1")
+            .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "0")
+            .env("VESPERFORGE_DSV41_COPY_DRAFT_K", "0")
+            .env("VESPERFORGE_DSV41_DSPARK_CONF", "0");
+        if let Some(fixed_k) = fixed_k {
+            command.env(K, fixed_k);
+        } else {
+            command.env_remove(K);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "draft budget {fixed_k:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

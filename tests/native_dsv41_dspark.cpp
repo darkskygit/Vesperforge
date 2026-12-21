@@ -694,6 +694,22 @@ void test_six_row_verify_zero_ulp_parity() {
     assert_exact_f32(after_part, ref_logits[3], "post_partial_rollback_0ulp");
 }
 
+void test_dspark_draft_budget() {
+    DsparkDraftBudget budget;
+    require(budget.limit() == 5, "a cold session must start with five drafts");
+    for (int i = 0; i < 5; ++i) budget.observe(budget.limit(), 0);
+    require(budget.limit() == 3, "rejected drafts must shrink the next proposal to three");
+    for (int i = 0; i < 2; ++i) budget.observe(budget.limit(), 0);
+    require(budget.limit() == 2, "sustained rejection must shrink the next proposal to two");
+    budget.observe(0, 0);
+    require(budget.limit() == 2, "copy-only ticks must leave the neural draft budget alone");
+    budget.observe(2, 1);
+    require(budget.limit() == 3, "partial acceptance must restore three drafts");
+    budget.observe(3, 13);
+    require(budget.limit() == 5, "full neural acceptance must restore five drafts");
+    require(DsparkDraftBudget{}.limit() == 5, "a reset must discard the acceptance history");
+}
+
 void test_end_to_end_dspark_loop_zero_ulp() {
     std::printf("[8/8] End-to-end 4L+3L DSpark propose + verify loop 0-ULP parity...\n");
     Config cfg = make_dspark_mini_config({1, 2, 3});
@@ -716,7 +732,7 @@ void test_end_to_end_dspark_loop_zero_ulp() {
     mx::eval(ro);
     const uint32_t seed_tok = ro.data<uint32_t>()[1];
 
-    const int target_tokens = 12;
+    const int target_tokens = 24;
     std::vector<uint32_t> ref_out;
     uint32_t ref_cur = seed_tok;
     for (int i = 0; i < target_tokens; ++i) {
@@ -732,10 +748,11 @@ void test_end_to_end_dspark_loop_zero_ulp() {
     // Run the speculative loop on `sess` with confidence cutoff `threshold` and return its tokens.
     auto spec_loop = [&](Session& sess, float threshold, uint32_t& cur) {
         std::vector<uint32_t> out;
+        DsparkDraftBudget budget;
         cur = seed_tok;
         while (static_cast<int>(out.size()) < target_tokens) {
             const int rem = target_tokens - static_cast<int>(out.size());
-            auto prop = forward_dspark_propose(model, sess, cur, std::min(4, std::max(1, rem - 1)),
+            auto prop = forward_dspark_propose(model, sess, cur, std::min(budget.limit(), rem - 1),
                                                threshold, true);
             std::vector<int32_t> ids;
             ids.push_back(static_cast<int32_t>(cur));
@@ -745,6 +762,7 @@ void test_end_to_end_dspark_loop_zero_ulp() {
             }
             auto res = forward_verify_step(model, sess, ids, nullptr, nullptr,
                                            vf::precision::exact, rem);
+            budget.observe(static_cast<int>(ids.size()) - 1, res.accepted_drafts);
             for (uint32_t tok : res.emitted) {
                 out.push_back(tok);
                 cur = tok;
@@ -2110,6 +2128,7 @@ int main() {
         test_markov_tie_break_and_confidence_truncation();
         test_confident_drafts_cumulative_product();
         test_six_row_verify_zero_ulp_parity();
+        test_dspark_draft_budget();
         test_end_to_end_dspark_loop_zero_ulp();
         test_batched_dspark_propose_zero_ulp();
         test_batched_dspark_cohort_verify_and_rollback();

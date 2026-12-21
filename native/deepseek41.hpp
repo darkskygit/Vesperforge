@@ -282,10 +282,28 @@ private:
     int cooldown_ = 0;
 };
 
+class DsparkDraftBudget {
+public:
+    int limit() const {
+        if (acceptance_ < 0.15f) return 2;
+        if (acceptance_ < 0.30f) return 3;
+        return 5;
+    }
+
+    void observe(int proposed, int accepted) {
+        if (proposed == 0) return;
+        const float ratio = static_cast<float>(std::min(proposed, accepted)) / proposed;
+        acceptance_ += (ratio - acceptance_) * 0.25f;
+    }
+
+private:
+    float acceptance_ = 1.0f;
+};
+
 struct DsparkCopyExtConfig {
     int single_draft_cap = 0;   // min(MAX_SINGLE_VERIFY_ROWS - 1, max_emit - 1, cap_left - 1, ring_slack - 1)
     int draft_limit = 0;        // min(copy_k, single_draft_cap)
-    int dspark_limit = 0;       // min(dspark_k, dspark_block_size, single_draft_cap, 5)
+    int dspark_limit = 0;       // The adaptive or fixed neural budget after block and row caps.
     bool fixed_copy_k = false;  // true when VESPERFORGE_DSV41_COPY_DRAFT_K is explicitly set
     int ext_max = MAX_SINGLE_VERIFY_ROWS - 1;  // 0 selects stock control; 1..15 caps total drafts
 };

@@ -161,7 +161,12 @@ This preserves the seeded token sequence with temperature, top-k and top-p.
 Neural DSpark drafting remains greedy. When DSpark can draft on one lane, an
 unanchored copy needs a 12-token match to take its place. Four consecutive
 first-draft rejections across these copy attempts suspend unanchored copy for
-eight steps. The confidence cutoff keeps at least the first valid neural draft.
+eight steps. Neural drafting starts with a five-token budget. After each
+verified neural proposal, one quarter of the acceptance estimate comes from
+that proposal's accepted share. The budget drops to three drafts below 30%
+and to two below 15%. It grows as acceptance recovers.
+`VESPERFORGE_DSV41_DSPARK_K=0..5` fixes the budget for comparison. The
+confidence cutoff keeps at least the first valid neural draft.
 Copy can extend the draft past the neural block up to the 16-row single-lane
 verify ceiling (15 drafts) when the entire proposed neural prefix plus the
 preceding history span match at least six consecutive tokens in the history
@@ -334,8 +339,8 @@ and quantization before the transpose. Each packed replacement must preserve the
 values and the stock output probe bit for bit. When a checkpoint includes the
 3-layer DSpark drafter (`mtp.0..2.*`) and the host keeps at least `16 GiB` of
 working-set headroom above trunk plus drafter weights, Vesperforge injects
-trailing `256`-token context KV rings during prefill and decode and drafts up
-to `5` speculative tokens on `W = 1` steps at any context length (default
+trailing `256`-token context KV rings during prefill and decode and adapts the
+neural draft budget up to `5` on `W = 1` steps at any context length (default
 cutoff `0.15` on the cumulative confidence product of the drafts so far)
 after checking the `0 ms` n-gram copy cache (`0 ULP` verification, controlled by
 `VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,

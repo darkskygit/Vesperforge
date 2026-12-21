@@ -292,19 +292,22 @@ bool deepseek_dspark_enabled() {
 }
 
 // Five drafts and the current token fit the prewarmed six-row Trellis kernel.
-// VESPERFORGE_DSV41_DSPARK_K sets the single-stream draft limit from 0 to 5.
-int deepseek_dspark_k() {
-    constexpr int fallback = 5;
+// VESPERFORGE_DSV41_DSPARK_K pins the single-stream draft limit from 0 to 5.
+std::optional<int> deepseek_dspark_fixed_k() {
     const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_K");
     if (!env || !*env) {
-        return fallback;
+        return std::nullopt;
     }
     char* end = nullptr;
     const long val = std::strtol(env, &end, 10);
     if (!end || *end != '\0' || val < 0) {
-        return fallback;
+        return std::nullopt;
     }
     return static_cast<int>(std::min<long>(val, 5));
+}
+
+int deepseek_dspark_k() {
+    return deepseek_dspark_fixed_k().value_or(5);
 }
 
 // Maximum draft tokens per batched W > 1 DSpark step (default 0, bounded to [0, 5]).
@@ -402,6 +405,7 @@ struct Session {
     transaction::Stack<std::optional<bailing::BailingSession>> bailing_savepoints;
     std::optional<flash_mtp::CopyHistory> deepseek_copy;
     dsv41::CopyDraftWindow deepseek_copy_window;
+    dsv41::DsparkDraftBudget deepseek_dspark_budget;
     bool copy_streak_active = false;
     DeepSeekCopyStats deepseek_copy_stats{};
     DeepSeekDsparkStats deepseek_dspark_stats{};
@@ -568,6 +572,7 @@ struct Session {
                 deepseek_copy.reset();
             }
             deepseek_copy_window = {};
+            deepseek_dspark_budget = {};
             copy_streak_active = false;
             deepseek_copy_stats = {};
             deepseek_dspark_stats = {};
@@ -655,6 +660,7 @@ struct Session {
         if (deepseek) {
             transaction::rollback(*deepseek, id);
             deepseek_copy_window = {};
+            deepseek_dspark_budget = {};
             copy_streak_active = false;
             if (deepseek_copy) {
                 deepseek_copy->reset();
@@ -1452,6 +1458,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
         dsv41::profile_decode_readout(session, [&] { mx::eval(scores); });
     }
     state.deepseek_copy_window = {};
+    state.deepseek_dspark_budget = {};
     state.copy_streak_active = false;
     if (state.deepseek_copy && !session.is_multimodal()) {
         state.deepseek_copy->append(ids);
@@ -2731,6 +2738,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         for (size_t i = 0; i < segments.size(); ++i) {
             auto* state = static_cast<Session*>(segments[i].session);
             state->deepseek_copy_window = {};
+            state->deepseek_dspark_budget = {};
             state->copy_streak_active = false;
             if (state->deepseek_copy) {
                 state->deepseek_copy->append({segments[i].tokens, segments[i].rows});
@@ -2985,6 +2993,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     });
     for (const auto& lane : lanes) {
         lane.session->deepseek_copy_window = {};
+        lane.session->deepseek_dspark_budget = {};
         lane.session->copy_streak_active = false;
         if (lane.session->deepseek_copy && !lane.session->deepseek->is_multimodal()) {
             lane.session->deepseek_copy->append({&lane.token, 1});
@@ -8379,7 +8388,8 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         const bool dspark_ready = !sampled && !multimodal && ds.config.has_dspark() &&
                                   vf::deepseek_dspark_enabled() && ds.dspark_warm() && !ds.active_step;
         const int dspark_limit = dspark_ready
-            ? std::min({vf::deepseek_dspark_k(), ds.config.dspark_block_size, single_draft_cap, 5})
+            ? std::min({vf::deepseek_dspark_fixed_k().value_or(state.deepseek_dspark_budget.limit()),
+                        ds.config.dspark_block_size, single_draft_cap})
             : 0;
         std::array<uint32_t, vf::dsv41::MAX_SINGLE_VERIFY_ROWS> u32_tokens{};
         u32_tokens[0] = token;
@@ -8510,6 +8520,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             vf::dsv41::settle_dspark_copy_window(
                 state.deepseek_copy_window, draft_count, dspark_count,
                 result.accepted_drafts, copy_ext_cfg);
+            state.deepseek_dspark_budget.observe(dspark_count, result.accepted_drafts);
             ++state.deepseek_dspark_stats.steps;
             state.deepseek_dspark_stats.draft_tokens += static_cast<uint64_t>(dspark_count);
             state.deepseek_dspark_stats.accepted += static_cast<uint64_t>(std::min(dspark_count, result.accepted_drafts));
@@ -8746,6 +8757,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
             const auto& step = steps[i];
             if (state.deepseek_copy && !state.deepseek->is_multimodal()) state.deepseek_copy->append({inputs[i].data(), step.count});
             state.deepseek_copy_window = {};
+            state.deepseek_dspark_budget = {};
             state.copy_streak_active = !used_dspark[i] && step.drafted > 0 && step.count == step.drafted + 1;
             if (used_dspark[i]) {
                 ++state.deepseek_dspark_stats.steps;
@@ -10181,6 +10193,7 @@ extern "C" int vf_text_session_snapshot_finish(
         if (importer->deepseek) {
             importer->deepseek->finish();
             session.deepseek_copy_window = {};
+            session.deepseek_dspark_budget = {};
             session.copy_streak_active = false;
             if (session.deepseek_copy) {
                 if (tokens && length > 0) {

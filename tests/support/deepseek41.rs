@@ -175,12 +175,21 @@ impl Fixture {
     }
 
     pub fn add_dspark_with_shared_w1_rows(&self, legacy: bool, shared_w1_rows: usize) {
+        self.write_dspark(legacy, shared_w1_rows, None);
+    }
+
+    #[allow(dead_code)]
+    pub fn add_dspark_with_constant_draft(&self, token: u32) {
+        self.write_dspark(false, 64, Some(token as usize));
+    }
+
+    fn write_dspark(&self, legacy: bool, shared_w1_rows: usize, constant_draft: Option<usize>) {
         let cfg_path = self.0.join("config.json");
         let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
         let text = cfg["text_config"].as_object_mut().unwrap();
         text.extend(serde_json::Map::from_iter([
             ("num_nextn_predict_layers".into(), json!(1)),
-            ("dspark_block_size".into(), json!(4)),
+            ("dspark_block_size".into(), json!(if constant_draft.is_some() { 5 } else { 4 })),
             ("dspark_noise_token_id".into(), json!(3)),
             ("dspark_target_layer_ids".into(), json!([2, 3])),
             ("dspark_markov_rank".into(), json!(16)),
@@ -217,10 +226,13 @@ impl Fixture {
             ("markov_head.head.weight", &[256, 16]),
         ] {
             draft.bf16(&format!("{base}.{name}"), shape, |i| {
-                if name.ends_with("norm.weight") {
-                    0x3f80
-                } else {
-                    0x3c00 + (i % 29) as u16
+                match (name, constant_draft) {
+                    ("markov_head.embed.weight", Some(_)) => 0x3f80,
+                    ("markov_head.head.weight", Some(token)) => {
+                        if i / 16 == token { 0x4300 } else { 0 }
+                    }
+                    _ if name.ends_with("norm.weight") => 0x3f80,
+                    _ => 0x3c00 + (i % 29) as u16,
                 }
             });
         }
