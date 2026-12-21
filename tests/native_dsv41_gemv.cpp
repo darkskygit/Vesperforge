@@ -682,14 +682,14 @@ void test_mxfp8_shapes_parity() {
         }
         require_zero_diff(compare_bf16(ref, got_off), "mxfp8_env_off_fallback");
 
-        // Verify non-divisible tail N on both SG=4 (N=519) and SG=8 (N=2049) across single and tiled widths.
-        for (int n_tail : {519, 2049}) {
+        // Verify non-divisible tail N on SG=4 (N=519) and SG=8 (N=2049, 5121) across single and tiled widths.
+        for (int n_tail : {519, 2049, 5121}) {
             auto qt = mx::quantize(make_rand_bf16({n_tail, tail_k}, 7910u + static_cast<uint64_t>(n_tail)),
                                    32, 8, "mxfp8");
             auto wt = mx::contiguous(qt[0]);
             auto sct = mx::contiguous(qt[1]);
             mx::eval(wt, sct);
-            for (int width : {7, 16, 17, 31, 32, 127, 128}) {
+            for (int width : {4, 5, 6, 7, 16, 17, 31, 32, 127, 128}) {
                 auto x_pad_t = make_distinct_lanes_bf16(width, tail_k + 16,
                                                         7920u + static_cast<uint64_t>(n_tail + width));
                 auto xt = mx::slice(x_pad_t, {0, 8}, {width, tail_k + 8});
@@ -1153,7 +1153,7 @@ void run_bench_mxfp8() {
             scs.push_back(std::move(sc));
         }
         const double gb = static_cast<double>(ws[0].nbytes() + scs[0].nbytes()) / 1e9;
-        for (int width : {1, 2, 4}) {
+        for (int width : {1, 2, 4, 5, 6}) {
             auto x = make_distinct_lanes_bf16(width, s.k, 8500u + static_cast<uint64_t>(width));
             mx::eval(x);
             const double us_ex = bench_gpu_us([&](int i) {
@@ -1175,15 +1175,19 @@ void run_bench_mxfp8() {
                 return vf::dsv41::mxfp8_gemv::launch(x, ws[idx], scs[idx], 1, 2);
             }, s.ring, 1, 7);
             const bool gated = vf::dsv41::mxfp8_gemv::shape_qualified(width, s.k, s.n);
-            const double us_sel = gated ? ((width == 4 && s.n >= 5120) ? us_r2 : us_r1) : us_ex;
+            const double us_sel = gated ? bench_gpu_us([&](int i) {
+                const int idx = i % s.ring;
+                return *vf::dsv41::mxfp8_gemv::project(
+                    x, ws[idx], scs[idx], vf::Quant{32, 8}, vf::QuantMode::mxfp8);
+            }, s.ring, 1, 7) : us_ex;
             std::printf("%-12s (%4dx%5d, %4.1fMB) W=%d: ex=%5.1fus(%5.1f) wi=%5.1fus(%5.1f) | "
-                        "r1=%5.1fus(%5.1f, %.2fx) r2=%5.1fus(%5.1f, %.2fx) | active=%s(%.2fx)\n",
+                        "r1=%5.1fus(%5.1f, %.2fx) r2=%5.1fus(%5.1f, %.2fx) | active=%s %5.1fus(%.2fx)\n",
                         s.name, s.k, s.n, gb * 1e3, width,
                         us_ex, gb / (us_ex * 1e-6),
                         us_wi, gb / (us_wi * 1e-6),
                         us_r1, gb / (us_r1 * 1e-6), us_ex / us_r1,
                         us_r2, gb / (us_r2 * 1e-6), us_ex / us_r2,
-                        gated ? "mxfp8" : "stock", us_ex / us_sel);
+                        gated ? "mxfp8" : "stock", us_sel, us_ex / us_sel);
             std::fflush(stdout);
         }
         ws.clear();

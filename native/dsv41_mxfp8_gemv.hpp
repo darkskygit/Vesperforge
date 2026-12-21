@@ -414,8 +414,9 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
     if (lanes > 16) {
         return launch_tiled(x, w, scales, sg);
     }
-    const int rps = (lanes == 4 && n >= 5120) ? 2 : 1;
-    return launch(x, w, scales, lanes > 4 ? sg : 1, rps);
+    const int rps = ((lanes == 4 && n >= 5120) || ((lanes == 5 || lanes == 6) && n >= 512)) ? 2 : 1;
+    const int launch_sg = (lanes >= 5 || (lanes == 4 && n >= 5120)) ? sg : 1;
+    return launch(x, w, scales, launch_sg, rps);
 }
 
 }  // namespace vf::dsv41::mxfp8_gemv

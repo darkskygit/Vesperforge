@@ -189,6 +189,27 @@ void test_matrix_0ulp() {
         }
     }
 
+    // Odd-N tail guards for 4-bit 5-lane stream (FAST=1, N>=2048) and 6-lane tiled-2D (FAST=0, N>=1024).
+    struct OddTailCase {
+        int r;
+        int n;
+        int k;
+    };
+    for (const auto& tc : std::vector<OddTailCase>{{5, 2049, 1024}, {6, 1025, 1280}}) {
+        auto wf = make_values(tc.n, tc.k, mx::bfloat16, tc.n * 3 + tc.k + tc.r);
+        auto q = mx::quantize(wf, 64, 4);
+        mx::eval(q);
+        auto x = make_2b_offset_slice(tc.r, tc.k, tc.n + tc.r * 13);
+        auto got = vf::dsv41::affine_gemv::project(x, q[0], q[1], q[2], Quant{64, 4});
+        CHECK(got.has_value(), "expected hit for odd-tail q4 n=%d k=%d r=%d", tc.n, tc.k, tc.r);
+        if (got) {
+            auto ref = stock_m1_reference(x, q[0], q[1], q[2], 64, 4);
+            CHECK(bitwise_equal_bf16(*got, ref),
+                  "0-ULP mismatch for odd-tail q4 n=%d k=%d r=%d", tc.n, tc.k, tc.r);
+        }
+        ++cases;
+    }
+
     std::printf("test_matrix_0ulp: %d cases checked\n", cases);
 }
 

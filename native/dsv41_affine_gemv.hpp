@@ -510,6 +510,9 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
         }
     }
     if (params.bits == 4 && fast == 1) {
+        if (lanes == 5 && n >= 2048) {
+            return launch_stream(x, w, scales, biases, params.bits, params.group_size, fast, 4, 5);
+        }
         // 4-bit FAST=1 (V4=4) is FP32 ALU-bound at high R: amortize x prescaling
         // across RPS=4 output rows and weight decode across TILE_R=2 input rows.
         const int rps = (n >= 256) ? 4 : 2;
@@ -528,6 +531,10 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
          (params.bits == 8 && fast == 1 && k <= 4096 && (n >= 5120 || n == 128)))) {
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                4, 2, 5);
+    }
+    if (lanes == 6 && params.bits == 4 && fast == 0 && n >= 1024) {
+        return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
+                               2, 2, 3);
     }
     if (lanes == 8 && params.bits == 4 && fast == 0 && n >= 1024 && n <= 8192) {
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
