@@ -26,6 +26,7 @@ struct LoopbackHarness {
     tree_previews: usize,
     last_event_ids: Vec<String>,
     drop_first_sse: bool,
+    quiet_sse: bool,
     blobs: HashMap<String, (Vec<u8>, String)>,
     fail_next_blob_posts: usize,
     empty_hash_next_blob_posts: usize,
@@ -61,6 +62,7 @@ impl LoopbackHarness {
             tree_previews: 0,
             last_event_ids: Vec::new(),
             drop_first_sse,
+            quiet_sse: false,
             blobs: HashMap::new(),
             fail_next_blob_posts: 0,
             empty_hash_next_blob_posts: 0,
@@ -358,6 +360,16 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
                 buf.push_str("0\r\n\r\n");
                 let _ = sock.write_all(buf.as_bytes());
                 let _ = sock.flush();
+                return;
+            }
+            if g.quiet_sse {
+                let tail = if g.sse_connects == 1 { "0\r\n\r\n" } else { "" };
+                if sock.write_all(format!("{head}{tail}").as_bytes()).is_ok() && !tail.is_empty() {
+                    return;
+                }
+                if let Ok(clone) = sock.try_clone() {
+                    g.subscribers.push(clone);
+                }
                 return;
             }
             let mut buf = String::from(head);
@@ -763,6 +775,31 @@ fn sse_reconnects_with_last_event_id_after_eof() {
             .lock()
             .is_ok_and(|g| g.sse_connects >= 2 && g.last_event_ids.iter().any(|id| id == "5"))
     });
+    client.shutdown();
+}
+
+#[test]
+fn sse_reopen_after_an_empty_stream_marks_connected_before_any_frame() {
+    let (base_url, harness) = spawn_loopback_harness(false);
+    harness.lock().unwrap().quiet_sse = true;
+    let (tx, rx) = mpsc::channel();
+    let mut client = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    client.open_branch(&mut app, "sess-1", "main");
+    let mut saw_reconnecting = false;
+    pump_until(&rx, &mut client, &mut app, |a, _| {
+        saw_reconnecting |= matches!(a.state.connection, ConnectionStatus::Reconnecting { .. });
+        saw_reconnecting && matches!(a.state.connection, ConnectionStatus::Connected)
+    });
+    assert_eq!(app.plugin_offline_since_ms, None);
+    assert_eq!(harness.lock().unwrap().sse_connects, 2);
     client.shutdown();
 }
 

@@ -139,6 +139,20 @@ pub(crate) fn turn_nodes(state: &ClientState, turn: i64) -> Vec<&Node> {
         .collect()
 }
 
+/// The prompt a turn detail shows: team mail opens with its sender label instead of the
+/// `Message #N from name (uid):` envelope or the `[System: ...]` wrapper.
+pub(crate) fn display_prompt<'a>(
+    prompt: &'a str,
+    first: Option<&Node>,
+    labels: Option<&BTreeMap<String, String>>,
+) -> std::borrow::Cow<'a, str> {
+    match first.and_then(|node| super::stream::team_message_meta(node, labels)) {
+        Some(msg) if msg.body.is_empty() => format!("From {}", msg.from_label).into(),
+        Some(msg) => format!("From {}\n{}", msg.from_label, msg.body).into(),
+        None => prompt.into(),
+    }
+}
+
 pub(crate) fn preview(state: &ClientState, nodes: &[&Node], live: bool) -> Option<TurnDetailView> {
     let prompt = *nodes.first()?;
     let tip = nodes.last()?.id;
@@ -353,5 +367,33 @@ impl VfWebApp {
         } else {
             ui.failed = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_detail_prompt_names_the_team_sender_without_envelope_or_system_wrapper() {
+        let uid = "01a295c1-c674-7237-9882-eb119f0825de";
+        let labels = BTreeMap::from([(uid.to_owned(), "Lead".to_owned())]);
+        let node = |kind: &str, body: &str, meta: serde_json::Value| -> Node {
+            serde_json::from_value(serde_json::json!({
+                "id": 7, "session_uid": "s-worker", "kind": kind, "body": body, "meta": meta, "created_ms": 1,
+            })).unwrap()
+        };
+        let mail = format!("Message #2 from lead ({uid}):\nRead README.md.\nThen reply.");
+        for (node, labels, want) in [
+            (node("inject", &mail, serde_json::json!({"message": 2, "from": uid})), Some(&labels),
+                "From Lead\nRead README.md.\nThen reply.".to_owned()),
+            (node("inject", "[System: member worker ended run (failed: HTTP 503)]",
+                serde_json::json!({"message": 5, "from": "system"})), None,
+                "From System\nmember worker ended run (failed: HTTP 503)".to_owned()),
+            (node("user", &mail, serde_json::Value::Null), Some(&labels), mail.clone()),
+        ] {
+            assert_eq!(display_prompt(&node.body, Some(&node), labels), want);
+        }
+        assert_eq!(display_prompt("Typed prompt", None, Some(&labels)), "Typed prompt");
     }
 }

@@ -619,7 +619,7 @@ fn posts(
                         SELECT 1 FROM delivery d WHERE d.message_id = a.id AND d.recipient = n.session_id
                         AND d.status <> 'refused'
                     ) OR (m.source_node IS NULL AND a.target = 'user'))
-                )) AS answered
+                )) AS answered, m.sender_scope = 'system' AS system
             FROM message m LEFT JOIN node n ON n.id = m.source_node
             LEFT JOIN session s ON s.id = n.session_id
             WHERE (origin = ?1 OR EXISTS (SELECT 1 FROM delivery d JOIN member x
@@ -648,7 +648,7 @@ fn posts(
                 answered: row.get(8)?,
                 selected_ids: Vec::new(),
                 deliveries: Vec::new(),
-                kind: None,
+                kind: row.get::<_, bool>(9)?.then(|| "system".to_owned()),
                 blobs: Vec::new(),
             })
         })?

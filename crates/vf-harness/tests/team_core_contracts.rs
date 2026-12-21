@@ -166,6 +166,7 @@ async fn failed_worker_run_persists_sanitized_error_to_lead_and_main_feed() {
                 && let Some(body) = j.subject["post"]["body"].as_str()
                 && body.starts_with("[System: member worker ended run (failed:")
             {
+                assert_eq!(j.subject["post"]["kind"].as_str(), Some("system"), "{body}");
                 saw_system_notice = Some(body.to_owned());
             }
             if saw_run_closed_error.is_some() && saw_system_notice.is_some() {

@@ -151,7 +151,8 @@ pub struct TeamPostView {
     pub created_ms: i64,
     #[serde(default)]
     pub deliveries: Vec<TeamDeliveryView>,
-    /// Optional entry kind (e.g. `"handoff"`), kept out of the main feed and shown in sidebar Activity.
+    /// Optional entry kind: `"handoff"` stays out of the main feed and shows in sidebar Activity,
+    /// and `"system"` marks a notice the harness posts about a member, never the member's own words.
     #[serde(default)]
     pub kind: Option<String>,
     /// Blobs a person attached to the post, in slot order.

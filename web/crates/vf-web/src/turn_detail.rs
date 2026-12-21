@@ -488,9 +488,11 @@ pub(crate) fn render(
     let back_tip = if member_session.is_some() { "Back" } else { "Session details" };
     d.button(Rect::new(head.x, head.y, head_h, head.h), IconId::ChevLeft, "detail:back", "", back_tip, true);
     let right = if compact { head_h } else { head_h * actions.len() as f32 };
-    let title = view.prompt.lines().next().unwrap_or("");
+    let labels = app.team_member_labels();
+    let prompt = turn_detail::display_prompt(&view.prompt, nodes.first().copied(), labels.as_ref());
+    let title = prompt.lines().next().unwrap_or("");
     let title_w = head.w - head_h - right - 8.0;
-    let fits_title = title == view.prompt
+    let fits_title = title == prompt
         && nodes.first().is_none_or(|n| n.blobs.is_empty())
         && measure.measure_width(title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) <= title_w;
     d.scene.begin_selectable_text();
@@ -528,7 +530,7 @@ pub(crate) fn render(
     let w = (bounds.w - 34.0).max(0.0);
     let top = bounds.y + 12.0 - ui.scroll;
     let (mut y, hidden) =
-        if fits_title { (top, 0) } else { d.wrapped(top, &view.prompt, x, w, if ui.prompt_open { usize::MAX } else { 3 }, pal.fg1) };
+        if fits_title { (top, 0) } else { d.wrapped(top, &prompt, x, w, if ui.prompt_open { usize::MAX } else { 3 }, pal.fg1) };
     if hidden > 0 {
         d.action(Rect::new(x, y, w, row_h), &format!("+{}", crate::tokens::counted(hidden, "line")), "detail:prompt", "");
         y += row_h;

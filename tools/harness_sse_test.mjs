@@ -379,6 +379,25 @@ test("a frame or heartbeat earns one quiet retry, while empty streams back off",
   }
 });
 
+test("a reopened stream is live before its first frame, while HTTP errors never are", async () => {
+  for (const [reply, state] of [["open", "connected"], [401, "auth"], [503, "Server unavailable"]]) {
+    let count = 0;
+    const { context, calls, events, advance } = browser(() => count++ !== 1 ? stream([])
+      : reply === "open" ? stream([], true) : Response.json({ message: "Server unavailable" }, { status: reply }));
+    context.connectStream({ session: "example" }, "/events", 0, () => {});
+    await turn();
+    assert.deepEqual([context.client.connection, context.reconnecting, events], ["reconnecting", true, [1]]);
+    await advance(1_000);
+    assert.deepEqual([calls.length, context.client.connection, context.reconnecting], [2, state, false]);
+    if (reply !== "open") continue;
+    await advance(45_000);
+    assert.deepEqual([calls.length, events], [2, [1, 2]]);
+    await advance(2_000);
+    assert.deepEqual([calls.length, events], [3, [1, 2, 4]]);
+    context.closeEventStream();
+  }
+});
+
 test("a stalled stream aborts and Reconnect and online take over a pending 16 second backoff", async () => {
   for (const trigger of ["button", "online"]) {
     const { context, calls, events, listeners, advance } = browser((url) => {

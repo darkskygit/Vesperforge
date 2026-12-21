@@ -106,6 +106,7 @@ pub(crate) fn build_agent(
                         let active_fail = status == "failed"
                             && !team.snapshot.activity.iter().any(|post| {
                                 post.from.as_deref() == Some(uid)
+                                    && post.kind.as_deref() != Some("system")
                                     && match (post.seq, seq) {
                                         (Some(post), Some(run)) => post > *run,
                                         _ => post.created_ms > *at_ms,
@@ -122,7 +123,11 @@ pub(crate) fn build_agent(
                                 .to_owned()
                         }))
                     }
-                    TeamFeedEntry::Post(post) if post.from.as_deref() == Some(uid) => Some(None),
+                    TeamFeedEntry::Post(post)
+                        if post.from.as_deref() == Some(uid) && post.kind.as_deref() != Some("system") =>
+                    {
+                        Some(None)
+                    }
                     _ => None,
                 })
                 .flatten()
@@ -202,7 +207,8 @@ fn last_post<'a>(team: &'a TeamState, uid: &str) -> Option<&'a str> {
         TeamFeedEntry::Run { .. } => None,
     });
     main.chain(&team.snapshot.activity)
-        .filter(|post| post.from.as_deref() == Some(uid) && !post.body.trim().is_empty())
+        .filter(|post| post.from.as_deref() == Some(uid) && post.kind.as_deref() != Some("system"))
+        .filter(|post| !post.body.trim().is_empty())
         .max_by_key(|post| (post.seq, post.created_ms, post.message))
         .map(|post| post.body.as_str())
 }
@@ -329,6 +335,22 @@ mod tests {
             assert_eq!(last_post(&team, "worker"), Some(kind));
             team.snapshot.activity.retain(|post| post.seq != Some(11));
         }
+    }
+
+    #[test]
+    fn a_system_notice_about_a_failed_member_keeps_its_error_line() {
+        let snapshot: TeamSnapshot = serde_json::from_value(serde_json::json!({
+            "team":1, "lead":"lead", "last_seq":1,
+            "members":[{"session":"worker","name":"Worker","status":"active"}],
+            "main":[{"type":"run","member":"worker","run":2,"status":"failed","at_ms":5000,"seq":10,
+                "error":"model: HTTP 503: l3_exhausted\nretry later"}],
+            "activity":[{"message":4,"from":"worker","to":"lead","created_ms":6000,"seq":11,"kind":"system",
+                "body":"[System: member worker ended run (failed: model: HTTP 503) without replying to message #3]"}]
+        })).unwrap();
+        let team = TeamState::new(snapshot);
+        let card = build_agent(&team, "worker", None).unwrap();
+        assert_eq!((card.shape, card.action_text.as_str()), (MemberShape::Failed, "model: HTTP 503: l3_exhausted"));
+        assert_eq!(last_post(&team, "worker"), None);
     }
 }
 

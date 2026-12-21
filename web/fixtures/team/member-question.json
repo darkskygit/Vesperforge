@@ -77,7 +77,7 @@
       ],
       "from": "s-tester",
       "from_team": null,
-      "kind": null,
+      "kind": "system",
       "message": 5,
       "multiple": false,
       "needs_reply": false,

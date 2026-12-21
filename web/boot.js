@@ -2885,18 +2885,15 @@ function connectStream(target, url, after, onEvent, onOpen, lifetime) {
     const current = () => client && generation === addressGeneration &&
       (lifetime ? !lifetime.signal.aborted : eventStream === controller);
     let received = false;
+    // An accepted stream is live at once. The backoff resets only after data, so a server that
+    // accepts and closes keeps backing off.
+    const live = () => { reconnecting = false; if (client.set_connection_connected()) scheduleRender(); };
     try {
       const result = await openSseStream(url, { controller, cursor,
-        onOpen() {
-          if (current() && !lifetime && !reconnecting && client.set_connection_connected()) scheduleRender();
-          if (current()) onOpen?.();
-        },
+        onOpen() { if (current() && !lifetime) live(); if (current()) onOpen?.(); },
         onActivity() {
           retrySeconds = 1;
-          if (!current() || lifetime) return;
-          reconnecting = false;
-          reconnectSeconds = 1;
-          if (client.set_connection_connected()) scheduleRender();
+          if (current() && !lifetime) { reconnectSeconds = 1; live(); }
         },
         onEvent(data) {
           if (!current()) return;
