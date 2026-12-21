@@ -383,7 +383,7 @@ pub(crate) fn build_member_context_popover(
     let window = member.context_window.filter(|&w| w > 0);
     let used = member.context_used;
     let fraction = window.map_or(0.0, |w| (used.unwrap_or(0) as f32 / w as f32).clamp(0.0, 1.0));
-    let running = crate::bridge::team::member_has_open_run(team, member);
+    let running = crate::bridge::team::member_has_live_run(member);
     let preset = member.context_ratio.unwrap_or(60);
     let pending = member.context_pending_ratio.filter(|_| running);
     let handoff_fraction = member
@@ -432,6 +432,8 @@ pub(crate) fn build_member_context_popover(
         member_name: Some(team.member_name(session_uid).to_owned()),
         member_is_lead: member.lead || member.session == team.snapshot.lead,
         member_session: Some(session_uid.to_owned()),
+        member_model: member.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned),
+        model_menu_open: app.team_model_menu_open && app.team_context_member.as_deref() == Some(session_uid),
         read_only,
         prefer_below: true,
     })

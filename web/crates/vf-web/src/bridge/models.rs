@@ -338,6 +338,33 @@ pub fn build_model_menu(state: &ClientState, draft_has_image: bool) -> ModelMenu
     }
 }
 
+/// Builds the model menu for a team member: catalog rows with residency and wired memory, no efforts or unload slots.
+pub fn build_team_model_menu(state: &ClientState, current: &str) -> ModelMenu {
+    if state.models.is_empty() {
+        let rows = if current.is_empty() {
+            Vec::new()
+        } else {
+            vec![ModelMenuRow {
+                id: current.to_owned(), checked: true, residency: None, reads_images: false, value: None, slot: None,
+            }]
+        };
+        return ModelMenu { rows, efforts: Vec::new(), wired: wired_usage(state) };
+    }
+    let mut menu = build_model_menu(state, false);
+    menu.efforts.clear();
+    for row in &mut menu.rows {
+        row.checked = row.id == current;
+        row.reads_images = false;
+        row.slot = None;
+    }
+    if !current.is_empty() && !menu.rows.iter().any(|r| r.id == current) {
+        menu.rows.push(ModelMenuRow {
+            id: current.to_owned(), checked: true, residency: None, reads_images: false, value: None, slot: None,
+        });
+    }
+    menu
+}
+
 /// Builds Launchpad model residency items strictly from `ClientState`.
 pub fn build_launchpad_models(state: &ClientState) -> Vec<LaunchpadModelItem> {
     let selected_id = state

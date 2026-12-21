@@ -1445,6 +1445,7 @@ pub fn render_workbench_frame(
                 app.mention_menu_scroll, max_scroll, true);
         }
     }
+    app.reconcile_team_context_popover();
     if let Some(uid) = app.team_context_member.clone()
         && matches!(app.right_stage, RightStageMode::Team)
         && !security_dialog_open
@@ -1457,7 +1458,33 @@ pub fn render_workbench_frame(
         {
             app.team_context_anchor = Some(anchor);
             let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-            crate::deck_popovers::render_context_popover(&mut scene, &pal, &measure, anchor, &pop, &mut plates);
+            let model_anchor =
+                crate::deck_popovers::render_context_popover(&mut scene, &pal, &measure, anchor, &pop, &mut plates);
+            if app.team_model_menu_open
+                && let Some(model_anchor) = model_anchor
+            {
+                let current = pop.member_model.as_deref().unwrap_or("");
+                let menu = crate::bridge::build_team_model_menu(&app.state, current);
+                let (menu_rect, max_scroll) = crate::deck_popovers::render_team_model_menu(
+                    &mut scene,
+                    &pal,
+                    &measure,
+                    model_anchor,
+                    &menu,
+                    &uid,
+                    app.team_model_menu_scroll,
+                    coarse,
+                    &mut plates,
+                );
+                app.register_scroll(
+                    "team_model_menu",
+                    menu_rect,
+                    ScrollAxes::Vertical,
+                    app.team_model_menu_scroll,
+                    max_scroll,
+                    true,
+                );
+            }
         }
     }
     scene.set_layer(layer_before_popover);

@@ -181,8 +181,7 @@ impl VfWebApp {
             };
             self.save_plugin_scroll();
             self.plugin_views.parents.clear();
-            self.team_context_member = None;
-            self.team_context_anchor = None;
+            self.close_team_context_popover();
             if matches!(next, crate::inspector::RightStageMode::Team)
                 && let Some(team) = &self.team
                 && self.team_selected_member.is_none()
@@ -208,8 +207,7 @@ impl VfWebApp {
             }) else {
                 return true;
             };
-            self.team_context_member = None;
-            self.team_context_anchor = None;
+            self.close_team_context_popover();
             if team_id > 0 {
                 self.closed_team_panels.remove(&team_id);
             }
@@ -232,17 +230,45 @@ impl VfWebApp {
         }
         if action == "team:context" {
             if self.team_context_member.as_deref() == Some(payload) {
-                self.team_context_member = None;
-                self.team_context_anchor = None;
+                self.close_team_context_popover();
             } else if self.team.as_ref().is_some_and(|team| {
                 team.snapshot.members.iter().any(|m| m.session == payload)
             }) {
+                self.close_team_context_popover();
                 self.team_context_member = Some(payload.to_owned());
-                self.team_context_anchor = None;
             }
             return true;
         }
-        if action == "team:context_popover" {
+        if action == "team:context_popover" || action == "team:model_menu_bg" {
+            return true;
+        }
+        if action == "team:model_menu" {
+            let can_pick = self.team_context_member.as_deref() == Some(payload)
+                && self.can_pick_team_member_model(payload);
+            self.team_model_menu_open = can_pick && !self.team_model_menu_open;
+            self.team_model_menu_scroll = 0.0;
+            if self.team_model_menu_open {
+                intents.push(ClientIntent::RefreshModels);
+            }
+            return true;
+        }
+        if action == "team:select_model" {
+            self.team_model_menu_open = false;
+            self.team_model_menu_scroll = 0.0;
+            if let Some((uid, model)) = payload.split_once(':')
+                && !model.is_empty()
+                && self.can_pick_team_member_model(uid)
+            {
+                let op_id = self.state.next_op_id();
+                intents.push(ClientIntent::SelectModel {
+                    session_uid: uid.to_owned(),
+                    branch_id: "main".to_owned(),
+                    expected_head: None,
+                    model: model.to_owned(),
+                    effort: None,
+                    op_id,
+                });
+            }
             return true;
         }
         if action == "team:set_handoff" {
@@ -257,7 +283,7 @@ impl VfWebApp {
                         .iter()
                         .find(|m| m.session == uid && m.status != "exited")
                 {
-                    let running = crate::bridge::team::member_has_open_run(team, member);
+                    let running = crate::bridge::team::member_has_live_run(member);
                     if let Some(member_mut) = team
                         .snapshot
                         .members
@@ -294,13 +320,12 @@ impl VfWebApp {
                         && team.snapshot.members.iter().any(|m| {
                             m.session == payload
                                 && m.status != "exited"
-                                && !crate::bridge::team::member_has_open_run(team, m)
+                                && !crate::bridge::team::member_has_live_run(m)
                         })
                 });
                 if can_compact {
                     let op_id = self.state.next_op_id();
-                    self.team_context_member = None;
-                    self.team_context_anchor = None;
+                    self.close_team_context_popover();
                     intents.push(ClientIntent::Compact {
                         session_uid: payload.to_owned(),
                         branch_id: "main".to_owned(),

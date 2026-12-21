@@ -8162,6 +8162,16 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
         SurfaceId::MentionMenu => app.mention_open = true,
         SurfaceId::SlashMenu => app.composer.slash_menu_open = true,
         SurfaceId::ModelMenu => app.composer.model_menu_open = true,
+        SurfaceId::TeamModelMenu => {
+            app.state.connection = crate::state::ConnectionStatus::Connected;
+            app.team = Some(team::TeamState::new(serde_json::from_value(json!({
+                "team": 1, "lead": "s-lead",
+                "members": [{"session": "s-lead", "name": "Lead", "lead": true, "status": "active", "model": "qwen3.8-27b"}]
+            })).unwrap()));
+            app.right_stage = crate::inspector::RightStageMode::Team;
+            app.team_context_member = Some("s-lead".to_owned());
+            app.team_model_menu_open = true;
+        }
         SurfaceId::TeamContextPopover => app.team_context_member = Some("s-lead".to_owned()),
         SurfaceId::UsagePopover => app.composer.usage_popover_open = true,
         SurfaceId::HostMenu => app.host_menu_open = true,
@@ -11891,7 +11901,7 @@ fn team_preview_header_shows_stop_button_for_running_member() {
 }
 
 #[test]
-fn team_waiting_lead_disables_handoff_now_and_writes_pending_ratio() {
+fn team_parked_lead_disables_handoff_now_and_writes_pending_ratio() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
     app.state.connection = crate::state::ConnectionStatus::Connected;
@@ -11913,12 +11923,12 @@ fn team_waiting_lead_disables_handoff_now_and_writes_pending_ratio() {
     })).unwrap());
 
     let vm = crate::deck_vm::build_member_context_popover(&app, "s-lead").unwrap();
-    assert!(vm.running, "waiting Lead must be treated as open run");
-    assert!(!vm.hand_off, "waiting Lead must disable Hand off now");
+    assert!(vm.running, "parked Lead must be treated as a live run");
+    assert!(!vm.hand_off, "parked Lead must disable Hand off now");
 
     let mut intents = Vec::new();
     app.handle_hit_action("team:handoff_now", "s-lead", &mut intents);
-    assert!(intents.is_empty(), "waiting Lead must block Compact");
+    assert!(intents.is_empty(), "parked Lead must block Compact");
 
     app.handle_hit_action("team:set_handoff", "s-lead:80", &mut intents);
     assert!(intents.iter().any(|i| matches!(
@@ -11929,6 +11939,115 @@ fn team_waiting_lead_disables_handoff_now_and_writes_pending_ratio() {
     let lead = &app.team.as_ref().unwrap().snapshot.members[0];
     assert_eq!(lead.context_pending_ratio, Some(80));
     assert_eq!(lead.context_ratio, Some(60));
+}
+
+#[test]
+fn team_context_popover_model_switch_and_relaxed_handoff_rules() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = crate::state::ConnectionStatus::Connected;
+    app.state.models = vec![
+        crate::state::PathModelOption { id: "qwen3.8-27b".into(), efforts: vec![vf_harness_proto::models::Effort::High], status: Default::default() },
+        crate::state::PathModelOption { id: "qwen4-35b-a3b".into(), efforts: Vec::new(), status: Default::default() },
+    ];
+    app.load_team_snapshot(serde_json::from_value(json!({
+        "team": 14, "lead": "s-lead",
+        "members": [
+            {"session": "s-lead", "name": "Lead", "lead": true, "status": "active", "model": "qwen4-35b-a3b",
+             "run": {"id": 7, "epoch": 1, "status": "running"},
+             "context_used": 162000, "context_effective": 157286, "context_window": 262144, "context_ratio": 60},
+            {"session": "s-scout", "name": "scout", "status": "active", "model": "qwen3.8-27b",
+             "context_used": 108000, "context_effective": 78643, "context_window": 131072, "context_ratio": 60},
+            {"session": "s-old", "name": "retired", "status": "exited", "model": "qwen3.8-27b",
+             "context_used": 40000, "context_effective": 60000, "context_window": 100000, "context_ratio": 60}
+        ],
+        "wait_for": [{"member": "s-scout", "kind": "inbox", "target": "s-lead"}],
+        "main": [{"type": "post", "message": 1, "to": "lead", "body": "Coordinate", "created_ms": 100}]
+    })).unwrap());
+    app.right_stage = crate::inspector::RightStageMode::Team;
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("team:context", "s-scout", &mut intents);
+    let scout_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(scout_frame.scene.hit_regions.iter().any(|h| h.action == "team:model_menu" && h.payload == "s-scout"));
+    assert!(scout_frame.scene.hit_regions.iter().any(|h| h.action == "team:handoff_now" && h.payload == "s-scout"));
+
+    intents.clear();
+    app.handle_hit_action("team:model_menu", "s-scout", &mut intents);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::RefreshModels)));
+    let menu_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(menu_frame.scene.hit_regions.iter().any(|h| h.action == "team:select_model" && h.payload == "s-scout:qwen4-35b-a3b"));
+    assert!(menu_frame.scene.hit_regions.iter().all(|h| h.action != "composer:select_effort"));
+
+    // Empty catalog must not leak the solo session's model selection into a team member menu.
+    let mut empty_catalog_state = crate::state::ClientState::default();
+    empty_catalog_state.model_selection = Some(crate::state::PathModelSelection {
+        model: "solo-only-model".into(),
+        effort: Default::default(),
+    });
+    let empty_menu = crate::bridge::build_team_model_menu(&empty_catalog_state, "qwen3.8-27b");
+    assert_eq!(empty_menu.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["qwen3.8-27b"]);
+    assert!(crate::bridge::build_team_model_menu(&empty_catalog_state, "").rows.is_empty());
+
+    intents.clear();
+    app.handle_hit_action("team:select_model", "s-scout:qwen4-35b-a3b", &mut intents);
+    assert!(!app.team_model_menu_open && app.team_context_member.as_deref() == Some("s-scout"));
+    assert!(intents.iter().any(|i| matches!(
+        i, ClientIntent::SelectModel { session_uid, branch_id, expected_head: None, model, effort: None, .. }
+        if session_uid == "s-scout" && branch_id == "main" && model == "qwen4-35b-a3b"
+    )));
+
+    // Re-open the menu, then transition the member to running: menu auto-clears and one Escape closes the popover.
+    app.handle_hit_action("team:model_menu", "s-scout", &mut intents);
+    assert!(app.team_model_menu_open);
+    let mut running_snap = app.team.as_ref().unwrap().snapshot.clone();
+    running_snap.last_seq += 1;
+    running_snap.members.iter_mut().find(|m| m.session == "s-scout").unwrap().run =
+        Some(vf_harness_proto::team::TeamMemberRun { id: 9, epoch: 1, status: "running".into() });
+    app.load_team_snapshot(running_snap);
+    assert!(!app.team_model_menu_open && app.team_context_member.as_deref() == Some("s-scout"));
+    let _ = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
+    });
+    assert!(app.team_context_member.is_none());
+    app.team.as_mut().unwrap().snapshot.members.iter_mut().find(|m| m.session == "s-scout").unwrap().run = None;
+
+    let refresh = app.team.as_mut().unwrap().apply_event(serde_json::from_value(json!({
+        "seq": 3, "kind": "member_model", "subject": {"member": "s-scout", "model": "qwen4-35b-a3b"}
+    })).unwrap());
+    assert!(refresh);
+    let scout = app.team.as_ref().unwrap().snapshot.members.iter().find(|m| m.session == "s-scout").unwrap();
+    assert_eq!((scout.model.as_deref(), scout.context_window), (Some("qwen4-35b-a3b"), Some(131072)));
+
+    app.handle_hit_action("team:context", "s-lead", &mut intents);
+    let lead_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(lead_frame.scene.hit_regions.iter().all(|h| h.action != "team:model_menu" && h.action != "team:handoff_now"));
+    assert!(lead_frame.scene.hit_regions.iter().any(|h| h.id == "team:model_busy"));
+    intents.clear();
+    app.handle_hit_action("team:select_model", "s-lead:qwen3.8-27b", &mut intents);
+    assert!(intents.is_empty());
+
+    let (pal, measure) = (crate::tokens::Palette2026::light(), vf_gpui::text::CachedTextMeasurer::new());
+    let mut plates = crate::ui::surface::Plates::default();
+    let mut no_win_vm = crate::deck_vm::build_member_context_popover(&app, "s-scout").unwrap();
+    no_win_vm.window = None;
+    let mut no_win_scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+    let no_win_anchor = crate::deck_popovers::render_context_popover(
+        &mut no_win_scene, &pal, &measure, Rect::new(1360.0, 120.0, 44.0, 28.0), &no_win_vm, &mut plates,
+    );
+    let no_win_frame = no_win_scene.finish();
+    assert!(no_win_anchor.is_some());
+    assert!(no_win_frame.hit_regions.iter().any(|h| h.action == "team:model_menu" && h.payload == "s-scout"));
+
+    for (uid, archive) in [("s-old", false), ("s-scout", true)] {
+        app.team.as_mut().unwrap().snapshot.archived = archive;
+        let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+        let vm = crate::deck_vm::build_member_context_popover(&app, uid).unwrap();
+        crate::deck_popovers::render_context_popover(&mut scene, &pal, &measure, Rect::new(1360.0, 120.0, 44.0, 28.0), &vm, &mut plates);
+        let frame = scene.finish();
+        assert!(frame.hit_regions.iter().all(|h| !matches!(h.action.as_str(), "team:model_menu" | "team:set_handoff" | "team:handoff_now")));
+        assert!(frame.overlay.iter().all(|cmd| !matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Model")));
+    }
 }
 
 #[cfg(feature = "visual-fixture")]

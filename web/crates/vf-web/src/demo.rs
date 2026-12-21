@@ -1201,7 +1201,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations", "step-live-work-and-tools",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "stream-tool-image",
     "stream-tool-image-folded", "stream-tool-image-viewer", "team",
-    "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict", "team-drafting", "team-eight",
+    "team-activity", "team-archive-confirm", "team-archived", "team-changes", "team-conflict",
+    "team-context-lead-running", "team-context-model", "team-context-model-menu", "team-drafting", "team-eight",
     "team-five", "team-launchpad", "team-launchpad-full", "team-launchpad-no-model",
     "team-launchpad-permissions",
     "team-member-pending", "team-member-retired", "team-multiple", "team-permissions",
@@ -2591,6 +2592,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         "team" | "team-question" | "team-retired" | "team-archived" | "at-team-members" | "team-reply" | "team-drafting" | "team-recipients" | "team-permissions"
         | "team-member-pending" | "team-member-retired" | "team-retire-confirm" | "team-archive-confirm"
         | "team-five" | "team-eight" | "team-twelve" | "team-sticky" | "team-multiple" | "team-conflict"
+        | "team-context-lead-running" | "team-context-model" | "team-context-model-menu"
         | "team-activity" | "team-changes" | "team-recipients-delivery" | "team-run-outcomes"
         | "drawer-narrow-team" | "drawer-narrow-peek" | "peek-running" => {
             let raw = match name {
@@ -2605,10 +2607,49 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 "team-archived" => include_str!("../../../fixtures/team/archived.json"),
                 _ => include_str!("../../../fixtures/team/running-pulse.json"),
             };
-            let snapshot: crate::app::team::TeamSnapshot =
+            let mut snapshot: crate::app::team::TeamSnapshot =
                 serde_json::from_str(raw).expect("kernel team fixture");
+            let mut catalog = None;
+            if matches!(name, "team-context-model" | "team-context-model-menu" | "team-context-lead-running") {
+                catalog = Some(demo_catalog(false));
+                for m in &mut snapshot.members {
+                    if m.session == "s-writer" {
+                        m.model = Some("Qwen3.8-27B".to_owned());
+                        m.context_used = Some(108_000);
+                        m.context_window = Some(131_072);
+                        m.context_effective = Some(78_643);
+                        m.context_ratio = Some(60);
+                        m.cache_read_tokens = Some(64_000);
+                        m.prompt_tokens = Some(108_000);
+                    } else if m.session == "s-lead" {
+                        m.model = Some("Qwen4-35B-A3B".to_owned());
+                        m.context_used = Some(162_000);
+                        m.context_window = Some(262_144);
+                        m.context_effective = Some(157_286);
+                        m.context_ratio = Some(60);
+                        m.cache_read_tokens = Some(98_000);
+                        m.prompt_tokens = Some(162_000);
+                        if name == "team-context-lead-running" {
+                            m.run = Some(vf_harness_proto::team::TeamMemberRun {
+                                id: 102,
+                                epoch: 1,
+                                status: "running".to_owned(),
+                            });
+                            m.activity = Some(vf_harness_proto::team::TeamMemberActivity {
+                                kind: vf_harness_proto::team::TeamActivityKind::Writing,
+                                summary: "Reviewing release notes".to_owned(),
+                                started_ms: 1_781_532_006_000,
+                            });
+                        }
+                    }
+                }
+                if name == "team-context-lead-running" {
+                    snapshot.wait_for.retain(|w| w.member != "s-lead");
+                }
+            }
             let right_stage = match name {
-                "team-retired" | "team-activity" | "drawer-narrow-team" => RightStageMode::Team,
+                "team-retired" | "team-activity" | "drawer-narrow-team"
+                | "team-context-model" | "team-context-model-menu" | "team-context-lead-running" => RightStageMode::Team,
                 "team-changes" => RightStageMode::Changes,
                 "drawer-narrow-peek" | "peek-running" | "team-member-pending" | "team-member-retired" | "team-conflict" => snapshot.members.iter().find(|m| {
                     match name {
@@ -2629,6 +2670,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 state_name: name.to_owned(),
                 team_snapshot: Some(snapshot),
                 right_stage,
+                catalog,
                 ..Default::default()
             }
         },

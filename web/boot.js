@@ -1918,7 +1918,7 @@ const runPluginTool = {
 };
 
 const branchCommand = {
-  scope: (i) => (i.kind === "set_context_config" || i.kind === "compact") && client?.active_team_id() != null ? "team" : "branch",
+  scope: (i) => ["select_model", "set_context_config", "compact"].includes(i.kind) && client?.active_team_id() != null ? "team" : "branch",
   method: "POST", url: () => "/v1/commands", body: (i) => i.command,
   current: (_, scope) => scope === "team" || client.active_team_id() == null,
   settleOnUnauthorized: true,

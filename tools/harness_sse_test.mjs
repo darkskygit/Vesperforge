@@ -451,10 +451,9 @@ test("HTTP intent fences reject stale requests and replies at each address scope
     [{ kind: "revoke_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
     [{ kind: "restore_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
     [{ kind: "apply_worktree", ...session }, ["generation", "session", "loading"], "apply"],
-    [{ kind: "select_model", ...branch, command: { type: "select_model" } }, ["generation", "session", "branch", "team", "loading"], "command"],
-    ...["set_context_config", "compact"].map((kind) =>
+    ...["select_model", "set_context_config", "compact"].map((kind) =>
       [{ kind, ...branch, command: { type: kind } }, ["generation", "session", "branch", "team", "loading"], "command"]),
-    ...["set_context_config", "compact"].map((kind) =>
+    ...["select_model", "set_context_config", "compact"].map((kind) =>
       [{ kind, ...member, branch_id: "main", command: { type: kind } }, ["generation", "session", "team", "loading"], "team_snapshot"]),
     [{ kind: "load_member_patch", ...member }, ["generation", "session", "team", "loading"], "patch"],
     [{ kind: "load_member_peek", session_uid: "member" }, ["generation", "session", "team", "peek", "loading"], "peek"],
@@ -467,7 +466,7 @@ test("HTTP intent fences reject stale requests and replies at each address scope
     for (const address of ["current", "generation", "session", "branch", "team", "peek", "loading"]) {
       for (const phase of ["before request", "awaiting response body"]) {
         if (intent.kind === "load_member_peek" && address === "team" && phase === "before request") continue;
-        if (settled === "command" && (intent.kind === "set_context_config" || intent.kind === "compact") &&
+        if (settled === "command" && ["select_model", "set_context_config", "compact"].includes(intent.kind) &&
           address === "team" && phase === "before request") continue;
         body = Promise.withResolvers();
         reading = Promise.withResolvers();
@@ -733,19 +732,23 @@ test("the member preview deduplicates in-flight loads and retries failures on se
   }
 });
 
-test("rejected team worker context commands reload team snapshot to roll back optimistic presets", async () => {
-  for (const kind of ["set_context_config", "compact"]) {
+test("rejected team worker context and model commands post /v1/commands and reload team snapshot", async () => {
+  for (const kind of ["set_context_config", "compact", "select_model"]) {
     for (const payload of [
       { status: "rejected", reason: "member_busy" },
       { code: "invalid_state", message: "member busy" },
     ]) {
+      const requests = [];
       const reloads = [];
       const leadResponses = [];
-      const { context } = browser(() => ({
-        ok: false,
-        status: 409,
-        async text() { return JSON.stringify(payload); },
-      }));
+      const { context } = browser((url, init) => {
+        requests.push({ url: String(url), method: init?.method || "GET" });
+        return {
+          ok: false,
+          status: 409,
+          async text() { return JSON.stringify(payload); },
+        };
+      });
       context.addressGeneration = 0;
       context.addressLoad = null;
       Object.assign(context.client, {
@@ -759,6 +762,7 @@ test("rejected team worker context commands reload team snapshot to roll back op
         { kind, session_uid: "worker-uid", branch_id: "main", team_id: 7, command: { type: kind } },
         0,
       );
+      assert.deepEqual(requests, [{ url: "/v1/commands", method: "POST" }], `${kind} must post /v1/commands`);
       assert.deepEqual(leadResponses, [], `${kind} must not apply worker rejection to Lead state`);
       assert.deepEqual(reloads, [[7, true]], `${kind} must reload team snapshot on ${JSON.stringify(payload)}`);
     }

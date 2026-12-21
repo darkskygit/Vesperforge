@@ -1056,10 +1056,10 @@ fn weighted_typography_all_306_scenes_ab_invariants() {
         all
     });
 
-    assert_eq!(DEMO_SCENES.len() + CLICK_SUBSTATES.len(), 306);
+    assert_eq!(DEMO_SCENES.len() + CLICK_SUBSTATES.len(), 309);
     let elapsed = start.elapsed();
     eprintln!(
-        "weighted_typography: 306 scenes x 3 viewports x 2 measurers = 1836 frames in {:.3}s",
+        "weighted_typography: 309 scenes x 3 viewports x 2 measurers = 1854 frames in {:.3}s",
         elapsed.as_secs_f64()
     );
 

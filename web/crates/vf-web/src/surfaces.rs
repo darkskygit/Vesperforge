@@ -92,6 +92,7 @@ surfaces! {
     MentionMenu,
     SlashMenu,
     ModelMenu,
+    TeamModelMenu,
     TeamContextPopover,
     UsagePopover,
     HostMenu,
@@ -120,28 +121,29 @@ impl SurfaceId {
             | Self::ArchiveWorktreeDialog
             | Self::RetireTeamMember
             | Self::ArchiveTeam => spec(BlockingDialog, Answer, true, None),
-            Self::TreeNavigator => spec(ModalOverlay, OtherAction, true, Some(21)),
-            Self::Viewer => spec(ModalOverlay, OutsidePress, true, Some(22)),
+            Self::TreeNavigator => spec(ModalOverlay, OtherAction, true, Some(22)),
+            Self::Viewer => spec(ModalOverlay, OutsidePress, true, Some(23)),
             // Above the viewer it can open on. The composer takes no input under it.
-            Self::ContextMenu => spec(TransientMenu, OtherAction, true, Some(23)),
-            Self::WorkspaceEditor => spec(TransientMenu, OtherAction, false, Some(20)),
-            Self::CommandPalette => spec(ModalOverlay, OtherAction, true, Some(19)),
-            Self::Shortcuts => spec(ModalOverlay, OtherAction, true, Some(18)),
-            Self::GlobalRailMore => spec(TransientMenu, OtherAction, false, Some(17)),
-            Self::PluginTabs => spec(TransientMenu, OtherAction, false, Some(16)),
-            Self::Processes => spec(TransientMenu, OtherAction, true, Some(15)),
-            Self::CardMenu => spec(TransientMenu, OtherAction, false, Some(14)),
-            Self::SplitMenu => spec(TransientMenu, OtherAction, false, Some(13)),
-            Self::TurnMenu => spec(TransientMenu, OtherAction, false, Some(12)),
-            Self::FileActionMenu => spec(TransientMenu, OtherAction, false, Some(11)),
-            Self::SessionsMenu => spec(TransientMenu, OtherAction, false, Some(10)),
-            Self::SessionsNewMenu => spec(TransientMenu, OtherAction, false, Some(9)),
-            Self::RecipientMenu => spec(TransientMenu, OtherAction, false, Some(8)),
-            Self::WorkspaceMenu => spec(TransientMenu, OtherAction, false, Some(7)),
-            Self::PermissionMenu => spec(ComposerPopover, OtherAction, false, Some(6)),
-            Self::MentionMenu => spec(ComposerPopover, OtherAction, false, Some(5)),
-            Self::SlashMenu => spec(ComposerPopover, Own, false, Some(4)),
-            Self::ModelMenu => spec(ComposerPopover, OtherAction, false, Some(3)),
+            Self::ContextMenu => spec(TransientMenu, OtherAction, true, Some(24)),
+            Self::WorkspaceEditor => spec(TransientMenu, OtherAction, false, Some(21)),
+            Self::CommandPalette => spec(ModalOverlay, OtherAction, true, Some(20)),
+            Self::Shortcuts => spec(ModalOverlay, OtherAction, true, Some(19)),
+            Self::GlobalRailMore => spec(TransientMenu, OtherAction, false, Some(18)),
+            Self::PluginTabs => spec(TransientMenu, OtherAction, false, Some(17)),
+            Self::Processes => spec(TransientMenu, OtherAction, true, Some(16)),
+            Self::CardMenu => spec(TransientMenu, OtherAction, false, Some(15)),
+            Self::SplitMenu => spec(TransientMenu, OtherAction, false, Some(14)),
+            Self::TurnMenu => spec(TransientMenu, OtherAction, false, Some(13)),
+            Self::FileActionMenu => spec(TransientMenu, OtherAction, false, Some(12)),
+            Self::SessionsMenu => spec(TransientMenu, OtherAction, false, Some(11)),
+            Self::SessionsNewMenu => spec(TransientMenu, OtherAction, false, Some(10)),
+            Self::RecipientMenu => spec(TransientMenu, OtherAction, false, Some(9)),
+            Self::WorkspaceMenu => spec(TransientMenu, OtherAction, false, Some(8)),
+            Self::PermissionMenu => spec(ComposerPopover, OtherAction, false, Some(7)),
+            Self::MentionMenu => spec(ComposerPopover, OtherAction, false, Some(6)),
+            Self::SlashMenu => spec(ComposerPopover, Own, false, Some(5)),
+            Self::ModelMenu => spec(ComposerPopover, OtherAction, false, Some(4)),
+            Self::TeamModelMenu => spec(TransientMenu, OtherAction, false, Some(3)),
             Self::TeamContextPopover => spec(TransientMenu, OtherAction, false, Some(2)),
             Self::UsagePopover => spec(ComposerPopover, OtherAction, false, Some(1)),
             Self::HostMenu => spec(ModalOverlay, OutsidePress, true, Some(0)),
@@ -180,6 +182,10 @@ impl SurfaceId {
             Self::MentionMenu => app.mention_open,
             Self::SlashMenu => app.composer.slash_menu_open,
             Self::ModelMenu => app.composer.model_menu_open,
+            Self::TeamModelMenu => {
+                app.team_model_menu_open
+                    && app.team_context_member.as_deref().is_some_and(|uid| app.can_pick_team_member_model(uid))
+            }
             Self::TeamContextPopover => app.team_context_member.is_some(),
             Self::UsagePopover => app.composer.usage_popover_open,
             Self::HostMenu => app.host_menu_open,
@@ -226,10 +232,11 @@ impl SurfaceId {
             }
             Self::SlashMenu => app.composer.slash_menu_open = false,
             Self::ModelMenu => app.composer.model_menu_open = false,
-            Self::TeamContextPopover => {
-                app.team_context_member = None;
-                app.team_context_anchor = None;
+            Self::TeamModelMenu => {
+                app.team_model_menu_open = false;
+                app.team_model_menu_scroll = 0.0;
             }
+            Self::TeamContextPopover => app.close_team_context_popover(),
             Self::UsagePopover => app.composer.usage_popover_open = false,
             Self::HostMenu => {
                 app.host_menu_open = false;
@@ -307,10 +314,14 @@ impl SurfaceId {
                     | "composer:noop"
                     | "composer:menu_bg"
             ),
+            Self::TeamModelMenu => matches!(action, "team:model_menu" | "team:model_menu_bg"),
             Self::TeamContextPopover => matches!(
                 action,
                 "team:context"
                     | "team:context_popover"
+                    | "team:model_menu"
+                    | "team:model_menu_bg"
+                    | "team:select_model"
                     | "team:set_handoff"
                     | "team:handoff_now"
                     | "composer:usage_popover"

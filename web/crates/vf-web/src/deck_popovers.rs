@@ -8,7 +8,7 @@ use crate::launchpad::{ModelResidency, draw_half_dot};
 use vf_harness_proto::session::SpeedTotals;
 use crate::tokens::{HAIRLINE, Palette2026, RectExt, TypeRole, truncate_end};
 use crate::ui::menu::{MENU_PAD, MENU_TEXT_X};
-use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, PresetState, SWITCH_LABEL_GAP, SWITCH_W, icon_button, preset_chip};
+use crate::ui::{ButtonHit, ButtonKind, ButtonSpec, ButtonStyle, ButtonTrailing, PresetState, SWITCH_LABEL_GAP, SWITCH_W, icon_button, preset_chip};
 use crate::ui::{block_hits, hit};
 
 /// The model menu: catalog models with their residency, the selected model's efforts and the
@@ -74,6 +74,10 @@ pub struct ContextPopover {
     pub member_is_lead: bool,
     /// Session uid of the team member, used to route handoff actions.
     pub member_session: Option<String>,
+    /// Current model of the team member, shown when non-empty and not read-only.
+    pub member_model: Option<String>,
+    /// Whether the team member model menu is open.
+    pub model_menu_open: bool,
     /// Read-only popover (retired or archived member): omits handoff controls.
     pub read_only: bool,
     /// Open below `anchor` and right-aligned to it when space permits, flipping above near the bottom.
@@ -102,9 +106,18 @@ pub enum CacheLine {
 }
 
 impl ContextPopover {
+    fn has_model_row(&self) -> bool {
+        !self.read_only && self.member_model.as_deref().is_some_and(|m| !m.is_empty())
+    }
+
     pub fn height(&self) -> f32 {
         let member_extra = if self.member_name.is_some() {
             CONTEXT_HEADER_H + CONTEXT_GAP_Y
+        } else {
+            0.0
+        };
+        let model_extra = if self.has_model_row() {
+            HANDOFF_ROW_H + CONTEXT_GAP_Y
         } else {
             0.0
         };
@@ -115,7 +128,7 @@ impl ContextPopover {
             (Some(_), false, None) => CONTEXT_HANDOFF_Y + HANDOFF_ROW_H + CONTEXT_GAP_Y,
             (Some(_), false, Some(_)) => CONTEXT_CACHE_Y + CONTEXT_CACHE_H + CONTEXT_GAP_Y,
         };
-        member_extra + context + SPEED_H
+        member_extra + model_extra + context + SPEED_H
     }
 }
 
@@ -148,6 +161,39 @@ pub(crate) fn render_model_menu(
     scroll: f32,
     touch: bool,
     plates: &mut crate::ui::surface::Plates,
+) -> (Rect, f32) {
+    draw_model_menu(scene, pal, measurer, anchor, menu, scroll, touch, plates, None)
+}
+
+/// Renders a team member model menu anchored to the `Model` button inside `ContextPopover`.
+pub(crate) fn render_team_model_menu(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    anchor: Rect,
+    menu: &ModelMenu,
+    member_uid: &str,
+    scroll: f32,
+    touch: bool,
+    plates: &mut crate::ui::surface::Plates,
+) -> (Rect, f32) {
+    let prev = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    let result = draw_model_menu(scene, pal, measurer, anchor, menu, scroll, touch, plates, Some(member_uid));
+    scene.set_layer(prev);
+    result
+}
+
+fn draw_model_menu(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    anchor: Rect,
+    menu: &ModelMenu,
+    scroll: f32,
+    touch: bool,
+    plates: &mut crate::ui::surface::Plates,
+    team_member_uid: Option<&str>,
 ) -> (Rect, f32) {
     let ui_tm = TypeRole::Ui.metrics();
     let mono_tm = TypeRole::mono_meta();
@@ -182,21 +228,43 @@ pub(crate) fn render_model_menu(
     let row_h = crate::menu::menu_row_height(touch);
     let h = 2.0 * MENU_PAD + row_h * n.max(1) as f32;
     // The menu stays inside the window, so on a phone it shifts left of its chip.
-    let w = w.min(scene.viewport_width() - 2.0 * POPOVER_VIEWPORT_MARGIN);
-    let x = anchor.x.min(scene.viewport_width() - POPOVER_VIEWPORT_MARGIN - w).max(POPOVER_VIEWPORT_MARGIN);
-    let visible_h = h.min((anchor.y - POPOVER_ANCHOR_GAP - POPOVER_VIEWPORT_MARGIN).max(row_h));
-    let r = Rect::new(x, anchor.y - visible_h - POPOVER_ANCHOR_GAP, w, visible_h);
-    let max_scroll = h - visible_h;
-    float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
-    block_hits(scene, r, "composer:menu_bg");
+    let vw = scene.viewport_width();
+    let vh = scene.viewport_height();
+    let w = w.min(vw - 2.0 * POPOVER_VIEWPORT_MARGIN);
+    let (r, max_scroll) = if team_member_uid.is_some() {
+        let x = (anchor.right() - w).min(vw - POPOVER_VIEWPORT_MARGIN - w).max(POPOVER_VIEWPORT_MARGIN);
+        let below = anchor.bottom() + POPOVER_ANCHOR_GAP;
+        let avail_below = (vh - POPOVER_VIEWPORT_MARGIN - below).max(0.0);
+        let avail_above = (anchor.y - POPOVER_ANCHOR_GAP - POPOVER_VIEWPORT_MARGIN).max(0.0);
+        let (y, visible_h) = if h <= avail_below || avail_below >= avail_above {
+            (below, h.min(avail_below.max(row_h)))
+        } else {
+            let vh_menu = h.min(avail_above.max(row_h));
+            (anchor.y - vh_menu - POPOVER_ANCHOR_GAP, vh_menu)
+        };
+        (Rect::new(x, y, w, visible_h), h - visible_h)
+    } else {
+        let x = anchor.x.min(vw - POPOVER_VIEWPORT_MARGIN - w).max(POPOVER_VIEWPORT_MARGIN);
+        let visible_h = h.min((anchor.y - POPOVER_ANCHOR_GAP - POPOVER_VIEWPORT_MARGIN).max(row_h));
+        (Rect::new(x, anchor.y - visible_h - POPOVER_ANCHOR_GAP, w, visible_h), h - visible_h)
+    };
+    let depth = if team_member_uid.is_some() { plates.float_depth(r) } else { FloatDepth::Base };
+    float(scene, pal, r, FloatKind::Menu, depth, plates);
+    let bg_action = if team_member_uid.is_some() { "team:model_menu_bg" } else { "composer:menu_bg" };
+    block_hits(scene, r, bg_action);
 
     if max_scroll > 0.0 { scene.push_clip(r); }
     let mut y = r.y + MENU_PAD - scroll.clamp(0.0, max_scroll);
     let img_size = 12.0;
+    let select_action = if team_member_uid.is_some() { "team:select_model" } else { "composer:select_model" };
     for row in &menu.rows {
         let rr = Rect::new(r.x + MENU_PAD, y, r.w - 2.0 * MENU_PAD, row_h);
         let cy = rr.y + row_h * 0.5;
-        let row_id = format!("composer:select_model:{}", row.id);
+        let select_payload = match team_member_uid {
+            Some(uid) => format!("{uid}:{}", row.id),
+            None => row.id.clone(),
+        };
+        let row_id = format!("{select_action}:{select_payload}");
         let slot_r = Rect::new(rr.right() - MENU_PAD - MODEL_SLOT_KEY, cy - MODEL_SLOT_KEY * 0.5, MODEL_SLOT_KEY, MODEL_SLOT_KEY);
         let (slot_action, slot_icon, slot_label) = match row.slot {
             Some(ModelSlot::Unload { .. }) => ("composer:evict_model", IconId::Unload, "Unload"),
@@ -234,7 +302,7 @@ pub(crate) fn render_model_menu(
             let color = if matches!(&row.residency, Some(ModelResidency::Loading { .. })) { pal.activity } else { pal.fg3 };
             scene.text(vx - vw, cy - mono_tm.line_height * 0.5, value, color, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         }
-        hit(scene, rr, "composer:select_model", row.id.clone());
+        hit(scene, rr, select_action, select_payload);
         if let Some(slot) = row.slot
             && hover > 0.0
         {
@@ -414,8 +482,8 @@ const CONTEXT_HANDOFF_Y: f32 = CONTEXT_BAR_Y + CONTEXT_BAR_H + CONTEXT_GAP_Y;
 const CONTEXT_CACHE_Y: f32 = CONTEXT_HANDOFF_Y + HANDOFF_ROW_H + CONTEXT_GAP_Y;
 const CONTEXT_HANDOFF_PAD_R: f32 = 4.0;
 
-/// Renders the context popover above `anchor`: the fill, the cached prefix, the labeled handoff
-/// presets with a text key that hands off now, and the cache reuse line.
+/// Renders the context popover above `anchor`: the fill, the cached prefix, the optional model
+/// row, the labeled handoff presets with a text key that hands off now, and the cache reuse line.
 pub(crate) fn render_context_popover(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -423,11 +491,46 @@ pub(crate) fn render_context_popover(
     anchor: Rect,
     ctx: &ContextPopover,
     plates: &mut crate::ui::surface::Plates,
-) {
+) -> Option<Rect> {
     // The float surface moves drawing to the overlay layer. The caller's layer comes back.
     let prev = scene.layer();
-    draw_context_popover(scene, pal, measurer, anchor, ctx, plates);
+    let model_anchor = draw_context_popover(scene, pal, measurer, anchor, ctx, plates);
     scene.set_layer(prev);
+    model_anchor
+}
+
+fn draw_context_model_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    pop: Rect,
+    model_y: f32,
+    ctx: &ContextPopover,
+    surface_action: &str,
+) -> Option<Rect> {
+    let model = ctx.member_model.as_deref().filter(|m| !ctx.read_only && !m.is_empty())?;
+    let label_tm = TypeRole::Meta.metrics();
+    let mut row = InlineRow::new(Rect::new(pop.x, model_y, pop.w, HANDOFF_ROW_H), CONTEXT_PAD_X, CONTEXT_HANDOFF_PAD_R, CONTEXT_GAP_Y);
+    let lead = row.take_left(measurer.measure_width("Model", label_tm.size, false, FontWeight::Regular));
+    crate::ui::label_in(scene, lead, "Model", pal.fg3, label_tm, FontWeight::Regular, TextAlign::Left);
+    if !ctx.running && ctx.hand_off && let Some(uid) = &ctx.member_session {
+        let avail = row.rest();
+        let shown = truncate_end(measurer, model, label_tm.size, false, FontWeight::Regular, (avail.w - 32.0).max(24.0));
+        let style = ButtonStyle { selected: ctx.model_menu_open, ..ButtonKind::Ghost.style().compact() };
+        let btn = ButtonSpec::new(style, &shown).meta().trailing(ButtonTrailing::Chevron);
+        let btn_rect = row.take_right(btn.width(measurer).min(avail.w));
+        btn.render(scene, pal, measurer, btn_rect, Some(ButtonHit::new("team:model_menu", uid.clone())));
+        Some(btn_rect)
+    } else {
+        let shown = truncate_end(measurer, model, label_tm.size, false, FontWeight::Regular, (pop.right() - CONTEXT_PAD_X - lead.right() - CONTEXT_GAP_Y).max(24.0));
+        let shown_w = measurer.measure_width(&shown, label_tm.size, false, FontWeight::Regular);
+        let text_rect = Rect::new(pop.right() - CONTEXT_PAD_X - shown_w, model_y, shown_w, HANDOFF_ROW_H);
+        crate::ui::label_in(scene, text_rect, &shown, pal.fg2, label_tm, FontWeight::Regular, TextAlign::Right);
+        if ctx.running {
+            crate::ui::inert_with_tooltip(scene, text_rect, "team:model_busy", surface_action, "Wait for the current run to finish");
+        }
+        None
+    }
 }
 
 fn draw_context_popover(
@@ -437,7 +540,7 @@ fn draw_context_popover(
     anchor: Rect,
     ctx: &ContextPopover,
     plates: &mut crate::ui::surface::Plates,
-) {
+) -> Option<Rect> {
     let h = ctx.height();
     let vw = scene.viewport_width();
     let vh = scene.viewport_height();
@@ -513,8 +616,10 @@ fn draw_context_popover(
         // Without a window there is no fraction, no line and nothing to pick.
         let used = ctx.used.map_or_else(String::new, crate::composer::format_tokens);
         scene.text(hx, val_y, &used, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+        let model_y = pop.y + top_extra + CONTEXT_GAP_Y + CONTEXT_HEADER_H + CONTEXT_GAP_Y;
+        let model_anchor = draw_context_model_row(scene, pal, measurer, pop, model_y, ctx, surface_action);
         draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
-        return;
+        return model_anchor;
     };
     let ctx_s = format!("{}%", (ctx.fraction * 100.0).round() as u32);
     scene.text(hx, val_y, &ctx_s, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
@@ -547,6 +652,10 @@ fn draw_context_popover(
     let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
     crate::ui::input::track_marker(scene, pal, bar, tick_x, true);
 
+    let model_y = pop.y + top_extra + CONTEXT_HANDOFF_Y;
+    let model_anchor = draw_context_model_row(scene, pal, measurer, pop, model_y, ctx, surface_action);
+    let model_extra = if ctx.has_model_row() { HANDOFF_ROW_H + CONTEXT_GAP_Y } else { 0.0 };
+
     if !ctx.read_only {
         // One 22px row: every part is centered on the same line.
         let now = ButtonSpec::new(
@@ -554,7 +663,7 @@ fn draw_context_popover(
             "Hand off now",
         ).meta();
         let mut row = InlineRow::new(
-            Rect::new(pop.x, pop.y + top_extra + CONTEXT_HANDOFF_Y, pop.w, HANDOFF_ROW_H),
+            Rect::new(pop.x, pop.y + top_extra + CONTEXT_HANDOFF_Y + model_extra, pop.w, HANDOFF_ROW_H),
             CONTEXT_PAD_X,
             CONTEXT_HANDOFF_PAD_R,
             CONTEXT_GAP_Y,
@@ -590,11 +699,12 @@ fn draw_context_popover(
         let cache_y = if ctx.read_only {
             pop.y + top_extra + CONTEXT_BAR_Y + CONTEXT_BAR_H + CONTEXT_GAP_Y
         } else {
-            pop.y + top_extra + CONTEXT_CACHE_Y
+            pop.y + top_extra + CONTEXT_CACHE_Y + model_extra
         };
         draw_cache_line(scene, pal, measurer, pop, cache_y, surface_action, line);
     }
     draw_speed_section(scene, pal, measurer, pop, &ctx.speed);
+    model_anchor
 }
 
 /// Height of the hand off row and width of each preset in it.

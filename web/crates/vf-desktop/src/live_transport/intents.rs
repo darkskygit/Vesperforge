@@ -305,17 +305,8 @@ impl LiveTransport {
                 ref session_uid,
                 ref branch_id,
                 ..
-            } => self.send_projected_command(
-                app,
-                &intent,
-                g,
-                FenceScope::Branch {
-                    session_uid: session_uid.clone(),
-                    branch_id: branch_id.clone(),
-                },
-                true,
-            ),
-            ClientIntent::SetContextConfig {
+            }
+            | ClientIntent::SetContextConfig {
                 ref session_uid,
                 ref branch_id,
                 ..

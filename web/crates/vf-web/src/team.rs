@@ -968,6 +968,11 @@ impl TeamState {
                     }
                     needs_refresh = true;
                 }
+                "member_model" => {
+                    if let Some(model) = event.subject["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+                        member.model = Some(model.to_owned());
+                    }
+                }
                 _ => {}
             }
         }
@@ -979,6 +984,7 @@ impl TeamState {
                 | "wait"
                 | "member_retired"
                 | "member_context"
+                | "member_model"
                 | "team_handoff"
                 | "archived"
                 | "unarchived"

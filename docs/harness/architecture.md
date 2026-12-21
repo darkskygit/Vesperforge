@@ -590,7 +590,7 @@ overflow during team `Compact`, in-run overflow recovery, or `handoff_member` (a
 `handoff_member`), the kernel falls back to a deterministic seven-section checkpoint built from local session and
 workspace facts (`author: { "fallback": kind }`) so a full-context member can still hand off. Transient `503`,
 network, and quota errors never trigger fallback and return their original error unchanged. Team checkpoints also
-append a read-only `## Team state` fact block (member role and open `#N` replies on workers; `wait_for`, active member
+append a read-only `## Team state` fact block (member role and open `#N` replies on workers, and `wait_for`, active member
 outcomes including `run.reason`, open `#N` messages, unapplied edit counts, and retired members on the lead). The note
 is generated outside the database lock. The commit checks that the branch revision did not change and that no run
 started, or fails with `stale`. The lead tool `handoff_member` hands off an idle non-retired member in place,

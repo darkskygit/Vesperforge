@@ -427,7 +427,7 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
                     node,
                 });
                 json!({ "status": "accepted", "run": 1, "seq": seq }).to_string()
-            } else if (ty == "set_context_config" || ty == "compact")
+            } else if (ty == "set_context_config" || ty == "compact" || ty == "select_model")
                 && cmd.pointer("/addr/session").and_then(Value::as_str)
                     == Some("sess-worker-reject")
             {
@@ -2170,6 +2170,17 @@ fn rejected_worker_context_commands_reload_team_snapshot_to_rollback_optimistic_
                 session_uid: "sess-worker-reject".to_owned(),
                 branch_id: "main".to_owned(),
                 op_id: "op-worker-reject-compact".to_owned(),
+            },
+        ),
+        (
+            "op-worker-reject-model",
+            ClientIntent::SelectModel {
+                session_uid: "sess-worker-reject".to_owned(),
+                branch_id: "main".to_owned(),
+                expected_head: None,
+                model: "qwen3.8-27b".to_owned(),
+                effort: None,
+                op_id: "op-worker-reject-model".to_owned(),
             },
         ),
     ] {

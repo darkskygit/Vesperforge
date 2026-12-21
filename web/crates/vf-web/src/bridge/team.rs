@@ -10,13 +10,8 @@ fn is_timed_run(run: &TeamMemberRun) -> bool {
     run.id > 0 && matches!(run.status.as_str(), "running" | "parked" | "stopping")
 }
 
-pub(crate) fn member_has_open_run(team: &TeamState, member: &TeamMemberView) -> bool {
+pub(crate) fn member_has_live_run(member: &TeamMemberView) -> bool {
     member.run.as_ref().is_some_and(is_timed_run)
-        || team
-            .snapshot
-            .wait_for
-            .iter()
-            .any(|w| w.member == member.session)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

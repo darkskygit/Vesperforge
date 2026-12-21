@@ -852,6 +852,8 @@ pub struct VfWebApp {
     pub(crate) team_roster_scroll_y: f32,
     pub(crate) team_context_member: Option<String>,
     pub(crate) team_context_anchor: Option<Rect>,
+    pub(crate) team_model_menu_open: bool,
+    pub(crate) team_model_menu_scroll: f32,
     pub(crate) team_member_labels_cache: BTreeMap<i64, BTreeMap<String, String>>,
     pub focused_diff_line: Option<(String, usize)>,
     pub last_mention: Option<(String, usize, usize)>,
@@ -1183,6 +1185,8 @@ impl VfWebApp {
             team_roster_scroll_y: 0.0,
             team_context_member: None,
             team_context_anchor: None,
+            team_model_menu_open: false,
+            team_model_menu_scroll: 0.0,
             team_member_labels_cache: BTreeMap::new(),
             focused_diff_line: None,
             last_mention: None,
@@ -1314,6 +1318,19 @@ impl VfWebApp {
             }
             self.recipient_menu_open = name == "team-recipients";
             self.permission_menu_open = name == "team-permissions";
+            if let Some((models, wired, _)) = demo.catalog {
+                self.state.models = models;
+                self.state.wired_limit_bytes = wired;
+            }
+            if matches!(name, "team-context-model" | "team-context-model-menu" | "team-context-lead-running") {
+                self.state.connection = crate::state::ConnectionStatus::Connected;
+                self.team_context_member = Some(if name == "team-context-lead-running" {
+                    "s-lead".to_owned()
+                } else {
+                    "s-writer".to_owned()
+                });
+                self.team_model_menu_open = name == "team-context-model-menu";
+            }
             return;
         }
         self.sessions = crate::demo::build_demo_sessions();
@@ -2126,6 +2143,7 @@ impl VfWebApp {
         self.state.stream_fenced = false;
         self.state.connection = crate::state::ConnectionStatus::Connected;
         self.settle_pending_compose();
+        self.reconcile_team_context_popover();
     }
 
     fn stream_reset_for_team(&mut self) {
@@ -2458,6 +2476,7 @@ impl VfWebApp {
         self.state.connection = crate::state::ConnectionStatus::Connected;
         let refresh = team.apply_event(ev);
         team.sync_questions(self.now_ms);
+        self.reconcile_team_context_popover();
         self.note_motion_event();
         TEAM_EVENT_NEEDS_RENDER | if refresh { TEAM_EVENT_NEEDS_SNAPSHOT } else { 0 }
     }
@@ -2486,8 +2505,7 @@ impl VfWebApp {
             self.pending_team_auto_open = None;
             self.team_selected_member = None;
             self.team_roster_scroll_y = 0.0;
-            self.team_context_member = None;
-            self.team_context_anchor = None;
+            self.close_team_context_popover();
             self.clear_text_selection();
         }
         if snap.member.is_none() {
@@ -4297,8 +4315,7 @@ impl VfWebApp {
             }
             "team_roster" => {
                 self.team_roster_scroll_y = y;
-                self.team_context_member = None;
-                self.team_context_anchor = None;
+                self.close_team_context_popover();
             }
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
@@ -4309,6 +4326,7 @@ impl VfWebApp {
             "tree_nav" => if let Some(panel) = &mut self.tree_nav.open { panel.scroll = y; },
             "host_menu" => self.popover_scroll_y = y,
             "model_menu" => self.model_menu_scroll = y,
+            "team_model_menu" => self.team_model_menu_scroll = y,
             "processes" => self.processes.scroll_y = y,
             "rollback" => if let Some(d) = &mut self.rollback { d.scroll_y = y; },
             "rollback_diff" => if let Some(d) = &mut self.rollback { d.diff_scroll = y; },
@@ -6007,11 +6025,40 @@ impl VfWebApp {
         self.close_right_stage();
     }
 
+    pub(crate) fn can_pick_team_member_model(&self, uid: &str) -> bool {
+        !self.is_offline() && !self.address_loading && self.team.as_ref().is_some_and(|team| {
+            !team.snapshot.archived && team.snapshot.members.iter().any(|m| {
+                m.session == uid && m.status != "exited" && !crate::bridge::team::member_has_live_run(m)
+            })
+        })
+    }
+
+    pub(crate) fn reconcile_team_context_popover(&mut self) {
+        let Some(uid) = self.team_context_member.as_deref() else {
+            return;
+        };
+        let member_exists = self.team.as_ref().is_some_and(|team| {
+            team.snapshot.members.iter().any(|m| m.session == uid)
+        });
+        if !matches!(self.right_stage, crate::inspector::RightStageMode::Team) || !member_exists {
+            self.close_team_context_popover();
+        } else if !self.can_pick_team_member_model(uid) {
+            self.team_model_menu_open = false;
+            self.team_model_menu_scroll = 0.0;
+        }
+    }
+
+    pub(crate) fn close_team_context_popover(&mut self) {
+        self.team_context_member = None;
+        self.team_context_anchor = None;
+        self.team_model_menu_open = false;
+        self.team_model_menu_scroll = 0.0;
+    }
+
     /// Closes the Right Stage and drops its maximized state, scroll and transient menus.
     fn close_right_stage(&mut self) {
         self.pending_team_auto_open = None;
-        self.team_context_member = None;
-        self.team_context_anchor = None;
+        self.close_team_context_popover();
         if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
             self.plugin_views.full_stage = false;
         } else {
