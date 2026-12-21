@@ -2476,7 +2476,9 @@ impl SessionKernel {
                 })?;
                 return Ok((duplicate_ack(&env), current, Vec::new()));
             }
+            // Team snapshots omit member branch heads, so null expected_head skips head CAS for team members.
             if let Some(expected) = expected_head
+                && !(member_team.is_some() && expected.is_none())
                 && expected != b.head
                 && recovered_head(tx, s.id, addr, &b)? != Some(expected)
             {

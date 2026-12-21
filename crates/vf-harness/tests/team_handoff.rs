@@ -302,3 +302,151 @@ async fn driver_budget_notice_and_lead_team_state_injection() {
     let notice: String = conn.query_row("SELECT body FROM message WHERE sender_scope = 'system' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(notice.contains("stopped: step budget reached") && notice.contains("scout is idle") && !notice.contains("(completed)"), "{notice}");
 }
+
+#[tokio::test]
+async fn team_member_select_model_via_http_allows_null_head_and_preserves_cas() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lead_step = 0usize;
+    let model = ScriptModel::new(move |req| {
+        if req.messages.iter().any(|m| msg_text(m).contains("Team role: lead")) {
+            lead_step += 1;
+            match lead_step {
+                1 => Ok(turn_call("m1", "start_member", json!({ "name": "scout", "brief": "report ready" }))),
+                2 => Ok(turn_call("m2", "wait_for", json!({ "message": last_msg_id(req) }))),
+                _ => Ok(turn_text("Lead done.")),
+            }
+        } else if req.messages.iter().any(|m| msg_text(m).contains("Message #")) {
+            Ok(turn_call("s1", "send", json!({ "to": "lead", "body": "ready", "reply_to": last_team_post_id(req) })))
+        } else {
+            Ok(turn_text("Solo done."))
+        }
+    });
+    let (kernel, team, lead_uid) = create_team(dir.path(), model, "t-select-model").await;
+    wait_team_idle(&kernel, dir.path(), team).await;
+
+    let snap = kernel.team_snapshot(team).unwrap();
+    let scout_uid = snap.members.iter().find(|m| m.name == "scout").unwrap().session.clone();
+    let scout_addr = SessionAddr { session: scout_uid.clone(), branch: "main".into() };
+    let lead_addr = SessionAddr { session: lead_uid.clone(), branch: "main".into() };
+    assert!(kernel.snapshot(&scout_addr).unwrap().head.is_some());
+    assert!(kernel.snapshot(&lead_addr).unwrap().head.is_some());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = vf_harness::front::web::router(kernel.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+
+    for (uid, op, effort) in [
+        (&scout_uid, "sel-scout-null", "high"),
+        (&lead_uid, "sel-lead-null", "low"),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/commands"))
+            .header("content-type", "application/json")
+            .body(json!({
+                "type": "select_model",
+                "addr": { "session": uid, "branch": "main" },
+                "op": op,
+                "expected_head": null,
+                "model": "model-b",
+                "effort": effort,
+            }).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "member {uid} select_model failed");
+    }
+
+    assert_eq!(
+        kernel.snapshot(&scout_addr).unwrap().selection,
+        Some(ModelSelection { model: "model-b".into(), effort: Effort::High })
+    );
+    assert_eq!(
+        kernel.snapshot(&lead_addr).unwrap().selection,
+        Some(ModelSelection { model: "model-b".into(), effort: Effort::Low })
+    );
+    let after = kernel.team_snapshot(team).unwrap();
+    assert_eq!(after.members.iter().find(|m| m.session == scout_uid).unwrap().model.as_deref(), Some("model-b"));
+    assert_eq!(after.members.iter().find(|m| m.session == lead_uid).unwrap().model.as_deref(), Some("model-b"));
+
+    let mut team_sub = kernel.subscribe_team(team, 0).unwrap();
+    let (mut saw_scout, mut saw_lead) = (false, false);
+    while !(saw_scout && saw_lead) {
+        if let vf_harness_proto::team::TeamEvent::Journal(ev) = team_sub.next().await.unwrap()
+            && ev.kind == "member_model"
+        {
+            let member = ev.subject.get("member").and_then(Value::as_str);
+            if member == Some(scout_uid.as_str()) {
+                saw_scout = true;
+            }
+            if member == Some(lead_uid.as_str()) {
+                saw_lead = true;
+            }
+        }
+    }
+
+    // Explicit wrong expected_head on a non-empty team member still returns 409 Stale.
+    let stale_team = client
+        .post(format!("{base}/v1/commands"))
+        .header("content-type", "application/json")
+        .body(json!({
+            "type": "select_model",
+            "addr": { "session": scout_uid, "branch": "main" },
+            "op": "sel-scout-wrong-head",
+            "expected_head": 999999,
+            "model": "model-a",
+            "effort": null,
+        }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_team.status(), StatusCode::CONFLICT);
+    let stale_team_body: Value = serde_json::from_str(&stale_team.text().await.unwrap()).unwrap();
+    assert_eq!(stale_team_body["code"], "stale");
+    assert_eq!(
+        kernel.snapshot(&scout_addr).unwrap().selection,
+        Some(ModelSelection { model: "model-b".into(), effort: Effort::High })
+    );
+
+    // Non-empty solo session with expected_head: null still returns 409 Stale.
+    let solo_ws = dir.path().join("solo-ws");
+    std::fs::create_dir_all(&solo_ws).unwrap();
+    let solo_addr = kernel.open(solo_ws, Default::default()).await.unwrap();
+    let mut solo_events = kernel.subscribe(&solo_addr, vf_harness::kernel::Cursor::After(0)).unwrap();
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: solo_addr.clone(),
+        op: OpId("solo-p1".into()),
+        content: vec![ContentPart::Text { text: "hello solo".into() }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    }).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase: RunPhase::Done, .. } = solo_events.next().await.unwrap().ev {
+            break;
+        }
+    }
+    assert!(kernel.snapshot(&solo_addr).unwrap().head.is_some());
+    let stale_solo = client
+        .post(format!("{base}/v1/commands"))
+        .header("content-type", "application/json")
+        .body(json!({
+            "type": "select_model",
+            "addr": { "session": solo_addr.session, "branch": solo_addr.branch },
+            "op": "sel-solo-null",
+            "expected_head": null,
+            "model": "model-b",
+            "effort": null,
+        }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_solo.status(), StatusCode::CONFLICT);
+    let stale_solo_body: Value = serde_json::from_str(&stale_solo.text().await.unwrap()).unwrap();
+    assert_eq!(stale_solo_body["code"], "stale");
+    assert_eq!(
+        kernel.snapshot(&solo_addr).unwrap().selection,
+        Some(ModelSelection { model: "model-a".into(), effort: Effort::Auto })
+    );
+}
