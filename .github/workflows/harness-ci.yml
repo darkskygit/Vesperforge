@@ -343,8 +343,111 @@ jobs:
             exit "$failed"
           ); done
 
+  harness-fixtures:
+    needs: changes
+    if: >-
+      needs.changes.outputs.web_browser == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'browser')
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
+    env:
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Rust and the Wasm target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web -> target
+          shared-key: harness-fixtures
+
+      - name: Resolve the wasm-bindgen version
+        id: bindgen
+        run: |
+          version=$(python3 - <<'PYTHON'
+          import tomllib
+
+          with open("web/Cargo.lock", "rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          (version,) = [pkg["version"] for pkg in packages if pkg["name"] == "wasm-bindgen"]
+          print(version)
+          PYTHON
+          )
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/harness-bindgen
+          key: wasm-bindgen-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.bindgen.outputs.version }}
+
+      - name: Install wasm-bindgen
+        env:
+          BINDGEN_VERSION: ${{ steps.bindgen.outputs.version }}
+        run: |
+          bindgen_dir="$RUNNER_TEMP/harness-bindgen"
+          bindgen="$bindgen_dir/wasm-bindgen"
+          if [[ ! -x "$bindgen" ]]; then
+            archive="wasm-bindgen-${BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$BINDGEN_VERSION/$archive"
+            download=$(mktemp -d "$RUNNER_TEMP/bindgen-download.XXXXXX")
+            (
+              cd "$download"
+              curl -fsSLO "$url"
+              curl -fsSLO "$url.sha256sum"
+              read -r digest _ < "$archive.sha256sum"
+              [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+              printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+              mkdir -p "$bindgen_dir"
+              tar -xzf "$archive" -C "$bindgen_dir" --strip-components=1
+            )
+          fi
+          [[ $("$bindgen" --version) == "wasm-bindgen $BINDGEN_VERSION" ]]
+          echo "$bindgen_dir" >> "$GITHUB_PATH"
+
+      - name: Cache the CJK font package
+        id: cjk-fonts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cjk-font-package
+          key: cjk-font-package-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install CJK fonts for Chromium
+        timeout-minutes: 3
+        env:
+          CACHE_HIT: ${{ steps.cjk-fonts.outputs.cache-hit }}
+        run: |
+          package_dir="$RUNNER_TEMP/cjk-font-package"
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15
+                       -o Acquire::https::Timeout=15 -o Acquire::ForceIPv4=true)
+          shopt -s nullglob
+          debs=("$package_dir"/fonts-noto-cjk_*.deb)
+          if [[ "$CACHE_HIT" != 'true' ]] || (( ${#debs[@]} == 0 )) || ! sudo dpkg -i "${debs[@]}"; then
+            rm -rf -- "$package_dir"
+            mkdir -p "$package_dir"
+            sudo apt-get "${apt_options[@]}" update
+            if (cd "$package_dir" && apt-get "${apt_options[@]}" download fonts-noto-cjk); then
+              debs=("$package_dir"/fonts-noto-cjk_*.deb)
+            else
+              debs=()
+            fi
+            if (( ${#debs[@]} == 0 )) || ! sudo dpkg -i "${debs[@]}"; then
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends -f fonts-noto-cjk
+            fi
+          fi
+          fc-cache -f
+
       - name: Check mixed-script canvas measurements and fixtures
-        if: env.RUN_BROWSER == 'true'
         env:
           CHROME_BIN: /usr/bin/google-chrome
         run: |

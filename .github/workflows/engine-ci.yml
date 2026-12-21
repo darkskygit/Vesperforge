@@ -42,12 +42,12 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  engine:
+  engine-unit:
     runs-on: macos-26
     timeout-minutes: 30
     env:
       RUSTFLAGS: '-D warnings'
-      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
       MACOSX_DEPLOYMENT_TARGET: '26.2'
     steps:
       - uses: actions/checkout@v7
@@ -62,14 +62,46 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: engine-macos
+          shared-key: engine-unit-macos
 
       - name: Fetch Apple MLX
         run: |
           tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
           echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
 
-      - name: Test the engine, CLI and server
+      - name: Test engine unit targets and server
         run: |
-          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace \
-            --exclude vf-harness --exclude vf-harness-proto --lib --bins --tests --locked
+          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vesperforge --lib --bins --locked
+          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vf-serve --lib --bins --tests --locked
+
+  engine-integration:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: engine-int-macos
+
+      - name: Fetch Apple MLX
+        run: |
+          tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
+          echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
+
+      - name: Test engine integration targets and CLI
+        run: |
+          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vesperforge --test '*' --locked
+          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test -p vf-cli --bins --tests --locked
