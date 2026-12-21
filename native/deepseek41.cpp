@@ -2466,6 +2466,68 @@ bool decode_prewarm_enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+void prewarm_long_indexer(const Config& cfg) {
+    if (cfg.candidate_source_layer < 0 || cfg.index_topk <= 0 || stock_indexer_control() ||
+        !use_compact_cone(cfg, cfg.max_position_embeddings) ||
+        !indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
+        return;
+    }
+
+    std::vector<Array> roots;
+    const int block = cfg.candidate_block_size;
+    const int candidate_limit = cfg.candidate_topk_blocks;
+    const int candidate_blocks = 1 + (cfg.max_position_embeddings - 1) / block;
+    // Warm constant and device bindings for the candidate visible lengths.
+    for (const int rows : {1, 8}) {
+        for (const int count : {candidate_limit + 1, kIndexerCandSegmentedThreshold + 1}) {
+            if (count > candidate_blocks) break;
+            const std::vector<int32_t> visible(rows, count * block);
+            const auto ranks = mx::full({rows, count}, 0x7FFF, mx::uint16);
+            auto [mask, blocks] = cohort_cand_mask_topk_gpu(ranks, visible, block, candidate_limit);
+            roots.push_back(std::move(mask));
+            roots.push_back(std::move(blocks));
+        }
+        mx::eval(roots);
+        roots.clear();
+    }
+
+    // MLX binds inputs below eight elements in constant memory. One row of
+    // selector metadata is constant, while two rows use a device binding.
+    // Use eight compact blocks and mask words to match the real device bindings.
+    constexpr int compact_blocks = 8;
+    constexpr int mask_words = 8;
+    const int compact_width = compact_blocks * block;
+    const int stride = cfg.packed_index_k_bytes_per_row();
+    const std::array<Array, 1> slabs{mx::zeros({compact_width, stride}, mx::uint8)};
+    const std::array<int32_t, 2> slab_ids{0, 0}, src_rows{0, 1};
+    for (const int rows : {1, 2}) {
+        for (const int width : {kIndexerTopkShortThreshold + 1, kIndexerTopkSegmentedThreshold + 1}) {
+            if (width > cfg.max_position_embeddings) break;
+            const std::vector<int32_t> visible(rows, width);
+            const auto ranks = mx::full({rows, width}, 0x7FFF, mx::uint16);
+            roots.push_back(indexer_topk_ragged_hist_gpu(ranks, visible, cfg.index_topk));
+        }
+        const std::vector<int32_t> visible(rows, compact_width);
+        const auto query = mx::zeros({rows, cfg.index_n_heads, cfg.index_head_dim}, mx::bfloat16);
+        const auto weight = mx::ones({rows, cfg.index_n_heads}, mx::bfloat16);
+        const auto mask = mx::full({rows, mask_words}, UINT32_MAX, mx::uint32);
+        const auto blocks = mx::tile(mx::reshape(mx::arange(0, compact_blocks, mx::int32), {1, compact_blocks}),
+                                     {rows, 1});
+        const auto scores = indexer_score_nax_cohort_chunk_gpu<false>(
+            query, weight, mask, slabs, visible, std::span(slab_ids).first(rows), std::span(src_rows).first(rows),
+            compact_width, true, block, mask_words, stride, cfg.index_k_group_size, &blocks);
+        if (rows == 1) {
+            roots.push_back(indexer_score_nax_cohort_chunk_gpu<false>(
+                query, weight, mask, slabs, visible, std::span(slab_ids).first(1), std::span(src_rows).first(1),
+                compact_width, true, block, mask_words, stride, cfg.index_k_group_size, nullptr).front());
+        }
+        roots.push_back(indexer_topk_ragged_hist_gpu(scores.front(), visible,
+                                                   std::min(cfg.index_topk, compact_width), &blocks, block));
+        mx::eval(roots);
+        roots.clear();
+    }
+}
+
 struct RestorePrewarmCalls {
     uint64_t saved_affine;
     uint64_t saved_shared;
@@ -3226,6 +3288,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         if (!roots.empty()) {
             mx::eval(roots);
             clear_temps();
+            prewarm_long_indexer(cfg);
             mx::synchronize();
             mx::clear_cache();
         } else {
