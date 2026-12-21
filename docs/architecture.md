@@ -264,6 +264,13 @@ reduce graph at 0 ULP. Set `VESPERFORGE_DSV41_INDEXER_BM64=0` to measure
 16-row NAX tiles, or `VESPERFORGE_DSV41_INDEXER_NAX=0` to measure the stock
 graph.
 
+On NAX GPUs, a single session verifying two to eight consecutive rows keeps
+those rows in one dense scorer chunk. Each threadgroup unpacks a 32-key FP4 tile
+once and scores every row against it in the single-row accumulation order.
+The chunk keeps each row's own causal limit and emits the same 16-bit ranks,
+including block maxima at the candidate source. Long contexts can share a tile
+because these rows need only a few padding entries.
+
 On NAX GPUs, prefill with at least 16 query rows and 65,536 visible keys lets
 candidate consumers reuse the source layer's sorted blocks and gather only
 those keys for each query row. The consumers keep the full selector's

@@ -385,11 +385,12 @@ void test_dispatch_and_guards() {
     require_true(indexer_choose_segments(200000, 4) == 16, "W=4 200K must use 16 segments");
     require_true(indexer_choose_segments(1048576, 1) == 32, "W=1 1M must cap at 32 segments");
 
-    auto chunk_sizes = [](const std::vector<IndexerCohortChunkItem>& items, int compact_slots) {
+    auto chunk_sizes = [](const std::vector<IndexerCohortChunkItem>& items, int compact_slots,
+                          bool single_session = false) {
         std::vector<int> out;
         size_t pos = 0;
         while (pos < items.size()) {
-            const size_t end = indexer_cohort_next_chunk_end(items, pos, compact_slots);
+            const size_t end = indexer_cohort_next_chunk_end(items, pos, compact_slots, single_session);
             require_true(end > pos, "chunker must make progress");
             out.push_back(static_cast<int>(end - pos));
             pos = end;
@@ -426,6 +427,30 @@ void test_dispatch_and_guards() {
         auto w4r4_1m = make_4x4(1000000, false);
         require_true(chunk_sizes(w4r4_1m, 16384) == std::vector<int>(16, 1),
                      "4x4 1M must still respect element budget");
+    }
+    for (const int vis : {8192, 200000, 524288, 1048576}) {
+        for (int r = 1; r <= 9; ++r) {
+            std::vector<IndexerCohortChunkItem> verify;
+            for (int i = 0; i < r; ++i) verify.push_back({&fake_slabs[0], vis - r + i + 1, false});
+            const auto sizes = chunk_sizes(verify, 16384, true);
+            if (r <= kIndexerCohortMaxSlabGroup) {
+                require_true(sizes == std::vector<int>({r}), "single-session verification stays together");
+            } else {
+                require_true(sizes == chunk_sizes(verify, 16384), "wide batch keeps the chunk budget");
+            }
+        }
+    }
+    {
+        std::vector<IndexerCohortChunkItem> verify(6, {&fake_slabs[0], 1048576, false});
+        verify.front().vis_len -= 20;
+        require_true(chunk_sizes(verify, 16384, true) == chunk_sizes(verify, 16384),
+                     "ragged visibility keeps the chunk budget");
+        verify.front() = {&fake_slabs[1], 1048576, false};
+        require_true(chunk_sizes(verify, 16384, true) == chunk_sizes(verify, 16384),
+                     "distinct slabs keep the chunk budget");
+        verify.front() = {&fake_slabs[0], 1048576, true};
+        require_true(chunk_sizes(verify, 16384, true) == chunk_sizes(verify, 16384),
+                     "compact and dense still use separate chunks");
     }
 
     auto expect_invalid = [](auto&& fn, std::string_view label) {
@@ -846,6 +871,60 @@ void test_grouped_slab_scorer_parity() {
     }
 
     std::puts("[dsv41 grouped slab scorer] cancellation, mixed-slab masked & 64K W1R5/W4R4 exact at 0 ULP");
+}
+
+void test_single_session_verify_selector_parity() {
+    constexpr int heads = 32;
+    constexpr int dim = 128;
+    constexpr int gs = 32;
+    if (!indexer_nax_route(mx::bfloat16, heads, dim, gs)) {
+        std::puts("[dsv41 single-session verify] skipped (NAX unavailable)");
+        return;
+    }
+
+    constexpr int context = 200007;
+    constexpr int period = 257;
+    constexpr int max_rows = kIndexerCohortMaxSlabGroup;
+    const auto cfg = Config::production_40();
+    const auto iq = synth_bf16({max_rows, heads, dim}, 9501u, 0.7f);
+    const auto nan_row = mx::full({1, heads}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+    const auto iw = mx::concatenate({nan_row, synth_bf16({max_rows - 1, heads}, 9502u, 0.7f)}, 0);
+    const auto tile = quant::pack_fp4_ue8m0_gpu(synth_bf16({period, dim}, 9503u, 0.7f), gs);
+    mx::eval(iq, iw, tile);
+
+    for (const int layer : {cfg.kv_sources.front(), cfg.candidate_source_layer}) {
+        Session session(cfg);
+        auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(layer))];
+        const int vis = context / cfg.compress_ratio(layer);
+        const auto packed = mx::slice(mx::tile(tile, {(vis + period - 1) / period, 1}),
+                                      {0, 0}, {vis, pool.index_stride()});
+        pool.append_gpu(mx::zeros({vis, pool.main_stride()}, mx::uint8), packed);
+        for (int rows = 2; rows <= max_rows; ++rows) {
+            const int start = context - rows;
+            std::vector<LaneSharedAttn> shared(1);
+            auto grouped = attention_select_globals_ragged_cohort_batched(
+                &iq, &iw, {start}, {rows}, layer, {&session}, shared, false);
+            require_true(grouped.batched_topk.has_value(), "verification uses the batched selector");
+            mx::eval(*grouped.batched_topk);
+            for (int r = 0; r < rows; ++r) {
+                const auto q = mx::slice(iq, {r, 0, 0}, {r + 1, heads, dim});
+                const auto w = mx::slice(iw, {r, 0}, {r + 1, heads});
+                std::vector<LaneSharedAttn> single(1);
+                const auto ref = attention_select_globals_ragged_cohort_batched(
+                    &q, &w, {start + r}, {1}, layer, {&session}, single, false);
+                require_equal_bits(std::get<1>(ref.lanes[0]), std::get<1>(grouped.lanes[r]),
+                                   "single-session verify token IDs");
+                if (layer == cfg.candidate_source_layer) {
+                    require_equal_bits(*single[0].cand_mask, shared[0].cand_by_row[r],
+                                       "single-session verify candidate mask");
+                    require_equal_bits(*single[0].cand_blocks, shared[0].cand_blocks_by_row[r],
+                                       "single-session verify candidate blocks");
+                }
+            }
+        }
+        mx::synchronize();
+    }
+    std::puts("[dsv41 single-session verify] L2 and L20 widths 2 through 8 exact at 0 ULP");
 }
 
 void test_sparse_attention_binds_one_global_slab() {
@@ -1776,6 +1855,7 @@ int main(int argc, char** argv) {
     test_stock_mlx_parity();
     test_sparse_attention_binds_one_global_slab();
     test_grouped_slab_scorer_parity();
+    test_single_session_verify_selector_parity();
     test_compact_cone_4sg_and_w16_long_parity();
     test_inline_block_keys_nan_and_mixed_compact_parity();
     return 0;

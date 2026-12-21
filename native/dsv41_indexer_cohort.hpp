@@ -41,9 +41,23 @@ struct IndexerCohortChunkItem {
 // chunk boundaries.
 inline size_t indexer_cohort_next_chunk_end(std::span<const IndexerCohortChunkItem> items,
                                             size_t pos,
-                                            int compact_slots) {
+                                            int compact_slots,
+                                            bool single_session = false) {
     if (pos >= items.size()) return pos;
     const bool compact = items[pos].compact;
+    // Keep short runs of consecutive verification rows together. Their ranks are
+    // already retained across chunks, and padding costs only a few keys per row.
+    if (single_session && pos == 0 && !compact &&
+        items.size() > 1 && items.size() <= kIndexerCohortMaxSlabGroup) {
+        const auto& first = items.front();
+        if (std::all_of(items.begin(), items.end(), [&](const auto& row) {
+                return !row.compact && row.slab == first.slab &&
+                       row.vis_len >= first.vis_len &&
+                       row.vis_len - first.vis_len < static_cast<int>(items.size());
+            })) {
+            return items.size();
+        }
+    }
     int chunk_max_kn = 0;
     int uniq_slab_count = 0;
     std::array<const void*, kIndexerCohortMaxSlabs> seen_slabs{};
@@ -2865,7 +2879,7 @@ inline CohortGlobalSelection attention_select_globals_ragged_cohort_batched(
             const bool compact = eligible[pos].compact_blocks != nullptr;
             int chunk_max_kn = compact ? compact_slots : 0;
 
-            const size_t end = indexer_cohort_next_chunk_end(chunk_items, pos, compact_slots);
+            const size_t end = indexer_cohort_next_chunk_end(chunk_items, pos, compact_slots, width == 1);
             for (size_t idx = pos; idx < end; ++idx) {
                 const auto& e = eligible[idx];
                 int32_t sid = 0;
