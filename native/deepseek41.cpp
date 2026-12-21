@@ -557,6 +557,7 @@ Array attention_single_row_cohort(const Model& model,
                                   const Array& inv_freqs,
                                   const std::vector<Session*>& sessions,
                                   std::vector<LaneSharedAttn>& shared_attns,
+                                  bool exact_lanes,
                                   int swa_valid_start, bool shard_prefill, SparseDecodeNax sparse_nax) {
     const auto& cfg = model.config;
     const auto& weights = model.weights;
@@ -587,7 +588,7 @@ Array attention_single_row_cohort(const Model& model,
 
     if (ratio > 0 && cfg.is_kv_source(layer)) {
         append_owner_projection_cohort(x, starts, std::vector<int>(starts.size(), 1), layer, sessions, weights,
-                                       attn_prefix, true, inv_freqs, profile_roots);
+                                       attn_prefix, exact_lanes, inv_freqs, profile_roots);
         if (profile_roots && !roots.empty()) {
             profile_eval(ProfilePhase::kv_append, roots);
             roots.clear();
@@ -716,8 +717,10 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const bool ragged_split = verify_split && exact_lanes && !single_rows &&
         ratio > 0 && total_n <= MAX_COHORT_VERIFY_ROWS;
     const bool cohort_split = (verify_split && single_rows) || (ragged_split && sessions.size() > 1);
-    const bool batch_single_rows = batch_positions && exact_lanes && cohort_split &&
-        single_rows && sessions.size() > 1 &&
+    const bool single_row_nax_cohort = single_rows && sessions.size() == 1 && !stock_indexer_control() &&
+        indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size);
+    const bool batch_single_rows = batch_positions && cohort_split && single_rows &&
+        ((exact_lanes && sessions.size() > 1) || single_row_nax_cohort) &&
         !skip_owner_compress && std::all_of(sessions.begin(), sessions.end(), [&](const Session* session) {
             const auto& ring = session->swa_rings[static_cast<size_t>(layer)];
             return !session->cone.active && ring.ring_size() > cfg.window_size;
@@ -783,7 +786,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         if (batch_single_rows) {
             return attention_single_row_cohort(model, layer, ap, x_attn, q_flat, wkv_all, iq_all, iw_all,
                                                start_positions, *batch_positions, inv_freqs, sessions,
-                                               shared_attns, swa_valid_start,
+                                               shared_attns, exact_lanes, swa_valid_start,
                                                shard_prefill, sparse_nax);
         }
         std::optional<Array> q_all_rot;

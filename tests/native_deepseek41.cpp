@@ -6428,7 +6428,10 @@ void test_shared_indexer_scores() {
         auto packed = quant::pack_fp4_ue8m0_gpu(k, gs);
         auto pre_k = dequant_index_k_bf16_gpu(packed, dim, gs);
         mx::eval(packed, pre_k);
-        for (int rows = 1; rows <= 6; ++rows) {
+        const std::vector<int> row_counts = mx::metal::is_nax_available()
+            ? std::vector<int>{1, 2, 4, 6, 12, 16}
+            : std::vector<int>{1, 2, 3, 4, 5, 6};
+        for (const int rows : row_counts) {
             const int start = width * ratio - rows;
             auto q = quant::fp4_ue8m0_bf16_gpu(
                 synth_array({rows, heads, dim}, mx::bfloat16, 993u, 0.7f), gs);
@@ -6460,7 +6463,8 @@ void test_shared_indexer_scores() {
                 require_true(mx::array_equal(picks, select_topk_gpu(want_s, want_k, topk)).item<bool>(),
                              "shared indexer top-k must match one-row MLX picks");
                 if (width == 517) {
-                    require_true(mx::array_equal(picks, mx::reshape(mx::arange(topk), {1, topk})).item<bool>(),
+                    const int expected_k = std::min(topk, vis);
+                    require_true(mx::array_equal(picks, mx::reshape(mx::arange(expected_k), {1, expected_k})).item<bool>(),
                                  "shared indexer must prefer lower IDs at a tied top-k boundary");
                     if (vis == width) {
                         const float tail = mx::slice(got_s, {0, vis - 1}, {1, vis}).item<float>();
@@ -6472,7 +6476,7 @@ void test_shared_indexer_scores() {
             restore_control();
         }
     }
-    std::puts("[shared indexer] scores, keys and top-512 exact for 1 to 6 rows");
+    std::puts("[shared indexer] scores, keys and top-512 exact for 1 to 16 rows");
 }
 
 void test_sharded_indexer_topk() {

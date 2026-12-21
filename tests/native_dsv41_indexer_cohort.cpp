@@ -429,7 +429,7 @@ void test_dispatch_and_guards() {
                      "4x4 1M must still respect element budget");
     }
     for (const int vis : {8192, 200000, 524288, 1048576}) {
-        for (int r = 1; r <= 9; ++r) {
+        for (int r = 1; r <= kIndexerCohortMaxSlabGroup + 1; ++r) {
             std::vector<IndexerCohortChunkItem> verify;
             for (int i = 0; i < r; ++i) verify.push_back({&fake_slabs[0], vis - r + i + 1, false});
             const auto sizes = chunk_sizes(verify, 16384, true);
@@ -882,49 +882,71 @@ void test_single_session_verify_selector_parity() {
         return;
     }
 
-    constexpr int context = 200007;
     constexpr int period = 257;
-    constexpr int max_rows = kIndexerCohortMaxSlabGroup;
+    constexpr int max_rows = 16;
     const auto cfg = Config::production_40();
-    const auto iq = synth_bf16({max_rows, heads, dim}, 9501u, 0.7f);
+    const auto iq_base = synth_bf16({max_rows - 2, heads, dim}, 9501u, 0.7f);
+    // Row 0: random bf16; Row 1: zero query (all-equal tied scores); Row 2: NaN weight boundary; Rows 3..15: random bf16.
+    const auto iq = mx::concatenate({mx::slice(iq_base, {0, 0, 0}, {1, heads, dim}),
+                                     mx::zeros({1, heads, dim}, mx::bfloat16),
+                                     synth_bf16({1, heads, dim}, 9504u, 0.7f),
+                                     mx::slice(iq_base, {1, 0, 0}, {max_rows - 2, heads, dim})}, 0);
+    const auto iw_base = synth_bf16({max_rows - 2, heads}, 9502u, 0.7f);
     const auto nan_row = mx::full({1, heads}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
-    const auto iw = mx::concatenate({nan_row, synth_bf16({max_rows - 1, heads}, 9502u, 0.7f)}, 0);
+    const auto tie_w = mx::ones({1, heads}, mx::bfloat16);
+    const auto iw = mx::concatenate({mx::slice(iw_base, {0, 0}, {1, heads}),
+                                     tie_w,
+                                     nan_row,
+                                     mx::slice(iw_base, {1, 0}, {max_rows - 2, heads})}, 0);
     const auto tile = quant::pack_fp4_ue8m0_gpu(synth_bf16({period, dim}, 9503u, 0.7f), gs);
     mx::eval(iq, iw, tile);
 
-    for (const int layer : {cfg.kv_sources.front(), cfg.candidate_source_layer}) {
-        Session session(cfg);
-        auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(layer))];
-        const int vis = context / cfg.compress_ratio(layer);
-        const auto packed = mx::slice(mx::tile(tile, {(vis + period - 1) / period, 1}),
-                                      {0, 0}, {vis, pool.index_stride()});
-        pool.append_gpu(mx::zeros({vis, pool.main_stride()}, mx::uint8), packed);
-        for (int rows = 2; rows <= max_rows; ++rows) {
-            const int start = context - rows;
-            std::vector<LaneSharedAttn> shared(1);
-            auto grouped = attention_select_globals_ragged_cohort_batched(
-                &iq, &iw, {start}, {rows}, layer, {&session}, shared, false);
-            require_true(grouped.batched_topk.has_value(), "verification uses the batched selector");
-            mx::eval(*grouped.batched_topk);
-            for (int r = 0; r < rows; ++r) {
-                const auto q = mx::slice(iq, {r, 0, 0}, {r + 1, heads, dim});
-                const auto w = mx::slice(iw, {r, 0}, {r + 1, heads});
-                std::vector<LaneSharedAttn> single(1);
-                const auto ref = attention_select_globals_ragged_cohort_batched(
-                    &q, &w, {start + r}, {1}, layer, {&session}, single, false);
-                require_equal_bits(std::get<1>(ref.lanes[0]), std::get<1>(grouped.lanes[r]),
-                                   "single-session verify token IDs");
-                if (layer == cfg.candidate_source_layer) {
-                    require_equal_bits(*single[0].cand_mask, shared[0].cand_by_row[r],
-                                       "single-session verify candidate mask");
-                    require_equal_bits(*single[0].cand_blocks, shared[0].cand_blocks_by_row[r],
-                                       "single-session verify candidate blocks");
+    for (const int context : {8192, 65536, 200007}) {
+        for (const int layer : {cfg.kv_sources.front(), cfg.candidate_source_layer}) {
+            Session session(cfg);
+            auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(layer))];
+            const int ratio = cfg.compress_ratio(layer);
+            const int vis = context / ratio;
+            const auto packed = mx::slice(mx::tile(tile, {(vis + period - 1) / period, 1}),
+                                          {0, 0}, {vis, pool.index_stride()});
+            pool.append_gpu(mx::zeros({vis, pool.main_stride()}, mx::uint8), packed);
+            const std::array<int, 5> widths{1, 4, 6, 12, 16};
+            for (const int rows : widths) {
+                const int start = context - rows;
+                const auto iq_sub = mx::slice(iq, {0, 0, 0}, {rows, heads, dim});
+                const auto iw_sub = mx::slice(iw, {0, 0}, {rows, heads});
+                std::vector<LaneSharedAttn> shared(1);
+                auto grouped = attention_select_globals_ragged_cohort_batched(
+                    &iq_sub, &iw_sub, {start}, {rows}, layer, {&session}, shared, false);
+                require_true(grouped.batched_topk.has_value(), "verification uses the batched selector");
+                mx::eval(*grouped.batched_topk);
+                for (int r = 0; r < rows; ++r) {
+                    const auto q = mx::slice(iq_sub, {r, 0, 0}, {r + 1, heads, dim});
+                    const auto w = mx::slice(iw_sub, {r, 0}, {r + 1, heads});
+                    std::vector<LaneSharedAttn> stock_shared(1);
+                    const auto stock = attention_select_globals(
+                        &q, &w, start + r, 1, layer, session, stock_shared[0], false);
+                    require_equal_bits(std::get<1>(stock), std::get<1>(grouped.lanes[static_cast<size_t>(r)]),
+                                       "single-session verify vs stock argpartition token IDs");
+                    if (layer == cfg.candidate_source_layer) {
+                        const Array& got_mask = (rows == 1) ? *shared[0].cand_mask
+                                                            : shared[0].cand_by_row[static_cast<size_t>(r)];
+                        require_equal_bits(*stock_shared[0].cand_mask, got_mask,
+                                           "single-session verify vs stock argpartition candidate mask");
+                        if (stock_shared[0].cand_blocks.has_value()) {
+                            const Array& got_blocks = (rows == 1)
+                                                          ? *shared[0].cand_blocks
+                                                          : shared[0].cand_blocks_by_row[static_cast<size_t>(r)];
+                            require_equal_bits(*stock_shared[0].cand_blocks, got_blocks,
+                                               "single-session verify vs stock argpartition candidate blocks");
+                        }
+                    }
                 }
             }
+            mx::synchronize();
         }
-        mx::synchronize();
     }
-    std::puts("[dsv41 single-session verify] L2 and L20 widths 2 through 8 exact at 0 ULP");
+    std::puts("[dsv41 single-session verify] L2 and L20 widths 1, 4, 6, 12, 16 at 8K/64K/200K exact at 0 ULP vs argpartition");
 }
 
 void test_sparse_attention_binds_one_global_slab() {

@@ -7465,13 +7465,13 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows_after_swa(
                 }
 
                 std::optional<std::pair<Array, Array>> shared_scores;
-                if (!uses_cands && seqlen > 1 && seqlen <= 6 &&
+                if (!uses_cands && seqlen > 1 && seqlen <= 16 &&
                     iq.shape(1) == 32 && iq.shape(2) == 128 && iq.dtype() == mx::bfloat16 &&
                     (start_pos + 1) / ratio >= 256) {
                     if (nax_indexer) {
                         shared_scores = indexer_shared_nax_scores_gpu(
                             iq, iw, idx_k_full, start_pos, ratio, cfg.index_k_group_size);
-                    } else if (pre_dequant_k && !mx::metal::is_nax_available()) {
+                    } else if (seqlen <= 6 && pre_dequant_k && !mx::metal::is_nax_available()) {
                         shared_scores = indexer_shared_simd_scores_gpu(iq, iw, *pre_dequant_k, start_pos, ratio);
                     }
                 }
