@@ -2911,19 +2911,10 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             const int dim = cfg.hidden_size;
             const int k = streams * dim;
             const Array fn = mx::zeros({24, k}, mx::float32);
-            const Array sc = mx::zeros({3}, mx::float32);
-            const Array bs = mx::zeros({24}, mx::float32);
             const Array residual = mx::contiguous(mx::zeros({8, streams, dim}, mx::bfloat16));
-            const Array nw_bf16 = mx::ones({dim}, mx::bfloat16);
-            const Array nw_f32 = mx::ones({dim}, mx::float32);
             for (int rows = 1; rows <= 8; ++rows) {
-                const Array h = mx::contiguous(mx::slice(residual, {0, 0, 0}, {rows, streams, dim}));
-                const Array pre = mx::contiguous(make_identity_pre_mix(rows, streams));
-                roots.push_back(detail::hc_proj_tiled_gpu(h, fn, rows, k));
-                roots.push_back(detail::hc_pre_mixes_decode_gpu(
-                    h, fn, sc, bs, pre, nw_bf16, rows, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters)[3]);
-                roots.push_back(detail::hc_pre_mixes_decode_gpu(
-                    h, fn, sc, bs, pre, nw_f32, rows, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters)[3]);
+                roots.push_back(detail::hc_proj_tiled_gpu(
+                    mx::slice(residual, {0, 0, 0}, {rows, streams, dim}), fn, rows, k));
             }
 
             // MLX specializes the mix buffers by address space at eight elements.
@@ -2932,7 +2923,9 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 const Array pre = make_identity_pre_mix(rows, streams);
                 const Array post = mx::zeros({rows, streams}, mx::float32);
                 const Array comb = mx::zeros({rows, streams, streams}, mx::float32);
-                for (const Array& weight : {nw_bf16, nw_f32}) {
+                for (const auto dtype : {mx::bfloat16, mx::float32}) {
+                    const Array weight = mx::ones({dim}, dtype);
+                    roots.push_back(detail::hc_pre_norm_rms_gpu(h, pre, weight, rows, cfg.norm_eps).first);
                     roots.push_back(detail::hc_post_pre_norm_rms_gpu(
                         zeros_for(rows, dim), h, post, comb, pre, weight, rows, cfg.norm_eps).x_out);
                 }
@@ -3033,8 +3026,8 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
         if (has_nax && cfg.shared_experts > 0) {
             std::set<std::tuple<TrellisCode, int, int, int, bool>> trellis_paired_shapes;
-            for (int layer = 0; layer < cfg.num_layers; ++layer) {
-                const std::string sp = model.layer_key(layer) + ".ffn.shared_experts";
+            auto warm_paired_shared = [&](const std::string& base) {
+                const std::string sp = base + ".ffn.shared_experts";
                 const auto* tr1 = weights.trellis_linear(sp + ".w1");
                 const auto* tr3 = weights.trellis_linear(sp + ".w3");
                 if (tr1 && tr3 &&
@@ -3046,6 +3039,14 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                             roots.push_back(std::move(*out));
                         }
                     }
+                }
+            };
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                warm_paired_shared(model.layer_key(layer));
+            }
+            if (cfg.has_dspark()) {
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    warm_paired_shared(model.key("mtp." + std::to_string(s)));
                 }
             }
         }

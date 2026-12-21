@@ -524,22 +524,23 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
                 hc_pre_norm(h, pre_in, norm_weight, cfg.norm_eps)};
     }
 
+    constexpr int k_dim = hc * dim;
     auto h_bf = mx::contiguous(h);
     auto pre_c = mx::contiguous(pre_in);
     auto w_c = mx::contiguous(norm_weight);
     auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
 
-    auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
-    auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
     if (n > 8) {
+        auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
+        auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
         auto res = detail::hc_pre_mixes_prefill_gpu(
             h_bf, fn_f32, sc_f32, bs_f32, pre_c, w_c, n, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
         return {{res[0], res[1], res[2]}, res[3]};
     }
 
-    auto res = detail::hc_pre_mixes_decode_gpu(
-        h_bf, fn_f32, sc_f32, bs_f32, pre_c, w_c, n, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
-    return {{res[0], res[1], res[2]}, res[3]};
+    auto [x_out, rsqrt_val] = detail::hc_pre_norm_rms_gpu(h_bf, pre_c, w_c, n, cfg.norm_eps);
+    auto proj = detail::hc_proj_tiled_gpu(h_bf, fn_f32, n, k_dim);
+    return {hc_split_sinkhorn(proj, rsqrt_val, hc_scale, hc_base, n, cfg), x_out};
 }
 
 inline Array hc_post_stock(const Array& x, const Array& residual, const Array& post, const Array& comb) {

@@ -872,30 +872,25 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     require(gpu::nax_fuses_rotation(3, 2048, 512), "m_cap=3 kr=2048 must fuse rotation");
     require(!gpu::nax_fuses_rotation(4, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
     require(!gpu::nax_fuses_rotation(6, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
-    // Verify nax_split_k and nax_rows_supported across legal Trellis dense shapes.
+    // Verify nax_split_k and nax_rows_supported (K=2304 -> KR=2304, N=128, rot=512/2048/8192).
     {
         std::mt19937 rng(777);
-        for (const Shape shape : {
-                 Shape{128, 512, 128},
-                 Shape{128, 1024, 512},
-                 Shape{128, 1280, 256},
-                 Shape{128, 2048, 2048},
-                 Shape{128, 2304, 256},
-                 Shape{128, 5120, 1024},
-                 Shape{128, 8192, 4096},
-                 Shape{128, 8192, 8192},
-                 Shape{5120, 2304, 256},
+        for (const auto& [shape, want_kr] : {
+                 std::pair{Shape{128, 512, 128}, 512},
+                 std::pair{Shape{128, 1024, 512}, 1024},
+                 std::pair{Shape{128, 1280, 256}, 1280},
+                 std::pair{Shape{128, 2048, 2048}, 2048},
+                 std::pair{Shape{128, 2304, 256}, 2304},
+                 std::pair{Shape{128, 5120, 1024}, 1024},
+                 std::pair{Shape{128, 8192, 4096}, 2048},
+                 std::pair{Shape{128, 8192, 8192}, 2048},
+                 std::pair{Shape{5120, 2304, 256}, 2304},
              }) {
             vf::TrellisLinearEntry tr{
                 TrellisCode::T2p5, shape.n, shape.k, shape.rot,
                 Array(0), Array(0), Array(0), Array(0), Array(0),
             };
-            const int xg = gpu::rotation_group(shape.rot);
-            for (int r : {1, 4, 6, 16}) {
-                const int kr = gpu::nax_split_k(tr, r);
-                require(kr > 0 && shape.k % kr == 0 && kr % 128 == 0 && kr % xg == 0,
-                        "nax_split_k returned illegal kr");
-            }
+            require(gpu::nax_split_k(tr) == want_kr, "nax_split_k mismatch");
             require(gpu::nax_rows_supported(tr), "nax_rows_supported must accept all legal Trellis dense shapes");
         }
         // Repeated consecutive nax_rows calls (batched in one eval and sequential evals) must not
@@ -1020,7 +1015,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
                 }
                 mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
                           tr3.words, tr3.rscale, tr3.signs_concat});
-                require(gpu::nax_split_k(tr1, tc.rows) == tc.shape.k, "single-split case must use kr == K");
+                require(gpu::nax_split_k(tr1) == tc.shape.k, "single-split case must use kr == K");
                 require(gpu::nax_can_fuse_rotation(tr1, tc.rows, tc.shape.k) == tc.expect_fused,
                         "single-split case fused flag mismatch");
                 require(gpu::same_input_signs(tr1, tr3) == same_isign, "single-split same_input_signs mismatch");

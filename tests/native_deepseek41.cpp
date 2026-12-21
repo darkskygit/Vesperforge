@@ -449,11 +449,11 @@ void test_hc_mixes_zero_ulp() {
                                (use_bf16_w ? " BF16w" : " FP32w");
             const auto combined = hc_mixes_and_pre_norm(x, fn, sc, bs, pre_in, nw, cfg, true);
             if (rows >= 1) {
-                const char* expected_prim = (rows <= 8) ? "Dsv41HcDecodeFused" : "CustomKernel";
+                const size_t expected_siblings = (rows <= 8) ? 1u : 3u;
                 require_true(combined.x_norm.has_primitive() &&
-                                 std::string_view(combined.x_norm.primitive().name()) == expected_prim &&
-                                 combined.x_norm.siblings().size() == 3u,
-                             label + " must dispatch fused mHC primitive");
+                                 std::string_view(combined.x_norm.primitive().name()) == "CustomKernel" &&
+                                 combined.x_norm.siblings().size() == expected_siblings,
+                             label + " must dispatch fused CustomKernel");
             }
             check(combined.mix, exp_mix, label);
             if (rows == 0) {
@@ -8987,10 +8987,9 @@ void test_decode_kernel_prewarm() {
     const size_t expected_moe_dispatches =
         moe_fused::enabled() ? (moe_fused::batch_enabled() ? (3u * 2u + 2u + 2u * 3u) : 3u) : 0u;
     const size_t expected_hc_dispatches = 2u * 2u;
-    // Eight mHC projection row counts, eight fused decode entry row counts per weight type,
-    // two post-pre-norm row counts per weight type, four gate tails, two query RoPE paths,
-    // and two SWA widths per norm type.
-    const size_t expected_fused_dispatches = 8u + 8u * 2u + 2u * 2u + 4u + 2u + 2u * 2u;
+    // Eight mHC projection row counts, two mHC norm kernels with two row counts and two weight types,
+    // four gate tails, two query RoPE paths, and two SWA widths per norm type.
+    const size_t expected_fused_dispatches = 8u + 2u * 2u * 2u + 4u + 2u + 2u * 2u;
     const auto& geom = model.config;
     const size_t expected_cone_dispatches =
         indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;

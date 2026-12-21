@@ -964,45 +964,11 @@ inline bool nax_can_fuse_rotation(const TrellisLinearEntry& tr, int rows, int kr
     return rot_ok && nax_fuses_rotation(rows, kr, xg);
 }
 
-inline int nax_split_k(const TrellisLinearEntry& tr, int rows = 1) {
+inline int nax_split_k(const TrellisLinearEntry& tr) {
     const int xg = rotation_group(tr.rot_in);
-    int kr = tr.k;
-    if (tr.rot_in >= 2048 && tr.k % 2048 == 0 && 2048 % xg == 0) {
-        kr = 2048;
-    } else if (tr.k % 1024 == 0 && tr.rot_in <= 1024 && 1024 % xg == 0) {
-        kr = 1024;
-    }
-    const int blocks = tr.n / 128;
-    const int splits = tr.k / kr;
-    constexpr int max_fine_splits = 16;
-    if (tr.k <= 8192 && (blocks * splits < 128 || !nax_can_fuse_rotation(tr, rows, kr))) {
-        const int unit = (tr.rot_in <= 512) ? std::max(xg, tr.rot_in) : xg;
-        // Prefer the largest legal divisor of K (multiple of unit) that restores fused rotation.
-        if (tr.rot_in <= 512 && !nax_can_fuse_rotation(tr, rows, kr)) {
-            for (int cand = kr - unit; cand >= unit; cand -= unit) {
-                if (tr.k % cand == 0 && cand % 128 == 0 && tr.k / cand <= max_fine_splits &&
-                    nax_can_fuse_rotation(tr, rows, cand)) {
-                    kr = cand;
-                    break;
-                }
-            }
-        }
-        // When rotation is already unfused (device rotate), finer split-K improves occupancy
-        // at zero extra scratch cost. When fused, only split if total TGs < 128 and fusion stays intact.
-        const bool already_unfused = !nax_can_fuse_rotation(tr, rows, kr);
-        if (already_unfused || blocks * (tr.k / kr) < 128) {
-            const int min_kr = (tr.rot_in <= 512) ? std::max(xg, tr.rot_in) : xg;
-            int best = kr;
-            for (int cand = kr - min_kr; cand >= min_kr; cand -= min_kr) {
-                if (tr.k % cand != 0 || cand % 128 != 0 || tr.k / cand > max_fine_splits) continue;
-                if (!already_unfused && !nax_can_fuse_rotation(tr, rows, cand)) continue;
-                best = cand;
-                if (!already_unfused && blocks * (tr.k / best) >= 128) break;
-            }
-            kr = best;
-        }
-    }
-    return kr;
+    if (tr.rot_in >= 2048 && tr.k % 2048 == 0 && 2048 % xg == 0) return 2048;
+    if (tr.k % 1024 == 0 && tr.rot_in <= 1024 && 1024 % xg == 0) return 1024;
+    return tr.k;
 }
 
 inline std::optional<int> nax_scratch_size_checked(int n, int rows, int splits, int xgroups) {
@@ -1272,7 +1238,7 @@ inline array nax_rows(const TrellisLinearEntry& tr, const array& x) {
     if (rows > nax_tile_rows && tile_aligned) {
         return dense_prefill_nax(tr, rotate(tr, x), rows);
     }
-    return nax_rows_with_kr(tr, x, nax_split_k(tr, rows));
+    return nax_rows_with_kr(tr, x, nax_split_k(tr));
 }
 
 inline thread_local uint64_t nax_paired_swiglu_calls = 0;
@@ -1803,7 +1769,7 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         !nax_rows_supported(tr1)) {
         return std::nullopt;
     }
-    const int kr = nax_split_k(tr1, rows);
+    const int kr = nax_split_k(tr1);
     const int xg = rotation_group(tr1.rot_in);
     const int splits = tr1.k / kr;
     const int xgroups = tr1.k / xg;
