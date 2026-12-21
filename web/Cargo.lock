@@ -1231,7 +1231,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "vf-desktop"
-version = "0.0.62"
+version = "0.0.63"
 dependencies = [
  "libc",
  "objc2 0.6.5",
@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "vf-gpui"
-version = "0.0.62"
+version = "0.0.63"
 dependencies = [
  "serde",
  "serde_json",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "vf-harness-proto"
-version = "0.0.62"
+version = "0.0.63"
 dependencies = [
  "serde",
  "serde_json",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "vf-web"
-version = "0.0.62"
+version = "0.0.63"
 dependencies = [
  "serde",
  "serde_json",
