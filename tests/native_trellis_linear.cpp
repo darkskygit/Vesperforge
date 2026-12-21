@@ -503,6 +503,60 @@ void test_nax_prefill_poisoned_pool() {
         std::cout << "NaN-poisoned NAX prefill pool N=" << n << " K=" << k
                   << " M={17,31,33,63,65,99} 0-ULP passed\n";
     }
+    for (const Shape shape : {Shape{1024, 1280, 256}, Shape{512, 2304, 256}}) {
+        const auto [n, k, rot] = shape;
+        constexpr int rows = 1025;
+        std::mt19937 rng(1937u + uint32_t(n));
+        auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        const int xgroups = k / gpu::rotation_group(rot);
+        std::vector<Bf> values(size_t(rows) * k);
+        for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
+        const Array x(values.data(), {rows, k}, mx::bfloat16);
+        const auto clean = gpu::dense_prefill_exact(tr, x);
+        mx::eval(clean);
+        mx::synchronize();
+        const auto label = "NAX prefill preunpack poisoned pool N=" + std::to_string(n) +
+                           " K=" + std::to_string(k) + " M=" + std::to_string(rows);
+
+        std::vector<uintptr_t> byte_buffers, half_buffers, float_buffers;
+        {
+            std::vector<mx::allocator::Data> seeded;
+            auto& allocator = mx::allocator::allocator();
+            const auto seed = [&]<typename Bits>(size_t count, Bits bits, std::vector<uintptr_t>& addresses) {
+                size_t old_cache;
+                do {
+                    old_cache = mx::get_cache_memory();
+                    auto data = mx::allocator::malloc(count * sizeof(Bits));
+                    auto buffer = data.buffer();
+                    auto* ptr = static_cast<Bits*>(buffer.raw_ptr());
+                    std::fill_n(ptr, allocator.size(buffer) / sizeof(Bits), bits);
+                    addresses.push_back(reinterpret_cast<uintptr_t>(ptr));
+                    seeded.push_back(std::move(data));
+                } while (mx::get_cache_memory() < old_cache);
+            };
+            seed(size_t(n) * size_t(k), uint8_t(0xffu), byte_buffers);
+            seed(size_t(rows) * n, uint16_t(0x7fc0), half_buffers);
+            seed(size_t(rows) * k, uint16_t(0x7fc0), half_buffers);
+            seed(size_t(rows) * xgroups, uint32_t(0x7fc00000), float_buffers);
+            mx::synchronize();
+        }
+        const uint64_t before_preunpack = gpu::nax_prefill_preunpack_calls;
+        const auto actual = gpu::dense_prefill_nax(tr, gpu::rotate(tr, x), rows);
+        mx::eval(actual);
+        mx::synchronize();
+        require(gpu::nax_prefill_preunpack_calls == before_preunpack + 1u,
+                label + " must hit preunpack path");
+        const auto reused = [&](const auto* ptr, const std::vector<uintptr_t>& seeds) {
+            return std::find(seeds.begin(), seeds.end(), reinterpret_cast<uintptr_t>(ptr)) != seeds.end();
+        };
+        require(reused(actual.data<Bf>(), half_buffers), label + " output must reuse poisoned memory");
+        const auto got = std::span(actual.data<Bf>(), actual.size());
+        for (const auto value : got) require(std::isfinite(float(value)), label + " finite output");
+        equal_bits(got, {clean.data<Bf>(), clean.size()}, label);
+        std::cout << "NaN-poisoned NAX prefill preunpack pool N=" << n << " K=" << k
+                  << " M=1025 0-ULP passed\n";
+    }
 }
 
 void test_exact_prefill_poisoned_pool() {
@@ -787,14 +841,32 @@ void test_nax_prefill(std::span<const TrellisCode> codes) {
     for (const auto shape : wide_shapes) {
         run_shape(TrellisCode::T2p5, shape, wide_widths);
     }
-    // Verify M=2048 0-ULP parity on dense_prefill_nax vs scalar dense_prefill_exact and CPU project_h1.
+    // Verify M>=1024 pre-unpack and swizzled grid 0-ULP parity across all 7 codes and tail rows,
+    // including a non-multiple-of-8 N-tile count (n_tiles=11) to exercise SWIZZLE=8 tail groups.
     {
+        constexpr int long_widths[] = {1024, 1025, 2048, 4095, 4096};
+        for (const Shape shape : {Shape{1024, 1280, 256}, Shape{1408, 1280, 256}, Shape{512, 2304, 256}}) {
+            for (const auto code : codes) {
+                const uint64_t before = gpu::nax_prefill_preunpack_calls;
+                run_shape(code, shape, long_widths);
+                const bool expect_preunpack = gpu::parameters(code).fine > 0;
+                const uint64_t expected_delta = expect_preunpack ? std::size(long_widths) : 0u;
+                require(gpu::nax_prefill_preunpack_calls - before == expected_delta,
+                        "NAX prefill preunpack dispatch count mismatch");
+            }
+        }
         constexpr int m2048_widths[] = {2048};
         run_shape(TrellisCode::T2p5, {512, 512, 128}, m2048_widths);
         run_shape(TrellisCode::T2p5, {5120, 5120, 1024}, m2048_widths);
+        vf::TrellisLinearEntry oversized{
+            TrellisCode::T6, 151936, 5120, 1024,
+            Array(0), Array(0), Array(0), Array(0), Array(0),
+        };
+        require(!gpu::dense_prefill_uses_preunpack(oversized, 4096),
+                "oversized >84 MiB matrix must skip preunpack");
     }
     test_nax_prefill_poisoned_pool();
-    std::cout << "NAX prefill 100.0% 0-ULP passed (7 codes x 6 shapes M=1..256, 5 wide shapes T2p5 M=1..256, M=2048 T2p5 on 512x512 & 5120x5120, NaN pool)\n";
+    std::cout << "NAX prefill 100.0% 0-ULP passed (7 codes x 6 shapes M=1..256, 7 codes M=1024..4096 tail rows, 5 wide shapes T2p5, M=2048 T2p5 on 512x512 & 5120x5120, NaN pool)\n";
 }
 
 void test_nax_signed_zero_bits() {

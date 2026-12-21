@@ -2479,6 +2479,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_paired_swiglu;
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
+    uint64_t saved_trellis_nax_prefill_preunpack;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_shared(shared_ffn::calls),
@@ -2488,7 +2489,8 @@ struct RestorePrewarmCalls {
           saved_trellis_rows(trellis::nax_rows_calls),
           saved_trellis_paired_swiglu(trellis::nax_paired_swiglu_calls),
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
-          saved_trellis_nax_prefill(trellis::nax_prefill_calls) {}
+          saved_trellis_nax_prefill(trellis::nax_prefill_calls),
+          saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         shared_ffn::calls = saved_shared;
@@ -2499,6 +2501,7 @@ struct RestorePrewarmCalls {
         trellis::nax_paired_swiglu_calls = saved_trellis_paired_swiglu;
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
+        trellis::nax_prefill_preunpack_calls = saved_trellis_nax_prefill_preunpack;
     }
 };
 
@@ -3110,7 +3113,11 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     if (has_nax) {
                         for (const int rows : {17, 33}) {
                             const auto& x = zeros_for(rows, proj->k);
-                            roots.push_back(trellis::dense_prefill_nax(*proj, trellis::rotate(*proj, x), rows));
+                            const auto rotated = trellis::rotate(*proj, x);
+                            roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows));
+                            if (rows == 33) {
+                                roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows, true));
+                            }
                         }
                     } else {
                         roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
