@@ -2551,13 +2551,39 @@ mod tests {
             let base = format!("http://{}/v1", listener.local_addr().unwrap());
             let hits = Arc::new(AtomicUsize::new(0));
             let hits_bg = hits.clone();
+            // Reads one whole request. A load poll that the paused clock times out drops its
+            // connection unanswered, so only a complete POST takes the next scripted reply.
+            async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<String> {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let end = loop {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                    let n = sock.read(&mut buf).await.ok().filter(|&n| n > 0)?;
+                    raw.extend_from_slice(&buf[..n]);
+                };
+                let head = String::from_utf8(raw[..end].to_vec()).ok()?;
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let line = line.to_ascii_lowercase();
+                        line.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>())
+                    })
+                    .transpose()
+                    .ok()?
+                    .unwrap_or(0);
+                while raw.len() < end + length {
+                    let n = sock.read(&mut buf).await.ok().filter(|&n| n > 0)?;
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Some(head)
+            }
             tokio::spawn(async move {
                 let mut iter = responses.into_iter();
                 loop {
                     let Ok((mut sock, _)) = listener.accept().await else { break };
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                    let Some(head) = read_request(&mut sock).await else { continue };
                     if head.starts_with("GET ") {
                         let body = r#"{"state":"loaded"}"#;
                         let resp = format!(

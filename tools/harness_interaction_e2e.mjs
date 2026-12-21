@@ -189,7 +189,7 @@ function observeFrames(observeWasmEvents) {
 const MOCK_MODELS = [
   { id: "mock-1", object: "model", context_window: 131072, max_position_embeddings: 131072,
     state: "loaded", resident_wired_bytes: 21400000000, active_lanes: 0, input_modalities: ["text", "image"] },
-  { id: "mock-2", object: "model", context_window: 262144 },
+  { id: "mock-2", object: "model", context_window: 262144, max_position_embeddings: 262144 },
 ];
 
 function modelServer(state) {
@@ -509,7 +509,7 @@ async function main() {
     await mkdir(studioHome);
     const token = "fictional-interaction-fixture";
     server = launch(harnessBin, [
-      "serve", "--listen", "127.0.0.1:0", "--base-url", model, "--model", "mock-1", "--protocol", "chat",
+      "serve", "--listen", "127.0.0.1:0", "--base-url", model, "--model", "mock-1", "--model", "mock-2", "--protocol", "chat",
       "--data-dir", join(tmp, "data"), ...(webDir ? ["--web-dir", webDir] : []), "--permission-mode", "full-access",
     ], { env: { ...process.env, VESPERFORGE_HOME: studioHome, VF_HARNESS_TOKEN: token, VF_HARNESS_API_KEY: "" } });
     const base = await until("harness address", () => {
@@ -2982,6 +2982,7 @@ async function main() {
     await evaluate(`(() => {
       window.vfTeamRequests = [];
       window.vfTeamStreams = new Set();
+      window.vfTeamCommands = [];
       const nativeFetch = window.fetch;
       window.fetch = function(input, init) {
         const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
@@ -2990,7 +2991,12 @@ async function main() {
           window.vfTeamStreams.add(path);
           init.signal.addEventListener("abort", () => window.vfTeamStreams.delete(path), { once: true });
         }
-        return nativeFetch.call(this, input, init);
+        const reply = nativeFetch.call(this, input, init);
+        if (path === "/v1/commands" && typeof init?.body === "string") {
+          const { type, addr } = JSON.parse(init.body);
+          reply.then(r => window.vfTeamCommands.push({ type, session: addr?.session, status: r.status }), () => {});
+        }
+        return reply;
       };
     })()`);
     await click("sessions:open", createdTeam.lead);
@@ -3062,6 +3068,35 @@ async function main() {
     await until("back from TurnDetail restores Team split", () => hit("team:peek", viewedMember.session));
     const workerTurnGets = (await evaluate("window.vfTeamRequests")).filter(p => p.startsWith(turnPrefix)).length;
     check(workerTurnGets === 1, `finished worker TurnDetail fetches once (got ${workerTurnGets})`);
+    // A member with real turns switches its model and hands off in place from the roster context popover.
+    const memberCommand = type => evaluate(`window.vfTeamCommands.find(c => c.type === ${JSON.stringify(type)} &&
+      c.session === ${JSON.stringify(viewedMember.session)})?.status ?? null`);
+    assert((await api(memberPath)).nodes.some(node => node.kind === "user" || node.kind === "inject"),
+      "the worker has a real turn before the switch");
+    const memberBefore = (await api(teamPath)).members.find(m => m.session === viewedMember.session);
+    await click("team:context", viewedMember.session);
+    await until("worker context popover reopened", () => hit("team:context_popover"));
+    await click("team:model_menu", viewedMember.session);
+    const otherModel = await until("worker model menu lists another model", async () =>
+      (await hits()).find(h => h.action === "team:select_model" && h.payload.startsWith(`${viewedMember.session}:`) &&
+        h.payload !== `${viewedMember.session}:${memberBefore.model}`));
+    const pickedModel = otherModel.payload.slice(viewedMember.session.length + 1);
+    await click("team:select_model", otherModel.payload);
+    await until(`worker model switches to ${pickedModel}`, async () => await memberCommand("select_model") !== null &&
+      (await api(teamPath)).members.find(m => m.session === viewedMember.session)?.model === pickedModel);
+    check(await memberCommand("select_model") === 200, `worker select_model returns 200 (got ${await memberCommand("select_model")})`);
+    check(!(await hit("team:select_model")), "picking a model closes the worker model menu");
+    if (!(await hit("team:context_popover"))) await click("team:context", viewedMember.session);
+    await until("worker context popover offers Hand off now", () => hit("team:handoff_now", viewedMember.session));
+    await click("team:handoff_now", viewedMember.session);
+    const memberHandoff = await until("worker handoff checkpoint committed", async () =>
+      (await api(memberPath)).nodes.find(node => node.kind === "compaction"));
+    check(await memberCommand("compact") === 200, `worker compact returns 200 (got ${await memberCommand("compact")})`);
+    check(memberHandoff.meta.after > 0, "the worker handoff records its new size");
+    const memberAfter = (await api(teamPath)).members.find(m => m.session === viewedMember.session);
+    check(memberAfter?.status !== "exited" && memberAfter?.model === pickedModel,
+      "the worker keeps its session and picked model after the handoff");
+    check(!(await hit("team:context_popover")), "Hand off now closes the worker context popover");
     await click("team:peek", createdTeam.lead);
     await until("switching back to Lead releases the member SSE", () => evaluate(
       `!window.vfTeamStreams.has(${JSON.stringify(memberPath + "/events")}) && window.vfTeamStreams.size === 2`));

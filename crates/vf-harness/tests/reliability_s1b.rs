@@ -541,7 +541,9 @@ const LENGTH_REPLY: &str = concat!(
     "data: [DONE]\n\n",
 );
 
-#[tokio::test(start_paused = true)]
+// Real loopback HTTP with no timer of its own. On the paused clock an idle wait for a socket jumps
+// straight to the model list read timeout, so this test keeps the real clock.
+#[tokio::test]
 async fn dynamic_catalog_excludes_non_chat_models_and_persists_length_from_the_provider() {
     let (base, upstream) = spawn(
         Router::new()
