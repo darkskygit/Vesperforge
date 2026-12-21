@@ -53,7 +53,7 @@ function saveBlock(mutation, args, options = {}) {
     if (input.sequence == null) block.sequence = null
     else {
       if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
-      block.sequence = input.sequence.map(node => normalizeSequenceNode(node, true))
+      block.sequence = normalizeSequence(input.sequence, true)
     }
   }
   if (owns(input, "layout")) {
@@ -209,50 +209,6 @@ function checkAutoAttach(slot) {
   }
 }
 
-function orderProjection(data, nodes, asset) {
-  return nodes.map((node, index) => {
-    const join = joinKindOf(node.join_before)
-    const joinText = node.join_before ?? ", "
-    if (node.kind === "block") {
-      const block = data.blocks?.[node.block_id]?.value
-      return {
-        key: `seq:${index}`, kind: "block", label: block ? `Part · ${block.name}` : `Part · ${node.block_id}`,
-        value: node.block_id, removable: true, default_options: [], default: null, allow_none: null,
-        join, join_text: joinText, edit_route: `block:${node.block_id}`,
-      }
-    }
-    if (node.kind === "slot") {
-      const slot = data.slots?.[node.slot_id]?.value
-      const options = slot ? effectiveSlotItems(data, slot).map(e => ({ value: e.candidate_id, label: e.item.label })) : []
-      const mKey = mountId(node)
-      return {
-        key: `seq:${index}`, kind: "slot", label: `Slot · ${node.label ?? slot?.label ?? node.slot_id}`,
-        value: mKey, removable: true, default_options: options,
-        default: asset.defaults?.[mKey] ?? node.default ?? slot?.default ?? [],
-        allow_none: node.allow_none ?? slot?.allow_none ?? true,
-        join, join_text: joinText, edit_route: `slot:${node.slot_id}`,
-      }
-    }
-    if (node.kind === "inline") {
-      const firstLine = (node.positive ?? "").split("\n")[0].slice(0, 60)
-      return {
-        key: `seq:${index}`, kind: "inline", label: "Text", value: firstLine, removable: true,
-        default_options: [], default: null, allow_none: null, join, join_text: joinText, edit_route: "",
-      }
-    }
-    if (node.kind === "overlays") {
-      return {
-        key: `seq:${index}`, kind: "overlays", label: "Parts from Create", value: "", removable: false,
-        default_options: [], default: null, allow_none: null, join, join_text: joinText, edit_route: "",
-      }
-    }
-    return {
-      key: `seq:${index}`, kind: "run_prompt", label: "This run", value: "", removable: false,
-      default_options: [], default: null, allow_none: null, join, join_text: joinText, edit_route: "",
-    }
-  })
-}
-
 function everywhereProjection(data, recipe, catalog) {
   const modelId = recipe.params?.model ?? recipe.model
   const model = catalog ? models(catalog).find(m => m.id === modelId) : (modelId ? { id: modelId } : null)
@@ -363,7 +319,8 @@ function pickersProjection(data, catalog) {
     models: models(catalog).map(model => ({ value: model.id, label: modelLabel(model) })),
     gallery_adapters: [{ value: "", label: "All adapters" }, ...galleryAdapters.values()],
   }, [["subjects", "shared_slots", "hidden_parts"], ["parts", "recipes"]],
-  (key, row) => key === "recipes" && (row.value === "-untitled" || row.value === (activeRecipe(data).id ?? "-untitled")))
+  (key, row) => key === "recipes" ? row.value === "-untitled" || row.value === (activeRecipe(data).id ?? "-untitled")
+    : (key === "parts" || key === "hidden_parts") && (stageFor(data).overlays ?? []).includes(row.value))
 }
 
 const PUBLISH_LIMIT = 60000
@@ -393,33 +350,6 @@ function capLists(state, groups, keep = () => false, limit = PUBLISH_LIMIT) {
     if (utf8Size(JSON.stringify(state)) <= limit) return state
   }
   fail("State is too large to display")
-}
-
-function libraryProjection(data, catalog) {
-  const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
-  const files = adapterFiles(data, catalog)
-  return capLists({
-    recipes: documents(data, "recipes").map(({ id, label, doc: { value } }) => ({
-      key: id, label, route: `recipe:${id}`,
-      count: countLabel(Array.isArray(value.sequence) ? value.sequence.filter(n => n.kind === "slot").length : (value.slots ?? []).length, "slot"),
-    })),
-    parts: documents(data, "blocks").map(({ id, label, doc: { value } }) => ({
-      key: id, label, route: `block:${id}`,
-      count: countLabel(Array.isArray(value.sequence) ? value.sequence.filter(n => n.kind === "slot").length : (value.slots ?? []).length, "slot"),
-    })),
-    slots: documents(data, "slots").filter(row => row.doc.value.shared).map(({ id, label, doc: { value } }) => ({
-      key: id, label, route: `slot:${id}`, count: countLabel(value.items.length, "item"),
-    })),
-    adapters: files.filter(row => row.references > 0 || row.registered).slice(0, 28)
-      .map(({ key, file, route, label, uses, missing, relink }) => ({
-        key, file, route, label, uses, missing, relink,
-      })),
-    subjects: documents(data, "subjects").map(({ id, path }) => ({
-      key: id, route: `subject:${id}`, label: path, count: countLabel(subjectAssetCount(data, id), "asset"),
-    })),
-    adapter_total: files.length,
-    catalog_incomplete: catalog.loras_complete === false,
-  }, [["recipes", "subjects", "parts", "slots", "adapters"]])
 }
 
 function diffLines(mutation, change) {
@@ -486,4 +416,176 @@ function diffLines(mutation, change) {
     }
   }
   return result
+}
+
+// Library index and search, and Order editing.
+let libraryQuery = ""
+// A detail edit the backend refused, shown under its control until the next open or edit.
+let detailErrors = null
+
+function subjectWords(data, ids) {
+  return (ids ?? []).flatMap(id => {
+    const subject = data.subjects?.[id]?.value
+    return subject ? [subject.name, subject.series, ...(subject.aliases ?? [])] : []
+  })
+}
+function libraryMatch(fields) {
+  const query = libraryQuery.trim().toLowerCase()
+  return !query || fields.some(field => typeof field === "string" && field.toLowerCase().includes(query))
+}
+
+// Each group lists the rows that match the query. `totals` counts them before any row is left out.
+function libraryProjection(data, catalog) {
+  const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
+  const slotCount = value => countLabel(Array.isArray(value.sequence)
+    ? value.sequence.filter(node => node.kind === "slot").length : (value.slots ?? []).length, "slot")
+  const rows = (collection, keep, row) => documents(data, collection).filter(entry => keep(entry.doc.value)
+    && libraryMatch([entry.label, entry.path, ...entry.aliases, entry.doc.value.series, ...subjectWords(data, entry.doc.value.subject_ids)]))
+    .map(entry => ({ key: entry.id, label: entry.path, ...row(entry.id, entry.doc.value) }))
+  const groups = {
+    recipes: rows("recipes", () => true, (id, value) => ({ route: `recipe:${id}`, count: slotCount(value) })),
+    parts: rows("blocks", () => true, (id, value) => ({ route: `block:${id}`, count: slotCount(value) })),
+    slots: rows("slots", value => value.shared, (id, value) => ({ route: `slot:${id}`, count: countLabel(value.items.length, "item") })),
+    subjects: rows("subjects", () => true, id => ({ route: `subject:${id}`, count: countLabel(subjectAssetCount(data, id), "asset") })),
+  }
+  const files = adapterFiles(data, catalog)
+  const adapters = files.filter(row => (row.references > 0 || row.registered)
+    && libraryMatch([row.label, row.file, ...row.aliases, ...subjectWords(data, row.subject_ids)]))
+  const totals = { ...Object.fromEntries(Object.entries(groups).map(([key, list]) => [key, list.length])), adapters: adapters.length }
+  return capLists({
+    ...groups, query: libraryQuery, totals, adapter_total: files.length, catalog_incomplete: catalog.loras_complete === false,
+    adapters: adapters.slice(0, 28).map(({ key, file, route, label, uses, missing, relink }) => ({ key, file, route, label, uses, count: uses, missing, relink })),
+  }, [["recipes", "subjects", "parts", "slots", "adapters"]])
+}
+
+function orderKey(node, index) {
+  if (node.kind === "block") return `block:${node.block_id}`
+  if (node.kind === "slot") return `slot:${mountId(node)}`
+  if (node.kind === "inline") return node.id ? `text:${node.id}` : `text:#${index}`
+  return node.kind
+}
+function orderProjection(data, nodes, asset) {
+  return nodes.map((node, index) => {
+    const row = {
+      key: orderKey(node, index), kind: node.kind, label: "", value: "", first: index === 0, last: index === nodes.length - 1, removable: node.kind !== "overlays" && node.kind !== "run_prompt",
+      join: joinKindOf(node.join_before), join_text: node.join_before ?? ", ", edit_route: "",
+    }
+    if (node.kind === "block") {
+      return { ...row, label: `Part · ${data.blocks?.[node.block_id]?.value.name ?? node.block_id}`, edit_route: `block:${node.block_id}` }
+    }
+    if (node.kind === "slot") {
+      const slot = data.slots?.[node.slot_id]?.value
+      const entries = slot ? effectiveSlotItems(data, slot) : []
+      const chosen = asset.defaults?.[mountId(node)] ?? node.default ?? slot?.default ?? []
+      return {
+        ...row, label: `Slot · ${node.label ?? slot?.label ?? node.slot_id}`, edit_route: `slot:${node.slot_id}`,
+        value: entries.filter(entry => chosen.includes(entry.candidate_id)).map(entry => entry.item.label).join(", "),
+        default_options: entries.map(entry => ({ value: entry.candidate_id, label: entry.item.label })), default: chosen,
+        multi: slot?.selection === "multi", allow_none: node.allow_none ?? slot?.allow_none ?? true,
+      }
+    }
+    if (node.kind === "inline") {
+      return { ...row, label: "Text", value: (node.positive ?? "").split("\n")[0].slice(0, 60), positive: node.positive ?? "", negative: node.negative ?? "" }
+    }
+    return { ...row, label: node.kind === "overlays" ? "Parts from Create" : "This run" }
+  })
+}
+
+function newSharedSlot(mutation, label) {
+  const name = text(label, "Slot name")
+  const id = freshId(slug(name), id => owns(mutation.data.slots, id))
+  writeSlot(mutation, id, { label: name }, null)
+  return id
+}
+function sharedSlotId(data, value) {
+  const slot = data.slots[value]?.value
+  if (!slot?.shared) fail("Choose a shared slot")
+  return slot.id
+}
+
+const JOINS = { comma: null, space: " ", line: "\n", blank: "\n\n", none: "" }
+// Order rows are addressed by key. The first edit of an older recipe writes its order and drops the old fields.
+function editOrder(mutation, args) {
+  const data = mutation.data
+  const target = args.target === "block" ? "block" : "recipe"
+  const row = assetPath(data, args.id, target)
+  const asset = clone(row.doc.value)
+  const legacy = target === "recipe" && !Array.isArray(asset.sequence)
+  if (target === "block" && !Array.isArray(asset.sequence)) fail(`Part '${asset.name}' has no order`)
+  if (legacy && (asset.slots ?? []).some(mount => mount.pinned)) fail("This recipe has a pinned slot. Replace it with a part before changing Order.")
+  const nodes = target === "recipe" ? recipeSequence(asset) : asset.sequence.map(node => ({ ...node }))
+  const index = nodes.map(orderKey).indexOf(args.path)
+  const used = new Set(nodes.map(node => node.id).filter(Boolean))
+  const fresh = base => {
+    const id = freshId(base, id => used.has(id))
+    used.add(id)
+    return id
+  }
+  for (const node of nodes) {
+    if (node.kind === "inline" && !node.id) node.id = fresh("text")
+    if (node.kind === "slot") delete node.after_prompt
+  }
+  const node = nodes[index]
+  const field = args.field
+  if (args.op === "order_add") {
+    if (field === "block") nodes.push({ kind: "block", block_id: assetPath(data, args.value, "block").id })
+    else if (field === "slot" || field === "new_slot") {
+      const slotId = field === "slot" ? sharedSlotId(data, args.value) : newSharedSlot(mutation, args.value)
+      nodes.push({ kind: "slot", slot_id: slotId, mount_id: freshId(slotId, id => nodes.some(node => node.kind === "slot" && mountId(node) === id)) })
+    } else if (field === "text") nodes.push({ kind: "inline", id: fresh("text"), positive: text(args.value, "Text") })
+    else fail("Choose a part, a shared slot, a new slot or text")
+  } else if (!node) fail("Choose a row in Order")
+  else if (field === "up" || field === "down") {
+    const to = index + (field === "up" ? -1 : 1)
+    if (to >= 0 && to < nodes.length) [nodes[index], nodes[to]] = [nodes[to], nodes[index]]
+  } else if (field === "remove") {
+    if (node.kind === "overlays" || node.kind === "run_prompt") fail(`${node.kind === "overlays" ? "Parts from Create" : "This run"} stays in every order`)
+    nodes.splice(index, 1)
+    // Recipe adapters live on a text row, so they move to the next one or keep an empty row.
+    if (target === "recipe" && node.kind === "inline" && node.adapters?.length) {
+      const host = nodes.find(other => other.kind === "inline")
+      if (host) host.adapters = [...(host.adapters ?? []), ...node.adapters]
+      else nodes.splice(index, 0, { kind: "inline", id: node.id, positive: "", adapters: node.adapters })
+    }
+  } else if (field === "join") {
+    if (!owns(JOINS, args.value)) fail("Choose how this row is joined")
+    if (JOINS[args.value] == null) delete node.join_before
+    else node.join_before = JOINS[args.value]
+  } else if (field === "positive" || field === "negative") {
+    if (node.kind !== "inline") fail("Only a Text row has its own words")
+    node[field] = typeof args.value === "string" ? args.value : fail("Enter text")
+  } else if (field === "allow_none" || field === "default") {
+    if (node.kind !== "slot") fail("Only a slot row has a default")
+    if (field === "allow_none") node.allow_none = Boolean(args.value)
+    else asset.defaults = { ...asset.defaults, [mountId(node)]: Array.isArray(args.value) ? args.value : [args.value].filter(Boolean) }
+  } else fail("Choose an Order setting")
+  asset.sequence = normalizeSequence(nodes, target === "block")
+  if (legacy) Object.assign(asset, { prefix: {}, slots: [], suffix_positive: "" })
+  mutation.set(target === "recipe" ? "recipes" : "blocks", asset.id, asset)
+  return { path: asset.name, lines: [`~ ${asset.name} / Order`] }
+}
+
+// A part without its own order keeps a plain list of slots.
+function editPartSlots(mutation, args) {
+  const block = clone(assetPath(mutation.data, args.id, "block").doc.value)
+  const slots = block.slots ?? []
+  if (args.field === "remove") {
+    if (!slots.some(mount => mountId(mount) === args.path)) fail("Choose a slot of this part")
+    block.slots = slots.filter(mount => mountId(mount) !== args.path)
+  } else {
+    const slotId = args.field === "slot" ? sharedSlotId(mutation.data, args.value) : newSharedSlot(mutation, args.value)
+    block.slots = [...slots, { slot_id: slotId, mount_id: freshId(slotId, id => slots.some(mount => mountId(mount) === id)) }]
+  }
+  mutation.set("blocks", block.id, block)
+  return { path: block.name, lines: [`~ ${block.name} / Slots`] }
+}
+
+function* editStructure(data, args, caller) {
+  const mutation = new Mutation(data)
+  const change = args.op === "part_slots" ? editPartSlots(mutation, args) : editOrder(mutation, args)
+  pruneRemovedMountPaths(mutation, change.lines)
+  pruneBlockDefaults(mutation)
+  checkGraph(data)
+  change.lines = diffLines(mutation, change)
+  return yield* commit(mutation, change, caller)
 }

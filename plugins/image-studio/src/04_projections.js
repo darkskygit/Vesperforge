@@ -88,7 +88,7 @@ function galleryAttachment(image, row) {
 function compactGalleryAttachment({ meta, ...image }) {
   return { ...image, meta: { ordinal: meta.ordinal,
     result: meta.result,
-    provenance: { ...meta.provenance, picks: meta.provenance.picks.map(pick => ({
+    provenance: { ...meta.provenance, sources: undefined, picks: meta.provenance.picks.map(pick => ({
         path: pick.path, slot_label: pick.slot_label, depth: pick.depth, pinned: pick.pinned,
         selection_label: pick.selection_label,
       })),
@@ -427,7 +427,7 @@ function* detail(data, args, catalog) {
     const settingsAvailable = Boolean(origin)
     value = {
       ...image,
-      rows: imageRows(data, image),
+      rows: imageRows(data, image), frozen: frozenProjection(data, image),
       replay_note: notes.join("\n"),
       ref: image.ordinal != null ? `#${image.ordinal}` : image.blob_hash,
       title: image.ordinal != null ? `#${image.ordinal}` : "",
@@ -492,7 +492,7 @@ function* detail(data, args, catalog) {
         }
         : adapterLookup.state)
       : null
-    value = { ...asset, ...library, target, path: asset.id ?? file, key: library?.key ?? asset.id ?? file,
+    value = { ...asset, ...library, target, path: asset.id ?? library?.key ?? file, key: library?.key ?? asset.id ?? file,
       route: library?.route ?? `adapter:${asset.id ?? file}`, asset, label: library?.label ?? asset.label,
       profile_label: library?.profile_label ?? asset.label, can_open_in_create: false,
       fields: detailFieldsProjection("adapter", asset, library),
@@ -507,10 +507,9 @@ function* detail(data, args, catalog) {
   } else {
     const row = assetPath(data, path, target, activeRecipe(data))
     const asset = row.item ?? row.doc.value
-    const payload = target === "recipe" ? asset.prefix : asset
+    const payload = target === "recipe" ? recipeAdapterNode(asset) : asset
     const attached = payload?.adapters ?? payload?.loras ?? []
-    const attachable = target === "recipe" || target === "item" || target === "block"
-    if (attached.length || attachable) catalog ??= yield* imageCatalog(true)
+    catalog ??= yield* imageCatalog(true)
     const detailModel = target === "recipe" ? (asset.params?.model ?? asset.model ?? null) : null
     const adapterRows = attached.flatMap(({ file, scale, use_sets }) => {
       const { entry } = profileFor(data, catalog, file, detailModel)
@@ -531,6 +530,7 @@ function* detail(data, args, catalog) {
         ...mount, label: mount.label ?? slot?.label ?? mount.slot_id, key: mountId(mount),
         summary: `${itemOptions.length} ${itemOptions.length === 1 ? "item" : "items"}`,
         item_labels: itemOptions.map(item => item.label).join(", "),
+        value: itemOptions.filter(item => (mount.default ?? slot?.default ?? []).includes(item.value)).map(item => item.label).join(", "),
         path: `${row.key} / ${mountId(mount)}`,
         default: mount.default ?? slot?.default ?? [], none_label: mount.none_label ?? slot?.none_label ?? "None",
         allow_none: mount.allow_none ?? slot?.allow_none, options: itemOptions,
@@ -538,7 +538,7 @@ function* detail(data, args, catalog) {
     })
     const items = asset.items?.map((item, index) => ({
       id: item.id, label: item.label, index, previous: index - 1, next: index + 1, path: `${asset.id}=${item.id}`,
-      last: index === asset.items.length - 1,
+      last: index === asset.items.length - 1, default: (asset.default ?? []).includes(item.id),
       subtitle: [...(item.slots ?? []).map(mount => data.slots[mount.slot_id]?.value.label ?? mount.slot_id),
         ...(item.loras ?? []).map(binding => binding.file)].join(", "),
     }))
@@ -554,14 +554,13 @@ function* detail(data, args, catalog) {
       regions: target === "block" ? blockDetailRegions(data, asset) : [],
       used_in: target === "slot" ? mountedIn(data, row.id).join(", ")
         : target === "block" ? blockMountedIn(data, row.id).join(", ") : "",
-      shared_options: documents(data, "slots").filter(row => row.doc.value.shared)
-        .map(row => ({ value: row.id, label: row.label })),
       title: target === "item" ? row.path : row.label,
       parent_slot: target === "item" ? row.doc.value.id : null,
       default_options: asset.items?.map(item => ({ label: item.label, value: item.id })) ?? [],
     }
   }
   if (target !== "image") {
+    Object.assign(value, detailExtras(data, catalog ?? (yield* imageCatalog(true)), value))
     shownDetail = { target, path, auto: Boolean(args.auto) }
     autoSelect = Boolean(args.auto)
     value.auto = autoSelect
@@ -571,6 +570,6 @@ function* detail(data, args, catalog) {
     }
   }
   yield rpc("state.publish", { entity_id: target === "image" ? "image" : "detail", state: value })
-  if (target === "recipe" || target === "item") yield* publishAdapterSearch(data, catalog ?? (yield* imageCatalog(true)))
+  if (target === "recipe" || target === "item" || target === "block") yield* publishAdapterSearch(data, catalog ?? (yield* imageCatalog(true)))
   return { content: value.label }
 }

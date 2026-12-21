@@ -850,7 +850,7 @@ fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &s
             "issues" => Some("footer"),
             "save-recipe" | "new-part" => Some("create"),
             "library-asset" => {
-                for asset in ["recipe:portraits", "slot:style", "adapter:fixture.safetensors", "all-adapters"] {
+                for asset in ["recipe:portraits", "slot:style", "adapter:fixture.safetensors", "block:window", "subject:mira", "all-adapters"] {
                     assert_reference_bindings(view, state, Some(asset), local, Some(false), cache);
                 }
                 continue;
@@ -1161,13 +1161,51 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         .flat_map(|row| row["attachments"].as_array().unwrap()).any(|row| matches!(row["meta"]["ordinal"].as_u64(), Some(4 | 5))));
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_filter","field":"kept","value":false})).await;
 
+    for args in [
+        json!({"target":"subject","path":"mira","subject":{"name":"Mira","series":"Harbor Tales","aliases":["Tide"]}}),
+        json!({"target":"slot","path":"common","slot":{"label":"Common outfits","items":[{"id":"scarf","label":"Scarf","positive":"wool scarf"}]}}),
+        json!({"target":"slot","path":"style","slot":{"include_slots":["common"],"subject_ids":["mira"]}}),
+        json!({"target":"recipe","path":"portraits","recipe":{"subject_ids":["mira"]}}),
+        json!({"target":"adapter","path":"film","adapter":{"file":"fixture.safetensors","subject_ids":["mira"],"aliases":["Tide film"]}}),
+        json!({"target":"adapter","path":"harbor","adapter":{"file":"styles/harbor_v1.safetensors","label":"Harbor style","default_scale":0.8,
+            "recommended_scale":0.7,"aliases":["Tide harbor"],"subject_ids":["mira"],"default_sets":["look"],"prompt_sets":[
+                {"id":"look","label":"Harbor look","positive":"harbor fog, teal light"},{"id":"night","label":"Night","positive":"night harbor"}]}}),
+        json!({"target":"block","path":"lens","block":{"name":"Film lens","overlayable":true,"positive":"35mm film, shallow focus"}}),
+        json!({"target":"block","path":"window","block":{"name":"Two at the window","overlayable":true,"positive":"two figures by a window",
+            "subject_ids":["mira"],"slots":[{"slot_id":"scene"}],"layout":{"regions":[
+                {"id":"left","label":"Left","rect":[0,0,0.5,1],"bind":"recipe"},{"id":"right","label":"Right","rect":[0.5,0,1,1],"bind":"slot:style"}]}}}),
+    ] { studio_call(&kernel, &mut serial, "save", args).await; }
     let mut library_details = serde_json::Map::new();
-    for (target, path) in [("recipe", "portraits"), ("slot", "style"), ("adapter", "film")] {
+    for (name, target, path) in [("recipe", "recipe", "portraits"), ("slot", "slot", "style"), ("adapter", "adapter", "film"), ("adapter_offline", "adapter", "harbor"),
+        ("block", "block", "window"), ("block_text", "block", "lens"), ("subject", "subject", "mira")] {
         studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":target,"path":path}})).await;
+        if name == "slot" {
+            studio_call(&kernel, &mut serial, "workbench", json!({"op":"edit_field","target":"slot","id":"style","field":"show_everywhere","value":true})).await;
+        }
         let state = kernel.global_plugin_view_state(STUDIO).await.unwrap();
         assert_eq!(state["live_state"]["detail"]["target"], target);
-        library_details.insert(format!("studio_library_{target}"), studio_overlay(state, Some(&hash), &["library", "changes", "detail"], false));
+        library_details.insert(format!("studio_library_{name}"), studio_overlay(state, Some(&hash), &["library", "pickers", "changes", "detail"], false));
     }
+    assert_eq!(library_details["studio_library_slot"]["live_state"]["detail"]["errors"], json!(["A slot shown in every recipe must default to None."]));
+    assert_eq!(library_details["studio_library_subject"]["live_state"]["detail"]["link_rows"].as_array().unwrap().len(), 5);
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"library_search","value":"tide"})).await;
+    let search = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    for group in ["recipes", "parts", "slots", "adapters", "subjects"] {
+        assert!(!search["live_state"]["library"][group].as_array().unwrap().is_empty(), "{group}");
+    }
+    library_details.insert("studio_library_search".into(), studio_overlay(search, Some(&hash), &["library", "pickers", "detail"], false));
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"library_search","value":""})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"portraits"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"add_part","value":"window"})).await;
+    kernel.dispatch(run("studio-regions", "generate", json!({"base":"workbench"}))).await.unwrap();
+    next_done(&mut events).await;
+    let regions_hash = kernel.global_plugin_view_state(STUDIO).await.unwrap()["recent_media_receipts"][0]["attachments"][0]["blob_hash"]
+        .as_str().unwrap().to_owned();
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"image","path":regions_hash}})).await;
+    let regions = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    assert_eq!(regions["live_state"]["image"]["regions"].as_array().unwrap().len(), 4);
+    library_details.insert("studio_image_regions".into(), studio_overlay(regions, Some(&hash), &["image"], false));
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"remove_part","path":"part:0"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"recipe","path":"portraits"}})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"delete_preview","target":"recipe","path":"portraits"})).await;
     let deletion = kernel.global_plugin_view_state(STUDIO).await.unwrap();
@@ -1259,7 +1297,8 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     overlays.as_object_mut().unwrap().extend(library_details);
     overlays.as_object_mut().unwrap().extend(real_scale);
     let local = json!({"value":0.75,"mount":"outfit","group":"film","add_adapter":true,
-        "new_recipe":true,"new_slot":true,"new_adapter":true,"rename":true,"save_recipe":true,"file_query":"r12"});
+        "new_recipe":true,"new_slot":true,"new_adapter":true,"new_part":true,"new_subject":true,"rename":true,"save_recipe":true,
+        "file_query":"r12","order":"slot:style","order_add":"part"});
     let studio = &view_state[STUDIO];
     let views = &global["manifest"]["views"];
     let image = "a0".repeat(32);

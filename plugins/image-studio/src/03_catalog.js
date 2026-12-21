@@ -209,9 +209,7 @@ function searchAdapters(files, catalog, query = "", model = null, scope = "creat
     return item
   })
   const more = matched.length > 50
-  const out = { query: typeof query === "string" ? query : "", scope, total: matched.length, truncated: more, more, results: items }
-  if (scope !== "create") out.items = items
-  return out
+  return { query: typeof query === "string" ? query : "", scope, total: matched.length, more, results: items }
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
@@ -395,4 +393,119 @@ function lookupMatchesAdapter(library, sha256) {
 }
 function isMissingAsset(error) {
   return typeof error?.message === "string" && /^(Unknown |Missing |Slot '|Adapter '|Image ')/.test(error.message)
+}
+
+const DETAIL_FIELDS = {
+  recipe: ["model", "subject_ids"],
+  block: ["positive", "negative", "subject_ids", "model_families"],
+  slot: ["selection", "default", "allow_none", "none_label", "subject_ids", "model_families", "include_slots"],
+  adapter: ["aliases", "subject_ids", "default_scale", "recommended_scale"],
+  subject: ["series", "aliases"],
+}
+// One edit of one detail field. A slot shown in every recipe needs None as its default, so that edit waits.
+function* editDetailField(data, args, caller) {
+  const { target, field } = args
+  detailErrors = null
+  let value = field === "aliases" && typeof args.value === "string"
+    ? args.value.split(",").map(alias => alias.trim()).filter(Boolean) : args.value
+  let asset
+  let saveAt = args.id
+  try { asset = assetPath(data, args.id, target).doc.value } catch (error) {
+    if (target !== "adapter" || error.message.startsWith("Ambiguous")) throw error
+    // A file without a profile gets one for its own model, so a same-named file of another model stays apart.
+    const { library, file } = resolveAdapterLibrary(data, yield* imageCatalog(true), args.id)
+    asset = { file, ...(library?.model ? { model: library.model } : {}) }
+    saveAt = library?.key ?? args.id
+  }
+  let patch
+  if (field === "name") patch = { [["recipe", "block", "subject"].includes(target) ? "name" : "label"]: value }
+  else if (field === "show_in_create" && target === "block") patch = { overlayable: Boolean(value) }
+  else if (field === "everywhere" && target === "recipe") {
+    const hidden = new Set(asset.suppress_slots ?? [])
+    if (value) hidden.delete(args.path)
+    else hidden.add(args.path)
+    patch = { suppress_slots: [...hidden] }
+  } else if (field === "show_everywhere" && target === "slot") {
+    if (value && ((asset.default ?? []).length || asset.allow_none === false)) {
+      detailErrors = { route: `slot:${asset.id}`, errors: ["A slot shown in every recipe must default to None."] }
+      yield* detail(data, { target, path: asset.id }, yield* imageCatalog(true))
+      return { content: detailErrors.errors[0] }
+    }
+    patch = { auto_attach: value ? { scope: "all", model_families: asset.model_families ?? [], default_none: true } : null }
+  } else if ((DETAIL_FIELDS[target] ?? []).includes(field)) {
+    patch = { [field]: value }
+    if (field === "model_families" && asset.auto_attach) patch.auto_attach = { ...asset.auto_attach, model_families: value }
+  } else fail("Choose an editable field")
+  if (field === "default" && !Array.isArray(value)) patch.default = value ? [value] : []
+  if (target === "adapter") Object.assign(patch, { file: asset.file }, asset.id == null && asset.model ? { model: asset.model } : {})
+  return yield* saveTool(data, { target, path: saveAt, [target]: patch }, caller)
+}
+
+// Values the detail page reads that come from more than one asset.
+function detailExtras(data, catalog, value) {
+  const groups = value.target === "subject"
+    ? [["Recipes", "recipes"], ["Parts", "parts"], ["Shared slots", "slots"], ["Adapters", "adapters"]]
+    : [["Used by", "recipes"], ["Used by", "parts"], ["Used by", "slots"]]
+  const self = value.target === "slot" ? data.slots[value.key]?.value : null
+  const includedBy = self && Object.values(data.slots).some(doc => (doc.value.include_slots ?? []).includes(self.id))
+  return {
+    link_rows: groups.flatMap(([group, key]) => (value.links?.[key] ?? []).map((link, index) => ({ ...link, group, key: `${key}:${index}` }))),
+    family_options: [...new Set(models(catalog).map(model => model.family).filter(Boolean))].map(family => ({ value: family, label: family })),
+    also_offers_options: self ? documents(data, "slots").filter(row => (self.include_slots ?? []).includes(row.id) || (!includedBy
+      && row.id !== self.id && row.doc.value.shared && !(row.doc.value.include_slots ?? []).length)).map(row => ({ value: row.id, label: row.label })) : [],
+    aliases_text: (value.fields?.aliases ?? []).join(", "),
+    sampling: Object.entries(value.target === "recipe" ? value.asset?.params ?? {} : {}).map(([key, param]) => `${key} ${param}`).join(" · "),
+    errors: detailErrors && detailErrors.route === value.route ? detailErrors.errors : [],
+    more: value.target !== "adapter" || Boolean(value.checksum || value.trigger_words || value.civitai_eligible || value.relink || value.checksum_changed || value.catalog_incomplete),
+    order: value.order ?? [], everywhere: value.everywhere ?? [],
+    region_rows: (value.regions ?? []).flatMap(region => [{ ...region, key: region.id, kind: "region" }, { key: `${region.id}:area`, kind: "area", area: region.area }]),
+    set_rows: (value.target === "adapter" ? value.sets ?? [] : []).map(set => ({ ...set, default: (value.asset?.default_sets ?? []).includes(set.id) })),
+  }
+}
+
+// A source of an old image shows the words it had then. Its state says whether the source differs now.
+function frozenProjection(data, image) {
+  const provenance = image.provenance ?? {}
+  const recipe = data.recipes?.[provenance.recipe_id]?.value
+  const inline = new Set(recipe ? recipeSequence(recipe).filter(node => node.kind === "inline").map(node => node.positive ?? "") : [])
+  const stateOf = source => {
+    const [kind, id = ""] = source.route.split(/:(.*)/s)
+    if (kind === "recipe") return !recipe ? "deleted" : inline.has(source.text) ? "" : "changed"
+    if (kind === "block") {
+      const block = data.blocks?.[id]?.value
+      return !block ? "deleted" : !source.label.startsWith("Part · ") || (block.positive ?? "") === source.text ? "" : "changed"
+    }
+    if (kind === "item") {
+      const [slotId, itemId] = id.split("=")
+      const item = data.slots?.[slotId]?.value.items.find(item => item.id === itemId)
+      return !item ? "deleted" : (item.positive ?? "") === source.text ? "" : "changed"
+    }
+    const profile = kind === "adapter" && data.adapters?.[id]?.value
+    return !profile || profile.prompt_sets.some(set => set.positive === source.text) ? "" : "changed"
+  }
+  return (provenance.sources ?? []).filter(source => source.channel === "positive").map((source, index) => ({
+    key: `source:${index}`, label: source.label, text: source.text.split("\n")[0], state: stateOf(source),
+  }))
+}
+
+// Recipe adapters live on the recipe's first text row once it has an order.
+function recipeAdapterNode(recipe) {
+  if (!Array.isArray(recipe.sequence)) return recipe.prefix ?? {}
+  return recipe.sequence.find(node => node.kind === "inline" && node.id === "prefix") ?? recipe.sequence.find(node => node.kind === "inline") ?? {}
+}
+function recipeAdapterPatch(recipe, loras) {
+  if (!Array.isArray(recipe.sequence)) return { prefix: { ...recipe.prefix, loras } }
+  const host = recipeAdapterNode(recipe)
+  return { sequence: host.kind ? recipe.sequence.map(node => node === host ? { ...node, adapters: loras } : node)
+    : [{ kind: "inline", id: "prefix", label: "Recipe", positive: "", adapters: loras }, ...recipe.sequence] }
+}
+// Removing a slot from a part drops the defaults that pointed into it.
+function pruneBlockDefaults(mutation) {
+  for (const edit of mutation.edits.values()) {
+    const block = edit.collection === "blocks" ? edit.value : null
+    if (!block?.defaults) continue
+    const paths = new Set(blockSlotPaths(mutation.data, block).map(row => row.key))
+    const defaults = Object.fromEntries(Object.entries(block.defaults).filter(([path]) => paths.has(path)))
+    if (!same(defaults, block.defaults)) mutation.set("blocks", block.id, { ...block, defaults })
+  }
 }

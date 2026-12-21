@@ -74,6 +74,8 @@ function reset() {
   shownImage = []
   shownImageState = null
   adapterSearchState = { create: "", detail: "", files: "" }
+  libraryQuery = ""
+  detailErrors = null
   selectedChange = false
   autoSelect = true
   olderGallery = null
@@ -900,10 +902,10 @@ test("Library lists only adapters in use or with a profile and searches all file
   eq(fixture.state.change, { files: true })
   eq(fixture.state.detail, {})
   eq(fixture.state.adapter_search.files.total, 257)
-  eq(fixture.state.adapter_search.files.items.length, 50)
+  eq(fixture.state.adapter_search.files.results.length, 50)
   wb("search_adapters", { target: "files", value: "r12" })
-  eq(fixture.state.adapter_search.files.items[0].file, "r12-style.safetensors")
-  eq(fixture.state.adapter_search.files.items[0].uses, "1 use")
+  eq(fixture.state.adapter_search.files.results[0].file, "r12-style.safetensors")
+  eq(fixture.state.adapter_search.files.results[0].uses, "1 use")
   ok("save", { target: "recipe", path: "r12-harbor", recipe: { slots: [], prefix: { positive: "harbor", loras: [
     { file: "r12-style.safetensors", scale: 0.7 }, { file: "catalog-007.safetensors" } ] } } })
   ok("save", { target: "recipe", path: "second", recipe: { name: "Second", prefix: { loras: [{ file: "catalog-007.safetensors" }] } } })
@@ -913,7 +915,7 @@ test("Library lists only adapters in use or with a profile and searches all file
   eq(fixture.state.detail.auto, false)
   const route = "adapter:catalog-031.safetensors"
   wb("search_adapters", { target: "files", value: "catalog-031" })
-  eq(fixture.state.adapter_search.files.items[0].route, route)
+  eq(fixture.state.adapter_search.files.results[0].route, route)
   ok("save", { target: "adapter", adapter: { file: "catalog-031.safetensors", default_scale: 0.6 } })
   eq(fixture.state.library.adapters.find(row => row.file === "catalog-031.safetensors").route, "adapter:catalog-031-safetensors")
   eq(fixture.state.library.adapters.find(row => row.label === "Soft light").route, "adapter:soft")
@@ -1381,7 +1383,7 @@ test("multi-model same-filename adapters stay distinct and loras_complete false 
     { model: "image-b", name: "shared.safetensors", sha256: "sha-b", trigger_words: ["beta"] },
   ]
   wb("show_files")
-  const files = fixture.state.adapter_search.files.items.filter(row => row.file === "shared.safetensors")
+  const files = fixture.state.adapter_search.files.results.filter(row => row.file === "shared.safetensors")
   eq(files.length, 2)
   eq(files.map(row => row.route), ["adapter:image-a:shared.safetensors", "adapter:image-b:shared.safetensors"])
   const data = liveData()
@@ -1972,13 +1974,13 @@ test("Adapter search scopes create, detail and files stay independent", () => {
   eq(fixture.state.adapter_search.create.query, "catalog-001")
   eq(fixture.state.adapter_search.create.results[0].file, "catalog-001.safetensors")
   eq(fixture.state.adapter_search.detail.query, "catalog-002")
-  eq(fixture.state.adapter_search.detail.items[0].file, "catalog-002.safetensors")
+  eq(fixture.state.adapter_search.detail.results[0].file, "catalog-002.safetensors")
   eq(fixture.state.adapter_search.files.query, "catalog-003")
-  eq(fixture.state.adapter_search.files.items[0].file, "catalog-003.safetensors")
+  eq(fixture.state.adapter_search.files.results[0].file, "catalog-003.safetensors")
   wb("search_adapters", { target: "files", value: "r12" })
   eq(fixture.state.adapter_search.create.query, "catalog-001")
   eq(fixture.state.adapter_search.detail.query, "catalog-002")
-  eq(fixture.state.adapter_search.files.items[0].file, "r12-style.safetensors")
+  eq(fixture.state.adapter_search.files.results[0].file, "r12-style.safetensors")
 })
 test("Persistent scale 0 adapter with use_sets borrows words offline without missing file error", () => {
   composition()
@@ -2060,10 +2062,11 @@ test("sequence join_before, neg_join_before, MOSS verbatim newlines and zero dan
       { kind: "block", block_id: "tail", join_before: "\n\n", neg_join_before: ", " },
     ],
   } })
-  // Reject pinned and mount-level none_label in new sequence writes
+  // Reject pinned slots in new sequence writes. A slot row keeps its own None label.
   ok("save", { target: "slot", slot: { id: "mood", label: "Mood", items: [{ id: "calm", label: "Calm", positive: "calm" }] } })
   bad("save", { target: "recipe", path: "moss-scene", recipe: { sequence: [{ kind: "slot", slot_id: "mood", pinned: true }] } }, /Pinned/)
-  bad("save", { target: "recipe", path: "moss-scene", recipe: { sequence: [{ kind: "slot", slot_id: "mood", none_label: "Off" }] } }, /none_label/)
+  ok("save", { target: "recipe", recipe: { id: "mood-row", name: "Mood row", sequence: [{ kind: "slot", slot_id: "mood", none_label: "Off" }, { kind: "inline", positive: "x" }] } })
+  eq(fixture.collections.recipes["mood-row"].value.sequence, [{ kind: "slot", slot_id: "mood", none_label: "Off" }, { kind: "inline", id: "text", positive: "x" }])
 
   const res = resolveGeneration(
     fixture.collections, fixture.catalog,
@@ -3010,7 +3013,7 @@ test("R2: same-file multi-model profiles isolate routes, disk siblings, search d
   } })
   // Unprofiled disk sibling image-b must not be swallowed when image-a is profiled.
   wb("search_adapters", { target: "files", value: "dual" })
-  const fileItems = fixture.state.adapter_search.files.items
+  const fileItems = fixture.state.adapter_search.files.results
   eq(fileItems.length, 2)
   assert(fileItems.some(i => i.route === "adapter:dual-a" && i.model === "image-a"))
   assert(fileItems.some(i => i.route === "adapter:image-b:dual.safetensors" && i.model === "image-b"))
@@ -3351,7 +3354,7 @@ test("L4 migration parity: block.layout validation, region binding/override, zer
   receiptFrom(genDeg, 20)
   wb("open", { value: { target: "image", path: "#20" } })
   eq(fixture.state.image.layout_executed, false)
-  eq(fixture.state.image.regions.map(r => r.label), ["Left", "Right"])
+  eq(fixture.state.image.regions.filter(r => r.kind === "region").map(r => r.label), ["Left", "Right"])
   // Model WITH supports_regions: true passes structured request.regions and sets layout_execution: "regions" & layout_executed: true.
   fixture.catalog.models.push({
     id: "image-regions", kind: "image", display_name: "Region Model",
@@ -3369,7 +3372,7 @@ test("L4 migration parity: block.layout validation, region binding/override, zer
   receiptFrom(genReg, 21)
   wb("open", { value: { target: "image", path: "#21" } })
   eq(fixture.state.image.layout_executed, true)
-  eq(fixture.state.image.regions[0], { label: "Left", filled_by: "This recipe", area: "x 0% to 50%, y 0% to 100%" })
+  eq(fixture.state.image.regions.slice(0, 2), [{ key: "0", kind: "region", label: "Left", filled_by: "This recipe" }, { key: "0:area", kind: "area", area: "x 0% to 50%, y 0% to 100%" }])
 })
 
 test("R2 regressions: embedded layout Save defaults, region #N restore, empty background, Create options, placement, multi-region note, summary/compose text and set_region_bind", () => {
@@ -3526,6 +3529,191 @@ test("R2 regressions: embedded layout Save defaults, region #N restore, empty ba
   fixture.collections.workbench.stage.value.picks["@emb-layout/region:right"] = "slot:deleted-slot"
   wb("refresh")
   eq(fixture.state.workbench.rows.find(r => r.key === "@emb-layout/region:right").value, "slot:guest")
+})
+test("Library search matches names, aliases, series and subjects across all five groups", () => {
+  reset()
+  ok("save", { target: "subject", subject: { id: "jia", name: "Jia", series: "Starport", aliases: ["Tide"] } })
+  ok("save", { target: "slot", path: "outfits", slot: { label: "Outfits", subject_ids: ["jia"], items: [{ id: "coat", label: "Coat", positive: "coat" }] } })
+  ok("save", { target: "block", block: { id: "look", name: "Look", positive: "silver hair", subject_ids: ["jia"] } })
+  ok("save", { target: "adapter", path: "jia-v2", adapter: { file: "jia.safetensors", label: "Jia v2", subject_ids: ["jia"] } })
+  ok("save", { target: "recipe", recipe: { id: "jia-moss", name: "Jia MOSS", model: "image-a", subject_ids: ["jia"], prefix: { positive: "p" } } })
+  ok("save", { target: "recipe", recipe: { id: "other", name: "Other", model: "image-a", prefix: { positive: "q" } } })
+  eq([fixture.state.library.query, fixture.state.library.totals], ["", { recipes: 2, parts: 1, slots: 1, subjects: 1, adapters: 1 }])
+  wb("library_search", { value: "tide" })
+  const library = fixture.state.library
+  eq(["recipes", "parts", "slots", "adapters", "subjects"].map(key => library[key].map(row => row.route)),
+    [["recipe:jia-moss"], ["block:look"], ["slot:outfits"], ["adapter:jia-v2"], ["subject:jia"]])
+  eq([library.query, library.totals.recipes], ["tide", 1])
+  wb("library_search", { value: "Other" })
+  eq([fixture.state.library.recipes.length, fixture.state.library.subjects.length], [1, 0])
+  // The picker keeps an active part when the state is trimmed.
+  for (let i = 0; i < 700; i++) put("blocks", `p${i}`, { schema: 1, id: `p${i}`, name: `Part ${"x".repeat(80)} ${i}`, overlayable: true, positive: "" })
+  put("workbench", "stage", { ...emptyStage(null), overlays: ["p699"] })
+  const pickers = pickersProjection(liveData(), fixture.catalog)
+  assert(pickers.capped?.parts === 700 && pickers.parts.at(-1).value === "p699", JSON.stringify(pickers.capped))
+})
+
+test("Order edits rows by key, writes the order of an older recipe and keeps anchors", () => {
+  composition()
+  wb("open", { value: { target: "recipe", path: "portraits" } })
+  const keys = () => fixture.state.detail.order.map(row => row.key)
+  eq(keys(), ["text:prefix", "slot:character", "overlays", "run_prompt", "slot:scene", "text:suffix"])
+  const order = (path, field, value = null) => wb("order", { target: "recipe", id: "portraits", path, field, value })
+  order("slot:scene", "up")
+  let recipe = fixture.collections.recipes.portraits.value
+  eq([recipe.prefix, recipe.slots, recipe.suffix_positive], [{}, [], ""])
+  eq(keys(), ["text:prefix", "slot:character", "overlays", "slot:scene", "run_prompt", "text:suffix"])
+  order("slot:scene", "join", "line")
+  order("slot:scene", "join", "comma")
+  eq(fixture.collections.recipes.portraits.value.sequence[3], { kind: "slot", slot_id: "scene" })
+  order("slot:scene", "join", "blank")
+  eq(fixture.state.detail.order[3].join, "blank")
+  order("slot:scene", "default", "market")
+  order("slot:scene", "allow_none", false)
+  order("text:prefix", "positive", "studio photo")
+  wb("order_add", { target: "recipe", id: "portraits", field: "text", value: "soft rim light" })
+  wb("order_add", { target: "recipe", id: "portraits", field: "new_slot", value: "Pose" })
+  order("text:suffix", "remove")
+  recipe = fixture.collections.recipes.portraits.value
+  eq([recipe.defaults.scene, recipe.sequence[3].join_before, recipe.sequence[3].allow_none, recipe.sequence[0].positive],
+    [["market"], "\n\n", false, "studio photo"])
+  eq(keys().slice(-2), ["text:text", "slot:pose"])
+  eq(fixture.collections.slots.pose.value.shared, true)
+  bad("workbench", { op: "order", target: "recipe", id: "portraits", path: "overlays", field: "remove" }, /stays in every order/, "ui")
+  bad("workbench", { op: "order", target: "recipe", id: "portraits", path: "missing", field: "up" }, /Choose a row/, "ui")
+  const prompt = resolve().request.prompt
+  assert(prompt.startsWith("studio photo, silver hair") && prompt.endsWith("silver star\n\nnight market, soft rim light"), prompt)
+  // Recipe adapters move onto the first text row once the recipe has an order.
+  wb("attach_adapter", { target: "recipe", id: "portraits", value: "raw.safetensors" })
+  eq(fixture.collections.recipes.portraits.value.sequence[0].adapters, [{ file: "raw.safetensors", scale: null, use_sets: null }])
+})
+
+test("Detail fields save by name, guard Show in every recipe and list what links to each asset", () => {
+  composition()
+  ok("save", { target: "slot", path: "common", slot: { label: "Common", items: [{ id: "scarf", label: "Scarf", positive: "scarf" }] } })
+  ok("save", { target: "subject", subject: { id: "mira", name: "Mira", series: "Harbor" } })
+  const field = (target, id, name, value, extra = {}) => wb("edit_field", { target, id, field: name, value, ...extra })
+  wb("open", { value: { target: "slot", path: "scene" } })
+  eq(fixture.state.detail.also_offers_options.map(row => row.value), ["character", "common"])
+  field("slot", "scene", "include_slots", ["common"])
+  field("slot", "scene", "show_everywhere", true)
+  eq([fixture.state.detail.errors, fixture.collections.slots.scene.value.auto_attach],
+    [["A slot shown in every recipe must default to None."], undefined])
+  eq(fixture.state.detail.link_rows.map(row => [row.group, row.label]), [["Used by", "Portraits"]])
+  field("slot", "scene", "default", "")
+  eq(fixture.state.detail.errors, [])
+  field("slot", "scene", "show_everywhere", true)
+  eq(fixture.collections.slots.scene.value.auto_attach, { scope: "all", model_families: [], default_none: true })
+  field("slot", "scene", "model_families", ["full"])
+  eq(fixture.collections.slots.scene.value.auto_attach.model_families, ["full"])
+  field("recipe", "portraits", "subject_ids", ["mira"])
+  field("subject", "mira", "aliases", "Mi, Tide")
+  ok("save", { target: "block", block: { id: "look", name: "Look", positive: "a", subject_ids: ["mira"] } })
+  field("block", "look", "show_in_create", true)
+  field("block", "look", "positive", "silver look")
+  wb("part_slots", { id: "look", field: "new_slot", value: "Pose" })
+  wb("part_slots", { id: "look", field: "slot", value: "common" })
+  wb("open", { value: { target: "block", path: "look" } })
+  eq([fixture.state.detail.fields.show_in_create, fixture.state.detail.fields.positive, fixture.state.detail.mounts.map(row => row.key)],
+    [true, "silver look", ["pose", "common"]])
+  wb("part_slots", { id: "look", field: "remove", path: "pose" })
+  wb("open", { value: { route: "subject:mira" } })
+  eq([fixture.state.detail.aliases_text, fixture.state.detail.link_rows.map(row => `${row.group}/${row.label}`)],
+    ["Mi, Tide", ["Recipes/Portraits", "Parts/Look"]])
+  wb("open", { value: { target: "adapter", path: "mix" } })
+  field("adapter", "mix", "recommended_scale", 0.6)
+  eq([fixture.collections.adapters.mix.value.recommended_scale, fixture.state.detail.set_rows.map(set => set.default)], [0.6, [true, false]])
+  bad("workbench", { op: "edit_field", target: "recipe", id: "portraits", field: "positive", value: "x" }, /editable field/, "ui")
+})
+
+test("Image details freeze each source with changed and deleted states and Save as recipe leaves parts out", () => {
+  composition()
+  ok("save", { target: "block", block: { id: "rain", name: "Rain", overlayable: true, positive: "heavy rain" } })
+  wb("switch", { value: "portraits" })
+  wb("add_part", { value: "rain" })
+  const generated = ok("generate", { base: "workbench" }).backend_task.items[0]
+  const hash = receiptFrom(generated, 7)
+  ok("save", { target: "item", path: "character=mira", item: { positive: "white hair" } })
+  ok("save", { target: "block", path: "rain", block: { positive: "light rain" } })
+  wb("open", { value: { target: "image", path: hash } })
+  const frozen = Object.fromEntries([...fixture.state.image.frozen].reverse().map(row => [row.label, [row.text, row.state]]))
+  eq([frozen["Character · Mira"], frozen["Part · Rain"], frozen.Recipe], [["silver hair", "changed"], ["heavy rain", "changed"], ["photo", ""]])
+  ok("delete", { target: "item", path: "scene=cafe" })
+  wb("open", { value: { target: "image", path: hash } })
+  eq(fixture.state.image.frozen.find(row => row.label === "Scene · Café").state, "deleted")
+  eq(fixture.state.gallery?.images?.[0]?.meta.provenance.sources, undefined)
+  wb("save_as_recipe", { image: hash, value: "Kept" })
+  const kept = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "Kept").value
+  assert(!kept.prefix.positive.includes("heavy rain") && kept.prefix.positive.startsWith("photo, silver hair"), kept.prefix.positive)
+})
+
+test("Nested parts indent below their parent part in Build and rows", () => {
+  reset()
+  ok("save", { target: "slot", path: "light", slot: { label: "Light", default: ["soft"], items: [{ id: "soft", label: "Soft", positive: "soft light" }] } })
+  ok("save", { target: "block", block: { id: "inner", name: "Inner", positive: "inner words", slots: [{ slot_id: "light" }] } })
+  ok("save", { target: "block", block: { id: "outer", name: "Outer", overlayable: true, sequence: [{ kind: "inline", positive: "outer words" }, { kind: "block", block_id: "inner" }] } })
+  ok("save", { target: "recipe", recipe: { id: "r", name: "R", model: "image-a", sequence: [{ kind: "overlays" }, { kind: "run_prompt" }] } })
+  wb("switch", { value: "r" })
+  wb("add_part", { value: "outer" })
+  const depth = label => fixture.state.workbench.build.find(row => row.label === label).depth
+  eq([depth("Part · Outer"), depth("Part · Inner"), depth("Light · Soft")], [0, 1, 2])
+})
+test("Order refuses pinned slots, keeps None labels, moves recipe adapters and prunes part defaults", () => {
+  composition()
+  fixture.collections.recipes.portraits.value.slots[1].none_label = "Not added"
+  const before = clone(fixture.collections.recipes.portraits.value)
+  fixture.collections.recipes.portraits.value.slots[0].pinned = true
+  bad("workbench", { op: "order", target: "recipe", id: "portraits", path: "slot:scene", field: "up" }, /pinned slot. Replace it with a part/, "ui")
+  eq(fixture.collections.recipes.portraits.value.slots[0].pinned, true)
+  fixture.collections.recipes.portraits.value = before
+  wb("attach_adapter", { target: "recipe", id: "portraits", value: "raw.safetensors" })
+  wb("order", { target: "recipe", id: "portraits", path: "slot:scene", field: "up" })
+  let recipe = fixture.collections.recipes.portraits.value
+  eq(recipe.sequence.find(node => node.slot_id === "scene").none_label, "Not added")
+  wb("order", { target: "recipe", id: "portraits", path: "text:prefix", field: "remove" })
+  recipe = fixture.collections.recipes.portraits.value
+  eq(recipe.sequence.find(node => node.kind === "inline").adapters.map(bind => bind.file), ["raw.safetensors"])
+  wb("order", { target: "recipe", id: "portraits", path: "text:suffix", field: "remove" })
+  eq(fixture.collections.recipes.portraits.value.sequence.find(node => node.kind === "inline"),
+    { kind: "inline", id: "suffix", positive: "", adapters: [{ file: "raw.safetensors", scale: null, use_sets: null }] })
+  // A part that loses a slot drops the defaults inside it.
+  ok("save", { target: "block", block: { id: "look", name: "Look", positive: "a", slots: [{ slot_id: "scene" }], defaults: { scene: ["market"] } } })
+  wb("part_slots", { id: "look", field: "remove", path: "scene" })
+  eq(fixture.collections.blocks.look.value.defaults, {})
+})
+
+test("Detail edits of a file without a profile keep its model, and Open in Create adds a part once", () => {
+  reset()
+  fixture.catalog.models[1].image_capabilities.supports_loras = true
+  fixture.catalog.loras = [
+    { model: "image-a", name: "shared.safetensors", sha256: "sha-a" },
+    { model: "image-b", name: "shared.safetensors", sha256: "sha-b" },
+  ]
+  wb("open", { value: { route: "adapter:image-b:shared.safetensors" } })
+  wb("edit_field", { target: "adapter", id: fixture.state.detail.path, field: "recommended_scale", value: 0.5 })
+  wb("new_group", { target: "adapter", id: "shared.safetensors@image-a", value: "Look" })
+  const profiles = Object.values(fixture.collections.adapters).map(doc => [doc.value.file, doc.value.model, doc.value.recommended_scale, doc.value.prompt_sets.length])
+  eq(profiles.sort(), [["shared.safetensors", "image-a", null, 1], ["shared.safetensors", "image-b", 0.5, 0]])
+  ok("save", { target: "block", block: { id: "rain", name: "Rain", overlayable: true, positive: "rain" } })
+  wb("add_part", { value: "rain" })
+  wb("add_part", { value: "rain" })
+  eq(fixture.collections.workbench.stage.value.overlays, ["rain"])
+})
+
+test("A region keeps the recipe words it took in for Frozen settings and Save as recipe", () => {
+  composition()
+  ok("save", { target: "block", block: { id: "pair", name: "Pair", overlayable: true, positive: "two figures",
+    layout: { regions: [{ id: "left", label: "Left", rect: [0, 0, 0.5, 1], bind: "recipe" }] } } })
+  wb("switch", { value: "portraits" })
+  wb("add_part", { value: "pair" })
+  const hash = receiptFrom(ok("generate", { base: "workbench" }).backend_task.items[0], 9)
+  wb("open", { value: { target: "image", path: hash } })
+  const rows = fixture.state.image.frozen
+  assert(rows.some(row => row.label === "Recipe" && row.text === "photo" && row.state === ""), JSON.stringify(rows))
+  assert(rows.every(row => row.state === ""), JSON.stringify(rows))
+  wb("save_as_recipe", { image: hash, value: "Pairless" })
+  const saved = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "Pairless").value
+  assert(saved.prefix.positive.startsWith("photo, silver hair") && !saved.prefix.positive.includes("two figures"), saved.prefix.positive)
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

@@ -3177,11 +3177,11 @@ async function main() {
       await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 2, mobile: false });
       await until(`the ${width}px frame is active`, () => evaluate(`vfObserved.frame?.scene.width === ${width}`));
       await clickStudioRow("Portrait");
-      await until(`Library opens recipe details at the top at ${width}px`, () => hasText("Recipe prefix"));
+      await until(`Library opens recipe details at the top at ${width}px`, () => hasText("Order"));
       await shot(`studio-library-detail-${width}`);
       await click("global:back", "image-studio");
       await until("Library returns to its recipe list", async () =>
-        await hasText("Portrait") && !await hasText("Recipe prefix"));
+        await hasText("Portrait") && !await hasText("Order"));
     }
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await studioTool("workbench", { op: "delete_preview", target: "recipe", path: "portrait" });

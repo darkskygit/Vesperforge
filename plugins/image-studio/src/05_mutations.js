@@ -197,7 +197,7 @@ function saveRecipe(mutation, args, options = {}) {
     if (input.sequence == null) delete recipe.sequence
     else {
       if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
-      recipe.sequence = input.sequence.map(node => normalizeSequenceNode(node, false))
+      recipe.sequence = normalizeSequence(input.sequence, false)
     }
   }
   if (owns(input, "prefix")) {

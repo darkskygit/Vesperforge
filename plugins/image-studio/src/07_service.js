@@ -85,7 +85,15 @@ function* editWorkbench(data, args, caller) {
     }
     fail("Choose a Civitai field to apply")
   }
+  if (args.op === "library_search") {
+    libraryQuery = typeof args.value === "string" ? args.value : ""
+    yield rpc("state.publish", { entity_id: "library", state: libraryProjection(data, yield* imageCatalog(true)) })
+    return { content: libraryQuery }
+  }
+  if (args.op === "edit_field") return yield* editDetailField(data, args, caller)
+  if (["order", "order_add", "part_slots"].includes(args.op)) return yield* editStructure(data, args, caller)
   if (args.op === "open") {
+    detailErrors = null
     if (args.value?.route && typeof args.value.route === "string") {
       const colon = args.value.route.indexOf(":")
       if (colon > 0) {
@@ -125,7 +133,10 @@ function* editWorkbench(data, args, caller) {
       delete params.model
       saveRecipe(mutation, { path: recipeId, recipe: {
         name, model: request.model, params, prefix: {
-          positive: request.prompt, negative: request.negative_prompt ?? "",
+          ...(image.provenance?.sources ? {
+            positive: joinSegmentList(image.provenance.sources.filter(source => source.scope !== "part" && !source.region), "positive"),
+            negative: joinSegmentList(image.provenance.sources.filter(source => source.scope !== "part" && !source.region), "negative"),
+          } : { positive: request.prompt, negative: request.negative_prompt ?? "" }),
           loras: request.loras?.map(layer => ({ file: layer.path, scale: layer.scale, use_sets: [] })) ?? [],
         },
       } })
@@ -361,10 +372,15 @@ function* editLibrary(data, args, caller) {
   if (["new_group", "edit_group", "preview_set", "set_group_defaults"].includes(args.op)) {
     if (target !== "adapter") fail("Select an adapter first")
     let adapter
+    let saveAt = path
     try { adapter = assetPath(data, path, "adapter").doc.value } catch (error) {
       if (error.message.startsWith("Ambiguous")) throw error
-      adapter = profileFor(data, yield* imageCatalog(true), path).entry
+      const catalog = yield* imageCatalog(true)
+      const { library, file } = resolveAdapterLibrary(data, catalog, path)
+      adapter = { ...profileFor(data, catalog, file, library?.model).entry, ...(library?.model ? { model: library.model } : {}) }
+      saveAt = library?.key ?? path
     }
+    const at = patch => ({ file: adapter.file, ...(adapter.id == null && adapter.model ? { model: adapter.model } : {}), ...patch })
     const groups = [...adapter.prompt_sets]
     if (args.op === "preview_set") {
       const group = adapter.prompt_sets.find(group => group.id === args.path)
@@ -374,7 +390,7 @@ function* editLibrary(data, args, caller) {
       return { content: row.content }
     }
     if (args.op === "set_group_defaults") {
-      return yield* applied("adapter", path, { file: adapter.file, default_sets: args.value })
+      return yield* applied("adapter", saveAt, at({ default_sets: args.value }))
     }
     if (args.op === "new_group") {
       const label = text(args.value, "Word group name")
@@ -385,7 +401,7 @@ function* editLibrary(data, args, caller) {
       if (index < 0) fail("Choose a word group")
       groups[index] = assignFields({ ...groups[index] }, args.value, ["label", "positive", "negative"])
     }
-    return yield* applied("adapter", path, { file: adapter.file, prompt_sets: groups })
+    return yield* applied("adapter", saveAt, at({ prompt_sets: groups }))
   }
   const row = assetPath(data, path, target, activeRecipe(data))
   const asset = row.item ?? row.doc.value
@@ -397,9 +413,9 @@ function* editLibrary(data, args, caller) {
     return yield* applied(target, path, { slots: [{ label, items: [] }] })
   }
   if (["attach_adapter", "edit_attached_adapter", "detach_adapter"].includes(args.op)) {
-    if (target !== "item" && target !== "recipe") fail("Select a recipe or item first")
-    const payload = target === "recipe" ? asset.prefix : asset
-    const loras = [...(payload.loras ?? [])]
+    if (!["item", "recipe", "block"].includes(target)) fail("Select a recipe, part or item first")
+    const payload = target === "recipe" ? recipeAdapterNode(asset) : asset
+    const loras = [...(payload.adapters ?? payload.loras ?? [])]
     const file = fileName(args.op === "attach_adapter" ? args.value : args.file)
     const index = loras.findIndex(bind => bind.file === file)
     if (args.op === "attach_adapter") {
@@ -420,7 +436,7 @@ function* editLibrary(data, args, caller) {
         loras[index] = { ...loras[index], use_sets: modes[args.value] }
       } else fail("Choose an editable adapter field")
     }
-    return yield* applied(target, path, target === "recipe" ? { prefix: { ...payload, loras } } : { loras })
+    return yield* applied(target, path, target === "recipe" ? recipeAdapterPatch(asset, loras) : target === "block" ? { adapters: loras } : { loras })
   }
   if (!["recipe", "item"].includes(target)) fail("Select a recipe or item first")
   const mounts = [...(asset.slots ?? [])]
@@ -506,7 +522,7 @@ function runNext() {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
-      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
+      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "library_search", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })
 }

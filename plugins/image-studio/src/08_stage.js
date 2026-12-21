@@ -25,8 +25,7 @@ function normalizeSequenceNode(node, forBlock = false) {
     out.block_id = idOf(node.block_id)
   } else if (node.kind === "slot") {
     if (node.pinned) fail("Pinned slots are not supported in sequence. Use a part instead.")
-    if (node.none_label != null) fail("Mount-level none_label is not supported in sequence")
-    assignFields(out, { ...node, slot_id: idOf(node.slot_id) }, ["slot_id", "mount_id", "label", "allow_none", "default"])
+    assignFields(out, { ...node, slot_id: idOf(node.slot_id) }, ["slot_id", "mount_id", "label", "allow_none", "none_label", "default"])
   } else if (node.kind === "inline") {
     if (node.id != null) out.id = idOf(node.id)
     if (node.label != null) out.label = text(node.label, "Inline label")
@@ -44,6 +43,12 @@ function normalizeSequenceNode(node, forBlock = false) {
   return out
 }
 
+// Every text row gets an id when it is saved, so Order addresses it by the same key afterwards.
+function normalizeSequence(nodes, forBlock) {
+  const out = nodes.map(node => normalizeSequenceNode(node, forBlock))
+  for (const node of out) if (node.kind === "inline" && !node.id) node.id = freshId("text", id => out.some(other => other.id === id))
+  return out
+}
 function recipeSequence(recipe) {
   if (Array.isArray(recipe.sequence)) {
     const nodes = recipe.sequence.map(node => ({ ...node }))
@@ -292,7 +297,7 @@ function applyStagePartOp(data, stage, args) {
   if (args.op === "add_part") {
     const block = assetPath(data, args.value, "block").doc.value
     if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
-    if (overlays.includes(block.id)) fail(`Part '${block.name}' is already added`)
+    if (overlays.includes(block.id)) return
     overlays.push(block.id)
     restoreOverlayPicks(stage, block.id)
     return

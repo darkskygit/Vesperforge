@@ -252,11 +252,13 @@ function finalizeLayout(data, state) {
     }
     kept.push(seg)
   }
+  const consumed = build.filter(seg => !kept.includes(seg))
   build.splice(0, build.length, ...kept)
+  const layoutScope = section === "part" ? "part" : "recipe"
 
   const recipePos = joinSegmentList(recipeSegments, "positive")
   const recipeNeg = joinSegmentList(recipeSegments, "negative")
-  const bgSource = { path: `layout:${block.id}:background`, depth: baseIndent, label: `Part · ${block.name}`, route: `block:${block.id}`, scope: "layout" }
+  const bgSource = { path: `layout:${block.id}:background`, depth: baseIndent, label: `Part · ${block.name}`, route: `block:${block.id}`, scope: layoutScope, region: true }
   if (layout.background && layout.background.trim()) {
     addSegment(layout.background, bgSource, "positive", { originKey: `layout:${block.id}:background` })
   }
@@ -304,7 +306,7 @@ function finalizeLayout(data, state) {
         ...(neg ? { negative_prompt: neg } : {}),
       })
     } else {
-      const regSource = { path: reg.key, depth: baseIndent, label: `${block.name} · ${reg.label}`, route: `block:${block.id}`, scope: "layout" }
+      const regSource = { path: reg.key, depth: baseIndent, label: `${block.name} · ${reg.label}`, route: `block:${block.id}`, scope: layoutScope, region: true }
       addSegment(pos, regSource, "positive", { originKey: `layout:${block.id}:region:${reg.id}` })
       addSegment(neg, regSource, "negative", { originKey: `layout:${block.id}:region:${reg.id}` })
     }
@@ -317,7 +319,7 @@ function finalizeLayout(data, state) {
   return {
     layout_execution: layoutExecution, layout_note: layoutNote, layout: frozenLayout,
     request_regions: layoutExecution === "regions" ? requestRegions : null,
-    active_regions: activeRegions,
+    active_regions: activeRegions, consumed,
   }
 }
 
@@ -338,11 +340,10 @@ function imageDetailLayout(provenance) {
   const layout = provenance?.layout
   if (!layout || !Array.isArray(layout.regions)) return { regions: [], layout_executed: false }
   return {
-    regions: layout.regions.map(region => ({
-      label: region.label,
-      filled_by: region.filled_by,
-      area: region.area,
-    })),
+    regions: layout.regions.flatMap((region, index) => [
+      { key: `${index}`, kind: "region", label: region.label, filled_by: region.filled_by },
+      { key: `${index}:area`, kind: "area", area: region.area },
+    ]),
     layout_executed: layout.layout_execution === "regions",
   }
 }

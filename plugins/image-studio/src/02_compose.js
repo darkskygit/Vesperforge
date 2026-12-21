@@ -273,7 +273,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
           originKey: `block:${block.id}`, allowRepeat, pendingJoin,
         })
       } else if (inner.kind === "block") {
-        visitBlock(inner.block_id, inner, { ...ctx, scopePrefix, pendingJoin, allowRepeat }, nextAncestors)
+        visitBlock(inner.block_id, inner, { ...ctx, scopePrefix, pendingJoin, allowRepeat, baseIndent: (ctx.baseIndent ?? 0) + 1 }, nextAncestors)
       } else if (inner.kind === "inline") {
         const inlinePending = {
           positive: inner.join_before !== undefined ? inner.join_before : pendingJoin.positive,
@@ -413,7 +413,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     request, model, params, active, active_regions: layoutRes.active_regions,
     slot_rows: slotRows, rows, part_rows: partRows, adapters: [...adapterMap.values()],
     build, picks, issues, layout_execution: layoutRes.layout_execution,
-    layout_note: layoutRes.layout_note, layout: layoutRes.layout,
+    layout_note: layoutRes.layout_note, layout: layoutRes.layout, consumed: layoutRes.consumed ?? [],
   }
 }
 
@@ -487,6 +487,11 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
       run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
       adapters, frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
+      // Words a region took in stay listed, so Frozen settings and Save as recipe still see them.
+      sources: [...resolved.consumed ?? [], ...resolved.build].filter(row => !row.deduped && !row.caption && row.full_text).map(row => ({
+        label: row.label, text: row.full_text, route: row.route ?? "", channel: row.channel, scope: row.scope, join_before: row.join_before,
+        ...(row.region ? { region: true } : {}),
+      })),
       cell_label: label ?? choiceLabel(resolved.picks),
     },
   }
