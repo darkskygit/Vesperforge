@@ -3551,7 +3551,10 @@ inline constexpr int compact_cone_prefill_min_rows = 16;
 
 // Eight SIMD groups share per-group dequantized KV tiles through both matrix products
 // and run online softmax in parallel across two heads per SIMD group.
-// The shared slices, partial scores, FP32 probabilities and scaling state take 24,640 bytes.
+// Each SIMD group stores its whole partial score tile, and each lane sums the eight tiles for its own
+// head and key in the fixed order: the owner group first, then the others in ascending order.
+// SWA rows arrive as BF16 that the host unpacked once per call.
+// The shared slices, partial scores, FP32 probabilities and scaling state take 25,664 bytes.
 inline constexpr auto kSparseAttnNaxSource = R"metal(
 #if __METAL_VERSION__ >= 400
     using namespace mpp::tensor_ops;
@@ -3587,7 +3590,7 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
     const float sm_scale = rsqrt(float(HEAD_DIM));
 
     alignas(16) threadgroup bfloat kv_slice[8][BK][BD];
-    threadgroup float partial_scores[7][H][BK];
+    threadgroup float partial_scores[8][H][BK];
     threadgroup float prob[H][BK];
     threadgroup float alpha_sh[H];
     static_assert(sizeof(kv_slice) + sizeof(partial_scores) + sizeof(prob) + sizeof(alpha_sh) < 32 * 1024);
@@ -3617,6 +3620,8 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
 
     ShBf kv_view(&kv_slice[sg][0][0], Extents(BD, BK), Strides{1, BD});
     ShFloat probabilities(&prob[0][0], Extents(BK, H), Strides{1, BK});
+    ShFloat own_scores(&partial_scores[sg][0][0], Extents(BK, H), Strides{1, BK});
+    const auto other = [sg](int j) { return j + int(j >= sg); };
 
     const int r = kl;
     const int c_off = sub_half * 32;
@@ -3637,17 +3642,11 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
                 if (kp >= swa_valid_start && kp <= abs_pos) {
                     valid = true;
                     const int row_idx = use_ring ? kp % ring_size : kp - swa_base;
-                    const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
-                    const float scale = dsv41_ue8m0_to_f32(row[HEAD_DIM + (d_off >> 5)]);
-                    const auto src4 = reinterpret_cast<const device packed_uchar4*>(row + d_off);
+                    const auto src4 = reinterpret_cast<const device bfloat4*>(
+                        swa_src + size_t(row_idx) * HEAD_DIM + d_off);
                     #pragma unroll
                     for (int v = 0; v < 8; ++v) {
-                        const uchar4 b = uchar4(src4[v]);
-                        dst4[v] = bfloat4(
-                            bfloat(dsv41_e4m3fn_to_f32(b.x) * scale),
-                            bfloat(dsv41_e4m3fn_to_f32(b.y) * scale),
-                            bfloat(dsv41_e4m3fn_to_f32(b.z) * scale),
-                            bfloat(dsv41_e4m3fn_to_f32(b.w) * scale));
+                        dst4[v] = src4[v];
                     }
                 }
             } else {
@@ -3705,40 +3704,16 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
             score[e] = 0.0f;
         }
         qk_op.run(q_ct, kv_view, score);
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-            if (score.is_valid_element(e)) {
-                const auto xy = score.get_multidimensional_index(e);
-                const int h = int(xy[1]);
-                const int owner = h >> 1;
-                if (sg != owner) {
-                    const int slot = sg < owner ? sg : sg - 1;
-                    partial_scores[slot][h][xy[0]] = score[e];
-                }
-            }
-        }
+        score.store(own_scores);
         // Barrier 1 retires the prior tile's PV reads of prob/alpha_sh and publishes partial_scores.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < score.get_capacity(); ++e) {
-            if (score.is_valid_element(e)) {
-                const auto xy = score.get_multidimensional_index(e);
-                const int h = int(xy[1]);
-                if ((h >> 1) == sg) {
-                    const int k = int(xy[0]);
-                    const float lower = (score[e] + partial_scores[0][h][k]) +
-                                        (partial_scores[1][h][k] + partial_scores[2][h][k]);
-                    const float upper = (partial_scores[3][h][k] + partial_scores[4][h][k]) +
-                                        (partial_scores[5][h][k] + partial_scores[6][h][k]);
-                    prob[h][k] = lower + upper;
-                }
-            }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
         const int h = h_base + sub_half;
-        const float logit = valid ? prob[h][kl] * sm_scale : -INFINITY;
+        const float lower = (partial_scores[sg][h][kl] + partial_scores[other(0)][h][kl]) +
+                            (partial_scores[other(1)][h][kl] + partial_scores[other(2)][h][kl]);
+        const float upper = (partial_scores[other(3)][h][kl] + partial_scores[other(4)][h][kl]) +
+                            (partial_scores[other(5)][h][kl] + partial_scores[other(6)][h][kl]);
+        const float logit = valid ? (lower + upper) * sm_scale : -INFINITY;
         float m = logit;
         m = max(m, simd_shuffle_xor(m, ushort(1)));
         m = max(m, simd_shuffle_xor(m, ushort(2)));
@@ -3805,6 +3780,31 @@ inline std::atomic<uint64_t>& nax_sparse_prefill_calls() noexcept {
     return calls;
 }
 
+// Unpacks 512-wide FP8 SWA rows with UE8M0 group-32 scales into BF16 rows. The NAX prefill kernel
+// reads each row once per query in its window and per head group, so it unpacks the rows once.
+inline Array unpack_swa_bf16_gpu(const Array& packed) {
+    constexpr int dim = 512, gs = 32;
+    const int rows = packed.shape(0);
+    if (packed.shape(1) != dim + dim / gs) {
+        throw std::invalid_argument("unpack_swa_bf16_gpu requires 512-wide rows with group-32 scales");
+    }
+    if (rows == 0) return mx::zeros({0, dim}, mx::bfloat16);
+    static const auto kernel = vf::metal_kernel("vf_dsv41_unpack_swa_bf16", {"packed"}, {"out"}, R"metal(
+        const uint i = thread_position_in_grid.x;
+        const uint col = (i & 127u) * 4u;
+        const auto row = packed + size_t(i >> 7) * 528u;
+        const float scale = dsv41_ue8m0_to_f32(row[512u + (col >> 5)]);
+        const uchar4 b = uchar4(*reinterpret_cast<const device packed_uchar4*>(row + col));
+        reinterpret_cast<device bfloat4*>(out)[i] = bfloat4(
+            bfloat(dsv41_e4m3fn_to_f32(b.x) * scale),
+            bfloat(dsv41_e4m3fn_to_f32(b.y) * scale),
+            bfloat(dsv41_e4m3fn_to_f32(b.z) * scale),
+            bfloat(dsv41_e4m3fn_to_f32(b.w) * scale));
+    )metal", quant::kQuantMetalHeader);
+    return kernel({packed}, {{rows, dim}}, {mx::bfloat16},
+                  {static_cast<uint32_t>(rows) * 128u, 1u, 1u}, {128u, 1u, 1u}, {}, std::nullopt, false, {})[0];
+}
+
 // GPU Metal kernel: CSA2 Sparse Attention (SWA FP8 + Global FP4 + attn_sink FP32 online softmax).
 // The default MQA and per-head kernels are 0-ULP identical. The opt-in NAX
 // prefill kernel uses a separate reduction order and matches the FP32 oracle within tolerance.
@@ -3853,12 +3853,19 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
 )metal");
+        if (swa_src.shape(0) == 0 && window_size > 0) {
+            throw std::invalid_argument("sparse_attn_gpu needs SWA rows for a nonzero window");
+        }
+        // MLX binds inputs with fewer than eight elements in the constant address space, so an
+        // FP4-only call binds one zero row that the kernel never reads.
+        auto swa_bf16 = swa_src.shape(0) == 0 ? mx::zeros({1, head_dim}, mx::bfloat16)
+                                              : unpack_swa_bf16_gpu(swa_src);
         auto out = nax_kernel(
-            {mx::contiguous(q), swa_src, global_main,
+            {mx::contiguous(q), swa_bf16, global_main,
              mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
             {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
             {static_cast<uint32_t>(seqlen) * 256u, static_cast<uint32_t>(num_heads / 16), 1u},
-            {256u, 1u, 1u}, {{"NUM_HEADS", num_heads}, {"SWA_STRIDE", swa_stride}, {"MAIN_STRIDE", main_stride}},
+            {256u, 1u, 1u}, {{"NUM_HEADS", num_heads}, {"MAIN_STRIDE", main_stride}},
             std::nullopt, false, {})[0];
         if (!process_counters_paused) nax_sparse_prefill_calls().fetch_add(1, std::memory_order_relaxed);
         return out;

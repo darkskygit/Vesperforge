@@ -2931,6 +2931,41 @@ void test_sparse_nax_prefill() {
         bool use_ring, masked;
     };
     const auto calls = [] { return nax_sparse_prefill_calls().load(std::memory_order_relaxed); };
+    {
+        auto empty = unpack_swa_bf16_gpu(mx::zeros({0, dim + dim / swa_gs}, mx::uint8));
+        mx::eval(empty);
+        require_true(empty.shape() == mx::Shape{0, dim} && empty.dtype() == mx::bfloat16,
+                     "unpack_swa_bf16_gpu must return an empty BF16 tile for zero rows");
+
+        // An FP4-only call with zero SWA rows matches the call with one placeholder row.
+        constexpr int rows = 16, top = 37;
+        auto q = synth_array({rows, heads, dim}, mx::bfloat16, 8111u, 0.8f);
+        auto global = quant::pack_fp4_e4m3_gpu(synth_array({bank, dim}, mx::bfloat16, 8112u, 0.5f), global_gs);
+        auto sink = synth_array({heads}, mx::float32, 8113u, 2.5f);
+        std::vector<int32_t> ids(static_cast<size_t>(rows) * top);
+        for (int t = 0; t < rows; ++t)
+            for (int i = 0; i < top; ++i) ids[static_cast<size_t>(t) * top + i] = (7919 * i + 127 * t) % bank;
+        const Array indices(ids.data(), {rows, top}, mx::int32);
+        auto no_swa = mx::zeros({0, dim + dim / swa_gs}, mx::uint8);
+        auto one_swa = quant::pack_fp8_ue8m0_gpu(synth_array({1, dim}, mx::bfloat16, 8114u, 0.6f), swa_gs);
+        const auto before = calls();
+        auto empty_out = sparse_attn_gpu(q, no_swa, global, indices, sink, start, 0, ring, start, start, false,
+                                         true, swa_gs, global_gs, false, true);
+        auto placeholder_out = sparse_attn_gpu(q, one_swa, global, indices, sink, start, 0, ring, start, start, false,
+                                               true, swa_gs, global_gs, false, true);
+        mx::eval(empty_out, placeholder_out);
+        require_true(calls() - before == 2, "zero-row FP4-only sparse attention did not launch NAX");
+        require_true(compare_exact_bf16(empty_out, placeholder_out, "zero-row SWA fp4-only").equal,
+                     "zero-row SWA fp4-only output must match the one-row placeholder at 0-ULP");
+        bool threw = false;
+        try {
+            sparse_attn_gpu(q, no_swa, global, indices, sink, start, 128, ring, start - 127, start - 127, false,
+                            true, swa_gs, global_gs, false, true);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require_true(threw, "zero SWA rows with a nonzero window must throw");
+    }
     for (int seq : {16, 33}) {
         const std::array cases{
             Geometry{"swa-causal", 0, 16, 0, 0, 0, seq, false, false},
