@@ -1243,6 +1243,17 @@ inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
     return linear_f32_rows(x_f32, linear_f32_weight_t(weights, prefix), exact_lanes);
 }
 
+inline std::pair<Array, Array> compressor_projections(const Array& x, const Weights& weights,
+                                                      const std::string& comp, bool exact_lanes) {
+    const auto kv = comp + ".wkv";
+    const auto gate = comp + ".wgate";
+    if (auto pair = affine_gemv::project_f32_pair(x, weights, kv, gate, exact_lanes)) {
+        return std::move(*pair);
+    }
+    return {linear_f32_quant_aware(x, weights, kv, exact_lanes),
+            linear_f32_quant_aware(x, weights, gate, exact_lanes)};
+}
+
 template <class... Arrays>
 inline void profile_lane_roots(ProfilePhase phase, std::vector<Array>* roots, const Arrays&... arrays) {
     if (roots) {
@@ -1648,8 +1659,7 @@ inline void append_owner_projection_cohort(const Array& x,
             kv = mx::concatenate(rows, 0);
         }
     } else if (ratio == 2) {
-        kv = linear_f32_quant_aware(x, weights, comp + ".wkv", exact_lanes);
-        scores = linear_f32_quant_aware(x, weights, comp + ".wgate", exact_lanes);
+        std::tie(kv, scores) = compressor_projections(x, weights, comp, exact_lanes);
     } else {
         throw std::invalid_argument("unsupported compress_ratio");
     }
@@ -1815,8 +1825,7 @@ inline void compress_and_append_owner(const Array& x_norm,
         auto kv = decode_linear(weights, x_norm, comp_p + ".wkv", exact_lanes);
         append_owner_projection(kv, nullptr, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
     } else if (ratio == 2) {
-        auto kv = linear_f32_quant_aware(x_norm, weights, comp_p + ".wkv", exact_lanes);
-        auto scores = linear_f32_quant_aware(x_norm, weights, comp_p + ".wgate", exact_lanes);
+        auto [kv, scores] = compressor_projections(x_norm, weights, comp_p, exact_lanes);
         append_owner_projection(kv, &scores, start_pos, layer, session, weights, attn_prefix, exact_lanes, inv_freqs);
     } else {
         throw std::invalid_argument("unsupported compress_ratio");

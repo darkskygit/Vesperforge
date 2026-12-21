@@ -189,6 +189,21 @@ void test_matrix_0ulp() {
         }
     }
 
+    // Tile packed rows to cover the full Q8 head without a dense vocabulary-sized temporary.
+    for (const auto& sp : std::vector<CaseShape>{{129280, 5120}, {5120, 15360}}) {
+        auto q = mx::quantize(make_values(256, sp.k, mx::bfloat16, sp.n), 64, 8);
+        for (auto& t : q) t = mx::contiguous(mx::tile(t, {sp.n / 256, 1}));
+        mx::eval(q);
+        for (int r : {5, 6}) {
+            auto x = make_2b_offset_slice(r, sp.k, sp.n + r);
+            auto got = vf::dsv41::affine_gemv::project(x, q[0], q[1], q[2], Quant{64, 8});
+            auto ref = stock_m1_reference(x, q[0], q[1], q[2], 64, 8);
+            CHECK(got && bitwise_equal_bf16(*got, ref),
+                  "Q8 projection mismatch for n=%d k=%d r=%d", sp.n, sp.k, r);
+            ++cases;
+        }
+    }
+
     // Odd-N tail guards for 4-bit 5-lane stream (FAST=1, N>=2048) and 6-lane tiled-2D (FAST=0, N>=1024).
     struct OddTailCase {
         int r;

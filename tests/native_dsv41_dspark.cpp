@@ -257,6 +257,24 @@ void test_tap_mean_folding() {
     }
     Array exp_arr(expected.data(), {n, dim}, mx::float32);
     assert_exact_bf16(actual, mx::astype(exp_arr, mx::bfloat16), "fold_tap_mean_bf16");
+
+    for (int rows : {1, 4, 6, 16}) {
+        std::vector<Array> taps, expected_taps;
+        for (int i = 0; i < 3; ++i) {
+            taps.push_back(synth_array({rows, 4, 5120}, mx::bfloat16, 521 + i, 1.3f));
+            expected_taps.push_back(fold_tap_mean_bf16(taps.back()));
+        }
+        const auto before = dspark_tap_concat_calls;
+        const auto fused = fold_tap_mean_concat3_bf16_gpu(taps);
+        require(dspark_tap_concat_calls == before + 1 && fused.dtype() == mx::bfloat16,
+                "expected a single three-tap BF16 dispatch");
+        assert_exact_bf16(fused, mx::concatenate(expected_taps, -1), "three folded taps");
+        taps.pop_back();
+        expected_taps.pop_back();
+        assert_exact_bf16(fold_tap_mean_concat3_bf16_gpu(taps), mx::concatenate(expected_taps, -1),
+                          "two folded taps");
+        require(dspark_tap_concat_calls == before + 1, "two taps must use the stock fold");
+    }
 }
 
 void test_bidirectional_vs_causal_and_no_ring_mutation() {
@@ -608,10 +626,12 @@ void test_confident_drafts_cumulative_product() {
     require(dspark_confident_drafts(probs, nan) == 4, "a NaN threshold keeps every draft");
 }
 
-void test_six_row_verify_zero_ulp_parity() {
+void test_six_row_verify_zero_ulp_parity(bool bf16_head) {
     std::printf("[7/8] 6-row forward_verify_step (1 anchor + 5 drafts) 0-ULP parity...\n");
     Config cfg = make_dspark_mini_config({1, 2, 3});
     Model model = build_mini_dspark_model(cfg, 701u);
+    auto& head = model.weights.tensors.at(model.key("head.weight"));
+    if (bf16_head) head = mx::astype(head, mx::bfloat16);
 
     std::vector<int32_t> prompt = {5, 12, 23, 34, 45, 56, 67, 78, 89, 91, 102, 113};
     Session ref_sess(cfg);
@@ -653,8 +673,13 @@ void test_six_row_verify_zero_ulp_parity() {
         static_cast<int32_t>(ref_emitted[4]),
     };
     Array ver_logits(0.0f);
+    const auto before_taps = dspark_tap_concat_calls;
+    const auto before_readout = verify_bf16_readout_calls;
     auto res_full = forward_verify_step(model, ver_sess, full_verify_ids, nullptr, nullptr,
                                         vf::precision::exact, 0, {}, &ver_logits);
+    require(dspark_tap_concat_calls == before_taps + 1, "verify did not fuse the three taps");
+    require(verify_bf16_readout_calls == before_readout && ver_logits.dtype() == mx::float32,
+            "requested verify logits must stay FP32");
     require(res_full.accepted_drafts == 5, "expected all 5 drafts accepted");
     require(res_full.kept_inputs == 6, "expected 6 kept inputs");
     require(res_full.emitted == ref_emitted, "6-row full accept emitted mismatch");
@@ -682,10 +707,16 @@ void test_six_row_verify_zero_ulp_parity() {
     partial_ids[3] = static_cast<int32_t>((ref_emitted[2] + 17) % static_cast<uint32_t>(cfg.vocab_size));
     auto res_part = forward_verify_step(model, part_sess, partial_ids, nullptr, nullptr,
                                         vf::precision::exact, 0, {});
+    require(verify_bf16_readout_calls == before_readout + bf16_head, "unexpected greedy verify dtype");
     require(res_part.accepted_drafts == 2, "expected 2 accepted drafts on mismatch at draft 2");
     require(res_part.kept_inputs == 3, "expected 3 kept inputs");
     require(part_sess.cursor == static_cast<int>(prompt.size()) + 3, "partial rollback cursor");
     require(part_sess.dspark_rings[0].length() == part_sess.cursor, "partial rollback dspark ring length");
+
+    for (size_t i = 0; i < part_sess.dspark_rings.size(); ++i) {
+        assert_exact_bf16(part_sess.dspark_rings[i].read_window_gpu(part_sess.cursor),
+                          ref_sess.dspark_rings[i].read_window_gpu(part_sess.cursor), "partial verify taps");
+    }
 
     // Next decode after partial rollback must match ref_logits[3] at 0 ULP.
     Array after_part(0.0f);
@@ -2188,7 +2219,7 @@ int main() {
         test_ring_zero_copy_rollback();
         test_markov_tie_break_and_confidence_truncation();
         test_confident_drafts_cumulative_product();
-        test_six_row_verify_zero_ulp_parity();
+        for (bool bf16_head : {false, true}) test_six_row_verify_zero_ulp_parity(bf16_head);
         test_dspark_draft_budget();
         test_dspark_verify_tail_trim();
         test_end_to_end_dspark_loop_zero_ulp();

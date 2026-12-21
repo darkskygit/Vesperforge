@@ -656,6 +656,42 @@ inline Array fold_tap_mean_bf16(const Array& h) {
     return mx::astype(mx::multiply(acc, Array(inv_hc, mx::float32)), mx::bfloat16);
 }
 
+inline thread_local uint64_t dspark_tap_concat_calls = 0;
+inline thread_local uint64_t verify_bf16_readout_calls = 0;
+
+// Keep the left-to-right FP32 sum of fold_tap_mean_bf16. Write each tap
+// directly into its column range of the input to main_proj.
+inline Array fold_tap_mean_concat3_bf16_gpu(const std::vector<Array>& taps) {
+    const int rows = taps.at(0).shape(0);
+    const int dim = taps[0].shape(2);
+    if (taps.size() != 3 || mx::default_device() != mx::Device::gpu ||
+        !std::all_of(taps.begin(), taps.end(), [&](const Array& t) {
+            return t.dtype() == mx::bfloat16 && t.shape() == mx::Shape{rows, 4, dim};
+        })) {
+        std::vector<Array> folded;
+        for (const auto& t : taps) folded.push_back(fold_tap_mean_bf16(t));
+        return folded.size() == 1 ? folded[0] : mx::concatenate(folded, -1);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_fold_tap_mean_concat3_bf16", {"a", "b", "c"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off)
+        const int col = thread_position_in_grid.x;
+        const int row = thread_position_in_grid.y;
+        const int tap = thread_position_in_grid.z;
+        const device bfloat* h = tap == 0 ? a : (tap == 1 ? b : c);
+        const int i = row * 4 * DIM + col;
+        float sum = float(h[i]) + float(h[i + DIM]);
+        sum += float(h[i + 2 * DIM]);
+        sum += float(h[i + 3 * DIM]);
+        out[(row * 3 + tap) * DIM + col] = bfloat(sum * 0.25f);
+        )metal", "", true);
+    ++dspark_tap_concat_calls;
+    return kernel(taps, {{rows, 3 * dim}}, {mx::bfloat16},
+                  {dim, rows, 3}, {std::min(dim, 256), 1, 1},
+                  {{"DIM", dim}}, std::nullopt, false, {})[0];
+}
+
 // Pure SWA RoPE inverse frequencies (theta = rope_theta, no YaRN scaling).
 inline Array dspark_inv_freqs_gpu(const Config& cfg) {
     return rope::inv_freqs_array(rope::compute_inv_freqs(
@@ -665,6 +701,27 @@ inline Array dspark_inv_freqs_gpu(const Config& cfg) {
 
 // Project trailing target taps through mtp.0.main_proj -> mtp.0.main_norm and each
 // draft stage's wkv -> kv_norm -> SWA RoPE -> FP8 round-trip, writing into dspark_rings.
+inline void inject_dspark_captured(const Weights& weights, const std::string& prefix,
+                                  const Config& cfg, Session& session, const Array& captured,
+                                  int pos_base, bool exact_lanes) {
+    if (static_cast<int>(session.dspark_rings.size()) != cfg.dspark_num_stages) {
+        throw std::logic_error("DSpark session rings are not initialized");
+    }
+    const std::string p0 = dspark_key(prefix, "mtp.0");
+    auto main_proj = decode_linear(weights, captured, p0 + ".main_proj", exact_lanes);
+    auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
+
+    const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
+        auto kv = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
+                           weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
+        kv = rope::apply_partial_traditional_gpu(kv, inv_freqs, pos_base, 1, cfg.rope_head_dim, false);
+        kv = quant::act_quant_bf16_gpu(kv, cfg.swa_main_group_size);
+        session.dspark_rings[static_cast<size_t>(s)].write_rows_gpu(pos_base, kv);
+    }
+}
+
 inline void inject_dspark_context_kv(const Weights& weights,
                                      const std::string& prefix,
                                      const Config& cfg,
@@ -677,9 +734,6 @@ inline void inject_dspark_context_kv(const Weights& weights,
     }
     if (taps.size() != cfg.dspark_target_layer_ids.size()) {
         throw std::invalid_argument("DSpark tap count does not match target_layer_ids");
-    }
-    if (static_cast<int>(session.dspark_rings.size()) != cfg.dspark_num_stages) {
-        throw std::logic_error("DSpark session rings are not initialized");
     }
     const int n_rows = taps[0].shape(0);
     if (n_rows <= 0) {
@@ -700,19 +754,7 @@ inline void inject_dspark_context_kv(const Weights& weights,
     }
     Array captured = (sliced.size() == 1) ? sliced[0] : mx::concatenate(sliced, -1);
 
-    const std::string p0 = dspark_key(prefix, "mtp.0");
-    auto main_proj = decode_linear(weights, captured, p0 + ".main_proj", exact_lanes);
-    auto main_x = rms_norm(main_proj, weights.get(p0 + ".main_norm.weight"), cfg.norm_eps);
-
-    const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
-    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
-        const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
-        auto kv = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
-                           weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
-        kv = rope::apply_partial_traditional_gpu(kv, inv_freqs, pos_base, 1, cfg.rope_head_dim, false);
-        kv = quant::act_quant_bf16_gpu(kv, cfg.swa_main_group_size);
-        session.dspark_rings[static_cast<size_t>(s)].write_rows_gpu(pos_base, kv);
-    }
+    inject_dspark_captured(weights, prefix, cfg, session, captured, pos_base, exact_lanes);
 }
 
 // Batched multi-lane context KV injection across W >= 1 sessions with arbitrary

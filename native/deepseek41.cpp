@@ -528,18 +528,21 @@ void finish_prefill_profile(std::optional<ProfileScope>& scope, std::span<Sessio
 // Readout at Layer (num_layers - 1) exit:
 // Uses the last layer's learned FFN pre_mix (NEVER hardcoded [1, 0, 0, 0]) -> final_norm -> head.
 // Calls weights.linear directly on BF16/quantized head.weight (zero 2.46 GiB FP32 weight copy)
-// and casts only the small [N, vocab_size] logits output to FP32.
+// and retains native logits when only the greedy verifier consumes them.
 Array final_readout(const Model& model,
                     const Array& h,
                     const Array& final_pre_mix,
                     bool exact_lanes,
-                    bool verify_nax = false) {
+                    bool verify_nax = false,
+                    bool allow_bf16 = false) {
     const Config& cfg = model.config;
     auto normed = hc_pre_norm(h, final_pre_mix, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
     profile_materialize(normed);
     const bool wide_nax = verify_nax && h.shape(0) >= kVerifyNaxMinRows;
     auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes && !wide_nax);
-    auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
+    const bool keep_bf16 = allow_bf16 && logits.dtype() == mx::bfloat16;
+    if (keep_bf16) ++verify_bf16_readout_calls;
+    auto result = keep_bf16 || logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
     profile_eval(ProfilePhase::lm_head, result);
     return result;
 }
@@ -654,7 +657,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          const Array* batch_positions = nullptr,
                                          bool all_non_bos = false,
                                          std::span<const int> original_lengths = {},
-                                         bool sparse_decode_nax = false) {
+                                         bool sparse_decode_nax = false,
+                                         bool capture_raw_tap = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -684,7 +688,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }
 
     if (tap_out != nullptr) {
-        *tap_out = fold_tap_mean_bf16(h);
+        *tap_out = capture_raw_tap ? h : fold_tap_mean_bf16(h);
     }
 
     auto [attn_mix, x_attn] = hc_mixes_and_pre_norm(
@@ -2023,7 +2027,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                                                        engram_inputs, exact_lanes, false, 0,
                                                        single_row_mqa8, {}, split_attn, tap_ptr,
                                                        false, false, nullptr, verify_nax, &batch_positions,
-                                                       route_masks.all_non_bos, {}, sparse_decode_nax);
+                                                       route_masks.all_non_bos, {}, sparse_decode_nax, true);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             const bool before_engram = l == 0 && engram_inputs != nullptr &&
@@ -2042,7 +2046,7 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
         session.cursor += rows;
 
-        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax);
+        Array logits = final_readout(model, h, pre_mix, exact_lanes, verify_nax, !out_logits && !sample);
         // Copy proposes a point mass at the draft token. Take the ordinary target
         // draw at each position. Equality accepts with p(draft), and conditional
         // on inequality the draw already has the normalized residual law.
@@ -2059,10 +2063,10 @@ VerifyStepResult forward_verify_step(const Model& model,
         if (out_logits != nullptr) {
             eval_roots.push_back(logits);
         }
+        std::optional<Array> captured;
         if (track_dspark) {
-            for (const auto& t : verify_taps) {
-                eval_roots.push_back(t);
-            }
+            captured = fold_tap_mean_concat3_bf16_gpu(verify_taps);
+            eval_roots.push_back(*captured);
         }
         append_state_roots(session, eval_roots);
         {
@@ -2104,16 +2108,12 @@ VerifyStepResult forward_verify_step(const Model& model,
         if (track_dspark) {
             dspark_marks.reserve(session.dspark_rings.size());
             for (const auto& ring : session.dspark_rings) dspark_marks.push_back(ring.capture_cow());
-            std::vector<Array> kept_taps;
-            kept_taps.reserve(verify_taps.size());
-            for (const auto& t : verify_taps) {
-                kept_taps.push_back(
-                    result.kept_inputs == rows
-                        ? t
-                        : mx::slice(t, {0, 0}, {result.kept_inputs, cfg.hidden_size}));
-            }
-            inject_dspark_context_kv(model.weights, model.prefix, cfg, session,
-                                     kept_taps, start_pos, exact_lanes);
+            const int end = result.kept_inputs;
+            const int begin = std::max(0, end - cfg.dspark_ring_size);
+            const auto kept = begin == 0 && end == rows
+                ? *captured : mx::slice(*captured, {begin, 0}, {end, captured->shape(1)});
+            inject_dspark_captured(model.weights, model.prefix, cfg, session,
+                                   kept, start_pos + begin, exact_lanes);
             std::vector<Array> dspark_roots;
             dspark_roots.reserve(session.dspark_rings.size());
             for (const auto& ring : session.dspark_rings) {
@@ -2297,7 +2297,7 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             }
         }
 
-        Array logits = final_readout(model, h, pre_mix, true, verify_nax);
+        Array logits = final_readout(model, h, pre_mix, true, verify_nax, !out_logits);
         Array readout = vf::verify_readout(logits);
         std::vector<Array> roots{readout};
         if (out_logits != nullptr) roots.push_back(logits);
@@ -2509,6 +2509,9 @@ struct RestoreRequestCalls {
     uint64_t saved_bf16_woa8 = bf16_gemv::woa8_calls;
     uint64_t saved_mxfp8 = mxfp8_gemv::calls;
     uint64_t saved_markov = dspark_markov_fused_calls;
+    uint64_t saved_compressor = affine_gemv::q8_compressor_calls;
+    uint64_t saved_taps = dspark_tap_concat_calls;
+    uint64_t saved_readout = verify_bf16_readout_calls;
     uint64_t saved_route_maps = seg_route_maps_single_tg_calls;
     uint64_t saved_verify_dense = verify_nax_dense_calls;
     uint64_t saved_verify_seg = verify_nax_seg_calls;
@@ -2523,6 +2526,9 @@ struct RestoreRequestCalls {
         bf16_gemv::woa8_calls = saved_bf16_woa8;
         mxfp8_gemv::calls = saved_mxfp8;
         dspark_markov_fused_calls = saved_markov;
+        affine_gemv::q8_compressor_calls = saved_compressor;
+        dspark_tap_concat_calls = saved_taps;
+        verify_bf16_readout_calls = saved_readout;
         seg_route_maps_single_tg_calls = saved_route_maps;
         verify_nax_dense_calls = saved_verify_dense;
         verify_nax_seg_calls = saved_verify_seg;

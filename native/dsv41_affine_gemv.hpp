@@ -526,23 +526,111 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                sg, rps, lanes);
     }
+    // Share prescaling across two output rows for the Q8 head and three-tap projection.
+    const bool q8_g64 = params.bits == 8 && params.group_size == 64;
+    const bool head = q8_g64 && k == 5120 && n == 129280;
+    const bool tap_proj = q8_g64 && k == 15360 && n == 5120;
+    const bool q4_tiled = params.bits == 4 && fast == 0 && n >= 1024;
     if (lanes == 5 &&
-        ((params.bits == 4 && fast == 0 && n >= 1024) ||
+        (head || tap_proj || q4_tiled ||
          (params.bits == 8 && fast == 1 && k <= 4096 && (n >= 5120 || n == 128)))) {
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                4, 2, 5);
     }
-    if (lanes == 6 && params.bits == 4 && fast == 0 && n >= 1024) {
+    if (lanes == 6 && (head || q4_tiled)) {
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                2, 2, 3);
     }
-    if (lanes == 8 && params.bits == 4 && fast == 0 && n >= 1024 && n <= 8192) {
+    if (lanes == 8 && q4_tiled && n <= 8192) {
         return launch_tiled_2d(x, w, scales, biases, params.bits, params.group_size, fast,
                                4, 2, 4);
     }
     const int sg = (n >= 256) ? 4 : 2;
     const int tile_r = pick_stream_tile(lanes);
     return launch_stream(x, w, scales, biases, params.bits, params.group_size, fast, sg, tile_r);
+}
+
+inline thread_local uint64_t q8_compressor_calls = 0;
+
+// The 5120 -> 512 compressor uses the same 32-lane GEMV reduction for each
+// exact row. Dequantize in BF16 before the FP32 dot, just as MLX does.
+inline std::optional<std::pair<Array, Array>> project_f32_pair(
+    const Array& x, const Weights& weights, const std::string& kv, const std::string& gate, bool exact_lanes) {
+    constexpr int k = 5120;
+    constexpr int n = 512;
+    const auto supported = [&](const std::string& key) {
+        const auto q = weights.quant(key);
+        if (q.bits != 8 || q.group_size != 64 || !weights.affine(key) ||
+            weights.trellis_linear(key) || weights.global_scale(key) ||
+            !weights.has(key + ".scales") || !weights.has(key + ".biases")) return false;
+        const auto& w = weights.get(key + ".weight");
+        const auto& sc = weights.get(key + ".scales");
+        const auto& bi = weights.get(key + ".biases");
+        return w.dtype() == mx::uint32 && w.shape() == mx::Shape{n, k / 4} &&
+               sc.dtype() == mx::bfloat16 && sc.shape() == mx::Shape{n, k / 64} &&
+               bi.dtype() == mx::bfloat16 && bi.shape() == sc.shape() &&
+               w.flags().row_contiguous && sc.flags().row_contiguous && bi.flags().row_contiguous;
+    };
+    if (x.ndim() != 2 || x.dtype() != mx::bfloat16 || x.shape(1) != k ||
+        x.shape(0) < 1 || x.shape(0) > 16 || (!exact_lanes && x.shape(0) != 1) ||
+        !enabled() || mx::default_device() != mx::Device::gpu || !supported(kv) || !supported(gate)) {
+        return std::nullopt;
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_affine_q8_f32_gemv_pair",
+        {"x", "wk", "sk", "bk", "wg", "sg", "bg"}, {"kv", "scores"},
+        R"metal(
+        const bool gate = threadgroup_position_in_grid.z != 0;
+        const device uint* w = gate ? wg : wk;
+        const device bfloat* scales = gate ? sg : sk;
+        const device bfloat* biases = gate ? bg : bk;
+        device float* out = gate ? scores : kv;
+        const int lid = thread_index_in_simdgroup;
+        const int row = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 2;
+        float acc[2][ROWS] = {};
+        for (int k4 = lid; k4 < K / 4; k4 += 32) {
+            float4 xv[ROWS];
+            #pragma unroll
+            for (int l = 0; l < ROWS; ++l) {
+                xv[l] = float4(((const device packed_bfloat4*)x)[l * (K / 4) + k4]);
+            }
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int i = (row + r) * (K / 4) + k4;
+                const uchar4 q = as_type<uchar4>(w[i]);
+                const bfloat sc = scales[i / 16];
+                const bfloat bi = biases[i / 16];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const bfloat wb = sc * static_cast<bfloat>(q[j]) + bi;
+                    #pragma unroll
+                    for (int l = 0; l < ROWS; ++l) {
+                        acc[r][l] += float(wb) * xv[l][j];
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            #pragma unroll
+            for (int l = 0; l < ROWS; ++l) {
+                #pragma unroll
+                for (ushort d = 16; d >= 1; d >>= 1) {
+                    acc[r][l] += simd_shuffle_down(acc[r][l], d);
+                }
+                if (lid == 0) out[l * N + row + r] = acc[r][l];
+            }
+        }
+        )metal", "", true);
+    const int rows = x.shape(0);
+    ++q8_compressor_calls;
+    auto out = kernel(
+        {x, weights.get(kv + ".weight"), weights.get(kv + ".scales"), weights.get(kv + ".biases"),
+         weights.get(gate + ".weight"), weights.get(gate + ".scales"), weights.get(gate + ".biases")},
+        {{rows, n}, {rows, n}}, {mx::float32, mx::float32},
+        {n / 8 * 128, 1, 2}, {128, 1, 1}, {{"K", k}, {"N", n}, {"ROWS", rows}},
+        std::nullopt, false, {});
+    return std::pair{std::move(out[0]), std::move(out[1])};
 }
 
 }  // namespace vf::dsv41::affine_gemv

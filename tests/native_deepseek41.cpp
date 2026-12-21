@@ -7264,6 +7264,39 @@ void test_moe_route_zero_ulp() {
     std::puts("[router] fused MoE router matches the stock per-lane router at 0 ULP");
 }
 
+void test_q8_compressor_projections() {
+    Weights w;
+    w.defaults = {64, 8};
+    uint32_t seed = 851;
+    for (const std::string key : {"comp.wkv", "comp.wgate"}) {
+        const auto q = mx::quantize(synth_array({512, 5120}, mx::bfloat16, ++seed, 0.2f), 64, 8, "affine");
+        w.tensors.emplace(key + ".weight", q[0]);
+        w.tensors.emplace(key + ".scales", q[1]);
+        w.tensors.emplace(key + ".biases", q[2]);
+    }
+    const auto check = [&](int rows, bool exact_lanes, bool fused) {
+        const auto x = synth_array({rows, 5120}, mx::bfloat16, ++seed, 1.0f);
+        const auto before = affine_gemv::q8_compressor_calls;
+        const auto [kv, gate] = compressor_projections(x, w, "comp", exact_lanes);
+        require_true(affine_gemv::q8_compressor_calls == before + fused, "unexpected Q8 compressor dispatch");
+        const auto ref_kv = linear_f32_quant_aware(x, w, "comp.wkv", exact_lanes);
+        const auto ref_gate = linear_f32_quant_aware(x, w, "comp.wgate", exact_lanes);
+        require_true(kv.dtype() == mx::float32 && gate.dtype() == mx::float32 &&
+                     compare_exact_f32(kv, ref_kv, "Q8 wkv").equal &&
+                     compare_exact_f32(gate, ref_gate, "Q8 wgate").equal, "Q8 compressor mismatch");
+    };
+    for (int rows = 1; rows <= 16; ++rows) check(rows, rows > 1, true);
+    check(1, true, true);
+    check(17, true, false);
+    check(4, false, false);
+    for (const auto* key : {"comp.wgate.scales", "comp.wgate.biases"}) {
+        auto& t = w.tensors.at(key);
+        t = mx::astype(t, mx::float32);
+    }
+    check(6, true, false);
+    std::puts("[compressor] paired Q8 projections match stock at 0 ULP");
+}
+
 void test_verify_readout() {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -7274,6 +7307,10 @@ void test_verify_readout() {
     for (auto dtype : {mx::float32, mx::bfloat16, mx::float16}) {
         auto input = mx::astype(logits, dtype);
         auto got = vf::verify_readout(input);
+        if (dtype == mx::bfloat16) {
+            auto widened = vf::verify_readout(mx::astype(input, mx::float32));
+            require_true(mx::array_equal(got, widened).item<bool>(), "BF16 verify readout changed bits");
+        }
         auto finite = mx::astype(mx::all(mx::isfinite(input), -1), mx::uint32);
         auto stock = mx::argmax(mx::slice(input, {0, 0}, {2, 5}), -1);
         require_true(mx::array_equal(mx::squeeze(mx::slice(got, {0, 0}, {3, 1}), 1), finite).item<bool>(),
@@ -9740,11 +9777,12 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
         mx::clear_cache();
         const size_t active_before = mx::get_active_memory();
         const auto counters = [] {
-            return std::array<uint64_t, 11>{
+            return std::array<uint64_t, 14>{
                 vf::trellis::nax_rows_calls, vf::trellis_moe::nax_launches, verify_nax_dense_calls,
                 woa8_qmm_calls, nax_sparse_split_calls(), nax_sparse_prefill_calls().load(),
                 bf16_gemv::calls, bf16_gemv::woa8_calls, g_select_topk_stats.calls,
-                indexer_shard_stats(false).calls.load(), indexer_shard_stats(true).calls.load()};
+                indexer_shard_stats(false).calls.load(), indexer_shard_stats(true).calls.load(),
+                affine_gemv::q8_compressor_calls, dspark_tap_concat_calls, verify_bf16_readout_calls};
         };
         auto counters_expected = counters();
         // Another thread keeps counting while the prewarm runs, and its increments must survive.
@@ -10278,6 +10316,7 @@ int main(int argc, char** argv) {
         test_compact_candidate_cone();
         test_prefill_compact_candidate_cone();
         test_wide_indexer_scores();
+        test_q8_compressor_projections();
         test_verify_readout();
         test_moe_route_zero_ulp();
         test_bos_sink_guard_fingerprint_and_routing();
