@@ -177,8 +177,12 @@ the confidence of the next draft at that position. When every verified draft
 passes, each trimmed position moves its pass rate a quarter of the way back
 to its mean confidence, so a trimmed tail grows back without verification. Before verification, the
 lane keeps the neural prefix that gives the most expected emitted tokens per
-verify cost, where each draft row costs a quarter of a one-row step. The
-trim keeps at least one draft and leaves the block whole when copy extends
+verify cost, where each draft row costs 0.04 of a one-row step. A real draft
+row costs from under a tenth to about two fifths of a one-row step across GPUs
+and weight formats. The trim prices it at the low end of that range, so it
+cuts only drafts with a very low calibrated pass chance. A trimmed position
+decays back toward its mean confidence and is verified again once later
+drafts are confident enough. The trim keeps at least one draft and leaves the block whole when copy extends
 it or when `VESPERFORGE_DSV41_DSPARK_K` is set. Verification is `0 ULP` at
 every width, so trimming changes only the row count.
 Copy can extend the draft past the neural block up to the 16-row single-lane

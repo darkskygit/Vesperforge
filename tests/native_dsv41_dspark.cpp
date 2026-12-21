@@ -712,13 +712,21 @@ void test_dspark_draft_budget() {
 
 void test_dspark_verify_tail_trim() {
     const std::vector<float> sure{0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
-    const std::vector<float> dip{0.9f, 0.3f, 0.9f, 0.9f, 0.9f};
+    const std::vector<float> dip{0.9f, 0.02f, 0.9f, 0.9f, 0.9f};
     DsparkDraftBudget budget;
     require(budget.verify_drafts(sure, 5) == 5, "confident drafts must all be verified");
     require(budget.verify_drafts(dip, 5) == 1, "a weak second draft must trim the tail behind the first");
     require(budget.verify_drafts({}, 4) == 4, "a proposal without confidence must keep every draft");
     require(budget.verify_drafts(sure, 1) == 1, "a single draft must stay");
-    for (int i = 0; i < 8; ++i) budget.observe(sure, 5, 1);
+    // Draft rows are priced at the low end of the GPU row cost, so steady mid-confidence
+    // drafts and a moderate dip stay whole. A quarter-step price would keep 3, 2 and 1.
+    for (const float p : {0.766f, 0.70f}) {
+        const std::vector<float> steady(5, p);
+        require(budget.verify_drafts(steady, 5) == 5, "steady mid-confidence drafts must all be verified");
+    }
+    const std::vector<float> moderate{0.9f, 0.3f, 0.9f, 0.9f, 0.9f};
+    require(budget.verify_drafts(moderate, 5) == 5, "a moderate dip must not trim the tail");
+    for (int i = 0; i < 16; ++i) budget.observe(sure, 5, 1);
     require(budget.verify_drafts(sure, 5) == 1,
             "drafts rejected at the second position must calibrate it down and trim the tail");
     // Each verified prefix passes, so the closed loop must grow back to the full block and stay.
@@ -734,7 +742,7 @@ void test_dspark_verify_tail_trim() {
         }
     };
     recover("a tail trimmed behind the first draft must recover once every verified draft passes");
-    for (int i = 0; i < 8; ++i) budget.observe(sure, 5, 4);
+    for (int i = 0; i < 16; ++i) budget.observe(sure, 5, 4);
     require(budget.verify_drafts(sure, 5) == 4, "drafts rejected at the last position must trim it");
     recover("a tail trimmed behind the fourth draft must recover once every verified draft passes");
     require(DsparkDraftBudget{}.verify_drafts(dip, 5) == 1, "a reset must restore raw confidence");

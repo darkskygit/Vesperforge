@@ -293,8 +293,8 @@ public:
     // Drafts to verify from a proposal of `drafts` tokens with per-draft confidence `confidence`.
     // Each draft position scales its confidence by the observed pass rate over the mean
     // confidence at that position. The result maximizes expected emitted tokens per verify
-    // cost, where each draft row adds a quarter of a one-row step. It keeps at least one draft
-    // and keeps every draft when the proposal carries no confidence.
+    // cost, where each draft row adds `DRAFT_ROW_COST` of a one-row step. It keeps at least
+    // one draft and keeps every draft when the proposal carries no confidence.
     int verify_drafts(std::span<const float> confidence, int drafts) const {
         const int n = std::min({drafts, static_cast<int>(confidence.size()), MAX_TRIM_DRAFTS});
         if (n < drafts || n <= 1) return drafts;
@@ -305,7 +305,7 @@ public:
         for (int k = 1; k <= n; ++k) {
             survival *= std::min(1.0f, confidence[static_cast<size_t>(k - 1)] * pass_scale(k - 1));
             expected += survival;
-            const float rate = expected / (1.0f + 0.25f * static_cast<float>(k));
+            const float rate = expected / (1.0f + DRAFT_ROW_COST * static_cast<float>(k));
             if (rate > best) {
                 best = rate;
                 keep = k;
@@ -340,6 +340,11 @@ public:
 
 private:
     static constexpr int MAX_TRIM_DRAFTS = 5;
+    // A draft row adds from under a tenth of a one-row step on large GPUs to about two fifths
+    // on smaller GPUs with affine weights. The trim prices it at the low end of that range, so
+    // it cuts only drafts with a very low calibrated pass chance. A trimmed position decays
+    // back toward its mean confidence and is verified again once later drafts are confident.
+    static constexpr float DRAFT_ROW_COST = 0.04f;
 
     float pass_scale(int i) const {
         const auto at = static_cast<size_t>(i);
