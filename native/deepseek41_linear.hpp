@@ -11,6 +11,20 @@ namespace vf::dsv41 {
 
 inline thread_local uint64_t verify_nax_dense_calls = 0;
 
+// MLX chooses its reduction from the matrix shape. Keep the original row
+// count for stock projections and discard only the padding outputs.
+template <class Project>
+Array project_replay_rows(const Array& x, int axis, int original_rows, Project&& project,
+                          int output_axis = -1) {
+    if (original_rows == 0) return project(x);
+    const int skipped = original_rows - x.shape(axis);
+    if (skipped <= 0) return project(x);
+    auto output = project(mx::pad(x, {axis}, {skipped}, {0}));
+    mx::Shape start(output.ndim(), 0);
+    start[output_axis < 0 ? axis : output_axis] = skipped;
+    return mx::slice(output, start, output.shape());
+}
+
 // These affine group-64 shapes beat row-exact GEMV over the full narrow range.
 // Match the stock MLX affine NAX kernel's minimum of four Q4 or six Q8 rows.
 inline bool narrow_verify_nax_supported(const Weights& weights, const Array& x,
@@ -53,7 +67,7 @@ inline Array narrow_verify_nax_project(const Weights& weights, const Array& x,
 }
 
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
-                           bool exact_lanes, bool verify_nax = false) {
+                           bool exact_lanes, bool verify_nax = false, int original_rows = 0) {
     if (const auto* tr = weights.trellis_linear(key)) {
         return trellis::project_linear(*tr, x);
     }
@@ -93,7 +107,8 @@ inline Array decode_linear(const Weights& weights, const Array& x, const std::st
             }
         }
     }
-    return weights.linear(x, key, exact_lanes);
+    return project_replay_rows(x, 0, original_rows,
+                               [&](const Array& in) { return weights.linear(in, key, exact_lanes); });
 }
 
 }  // namespace vf::dsv41

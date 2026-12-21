@@ -1053,7 +1053,8 @@ inline Array moe_gate_cohort_logits(const Array& x,
                                     const std::vector<int>& lane_lengths,
                                     const Weights& weights,
                                     const std::string& gate_prefix,
-                                    bool exact_lanes) {
+                                    bool exact_lanes,
+                                    std::span<const int> original_lengths = {}) {
     const int total_n = x.shape(0);
     // Exact decode reduces each row independently, including the rows of a draft.
     if (total_n > 0 && (exact_lanes || total_n == 1)) {
@@ -1087,11 +1088,15 @@ inline Array moe_gate_cohort_logits(const Array& x,
     const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
     std::vector<Array> parts;
     int offset = 0;
-    for (const int len : lane_lengths) {
+    for (size_t lane = 0; lane < lane_lengths.size(); ++lane) {
+        const int len = lane_lengths[lane];
         if (len <= 0) continue;
         const auto x_lane = lane_lengths.size() == 1 ? x_f32 :
             mx::slice(x_f32, {offset, 0}, {offset + len, x.shape(1)});
-        parts.push_back(linear_f32_rows(x_lane, wt, exact_lanes));
+        const int original_rows = original_lengths.empty() ? 0 : original_lengths[lane];
+        parts.push_back(project_replay_rows(x_lane, 0, original_rows, [&](const Array& in) {
+            return linear_f32_rows(in, wt, exact_lanes);
+        }));
         offset += len;
     }
     if (parts.empty()) {
@@ -1112,8 +1117,9 @@ inline GateSelection moe_gate_cohort(const Array& x,
                                      const Config& cfg,
                                      bool exact_lanes,
                                      const Array* bias_non_bos = nullptr,
-                                     bool all_non_bos = false) {
-    const auto logits = moe_gate_cohort_logits(x, lane_lengths, weights, gate_prefix, exact_lanes);
+                                     bool all_non_bos = false,
+                                     std::span<const int> original_lengths = {}) {
+    const auto logits = moe_gate_cohort_logits(x, lane_lengths, weights, gate_prefix, exact_lanes, original_lengths);
     const int n = logits.shape(0);
     if (n == 0) {
         return {mx::zeros({0, cfg.moe_topk}, mx::uint32), mx::zeros({0, cfg.moe_topk}, mx::float32)};
@@ -1484,7 +1490,8 @@ inline Array moe_forward_routed(const Array& x,
                                 int min_lane_len = -1,
                                 HessianTap* tap = nullptr,
                                 bool verify_nax = false,
-                                const HcPostInput* hc = nullptr) {
+                                const HcPostInput* hc = nullptr,
+                                int original_rows = 0) {
     const std::string ep = ffn_prefix + ".experts";
     const auto* te = weights.trellis_experts(ep);
     const int n = x.shape(0);
@@ -1683,12 +1690,12 @@ inline Array moe_forward_routed(const Array& x,
     if (!sh_act) {
         const auto shared_gate_up = [&](const std::string& key) {
             return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)
-                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax);
+                                  : decode_linear(weights, x, key, exact_lanes, use_verify_nax, original_rows);
         };
         sh_act = swiglu_clamped_bf16(shared_gate_up(w1), shared_gate_up(w3),
                                      cfg.swiglu_limit, x.dtype());
     }
-    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax);
+    auto shared_out = decode_linear(weights, *sh_act, sp + ".w2", exact_lanes, can_verify_nax, original_rows);
     profile_eval(ProfilePhase::moe_shared, shared_out);
     if (hc) {
         auto out = down_inverse
@@ -1716,7 +1723,9 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 bool verify_nax = false,
                                                 const Array* bias_non_bos = nullptr,
                                                 bool all_non_bos = false,
-                                                const AttnPostInput* attn_post = nullptr) {
+                                                const AttnPostInput* attn_post = nullptr,
+                                                std::span<const int> original_lengths = {},
+                                                int original_rows = 0) {
     auto [h_mid, ffn_mix, x_ffn] = [&]() -> HcPostMixAndPreNorm {
         if (attn_post != nullptr) {
             return hc_post_mixes_and_pre_norm(
@@ -1736,7 +1745,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
 
     profile_materialize(x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb);
     auto combined = moe_gate_cohort(x_ffn, lane_lengths, lane_row_kinds, weights,
-                                    lp + ".ffn.gate", cfg, exact_lanes, bias_non_bos, all_non_bos);
+                                    lp + ".ffn.gate", cfg, exact_lanes, bias_non_bos, all_non_bos,
+                                    original_lengths);
     profile_eval(ProfilePhase::moe_router, combined.indices, combined.weights);
     if (auto* profile = active_profile) profile->routed_experts(combined.indices, cfg.moe_experts);
     int min_lane_len = std::numeric_limits<int>::max();
@@ -1751,7 +1761,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     }
     const HcPostInput post{h_mid, ffn_mix.post, ffn_mix.comb};
     auto h_next = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                    min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post);
+                                    min_lane_len, tap, verify_nax, (tap && tap->pass_a_only) ? nullptr : &post,
+                                    original_rows);
     if (tap && tap->pass_a_only) {
         return {h_mid, ffn_mix.pre};
     }

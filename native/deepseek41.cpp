@@ -651,7 +651,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          HessianTap* hessian_tap = nullptr,
                                          bool verify_nax = false,
                                          const Array* batch_positions = nullptr,
-                                         bool all_non_bos = false) {
+                                         bool all_non_bos = false,
+                                         std::span<const int> original_lengths = {}) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -693,8 +694,9 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     profile_materialize(x_attn, attn_mix.pre, attn_mix.post, attn_mix.comb);
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
+    const int original_rows = std::accumulate(original_lengths.begin(), original_lengths.end(), 0);
     const auto project_attn_dense = [&](const Array& in, const std::string& key) {
-        return decode_linear(model.weights, in, key, exact_lanes, verify_nax);
+        return decode_linear(model.weights, in, key, exact_lanes, verify_nax, original_rows);
     };
     auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
@@ -760,7 +762,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim) *
                                                static_cast<float>(cfg.index_n_heads));
         iw_all = mx::astype(
-            mx::multiply(decode_linear(model.weights, x_attn, idx_p + ".weights_proj", exact_lanes),
+            mx::multiply(decode_linear(model.weights, x_attn, idx_p + ".weights_proj", exact_lanes,
+                                       false, original_rows),
                          Array(w_scale, mx::bfloat16)),
             mx::bfloat16);
         if (!batch_single_rows && !batch_ragged_cohort) {
@@ -1003,12 +1006,14 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                              cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
     }();
     Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
-                                                  model.woa8_policy(layer), verify_nax, fused_woa_input);
+                                                  model.woa8_policy(layer), verify_nax, fused_woa_input,
+                                                  original_rows);
     profile_eval(ProfilePhase::attn_dense, attn_out);
     const AttnPostInput attn_post{attn_out, attn_mix.post, attn_mix.comb};
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap, verify_nax,
-                            model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post);
+                            model.bos_sink_bias_for_layer(layer), all_non_bos, &attn_post,
+                            original_lengths, original_rows);
 }
 
 void append_ratio2_roots(const Session& session, std::vector<Array>& roots, bool unsubmitted_only = false) {
@@ -1115,8 +1120,15 @@ std::optional<size_t> expired_cone_chunks(const Config& cfg, const ConeCohort& c
     return expired;
 }
 
-// Replay each needed layer on the original grid. The Indexer and MoE choose
-// their arithmetic from that grid. Mask missing SWA history at each layer.
+// Keep the physical SWA ring, including its rollback slots, and all DSpark taps.
+int cone_replay_input_rows(const Config& cfg, int layer) {
+    const int halo = cfg.window_size - 1;
+    return std::max(cone_input_rows(cfg, layer),
+                    cfg.swa_ring_size + (cfg.num_layers - 1 - layer) * halo);
+}
+
+// Keep the Indexer's original tile boundaries and the MoE sorted QMM route.
+// Older chunks still run on their original grids to preserve SWA carry.
 void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                          const std::vector<PrefillSegment>* segments = nullptr,
                          std::vector<Array>* out_logits = nullptr,
@@ -1125,6 +1137,14 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
     const Config& cfg = model.config;
     const int mid = cfg.candidate_source_layer;
     const size_t width = cohort.lanes.size();
+    // VESPERFORGE_DSV41_FULL_CONE_REPLAY=1 keeps the original grids for comparison.
+    const char* full_replay = std::getenv("VESPERFORGE_DSV41_FULL_CONE_REPLAY");
+    const bool slice_tail = !full_replay || std::string_view(full_replay) != "1";
+    const bool rank_tiles = cohort.shard_prefill && indexer_nax_wide_prefill() &&
+        indexer_nax_route(mx::bfloat16, cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size);
+    const int replay_tile = rank_tiles ? indexer_rank_tile_rows : 64;
+    const int qmm_rows = (std::max(16, 4 * cfg.moe_experts) + cfg.moe_topk - 1) / cfg.moe_topk;
+    const int min_rows = std::max({65, qmm_rows, cfg.swa_ring_size - cfg.window_size + 1});
     std::vector<Session*> sessions;
     std::vector<std::vector<int>> swa_valid_starts(cfg.num_layers - mid, std::vector<int>(width));
     for (auto& lane : cohort.lanes) sessions.push_back(&lane.decoder);
@@ -1143,8 +1163,16 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         while (layer_end > mid && distance_to_end >= cone_input_rows(cfg, layer_end - 1)) --layer_end;
         if (layer_end == mid) continue;
 
+        const bool slice_chunk = slice_tail && &chunk == &cohort.chunks.back();
+        const auto layer_start = [&](size_t lane, int layer) {
+            const auto& rows = chunk[lane];
+            if (!slice_chunk) return rows.start;
+            const int required = std::max(min_rows, cone_replay_input_rows(cfg, layer));
+            const int excess = std::max(0, rows.end - rows.start - required);
+            return rows.start + excess / replay_tile * replay_tile;
+        };
         std::vector<Array> h_parts, pre_parts;
-        std::vector<int> starts, lengths;
+        std::vector<int> starts, lengths, original_lengths;
         std::vector<std::vector<uint8_t>> row_kinds(width);
         std::vector<const std::vector<uint8_t>*> masks(width, nullptr);
         std::vector<LaneSharedAttn> shared(width);
@@ -1154,12 +1182,14 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         bool need_dspark_taps = false;
         for (size_t i = 0; i < width; ++i) {
             const auto& rows = chunk[i];
-            const int len = rows.end - rows.start;
-            starts.push_back(rows.start);
+            const int start = layer_start(i, mid);
+            const int len = rows.end - start;
+            starts.push_back(start);
             lengths.push_back(len);
+            if (slice_chunk) original_lengths.push_back(rows.end - rows.start);
             h_parts.emplace_back(0.0f);
             pre_parts.emplace_back(0.0f);
-            cohort.lanes[i].midpoint.read_range_gpu(rows.start, len, h_parts.back(), pre_parts.back(), row_kinds[i]);
+            cohort.lanes[i].midpoint.read_range_gpu(start, len, h_parts.back(), pre_parts.back(), row_kinds[i]);
             if (!chunk_all_non_bos && rows.has_row_kinds) masks[i] = &row_kinds[i];
             if (cfg.has_dspark() && rows.end > final_ends[i] - cfg.dspark_ring_size) {
                 need_dspark_taps = true;
@@ -1167,9 +1197,8 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         }
 
         if (active_profile) {
-            const auto rows = std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
-            active_profile->totals.cone_replay_rows += rows;
-            active_profile->totals.cone_replay_layer_rows += rows * static_cast<uint64_t>(layer_end - mid);
+            active_profile->totals.cone_replay_rows +=
+                std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
         }
         auto h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
         auto pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
@@ -1182,31 +1211,71 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
                 for (const auto& ring : session->dspark_rings) roots.push_back(ring.ring_array());
             }
         };
-        std::vector<Array> chunk_taps;
-        if (need_dspark_taps) {
-            chunk_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
-        }
+        std::vector<std::vector<Array>> lane_taps(need_dspark_taps ? width : 0);
         const rope::LayerInvFreqs rope_freqs(cfg);
         for (int l = mid; l < layer_end; ++l) {
+            bool crop = false;
+            if (l > mid && slice_chunk) {
+                for (size_t i = 0; i < width; ++i) crop |= layer_start(i, l) != starts[i];
+            }
+            if (crop) {
+                int offset = 0;
+                for (size_t i = 0; i < width; ++i) {
+                    const int end = offset + lengths[i];
+                    const int start = layer_start(i, l);
+                    const int skip = start - starts[i];
+                    if (skip && masks[i]) {
+                        row_kinds[i].erase(row_kinds[i].begin(), row_kinds[i].begin() + skip);
+                    }
+                    if (skip) {
+                        for (auto* rows : {&shared[i].topk_idxs, &shared[i].cand_mask, &shared[i].cand_blocks}) {
+                            if (auto& rows_array = *rows; rows_array) {
+                                rows_array = mx::slice(*rows_array, {skip, 0}, {lengths[i], rows_array->shape(1)});
+                            }
+                        }
+                    }
+                    h_parts.push_back(mx::slice(h, {offset + skip, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size}));
+                    pre_parts.push_back(mx::slice(pre_mix, {offset + skip, 0}, {end, cfg.hc_mult}));
+                    starts[i] = start;
+                    lengths[i] -= skip;
+                    offset = end;
+                }
+                h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
+                pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
+                h_parts.clear();
+                pre_parts.clear();
+            }
+            if (active_profile) {
+                active_profile->totals.cone_replay_layer_rows +=
+                    std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
+            }
             auto& valid = swa_valid_starts[l - mid];
             for (size_t i = 0; i < width; ++i) {
                 if (sessions[i]->swa_rings[l].length() != starts[i]) valid[i] = starts[i];
                 shared[i].swa_valid_start = valid[i];
             }
-            Array* tap_ptr = nullptr;
-            if (need_dspark_taps) {
-                const int tap_idx = cfg.dspark_tap_index(l);
-                if (tap_idx >= 0) {
-                    tap_ptr = &chunk_taps[static_cast<size_t>(tap_idx)];
-                }
-            }
+            Array tap(0.0f);
+            Array* tap_ptr = need_dspark_taps && cfg.dspark_tap_index(l) >= 0 ? &tap : nullptr;
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions, starts, lengths,
                                                        masks, shared, nullptr, false, l == mid,
                                                        0, false, {}, false, tap_ptr,
                                                        cohort.nax_sparse_prefill, cohort.shard_prefill,
                                                        nullptr, false, nullptr,
-                                                       chunk_all_non_bos);
+                                                       chunk_all_non_bos, original_lengths);
+            if (tap_ptr) {
+                int offset = 0;
+                for (size_t i = 0; i < width; ++i) {
+                    const int first = std::max(starts[i], final_ends[i] - cfg.dspark_ring_size);
+                    const int end = offset + lengths[i];
+                    const int begin = offset + first - starts[i];
+                    if (begin < end) {
+                        lane_taps[i].push_back(begin == 0 && end == tap.shape(0)
+                            ? tap : mx::slice(tap, {begin, 0}, {end, cfg.hidden_size}));
+                    }
+                    offset = end;
+                }
+            }
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1 - mid) % 8) == 0 && l + 1 < layer_end) {
@@ -1216,27 +1285,12 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             }
         }
         if (need_dspark_taps) {
-            int tap_off = 0;
             for (size_t i = 0; i < width; ++i) {
-                const int len = lengths[i];
-                const int lane_end = starts[i] + len;
-                if (len > 0 && lane_end > final_ends[i] - cfg.dspark_ring_size) {
-                    const int keep_start = std::max(starts[i], final_ends[i] - cfg.dspark_ring_size);
-                    const int local_skip = keep_start - starts[i];
-                    const int keep = len - local_skip;
-                    std::vector<Array> lane_taps;
-                    lane_taps.reserve(chunk_taps.size());
-                    for (const auto& t : chunk_taps) {
-                        lane_taps.push_back(
-                            (tap_off + local_skip == 0 && keep == t.shape(0))
-                                ? t
-                                : mx::slice(t, {tap_off + local_skip, 0},
-                                            {tap_off + len, cfg.hidden_size}));
-                    }
+                if (!lane_taps[i].empty()) {
+                    const int keep_start = std::max(chunk[i].start, final_ends[i] - cfg.dspark_ring_size);
                     inject_dspark_context_kv(model.weights, model.prefix, cfg, *sessions[i],
-                                             lane_taps, keep_start, false);
+                                             lane_taps[i], keep_start, false);
                 }
-                tap_off += len;
             }
         }
 

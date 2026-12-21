@@ -9180,6 +9180,72 @@ void test_snapshot_rejects_v1_payloads() {
     std::puts("[snapshot v2] DB42 and DA42 reject legacy format_version == 1 payloads");
 }
 
+void install_trellis_test_weights(Model& model, int first_layer) {
+    const auto& cfg = model.config;
+    uint32_t rng_state = 8106u;
+    auto rng = [&]() -> uint32_t {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 17;
+        rng_state ^= rng_state << 5;
+        return rng_state;
+    };
+    std::vector<std::string> trellis_keys;
+    std::vector<uint32_t> trellis_widths;
+    auto add_trellis = [&](const std::string& key, vf::TrellisCode code, int n, int k, int experts, bool shared) {
+        const int width = static_cast<int>(code);
+        const size_t e = static_cast<size_t>(std::max(1, experts));
+        std::vector<uint32_t> words(e * static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
+        for (auto& w : words) w = rng();
+        std::vector<float> rscale(e * static_cast<size_t>(n));
+        for (auto& s : rscale) s = 0.015f + 0.005f * static_cast<float>(rng() % 7);
+        std::vector<uint32_t> isign(static_cast<size_t>(shared ? 1 : std::max(1, experts)) * static_cast<size_t>(k / 32));
+        for (auto& s : isign) s = rng();
+        std::vector<uint32_t> osign(e * static_cast<size_t>(n / 32));
+        for (auto& s : osign) s = rng();
+        const int word_cols = (k * width) / 256;
+        model.weights.tensors.erase(key + ".weight");
+        insert_tensor(model.weights, key + ".tq_words",
+                      Array(words.data(), experts ? mx::Shape{experts, n, word_cols}
+                                                  : mx::Shape{n, word_cols}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_rscale",
+                      Array(rscale.data(), experts ? mx::Shape{experts, n} : mx::Shape{n}, mx::float32));
+        insert_tensor(model.weights, key + ".tq_isign",
+                      Array(isign.data(), experts && !shared ? mx::Shape{experts, k / 128, 4}
+                                                             : mx::Shape{k / 128, 4}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_osign",
+                      Array(osign.data(), experts ? mx::Shape{experts, n / 128, 4}
+                                                  : mx::Shape{n / 128, 4}, mx::uint32));
+        trellis_keys.push_back(key);
+        trellis_widths.push_back(static_cast<uint32_t>(width));
+    };
+
+    add_trellis(model.key("head"), vf::TrellisCode::T2p5, cfg.vocab_size, cfg.hidden_size, 0, false);
+    for (int l = first_layer; l < cfg.num_layers; ++l) {
+        const auto lp = model.layer_key(l);
+        const auto ap = lp + ".attn";
+        add_trellis(ap + ".wq_a", vf::TrellisCode::T3, cfg.q_lora_rank, cfg.hidden_size, 0, false);
+        add_trellis(ap + ".wq_b", vf::TrellisCode::T3, cfg.num_heads * cfg.head_dim, cfg.q_lora_rank, 0, false);
+        add_trellis(ap + ".wkv", vf::TrellisCode::T3, cfg.head_dim, cfg.hidden_size, 0, false);
+        const auto sp = lp + ".ffn.shared_experts";
+        add_trellis(sp + ".w1", vf::TrellisCode::T2p5, cfg.moe_inter_dim, cfg.hidden_size, 0, false);
+        add_trellis(sp + ".w3", vf::TrellisCode::T2p5, cfg.moe_inter_dim, cfg.hidden_size, 0, false);
+        add_trellis(sp + ".w2", vf::TrellisCode::T2p5, cfg.hidden_size, cfg.moe_inter_dim, 0, false);
+        const auto ep = lp + ".ffn.experts";
+        model.weights.tensors.erase(ep + ".w1.weight");
+        model.weights.tensors.erase(ep + ".w3.weight");
+        model.weights.tensors.erase(ep + ".w2.weight");
+        add_trellis(ep + ".gate_up_proj", vf::TrellisCode::T3, cfg.moe_inter_dim * 2, cfg.hidden_size,
+                    cfg.moe_experts, true);
+        add_trellis(ep + ".down_proj", vf::TrellisCode::T2p5, cfg.hidden_size, cfg.moe_inter_dim,
+                    cfg.moe_experts, false);
+    }
+    std::vector<const char*> key_ptrs;
+    key_ptrs.reserve(trellis_keys.size());
+    for (const auto& k : trellis_keys) key_ptrs.push_back(k.c_str());
+    model.weights.register_trellis_codes(key_ptrs, trellis_widths);
+    model.weights.finalize_trellis();
+}
+
 void test_trellis_full_model_end_to_end_zero_ulp() {
     auto cfg = Config::mini_4();
     cfg.hidden_size = 128;
@@ -9230,69 +9296,7 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     insert_tensor(model.weights, stage + ".confidence_head.proj.weight",
                   synth_array({1, cfg.hidden_size + cfg.dspark_markov_rank}, mx::bfloat16, 8105u, 0.2f));
 
-    // Convert dense projections, shared experts, routed MoE banks and head to Trellis weights.
-    uint32_t rng_state = 8106u;
-    auto rng = [&]() -> uint32_t {
-        rng_state ^= rng_state << 13;
-        rng_state ^= rng_state >> 17;
-        rng_state ^= rng_state << 5;
-        return rng_state;
-    };
-    std::vector<std::string> trellis_keys;
-    std::vector<uint32_t> trellis_widths;
-    auto add_trellis = [&](const std::string& key, vf::TrellisCode code, int n, int k, int experts, bool shared) {
-        const int width = static_cast<int>(code);
-        const size_t e = static_cast<size_t>(std::max(1, experts));
-        std::vector<uint32_t> words(e * static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
-        for (auto& w : words) w = rng();
-        std::vector<float> rscale(e * static_cast<size_t>(n));
-        for (auto& s : rscale) s = 0.015f + 0.005f * static_cast<float>(rng() % 7);
-        std::vector<uint32_t> isign(static_cast<size_t>(shared ? 1 : std::max(1, experts)) * static_cast<size_t>(k / 32));
-        for (auto& s : isign) s = rng();
-        std::vector<uint32_t> osign(e * static_cast<size_t>(n / 32));
-        for (auto& s : osign) s = rng();
-        const int word_cols = (k * width) / 256;
-        model.weights.tensors.erase(key + ".weight");
-        insert_tensor(model.weights, key + ".tq_words",
-                      Array(words.data(), experts ? mx::Shape{experts, n, word_cols}
-                                                  : mx::Shape{n, word_cols}, mx::uint32));
-        insert_tensor(model.weights, key + ".tq_rscale",
-                      Array(rscale.data(), experts ? mx::Shape{experts, n} : mx::Shape{n}, mx::float32));
-        insert_tensor(model.weights, key + ".tq_isign",
-                      Array(isign.data(), experts && !shared ? mx::Shape{experts, k / 128, 4}
-                                                             : mx::Shape{k / 128, 4}, mx::uint32));
-        insert_tensor(model.weights, key + ".tq_osign",
-                      Array(osign.data(), experts ? mx::Shape{experts, n / 128, 4}
-                                                  : mx::Shape{n / 128, 4}, mx::uint32));
-        trellis_keys.push_back(key);
-        trellis_widths.push_back(static_cast<uint32_t>(width));
-    };
-
-    add_trellis(model.key("head"), vf::TrellisCode::T2p5, cfg.vocab_size, cfg.hidden_size, 0, false);
-    for (int l = 0; l < cfg.num_layers; ++l) {
-        const auto lp = model.layer_key(l);
-        const auto ap = lp + ".attn";
-        add_trellis(ap + ".wq_a", vf::TrellisCode::T3, cfg.q_lora_rank, cfg.hidden_size, 0, false);
-        add_trellis(ap + ".wq_b", vf::TrellisCode::T3, cfg.num_heads * cfg.head_dim, cfg.q_lora_rank, 0, false);
-        add_trellis(ap + ".wkv", vf::TrellisCode::T3, cfg.head_dim, cfg.hidden_size, 0, false);
-        const auto sp = lp + ".ffn.shared_experts";
-        add_trellis(sp + ".w1", vf::TrellisCode::T2p5, cfg.moe_inter_dim, cfg.hidden_size, 0, false);
-        add_trellis(sp + ".w3", vf::TrellisCode::T2p5, cfg.moe_inter_dim, cfg.hidden_size, 0, false);
-        add_trellis(sp + ".w2", vf::TrellisCode::T2p5, cfg.hidden_size, cfg.moe_inter_dim, 0, false);
-        const auto ep = lp + ".ffn.experts";
-        model.weights.tensors.erase(ep + ".w1.weight");
-        model.weights.tensors.erase(ep + ".w3.weight");
-        model.weights.tensors.erase(ep + ".w2.weight");
-        add_trellis(ep + ".gate_up_proj", vf::TrellisCode::T3, cfg.moe_inter_dim * 2, cfg.hidden_size,
-                    cfg.moe_experts, true);
-        add_trellis(ep + ".down_proj", vf::TrellisCode::T2p5, cfg.hidden_size, cfg.moe_inter_dim,
-                    cfg.moe_experts, false);
-    }
-    std::vector<const char*> key_ptrs;
-    key_ptrs.reserve(trellis_keys.size());
-    for (const auto& k : trellis_keys) key_ptrs.push_back(k.c_str());
-    model.weights.register_trellis_codes(key_ptrs, trellis_widths);
-    model.weights.finalize_trellis();
+    install_trellis_test_weights(model, 0);
 
     const auto prewarm_stats = prewarm_decode(model);
     require_true(prewarm_stats.dispatches > 0, "Trellis model prewarm_decode must dispatch kernels");
@@ -9459,9 +9463,217 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     std::puts("[trellis e2e] M={1,4,64,2048} prefill, W=1..32 decode, verify, rollback, DB42/DA42 resume 0-ULP passed");
 }
 
+void test_sliced_cone_replay(bool benchmark = false) {
+    constexpr const char* control = "VESPERFORGE_DSV41_FULL_CONE_REPLAY";
+    const char* original = std::getenv(control);
+    struct RestoreControl {
+        const char* name;
+        std::optional<std::string> value;
+        ~RestoreControl() {
+            if (value) setenv(name, value->c_str(), 1);
+            else unsetenv(name);
+        }
+    } restore{control, original ? std::optional<std::string>{original} : std::nullopt};
+
+    struct Case {
+        std::vector<int> lengths;
+        bool dspark;
+        bool bos_sink_guard;
+        bool trellis;
+        bool small_ring = false;
+    };
+    const std::vector<Case> cases{
+        {{4096}, false, false, true},
+        {{4096}, true, true, false},
+        {{4096, 4096, 4096, 4096}, false, true, false},
+        {{4096, 3999, 3113, 129}, true, true, true},
+        {{4096}, false, true, true, true},
+    };
+    for (const auto& test : cases) {
+        if (benchmark && test.small_ring) continue;
+        const size_t width = test.lengths.size();
+        const bool wide_weights = width == 1 && !test.small_ring;
+        auto cfg = Config::production_40();
+        cfg.hidden_size = cfg.q_lora_rank = cfg.moe_inter_dim = wide_weights ? 1024 : 128;
+        cfg.num_heads = 4;
+        cfg.head_dim = wide_weights && !test.trellis ? 512 : 128;
+        cfg.o_groups = 1;
+        cfg.o_lora_rank = 128;
+        cfg.vocab_size = 256;
+        cfg.moe_experts = 8;
+        cfg.moe_topk = 2;
+        cfg.index_topk = 16;
+        cfg.candidate_topk_blocks = 32;
+        cfg.engram_layers.clear();
+        cfg.prefill_chunk_rows = 4096;
+        cfg.max_position_embeddings = 8192;
+        if (test.small_ring) {
+            cfg.window_size = 48;
+            cfg.swa_ring_size = 64;
+            cfg.cone_rows = cfg.default_cone_rows();
+        }
+        if (test.dspark) {
+            cfg.dspark_num_stages = 3;
+            cfg.dspark_target_layer_ids = {37, 38, 39};
+            cfg.dspark_noise_token_id = cfg.vocab_size - 1;
+        }
+        auto model = build_mini_model(cfg, 8110u);
+        if (test.dspark) {
+            const auto source = model.layer_key(0) + ".attn";
+            for (int n = 0; n < cfg.dspark_num_stages; ++n) {
+                const auto stage = model.key("mtp.") + std::to_string(n) + ".attn";
+                for (const auto* suffix : {".wkv.weight", ".kv_norm.weight"}) {
+                    insert_tensor(model.weights, stage + suffix, model.weights.get(source + suffix));
+                }
+            }
+            insert_tensor(model.weights, model.key("mtp.0.main_proj.weight"),
+                          synth_array({cfg.hidden_size, 3 * cfg.hidden_size}, mx::bfloat16, 8111u, 0.08f));
+            insert_tensor(model.weights, model.key("mtp.0.main_norm.weight"),
+                          mx::ones({cfg.hidden_size}, mx::bfloat16));
+        }
+        if (test.bos_sink_guard) {
+            const std::array<BosSinkExpertEntry, 4> sinks{{{20, 0}, {24, 1}, {32, 2}, {39, 3}}};
+            model.enable_bos_sink_guard_for_test(sinks);
+        }
+        if (test.trellis) {
+            install_trellis_test_weights(model, cfg.candidate_source_layer);
+        } else {
+            for (int layer = cfg.candidate_source_layer; layer < cfg.num_layers; ++layer) {
+                for (const auto* suffix : {".attn.wq_a", ".attn.wkv", ".ffn.experts.w1",
+                                           ".ffn.experts.w3", ".ffn.experts.w2",
+                                           ".ffn.shared_experts.w1", ".ffn.shared_experts.w3"}) {
+                    const auto key = model.layer_key(layer) + suffix;
+                    const auto packed = mx::quantize(model.weights.get(key + ".weight"), 64, 4, "affine");
+                    model.weights.tensors.at(key + ".weight") = packed[0];
+                    insert_tensor(model.weights, key + ".scales", packed[1]);
+                    insert_tensor(model.weights, key + ".biases", packed[2]);
+                    model.weights.overrides[key] = {64, 4};
+                    model.weights.modes[key] = QuantMode::affine;
+                }
+            }
+            if (wide_weights) {
+                for (int layer : {cfg.candidate_source_layer + 1, cfg.candidate_source_layer + 2}) {
+                    const auto key = model.layer_key(layer) + ".attn.wo_a";
+                    const auto packed = mx::quantize(model.weights.get(key + ".weight"), 32, 8, "mxfp8");
+                    model.weights.tensors.at(key + ".weight") = packed[0];
+                    insert_tensor(model.weights, key + ".scales", packed[1]);
+                    model.weights.overrides[key] = {32, 8};
+                    model.weights.modes[key] = QuantMode::mxfp8;
+                    model.set_woa8_policy(layer, {.allow_mxfp8_prefill = layer == cfg.candidate_source_layer + 2});
+                }
+            }
+        }
+
+        std::vector<PrefillSegment> prefix, tail;
+        for (size_t lane = 0; lane < width; ++lane) {
+            prefix.push_back({.tokens = std::vector<int32_t>(151 + lane * 11, 7), .is_image = {},
+                              .flush_cone = false, .emit_logits = false});
+            auto& segment = tail.emplace_back();
+            segment.flush_cone = !benchmark;
+            segment.emit_logits = !benchmark;
+            const int len = test.lengths[lane];
+            const bool mixed = width > 1 || !test.bos_sink_guard;
+            for (int i = 0; i < len; ++i) {
+                const int token = mixed && (i + lane) % 191 == 0
+                    ? cfg.bos_token_id : 1 + (i * 17 + lane * 31) % (cfg.vocab_size - 1);
+                segment.tokens.push_back(token);
+                if (mixed) segment.is_image.push_back((i + lane) % 113 == 0);
+            }
+        }
+        struct Result {
+            std::vector<Session> sessions;
+            std::vector<Array> logits;
+            uint64_t layer_rows = 0;
+            double ms = 0;
+            size_t peak = 0;
+        };
+        const auto run = [&](bool full, bool use_cone = true) {
+            require_true(setenv(control, full ? "1" : "0", 1) == 0, "could not set cone replay control");
+            Result out;
+            out.sessions.reserve(width);
+            std::vector<Session*> lanes;
+            for (size_t i = 0; i < width; ++i) {
+                auto& session = out.sessions.emplace_back(cfg);
+                session.bos_sink_guard = test.bos_sink_guard;
+                lanes.push_back(&session);
+            }
+            forward_prefill_cohort(model, lanes, prefix, nullptr, vf::precision::exact, use_cone, out.logits);
+            require_true((cone_cohort_id(*lanes.front()) != 0) == use_cone, "fixture used the wrong prefix route");
+            if (benchmark) {
+                forward_prefill_cohort(model, lanes, tail, nullptr, vf::precision::exact, true, out.logits);
+                mx::synchronize();
+                mx::reset_peak_memory();
+                const auto start = std::chrono::steady_clock::now();
+                for (auto* lane : lanes) flush_cone_tail(model, *lane, vf::precision::exact);
+                mx::synchronize();
+                out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                out.peak = mx::get_peak_memory();
+            } else {
+                auto profile = std::make_shared<ProfileRun>(true, cfg.prefill_chunk_rows, test.dspark);
+                ProfileScope scope(profile, true);
+                forward_prefill_cohort(model, lanes, tail, nullptr, vf::precision::exact, use_cone, out.logits);
+                out.layer_rows = scope.totals.cone_replay_layer_rows;
+            }
+            require_true(cone_cohort_id(*lanes.front()) == 0, "fixture did not flush the cone");
+            return out;
+        };
+        if (benchmark) {
+            for (bool full : {true, false}) run(full);
+            for (bool full : {true, false, false, true}) {
+                const auto out = run(full);
+                std::printf("[cone replay ABBA] W=%zu K=%d DSpark=%d guard=%d weights=%s mode=%s ms=%.3f mlx_peak_bytes=%zu\n",
+                            width, cfg.hidden_size, test.dspark, test.bos_sink_guard, test.trellis ? "trellis" : "affine",
+                            full ? "full" : "sliced", out.ms, out.peak);
+                std::fflush(stdout);
+            }
+            continue;
+        }
+        const auto expected = run(true);
+        const auto actual = run(false);
+        const auto eager = run(false, false);
+        require_true(actual.layer_rows * 4 <= expected.layer_rows * 3 && actual.layer_rows > 0,
+                     "sliced cone did not reduce replay layer-rows by at least 25 percent");
+        for (const auto* reference : {&expected, &eager}) {
+            for (size_t i = 0; i < width; ++i) {
+                const auto& a = actual.sessions[i];
+                const auto& e = reference->sessions[i];
+                const auto label = std::string(reference == &eager ? "eager" : "full replay") +
+                    " W=" + std::to_string(width) + " lane=" + std::to_string(i);
+                require_true(compare_exact_f32(reference->logits[i], actual.logits[i], label).equal,
+                             label + " logits changed");
+                require_true(a.cursor == e.cursor, label + " cursor changed");
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    const auto& want = e.swa_rings[l];
+                    const auto& got = a.swa_rings[l];
+                    require_true(want.length() == got.length() &&
+                                     mx::array_equal(want.ring_array(), got.ring_array()).item<bool>(),
+                                 label + " SWA ring changed at layer " + std::to_string(l));
+                }
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    const auto& want = e.dspark_rings[s];
+                    const auto& got = a.dspark_rings[s];
+                    require_true(want.length() == got.length() && want.valid_start() == got.valid_start() &&
+                                     compare_exact_bf16(want.ring_array(), got.ring_array(), label).equal,
+                                 label + " DSpark ring changed at stage " + std::to_string(s));
+                }
+            }
+        }
+        std::printf("[cone replay] W=%zu K=%d SWA=%d DSpark=%d guard=%d Trellis=%d layer-rows=%llu->%llu 0 ULP\n",
+                    width, cfg.hidden_size, cfg.swa_ring_size, test.dspark, test.bos_sink_guard, test.trellis,
+                    static_cast<unsigned long long>(expected.layer_rows),
+                    static_cast<unsigned long long>(actual.layer_rows));
+        std::fflush(stdout);
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        if (argc == 2 && (std::string_view(argv[1]) == "--cone-replay" ||
+                          std::string_view(argv[1]) == "--bench-cone-replay")) {
+            test_sliced_cone_replay(std::string_view(argv[1]) == "--bench-cone-replay");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--woa-input") {
             test_woa_input_zero_ulp();
             test_woa8_model_lifecycle();
@@ -9542,6 +9754,7 @@ int main(int argc, char** argv) {
         test_sharded_indexer_prefill();
         test_sharded_indexer_cone_replay();
         test_shared_indexer_scores();
+        test_sliced_cone_replay();
         test_compact_candidate_cone();
         test_prefill_compact_candidate_cone();
         test_wide_indexer_scores();

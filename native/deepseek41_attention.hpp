@@ -7742,13 +7742,14 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           bool exact_lanes,
                                           std::optional<Woa8Policy> woa8_policy = std::nullopt,
                                           bool verify_nax = false,
-                                          bool grouped_input = false) {
+                                          bool grouped_input = false,
+                                          int original_rows = 0) {
     const int total_n = o_all.shape(grouped_input ? 1 : 0);
     const bool use_verify_nax = verify_nax && total_n >= kVerifyNaxMinRows &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
     const bool exact_woa_lanes = exact_lanes && !use_verify_nax;
     const auto project_wo_b = [&](const Array& in) {
-        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax);
+        return decode_linear(weights, in, attn_prefix + ".wo_b", exact_lanes, verify_nax, original_rows);
     };
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;
@@ -7765,9 +7766,11 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         if (qmode == QuantMode::mxfp8 && qparams.group_size == 32 && qparams.bits == 8 &&
             !weights.biases(attn_prefix + ".wo_a").has_value()) {
             if (woa8_policy.has_value()) {
-                auto out = woa8_dispatch(o, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
+                auto out = project_replay_rows(o, grouped_input ? 1 : 0, original_rows, [&](const Array& in) {
+                    return woa8_dispatch(in, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
                                          group_in_dim, exact_lanes, *woa8_policy, nullptr, {},
                                          use_verify_nax, grouped_input);
+                }, 0);
                 return project_wo_b(out);
             }
         }
@@ -7787,8 +7790,10 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                      qparams.group_size, qparams.bits, mname),
                 2);
         } else {
-            o_proj = mx::quantized_matmul(o_g, w_g, s_g, b_g, true,
-                                          qparams.group_size, qparams.bits, mname);
+            o_proj = project_replay_rows(o_g, 1, original_rows, [&](const Array& in) {
+                return mx::quantized_matmul(in, w_g, s_g, b_g, true,
+                                            qparams.group_size, qparams.bits, mname);
+            });
         }
     } else {
         const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
@@ -7801,7 +7806,9 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         o_proj = exact_woa_lanes
                      ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2),
                                               mx::expand_dims(mx::transpose(woa, {0, 2, 1}), 1)), 2)
-                     : mx::matmul(o_g, mx::transpose(woa, {0, 2, 1}));
+                     : project_replay_rows(o_g, 1, original_rows, [&](const Array& in) {
+                           return mx::matmul(in, mx::transpose(woa, {0, 2, 1}));
+                       });
     }
     o_proj = mx::reshape(mx::transpose(o_proj, {1, 0, 2}), {total_n, cfg.o_groups * cfg.o_lora_rank});
     return project_wo_b(o_proj);
