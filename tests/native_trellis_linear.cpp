@@ -1171,6 +1171,30 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     }
 }
 
+void test_t6_dense_split_k() {
+    std::mt19937 rng(9813);
+    for (const Shape shape : {Shape{1280, 5120, 1024}, {512, 5120, 1024}, {32768, 1280, 256},
+                              {5120, 8192, 4096}, {5120, 2304, 256}}) {
+        const auto [n, k, rot] = shape;
+        auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
+        const auto& tr = *weights.trellis_linear("proj");
+        require((gpu::nax_t6_split_k(tr, 6, false) != 0) == (n != 32768), "T6 dense split policy");
+        require(!gpu::nax_t6_split_k(tr, 7, false), "wide batches keep the stock kernel");
+        for (int rows = 1; rows <= 6; ++rows) {
+            std::vector<Bf> values(size_t(rows) * k);
+            for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 64.0f);
+            const Array x(values.data(), {rows, k}, mx::bfloat16);
+            const auto actual = gpu::project_linear(tr, x);
+            const auto expected = gpu::dense_decode(tr, x);
+            mx::eval(actual, expected);
+            equal_bits({actual.data<Bf>(), actual.size()}, {expected.data<Bf>(), expected.size()},
+                       "T6 dense N=" + std::to_string(n) + " K=" + std::to_string(k) +
+                           " rows=" + std::to_string(rows));
+        }
+    }
+    std::cout << "T6 dense split-K 0-ULP parity passed\n";
+}
+
 void test_t6_paired_swiglu_split_k() {
     constexpr int n = 2304, k = 5120, rot = 1024;
     constexpr float limit = 10.0f;
@@ -1186,9 +1210,10 @@ void test_t6_paired_swiglu_split_k() {
     mx::eval({w1.signs_concat, w3.signs_concat});
     require(gpu::same_input_signs(w1, w3) && gpu::nax_split_k(w1) < k,
             "T6 paired SwiGLU needs shared input signs and split K");
-    for (int rows : {1, 4, 5, 6}) {
+    require(gpu::nax_t6_split_k(w1, 6, true) == 512, "T6 paired split policy");
+    for (int rows = 1; rows <= 6; ++rows) {
         std::vector<Array> actual, expected;
-        // Queue independent projections together to exercise the scratch and arrival counter lifetimes.
+        // Queue independent projections together to exercise scratch lifetimes.
         for (int i = 0; i < 3; ++i) {
             std::vector<Bf> values(size_t(rows) * k);
             for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 64.0f);
@@ -1223,6 +1248,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--nax-rows-only") {
             require(nax, "NAX rows test needs a NAX GPU");
             test_nax_rows(codes);
+            test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             return 0;
         }
@@ -1233,6 +1259,7 @@ int main(int argc, char** argv) {
         }
         if (nax) {
             test_nax_rows(codes);
+            test_t6_dense_split_k();
             test_t6_paired_swiglu_split_k();
             test_nax_prefill(codes);
         }

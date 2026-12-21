@@ -1273,12 +1273,169 @@ inline array nax_rows_with_kr(const TrellisLinearEntry& tr, const array& x, int 
     return nax_rows_tile(tr, x, kr, rotated)[0];
 }
 
+inline constexpr auto nax_swiglu_header = R"metal(
+inline bfloat trellis_swiglu_bf16_elem(float a_raw, float b_raw, float limit) {
+    #pragma clang fp reassociate(off) contract(off)
+    float a = float(as_type<bfloat>(ushort(f2bf(a_raw))));
+    float b = float(as_type<bfloat>(ushort(f2bf(b_raw))));
+    if (limit > 0.0f) {
+        if (!metal::isnan(a)) a = a < limit ? a : limit;
+        if (!metal::isnan(b)) {
+            b = b > -limit ? b : -limit;
+            b = b < limit ? b : limit;
+        }
+    }
+    const float yv = 1.0f / (1.0f + metal::precise::exp(fabs(a)));
+    const float sig = a < 0.0f ? yv : 1.0f - yv;
+    return bfloat((a * sig) * b);
+}
+)metal";
+
+// Use one SIMD group per 16 columns. Each group preserves the original K order
+// within a segment. A second kernel reduces segments in order then runs FWHT.
+inline constexpr auto nax_t6_partial_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS));
+    constexpr int S = K / XG, G = KR / XG, P = K / KR;
+    const uint lane = thread_index_in_simdgroup;
+    const int t = int(threadgroup_position_in_grid.x);
+    const int pass = t / ((N / 64) * P);
+    const int tile = (t / P) % (N / 64) * 4 + int(simdgroup_index_in_threadgroup);
+    const int split = t % P;
+    const int k0 = split * KR;
+    const int dg = lane >> 3, dt = lane & 7;
+    const device uint4* wrow = (const device uint4*)(pass ? w3 : w1) + tile * ((K / 16) * 12);
+    threadgroup uint4 stage[4 * 128];
+    threadgroup uchar* b_sg = (threadgroup uchar*)(stage + 128 * int(simdgroup_index_in_threadgroup));
+    auto words = trellis_load_nax_row_group<K, 48, 8, 4>(wrow, k0 / 16 + dt, dg, lane);
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
+    using InputA = metal::tensor<device half, Extents, metal::tensor_inline>;
+    InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
+    InputA ta((device half*)xh, Extents(K, rows), Strides{1, K});
+    using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    for (int g = 0; g < G; ++g) {
+        #pragma unroll
+        for (uint16_t i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+        for (int s = 0; s < XG / 128; ++s) {
+            const int kb = g * XG + s * 128;
+            #pragma unroll
+            for (int rl = 0; rl < 4; ++rl) {
+                uint4 v;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    v[q] = as_type<uint>(decode_quad<8, 4>(words, rl * 4 + q));
+                *(threadgroup uint4*)(b_sg + (dg * 4 + rl) * 128 + dt * 16) = v;
+            }
+            if (kb + 128 < KR) {
+                words = trellis_load_nax_row_group<K, 48, 8, 4>(wrow, (k0 + kb) / 16 + 8 + dt, dg, lane);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto a = ta.template slice<128, metal::dynamic_extent>(k0 + kb, 0);
+            op.run(a, tb, c);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const int seg = split * G + g;
+        #pragma unroll
+        for (uint16_t i = 0; i < c.get_capacity(); ++i) {
+            auto ij = c.get_multidimensional_index(i);
+            const int m = int(ij[1]);
+            if (m < rows) {
+                const float v = (c[i] * 64.0f) - (centre * xs[m * S + seg]);
+                partial[((pass * S + seg) * rows + m) * N + tile * 16 + int(ij[0])] = v;
+            }
+        }
+    }
+)metal";
+
+inline constexpr auto nax_t6_finish_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint lane = thread_index_in_simdgroup;
+    const int group = int(thread_position_in_grid.x) / 32;
+    const int m = group / (N / 128);
+    const int n = (group % (N / 128)) * 128 + int(lane) * 4;
+    const float norm = as_type<float>(uint(NORM_BITS));
+    float v[NUM][4];
+    #pragma unroll
+    for (int a = 0; a < NUM; ++a) {
+        const device float* rs = a ? r3 : r1;
+        const device uint* signs = (a ? s3 : s1) + K / 32;
+        float4 acc = float4(0.0f);
+        for (int g = 0; g < S; ++g)
+            acc = acc + *(const device float4*)(partial + ((a * S + g) * rows + m) * N + n);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[a][i] = acc[i] * (rs[n + i] * norm);
+        fwht128_simd(v[a], lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[a][i] = with_sign(v[a][i], signs, n + i);
+    }
+    bfloat4 out;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if constexpr (NUM == 2) out[i] = trellis_swiglu_bf16_elem(v[0][i], v[1][i], limit);
+        else out[i] = as_type<bfloat>(ushort(f2bf(v[0][i])));
+    }
+    *(device packed_bfloat4*)(y + m * N + n) = packed_bfloat4(out);
+)metal";
+
+// The 128-column grid leaves too few independent tiles on these projections.
+// Keep the wide 32768 x 1280 projection on its single-pass kernel.
+inline int nax_t6_split_k(const TrellisLinearEntry& tr, int rows, bool paired) {
+    if (tr.code != TrellisCode::T6 || rows < 1 || rows > 6 || tr.grouped_words) return 0;
+    if (tr.k == 5120 && tr.rot_in == 1024) {
+        if (paired ? tr.n == 2304 : (tr.n == 512 || tr.n == 1280)) return 512;
+    }
+    if (!paired && tr.n == 5120) {
+        if (tr.k == 8192 && tr.rot_in == 4096) return 1024;
+        if (tr.k == 2304 && tr.rot_in == 256) return 256;
+    }
+    return 0;
+}
+
+inline array nax_t6_rows(const TrellisLinearEntry& tr, const array& x, int kr,
+                         const TrellisLinearEntry* up = nullptr, float limit = 0.0f) {
+    static const auto project = vf::metal_kernel(
+        "trellis_nax_t6_partial", {"w1", "w3", "xh", "xs", "rows"}, {"partial"}, nax_t6_partial_source,
+        std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+            codes_header + nax_rows_header);
+    static const auto reduce = vf::metal_kernel(
+        "trellis_nax_t6_finish", {"partial", "r1", "s1", "r3", "s3", "rows", "limit"}, {"y"},
+        nax_t6_finish_source, std::string(signs_header) + codes_header + nax_rows_header + nax_swiglu_header);
+    const int n = tr.n, k = tr.k, rows = x.shape(0), xg = rotation_group(tr.rot_in);
+    // The selected shapes need at most 2 x 6 x 5120 x 16 floats.
+    const int num = up ? 2 : 1, segments = k / xg;
+    const auto& other = up ? *up : tr;
+    const auto rotated = rotate(tr, x);
+    const auto partial = project(
+        {tr.words, other.words, rotated[0], rotated[1], array(rows)},
+        {{num * segments, rows, n}}, {mx::float32}, {num * (n / 64) * (k / kr) * 128, 1, 1}, {128, 1, 1},
+        {{"N", n}, {"K", k}, {"KR", kr}, {"XG", xg},
+         {"CENTRE_BITS", std::bit_cast<int>(parameters(tr.code).centre)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+    return reduce(
+        {partial, tr.rscale, tr.signs_concat, other.rscale, other.signs_concat, array(rows), array(limit)},
+        {{rows, n}}, {mx::bfloat16}, {rows * n / 4, 1, 1}, {32, 1, 1},
+        {{"N", n}, {"K", k}, {"S", segments}, {"NUM", num},
+         {"NORM_BITS", std::bit_cast<int>(rscale_normalizer(tr.rot_in))}},
+        std::nullopt, false, mx::Device::gpu)[0];
+}
+
 inline array nax_rows(const TrellisLinearEntry& tr, const array& x) {
     if (!mx::metal::is_nax_available()) return dense_decode(tr, x);
     const int rows = x.shape(0);
     const bool tile_aligned = prefill_tile_aligned(tr);
     if (rows > nax_tile_rows && tile_aligned) {
         return dense_prefill_nax(tr, rotate(tr, x), rows);
+    }
+    if (const int kr = nax_t6_split_k(tr, rows, false)) {
+        ++nax_rows_calls;
+        return nax_t6_rows(tr, x, kr);
     }
     return nax_rows_with_kr(tr, x, nax_split_k(tr));
 }
@@ -1405,23 +1562,7 @@ private:
             src += codes_header;
             src += nax_rows_header;
             if (fused) src += nax_rotate_header;
-            src += R"metal(
-inline bfloat trellis_swiglu_bf16_elem(float a_raw, float b_raw, float limit) {
-    #pragma clang fp reassociate(off) contract(off)
-    float a = float(as_type<bfloat>(ushort(f2bf(a_raw))));
-    float b = float(as_type<bfloat>(ushort(f2bf(b_raw))));
-    if (limit > 0.0f) {
-        if (!metal::isnan(a)) a = a < limit ? a : limit;
-        if (!metal::isnan(b)) {
-            b = b > -limit ? b : -limit;
-            b = b < limit ? b : limit;
-        }
-    }
-    const float yv = 1.0f / (1.0f + metal::precise::exp(fabs(a)));
-    const float sig = a < 0.0f ? yv : 1.0f - yv;
-    return bfloat((a * sig) * b);
-}
-)metal";
+            src += nax_swiglu_header;
             if (fused) {
                 if (splits > 1) {
                     src += R"metal(
@@ -1824,6 +1965,11 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         !nax_rows_supported(tr1)) {
         return std::nullopt;
     }
+    const bool same_isign = same_input_signs(tr1, tr3);
+    if (const int kr = nax_t6_split_k(tr1, rows, true); kr && same_isign && !tr3.grouped_words) {
+        ++nax_paired_swiglu_calls;
+        return nax_t6_rows(tr1, x, kr, &tr3, swiglu_limit);
+    }
     const int kr = nax_split_k(tr1);
     const int xg = rotation_group(tr1.rot_in);
     const int splits = tr1.k / kr;
@@ -1837,7 +1983,6 @@ inline std::optional<array> project_paired_swiglu(const TrellisLinearEntry& tr1,
         scratch_size = *half * 2;
     }
     const bool fused = nax_can_fuse_rotation(tr1, rows, kr);
-    const bool same_isign = same_input_signs(tr1, tr3);
     const int m_cap = nax_row_bucket(rows);
     const auto xc = mx::contiguous(x, false, mx::Device::gpu);
     std::vector<array> inputs;
