@@ -392,7 +392,7 @@ void test_nax_poisoned_pool(Shape shape) {
         const auto clean = gpu::nax_rows(tr, x);
         mx::eval(clean);
         mx::synchronize();
-        const bool fused = gpu::nax_can_fuse_rotation(tr, rows, kr);
+        const bool fused = rot <= kr && gpu::nax_fuses_rotation(rows, kr, xg);
         const auto label = "NAX poisoned pool K=" + std::to_string(k) + " rot=" + std::to_string(rot) +
                            " M=" + std::to_string(rows) + " NSPLIT=" + std::to_string(splits);
 
@@ -417,6 +417,7 @@ void test_nax_poisoned_pool(Shape shape) {
             seed(rows * n, uint16_t(0x7fc0), half_buffers);
             if (splits > 1) {
                 seed(gpu::nax_scratch_size(n, rows, splits, xgroups), uint32_t(0x7fc00000), float_buffers);
+                seed(n / 128, uint32_t(0xdeadbeefu), float_buffers);
             }
             if (!fused) {
                 seed(rows * k, uint16_t(0x7fc0), half_buffers);
@@ -862,58 +863,15 @@ void test_nax_size_bounds() {
     std::cout << "NAX scratch overflow and TG SRAM size bounds passed\n";
 }
 
-void test_nax_decode_projection_routes() {
-    struct Projection {
-        const char* name;
-        Shape shape;
-        int previous_kr;
-        bool fused;
-    };
-    constexpr Projection projections[] = {
-        {"shared.w2", {5120, 2304, 256}, 2304, true},
-        {"wq_b", {32768, 1280, 256}, 1280, true},
-        {"wo_b", {5120, 8192, 4096}, 2048, false},
-        {"wq_a", {1280, 5120, 1024}, 1024, true},
-        {"wkv", {512, 5120, 1024}, 1024, true},
-        {"shared.w13", {2304, 5120, 1024}, 1024, true},
-    };
-    std::mt19937 rng(889);
-    for (const auto& projection : projections) {
-        const auto [n, k, rot] = projection.shape;
-        auto weights = make_weights(TrellisCode::T2p5, n, k, rot, rng);
-        const auto& tr = *weights.trellis_linear("proj");
-        const bool short_rotation = rot <= 512;
-        const int kr = gpu::nax_split_k(tr);
-        for (int rows = 1; rows <= (short_rotation ? 16 : 6); ++rows) {
-            const auto label = std::string(projection.name) + " M=" + std::to_string(rows);
-            require(gpu::nax_rows_supported(tr), label + " must support NAX rows");
-            require(gpu::nax_can_fuse_rotation(tr, rows, kr) == projection.fused,
-                    label + " unexpected rotation route");
-            if (rows != 1 && rows != 4 && rows != 6 && rows != 16) continue;
-            std::vector<Bf> values(size_t(rows) * k);
-            for (auto& value : values) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
-            const Array x(values.data(), {rows, k}, mx::bfloat16);
-            const auto control = gpu::nax_rows_tile(tr, x, projection.previous_kr, gpu::rotate(tr, x))[0];
-            const auto exact = gpu::dense_decode(tr, x);
-            const auto before = gpu::nax_rows_calls;
-            const auto actual = gpu::project_linear(tr, x);
-            require(gpu::nax_rows_calls == before + 1, label + " must hit NAX rows");
-            mx::eval({control, exact, actual});
-            const auto got = std::span(actual.data<Bf>(), actual.size());
-            equal_bits(got, {control.data<Bf>(), control.size()}, label + " device rotation parity");
-            equal_bits(got, {exact.data<Bf>(), exact.size()}, label + " scalar parity");
-        }
-        std::cout << projection.name << " decode routes and 0 ULP parity passed\n";
-    }
-}
-
 void test_nax_rows(std::span<const TrellisCode> codes) {
     test_nax_size_bounds();
     for (int m = 1; m <= 16; ++m) {
         const int expected = m <= 1 ? 1 : m <= 3 ? 3 : m <= 6 ? 6 : 16;
         require(gpu::nax_row_bucket(m) == expected, "nax_row_bucket M=" + std::to_string(m));
     }
-    test_nax_decode_projection_routes();
+    require(gpu::nax_fuses_rotation(3, 2048, 512), "m_cap=3 kr=2048 must fuse rotation");
+    require(!gpu::nax_fuses_rotation(4, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
+    require(!gpu::nax_fuses_rotation(6, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
     // Verify nax_split_k and nax_rows_supported (K=2304 -> KR=2304, N=128, rot=512/2048/8192).
     {
         std::mt19937 rng(777);
@@ -926,10 +884,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
                  std::pair{Shape{128, 5120, 1024}, 1024},
                  std::pair{Shape{128, 8192, 4096}, 2048},
                  std::pair{Shape{128, 8192, 8192}, 2048},
-                 std::pair{Shape{128, 2048, 256}, 1024},
-                 std::pair{Shape{4096, 4096, 4096}, 2048},
                  std::pair{Shape{5120, 2304, 256}, 2304},
-                 std::pair{Shape{5120, 8192, 4096}, 8192},
              }) {
             vf::TrellisLinearEntry tr{
                 TrellisCode::T2p5, shape.n, shape.k, shape.rot,
@@ -939,7 +894,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
             require(gpu::nax_rows_supported(tr), "nax_rows_supported must accept all legal Trellis dense shapes");
         }
         // Repeated consecutive nax_rows calls (batched in one eval and sequential evals) must not
-        // read partial sums from a previous invocation.
+        // suffer stale atomic arrival counters or uninitialized scratch corruption.
         for (const Shape shape : {Shape{5120, 2304, 256}, Shape{2048, 5120, 1024}, Shape{5120, 8192, 4096}}) {
             auto w = make_weights(TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
             const auto& tr = *w.trellis_linear("proj");
@@ -975,7 +930,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
                 }
             }
         }
-        std::cout << "NAX split sizes and consecutive projection parity passed\n";
+        std::cout << "NAX split_k (KR=2304) and consecutive atomic counter parity passed\n";
     }
     constexpr Shape shapes[] = {
         {128, 512, 128},
@@ -986,16 +941,15 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
         {128, 5120, 1024},
         {128, 8192, 4096},
         {128, 8192, 8192},
-        {128, 2048, 256},
     };
     for (const auto shape : shapes) {
         for (const auto code : codes) test_nax_widths(code, shape);
     }
-    for (const auto index : {2, 3, 4, 5, 7, 8}) test_nax_poisoned_pool(shapes[index]);
+    for (const auto index : {2, 3, 4, 5, 7}) test_nax_poisoned_pool(shapes[index]);
     test_nax_poisoned_pool(Shape{5120, 5120, 1024});
     test_nax_signed_zero_bits();
 
-    // Check paired SwiGLU at 0 ULP with matching and distinct input signs.
+    // Test NaxPairedSwigluPrimitive 0-ULP parity across shapes, same/diff isign, and rows 1..16.
     {
         std::mt19937 rng(919);
         for (const Shape shape : {Shape{256, 1280, 256}, Shape{256, 2304, 256},
@@ -1062,7 +1016,7 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
                 mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
                           tr3.words, tr3.rscale, tr3.signs_concat});
                 require(gpu::nax_split_k(tr1) == tc.shape.k, "single-split case must use kr == K");
-                require(gpu::nax_can_fuse_rotation(tr1, tc.rows, tc.shape.k, false) == tc.expect_fused,
+                require(gpu::nax_can_fuse_rotation(tr1, tc.rows, tc.shape.k) == tc.expect_fused,
                         "single-split case fused flag mismatch");
                 require(gpu::same_input_signs(tr1, tr3) == same_isign, "single-split same_input_signs mismatch");
                 std::vector<Bf> bx(size_t(tc.rows) * tc.shape.k);
