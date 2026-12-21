@@ -22,7 +22,7 @@ pub(super) mod activity;
 pub(super) mod budget;
 pub(super) mod commands;
 pub(super) mod copies;
-mod feed;
+pub(super) mod feed;
 pub use feed::TeamStream;
 pub(super) use feed::is_team_event;
 pub(super) mod mail;
@@ -234,15 +234,35 @@ pub(in crate::kernel) fn start_members_in_tx(
     }
     let mut names = HashSet::new();
     for args in request.members() {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM member m JOIN session s ON s.id = m.session_id
-             WHERE m.team_id = ?1 AND m.started_by IS NOT NULL AND s.title = ?2 COLLATE NOCASE)",
-            params![team, args.name],
-            |row| row.get(0),
-        )?;
-        if exists || !names.insert(&args.name) {
+        let existing_status: Option<String> = tx
+            .query_row(
+                "SELECT m.status FROM member m JOIN session s ON s.id = m.session_id
+                 WHERE m.team_id = ?1 AND m.started_by IS NOT NULL AND s.title = ?2 COLLATE NOCASE
+                 LIMIT 1",
+                params![team, args.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(status) = existing_status {
+            let msg = if status == "exited" {
+                format!(
+                    "member name {} belongs to a retired member. Choose another name.",
+                    args.name
+                )
+            } else {
+                format!(
+                    "member name {} is already in use. Send to {} to continue its work, or use handoff_member.",
+                    args.name, args.name
+                )
+            };
+            return Ok((ToolOutput::error(msg), false));
+        }
+        if !names.insert(&args.name) {
             return Ok((
-                ToolOutput::error(format!("member name {} is already in use", args.name)),
+                ToolOutput::error(format!(
+                    "member name {} is already in use. Send to {} to continue its work, or use handoff_member.",
+                    args.name, args.name
+                )),
                 false,
             ));
         }
@@ -667,7 +687,11 @@ pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<RoleNotes, K
             "Send the final report to the user. ",
             "To wait for a member's report, call wait_for on the message id that start_member returned. ",
             "Project memory is read-only during team runs, so if the user asks to remember something, tell them to save it in a single-agent chat. ",
-            "Do not send the same task again. ",
+            "start_member already delivers brief, so do not follow start_member with a duplicate send of the same brief. ",
+            "When a member stops, hits a budget or context limit, or fails, its history and workspace copy are kept. ",
+            "Inspect its progress with member_diff or session_read, then continue in place with send or handoff_member (passing selection to switch models if needed). ",
+            "To continue a member, send with needs_reply and call wait_for on that message id. ",
+            "Only call start_member for new independent work that no member already owns. ",
             "A line \"Message #N from <name> (<id>)\" is a post from your team, not a new request from the user. ",
             "Once a report sent without needs_reply returns delivered and no tool work is left, ",
             "end the turn with one short plain text reply and no tool calls."

@@ -649,18 +649,25 @@ async fn recovery_keeps_members_linear() {
         for err in errors {
             assert_eq!(err.code(), "member_session", "{err}");
         }
-        let compact_err = kernel
+        kernel.refresh_workspace_plugins(addr).await.unwrap();
+        kernel.restore_host_overlay(addr).unwrap();
+    }
+    assert_eq!([line(&conn, lead_id), line(&conn, member_id)], before);
+    // Manual handoff on an idle recovered member auto-settles dangling calls (no 409 conflict)
+    // and keeps the branch linear even when the Idle model returns an empty note.
+    for (addr, session) in [(&lead, lead_id), (&member, member_id)] {
+        let err = kernel
             .dispatch(KernelCommand::Compact {
                 addr: addr.clone(),
                 op: OpId(format!("{}-compact", addr.session)),
             })
             .await
             .unwrap_err();
-        assert_eq!(compact_err.code(), "conflict", "{compact_err}");
-        kernel.refresh_workspace_plugins(addr).await.unwrap();
-        kernel.restore_host_overlay(addr).unwrap();
+        assert_eq!(err.code(), "model", "{err}");
+        let (path, nodes, branches, _) = line(&conn, session);
+        assert_eq!(branches, vec!["main".to_owned()]);
+        assert_eq!(path, nodes);
     }
-    assert_eq!([line(&conn, lead_id), line(&conn, member_id)], before);
 }
 
 /// Waits for `open` on the first decision of a run, then asks for `directive`.
@@ -857,7 +864,9 @@ async fn member_context_control_and_idle_handoff_boundaries() {
     }).await.unwrap_err();
     assert_eq!(err.code(), "member_session");
 
-    // Idle active member with pending delivered mail rejects Compact with busy.
+    // Idle active member with pending delivered mail allows Compact, preserves member.wait_for,
+    // and wakes the member so pending mail is adopted after the checkpoint.
+    let mut worker_events = kernel.subscribe(&worker, Cursor::Live).unwrap();
     db::write_tx(&mut conn, |tx| {
         tx.execute(
             "INSERT INTO message (id, sender_scope, op, body, target, created_ms) VALUES (1, 'person:1', 'op1', 'ping', ?1, 2)",
@@ -866,23 +875,25 @@ async fn member_context_control_and_idle_handoff_boundaries() {
         tx.execute("INSERT INTO delivery (message_id, recipient, status) VALUES (1, ?1, 'delivered')", [worker_id])?;
         Ok(())
     }).unwrap();
-    let err = kernel.dispatch(KernelCommand::Compact {
-        addr: worker.clone(),
-        op: OpId("compact-mail".into()),
-    }).await.unwrap_err();
-    assert_eq!(err.code(), "busy");
-
-    // Once mail is adopted, idle Compact succeeds and preserves member.wait_for in checkpoint meta.
-    db::write_tx(&mut conn, |tx| {
-        let head: i64 = tx.query_row("SELECT head_node_id FROM branch WHERE session_id = ?1", [worker_id], |r| r.get(0))?;
-        tx.execute("UPDATE delivery SET status = 'picked_up', adopted_node = ?1 WHERE message_id = 1 AND recipient = ?2", params![head, worker_id])?;
-        Ok(())
-    }).unwrap();
     let ack = kernel.dispatch(KernelCommand::Compact {
         addr: worker.clone(),
         op: OpId("compact-ok".into()),
     }).await.unwrap();
     let node_id = ack.node.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase, .. } = worker_events.next().await.unwrap().ev
+            && !matches!(phase, RunPhase::Running)
+        {
+            break;
+        }
+    }
+    let (delivery_status, adopted_node): (String, Option<i64>) = conn.query_row(
+        "SELECT status, adopted_node FROM delivery WHERE message_id = 1 AND recipient = ?1",
+        [worker_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(delivery_status, "picked_up");
+    assert!(adopted_node.is_some_and(|n| n > node_id));
     let meta_raw: String = conn.query_row("SELECT meta_json FROM node WHERE id = ?1", [node_id], |r| r.get(0)).unwrap();
     let meta: Value = serde_json::from_str(&meta_raw).unwrap();
     assert_eq!(meta["refs"]["wait_for"]["request_id"], 9);

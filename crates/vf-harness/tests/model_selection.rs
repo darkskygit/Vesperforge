@@ -321,7 +321,8 @@ async fn selection_waits_for_an_idle_branch_and_skips_team_members() {
         Some(selection("fixture-a", Effort::Auto))
     );
 
-    // A team member keeps the model it started with.
+    // An idle active team member can switch models on main and emits member_model,
+    // while an exited member still rejects SelectModel with member_session.
     let mut conn = db::open(&f.data.path().join("data/harness.sqlite")).unwrap();
     let session: i64 = conn
         .query_row(
@@ -344,6 +345,24 @@ async fn selection_waits_for_an_idle_branch_and_skips_team_members() {
     .unwrap();
     let head = f.head(&addr);
     let command = f.select(&addr, head, "fixture-b", None);
+    f.kernel.dispatch(command).await.unwrap();
+    assert_eq!(f.selected(&addr), Some(selection("fixture-b", Effort::Auto)));
+    let model_logged: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM change_log WHERE session_id = ?1 AND json_extract(payload_json, '$.ev.value.status') = 'member_model')",
+            [session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(model_logged);
+
+    db::write_tx(&mut conn, |tx| {
+        tx.execute("UPDATE member SET status = 'exited' WHERE session_id = ?1", [session])?;
+        Ok(())
+    })
+    .unwrap();
+    let head = f.head(&addr);
+    let command = f.select(&addr, head, "fixture-a", None);
     assert_eq!(f.refused(command).await, "member_session");
     assert_eq!(f.head(&addr), head);
 }

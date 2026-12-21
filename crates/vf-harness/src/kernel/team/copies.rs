@@ -279,7 +279,7 @@ impl SessionKernel {
         Ok(Some((MemberPatch { bytes, hash, stats: diff_stats(&diff) }, diff)))
     }
 
-    pub(super) fn member_copy_diff(
+    pub(in crate::kernel) fn member_copy_diff(
         &self,
         member: &str,
     ) -> Result<Option<GitDiffView>, KernelError> {

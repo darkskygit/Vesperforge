@@ -551,6 +551,107 @@ impl SessionKernel {
         }
         self.retire_team_member(team, member, apply_first).await
     }
+
+    /// Hands off an idle member in place for the lead's `handoff_member` call. Rejects running
+    /// members with `busy`, settles dangling tool calls, generates a checkpoint (using the
+    /// requested model if `selection` is given), atomically commits model switch, checkpoint, and
+    /// optional follow-up prompt in one write transaction, and wakes the team if mail is pending.
+    pub(in crate::kernel) async fn handoff_team_member_from_lead(
+        &self,
+        team: i64,
+        lead_session: i64,
+        call_node: i64,
+        args: &crate::builtin::team::HandoffMemberArgs,
+    ) -> Result<Value, KernelError> {
+        let (id, uid, name) = self.with_db(|conn| {
+            let id = member_id(conn, team, &args.member)?;
+            let allowed: bool = conn.query_row(
+                "SELECT m.started_by IS NOT NULL AND m.status = 'active' AND NOT s.archived
+                 FROM member m JOIN session s ON s.id = m.session_id WHERE m.session_id = ?1",
+                [id], |row| row.get(0),
+            )?;
+            if !allowed {
+                return Err(KernelError::Rejected {
+                    code: "member_session", message: "hand off an idle member that is not retired",
+                });
+            }
+            let (uid, name) = conn.query_row("SELECT uid, title FROM session WHERE id = ?1", [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            Ok((id, uid, name))
+        })?;
+        let validated_selection = self.validate_team_selection(args.selection.as_ref())?;
+        let member_addr = SessionAddr { session: uid.clone(), branch: "main".to_owned() };
+        let (mut base, prep_envs) = self.write(|tx| {
+            super::admit_member_context_write(tx, id, "main")?;
+            if crate::kernel::active_run(tx, id, "main")?.is_some() {
+                return Err(KernelError::Busy(format!(
+                    "member {name} is still running. Wait for it to finish or call wait_for before handoff_member."
+                )));
+            }
+            let mut envs = Vec::new();
+            crate::kernel::settle_dangling_calls_and_cas(tx, id, &member_addr, &mut envs)?;
+            let sel_override = validated_selection.clone().map(Some);
+            Ok((self.build_handoff_base_in(tx, &member_addr, id, None, sel_override)?, envs))
+        })?;
+        self.emit(prep_envs);
+        self.refresh_workspace_plugins(&member_addr).await?;
+        let snap = self.pin_workspace(&member_addr)?;
+        let mut note = self.generate_handoff_with_options(
+            &member_addr, &snap, &[], &base, None, None,
+            crate::kernel::hooks::FallbackPolicy::OverflowOrFormat, false,
+            args.note.as_deref(), args.prompt.as_deref(),
+        ).await?;
+        let empty_copies = std::collections::HashMap::new();
+        let (ack, message_id, wake, envs) = self.write(|tx| {
+            let commit_team = super::admit_member_context_write(tx, id, "main")?;
+            if base.head.is_none() || crate::kernel::tree::branch(tx, id, &member_addr)?.rev != base.rev
+                || crate::kernel::active_run(tx, id, "main")?.is_some()
+            {
+                return Err(KernelError::Stale("handoff_member needs an unchanged idle member branch".into()));
+            }
+            let mut envs = Vec::new();
+            if let Some(sel) = validated_selection.as_ref() {
+                let b = crate::kernel::tree::branch(tx, id, &member_addr)?;
+                let full = crate::kernel::tree::path(tx, &member_addr.session, b.head)?;
+                if self.model_selection(&full).ok().flatten().as_ref() != Some(sel) {
+                    let (cfg_ack, cfg_envs) = Self::append_config_unchecked(tx, id, &member_addr, &b, None, "", json!({
+                        "source": crate::kernel::model::MODEL_SELECTION_SOURCE, "model": sel.model, "effort": sel.effort,
+                    }))?;
+                    envs.extend(cfg_envs);
+                    envs.push(mail::member_event(tx, team, id, &member_addr, "member_model",
+                        json!({ "model": sel.model, "effort": sel.effort }), None)?);
+                    base.head = cfg_ack.node;
+                    base.rev += 1;
+                }
+            }
+            if let Some(tid) = commit_team {
+                let state = Self::team_state_section(tx, tid, id, &empty_copies)?;
+                note.body = crate::kernel::handoff::append_team_state(&note.body, &state);
+            }
+            let (ack, handoff_envs) = Self::commit_handoff(tx, &member_addr, None, &base, &note)?;
+            envs.extend(handoff_envs);
+            envs.push(mail::member_event(tx, team, id, &member_addr, "team_handoff", json!({ "node": ack.node }), None)?);
+            let msg_id = if let Some(prompt) = args.prompt.as_deref() {
+                Some(mail::handoff_prompt_in_tx(tx, team, call_node, id, &uid, prompt, args.needs_reply.unwrap_or(true), &mut envs)?)
+            } else {
+                None
+            };
+            let wake = msg_id.is_some() || crate::kernel::hooks::has_pending_team_mail(tx, id)?;
+            Ok((ack, msg_id, wake, envs))
+        })?;
+        self.emit(envs);
+        if wake { self.wake_team(lead_session); }
+        let mut receipt = json!({
+            "member": uid, "name": name, "handoff_node": ack.node,
+            "model": base.selection.as_ref().map(|s| s.model.as_str()),
+        });
+        if let Some(fb) = note.author.get("fallback").and_then(Value::as_str) {
+            receipt["fallback"] = json!(fb);
+            receipt["fallback_note"] = json!("The checkpoint was written without a model summary.");
+        }
+        if let Some(msg) = message_id { receipt["message"] = json!(msg); }
+        Ok(receipt)
+    }
 }
 
 fn check_retirement(conn: &rusqlite::Connection, session: i64) -> Result<(), KernelError> {
@@ -620,7 +721,7 @@ fn commit_retirement(
         session: uid.clone(),
         branch: "main".to_owned(),
     };
-    super::mail::acknowledge_closed_recipients(tx, None, Some(id), &mut envs)?;
+    super::mail::acknowledge_closed_recipients(None, tx, None, Some(id), &mut envs)?;
     super::mail::refuse_in_tx(tx, team, id, &addr, "the member retired", &mut envs)?;
     let entry = TeamFeedEntry::Run {
         member: uid.clone(),

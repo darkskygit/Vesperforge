@@ -141,6 +141,12 @@ fn contributions(guard: Arc<guard::CoreGuard>, memory: bool) -> Vec<Contribution
     });
     out.push(Contribution {
         origin: Origin::Core,
+        plugin_id: team::TEAM_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(team::HandoffMember::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
         plugin_id: session::SESSION_TOOLS.to_owned(),
         order: 0,
         item: Item::Tool(Arc::new(session::SetTitle::new())),

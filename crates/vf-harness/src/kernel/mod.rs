@@ -2141,32 +2141,9 @@ impl SessionKernel {
             )?);
         }
         let mut parent = b.head;
-        for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
-            tx.execute("UPDATE backend_task SET cancel = 1 WHERE call_node_id = ?1", [call_node])?;
-            let (body, meta) = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
-            let id = tree::insert_node(
-                tx,
-                s.id,
-                NewNode {
-                    parent,
-                    gen_id: None,
-                    kind: NodeKind::SkippedToolResult,
-                    call_node_id: Some(call_node),
-                    call_id: call_id.as_deref(),
-                    body,
-                    meta: Some(meta),
-                },
-            )?;
-            parent = Some(id);
-            envs.push(tree::log(
-                tx,
-                s.id,
-                None,
-                addr,
-                None,
-                tree::node_event(addr, tree::node(tx, &addr.session, id)?),
-            )?);
-        }
+        let (settled_parent, _) =
+            settle_dangling_calls_in_tx(tx, s.id, addr, parent, &path, envs)?;
+        parent = settled_parent;
         let mut ids = Vec::with_capacity(inputs.len());
         for (kind, gen_id, call_node_id, call_id, body, meta) in inputs {
             let id = tree::insert_node(
@@ -2488,7 +2465,7 @@ impl SessionKernel {
                 ));
             }
             let s = tree::session(tx, &addr.session)?;
-            team::admit_write(tx, s.id)?;
+            let member_team = team::admit_member_context_write(tx, s.id, &addr.branch)?;
             let b = tree::branch(tx, s.id, addr)?;
             if let Some(op) = op
                 && let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)?
@@ -2579,7 +2556,7 @@ impl SessionKernel {
                 };
                 return Ok((ack, selection, Vec::new()));
             }
-            let (ack, envs) = Self::append_config(
+            let (ack, mut envs) = Self::append_config_unchecked(
                 tx,
                 s.id,
                 addr,
@@ -2592,6 +2569,20 @@ impl SessionKernel {
                     "effort": selection.effort,
                 }),
             )?;
+            if let Some(team_id) = member_team {
+                envs.push(team::mail::member_event(
+                    tx,
+                    team_id,
+                    s.id,
+                    addr,
+                    "member_model",
+                    json!({
+                        "model": selection.model,
+                        "effort": selection.effort,
+                    }),
+                    None,
+                )?);
+            }
             Ok((ack, selection, envs))
         })?;
         self.emit(envs);
@@ -2724,7 +2715,7 @@ impl SessionKernel {
         Ok((ack, selection))
     }
 
-    fn append_config(
+    pub(super) fn append_config(
         tx: &Transaction<'_>,
         session_id: i64,
         addr: &SessionAddr,
@@ -2743,7 +2734,7 @@ impl SessionKernel {
         Self::append_config_unchecked(tx, session_id, addr, branch, op, body, meta)
     }
 
-    fn append_config_unchecked(
+    pub(super) fn append_config_unchecked(
         tx: &Transaction<'_>,
         session_id: i64,
         addr: &SessionAddr,
@@ -4685,8 +4676,8 @@ impl SessionKernel {
         let error_text = failure.and_then(sanitize_run_error);
         tx.execute(
             "UPDATE run SET status = ?1, draft_json = '', tail_node_id = ?2, updated_ms = ?3,
-                            error_text = ?4 WHERE id = ?5",
-            params![status, parent, db::now_ms(), error_text, run_id],
+                            error_text = ?4, reason = ?5 WHERE id = ?6",
+            params![status, parent, db::now_ms(), error_text, steer_reason, run_id],
         )?;
         envs.push(tree::log(
             tx,
@@ -4731,6 +4722,7 @@ impl SessionKernel {
         }
         if let Some(team) = team {
             team::mail::run_closed_in_tx(
+                Some(self),
                 tx,
                 team,
                 s.id,
@@ -4742,6 +4734,76 @@ impl SessionKernel {
             )?;
         }
         Ok(envs)
+    }
+}
+
+/// Settles dangling tool calls on `path` by inserting `SkippedToolResult` nodes and logging
+/// their `NodeCommitted` events. Returns the new parent node id and the count settled.
+pub(super) fn settle_dangling_calls_in_tx(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    addr: &SessionAddr,
+    mut parent: Option<i64>,
+    path: &[Node],
+    envs: &mut Vec<Envelope>,
+) -> Result<(Option<i64>, usize), KernelError> {
+    let dangling = tree::dangling_calls(tx, path)?;
+    let count = dangling.len();
+    for (call_node, call_id, state) in dangling {
+        tx.execute(
+            "UPDATE backend_task SET cancel = 1 WHERE call_node_id = ?1",
+            [call_node],
+        )?;
+        let (body, meta) = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
+        let id = tree::insert_node(
+            tx,
+            session_id,
+            NewNode {
+                parent,
+                gen_id: None,
+                kind: NodeKind::SkippedToolResult,
+                call_node_id: Some(call_node),
+                call_id: call_id.as_deref(),
+                body,
+                meta: Some(meta),
+            },
+        )?;
+        parent = Some(id);
+        envs.push(tree::log(
+            tx,
+            session_id,
+            None,
+            addr,
+            None,
+            tree::node_event(addr, tree::node(tx, &addr.session, id)?),
+        )?);
+    }
+    Ok((parent, count))
+}
+
+pub(super) fn settle_dangling_calls_and_cas(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    addr: &SessionAddr,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    let b = tree::branch(tx, session_id, addr)?;
+    let path = tree::model_path(tx, addr, b.head)?;
+    let (settled, count) = settle_dangling_calls_in_tx(tx, session_id, addr, b.head, &path, envs)?;
+    if count > 0 && let Some(head_id) = settled {
+        if !tree::cas_head(tx, session_id, &addr.branch, b.head, head_id)? {
+            return Err(KernelError::Stale("branch moved while settling calls".into()));
+        }
+        envs.push(tree::log(tx, session_id, None, addr, None, branch_moved(addr, Some(head_id), b.rev + 1))?);
+    }
+    Ok(())
+}
+
+pub(super) fn run_status_label<'a>(status: &'a str, reason: Option<&str>) -> &'a str {
+    match (status, reason) {
+        ("done", Some("driver_budget")) => "stopped: step budget reached",
+        ("done", _) => "completed",
+        (other, _) => other,
     }
 }
 

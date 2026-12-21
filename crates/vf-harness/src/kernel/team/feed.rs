@@ -853,7 +853,7 @@ fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamJournalEvent {
     }
 }
 
-pub(super) fn recorded_stats(conn: &Connection, session: i64) -> Result<TeamDiffStats, KernelError> {
+pub(in crate::kernel) fn recorded_stats(conn: &Connection, session: i64) -> Result<TeamDiffStats, KernelError> {
     let files: i64 = conn.query_row(
         "SELECT COUNT(DISTINCT f.file_path) FROM fs_write_file f
          JOIN exec e ON e.call_node_id = f.call_node_id AND e.state = 'done'

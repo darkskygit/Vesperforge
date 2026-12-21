@@ -448,6 +448,7 @@ async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events(
         let parsed: Value = serde_json::from_str(&out.content).unwrap();
         let msg = parsed["message"].as_i64().unwrap();
         let wait_out = super::mail::wait_in_tx(
+            None,
             tx,
             member,
             &addrs[1],
@@ -543,7 +544,7 @@ async fn snapshots_order_handoffs_and_main_entries_by_commit_after_clock_rollbac
         tx.execute("INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
                     VALUES (?1, 'main', 'fixture', 1, 'failed', 10, ?2)", params![worker, db::WRITE_LOCK_PROTOCOL])?;
         let run = tx.last_insert_rowid();
-        super::mail::run_closed_in_tx(tx, 1, worker, &addrs[1], run, "failed", None, &mut Vec::new())?;
+        super::mail::run_closed_in_tx(None, tx, 1, worker, &addrs[1], run, "failed", None, &mut Vec::new())?;
         tx.execute("INSERT INTO team_retirement (session_id, at_ms, applied, diff_stats_json)
                     VALUES (?1, 0, 1, ?2)", params![worker,
             serde_json::to_string(&vf_harness_proto::team::TeamDiffStats::default()).unwrap()])?;

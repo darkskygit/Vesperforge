@@ -25,7 +25,8 @@ impl Send {
             name: SEND.to_owned(),
             description: "Send a message. `to` is `user` for the person, `everyone` for every \
                 other member of your team, `lead`, the name or session id of one member, or the session \
-                id of the lead of another team. Members only see what is sent to them."
+                id of the lead of another team. Members only see what is sent to them. Sending to an \
+                idle member starts its next turn on its existing history and workspace."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -455,4 +456,53 @@ impl Tool for WaitFor {
     fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async { ToolOutput::error("wait_for is committed by the kernel") })
     }
+}
+
+pub(crate) const HANDOFF_MEMBER: &str = "handoff_member";
+pub(crate) struct HandoffMember(ToolSpec);
+
+impl HandoffMember {
+    pub(crate) fn new() -> Self {
+        Self(ToolSpec {
+            name: HANDOFF_MEMBER.to_owned(),
+            description: "Hand off an idle member that is not retired without losing its session or workspace copy. Optionally switch its model with `selection`, pass `note` to preserve key facts in the handoff checkpoint, and pass `prompt` to wake and continue the member immediately.".to_owned(),
+            parameters: json!({
+                "type": "object", "required": ["member"], "additionalProperties": false,
+                "properties": {
+                    "member": { "type": "string", "description": "Name or session id of an idle member that is not retired" },
+                    "prompt": { "type": "string", "description": "Optional follow-up instruction to wake and continue the member after handoff" },
+                    "selection": { "type": "object", "required": ["model"], "additionalProperties": false,
+                        "properties": { "model": { "type": "string" }, "effort": { "type": "string" } } },
+                    "note": { "type": "string", "description": "Optional lead guidance or facts to preserve in the handoff checkpoint" },
+                    "needs_reply": { "type": "boolean", "description": "Whether the follow-up prompt expects a reply (defaults to true when prompt is set)" }
+                }
+            }),
+            class: ExecClass::Plugin,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HandoffMemberArgs {
+    pub member: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub needs_reply: Option<bool>,
+}
+
+pub(crate) fn parse_handoff_member(args: &Value) -> Result<HandoffMemberArgs, String> {
+    let mut p: HandoffMemberArgs = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+    p.member = p.member.trim().to_owned();
+    if p.member.is_empty() { return Err("handoff_member requires a member name or session id".into()); }
+    p.prompt = p.prompt.take().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    p.note = p.note.take().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    Ok(p)
+}
+
+impl Tool for HandoffMember {
+    fn spec(&self) -> &ToolSpec { &self.0 }
+    fn freeze_args(&self, args: Value) -> Result<Value, String> { serde_json::to_value(parse_handoff_member(&args)?).map_err(|e| e.to_string()) }
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> { Box::pin(async { ToolOutput::error("handoff_member is handled by the kernel") }) }
 }

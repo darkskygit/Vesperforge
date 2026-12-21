@@ -418,6 +418,11 @@ impl AdapterModel {
             } else {
                 read_http_error(response).await
             };
+            let kind = if is_context_overflow_code(parsed.code.as_deref()) {
+                "context_overflow"
+            } else {
+                kind
+            };
             if req.disable_reasoning
                 && matches!(status.as_u16(), 400 | 422)
                 && parsed
@@ -922,6 +927,13 @@ struct ParsedHttpError {
     stage: Option<String>,
 }
 
+fn is_context_overflow_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("context_length_exceeded" | "context_window_exceeded" | "prompt_too_long" | "max_tokens_exceeded")
+    )
+}
+
 fn is_memory_wait(err: &ParsedHttpError) -> bool {
     matches!(
         err.code.as_deref(),
@@ -1199,6 +1211,7 @@ impl Collector {
                         ) => "auth",
                         Some("unexpected_eof") => "unexpected_eof",
                         Some("output_parse_error" | "grammar_violation") => "output_parse_error",
+                        Some(c) if is_context_overflow_code(Some(c)) => "context_overflow",
                         _ => "model",
                     };
                     return Err(ModelError {

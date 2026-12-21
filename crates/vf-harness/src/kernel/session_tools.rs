@@ -596,17 +596,35 @@ impl SessionKernel {
             Err(err) => return Ok(ToolOutput::error(err)),
         };
         self.with_db(|conn| {
-            let target = match tree::session(conn, &parsed.session) {
-                Ok(session) => session,
+            let (target, target_uid) = match tree::session(conn, &parsed.session) {
+                Ok(session) => (session, parsed.session.clone()),
                 Err(KernelError::NotFound(_)) => {
-                    return Ok(ToolOutput::error(format!(
-                        "session {} not found",
-                        parsed.session
-                    )));
+                    let resolved = if team::leads(conn, start.session_id)?
+                        && let Some(team_id) = team::member_for(conn, start.session_id)?
+                    {
+                        conn.query_row(
+                            "SELECT s.uid FROM member m JOIN session s ON s.id = m.session_id
+                             WHERE m.team_id = ?1 AND m.started_by IS NOT NULL
+                               AND s.title = ?2 COLLATE NOCASE
+                             ORDER BY (m.status = 'active') DESC, m.session_id LIMIT 1",
+                            params![team_id, parsed.session.trim()],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    };
+                    let Some(uid) = resolved else {
+                        return Ok(ToolOutput::error(format!(
+                            "session {} not found",
+                            parsed.session
+                        )));
+                    };
+                    (tree::session(conn, &uid)?, uid)
                 }
                 Err(err) => return Err(err),
             };
-            let target_uid = &parsed.session;
+            let target_uid = target_uid.as_str();
             let (target_title, target_active_branch): (String, String) = conn.query_row(
                 "SELECT title, active_branch FROM session WHERE id = ?1",
                 [target.id],

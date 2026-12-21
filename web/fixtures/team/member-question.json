@@ -66,7 +66,7 @@
     {
       "allow_custom": false,
       "answered": false,
-      "body": "[System: member tester ended run (completed) without replying to message #4]",
+      "body": "[System: member tester ended run (completed) without replying to message #4. tester is idle (1 modified file in workspace). Its history and workspace copy are kept. Send to tester to continue, or use handoff_member to hand off and continue (optionally with another model).]",
       "created_ms": 1781532005000,
       "deliveries": [
         {

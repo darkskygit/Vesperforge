@@ -2,7 +2,7 @@
 //! a note in its own context, and the next request starts from that note. Pure: this module
 //! builds the request and checks the note, and reads no storage.
 
-use super::model::{Message, ModelRequest};
+use super::model::{Message, ModelError, ModelRequest};
 
 /// The headings a note must have, in order.
 pub const SECTIONS: [&str; 7] = [
@@ -23,18 +23,31 @@ pub const MAX_NOTE_BYTES: usize = 32 * 1024;
 pub const RESULT_BYTES: usize = 16 * 1024;
 const RESULT_TAIL: usize = 4 * 1024;
 
-fn instruction() -> String {
+fn instruction(is_team_member: bool, lead_note: Option<&str>) -> String {
     let headings: Vec<String> = SECTIONS.iter().map(|title| format!("## {title}")).collect();
-    format!(
+    let guidance = if is_team_member {
+        "State your task brief and how to check it is done. Quote the lead's latest instructions \
+         and corrections word for word when they are short. Preserve every open team message \
+         number (#N) that still needs a reply."
+    } else {
+        "State the goal and how to check it is done. Quote the user's latest instructions and \
+         corrections word for word when they are short."
+    };
+    let mut prompt = format!(
         "Stop the task here and write a handoff note. Whoever continues has only this note and \
          can search the earlier history. Use these level two headings, in this order, and write \
-         None under a heading that has nothing:\n\n{}\n\nState the goal and how to check it is \
-         done. Quote the user's latest instructions and corrections word for word when they are \
-         short. Name the evidence for each finished item, the files you changed and any effect \
-         outside the workspace. List what is still open and what you wait for. Mark what you are \
-         not sure of as uncertain. Do not call tools and do not continue the task.",
-        headings.join("\n")
-    )
+         None under a heading that has nothing:\n\n{}\n\n{} Name the evidence for each finished \
+         item, the files you changed and any effect outside the workspace. List what is still \
+         open and what you wait for. Mark what you are not sure of as uncertain. Do not call \
+         tools and do not continue the task.",
+        headings.join("\n"),
+        guidance,
+    );
+    if let Some(note) = lead_note.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n\nLead handoff guidance to preserve:\n");
+        prompt.push_str(note);
+    }
+    prompt
 }
 
 fn bound_tool_results(messages: &mut [Message]) {
@@ -59,18 +72,105 @@ fn bound_tool_results(messages: &mut [Message]) {
 
 /// The request for a note: keeps session tools for prefix alignment, disables tool calls, and
 /// bounds tool results only when `bound_results` is true.
-pub fn build_handoff(mut request: ModelRequest, bound_results: bool) -> ModelRequest {
+pub fn build_handoff(request: ModelRequest, bound_results: bool) -> ModelRequest {
+    build_handoff_with_options(request, bound_results, false, None)
+}
+
+/// Builds a handoff note request with optional team member phrasing and lead guidance.
+pub fn build_handoff_with_options(
+    mut request: ModelRequest,
+    bound_results: bool,
+    is_team_member: bool,
+    lead_note: Option<&str>,
+) -> ModelRequest {
     request.disable_tool_calls = true;
     request.ephemeral_store = true;
     if bound_results {
         bound_tool_results(&mut request.messages);
     }
     request.messages.push(Message::User {
-        text: instruction(),
+        text: instruction(is_team_member, lead_note),
         steered: false,
         images: Vec::new(),
     });
     request
+}
+
+/// Returns true when `(kind, message)` is an explicit context-window overflow from the backend.
+pub fn is_context_overflow_parts(kind: &str, message: &str) -> bool {
+    if kind == "context_overflow" { return true; }
+    if kind != "model" { return false; }
+    let lower = message.to_ascii_lowercase();
+    [
+        "context_length_exceeded", "context length exceeded", "maximum context length",
+        "prompt is too long", "input is too long", "exceeds the context",
+        "exceeds maximum context", "exceed the checkpoint context window",
+        "context window exceeded", "too many tokens", "token limit exceeded",
+    ].iter().any(|p| lower.contains(p))
+}
+
+pub fn is_context_overflow_error(err: &ModelError) -> bool {
+    is_context_overflow_parts(&err.kind, &err.message)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FallbackCheckpointInput {
+    pub goal: Option<String>, pub role: Option<String>, pub model: Option<String>,
+    pub lead_note: Option<String>, pub next_prompt: Option<String>,
+    pub modified_files: Vec<String>, pub recent_actions: Vec<String>,
+    pub last_error: Option<String>, pub open_messages: Vec<i64>, pub fallback_reason: String,
+}
+
+fn clamp_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes { text } else { &text[..text.floor_char_boundary(max_bytes)] }
+}
+
+fn clamp_fence_safe(text: &str, max_bytes: usize) -> String {
+    let c = clamp_utf8(text, max_bytes);
+    if c.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1 { format!("{c}\n```") } else { c.to_owned() }
+}
+
+/// Builds a deterministic seven-section handoff note from local state on overflow or format failure.
+pub fn build_fallback_note(input: &FallbackCheckpointInput) -> Result<String, String> {
+    let pick = |opt: Option<&str>, cap| opt.map(str::trim).filter(|s| !s.is_empty()).map(|s| clamp_fence_safe(s, cap));
+    let goal = pick(input.goal.as_deref(), 4096).unwrap_or_else(|| "Continue the assigned task in this session.".into());
+    let mut corr = Vec::new();
+    if let Some(r) = pick(input.role.as_deref(), 512) { corr.push(format!("Role: {r}")); }
+    if let Some(m) = pick(input.model.as_deref(), 256) { corr.push(format!("Active model: {m}")); }
+    if let Some(n) = pick(input.lead_note.as_deref(), 2048) { corr.push(format!("Lead note: {n}")); }
+    let corr_body = if corr.is_empty() { "None".into() } else { corr.join("\n") };
+    let done_body = if input.recent_actions.is_empty() { "None".into() } else {
+        input.recent_actions.iter().take(8).map(|s| format!("- {}", clamp_fence_safe(s.trim(), 240))).collect::<Vec<_>>().join("\n")
+    };
+    let files_body = if input.modified_files.is_empty() { "None".into() } else {
+        input.modified_files.iter().take(64).map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+    };
+    let mut open = Vec::new();
+    if !input.open_messages.is_empty() {
+        open.push(format!("Unanswered team messages: {}", input.open_messages.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(e) = pick(input.last_error.as_deref(), 512) { open.push(format!("Previous run error: {e}")); }
+    let sanitized = super::sanitize_run_error(&input.fallback_reason);
+    if let Some(r) = pick(sanitized.as_deref(), 240) { open.push(format!("Handoff fallback reason: {r}")); }
+    let open_body = if open.is_empty() { "None".into() } else { open.join("\n") };
+    let next_step = pick(input.next_prompt.as_deref(), 2048)
+        .unwrap_or_else(|| "Inspect the workspace and existing edits, then continue from where the previous run stopped.".into());
+    normalize_note(&format!(
+        "## Goal and acceptance\n{goal}\n\n## Corrections in force\n{corr_body}\n\n\
+         ## Done and evidence\n{done_body}\n\n## Files and side effects\n{files_body}\n\n\
+         ## Open items and waits\n{open_body}\n\n## Next step\n{next_step}\n\n\
+         ## Do not redo\nDo not discard existing workspace edits. Check modified files before rewriting them.\n"
+    ))
+}
+
+/// Appends a read-only `## Team state` section to a normalized handoff note within `MAX_NOTE_BYTES`.
+pub fn append_team_state(note: &str, team_state: &str) -> String {
+    let trimmed = team_state.trim();
+    if trimmed.is_empty() { return note.to_owned(); }
+    let section = format!("\n\n## Team state\n{trimmed}\n");
+    let base = note.trim_end();
+    if base.len() + section.len() <= MAX_NOTE_BYTES { return format!("{base}{section}"); }
+    format!("{}{}", clamp_utf8(base, MAX_NOTE_BYTES.saturating_sub(section.len())).trim_end(), section)
 }
 
 fn branch_summary_instruction(

@@ -636,6 +636,34 @@ pub(in crate::kernel) fn brief_in_tx(
     )
 }
 
+/// Commits a follow-up prompt sent by the lead as part of `handoff_member`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernel) fn handoff_prompt_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    call_node: i64,
+    member: i64,
+    uid: &str,
+    prompt: &str,
+    needs_reply: bool,
+    envs: &mut Vec<Envelope>,
+) -> Result<i64, KernelError> {
+    let args = SendArgs {
+        to: uid.to_owned(),
+        body: prompt.to_owned(),
+        reply_to: None,
+        needs_reply,
+        details: PostDetails::default(),
+    };
+    let recipient = Recipient {
+        session: member,
+        uid: uid.to_owned(),
+        team,
+        refused: None,
+    };
+    commit_post(tx, team, Author::Call(call_node), &args, &[recipient], envs)
+}
+
 /// The post call `call_node` committed, as `(id, body)`.
 pub(in crate::kernel) fn post_of(
     tx: &Transaction<'_>,
@@ -653,6 +681,7 @@ pub(in crate::kernel) fn post_of(
 /// Records that member `session` waits for a reply to `message`, a post it sent that asks for
 /// one. The run of the call ends after its batch, and adopting a reply clears the wait.
 pub(in crate::kernel) fn wait_in_tx(
+    kernel: Option<&crate::kernel::SessionKernel>,
     tx: &Transaction<'_>,
     session: i64,
     addr: &SessionAddr,
@@ -725,7 +754,7 @@ pub(in crate::kernel) fn wait_in_tx(
             }),
         },
     )?);
-    acknowledge_closed_recipients(tx, Some(session), None, envs)?;
+    acknowledge_closed_recipients(kernel, tx, Some(session), None, envs)?;
     Ok(ToolOutput::ok(
         json!({ "waiting_for": message }).to_string(),
     ))
@@ -1156,7 +1185,9 @@ pub(in crate::kernel) fn stopped_in_tx(
 }
 
 /// Records on the member's log that its run `run` ended with terminal `status`.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::kernel) fn run_closed_in_tx(
+    kernel: Option<&crate::kernel::SessionKernel>,
     tx: &Transaction<'_>,
     team: i64,
     session: i64,
@@ -1191,7 +1222,7 @@ pub(in crate::kernel) fn run_closed_in_tx(
             value,
         },
     )?);
-    acknowledge_closed_recipients(tx, None, Some(session), envs)?;
+    acknowledge_closed_recipients(kernel, tx, None, Some(session), envs)?;
     Ok(())
 }
 
@@ -1230,6 +1261,7 @@ fn validate_answer(question: &PostDetails, selected: &[String]) -> Result<(), Ke
 /// A wait can be recorded before or after the recipient closes. Both paths use the same
 /// durable check so a real reply or a previously committed system reply always wins.
 pub(super) fn acknowledge_closed_recipients(
+    kernel: Option<&crate::kernel::SessionKernel>,
     tx: &Transaction<'_>,
     waiter: Option<i64>,
     recipient: Option<i64>,
@@ -1237,8 +1269,9 @@ pub(super) fn acknowledge_closed_recipients(
 ) -> Result<(), KernelError> {
     let sql = format!(
         "SELECT request.id, waiter.session_id, ws.uid, waiter.team_id,
-                recipient.session_id, recipient.team_id, rs.title,
+                recipient.session_id, recipient.team_id, rs.title, rs.uid, recipient.status,
                 CASE WHEN recipient.status = 'exited' THEN 'exited' ELSE r.status END,
+                r.reason,
                 COALESCE(r.tail_node_id, b.head_node_id),
                 CASE WHEN recipient.status = 'exited' OR r.status <> 'failed' THEN NULL ELSE NULLIF(r.error_text, '') END
          FROM member waiter JOIN session ws ON ws.id = waiter.session_id
@@ -1266,7 +1299,7 @@ pub(super) fn acknowledge_closed_recipients(
     let mut handled = std::collections::HashSet::new();
     while let Some(row) = rows.next()? {
         let request: i64 = row.get(0)?;
-        let Some(source) = row.get::<_, Option<i64>>(8)? else {
+        let Some(source) = row.get::<_, Option<i64>>(11)? else {
             continue;
         };
         if !handled.insert(request) {
@@ -1274,29 +1307,49 @@ pub(super) fn acknowledge_closed_recipients(
         }
         let member: i64 = row.get(4)?;
         let name: String = row.get(6)?;
-        let status: String = row.get(7)?;
+        let member_uid: String = row.get(7)?;
+        let member_status: String = row.get(8)?;
+        let run_status: String = row.get(9)?;
+        let run_reason: Option<String> = row.get(10)?;
         let error_summary = row
-            .get::<_, Option<String>>(9)?
+            .get::<_, Option<String>>(12)?
             .and_then(|raw| super::super::sanitize_run_error(&raw));
         let name = if name.is_empty() { "lead" } else { &name };
-        let status = if status == "done" {
-            "completed"
-        } else {
-            &status
-        };
+        let status_label = super::super::run_status_label(&run_status, run_reason.as_deref());
         let to = Recipient {
             session: row.get(1)?,
             uid: row.get(2)?,
             team: row.get(3)?,
             refused: None,
         };
-        let body = match error_summary {
-            Some(summary) => format!(
-                "[System: member {name} ended run ({status}: {summary}) without replying to message #{request}]"
-            ),
-            None => format!(
-                "[System: member {name} ended run ({status}) without replying to message #{request}]"
-            ),
+        let status_detail = match error_summary {
+            Some(summary) => format!("{status_label}: {summary}"),
+            None => status_label.to_owned(),
+        };
+        let body = if member_status == "active" {
+            let mut details = Vec::new();
+            let used = tree::latest_usage(tx, member, "main").ok().flatten().map(|u| u.used);
+            if let Some(k) = kernel {
+                let head: Option<i64> = tx.query_row(
+                    "SELECT head_node_id FROM branch WHERE session_id = ?1 AND id = 'main'", [member], |r| r.get(0),
+                ).optional().ok().flatten().flatten();
+                let nodes = tree::path(tx, &member_uid, head).unwrap_or_default();
+                match k.member_context_summary(&nodes, used) {
+                    (Some(u), Some(w), _, _) => details.push(format!("context {u}/{w} tokens")),
+                    (Some(u), None, _, _) => details.push(format!("context {u} tokens")),
+                    _ => {}
+                }
+            } else if let Some(u) = used {
+                details.push(format!("context {u} tokens"));
+            }
+            let files = super::feed::recorded_stats(tx, member).map(|s| s.files).unwrap_or(0);
+            if files > 0 {
+                details.push(format!("{files} modified {} in workspace", if files == 1 { "file" } else { "files" }));
+            }
+            let extra = if details.is_empty() { String::new() } else { format!(" ({})", details.join(", ")) };
+            format!("[System: member {name} ended run ({status_detail}) without replying to message #{request}. {name} is idle{extra}. Its history and workspace copy are kept. Send to {name} to continue, or use handoff_member to hand off and continue (optionally with another model).]")
+        } else {
+            format!("[System: member {name} ended run ({status_detail}) without replying to message #{request}]")
         };
         let args = SendArgs {
             to: to.uid.clone(),

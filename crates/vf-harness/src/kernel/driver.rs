@@ -44,7 +44,8 @@ use crate::builtin::session::{
     SESSION_ARCHIVE, SESSION_LIST, SESSION_READ, SESSION_SEND, SESSION_TOOLS, SET_TITLE,
 };
 use crate::builtin::team::{
-    MEMBER_DIFF, MemberDiffArgs, RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire,
+    HANDOFF_MEMBER, MEMBER_DIFF, MemberDiffArgs, RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS,
+    WAIT_FOR, parse_handoff_member, parse_retire,
 };
 use crate::builtin::tools::{CoalescingSink, OUTPUT_SINK, OutputSink};
 use crate::ext::state::StatePatch;
@@ -1105,6 +1106,7 @@ async fn step_loop(
                 }
                 let mut parse_retry_hint: Option<String> = None;
                 let mut attempt = 0;
+                let mut overflow_retried = false;
                 let (turn, draft) = loop {
                     let (mut req, step_base_seq, tail, _) = kernel.build_request(addr, start).await?;
                     if let Some(hint) = parse_retry_hint.take() {
@@ -1179,6 +1181,31 @@ async fn step_loop(
                             }
                             parse_retry_hint = Some(err.message);
                             attempt += 1;
+                        }
+                        Err(err)
+                            if handoffs.is_some()
+                                && !overflow_retried
+                                && super::handoff::is_context_overflow_error(&err) =>
+                        {
+                            overflow_retried = true;
+                            if !kernel.bump_run_epoch(addr, start).await? {
+                                return Ok(End::Fenced);
+                            }
+                            let used = kernel
+                                .gauge(addr, start)?
+                                .and_then(|g| g.used)
+                                .unwrap_or(estimate);
+                            kernel
+                                .hand_off_in_run_with_options(
+                                    addr,
+                                    start,
+                                    &snap,
+                                    used,
+                                    _stream.as_ref(),
+                                    true,
+                                    true,
+                                )
+                                .await?;
                         }
                         Err(err) => return Err(KernelError::Model { kind: err.kind, message: err.message }),
                     }
@@ -1757,6 +1784,7 @@ async fn run_tool(
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
     let retires = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == RETIRE_MEMBER;
     let inspects = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == MEMBER_DIFF;
+    let hands_off = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == HANDOFF_MEMBER;
     let session_write = origin == Origin::Core
         && tool_id == SESSION_TOOLS
         && matches!(call.name.as_str(), SESSION_SEND | SESSION_ARCHIVE);
@@ -1765,8 +1793,8 @@ async fn run_tool(
         _ if plan && class != ExecClass::Read => None,
         SEND if commits && team.is_none() => Some("only a team member can send"),
         WAIT_FOR if commits && team.is_none() => Some("only a team member can wait"),
-        START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF
-            if (commits || retires || inspects) && (!principal.is_root()
+        START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF | HANDOFF_MEMBER
+            if (commits || retires || inspects || hands_off) && (!principal.is_root()
                 || addr.branch != "main"
                 || !kernel.with_db(|conn| team::leads(conn, start.session_id))?) =>
         {
@@ -1839,6 +1867,7 @@ async fn run_tool(
     // boundary confines a command to reads, so it does not take the write lease either.
     let turn = (writers::writes(class)
         && !retires
+        && !hands_off
         && !session_write
         && !plan
         && team
@@ -2301,6 +2330,19 @@ async fn run_tool(
                 Ok(ack) => ToolOutput::ok(ack.result.unwrap_or_default().to_string()),
                 Err(err) => ToolOutput::error(err.to_string()),
             }
+        };
+        (out, StatePatch::default())
+    } else if hands_off {
+        let args = parse_handoff_member(&args).map_err(KernelError::Invalid)?;
+        let team_id = kernel
+            .with_db(|conn| team::member_for(conn, start.session_id))?
+            .ok_or_else(|| KernelError::Invalid("lead has no team".into()))?;
+        let out = match kernel
+            .handoff_team_member_from_lead(team_id, start.session_id, call_node, &args)
+            .await
+        {
+            Ok(receipt) => ToolOutput::ok(receipt.to_string()),
+            Err(err) => ToolOutput::error(err.to_string()),
         };
         (out, StatePatch::default())
     } else if inspects {
@@ -4340,7 +4382,7 @@ impl SessionKernel {
                 }
                 Outcome::Commit(KernelCall::WaitFor(message), ..) => {
                     committed =
-                        team::mail::wait_in_tx(tx, start.session_id, addr, *message, &mut envs)?;
+                        team::mail::wait_in_tx(Some(&kernel), tx, start.session_id, addr, *message, &mut envs)?;
                     &committed
                 }
                 Outcome::Commit(KernelCall::SetTitle(title), ..) => {
@@ -4560,7 +4602,7 @@ pub(super) fn retain_session_tools(
     let readonly_team = team_policy.is_some_and(|preset| preset.access == SandboxMode::ReadOnly);
     tools.retain(|tool| match tool.name.as_str() {
         SEND | WAIT_FOR => member,
-        START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF => leads,
+        START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF | HANDOFF_MEMBER => leads,
         SET_TITLE => names,
         SESSION_LIST | SESSION_READ => !member || leads,
         SESSION_SEND | SESSION_ARCHIVE => !member || (leads && !readonly_team),
