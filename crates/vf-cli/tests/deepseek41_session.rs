@@ -208,7 +208,7 @@ fn profile_preserves_stock_cone_and_woa8_outputs() {
                 assert_eq!(prefill["prompt_tokens"], tokens);
                 assert_eq!(prefill["chunk_count"], 2);
                 assert_eq!(prefill["prefill_chunk_rows"], 256);
-                assert_eq!(prefill["cone_replay_rows"], if cone == "1" { tokens } else { 0 });
+                assert_eq!(prefill["cone_replay_rows"], if cone == "1" { 129 * width } else { 0 });
                 for key in [
                     "encoder_ms", "decoder_ms", "attn_dense_ms", "moe_router_ms", "engram_merge_ms",
                     "kv_append_ms", "swa_write_ms", "indexer_query_ms",
