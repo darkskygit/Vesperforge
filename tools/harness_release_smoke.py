@@ -235,6 +235,7 @@ def check_assets(address, stage):
         cached, payload = request(address, route, status=304, **{"If-None-Match": etag})
         check(not payload and cached["ETag"] == etag and cached["Cache-Control"] == "no-cache",
               f"{route}: invalid 304 response")
+        request(address, route, status=304, **{"If-None-Match": f'"unrelated,tag", W/{etag}'})
         print(f"PASS {route} SHA-256 {digest}, MIME, security headers and 304")
     request(address, "/boot.js", **{"If-None-Match": '"different"'})
     request(address, "/boot.js", method="HEAD", status=304, **{"If-None-Match": "*"})

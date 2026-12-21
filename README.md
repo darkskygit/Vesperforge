@@ -450,9 +450,10 @@ libraries from the `mlx-metal` wheel into `<dir>/mlx`. Without `MLX_ROOT`,
 [oMLX](https://github.com/jundot/omlx) app; all sparse-attention, sampling,
 diffusion and super-resolution Metal kernels compile inline and run on any
 standard MLX `0.32.5` installation without external `.metallib` files.
-Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds and tests
-the inference binaries and the harness with its embedded Web client, then
-publishes them in one archive.
+Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds the inference
+binary and the harness with its embedded Web client, verifies both from the
+relocated archive, and publishes that archive. Engine CI runs the engine,
+CLI and server tests. Harness CI runs the harness, Web and desktop checks.
 
 ## Usage
 

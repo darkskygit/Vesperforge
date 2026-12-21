@@ -1,0 +1,74 @@
+name: Engine CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'build.rs'
+      - 'crates/vf-cli/**'
+      - 'crates/vf-serve/**'
+      - 'tests/**'
+      - 'tools/release.sh'
+      - 'tools/lossy_gate_plans.json'
+      - 'docs/operations.md'
+      - 'site/src/data/quickstart.json'
+      - '.github/workflows/engine-ci.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'build.rs'
+      - 'crates/vf-cli/**'
+      - 'crates/vf-serve/**'
+      - 'tests/**'
+      - 'tools/release.sh'
+      - 'tools/lossy_gate_plans.json'
+      - 'docs/operations.md'
+      - 'site/src/data/quickstart.json'
+      - '.github/workflows/engine-ci.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  engine:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: '-D warnings'
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: engine-macos
+
+      - name: Fetch Apple MLX
+        run: |
+          tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
+          echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
+
+      - name: Test the engine, CLI and server
+        run: |
+          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace \
+            --exclude vf-harness --exclude vf-harness-proto --lib --bins --tests --locked

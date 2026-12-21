@@ -130,58 +130,77 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-
-      - name: Install Rust and the Wasm target
-        run: |
-          if [[ "${{ needs.changes.outputs.web_browser == 'true' || github.event_name == 'workflow_dispatch' }}" == "true" ]]; then
-            rustup toolchain install stable --profile minimal --component rustfmt --target wasm32-unknown-unknown
-          else
-            rustup toolchain install stable --profile minimal --component rustfmt
-          fi
-          rustup default stable
+      - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            web -> web/target
           shared-key: harness
-
-      - name: Check desktop crate formatting
-        run: cargo fmt --manifest-path web/Cargo.toml -p vf-desktop -- --check
 
       - name: Test the harness architecture
         if: needs.changes.outputs.harness != 'true' || (inputs.suite != '' && inputs.suite != 'all' && inputs.suite != 'rust')
         run: cargo test -p vf-harness --test architecture --locked
 
-      - name: Test the Rust workspaces
-        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'rust'
+      - name: Test the harness and protocol
+        if: needs.changes.outputs.harness == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'rust')
         env:
           VF_REQUIRE_OS_SANDBOX: '1'
-          TEST_HARNESS: ${{ needs.changes.outputs.harness }}
-          TEST_DESKTOP: ${{ needs.changes.outputs.desktop }}
-          TEST_WEB_BROWSER: ${{ needs.changes.outputs.web_browser == 'true' || github.event_name == 'workflow_dispatch' }}
         run: |
           for ((run = 1; run <= REPEAT; run++)); do (
             TMPDIR="$(mktemp -d /tmp/vfr.XXXXXX)"
             export TMPDIR
             trap 'rm -rf -- "$TMPDIR"' EXIT
-            if [[ "$TEST_HARNESS" == "true" ]]; then
-              cargo test -p vf-harness-proto -p vf-harness --locked
-            fi
-            if [[ "$TEST_WEB_BROWSER" == "true" || "$TEST_HARNESS" == "true" || "$TEST_DESKTOP" != "true" ]]; then
-              cargo test --manifest-path web/Cargo.toml --workspace --locked
-              cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
-              if [[ "$TEST_DESKTOP" == "true" ]]; then
-                cargo test --manifest-path web/Cargo.toml -p vf-desktop --features visual-fixture --locked
-              fi
-            else
-              cargo test --manifest-path web/Cargo.toml -p vf-desktop --locked
-              cargo test --manifest-path web/Cargo.toml -p vf-desktop --features visual-fixture --locked
-            fi
+            cargo test -p vf-harness-proto -p vf-harness --locked
+          ); done
+
+  harness-web:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
+    env:
+      RUSTFLAGS: '-D warnings'
+      REPEAT: ${{ needs.changes.outputs.repeat }}
+      RUN_BROWSER: ${{ needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        if: env.RUN_BROWSER == 'true' || inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'sse'
+        with:
+          node-version: '24'
+
+      - name: Install Rust and the Wasm target
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+          if [[ "$RUN_BROWSER" == 'true' ]]; then
+            rustup target add wasm32-unknown-unknown
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            web -> target
+          shared-key: harness-web
+
+      - name: Check desktop crate formatting
+        run: cargo fmt --manifest-path web/Cargo.toml -p vf-desktop -- --check
+
+      - name: Check the Web workspace without fixtures
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'rust'
+        run: cargo check --manifest-path web/Cargo.toml --workspace --tests --locked
+
+      - name: Test the Web workspace with fixtures
+        if: inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'rust'
+        run: |
+          for ((run = 1; run <= REPEAT; run++)); do (
+            TMPDIR="$(mktemp -d /tmp/vfw.XXXXXX)"
+            export TMPDIR
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            cargo test --manifest-path web/Cargo.toml --workspace \
+              --features vf-web/visual-fixture,vf-desktop/visual-fixture --locked
           ); done
 
       - name: Test the browser event transport
@@ -195,39 +214,63 @@ jobs:
           ); done
 
       - name: Build the harness binary
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+        if: env.RUN_BROWSER == 'true'
         run: cargo build -p vf-harness --bin vesperforge-harness --locked
 
-      - name: Install wasm-bindgen from the Web lockfile version
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+      - name: Resolve the wasm-bindgen version
+        if: env.RUN_BROWSER == 'true'
+        id: bindgen
         run: |
-          version=$(python3 - <<'PY'
+          version=$(python3 - <<'PYTHON'
           import tomllib
 
           with open("web/Cargo.lock", "rb") as lock:
               packages = tomllib.load(lock)["package"]
           (version,) = [pkg["version"] for pkg in packages if pkg["name"] == "wasm-bindgen"]
           print(version)
-          PY
+          PYTHON
           )
-          archive="wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz"
-          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive"
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "$url"
-          curl -fsSLO "$url.sha256sum"
-          read -r digest _ < "$archive.sha256sum"
-          printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
-          tar -xzf "$archive"
-          echo "$RUNNER_TEMP/${archive%.tar.gz}" >> "$GITHUB_PATH"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        if: env.RUN_BROWSER == 'true'
+        with:
+          path: ${{ runner.temp }}/harness-bindgen
+          key: wasm-bindgen-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.bindgen.outputs.version }}
+
+      - name: Install wasm-bindgen
+        if: env.RUN_BROWSER == 'true'
+        env:
+          BINDGEN_VERSION: ${{ steps.bindgen.outputs.version }}
+        run: |
+          bindgen_dir="$RUNNER_TEMP/harness-bindgen"
+          bindgen="$bindgen_dir/wasm-bindgen"
+          if [[ ! -x "$bindgen" ]]; then
+            archive="wasm-bindgen-${BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$BINDGEN_VERSION/$archive"
+            download=$(mktemp -d "$RUNNER_TEMP/bindgen-download.XXXXXX")
+            (
+              cd "$download"
+              curl -fsSLO "$url"
+              curl -fsSLO "$url.sha256sum"
+              read -r digest _ < "$archive.sha256sum"
+              [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+              printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
+              mkdir -p "$bindgen_dir"
+              tar -xzf "$archive" -C "$bindgen_dir" --strip-components=1
+            )
+          fi
+          [[ $("$bindgen" --version) == "wasm-bindgen $BINDGEN_VERSION" ]]
+          echo "$bindgen_dir" >> "$GITHUB_PATH"
 
       - name: Build the browser Wasm package
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+        if: env.RUN_BROWSER == 'true'
         run: |
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
           wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
 
       - name: Cache the CJK font package
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+        if: env.RUN_BROWSER == 'true'
         id: cjk-fonts
         uses: actions/cache@v4
         with:
@@ -235,7 +278,7 @@ jobs:
           key: cjk-font-package-v1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install CJK fonts for Chromium
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+        if: env.RUN_BROWSER == 'true'
         timeout-minutes: 3
         env:
           CACHE_HIT: ${{ steps.cjk-fonts.outputs.cache-hit }}
@@ -261,23 +304,47 @@ jobs:
           fc-cache -f
 
       - name: Run the browser checks
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+        if: env.RUN_BROWSER == 'true'
         env:
           CHROME_BIN: /usr/bin/google-chrome
           VF_HARNESS_BIN: target/debug/vesperforge-harness
         run: |
           "$CHROME_BIN" --version
           for ((run = 1; run <= REPEAT; run++)); do (
-            TMPDIR="$(mktemp -d /tmp/vfb.XXXXXX)"
-            export TMPDIR
-            trap 'rm -rf -- "$TMPDIR"' EXIT
-            node tools/harness_web_e2e.mjs --web-dir web
-            node web/harness_slash_e2e.mjs --web-dir web
-            node tools/harness_interaction_e2e.mjs --web-dir web
+            E2E_LOG_DIR="$(mktemp -d /tmp/vfb.XXXXXX)"
+            trap 'rm -rf -- "$E2E_LOG_DIR"' EXIT
+            mkdir "$E2E_LOG_DIR/web" "$E2E_LOG_DIR/slash" "$E2E_LOG_DIR/interaction"
+
+            TMPDIR="$E2E_LOG_DIR/web" VESPERFORGE_HOME="$E2E_LOG_DIR/web/home" \
+            node tools/harness_web_e2e.mjs --web-dir web >"$E2E_LOG_DIR/web.log" 2>&1 &
+            web_pid=$!
+            TMPDIR="$E2E_LOG_DIR/slash" VESPERFORGE_HOME="$E2E_LOG_DIR/slash/home" \
+            node web/harness_slash_e2e.mjs --web-dir web >"$E2E_LOG_DIR/slash.log" 2>&1 &
+            slash_pid=$!
+            TMPDIR="$E2E_LOG_DIR/interaction" VESPERFORGE_HOME="$E2E_LOG_DIR/interaction/home" \
+            node tools/harness_interaction_e2e.mjs --web-dir web >"$E2E_LOG_DIR/interaction.log" 2>&1 &
+            interaction_pid=$!
+
+            names=(web slash interaction)
+            pids=("$web_pid" "$slash_pid" "$interaction_pid")
+            failed=0
+            for index in "${!names[@]}"; do
+              name="${names[index]}"
+              status=0
+              wait "${pids[index]}" || status=$?
+              printf '::group::%s (exit %d)\n' "$name" "$status"
+              cat "$E2E_LOG_DIR/$name.log"
+              echo '::endgroup::'
+              if (( status != 0 )); then
+                echo "::error::$name browser check failed with exit status $status"
+                failed=1
+              fi
+            done
+            exit "$failed"
           ); done
 
       - name: Check mixed-script canvas measurements and fixtures
-        if: needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser')
+        if: env.RUN_BROWSER == 'true'
         env:
           CHROME_BIN: /usr/bin/google-chrome
         run: |
@@ -309,7 +376,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            web -> web/target
+            web -> target
           shared-key: harness-macos
 
       - name: Test the harness

@@ -81,12 +81,6 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            web -> target
-
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -100,29 +94,43 @@ jobs:
           echo "CFLAGS=$native_flags" >> "$GITHUB_ENV"
           echo "CXXFLAGS=$native_flags" >> "$GITHUB_ENV"
 
-      - name: Build the engine binary
-        run: |
-          cargo build --release --locked -p vf-cli --bin vesperforge
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            web -> target
 
-      - name: Test the workspace and Web client
+      - name: Build the engine binary
         run: |
           test ! -e web/pkg
           test -z "${VF_HARNESS_EMBED_WEB_DIR+x}"
-          DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace --lib --bins --tests --release --locked
-          cargo test --manifest-path web/Cargo.toml --workspace --locked
+          cargo build --release --locked -p vf-cli --bin vesperforge
 
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/harness-bindgen
-          key: harness-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/Cargo.lock') }}
+          key: wasm-bindgen-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.bindgen }}
 
       - name: Build and stage WebAssembly
         env:
           BINDGEN_VERSION: ${{ steps.version.outputs.bindgen }}
         run: |
-          bindgen="$RUNNER_TEMP/harness-bindgen/bin/wasm-bindgen"
+          bindgen_dir="$RUNNER_TEMP/harness-bindgen"
+          bindgen="$bindgen_dir/wasm-bindgen"
           if [[ ! -x "$bindgen" ]]; then
-            cargo install wasm-bindgen-cli --version "=$BINDGEN_VERSION" --locked --root "$RUNNER_TEMP/harness-bindgen"
+            archive="wasm-bindgen-${BINDGEN_VERSION}-aarch64-apple-darwin.tar.gz"
+            url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$BINDGEN_VERSION/$archive"
+            download=$(mktemp -d "$RUNNER_TEMP/bindgen-download.XXXXXX")
+            (
+              cd "$download"
+              curl -fsSLO "$url"
+              curl -fsSLO "$url.sha256sum"
+              read -r digest _ < "$archive.sha256sum"
+              [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+              printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c -
+              mkdir -p "$bindgen_dir"
+              tar -xzf "$archive" -C "$bindgen_dir" --strip-components=1
+            )
           fi
           [[ $("$bindgen" --version) == "wasm-bindgen $BINDGEN_VERSION" ]]
           cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
@@ -132,12 +140,10 @@ jobs:
           tools/release.sh stage-harness-web "$assets/bindgen" "$assets/stage"
           echo "VF_WEB_DIST=$assets/stage" >> "$GITHUB_ENV"
 
-      - name: Build and test the embedded harness
+      - name: Build the embedded harness
         run: |
           export VF_HARNESS_EMBED_WEB_DIR="$VF_WEB_DIST"
           cargo build -p vf-harness --bin vesperforge-harness --features embed-web --release --locked
-          cargo test -p vf-harness --features embed-web --release --locked --lib --bins \
-            --test phase0_web_e2e --test web_front --test acp_process_contract --test js_worker --test architecture
 
       - name: Package and archive
         env:
