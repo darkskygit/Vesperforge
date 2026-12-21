@@ -542,44 +542,49 @@ for (int r = 0; r < RPS; ++r) {
 const int valid_rows = min(RPS, N_OUT - base_row);
 if (valid_rows == RPS) {
     for (int k = lid; k < k4; k += 32) {
-        float4 xv[W_LANES];
-        #pragma unroll
-        for (int l = 0; l < W_LANES; ++l) {
-            xv[l] = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
-        }
         const int gcol = k >> 3;
+        bfloat4 wv[RPS];
         #pragma unroll
         for (int r = 0; r < RPS; ++r) {
             const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
             const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
-            const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+            wv[r] = bfloat4(woa_decode_e4m3x4_f(word) * s);
+        }
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
             #pragma unroll
-            for (int l = 0; l < W_LANES; ++l) {
-                acc[r][l] += float(wv.x) * xv[l].x;
-                acc[r][l] += float(wv.y) * xv[l].y;
-                acc[r][l] += float(wv.z) * xv[l].z;
-                acc[r][l] += float(wv.w) * xv[l].w;
+            for (int r = 0; r < RPS; ++r) {
+                acc[r][l] += float(wv[r].x) * xv.x;
+                acc[r][l] += float(wv[r].y) * xv.y;
+                acc[r][l] += float(wv[r].z) * xv.z;
+                acc[r][l] += float(wv[r].w) * xv.w;
             }
         }
     }
 } else {
     for (int k = lid; k < k4; k += 32) {
-        float4 xv[W_LANES];
+        const int gcol = k >> 3;
+        bfloat4 wv[RPS];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            if (r < valid_rows) {
+                const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
+                const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
+                wv[r] = bfloat4(woa_decode_e4m3x4_f(word) * s);
+            }
+        }
         #pragma unroll
         for (int l = 0; l < W_LANES; ++l) {
-            xv[l] = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
-        }
-        const int gcol = k >> 3;
-        for (int r = 0; r < valid_rows; ++r) {
-            const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
-            const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
-            const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+            const float4 xv = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
             #pragma unroll
-            for (int l = 0; l < W_LANES; ++l) {
-                acc[r][l] += float(wv.x) * xv[l].x;
-                acc[r][l] += float(wv.y) * xv[l].y;
-                acc[r][l] += float(wv.z) * xv[l].z;
-                acc[r][l] += float(wv.w) * xv[l].w;
+            for (int r = 0; r < RPS; ++r) {
+                if (r < valid_rows) {
+                    acc[r][l] += float(wv[r].x) * xv.x;
+                    acc[r][l] += float(wv[r].y) * xv.y;
+                    acc[r][l] += float(wv[r].z) * xv.z;
+                    acc[r][l] += float(wv[r].w) * xv.w;
+                }
             }
         }
     }
@@ -599,10 +604,13 @@ for (int r = 0; r < RPS; ++r) {
 if (lid == 0) {
     const size_t y_lane_stride = size_t(GROUPS) * size_t(N_OUT);
     const size_t g_col = size_t(g) * size_t(N_OUT) + size_t(base_row);
-    for (int r = 0; r < valid_rows; ++r) {
-        #pragma unroll
-        for (int l = 0; l < W_LANES; ++l) {
-            y[size_t(l) * y_lane_stride + g_col + size_t(r)] = bfloat(acc[r][l]);
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        if (r < valid_rows) {
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                y[size_t(l) * y_lane_stride + g_col + size_t(r)] = bfloat(acc[r][l]);
+            }
         }
     }
 }
@@ -760,8 +768,8 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
             false,
             {})[0];
     }
-    const int sg = (lanes == 1) ? 1 : ((lanes >= 3) ? 4 : 2);
-    const int rps = 2;
+    const int sg = (lanes <= 2) ? 2 : ((lanes <= 8) ? 8 : 16);
+    const int rps = (lanes >= 5 && lanes <= 8) ? 4 : 2;
     const int rows_per_tg = sg * rps;
     const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
     ++woa8_calls;

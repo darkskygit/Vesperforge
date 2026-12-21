@@ -36,6 +36,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -783,6 +784,63 @@ void test_woa8_special_codes_parity() {
 
     mx::clear_cache();
     std::printf("PASS [woa8_special_codes_parity]: all 254 non-NaN E4M3 x 8 E8M0 + subnormals + cancellation W=1..128 0-ULP\n");
+}
+
+// Verify WOA8 grouped GEMV under non-divisible tail rows (N_OUT % (SG*RPS) != 0),
+// non-256-multiple K_IN (k4 % 64 == 32), and a NaN-poisoned allocator pool.
+void test_woa8_tail_and_nan_pool_parity() {
+    struct TailShape {
+        const char* name;
+        int groups;
+        int n;
+        int k;
+    };
+    const TailShape shapes[] = {
+        {"tail_n1025_k1024", 2, 1025, 1024},
+        {"tail_n1031_k1152", 2, 1031, 1152},
+        {"tail_n1039_k4096", 2, 1039, 4096},
+    };
+
+    // Seed the MLX GPU allocator cache with NaN-filled buffers so recycled allocations
+    // catch any out-of-bounds read or skipped tail write.
+    {
+        std::vector<array> poison;
+        for (int i = 0; i < 6; ++i) {
+            poison.push_back(mx::full({4096, 1024}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+        }
+        mx::eval(poison);
+        mx::synchronize();
+    }
+
+    for (const auto& s : shapes) {
+        auto raw = make_rand_bf16({s.groups * s.n, s.k}, 98500u + static_cast<uint64_t>(s.n) * 13u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        for (int r : {1, 2, 4, 5, 6, 8, 12, 16, 17}) {
+            auto x = mx::reshape(
+                make_distinct_lanes_bf16(r, s.groups * s.k, 98700u + static_cast<uint64_t>(s.n + r)),
+                {r, s.groups, s.k});
+            mx::eval(x);
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x, w_bf16, s.groups, s.n, s.k, true);
+            const uint64_t before = vf::dsv41::bf16_gemv::woa8_calls;
+            auto got = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x, w_u32, sc_u8);
+            if (!got) {
+                throw std::runtime_error(std::string("project_grouped_woa8_wgn declined ") + s.name);
+            }
+            if (vf::dsv41::bf16_gemv::woa8_calls != before + 1) {
+                throw std::runtime_error("woa8_calls did not increment on tail shape");
+            }
+            require_zero_diff(compare_bf16(ref, *got),
+                              std::string("woa8_") + s.name + "_r" + std::to_string(r));
+        }
+    }
+    mx::clear_cache();
+    std::printf("PASS [woa8_tail_and_nan_pool_parity]: non-divisible tail rows + k4%%64==32 + NaN pool R=1..17 0-ULP\n");
 }
 
 // Full M-range, transposed-stride, exact_lanes=true/false, probe rejection,
@@ -2199,6 +2257,7 @@ int main(int argc, char** argv) {
         test_mxfp8_special_codes_parity();
         test_mxfp8_shapes_parity();
         test_woa8_special_codes_parity();
+        test_woa8_tail_and_nan_pool_parity();
         test_woa8_dispatch_full_range_parity();
         test_act_quant_simd_parity();
         if (bench_bf16) {
