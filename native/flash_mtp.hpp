@@ -470,15 +470,27 @@ public:
     }
 
     // Extend only when every leading draft token matches the historical continuation.
+    // A longer `min_prefix` confirms additional historical prefix tokens before `tok0`.
     template<class Stops>
     int propose(uint32_t tok0, std::span<const uint32_t> anchor, int limit,
-                std::span<uint32_t> out, Stops&& stops) const {
+                std::span<uint32_t> out, Stops&& stops, size_t min_prefix = 0) const {
         if (anchor.empty() || limit <= 0) {
             return 0;
         }
         const auto match = find_match(tok0, static_cast<int64_t>(anchor.size()) + 1);
         if (!match) {
             return 0;
+        }
+        if (min_prefix > static_cast<size_t>(ngram_)) {
+            const int64_t oldest = std::max<int64_t>(0, length_ - window);
+            if (min_prefix > static_cast<size_t>(*match - oldest + 1)) {
+                return 0;
+            }
+            for (int64_t p = ngram_; p < static_cast<int64_t>(min_prefix); ++p) {
+                if (at(*match - p) != at(length_ - p)) {
+                    return 0;
+                }
+            }
         }
         int64_t next = *match + 1;
         for (uint32_t token : anchor) {

@@ -271,8 +271,8 @@ public:
         }
         if (proposed == 0 || accepted < proposed) {
             drafts_ = 4;
-        } else if (proposed == drafts_) {
-            drafts_ = std::min(drafts_ * 2, MAX_SINGLE_VERIFY_ROWS - 1);
+        } else if (proposed >= drafts_) {
+            drafts_ = std::min(std::max(drafts_ * 2, proposed), MAX_SINGLE_VERIFY_ROWS - 1);
         }
     }
 
@@ -281,6 +281,58 @@ private:
     int first_draft_misses_ = 0;
     int cooldown_ = 0;
 };
+
+struct DsparkCopyExtConfig {
+    int single_draft_cap = 0;   // min(MAX_SINGLE_VERIFY_ROWS - 1, max_emit - 1, cap_left - 1, ring_slack - 1)
+    int draft_limit = 0;        // min(copy_k, single_draft_cap)
+    int dspark_limit = 0;       // min(dspark_k, dspark_block_size, single_draft_cap, 5)
+    bool fixed_copy_k = false;  // true when VESPERFORGE_DSV41_COPY_DRAFT_K is explicitly set
+    int ext_max = MAX_SINGLE_VERIFY_ROWS - 1;  // 0 selects stock control; 1..15 caps total drafts
+};
+
+inline bool dspark_copy_ext_is_stock(const DsparkCopyExtConfig& cfg) {
+    return cfg.ext_max == 0;
+}
+
+inline int dspark_copy_ext_ceiling(const DsparkCopyExtConfig& cfg) {
+    if (dspark_copy_ext_is_stock(cfg)) {
+        return std::min(cfg.draft_limit, cfg.dspark_limit);
+    }
+    const int base = cfg.fixed_copy_k ? cfg.draft_limit : cfg.single_draft_cap;
+    return std::min(base, cfg.ext_max);
+}
+
+template <class CopyIndex, class Stops>
+inline int extend_dspark_with_anchored_copy(const CopyIndex& copy,
+                                            uint32_t anchor_token,
+                                            std::span<uint32_t> drafts,
+                                            int dspark_count,
+                                            size_t proposal_size,
+                                            const DsparkCopyExtConfig& cfg,
+                                            Stops&& stops) {
+    const int extension = dspark_copy_ext_ceiling(cfg) - dspark_count;
+    if (extension <= 0 || dspark_count <= 0 || static_cast<size_t>(dspark_count) != proposal_size) {
+        return 0;
+    }
+    const size_t min_prefix = (dspark_copy_ext_is_stock(cfg) || dspark_count >= 3)
+        ? 0
+        : static_cast<size_t>(6 - dspark_count);
+    return copy.propose(anchor_token, drafts.first(static_cast<size_t>(dspark_count)),
+                        extension, drafts.subspan(static_cast<size_t>(dspark_count)),
+                        std::forward<Stops>(stops), min_prefix);
+}
+
+inline void settle_dspark_copy_window(CopyDraftWindow& window,
+                                      int draft_count,
+                                      int dspark_count,
+                                      int accepted_drafts,
+                                      const DsparkCopyExtConfig& cfg) {
+    if (draft_count > dspark_count && !dspark_copy_ext_is_stock(cfg)) {
+        window.settle(draft_count, accepted_drafts, false);
+    } else {
+        window.settle(0, 0);
+    }
+}
 
 static_assert(MAX_SINGLE_VERIFY_ROWS <= moe_fused::kMaxRows);
 static_assert(MAX_COHORT_VERIFY_ROWS <= moe_fused::kMaxRows);

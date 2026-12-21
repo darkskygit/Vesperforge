@@ -162,8 +162,13 @@ Neural DSpark drafting remains greedy. When DSpark can draft on one lane, an
 unanchored copy needs a 12-token match to take its place. Four consecutive
 first-draft rejections across these copy attempts suspend unanchored copy for
 eight steps. The confidence cutoff keeps at least the first valid neural draft.
-Copy can fill the remaining DSpark slots when the entire proposed neural prefix
-matches the historical continuation.
+Copy can extend the draft past the neural block up to the 16-row single-lane
+verify ceiling (15 drafts) when the entire proposed neural prefix plus the
+preceding history span match at least six consecutive tokens in the history
+ring. Accepting a full anchored copy extension widens the adaptive copy window
+to that draft count. `VESPERFORGE_DSV41_COPY_EXT_MAX=0` selects the stock
+control capped at `min(draft_limit, dspark_limit)` with the stock copy window
+reset, and `1..15` sets an explicit total draft ceiling.
 
 Greedy decode with two to 32 lanes verifies copy or neural DSpark drafts in
 one trunk pass. It can verify up to 128 rows total, including one current
@@ -334,7 +339,8 @@ to `5` speculative tokens on `W = 1` steps at any context length (default
 cutoff `0.15` on the cumulative confidence product of the drafts so far)
 after checking the `0 ms` n-gram copy cache (`0 ULP` verification, controlled by
 `VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,
-`VESPERFORGE_DSV41_DSPARK_CONF`, and `VESPERFORGE_DSV41_DSPARK_BATCH_K`, which
+`VESPERFORGE_DSV41_DSPARK_CONF`, `VESPERFORGE_DSV41_COPY_EXT_MAX`, and
+`VESPERFORGE_DSV41_DSPARK_BATCH_K`, which
 defaults to `0` and accepts `1..5` to enable `W = 2..32` batched neural DSpark
 within the `128`-row exact cohort verification ceiling).
 

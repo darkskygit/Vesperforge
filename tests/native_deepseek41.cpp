@@ -4112,6 +4112,13 @@ void test_copy_history_unanchored() {
         width.settle(proposed, accepted);
         require_true(width.drafts() == next, "adaptive copy window chose the wrong width");
     }
+    // Anchored copy extension accepting 15 drafts widens immediately from 4 to 15.
+    width.settle(0, 0);
+    require_true(width.drafts() == 4, "reset copy window must start at 4");
+    width.settle(15, 15);
+    require_true(width.drafts() == 15, "accepted 15-draft anchored copy extension must widen directly to 15");
+    width.settle(15, 7);
+    require_true(width.drafts() == 4, "partial rejection must reset copy window to 4");
     std::puts("[copy window] 4, 8 and 15 drafts with immediate rejection and miss backoff");
 
     const auto never_stop = [](uint32_t) { return false; };
@@ -4220,6 +4227,35 @@ void test_copy_history_unanchored() {
                      "wrapped history must retain the short suffix");
         require_true(h.propose_unanchored(6, 2, out, never_stop, 6) == 0,
                      "wrapped history must reject a prefix that spans evicted tokens");
+    }
+
+    // 4. Anchored propose with min_prefix extends up to MAX_SINGLE_VERIFY_ROWS - 1 (15 drafts)
+    //    and truncates cleanly before a stop token.
+    {
+        CopyHistory h(3);
+        const std::array<uint32_t, 5> long_pfx{11, 12, 13, 14, 15};
+        const std::array<uint32_t, 2> anchor{80, 81};
+        std::vector<uint32_t> tail(16);
+        for (size_t i = 0; i < tail.size(); ++i) tail[i] = static_cast<uint32_t>(300 + i);
+        h.append(long_pfx);
+        h.append(std::array<uint32_t, 1>{16});
+        h.append(anchor);
+        h.append(tail);
+        // Short false prefix matching only last 3 tokens (14, 15, 16) + anchor.
+        h.append(std::array<uint32_t, 2>{99, 98});
+        h.append(std::array<uint32_t, 2>{14, 15});
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> ext_out{};
+        require_true(h.propose(16u, anchor, 13, ext_out, never_stop, 4) == 0,
+                     "anchored propose with min_prefix=4 must reject 3-token prefix mismatch");
+        // Full matching prefix allows full 13-token extension (2 anchor + 13 copy = 15 drafts / 16 rows).
+        h.append(long_pfx);
+        const int got = h.propose(16u, anchor, 13, ext_out, never_stop, 4);
+        require_true(got == 13 && ext_out[0] == 300u && ext_out[12] == 312u,
+                     "anchored propose must extend up to 15 total drafts (16 rows)");
+        const int stopped = h.propose(16u, anchor, 13, ext_out,
+                                      [](uint32_t tok) { return tok == 305u; }, 4);
+        require_true(stopped == 5 && ext_out[4] == 304u,
+                     "anchored propose must truncate before stop token");
     }
 
     std::puts("[CopyHistory] suffix confirmation, wrap, stop, reset and anchored parity PASS");
@@ -4853,8 +4889,9 @@ void test_speculative_verify_zero_ulp() {
     }
 
     // 2. Acceptance modes (acc=0, acc=1, acc=K, stop truncation, max_emit) at even/odd frontiers
-    //    and SWA ring wrap-around (prompt_len=141), plus post-rollback next-step 0-ULP + snapshot equality.
-    for (int prompt_len : {14, 15, 141}) {
+    //    and SWA ring wrap-around (prompt_len=122 crossing 128, and prompt_len=141),
+    //    plus post-rollback next-step 0-ULP + snapshot equality.
+    for (int prompt_len : {14, 15, 122, 141}) {
         std::vector<int32_t> prompt(static_cast<size_t>(prompt_len));
         for (int i = 0; i < prompt_len; ++i) prompt[static_cast<size_t>(i)] = (i * 23 + 11) % cfg.vocab_size;
 

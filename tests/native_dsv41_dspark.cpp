@@ -8,6 +8,7 @@
 //   /tmp/native_dsv41_dspark
 
 #include "deepseek41.hpp"
+#include "flash_mtp.hpp"
 #include "sampling_readout.hpp"
 
 #include <algorithm>
@@ -1736,6 +1737,232 @@ void test_dspark_mxfp4_moe_zero_ulp_parity() {
         "DSpark MXFP4 full");
 }
 
+void test_dspark_anchored_copy16_zero_ulp() {
+    std::printf("[14/14] DSpark + anchored copy 16-row extension across physical 128 SWA ring (0-ULP vs K=0)...\n");
+    // Use real production SWA geometry: window_size=128, swa_ring_size=144 (128 + 16),
+    // and start at prompt_len=138 so a 16-row verify step wraps physical ring slots [138..143, 0..9].
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    cfg.window_size = 128;
+    cfg.swa_ring_size = cfg.window_size + MAX_SINGLE_VERIFY_ROWS;
+    cfg.dspark_ring_size = 256;
+    cfg.cone_rows = cfg.default_cone_rows();
+    cfg.validate();
+    require(cfg.window_size == 128 && cfg.swa_ring_size == 144,
+            "expected production 128/144 SWA ring geometry");
+    Model model = build_mini_dspark_model(cfg, 1701u);
+
+    std::vector<int32_t> prompt(138);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>((i * 19 + 7) % 200);
+    }
+
+    auto make_warm_session = [&]() {
+        Session s(cfg);
+        std::vector<Session*> sv{&s};
+        std::vector<Array> lg;
+        forward_prefill_cohort(model, sv, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                               nullptr, vf::precision::exact, false, lg);
+        return std::pair{std::move(s), std::move(lg[0])};
+    };
+
+    // Build K=0 ground-truth sequence of 17 tokens from the frontier at pos=138.
+    auto [oracle_sess, init_logits] = make_warm_session();
+    auto init_ro = vf::verify_readout(init_logits);
+    mx::eval(init_ro);
+    const uint32_t anchor = init_ro.data<uint32_t>()[1];
+    std::vector<uint32_t> k0_tokens;
+    std::vector<Array> k0_logits;
+    uint32_t cur = anchor;
+    std::vector<Session*> ov{&oracle_sess};
+    for (int step = 0; step < 17; ++step) {
+        Array lg(0.0f);
+        forward_decode_batch(model, ov, {static_cast<int32_t>(cur)}, nullptr, nullptr,
+                             vf::precision::exact, lg, true);
+        auto ro = vf::verify_readout(lg);
+        mx::eval({lg, ro});
+        k0_logits.push_back(lg);
+        cur = ro.data<uint32_t>()[1];
+        k0_tokens.push_back(cur);
+    }
+
+    // Exercise stock DSpark propose (0.15 cumulative cutoff) to get the live neural draft count.
+    auto [probe_sess, _probe_lg] = make_warm_session();
+    (void)_probe_lg;
+    auto prop = forward_dspark_propose(model, probe_sess, anchor, 5, 0.15f, true);
+    require(!prop.draft_tokens.empty(), "DSpark proposal must produce at least 1 draft");
+    const int dspark_count = static_cast<int>(prop.draft_tokens.size());
+
+    // Verify production DsparkCopyExtConfig clamping and stock control semantics.
+    {
+        const DsparkCopyExtConfig stock_cfg{15, 4, 5, false, 0};
+        require(dspark_copy_ext_is_stock(stock_cfg) && dspark_copy_ext_ceiling(stock_cfg) == 4,
+                "stock control (ext_max=0) must restore min(draft_limit, dspark_limit)");
+        const DsparkCopyExtConfig fixed_clamped{15, 4, 5, true, 3};
+        require(dspark_copy_ext_ceiling(fixed_clamped) == 3,
+                "fixed COPY_DRAFT_K must also be clamped by COPY_EXT_MAX");
+        const DsparkCopyExtConfig default_cfg{15, 4, 5, false, MAX_SINGLE_VERIFY_ROWS - 1};
+        require(!dspark_copy_ext_is_stock(default_cfg) && dspark_copy_ext_ceiling(default_cfg) == 15,
+                "default config must widen anchored copy extension to 15 drafts (16 verify rows)");
+    }
+
+    // Exercise the exact production splicing + settlement helpers used by vf_dsv41_copy_step.
+    auto run_copy16_case = [&](const char* label,
+                               const std::vector<uint32_t>& draft_seq,
+                               std::span<const uint32_t> stops,
+                               int ext_max,
+                               int expected_total_drafts,
+                               int expected_accepted,
+                               int expected_kept,
+                               int expected_window_after) {
+        require(static_cast<int>(draft_seq.size()) == MAX_SINGLE_VERIFY_ROWS - 1,
+                std::string(label) + ": expected 15 draft entries");
+
+        vf::flash_mtp::CopyHistory hist(3);
+        const std::array<uint32_t, 5> hist_prefix{201u, 202u, 203u, 204u, 205u};
+        hist.append(hist_prefix);
+        hist.append(std::span{&anchor, 1});
+        hist.append(draft_seq);
+        hist.append(std::array<uint32_t, 4>{210u, 211u, 212u, 213u});
+        hist.append(hist_prefix);
+
+        const auto stop_fn = [&](uint32_t t) {
+            return std::find(stops.begin(), stops.end(), t) != stops.end();
+        };
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS> buf{};
+        buf[0] = anchor;
+        const auto drafts = std::span{buf}.subspan(1);
+        const int anchor_len = std::min(dspark_count, 5);
+        for (int i = 0; i < anchor_len; ++i) {
+            drafts[static_cast<size_t>(i)] = draft_seq[static_cast<size_t>(i)];
+        }
+
+        CopyDraftWindow window;
+        const DsparkCopyExtConfig ext_cfg{
+            .single_draft_cap = MAX_SINGLE_VERIFY_ROWS - 1,
+            .draft_limit = window.drafts(),
+            .dspark_limit = 5,
+            .fixed_copy_k = false,
+            .ext_max = ext_max,
+        };
+        const int ext_got = extend_dspark_with_anchored_copy(
+            hist, anchor, drafts, anchor_len, static_cast<size_t>(anchor_len), ext_cfg, stop_fn);
+        const int total_drafts = anchor_len + ext_got;
+        require(total_drafts == expected_total_drafts,
+                std::string(label) + ": unexpected total draft count after anchored copy extension");
+
+        auto [s_ver, _vl] = make_warm_session();
+        auto [s_ref, _rl] = make_warm_session();
+        (void)_vl;
+        (void)_rl;
+        std::vector<int32_t> verify_ids(buf.begin(), buf.begin() + 1 + total_drafts);
+        Array ver_logits(0.0f);
+        auto res = forward_verify_step(model, s_ver, verify_ids, nullptr, nullptr,
+                                       vf::precision::exact, MAX_SINGLE_VERIFY_ROWS, stops,
+                                       &ver_logits, true);
+        require(res.accepted_drafts == expected_accepted,
+                std::string(label) + ": accepted_drafts mismatch");
+        require(res.kept_inputs == expected_kept,
+                std::string(label) + ": kept_inputs mismatch");
+        require(static_cast<int>(res.emitted.size()) == expected_kept,
+                std::string(label) + ": emitted count mismatch");
+
+        settle_dspark_copy_window(window, total_drafts, anchor_len, res.accepted_drafts, ext_cfg);
+        require(window.drafts() == expected_window_after,
+                std::string(label) + ": CopyDraftWindow width after settle mismatch");
+
+        // Compare emitted tokens and per-row logits against K=0 reference at 0-ULP.
+        std::vector<Session*> rv{&s_ref};
+        uint32_t ref_tok = anchor;
+        for (int i = 0; i < expected_kept; ++i) {
+            Array ref_lg(0.0f);
+            forward_decode_batch(model, rv, {static_cast<int32_t>(ref_tok)}, nullptr, nullptr,
+                                 vf::precision::exact, ref_lg, true);
+            auto ro = vf::verify_readout(ref_lg);
+            mx::eval({ref_lg, ro});
+            const uint32_t want_tok = ro.data<uint32_t>()[1];
+            require(res.emitted[static_cast<size_t>(i)] == want_tok,
+                    std::string(label) + ": emitted token mismatch vs K=0");
+            auto row_lg = mx::slice(ver_logits, {i, 0}, {i + 1, cfg.vocab_size});
+            assert_exact_f32(row_lg, ref_lg, std::string(label) + "_row" + std::to_string(i));
+            ref_tok = want_tok;
+        }
+
+        // Next 1-row decode after commit/rollback across wrapped 128/144 SWA ring must be 0-ULP identical.
+        const int32_t next_in = static_cast<int32_t>(res.emitted.back());
+        Array next_ver(0.0f), next_ref(0.0f);
+        std::vector<Session*> vv{&s_ver};
+        forward_decode_batch(model, vv, {next_in}, nullptr, nullptr, vf::precision::exact, next_ver, true);
+        forward_decode_batch(model, rv, {next_in}, nullptr, nullptr, vf::precision::exact, next_ref, true);
+        assert_exact_f32(next_ver, next_ref, std::string(label) + "_post_rollback_next");
+    };
+
+    // Case 1: Full 16-row acceptance across physical 128/144 SWA ring wrap (slots 138..143, 0..9).
+    std::vector<uint32_t> full_oracle(k0_tokens.begin(), k0_tokens.begin() + (MAX_SINGLE_VERIFY_ROWS - 1));
+    run_copy16_case("copy16_full_accept", full_oracle, {}, MAX_SINGLE_VERIFY_ROWS - 1,
+                    MAX_SINGLE_VERIFY_ROWS - 1, MAX_SINGLE_VERIFY_ROWS - 1, MAX_SINGLE_VERIFY_ROWS, 15);
+
+    // Case 2: Partial acceptance inside copy extension (accept 9 drafts, reject suffix).
+    std::vector<uint32_t> partial_drafts = full_oracle;
+    partial_drafts[9] = (partial_drafts[9] + 1u) % static_cast<uint32_t>(cfg.vocab_size);
+    run_copy16_case("copy16_partial_accept", partial_drafts, {}, MAX_SINGLE_VERIFY_ROWS - 1,
+                    MAX_SINGLE_VERIFY_ROWS - 1, 9, 10, 4);
+
+    // Case 3: Full rejection (0 accepted drafts -> rollback 15 rows across wrapped SWA ring).
+    std::vector<uint32_t> reject_drafts = full_oracle;
+    reject_drafts[0] = (reject_drafts[0] + 1u) % static_cast<uint32_t>(cfg.vocab_size);
+    run_copy16_case("copy16_full_reject", reject_drafts, {}, MAX_SINGLE_VERIFY_ROWS - 1,
+                    MAX_SINGLE_VERIFY_ROWS - 1, 0, 1, 4);
+
+    // Case 4a: Stop token inside the copy-extended tail truncates extension cleanly before EOS.
+    const int eos_pos = 8;
+    uint32_t synthetic_eos = static_cast<uint32_t>(cfg.vocab_size - 1);
+    while (std::find(full_oracle.begin(), full_oracle.begin() + eos_pos, synthetic_eos) !=
+               full_oracle.begin() + eos_pos ||
+           synthetic_eos == full_oracle[static_cast<size_t>(eos_pos)]) {
+        --synthetic_eos;
+    }
+    std::vector<uint32_t> eos_tail_drafts = full_oracle;
+    eos_tail_drafts[static_cast<size_t>(eos_pos)] = synthetic_eos;
+    const std::array<uint32_t, 1> tail_stop{synthetic_eos};
+    run_copy16_case("copy16_eos_copy_trunc", eos_tail_drafts, tail_stop, MAX_SINGLE_VERIFY_ROWS - 1,
+                    eos_pos, eos_pos, eos_pos + 1, std::min(std::max(8, eos_pos), MAX_SINGLE_VERIFY_ROWS - 1));
+
+    // Case 4b: Verifier EOS truncation when the first emitted token itself is a stop token.
+    // Even if drafts do not contain the stop token, forward_verify_step commits only 1 row.
+    const std::array<uint32_t, 1> emit_stop{full_oracle[0]};
+    {
+        auto [s_ver, _vl] = make_warm_session();
+        auto [s_ref, _rl] = make_warm_session();
+        (void)_vl;
+        (void)_rl;
+        std::vector<int32_t> verify_ids(MAX_SINGLE_VERIFY_ROWS);
+        verify_ids[0] = static_cast<int32_t>(anchor);
+        for (int i = 0; i < MAX_SINGLE_VERIFY_ROWS - 1; ++i) {
+            verify_ids[static_cast<size_t>(i + 1)] = static_cast<int32_t>(full_oracle[static_cast<size_t>(i)]);
+        }
+        auto res = forward_verify_step(model, s_ver, verify_ids, nullptr, nullptr,
+                                       vf::precision::exact, MAX_SINGLE_VERIFY_ROWS, emit_stop,
+                                       nullptr, true);
+        require(res.kept_inputs == 1 && res.emitted == std::vector<uint32_t>{full_oracle[0]},
+                "copy16_eos_verify_trunc: verifier must stop on first emitted EOS token");
+        Array ref_lg(0.0f);
+        std::vector<Session*> rv{&s_ref};
+        forward_decode_batch(model, rv, {static_cast<int32_t>(anchor)}, nullptr, nullptr,
+                             vf::precision::exact, ref_lg, true);
+        const int32_t next_in = static_cast<int32_t>(full_oracle[0]);
+        Array next_ver(0.0f), next_ref(0.0f);
+        std::vector<Session*> vv{&s_ver};
+        forward_decode_batch(model, vv, {next_in}, nullptr, nullptr, vf::precision::exact, next_ver, true);
+        forward_decode_batch(model, rv, {next_in}, nullptr, nullptr, vf::precision::exact, next_ref, true);
+        assert_exact_f32(next_ver, next_ref, "copy16_eos_verify_trunc_next");
+    }
+
+    // Case 5: Stock control (ext_max=0) caps total drafts at max(dspark_count, 4) and resets window to 4.
+    const int stock_expected_drafts = std::max(dspark_count, 4);
+    run_copy16_case("copy16_stock_control", full_oracle, {}, 0,
+                    stock_expected_drafts, stock_expected_drafts, stock_expected_drafts + 1, 4);
+}
+
 }  // namespace
 
 int main() {
@@ -1755,6 +1982,7 @@ int main() {
         test_dspark_woa8_zero_ulp_parity();
         test_dspark_markov_fused_zero_ulp_parity();
         test_dspark_mxfp4_moe_zero_ulp_parity();
+        test_dspark_anchored_copy16_zero_ulp();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {
