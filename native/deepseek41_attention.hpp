@@ -1125,8 +1125,7 @@ inline bool rms_norm_row_reduction(const Array& x) {
         return rms_norm_row_reduction(x.inputs()[0]);
     }
     return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
-           op == "CustomKernel" || op == "Concatenate" || op == "Reduce" ||
-           op == "TrellisNaxRowsSplit";
+           op == "CustomKernel" || op == "Concatenate" || op == "Reduce";
 }
 
 // Match the MLX 0.32.5 reduce_row FP32 accumulation and SIMD reduction order.
