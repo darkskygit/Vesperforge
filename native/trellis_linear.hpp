@@ -2061,12 +2061,12 @@ inline constexpr auto nax_prefill_header = R"metal(
 inline uint4 trellis_load_half8_bits(const device half* p) { return *(const device uint4*)p; }
 inline uint4 trellis_load_half8_bits(const constant half* p) { return *(const constant uint4*)p; }
 
-template <int K, int W, int STEP, int FINE, int PAD_K>
+template <int K, int W, int STEP, int FINE, int PAD_K, int K_TILES = 4>
 inline void trellis_prefill_load_b_tile(const device uint* w, int col, int k, int tid,
                                         threadgroup uchar* b) {
-    const int kc_tile = tid & 3;
-    const int group = (tid >> 2) & 3;
-    const int nr_tile = tid >> 4;
+    const int kc_tile = tid % K_TILES;
+    const int group = (tid / K_TILES) & 3;
+    const int nr_tile = tid / (K_TILES * 4);
     const device uint4* wrow = (const device uint4*)w + size_t(col / 16 + nr_tile) * (K / 16) * (W / 4);
     const auto words = trellis_load_row_group<K, W, STEP, FINE>(wrow, k / 16 + kc_tile, group);
     const int n_local_base = nr_tile * 16 + group * 4;

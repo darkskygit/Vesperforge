@@ -418,9 +418,10 @@ inline std::pair<Array, Array> sort_routes(const Array& flat_ids, int num_expert
 inline constexpr auto prefill_nax_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     constexpr int BN = 128;
-    constexpr int BK = 64;
-    constexpr int PAD_K_A = BK + 8;
-    constexpr int PAD_K_B = BK + 16;
+    constexpr int BK_A = 64;
+    constexpr int BK_B = XG % 128 == 0 && K % 128 == 0 ? 128 : 64;
+    constexpr int PAD_K_A = BK_A + 8;
+    constexpr int PAD_K_B = BK_B + 16;
     constexpr int S = K / XG;
     constexpr int SM = BM / 2;
     constexpr int SN = 32;
@@ -449,6 +450,7 @@ inline constexpr auto prefill_nax_source = R"metal(
         } ab;
         float c[32 * BN];
     };
+    static_assert(sizeof(PrefillSmem) + BM * (sizeof(float) + 2 * sizeof(uint)) <= 32512);
     threadgroup PrefillSmem smem;
     threadgroup float row_xsum[BM];
     threadgroup uint row_orig[BM];
@@ -489,9 +491,9 @@ inline constexpr auto prefill_nax_source = R"metal(
     for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
 
     const device uint* bank = w + size_t(expert) * (size_t(N / 16) * (K / 16) * W);
-    const int a_tid = tid - 128;
-    const int k_vec = a_tid & 7;
-    const int m_base = a_tid >> 3;
+    constexpr int A_THREADS = BK_B == 128 ? 256 : 128;
+    const int k_vec = tid & 7;
+    const int m_base = (tid % A_THREADS) >> 3;
 
     for (int split = 0; split < S; ++split) {
         for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
@@ -504,32 +506,39 @@ inline constexpr auto prefill_nax_source = R"metal(
             row_xsum[tid] = xs;
         }
         const int first = split * XG;
-        for (int k = first; k < first + XG; k += BK) {
-            if (tid < 128) {
+        for (int k = first; k < first + XG; k += BK_B) {
+            if constexpr (BK_B == 128) {
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 8>(bank, col, k, tid, smem.ab.b);
+            } else if (tid < 128) {
                 trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B>(bank, col, k, tid, smem.ab.b);
-            } else {
-                #pragma unroll
-                for (int mr = m_base; mr < BM; mr += 16) {
-                    uint4 val = uint4(0u);
-                    if (mr < len) {
-                        const uint xrow = SHARED_X ? row_xidx[mr] : uint(tile_begin + mr);
-                        val = trellis_load_half8_bits(xh + size_t(xrow) * K + k + k_vec * 8);
+            }
+
+            #pragma unroll
+            for (int sub = 0; sub < BK_B; sub += BK_A) {
+                if (BK_B == 128 || tid >= 128) {
+                    #pragma unroll
+                    for (int mr = m_base; mr < BM; mr += A_THREADS / 8) {
+                        uint4 val = uint4(0u);
+                        if (mr < len) {
+                            const uint xrow = SHARED_X ? row_xidx[mr] : uint(tile_begin + mr);
+                            val = trellis_load_half8_bits(xh + size_t(xrow) * K + k + sub + k_vec * 8);
+                        }
+                        *(threadgroup uint4*)(smem.ab.a + mr * PAD_K_A + k_vec * 8) = val;
                     }
-                    *(threadgroup uint4*)(smem.ab.a + mr * PAD_K_A + k_vec * 8) = val;
                 }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (sg_m * SM < len) {
-                auto a0 = ta.template slice<32, SM>(0, sg_m * SM);
-                auto b0 = tb.template slice<32, SN>(0, sg_n * SN);
-                op.run(a0, b0, acc);
-                auto a1 = ta.template slice<32, SM>(32, sg_m * SM);
-                auto b1 = tb.template slice<32, SN>(32, sg_n * SN);
-                op.run(a1, b1, acc);
-            }
+                if (sg_m * SM < len) {
+                    auto a0 = ta.template slice<32, SM>(0, sg_m * SM);
+                    auto b0 = tb.template slice<32, SN>(sub, sg_n * SN);
+                    op.run(a0, b0, acc);
+                    auto a1 = ta.template slice<32, SM>(32, sg_m * SM);
+                    auto b1 = tb.template slice<32, SN>(sub + 32, sg_n * SN);
+                    op.run(a1, b1, acc);
+                }
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         if (sg_m * SM < len) {
             #pragma unroll
