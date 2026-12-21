@@ -94,7 +94,8 @@ inline Array decode(const TrellisLinearEntry& tr, const Array& x, const Routes& 
         {tr.words, rotated[0], rotated[1], Array(rows), Array(spec.centre), routes.experts},
         {{rows, splits, tr.n}}, {mx::float32}, {tr.n, rows, splits}, {trellis::threads, 1, 1},
         {{"K", tr.k}, {"N", tr.n}, {"XG", xg}, {"MT", 1}, {"W", static_cast<int>(tr.code)},
-         {"STEP", spec.step}, {"FINE", spec.fine}}, std::nullopt, false, mx::Device::gpu)[0];
+         {"STEP", spec.step}, {"FINE", spec.fine}, {"GROUPED", tr.grouped_words}},
+        std::nullopt, false, mx::Device::gpu)[0];
     return finish(tr, partial, routes, dn);
 }
 
@@ -199,7 +200,7 @@ inline constexpr auto decode_union_source = R"metal(
         #pragma unroll
         for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
 
-        auto words = trellis_load_row_group<K, W, STEP, FINE, W == 20>(wrow, kc_tile, group);
+        auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, kc_tile, group);
         for (int split = 0; split < S; ++split) {
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
@@ -219,7 +220,7 @@ inline constexpr auto decode_union_source = R"metal(
                 }
                 const int next_k = k + BK;
                 if (next_k < K) {
-                    words = trellis_load_row_group<K, W, STEP, FINE, W == 20>(wrow, next_k / 16 + kc_tile, group);
+                    words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, next_k / 16 + kc_tile, group);
                 }
                 uint4 aval = uint4(0u);
                 if (a_m < n_hits) {
@@ -310,6 +311,7 @@ inline Array decode_union(const TrellisLinearEntry& tr, const std::vector<Array>
          {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
          {"TOPK", routes.topk}, {"SHARED_X", shared_x}, {"DN", dn},
          {"COMPACT", compact}, {"SINGLE_ROW", single_row},
+         {"GROUPED", tr.grouped_words},
          {"TABLE_STRIDE", dsv41::moe_fused::kMaxTableStride},
          {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
          {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
@@ -508,9 +510,9 @@ inline constexpr auto prefill_nax_source = R"metal(
         const int first = split * XG;
         for (int k = first; k < first + XG; k += BK_B) {
             if constexpr (BK_B == 128) {
-                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 8, W == 20>(bank, col, k, tid, smem.ab.b);
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 8, GROUPED>(bank, col, k, tid, smem.ab.b);
             } else if (tid < 128) {
-                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 4, W == 20>(bank, col, k, tid, smem.ab.b);
+                trellis_prefill_load_b_tile<K, W, STEP, FINE, PAD_K_B, 4, GROUPED>(bank, col, k, tid, smem.ab.b);
             }
 
             #pragma unroll
@@ -706,9 +708,9 @@ inline BucketTiles scan_bucket_tiles(const Array& sorted_ids, int experts, bool 
 class PrefillNaxPrimitive : public mx::Primitive {
 public:
     PrefillNaxPrimitive(mx::Stream stream, int n, int k, TrellisCode code, int rot_in, int topk,
-                        bool shared_x, bool dn, int routes, std::array<int, 2> max_tiles)
+                        bool shared_x, bool dn, bool grouped, int routes, std::array<int, 2> max_tiles)
         : Primitive(stream), n_(n), k_(k), code_(code), rot_in_(rot_in), topk_(topk),
-          shared_x_(shared_x), dn_(dn), routes_(routes), max_tiles_(max_tiles) {}
+          shared_x_(shared_x), dn_(dn), grouped_(grouped), routes_(routes), max_tiles_(max_tiles) {}
 
     void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
         throw std::runtime_error("trellis moe NAX prefill requires Metal");
@@ -743,7 +745,7 @@ public:
         const auto& rhs = static_cast<const PrefillNaxPrimitive&>(other);
         return n_ == rhs.n_ && k_ == rhs.k_ && code_ == rhs.code_ && rot_in_ == rhs.rot_in_ &&
                topk_ == rhs.topk_ && shared_x_ == rhs.shared_x_ && dn_ == rhs.dn_ &&
-               routes_ == rhs.routes_ && max_tiles_ == rhs.max_tiles_;
+               grouped_ == rhs.grouped_ && routes_ == rhs.routes_ && max_tiles_ == rhs.max_tiles_;
     }
 
 private:
@@ -752,7 +754,8 @@ private:
         const std::string name = std::string("vf_trellis_moe_prefill_nax_") + (dn_ ? "d" : "g") +
                                  (shared_x_ ? "s" : "r") + "_n" + std::to_string(n_) +
                                  "_k" + std::to_string(k_) + "_w" + std::to_string(w) +
-                                 "_r" + std::to_string(rot_in_) + "_t" + std::to_string(topk_);
+                                 "_r" + std::to_string(rot_in_) + "_t" + std::to_string(topk_) +
+                                 (grouped_ ? "_grouped" : "");
         return device.get_library(name, [&] {
             const auto spec = trellis::parameters(code_);
             const float rs_scale = trellis::rscale_normalizer(rot_in_);
@@ -775,6 +778,7 @@ private:
                    "constexpr constant int TOPK = " + std::to_string(topk_) + ";\n"
                    "constexpr constant bool SHARED_X = " + (shared_x_ ? "true" : "false") + ";\n"
                    "constexpr constant bool DN = " + (dn_ ? "true" : "false") + ";\n"
+                   "constexpr constant bool GROUPED = " + (grouped_ ? "true" : "false") + ";\n"
                    "constexpr constant int CENTRE_BITS = " +
                    std::to_string(std::bit_cast<int>(spec.centre)) + ";\n"
                    "constexpr constant int RS_SCALE_BITS = " +
@@ -811,6 +815,7 @@ private:
     int topk_;
     bool shared_x_;
     bool dn_;
+    bool grouped_;
     int routes_;
     std::array<int, 2> max_tiles_;
 };
@@ -823,7 +828,7 @@ inline Array prefill_tiles_nax(const TrellisLinearEntry& tr, const std::vector<A
         {total_routes, tr.n}, dn ? mx::bfloat16 : mx::float32,
         std::make_shared<PrefillNaxPrimitive>(
             mx::to_stream(mx::Device::gpu), tr.n, tr.k, tr.code, tr.rot_in, routes.topk, shared_x, dn,
-            total_routes, std::array<int, 2>{tiles.max_tiles[0], tiles.max_tiles[1]}),
+            tr.grouped_words, total_routes, std::array<int, 2>{tiles.max_tiles[0], tiles.max_tiles[1]}),
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign, tiles.tiles, tiles.meta,
          routes.order, routes.weights});
     ++nax_launches;
@@ -926,7 +931,7 @@ inline constexpr auto prefill_exact_source = R"metal(
         const int first = split * XG;
         for (int c = first; c < first + XG; c += BK) {
             if (tid < 128) {
-                trellis_exact_load_b_tile<K, W, STEP, FINE, W == 20>(bank, col, c, tid, smem.tile.b);
+                trellis_exact_load_b_tile<K, W, STEP, FINE, GROUPED>(bank, col, c, tid, smem.tile.b);
             } else {
                 #pragma unroll
                 for (int mr = m_base; mr < BM; mr += 16) {
@@ -1034,6 +1039,7 @@ inline Array prefill_tiles_exact(const TrellisLinearEntry& tr, const std::vector
         {{"Y", output_type}, {"N", tr.n}, {"K", tr.k}, {"BM", bm}, {"XG", xg},
          {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
          {"TOPK", routes.topk}, {"SHARED_X", shared_x}, {"DN", dn},
+         {"GROUPED", tr.grouped_words},
          {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
          {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
         std::nullopt, false, mx::Device::gpu)[0];

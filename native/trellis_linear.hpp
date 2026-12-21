@@ -36,12 +36,13 @@ struct TrellisLinearEntry {
     int n;
     int k;
     int rot_in;
-    // Routed T2p5 words store five planes per four-column group after load.
     mlx::core::array words;
     mlx::core::array rscale;
     mlx::core::array isign;
     mlx::core::array osign;
     mlx::core::array signs_concat;
+    // Loaded routed weights store all packet planes together per four-column group.
+    bool grouped_words = false;
 };
 
 namespace trellis {
@@ -384,7 +385,7 @@ inline constexpr auto decode_source = R"metal(
     const int first = split * XG;
     #ifdef VF_TRELLIS_MOE
     const device uint* bank = w + size_t(experts[first_row]) * (size_t(N / 16) * (K / 16) * W);
-    constexpr bool grouped = W == 20;
+    constexpr bool grouped = GROUPED;
     #else
     const device uint* bank = w;
     constexpr bool grouped = false;

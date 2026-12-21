@@ -89,7 +89,7 @@ inline uint32_t value_word(std::span<const uint32_t> tile, CodeSpec spec, int qu
     return spec.coarse_scale * coarse + spec.fine_scale * fine;
 }
 
-// Read one canonical FITQ tile from disk or the routed T2p5 group order.
+// Read one canonical FITQ tile from disk or the loaded routed group order.
 inline void read_tile(std::span<const uint32_t> packed, std::span<uint32_t> tile, CodeSpec spec,
                       int k, int row_tile, int col_tile, bool grouped = false) {
     const int tile_words = static_cast<int>(tile.size());
@@ -293,7 +293,7 @@ inline std::span<const uint32_t> expert_words(const TrellisLinearEntry& entry, i
 inline std::vector<uint8_t> unpack(const TrellisLinearEntry& entry, int expert = 0) {
     mx::eval(entry.words);
     return unpack(entry.code, entry.n, entry.k, expert_words(entry, expert),
-                  entry.code == TrellisCode::T2p5 && entry.words.ndim() == 3);
+                  entry.grouped_words);
 }
 
 inline std::vector<mx::bfloat16_t> project(
@@ -305,7 +305,7 @@ inline std::vector<mx::bfloat16_t> project(
                    {entry.rscale.data<float>() + size_t(expert) * entry.n, size_t(entry.n)},
                    {entry.isign.data<uint32_t>() + size_t(sign_expert) * (entry.k / 32), size_t(entry.k / 32)},
                    {entry.osign.data<uint32_t>() + size_t(expert) * (entry.n / 32), size_t(entry.n / 32)},
-                   input, entry.code == TrellisCode::T2p5 && entry.words.ndim() == 3);
+                   input, entry.grouped_words);
 }
 
 inline std::vector<mx::bfloat16_t> project_h1(

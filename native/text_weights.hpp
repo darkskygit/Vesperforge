@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -546,7 +547,6 @@ private:
     std::unordered_map<std::string, TrellisExpertBank> trellis_banks_;
 
     void make_trellis_words_writable(const std::string& prefix, TrellisLinearEntry& entry) {
-        if (entry.code != TrellisCode::T2p5) return;
         auto& stored = tensors.at(prefix + ".tq_words");
         mx::eval(stored);
         // Drop the map's alias so an owned checkpoint buffer can be rewritten in place.
@@ -563,16 +563,15 @@ private:
     }
 
     static void group_trellis_words(TrellisLinearEntry& entry) {
-        if (entry.code != TrellisCode::T2p5) return;
-        // Each block has five packet planes. Interleave groups of four columns
-        // within the block using at most 2,560 bytes of scratch.
-        constexpr int word_count = static_cast<int>(TrellisCode::T2p5);
+        // Interleave packet planes in groups of four columns within each block.
         constexpr int block_cols = 32;
         constexpr int group_cols = 4;
         constexpr int packet_words = 4;
-        constexpr int planes = word_count / packet_words;
-        std::array<uint32_t, block_cols * word_count> scratch;
+        const int word_count = static_cast<int>(entry.code);
+        const int planes = word_count / packet_words;
+        std::array<uint32_t, block_cols * static_cast<int>(TrellisCode::T6)> scratch;
         const int cols = entry.k / 16;
+        assert(cols % group_cols == 0);
         const size_t row_words = size_t(cols) * word_count;
         auto* words = entry.words.data<uint32_t>();
         for (size_t row = 0; row < entry.words.size(); row += row_words) {
@@ -589,6 +588,7 @@ private:
                 std::memcpy(block, scratch.data(), size_t(width) * word_count * sizeof(uint32_t));
             }
         }
+        entry.grouped_words = true;
     }
 
     TrellisLinearEntry validate_trellis(const std::string& prefix, TrellisCode code, bool bank) const {
