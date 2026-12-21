@@ -167,6 +167,16 @@ that proposal's accepted share. The budget drops to three drafts below 30%
 and to two below 15%. It grows as acceptance recovers.
 `VESPERFORGE_DSV41_DSPARK_K=0..5` fixes the budget for comparison. The
 confidence cutoff keeps at least the first valid neural draft.
+Each draft position also tracks its pass rate and its mean confidence over
+the proposals that the verifier reached at that position. Their ratio scales
+the confidence of the next draft at that position. When every verified draft
+passes, each trimmed position moves its pass rate a quarter of the way back
+to its mean confidence, so a trimmed tail grows back without verification. Before verification, the
+lane keeps the neural prefix that gives the most expected emitted tokens per
+verify cost, where each draft row costs a quarter of a one-row step. The
+trim keeps at least one draft and leaves the block whole when copy extends
+it or when `VESPERFORGE_DSV41_DSPARK_K` is set. Verification is `0 ULP` at
+every width, so trimming changes only the row count.
 Copy can extend the draft past the neural block up to the 16-row single-lane
 verify ceiling (15 drafts) when the entire proposed neural prefix plus the
 preceding history span match at least six consecutive tokens in the history

@@ -8405,6 +8405,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
 
         int dspark_count = 0;
+        std::vector<float> dspark_confidence;
         const vf::dsv41::DsparkCopyExtConfig copy_ext_cfg{
             .single_draft_cap = single_draft_cap,
             .draft_limit = draft_limit,
@@ -8422,12 +8423,17 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
                 }
                 drafts[static_cast<size_t>(dspark_count++)] = dt;
             }
-            draft_count = dspark_count;
-            if (state.deepseek_copy) {
-                draft_count += vf::dsv41::extend_dspark_with_anchored_copy(
+            const int extension = state.deepseek_copy
+                ? vf::dsv41::extend_dspark_with_anchored_copy(
                     *state.deepseek_copy, token, drafts, dspark_count,
-                    proposal.draft_tokens.size(), copy_ext_cfg, stops);
+                    proposal.draft_tokens.size(), copy_ext_cfg, stops)
+                : 0;
+            dspark_confidence = std::move(proposal.confidence_probs);
+            // An explicit draft budget or a copy extension keeps the whole neural block.
+            if (extension == 0 && !vf::deepseek_dspark_fixed_k()) {
+                dspark_count = state.deepseek_dspark_budget.verify_drafts(dspark_confidence, dspark_count);
             }
+            draft_count = dspark_count + extension;
         }
 
         if (state.deepseek_copy && !multimodal) state.deepseek_copy->prepare_append();
@@ -8521,7 +8527,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             vf::dsv41::settle_dspark_copy_window(
                 state.deepseek_copy_window, draft_count, dspark_count,
                 result.accepted_drafts, copy_ext_cfg);
-            state.deepseek_dspark_budget.observe(dspark_count, result.accepted_drafts);
+            state.deepseek_dspark_budget.observe(dspark_confidence, dspark_count, result.accepted_drafts);
             ++state.deepseek_dspark_stats.steps;
             state.deepseek_dspark_stats.draft_tokens += static_cast<uint64_t>(dspark_count);
             state.deepseek_dspark_stats.accepted += static_cast<uint64_t>(std::min(dspark_count, result.accepted_drafts));

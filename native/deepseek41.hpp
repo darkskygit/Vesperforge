@@ -290,14 +290,65 @@ public:
         return 5;
     }
 
-    void observe(int proposed, int accepted) {
+    // Drafts to verify from a proposal of `drafts` tokens with per-draft confidence `confidence`.
+    // Each draft position scales its confidence by the observed pass rate over the mean
+    // confidence at that position. The result maximizes expected emitted tokens per verify
+    // cost, where each draft row adds a quarter of a one-row step. It keeps at least one draft
+    // and keeps every draft when the proposal carries no confidence.
+    int verify_drafts(std::span<const float> confidence, int drafts) const {
+        const int n = std::min({drafts, static_cast<int>(confidence.size()), MAX_TRIM_DRAFTS});
+        if (n < drafts || n <= 1) return drafts;
+        float survival = 1.0f;
+        float expected = 1.0f;
+        float best = 0.0f;
+        int keep = 1;
+        for (int k = 1; k <= n; ++k) {
+            survival *= std::min(1.0f, confidence[static_cast<size_t>(k - 1)] * pass_scale(k - 1));
+            expected += survival;
+            const float rate = expected / (1.0f + 0.25f * static_cast<float>(k));
+            if (rate > best) {
+                best = rate;
+                keep = k;
+            }
+        }
+        return keep;
+    }
+
+    // Record a verified neural proposal. Positions the verifier reached update their pass rate.
+    // When every verified draft passes, each trimmed position moves its pass rate a quarter of
+    // the way back to its mean confidence, so a trimmed tail recovers without being verified.
+    void observe(std::span<const float> confidence, int proposed, int accepted) {
         if (proposed == 0) return;
         const float ratio = static_cast<float>(std::min(proposed, accepted)) / proposed;
         acceptance_ += (ratio - acceptance_) * 0.25f;
+        const int block = std::min(static_cast<int>(confidence.size()), MAX_TRIM_DRAFTS);
+        if (accepted >= proposed) {
+            for (int i = proposed; i < block; ++i) {
+                const auto at = static_cast<size_t>(i);
+                pass_[at] += (mean_confidence_[at] - pass_[at]) * 0.25f;
+            }
+        }
+        const int n = std::min(proposed, block);
+        for (int i = 0; i < n; ++i) {
+            const auto at = static_cast<size_t>(i);
+            const float passed = i < accepted ? 1.0f : 0.0f;
+            pass_[at] += (passed - pass_[at]) * 0.25f;
+            mean_confidence_[at] += (confidence[at] - mean_confidence_[at]) * 0.25f;
+            if (i >= accepted) break;
+        }
     }
 
 private:
+    static constexpr int MAX_TRIM_DRAFTS = 5;
+
+    float pass_scale(int i) const {
+        const auto at = static_cast<size_t>(i);
+        return mean_confidence_[at] > 0.0f ? pass_[at] / mean_confidence_[at] : 1.0f;
+    }
+
     float acceptance_ = 1.0f;
+    std::array<float, MAX_TRIM_DRAFTS> pass_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, MAX_TRIM_DRAFTS> mean_confidence_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 struct DsparkCopyExtConfig {

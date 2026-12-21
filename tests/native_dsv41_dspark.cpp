@@ -697,17 +697,47 @@ void test_six_row_verify_zero_ulp_parity() {
 void test_dspark_draft_budget() {
     DsparkDraftBudget budget;
     require(budget.limit() == 5, "a cold session must start with five drafts");
-    for (int i = 0; i < 5; ++i) budget.observe(budget.limit(), 0);
+    for (int i = 0; i < 5; ++i) budget.observe({}, budget.limit(), 0);
     require(budget.limit() == 3, "rejected drafts must shrink the next proposal to three");
-    for (int i = 0; i < 2; ++i) budget.observe(budget.limit(), 0);
+    for (int i = 0; i < 2; ++i) budget.observe({}, budget.limit(), 0);
     require(budget.limit() == 2, "sustained rejection must shrink the next proposal to two");
-    budget.observe(0, 0);
+    budget.observe({}, 0, 0);
     require(budget.limit() == 2, "copy-only ticks must leave the neural draft budget alone");
-    budget.observe(2, 1);
+    budget.observe({}, 2, 1);
     require(budget.limit() == 3, "partial acceptance must restore three drafts");
-    budget.observe(3, 13);
+    budget.observe({}, 3, 13);
     require(budget.limit() == 5, "full neural acceptance must restore five drafts");
     require(DsparkDraftBudget{}.limit() == 5, "a reset must discard the acceptance history");
+}
+
+void test_dspark_verify_tail_trim() {
+    const std::vector<float> sure{0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    const std::vector<float> dip{0.9f, 0.3f, 0.9f, 0.9f, 0.9f};
+    DsparkDraftBudget budget;
+    require(budget.verify_drafts(sure, 5) == 5, "confident drafts must all be verified");
+    require(budget.verify_drafts(dip, 5) == 1, "a weak second draft must trim the tail behind the first");
+    require(budget.verify_drafts({}, 4) == 4, "a proposal without confidence must keep every draft");
+    require(budget.verify_drafts(sure, 1) == 1, "a single draft must stay");
+    for (int i = 0; i < 8; ++i) budget.observe(sure, 5, 1);
+    require(budget.verify_drafts(sure, 5) == 1,
+            "drafts rejected at the second position must calibrate it down and trim the tail");
+    // Each verified prefix passes, so the closed loop must grow back to the full block and stay.
+    const auto recover = [&](const char* message) {
+        for (int i = 0; i < 16; ++i) {
+            const int k = budget.verify_drafts(sure, 5);
+            budget.observe(sure, k, k);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int k = budget.verify_drafts(sure, 5);
+            require(k == 5, message);
+            budget.observe(sure, k, k);
+        }
+    };
+    recover("a tail trimmed behind the first draft must recover once every verified draft passes");
+    for (int i = 0; i < 8; ++i) budget.observe(sure, 5, 4);
+    require(budget.verify_drafts(sure, 5) == 4, "drafts rejected at the last position must trim it");
+    recover("a tail trimmed behind the fourth draft must recover once every verified draft passes");
+    require(DsparkDraftBudget{}.verify_drafts(dip, 5) == 1, "a reset must restore raw confidence");
 }
 
 void test_end_to_end_dspark_loop_zero_ulp() {
@@ -760,9 +790,11 @@ void test_end_to_end_dspark_loop_zero_ulp() {
                 if (static_cast<int>(ids.size()) >= rem) break;
                 ids.push_back(static_cast<int32_t>(dt));
             }
+            ids.resize(static_cast<size_t>(
+                1 + budget.verify_drafts(prop.confidence_probs, static_cast<int>(ids.size()) - 1)));
             auto res = forward_verify_step(model, sess, ids, nullptr, nullptr,
                                            vf::precision::exact, rem);
-            budget.observe(static_cast<int>(ids.size()) - 1, res.accepted_drafts);
+            budget.observe(prop.confidence_probs, static_cast<int>(ids.size()) - 1, res.accepted_drafts);
             for (uint32_t tok : res.emitted) {
                 out.push_back(tok);
                 cur = tok;
@@ -771,6 +803,9 @@ void test_end_to_end_dspark_loop_zero_ulp() {
         return out;
     };
 
+    Array ref_next(0.0f), spec_next(0.0f);
+    forward_decode_batch(model, ref_v, {static_cast<int32_t>(ref_cur)}, nullptr, nullptr,
+                         vf::precision::exact, ref_next);
     uint32_t spec_cur = 0;
     std::vector<uint32_t> spec_out = spec_loop(spec_sess, 0.0f, spec_cur);
     require(spec_out == ref_out, "end-to-end DSpark speculative sequence diverged from 1-by-1 decode");
@@ -783,10 +818,11 @@ void test_end_to_end_dspark_loop_zero_ulp() {
         uint32_t gated_cur = 0;
         require(spec_loop(gated_sess, threshold, gated_cur) == ref_out,
                 "end-to-end DSpark sequence with a cumulative confidence cutoff diverged from 1-by-1 decode");
+        Array gated_next(0.0f);
+        forward_decode_batch(model, gated_v, {static_cast<int32_t>(gated_cur)}, nullptr, nullptr,
+                             vf::precision::exact, gated_next);
+        assert_exact_f32(gated_next, ref_next, "end_to_end_trimmed_verify_final_logits_0ulp");
     }
-    Array ref_next(0.0f), spec_next(0.0f);
-    forward_decode_batch(model, ref_v, {static_cast<int32_t>(ref_cur)}, nullptr, nullptr,
-                         vf::precision::exact, ref_next);
     forward_decode_batch(model, spec_v, {static_cast<int32_t>(spec_cur)}, nullptr, nullptr,
                          vf::precision::exact, spec_next);
     assert_exact_f32(spec_next, ref_next, "end_to_end_final_logits_0ulp");
@@ -2129,6 +2165,7 @@ int main() {
         test_confident_drafts_cumulative_product();
         test_six_row_verify_zero_ulp_parity();
         test_dspark_draft_budget();
+        test_dspark_verify_tail_trim();
         test_end_to_end_dspark_loop_zero_ulp();
         test_batched_dspark_propose_zero_ulp();
         test_batched_dspark_cohort_verify_and_rollback();
