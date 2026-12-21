@@ -769,6 +769,12 @@ inline constexpr auto nax_rows_source = R"metal(
     using Strides = metal::array<int32_t, 2>;
     using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
     InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
+    using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+#ifdef TRELLIS_NAX_FUSED
+    InputA ta(xh_tile, Extents(64, 16), Strides{1, 64});
+#else
+    InputA ta(xh_tile, Extents(128, 16), Strides{1, 128});
+#endif
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 16, 32, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -801,19 +807,57 @@ inline constexpr auto nax_rows_source = R"metal(
             if (step_idx + 1 < STEPS) {
                 words = trellis_load_row_group<K, W, STEP, FINE>(wrow, (k0 + kb) / 16 + 8 + dt, dg);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef TRELLIS_NAX_FUSED
+            {
+                const int mr = int(tid) >> 4;
+                const int kv = int(tid) & 15;
+                const uint2 v = (mr < rows)
+                    ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + kv * 4)
+                    : uint2(0u);
+                *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                #pragma unroll
-                for (uint16_t i = 0; i < ct_a.get_capacity(); ++i) {
-                    const auto idx = ct_a.get_multidimensional_index(i);
-                    const int m = int(idx[1]);
-                    ct_a[i] = (m < rows) ? xa_base[size_t(m) * xa_stride + kb + 32 * j + int(idx[0])] : half(0.0h);
-                }
+            for (int j = 0; j < 2; ++j) {
+                ct_a.load(ta.template slice<32, 16>(32 * j, 0));
                 ct_b.load(tb.template slice<32, 16>(32 * j, 0));
                 op.run(ct_a, ct_b, ct_c);
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                const int mr = int(tid) >> 4;
+                const int kv = int(tid) & 15;
+                const uint2 v = (mr < rows)
+                    ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + 64 + kv * 4)
+                    : uint2(0u);
+                *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                ct_a.load(ta.template slice<32, 16>(32 * j, 0));
+                ct_b.load(tb.template slice<32, 16>(64 + 32 * j, 0));
+                op.run(ct_a, ct_b, ct_c);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+            {
+                const int mr = int(tid) >> 4;
+                const int kv = int(tid) & 15;
+                const uint4 v = (mr < rows)
+                    ? *(const device uint4*)(xa_base + size_t(mr) * xa_stride + kb + kv * 8)
+                    : uint4(0u);
+                *(threadgroup uint4*)(xh_tile + mr * 128 + kv * 8) = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ct_a.load(ta.template slice<32, 16>(32 * j, 0));
+                ct_b.load(tb.template slice<32, 16>(32 * j, 0));
+                op.run(ct_a, ct_b, ct_c);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
         }
         if constexpr (NSPLIT == 1) {
             #pragma unroll
@@ -912,16 +956,22 @@ inline constexpr auto nax_rows_source = R"metal(
         o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
         o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
     }
+#ifdef TRELLIS_NAX_FUSED
+#undef TRELLIS_NAX_FUSED
+#endif
 )metal";
 
 inline constexpr auto nax_fused_source = R"metal(
-    threadgroup half xh[M_CAP * XHS];
+#define TRELLIS_NAX_FUSED 1
+    alignas(16) threadgroup half xh[M_CAP * XHS];
+    alignas(16) threadgroup half xh_tile[16 * 64];
     trellis_rotate_rows<K, KR, ROT, XG, XHS>(x, signs, k0, rows, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
     const threadgroup half* xa_base = xh;
     constexpr size_t xa_stride = XHS;
 )metal";
 
 inline constexpr auto nax_device_source = R"metal(
+    alignas(16) threadgroup half xh_tile[16 * 128];
     for (int idx = int(tid); idx < rows * G; idx += 256) {
         const int m = idx / G;
         const int g = idx % G;
@@ -955,8 +1005,9 @@ inline int nax_row_bucket(int rows) {
 
 inline bool nax_fuses_rotation(int rows, int kr, int xg = 512) {
     constexpr int stage_bytes = 8 * 128 * 16;
+    constexpr int xh_tile_bytes = 16 * 64 * 2;
     const int groups = kr / xg;
-    return stage_bytes + nax_row_bucket(rows) * (2 * (kr + 8) + 4 * groups) <= nax_tg_bytes;
+    return stage_bytes + xh_tile_bytes + nax_row_bucket(rows) * (2 * (kr + 8) + 4 * groups) <= nax_tg_bytes;
 }
 
 inline bool nax_can_fuse_rotation(const TrellisLinearEntry& tr, int rows, int kr) {
@@ -1013,12 +1064,7 @@ public:
         array counters({blocks}, mx::uint32, nullptr, {});
         counters.set_data(mx::allocator::malloc(counters.nbytes()));
         encoder.add_temporary(counters);
-
-        auto* init_pso = d.get_kernel("trellis_nax_init_counters", lib);
-        encoder.set_compute_pipeline_state(init_pso);
-        encoder.set_output_array(counters, 0);
-        encoder.set_bytes(blocks, 1);
-        encoder.dispatch_threads(MTL::Size(blocks, 1, 1), MTL::Size(std::min(blocks, 256), 1, 1));
+        std::memset(counters.data<void>(), 0, counters.nbytes());
 
         auto* pso = d.get_kernel("trellis_nax_rows_split", lib);
         if (pso->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(nax_threads)) {
@@ -1097,14 +1143,6 @@ private:
             src += codes_header;
             src += nax_rows_header;
             if (fused) src += nax_rotate_header;
-            src += R"metal(
-kernel void trellis_nax_init_counters(
-    device atomic_uint* counters [[buffer(0)]],
-    constant int& count [[buffer(1)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i < uint(count)) atomic_store_explicit(counters + i, 0u, memory_order_relaxed);
-}
-)metal";
             if (fused) {
                 src += R"metal(
 kernel void trellis_nax_rows_split(
@@ -1291,12 +1329,7 @@ public:
             counters.set_data(mx::allocator::malloc(counters.nbytes()));
             encoder.add_temporary(scratch);
             encoder.add_temporary(counters);
-
-            auto* init_pso = d.get_kernel("trellis_nax_paired_init_counters", lib);
-            encoder.set_compute_pipeline_state(init_pso);
-            encoder.set_output_array(counters, 0);
-            encoder.set_bytes(blocks, 1);
-            encoder.dispatch_threads(MTL::Size(blocks, 1, 1), MTL::Size(std::min(blocks, 256), 1, 1));
+            std::memset(counters.data<void>(), 0, counters.nbytes());
         }
 
         auto* pso = d.get_kernel("trellis_nax_paired_swiglu", lib);
@@ -1369,16 +1402,6 @@ private:
             src += codes_header;
             src += nax_rows_header;
             if (fused) src += nax_rotate_header;
-            if (splits > 1) {
-                src += R"metal(
-kernel void trellis_nax_paired_init_counters(
-    device atomic_uint* counters [[buffer(0)]],
-    constant int& count [[buffer(1)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i < uint(count)) atomic_store_explicit(counters + i, 0u, memory_order_relaxed);
-}
-)metal";
-            }
             src += R"metal(
 inline bfloat trellis_swiglu_bf16_elem(float a_raw, float b_raw, float limit) {
     #pragma clang fp reassociate(off) contract(off)
@@ -1508,13 +1531,15 @@ kernel void trellis_nax_paired_swiglu(
 )metal";
             if (fused) {
                 src += R"metal(
-    threadgroup half xh[M_CAP * XHS];
+    alignas(16) threadgroup half xh[M_CAP * XHS];
+    alignas(16) threadgroup half xh_tile[16 * 64];
     trellis_rotate_rows<K, KR, ROT, XG, XHS>(x, signs1, k0, rows, (threadgroup float*)stage, xh, xsum_t, tid, lane, sg);
     const threadgroup half* xa_base = xh;
     constexpr size_t xa_stride = XHS;
 )metal";
             } else {
                 src += R"metal(
+    alignas(16) threadgroup half xh_tile[16 * 128];
     for (int idx = int(tid); idx < rows * G; idx += 256) {
         const int m = idx / G;
         const int g = idx % G;
@@ -1530,6 +1555,19 @@ kernel void trellis_nax_paired_swiglu(
     using Strides = metal::array<int32_t, 2>;
     using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
     InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
+)metal";
+            if (fused) {
+                src += R"metal(
+    using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    InputA ta(xh_tile, Extents(64, 16), Strides{1, 64});
+)metal";
+            } else {
+                src += R"metal(
+    using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    InputA ta(xh_tile, Extents(128, 16), Strides{1, 128});
+)metal";
+            }
+            src += R"metal(
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 16, 32, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -1603,19 +1641,63 @@ kernel void trellis_nax_paired_swiglu(
                 if (step_idx + 1 < STEPS) {
                     words = trellis_load_row_group<K, W, STEP, FINE>(wrow, (k0 + kb) / 16 + 8 + dt, dg);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+)metal";
+                if (fused) {
+                    src += R"metal(
+                {
+                    const int mr = int(tid) >> 4;
+                    const int kv = int(tid) & 15;
+                    const uint2 v = (mr < rows)
+                        ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + kv * 4)
+                        : uint2(0u);
+                    *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    #pragma unroll
-                    for (uint16_t i = 0; i < ct_a.get_capacity(); ++i) {
-                        const auto idx = ct_a.get_multidimensional_index(i);
-                        const int m = int(idx[1]);
-                        ct_a[i] = (m < rows) ? xa_base[size_t(m) * xa_stride + kb + 32 * j + int(idx[0])] : half(0.0h);
-                    }
+                for (int j = 0; j < 2; ++j) {
+                    ct_a.load(ta.template slice<32, 16>(32 * j, 0));
                     ct_b.load(tb.template slice<32, 16>(32 * j, 0));
                     op.run(ct_a, ct_b, ct_c);
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                    const int mr = int(tid) >> 4;
+                    const int kv = int(tid) & 15;
+                    const uint2 v = (mr < rows)
+                        ? *(const threadgroup uint2*)(xa_base + size_t(mr) * xa_stride + kb + 64 + kv * 4)
+                        : uint2(0u);
+                    *(threadgroup uint2*)(xh_tile + mr * 64 + kv * 4) = v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    ct_a.load(ta.template slice<32, 16>(32 * j, 0));
+                    ct_b.load(tb.template slice<32, 16>(64 + 32 * j, 0));
+                    op.run(ct_a, ct_b, ct_c);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+)metal";
+                } else {
+                    src += R"metal(
+                {
+                    const int mr = int(tid) >> 4;
+                    const int kv = int(tid) & 15;
+                    const uint4 v = (mr < rows)
+                        ? *(const device uint4*)(xa_base + size_t(mr) * xa_stride + kb + kv * 8)
+                        : uint4(0u);
+                    *(threadgroup uint4*)(xh_tile + mr * 128 + kv * 8) = v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ct_a.load(ta.template slice<32, 16>(32 * j, 0));
+                    ct_b.load(tb.template slice<32, 16>(32 * j, 0));
+                    op.run(ct_a, ct_b, ct_c);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+)metal";
+                }
+                src += R"metal(
             }
 )metal";
                 if (splits == 1) {
@@ -2349,8 +2431,9 @@ inline bool nax_rows_supported(const TrellisLinearEntry& tr) {
     const int kr = nax_split_k(tr);
     if (kr <= 0 || tr.k % kr != 0 || kr % 128 != 0 || kr % xg != 0) return false;
     constexpr size_t stage_bytes = 8u * 128u * 16u;
+    constexpr size_t xh_tile_bytes = 16u * 128u * 2u;
     const size_t xsum_bytes = size_t(nax_tile_rows) * 4u * size_t(kr / xg);
-    return stage_bytes + xsum_bytes <= size_t(nax_tg_bytes);
+    return stage_bytes + xh_tile_bytes + xsum_bytes <= size_t(nax_tg_bytes);
 }
 
 inline bool dense_prefill_nax_fallback(const TrellisLinearEntry& tr, int rows) {
