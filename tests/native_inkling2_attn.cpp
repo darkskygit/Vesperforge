@@ -1048,7 +1048,7 @@ void test_w1_global_page_binding() {
     const auto run = [&](int start, int length) {
         const auto actual = inkling2_global_attention_decode<true>(
             q, r, sink, rel, pool, start, length, extent, hd, d_rel);
-        const auto control = inkling2_global_attention_decode(
+        const auto control = inkling2_global_attention_decode<false>(
             q, r, sink, rel, pool, start, length, extent, hd, d_rel);
         check(bits_equal(actual, control),
               "W1 page binding differs at position " + std::to_string(start)
@@ -1066,7 +1066,7 @@ void test_w1_global_page_binding() {
          {std::tuple{0, 8, 8 * page_rows, false}, std::tuple{8, 2, page_rows + 257, true}}) {
         const int splits = (rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
         const auto bound = attn_decode_detail::paged_decode_split_pass1(
-            q, r, sink, rel, pool, first, pages, rows, start, extent, splits, hd, d_rel,
+            q, r, rel, pool, first, pages, rows, start, extent, splits, hd, d_rel,
             heads / kv_heads, relative);
         std::array<std::vector<Array>, 3> parts;
         for (int i = 0; i < pages; ++i) {
@@ -1080,9 +1080,12 @@ void test_w1_global_page_binding() {
                 hd, d_rel, heads / kv_heads, false, true, relative, true, false);
             for (size_t j = 0; j < parts.size(); ++j) parts[j].push_back(stock[j]);
         }
-        for (size_t j = 0; j < parts.size(); ++j) {
-            check(bits_equal(bound[j], mx::concatenate(parts[j], 0)), "W1 binding changed FP32 split partials");
-        }
+        const auto bound_m = mx::squeeze(mx::slice(bound, {0, 0, 0, hd}, {splits, 1, heads, hd + 1}), -1);
+        const auto bound_l = mx::squeeze(mx::slice(bound, {0, 0, 0, hd + 1}, {splits, 1, heads, hd + 2}), -1);
+        const auto bound_acc = mx::slice(bound, {0, 0, 0, 0}, {splits, 1, heads, hd});
+        check(bits_equal(bound_m, mx::concatenate(parts[0], 0)), "W1 binding changed FP32 split maxima");
+        check(bits_equal(bound_l, mx::concatenate(parts[1], 0)), "W1 binding changed FP32 split masses");
+        check(bits_equal(bound_acc, mx::concatenate(parts[2], 0)), "W1 binding changed FP32 split accumulators");
     }
 
     const auto clean = run(live_rows - 1, live_rows);
@@ -1108,7 +1111,7 @@ void test_w1_global_page_binding() {
 
 void test_global_decode_merge_routes() {
     constexpr int page_rows = 4096, heads = 6, kv_heads = 2, extent = 1024;
-    constexpr int start = page_rows - 1, live = start + 8, poison_rows = 16;
+    constexpr int start = 2 * page_rows - 1, live = start + 8, poison_rows = 16;
     std::mt19937 rng(2006);
     for (int hd : {32, 128}) {
         const int d_rel = hd == 32 ? 8 : 16;
@@ -1126,14 +1129,14 @@ void test_global_decode_merge_routes() {
                 return inkling2_global_attention_decode<true>(
                     qt, rt, st, rel, pool, start + offset, limit, extent, hd, d_rel);
             }
-            return inkling2_global_attention_paged(
-                qt, rt, st, rel, pool, start + offset, limit, extent, hd, d_rel, true);
+            return inkling2_global_attention_decode<false>(
+                qt, rt, st, rel, pool, start + offset, limit, extent, hd, d_rel);
         };
         const auto kernel_name = [](const Array& out) {
             check(out.primitive().name() == std::string("CustomKernel"), "expected a custom Metal kernel");
             return std::get<0>(static_cast<const mx::fast::CustomKernel&>(out.primitive()).state());
         };
-        const auto check_merge = [&](const Array& out, int splits, size_t partial_inputs) {
+        const auto check_unbound_merge = [&](const Array& out, int splits, size_t partial_inputs) {
             const auto& in = out.inputs();
             check(in.size() == 5 && in[0].shape(0) == splits &&
                   in[0].inputs().size() == partial_inputs, "unexpected global split graph");
@@ -1147,26 +1150,56 @@ void test_global_decode_merge_routes() {
                   kernel_name(out) == prefetch_name, "unexpected global P2 specialization");
             check(bits_equal(out, scalar), "global merge differs from scalar P2");
         };
+        const auto check_bound_merge = [&](const Array& out, int splits, size_t bound_parts) {
+            const auto name = kernel_name(out);
+            check(name.find("vf_inkling2_global_merge_") != std::string::npos,
+                  "expected direct bound merge kernel, got " + name);
+            // Inputs: sink, carry, sizes, part0..part{bound_parts - 1}.
+            const auto& in = out.inputs();
+            check(in.size() == 3 + bound_parts, "unexpected bound merge input count");
+            int total_splits = 0;
+            for (size_t i = 0; i < bound_parts; ++i) {
+                check(in[3 + i].primitive().name() == std::string("CustomKernel"),
+                      "bound merge input must come directly from pass 1 without concatenation");
+                total_splits += in[3 + i].shape(0);
+            }
+            check(total_splits == splits, "unexpected bound merge split count");
+        };
 
         std::vector<Array> rows;
         for (int offset = 0; offset < 8; ++offset) {
             auto out = run(1, offset, live, true);
-            // Seven inputs for one page, nine for a dispatch binding two pages.
-            check_merge(out, offset == 0 ? 16 : 17, offset == 0 ? 7 : 9);
+            if (offset == 0) {
+                // Two active pages stay on the direct per-page pass 2 route to avoid short-window overhead.
+                check_unbound_merge(out, 32, 2);
+            } else {
+                // Three active pages (page 0 remote, pages 1..2 near) bind into 2 packed dispatches and merge directly.
+                check_bound_merge(out, 33, 2);
+            }
+            check(bits_equal(out, run(1, offset, live, false)),
+                  "bound W1 differs from unbound control across page boundary");
             rows.push_back(std::move(out));
         }
         const auto expected = mx::concatenate(rows, 0);
         std::vector<Array> verify;
         for (int t = 2; t <= 8; ++t) {
-            auto out = run(t, 0, live, false);
-            // Two inputs to the per-page partial concatenation.
-            check_merge(out, 17, 2);
-            check(bits_equal(out, mx::slice(expected, {0, 0, 0}, {t, heads, hd})),
-                  "verify differs from W1 across the page boundary");
-            verify.push_back(std::move(out));
+            auto unbound = run(t, 0, live, false);
+            // Three inputs to the per-page partial concatenation.
+            check_unbound_merge(unbound, 33, 3);
+            auto bound = run(t, 0, live, true);
+            check_bound_merge(bound, 33, 2);
+            check(bits_equal(unbound, mx::slice(expected, {0, 0, 0}, {t, heads, hd})),
+                  "unbound verify differs from W1 across the page boundary");
+            check(bits_equal(bound, unbound),
+                  "bound verify differs from unbound verify across the page boundary");
+            const auto paged = inkling2_global_attention_paged(
+                mx::slice(q, {0, 0, 0}, {t, heads, hd}), mx::slice(r, {0, 0, 0}, {t, heads, d_rel}),
+                mx::slice(sink, {0, 0}, {t, heads}), rel, pool, start, live, extent, hd, d_rel, true);
+            check_bound_merge(paged, 33, 2);
+            check(bits_equal(paged, unbound),
+                  "paged verify differs from unbound verify across the page boundary");
+            verify.push_back(std::move(bound));
         }
-        // Even when the caller requests binding, a multi-token query uses per-page partials.
-        check_merge(run(8, 0, live, true), 17, 2);
         const std::array<const PagedKvPool*, 4> pools{&pool, &pool, &pool, &pool};
         const std::array starts{start, start + 1, start + 2, start + 3};
         const std::array ends{live, live, live, live};
@@ -1189,7 +1222,9 @@ void test_global_decode_merge_routes() {
         }
         for (int t = 2; t <= 8; ++t) {
             check(bits_equal(run(t, 0, pool.length(), false), verify[t - 2]),
-                  "verify read the poisoned causal tail");
+                  "unbound verify read the poisoned causal tail");
+            check(bits_equal(run(t, 0, pool.length(), true), verify[t - 2]),
+                  "bound verify read the poisoned causal tail");
         }
     }
     std::cout << "PASS: global_decode_merge_routes (max_ulp=0)\n";
@@ -1228,6 +1263,90 @@ void test_global_merge_carry() {
         q, r, sink, rel, sources, starts, lengths, extent, hd, d_rel);
     check(bits_equal(actual, mx::concatenate(expected, 0)), "cross-dispatch carry changed merge order");
     std::cout << "PASS: global_merge_carry (max_ulp=0)\n";
+}
+
+void test_global_verify_bound_merge_carry() {
+    constexpr int heads = 6, kv_heads = 2, extent = 1024;
+    // 26 full 8-page remote dispatches (208 pages) plus remote/near transition and partial tail.
+    constexpr int page_rows = 256;
+    constexpr int live_rows = 215 * page_rows + 37;
+    constexpr int poison_rows = 16;
+    std::mt19937 rng(2007);
+    for (int hd : {32, 128}) {
+        const int d_rel = hd == 32 ? 8 : 16;
+        PagedKvPool pool(kv_heads, hd, page_rows, live_rows + poison_rows);
+        pool.append(rand_bf16({live_rows, kv_heads, hd}, rng),
+                    rand_bf16({live_rows, kv_heads, hd}, rng));
+        const auto rel = rand_bf16({extent, d_rel}, rng);
+
+        // Multi-token T=1,2,3,4,9 across remote/near boundary, non-page-aligned tail, and >26 dispatches.
+        const auto kernel_name = [](const Array& node) {
+            check(node.primitive().name() == std::string("CustomKernel"), "expected a custom Metal kernel");
+            return std::get<0>(static_cast<const mx::fast::CustomKernel&>(node.primitive()).state());
+        };
+        for (int t : {1, 2, 3, 4, 9}) {
+            const auto q = rand_bf16({t, heads, hd}, rng);
+            const auto r = rand_bf16({t, heads, d_rel}, rng);
+            const auto sink = rand_f32({t, heads}, rng);
+            for (int start : {live_rows - t, 208 * page_rows + extent - 1}) {
+                const int end = std::min(live_rows, start + t);
+                const auto bound = inkling2_global_attention_decode<true>(
+                    q, r, sink, rel, pool, start, end, extent, hd, d_rel);
+                const auto unbound = inkling2_global_attention_decode<false>(
+                    q, r, sink, rel, pool, start, end, extent, hd, d_rel);
+                if (t > 8) {
+                    check(bound.inputs().size() == unbound.inputs().size() && bound.inputs().size() == 2,
+                          "expected two chunks for t=9");
+                    for (size_t c = 0; c < bound.inputs().size(); ++c) {
+                        const auto bn = kernel_name(bound.inputs()[c]);
+                        const auto un = kernel_name(unbound.inputs()[c]);
+                        check(bn.find("vf_inkling2_global_merge_") != std::string::npos &&
+                                  un.find("vf_inkling2_decode_split_p2") != std::string::npos && bn != un,
+                              "t=9 chunks must exercise distinct bound vs unbound graphs");
+                    }
+                } else {
+                    const auto bn = kernel_name(bound);
+                    const auto un = kernel_name(unbound);
+                    check(bn.find("vf_inkling2_global_merge_") != std::string::npos &&
+                              un.find("vf_inkling2_decode_split_p2") != std::string::npos && bn != un,
+                          "bound and unbound decode must exercise distinct merge kernels");
+                }
+                check(mx::all(mx::isfinite(bound)).item<bool>(),
+                      "bound multi-token decode returned non-finite output");
+                check(bits_equal(bound, unbound),
+                      "bound multi-token decode differs from unbound control at t=" + std::to_string(t) +
+                      " hd=" + std::to_string(hd) + " start=" + std::to_string(start));
+            }
+        }
+
+        // Non-256-aligned page_rows falls back safely to the unbound per-page path.
+        constexpr int odd_page_rows = 300;
+        constexpr int odd_live = 2 * odd_page_rows + 55;
+        PagedKvPool odd_pool(kv_heads, hd, odd_page_rows, odd_live);
+        odd_pool.append(rand_bf16({odd_live, kv_heads, hd}, rng),
+                        rand_bf16({odd_live, kv_heads, hd}, rng));
+        const auto q3 = rand_bf16({3, heads, hd}, rng);
+        const auto r3 = rand_bf16({3, heads, d_rel}, rng);
+        const auto s3 = rand_f32({3, heads}, rng);
+        const auto odd_bound = inkling2_global_attention_decode<true>(
+            q3, r3, s3, rel, odd_pool, odd_live - 3, odd_live, extent, hd, d_rel);
+        const auto odd_unbound = inkling2_global_attention_decode<false>(
+            q3, r3, s3, rel, odd_pool, odd_live - 3, odd_live, extent, hd, d_rel);
+        check(bits_equal(odd_bound, odd_unbound),
+              "non-256-aligned page fallback differs from unbound control at hd=" + std::to_string(hd));
+
+        // Poisoned causal tail must not leak into >26-dispatch carry merge for T=3.
+        const auto clean = inkling2_global_attention_decode<true>(
+            q3, r3, s3, rel, pool, live_rows - 3, live_rows, extent, hd, d_rel);
+        const auto poison = mx::full({poison_rows, kv_heads, hd},
+                                     std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        pool.append(poison, poison);
+        const auto after_poison = inkling2_global_attention_decode<true>(
+            q3, r3, s3, rel, pool, live_rows - 3, pool.length(), extent, hd, d_rel);
+        check(bits_equal(after_poison, clean),
+              "bound multi-token carry merge read poisoned causal tail at hd=" + std::to_string(hd));
+    }
+    std::cout << "PASS: global_verify_bound_merge_carry (max_ulp=0)\n";
 }
 
 void test_mtp_ring_wrap_and_rope() {
@@ -1877,6 +1996,7 @@ int main(int argc, char** argv) {
     test_w1_global_page_binding();
     test_global_decode_merge_routes();
     test_global_merge_carry();
+    test_global_verify_bound_merge_carry();
     test_nax_remote_decode();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();

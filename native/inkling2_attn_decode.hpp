@@ -71,7 +71,7 @@ inline constexpr char kDecodeSplitPass1Grid[] = R"metal(        const int ring_c
 
         const int p_q = start_pos + qi;
 )metal";
-inline constexpr char kDecodeSplitPass1Body[] = R"metal(        const int split_hi_raw = split_lo + 255;
+inline constexpr char kDecodeSplitPass1Loop[] = R"metal(        const int split_hi_raw = split_lo + 255;
         int k_lo = max(split_lo, base_pos);
         int k_hi = min(split_hi_raw, base_pos + valid_k_rows - 1);
         if constexpr (CAUSAL) {
@@ -169,8 +169,9 @@ inline constexpr char kDecodeSplitPass1Body[] = R"metal(        const int split_
                 m_run[g] = m_new;
             }
         }
+        )metal";
 
-        if constexpr (FINALIZE) {
+inline constexpr char kDecodeSplitPass1Store[] = R"metal(        if constexpr (FINALIZE) {
             #pragma unroll
             for (int g = 0; g < GQA_RATIO; ++g) {
                 const int h_q = kv_h * GQA_RATIO + g;
@@ -223,6 +224,23 @@ inline constexpr char kDecodeSplitPass1Body[] = R"metal(        const int split_
         }
         )metal";
 
+inline constexpr char kDecodeSplitPass1PackedStore[] = R"metal(        #pragma unroll
+        for (int g = 0; g < GQA_RATIO; ++g) {
+            const int h_q = kv_h * GQA_RATIO + g;
+            const size_t idx = (size_t(split_id) * t_len + qi) * num_q_heads + h_q;
+            device float* dst = partials + idx * (HEAD_DIM + 4);
+            if (lid == 0) {
+                dst[HEAD_DIM] = m_run[g];
+                dst[HEAD_DIM + 1] = l_run[g];
+            }
+            if constexpr (ELEMS == 4) {
+                reinterpret_cast<device float4*>(dst)[lid] = acc4[g];
+            } else {
+                dst[lid] = acc1[g];
+            }
+        }
+        )metal";
+
 // Pass 1: 1-SG zero-barrier GQA Split-K kernel for contiguous KV page or SWA ring.
 // Each simdgroup handles one (qi, kv_h, split) and all GQA_RATIO query heads in registers.
 // When q_len is 2..8, TG has q_len simdgroups marching lockstep over the same KV block in L1.
@@ -244,7 +262,7 @@ inline std::vector<Array> decode_split_pass1_metal(
         const int split_base = params[5];
         const int valid_k_rows = params[6];
 )metal" + kDecodeSplitPass1Grid + R"metal(        const int split_lo = split_base + split_id * 256;
-)metal" + kDecodeSplitPass1Body,
+)metal" + kDecodeSplitPass1Loop + kDecodeSplitPass1Store,
         kDecodeVecHeader, true);
 
     const int t_len = q.shape(0);
@@ -732,60 +750,62 @@ inline std::string select_page_buffers(std::vector<std::string>& inputs, int pag
 }
 
 inline mx::fast::CustomKernelFunction make_paged_decode_split_pass1(int pages) {
-    std::vector<std::string> inputs{"q", "r", "sink", "rel_proj_t"};
+    std::vector<std::string> inputs{"q", "r", "rel_proj_t"};
     const auto select = select_page_buffers(inputs, pages, "k_buf", "v_buf");
     inputs.push_back("params");
     return vf::metal_kernel(
         "vf_inkling2_paged_decode_split_p1_" + std::to_string(pages), inputs,
-        {"m_part", "l_part", "acc_part", "out_bf16"},
+        {"partials"},
         std::string(kDecodeSplitPass1Declarations) + R"metal(        const int page_rows = params[5];
 )metal" + kDecodeSplitPass1Grid + R"metal(        const int splits_per_page = page_rows / 256;
         const int page = split_id / splits_per_page;
         const int base_pos = params[4] + page * page_rows;
         const int valid_k_rows = min(page_rows, params[6] - page * page_rows);
         const int split_lo = base_pos + (split_id % splits_per_page) * 256;
-        )metal" + select + kDecodeSplitPass1Body,
+        )metal" + select + kDecodeSplitPass1Loop + kDecodeSplitPass1PackedStore,
         kDecodeVecHeader, true);
 }
 
-inline std::vector<Array> paged_decode_split_pass1(
-    const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t,
+inline Array paged_decode_split_pass1(
+    const Array& q, const Array& r, const Array& rel_proj_t,
     const PagedKvPool& pool, int first_page, int pages, int valid_rows,
     int start_pos, int rel_extent, int num_splits, int head_dim, int d_rel, int gqa_ratio,
     bool has_rel_bias) {
+    const int t_len = q.shape(0);
     if (head_dim != 32 && head_dim != 128) {
         throw std::invalid_argument("Inkling2 decode attention requires head_dim 32 or 128");
     }
+    if (pages < 1 || pages > kGlobalBatchPages || t_len < 1 || t_len > 8) {
+        throw std::invalid_argument("Inkling2 paged decode requires 1..8 pages and 1..8 query rows");
+    }
     static const auto kernels = [] {
         std::vector<mx::fast::CustomKernelFunction> out;
-        out.reserve(kGlobalBatchPages - 1);
-        for (int n = 2; n <= kGlobalBatchPages; ++n) out.push_back(make_paged_decode_split_pass1(n));
+        out.reserve(kGlobalBatchPages);
+        for (int n = 1; n <= kGlobalBatchPages; ++n) out.push_back(make_paged_decode_split_pass1(n));
         return out;
     }();
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
     const int page_rows = pool.page_rows();
     const int32_t params[] = {
-        1, num_q_heads, num_kv_heads, start_pos, first_page * page_rows, page_rows,
+        t_len, num_q_heads, num_kv_heads, start_pos, first_page * page_rows, page_rows,
         valid_rows, 0, 0, rel_extent, num_splits
     };
-    std::vector<Array> args{q, r, sink, rel_proj_t};
-    args.reserve(5 + 2 * pages);
+    std::vector<Array> args{q, r, rel_proj_t};
+    args.reserve(4 + 2 * pages);
     for (int i = 0; i < pages; ++i) {
         const auto& page = pool.raw_page(static_cast<size_t>(first_page + i));
         args.push_back(page.k);
         args.push_back(page.v);
     }
     args.emplace_back(params, mx::Shape{11}, mx::int32);
-    const mx::Shape ml_sh{num_splits, 1, num_q_heads};
-    return kernels[pages - 2](
-        args, {ml_sh, ml_sh, {num_splits, 1, num_q_heads, head_dim}, {1}},
-        {mx::float32, mx::float32, mx::float32, mx::bfloat16},
-        {32 * num_splits, num_kv_heads, 1}, {32, 1, 1},
+    const int sg_y = std::min(t_len, 8);
+    return kernels[static_cast<size_t>(pages - 1)](
+        args, {{num_splits, t_len, num_q_heads, head_dim + 4}}, {mx::float32},
+        {32 * num_splits, sg_y * num_kv_heads, 1}, {32, sg_y, 1},
         {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio},
-         {"IS_RING", false}, {"CAUSAL", true}, {"HAS_REL_BIAS", has_rel_bias},
-         {"HAS_SINK", true}, {"FINALIZE", false}},
-        std::nullopt, false, {});
+         {"IS_RING", false}, {"CAUSAL", true}, {"HAS_REL_BIAS", has_rel_bias}},
+        std::nullopt, false, {})[0];
 }
 
 // Global decode uses one query per stream. MTP shares rotated ring tiles across draft queries.
@@ -1129,7 +1149,7 @@ inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& 
         }
         return out;
     }();
-    Array carry = mx::zeros({t_len, heads, head_dim + 4}, mx::float32);
+    Array carry = mx::zeros({1}, mx::float32);
     for (size_t i = 0; i < parts.size(); i += buffers_per_merge) {
         const int n = static_cast<int>(std::min<size_t>(buffers_per_merge, parts.size() - i));
         const bool last = i + n == parts.size();
@@ -1541,7 +1561,7 @@ inline bool nax_sdpa_available() {
            !(setting && std::string_view(setting) == "0") && nax_sdpa_self_test();
 }
 
-template <bool BindPages = false>
+template <bool BindPages = true>
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
@@ -1559,7 +1579,7 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
         std::vector<Array> chunks;
         for (int off = 0; off < t_len; off += 8) {
             const int take = std::min(8, t_len - off);
-            chunks.push_back(inkling2_global_attention_decode(
+            chunks.push_back(inkling2_global_attention_decode<BindPages>(
                 mx::slice(q, {off, 0, 0}, {off + take, num_q_heads, head_dim}),
                 mx::slice(r, {off, 0, 0}, {off + take, num_q_heads, d_rel}),
                 mx::slice(sink, {off, 0}, {off + take, num_q_heads}),
@@ -1601,6 +1621,38 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
             p1[0], p1[1], p1[2], sink, splits, t_len, num_q_heads, head_dim, true);
     }
 
+    const int remote_end = start_pos - rel_extent;
+    if constexpr (BindPages) {
+        if (active_pages > 2 && page_rows % kDecodeSplitBlockK == 0) {
+            std::vector<Array> parts;
+            parts.reserve(static_cast<size_t>((active_pages + attn_decode_detail::kGlobalBatchPages - 1) /
+                                              attn_decode_detail::kGlobalBatchPages + 1));
+            for (int p = 0; p < active_pages;) {
+                const int page_start = p * page_rows;
+                int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
+                if (rows <= 0) break;
+                const bool is_remote = page_start + rows - 1 <= remote_end;
+                int pages = 1;
+                // Keep one relative-bias specialization per dispatch and preserve page-local split boundaries.
+                while (pages < attn_decode_detail::kGlobalBatchPages && pages < active_pages - p &&
+                       rows == pages * page_rows) {
+                    const int next = p + pages;
+                    const int valid = pool.page_valid_rows(static_cast<size_t>(next), end_pos);
+                    if (valid <= 0 || (next * page_rows + valid - 1 <= remote_end) != is_remote) break;
+                    rows += valid;
+                    ++pages;
+                }
+                const int splits = (rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
+                parts.push_back(attn_decode_detail::paged_decode_split_pass1(
+                    q, r, rel_proj_t, pool, p, pages, rows, start_pos, rel_extent,
+                    splits, head_dim, d_rel, gqa_ratio, !is_remote));
+                p += pages;
+            }
+            return attn_decode_detail::merge_bound_partials(
+                parts, sink, t_len, num_q_heads, head_dim, true);
+        }
+    }
+
     std::vector<Array> m_parts;
     std::vector<Array> l_parts;
     std::vector<Array> acc_parts;
@@ -1609,43 +1661,22 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
     acc_parts.reserve(static_cast<size_t>(active_pages));
     int total_splits = 0;
 
-    const int pages_per_dispatch = BindPages && t_len == 1 && page_rows % kDecodeSplitBlockK == 0
-        ? attn_decode_detail::kGlobalBatchPages : 1;
-    const int remote_end = start_pos - rel_extent;
-    for (int p = 0; p < active_pages;) {
+    for (int p = 0; p < active_pages; ++p) {
         const int page_start = p * page_rows;
-        int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
+        const int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
         if (rows <= 0) break;
         const bool is_remote = page_start + rows - 1 <= remote_end;
-        int pages = 1;
-        // Keep one relative-bias specialization per dispatch and preserve page-local split boundaries.
-        while (pages < pages_per_dispatch && pages < active_pages - p && rows == pages * page_rows) {
-            const int next = p + pages;
-            const int valid = pool.page_valid_rows(static_cast<size_t>(next), end_pos);
-            if (valid <= 0 || (next * page_rows + valid - 1 <= remote_end) != is_remote) break;
-            rows += valid;
-            ++pages;
-        }
         const int splits = (rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
-        const auto launch = [&] {
-            if (pages > 1) {
-                return attn_decode_detail::paged_decode_split_pass1(
-                    q, r, sink, rel_proj_t, pool, p, pages, rows, start_pos, rel_extent,
-                    splits, head_dim, d_rel, gqa_ratio, !is_remote);
-            }
-            const auto& raw = pool.raw_page(static_cast<size_t>(p));
-            return attn_decode_detail::decode_split_pass1_metal(
-                q, r, sink, rel_proj_t, raw.k, raw.v,
-                start_pos, page_start, page_start, rows, 0, 0, rel_extent, splits,
-                head_dim, d_rel, gqa_ratio,
-                false, true, !is_remote, true, false);
-        };
-        auto p1 = launch();
+        const auto& raw = pool.raw_page(static_cast<size_t>(p));
+        auto p1 = attn_decode_detail::decode_split_pass1_metal(
+            q, r, sink, rel_proj_t, raw.k, raw.v,
+            start_pos, page_start, page_start, rows, 0, 0, rel_extent, splits,
+            head_dim, d_rel, gqa_ratio,
+            false, true, !is_remote, true, false);
         m_parts.push_back(std::move(p1[0]));
         l_parts.push_back(std::move(p1[1]));
         acc_parts.push_back(std::move(p1[2]));
         total_splits += splits;
-        p += pages;
     }
 
     Array m_all = m_parts.size() == 1 ? m_parts[0] : mx::concatenate(m_parts, 0);

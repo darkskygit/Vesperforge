@@ -957,11 +957,30 @@ void test_w1_page_binding_in_trunk() {
     (void)forward_prefill(model, base, prefix, vf::precision::exact);
     auto decode = base;
     auto prefill = base;
+    // Repack control global KV to 512-row pages (2 pages <= 2, unbound per-page path) while
+    // keeping identical 256-row split boundaries (256 + 256 + 17) against the 3-page bound path.
+    int global_slots = 0;
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        auto& slot = prefill.kv_slot(cid);
+        if (!slot.is_global) continue;
+        ++global_slots;
+        auto [k_all, v_all] = slot.global_pool.read_all(prefix_len);
+        PagedKvPool repacked(slot.global_pool.num_kv_heads(), slot.global_pool.head_dim(),
+                             2 * cfg.kv_page_rows, cfg.max_position_embeddings);
+        repacked.append(k_all, v_all);
+        slot.global_pool = std::move(repacked);
+    }
+    check(global_slots > 0, "expected at least one global KV slot");
     std::vector<Inkling2Session*> lanes{&decode};
     constexpr int32_t token = 11;
-    // A one-token prefill uses the same trunk with per-page global attention.
     const auto control = forward_prefill(model, prefill, {&token, 1}, vf::precision::exact);
     const auto actual = forward_decode_batch(model, lanes, {&token, 1}, vf::precision::exact);
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        if (!decode.kv_slot(cid).is_global) continue;
+        check(decode.kv_slot(cid).global_pool.page_count() == 3 &&
+                  prefill.kv_slot(cid).global_pool.page_count() == 2,
+              "expected 3 bound pages vs 2 unbound control pages");
+    }
     check(bits_equal(actual, control), "W1 page binding changed trunk logits");
     check(decode.position() == prefix_len + 1 && prefill.position() == decode.position(),
           "W1 page binding changed session position");

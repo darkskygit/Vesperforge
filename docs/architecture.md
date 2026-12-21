@@ -320,12 +320,15 @@ Relative attention runs without RoPE across 40 sliding windows in 1,040 row
 rings and eight global caches in 4,096 row pages using tiled FlashAttention
 prefill (Metal 4 NAX and Metal 3 SIMD fallback) and 1-simdgroup Split-K GQA
 decode/verify, including batched multi-lane SWA and global decode.
-Single-stream, single-token global decode binds up to eight pages per first-pass
-dispatch, with groups split at the relative-bias boundary. Multi-token verify
-builds and concatenates partials per page. Single-stream, verify and batched
-global merges fold 256-row partials in ascending order. For 128-wide heads
-they prefetch eight partials at a time. The batched merge keeps that order
-when it carries the running state across launches. Distant
+On the default SIMT path, single-stream global decode and multi-token verify
+bind up to eight pages per first-pass dispatch when `active_pages > 2` and
+`page_rows % 256 == 0`, with groups split at the relative-bias boundary, and
+merge their packed 256-row partials directly without concatenation. Calls with
+two or fewer pages or unaligned page sizes stay on the per-page concatenation
+route, and the optional NAX remote candidate dispatches ahead of SIMT when
+enabled. Single-stream, verify and batched global merges fold 256-row partials
+in ascending order. For 128-wide heads they prefetch eight partials at a time.
+Bound merges keep that order when they carry the running state across launches. Distant
 global pages skip relative logits. The exact path uses per-row projections
 through 32 rows. Wider prefill uses `matmul`, sorted expert gathers, linear-time fused route reduction, final-visit double-FIR-4
 light-cone pruning, and intermediate chunk unembed skipping. The optional three
