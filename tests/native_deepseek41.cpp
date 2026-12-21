@@ -8194,17 +8194,18 @@ void test_sparse_split_nax_decode() {
     auto verify_pair = [&](const std::vector<SparseAttnLane>& lanes, const Array& sink,
                            const Array* q_batched, const Array* topk_batched,
                            const Array* freqs_ptr, int rdim, const std::string& label,
-                           bool expect_nax, bool check_all_zero = false) {
+                           bool expect_nax, bool check_all_zero = false,
+                           SparseDecodeNax sparse_nax = SparseDecodeNax::wide) {
         const int h_cnt = q_batched ? q_batched->shape(1) : lanes[0].q.shape(1);
         const int d_cnt = q_batched ? q_batched->shape(2) : lanes[0].q.shape(2);
         const auto before = calls();
         auto exact_out = sparse_attn_split_gpu(lanes, sink, swa_gs, global_gs, q_batched, topk_batched,
-                                               freqs_ptr, rdim, false);
+                                               freqs_ptr, rdim);
         mx::eval(exact_out);
         require_true(calls() == before, label + ": exact path must not invoke NAX");
 
         auto nax_out = sparse_attn_split_gpu(lanes, sink, swa_gs, global_gs, q_batched, topk_batched,
-                                             freqs_ptr, rdim, true);
+                                             freqs_ptr, rdim, sparse_nax);
         mx::eval(nax_out);
         const uint64_t delta = calls() - before;
         if (!expect_nax) {
@@ -8251,13 +8252,19 @@ void test_sparse_split_nax_decode() {
             sq_ref += static_cast<double>(rv) * rv;
         }
         const double rel_l2 = (sq_ref > 0.0) ? std::sqrt(sq_err / sq_ref) : std::sqrt(sq_err);
+        if (sparse_nax == SparseDecodeNax::all_rows) {
+            std::printf("  [Sparse Decode NAX operator] %s exact_hits=0 sparse_hits=%llu max_abs=%.6g rms_rel=%.4f%%\n",
+                        label.c_str(), static_cast<unsigned long long>(delta), max_abs, 100 * rel_l2);
+            require_true(max_abs < 0.005f && rel_l2 < 0.005, label + ": candidate exceeded tolerance");
+            return;
+        }
         require_true(max_abs <= 5e-3f, label + ": max_abs exceeded tolerance");
         require_true(rel_l2 <= 5e-3, label + ": rel_L2 exceeded tolerance");
     };
 
     const Array empty_q(0.0f);
-    // 1. Narrow widths W=1, 4, 15 fall back to 0-ULP scalar split, and W=16, 32 take NAX.
-    for (int width : {1, 4, 15, 16, 32}) {
+    // 1. Compare the wide gate and the candidate on shared and independent KV buffers.
+    for (int width : {1, 4, 6, 15, 16, 32}) {
         const bool expect_nax = has_nax && width >= kVerifyNaxMinRows;
         for (bool shared_kv : {false, true}) {
             const int kv_count = shared_kv ? 1 : width;
@@ -8288,8 +8295,12 @@ void test_sparse_split_nax_decode() {
                 lanes.push_back({empty_q, swas[ki], globs[ki], mx::slice(topk, {w, 0}, {w + 1, topk_k}),
                                  inv_freqs, pos, 128, ring_size, pos - 127, 0, true, true});
             }
-            verify_pair(lanes, sink, &q, &topk, &inv_freqs, rope_dim,
-                        "nax-split W=" + std::to_string(width) + (shared_kv ? " shared" : " indep"), expect_nax);
+            const auto label = "R=" + std::to_string(width) + (shared_kv ? " shared" : " independent");
+            verify_pair(lanes, sink, &q, &topk, &inv_freqs, rope_dim, label, expect_nax);
+            if (width <= 6) {
+                verify_pair(lanes, sink, &q, &topk, &inv_freqs, rope_dim, label, has_nax,
+                            false, SparseDecodeNax::all_rows);
+            }
         }
     }
 
@@ -8481,11 +8492,11 @@ void test_sparse_split_nax_decode() {
                 require_true(compare_exact_bf16(poison_out, unaligned_out, tag + " unaligned slice").equal,
                              tag + " unaligned slice parity");
 
-                // Exact GPU reference check against sparse_attn_split_gpu(..., false), plus R<16 gate fallback check.
+                // Check the exact split reference and the wide route fallback below 16 rows.
                 auto exact_ref = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
-                                                       &q_adv, &tk_adv, &inv_freqs, rope_dim, false);
+                                                       &q_adv, &tk_adv, &inv_freqs, rope_dim);
                 auto gated_ref = sparse_attn_split_gpu(clean_lanes, sink_adv, swa_gs, global_gs,
-                                                       &q_adv, &tk_adv, &inv_freqs, rope_dim, true);
+                                                       &q_adv, &tk_adv, &inv_freqs, rope_dim, SparseDecodeNax::wide);
                 mx::eval(exact_ref, gated_ref);
                 require_true(compare_exact_bf16(exact_ref, gated_ref, tag + " R<16 gate fallback").equal,
                              tag + " R<16 gate must fall back to 0-ULP scalar split");
@@ -8665,7 +8676,7 @@ void test_sparse_split_nax_decode() {
 
             // Explicitly verify chunk-boundary rows (first, straddled 42/43 and 85/86, last) against stock attention.
             auto nax128 = sparse_attn_split_gpu(lanes128, sink_adv, swa_gs, global_gs,
-                                                &q128, &tk128, &inv_freqs, rope_dim, true);
+                                                &q128, &tk128, &inv_freqs, rope_dim, SparseDecodeNax::wide);
             mx::eval(nax128);
             for (int row : {0, 42, 43, 85, 86, 127}) {
                 const auto& l = lanes128[static_cast<size_t>(row)];
@@ -9246,6 +9257,131 @@ void install_trellis_test_weights(Model& model, int first_layer) {
     model.weights.finalize_trellis();
 }
 
+void test_sparse_decode_nax_candidate() {
+    auto cfg = Config::mini_4();
+    cfg.hidden_size = 128;
+    cfg.q_lora_rank = 128;
+    cfg.moe_inter_dim = 128;
+    cfg.num_heads = 64;
+    cfg.head_dim = 512;
+    cfg.rope_head_dim = 64;
+    cfg.o_groups = 4;
+    cfg.engram_layers.clear();
+    const bool has_nax = sparse_attn_split_nax_supported(
+        cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size, cfg.global_kv_group_size);
+    constexpr auto candidate = vf::precision::c_ds41_sparse_decode_nax;
+    const auto saved_calls = nax_sparse_split_calls();
+    nax_sparse_split_calls() = 0;
+    require_true(prewarm_decode(cfg, vf::precision::exact) == 0, "exact plan must not prewarm sparse decode NAX");
+    require_true((prewarm_decode(cfg, candidate) > 0) == has_nax, "candidate sparse decode NAX prewarm");
+    require_true(nax_sparse_split_calls() == 0, "prewarm must not count as decode");
+
+    for (bool trellis_weights : {false, true}) {
+        const std::string quant = trellis_weights ? "oQ2.5h" : "oQ4e";
+        auto model = build_mini_model(cfg, 9881u);
+        if (trellis_weights) {
+            install_trellis_test_weights(model, 0);
+        } else {
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                const auto key = model.layer_key(layer) + ".attn.wq_a";
+                auto packed = mx::quantize(model.weights.get(key + ".weight"), 64, 4, "affine");
+                model.weights.tensors.at(key + ".weight") = std::move(packed[0]);
+                insert_tensor(model.weights, key + ".scales", std::move(packed[1]));
+                insert_tensor(model.weights, key + ".biases", std::move(packed[2]));
+                model.weights.overrides[key] = {64, 4};
+                model.weights.modes[key] = QuantMode::affine;
+            }
+        }
+
+        const SnapshotIdentity id{9883u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+        Session seed(cfg);
+        std::vector<Session*> seed_lanes{&seed};
+        std::vector<Array> seed_logits;
+        std::vector<int32_t> prompt(static_cast<size_t>(cfg.window_size) + 4);
+        std::iota(prompt.begin(), prompt.end(), 11);
+        forward_prefill_cohort(model, seed_lanes, {{prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, seed_logits);
+        const auto blocks = export_blocks(seed, id);
+        const auto anchor = export_anchor(seed, id);
+
+        const auto run = [&](int width, int rows, std::string_view route, auto&& step) {
+            const auto invoke = [&](vf::precision::Plan plan) {
+                std::vector<Session> sessions;
+                sessions.reserve(static_cast<size_t>(width));
+                std::vector<Session*> lanes;
+                for (int i = 0; i < width; ++i) {
+                    auto& session = sessions.emplace_back(cfg);
+                    import_snapshot(session, blocks, anchor, id);
+                    lanes.push_back(&session);
+                }
+                Array logits(0.0f);
+                step(lanes, plan, logits);
+                mx::eval(logits);
+                return logits;
+            };
+
+            const auto label = quant + " " + std::string(route) + " R=" + std::to_string(rows);
+            nax_sparse_split_calls() = 0;
+            const Array exact_out = invoke(vf::precision::exact);
+            require_true(nax_sparse_split_calls() == 0, label + ": exact plan used sparse NAX");
+            const auto projection_hits = verify_nax_dense_calls;
+            const auto moe_hits = verify_nax_seg_calls;
+            const auto woa_hits = woa8_qmm_calls;
+            const Array candidate_out = invoke(candidate);
+            const auto hits = nax_sparse_split_calls();
+            require_true((hits > 0) == has_nax, label + ": sparse NAX dispatch");
+            require_true(verify_nax_dense_calls == projection_hits && verify_nax_seg_calls == moe_hits &&
+                         woa8_qmm_calls == woa_hits, label + ": candidate enabled a projection or MoE route");
+            nax_sparse_split_calls() = 0;
+            const Array replay = invoke(vf::precision::exact);
+            require_true(nax_sparse_split_calls() == 0 &&
+                         compare_exact_f32(exact_out, replay, label).equal, label + ": exact replay drifted");
+            if (!has_nax) {
+                require_true(compare_exact_f32(exact_out, candidate_out, label).equal,
+                             label + ": fallback drifted");
+            }
+
+            double sq_error = 0.0, sq_ref = 0.0;
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < exact_out.size(); ++i) {
+                const float ref = exact_out.data<float>()[i];
+                const float actual = candidate_out.data<float>()[i];
+                require_true(std::isfinite(actual), label + ": non-finite candidate logit");
+                const double error = static_cast<double>(actual) - ref;
+                max_abs = std::max(max_abs, static_cast<float>(std::abs(error)));
+                sq_error += error * error;
+                sq_ref += static_cast<double>(ref) * ref;
+            }
+            const double rms_rel = sq_ref > 0.0 ? std::sqrt(sq_error / sq_ref) : std::sqrt(sq_error);
+            std::printf("  [Sparse Decode NAX] %s exact_hits=0 sparse_hits=%llu max_abs=%.6g rms_rel=%.4f%%\n",
+                        label.c_str(), static_cast<unsigned long long>(hits), max_abs, 100 * rms_rel);
+        };
+
+        for (int rows : {1, 4, 6}) {
+            std::vector<int32_t> tokens(static_cast<size_t>(rows));
+            std::iota(tokens.begin(), tokens.end(), 19);
+            run(rows, rows, "decode", [&](auto& lanes, auto plan, Array& logits) {
+                forward_decode_batch(model, lanes, tokens, nullptr, nullptr, plan, logits, false);
+            });
+            run(1, rows, "single verify", [&](auto& lanes, auto plan, Array& logits) {
+                (void)forward_verify_step(model, *lanes[0], tokens, nullptr, nullptr, plan, 1, {},
+                                          &logits, false, nullptr);
+            });
+            if (rows > 1) {
+                run(2, rows, "cohort verify", [&](auto& lanes, auto plan, Array& logits) {
+                    const auto target = std::span(tokens);
+                    const std::array<VerifyCohortLane, 2> verify{{
+                        {lanes[0], target.first(1), {}, 1, {}},
+                        {lanes[1], target.subspan(1), {}, 1, {}},
+                    }};
+                    (void)forward_verify_cohort(model, verify, nullptr, plan, &logits, false);
+                });
+            }
+        }
+    }
+    nax_sparse_split_calls() = saved_calls;
+}
+
 void test_trellis_full_model_end_to_end_zero_ulp() {
     auto cfg = Config::mini_4();
     cfg.hidden_size = 128;
@@ -9786,6 +9922,7 @@ int main(int argc, char** argv) {
         test_gate_f_production_gpu_and_quant();
         test_sparse_nax_prefill();
         test_sparse_split_nax_decode();
+        test_sparse_decode_nax_candidate();
         test_verify_nax_affine_woa_row_boundary();
         test_verify_nax_readout_engram_indexer();
         test_verify_nax_narrow_projection_and_rollback();

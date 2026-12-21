@@ -233,6 +233,13 @@ NAX single-pass sparse attention (`H = 64, D = 512`), the wider set of matrix pr
 (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`, `shared_experts` and admitted `WOA8` layers) and
 segmented NAX routed MoE (`gate_up`, optional down rotation, `seg_down` and `indexed_sum`
 for eligible 2- and 3-bit group-64 banks).
+Set `VESPERFORGE_CANDIDATE_PLAN=C_DS41_SPARSE_DECODE_NAX` to use only the
+single-pass attention kernel on supported NAX GPUs from one target row, including
+single-token decode, decode cohorts and copy or DSpark target verification. This
+candidate leaves projection, routed MoE and readout dispatch to their existing
+plans. Installing it prewarms sparse attention variants for cohorts of up to six
+lanes. Default `auto`, default `fast` and `--precision exact` keep their
+existing routes.
 DSpark drafting, sampled lanes and zero-copy
 `SessionTransaction` rollback to `Plan::EXACT` keep their existing bit-exact paths. By default, prefill skips
 expired upper decoder layers outside the trailing replay window and replays the

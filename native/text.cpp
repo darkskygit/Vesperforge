@@ -129,6 +129,7 @@ using DeepSeekEngramPrefetch = void (*)(const void*, const DeepSeekEngramLane*, 
 struct Model {
     mutable Weights weights;
     std::optional<dsv41::Model> deepseek;
+    mutable std::once_flag deepseek_sparse_decode_nax_prewarm;
     std::optional<bailing::BailingModel> bailing;
     std::optional<inkling2::Inkling2Model> inkling2;
     inkling2::SnapshotIdentity inkling2_identity;
@@ -1372,7 +1373,7 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
 }
 
 inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) {
-    const auto allowed = prefill ? precision::c_ds41_prefill : precision::c_ds41_verify_nax;
+    const auto allowed = prefill ? precision::c_ds41_prefill : precision::ds41_decode_nax;
     return (plan & ~allowed) == precision::exact;
 }
 
@@ -1411,7 +1412,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     std::vector<dsv41::Session*> sessions{&session};
     Array scores(0.0f);
     if (decoding) {
-        const auto decode_plan = sampled_readout ? (plan & ~precision::c_ds41_verify_nax) : plan;
+        const auto decode_plan = sampled_readout ? (plan & ~precision::ds41_decode_nax) : plan;
         const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled()
             && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
@@ -2948,7 +2949,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     const auto engram = deepseek_engram(model, inputs);
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
-    const auto decode_plan = sample ? (plan & ~precision::c_ds41_verify_nax) : plan;
+    const auto decode_plan = sample ? (plan & ~precision::ds41_decode_nax) : plan;
     const bool maintain_dspark = !any_multimodal && deepseek_dspark_enabled()
         && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
@@ -8255,6 +8256,22 @@ extern "C" void vf_dsv41_dspark_stats(const void* session_handle, uint64_t* out)
     out[5] = (state.model.deepseek && state.model.deepseek->config.has_dspark()) ? 1u : 0u;
 }
 
+extern "C" int vf_dsv41_prewarm_decode(const void* handle, uint32_t plan,
+                                       char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto& model = *static_cast<const vf::Model*>(handle);
+        if (model.deepseek && (plan & vf::precision::c_ds41_sparse_decode_nax)) {
+            std::call_once(model.deepseek_sparse_decode_nax_prewarm, [&] {
+                (void)vf::dsv41::prewarm_decode(model.deepseek->config, plan);
+            });
+        }
+    });
+}
+
+extern "C" uint64_t vf_dsv41_sparse_decode_nax_hits() noexcept {
+    return vf::dsv41::nax_sparse_split_calls();
+}
+
 extern "C" uint64_t vf_dsv41_nax_sparse_prefill_calls() noexcept {
     return vf::dsv41::nax_sparse_prefill_calls().load(std::memory_order_relaxed);
 }
@@ -8330,7 +8347,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
                         sampled->params.presence_penalty != 0.0f)) {
             throw std::invalid_argument("DeepSeek copy step does not support presence_penalty");
         }
-        const auto target_plan = sampled ? (effective_plan & ~vf::precision::c_ds41_verify_nax) : effective_plan;
+        const auto target_plan = sampled ? (effective_plan & ~vf::precision::ds41_decode_nax) : effective_plan;
         const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k().value_or(state.deepseek_copy_window.drafts());
         const int cap_left = ds.context_limit - ds.cursor;

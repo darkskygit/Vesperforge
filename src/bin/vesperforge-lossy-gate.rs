@@ -36,7 +36,8 @@ use vesperforge::{
     precision::{ModelKind, Plan, VfHealth},
     protocol::SamplingSpec,
     text::{DualStats, MTP_VERIFY_ROWS, SavepointId, TextModel, TextSession,
-        dsv41_nax_sparse_prefill_calls, dsv41_verify_nax_hits, nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
+        dsv41_nax_sparse_prefill_calls, dsv41_sparse_decode_nax_hits, dsv41_verify_nax_hits,
+        nax_verify_qmv_calls_by_width as nax_verify_calls_by_width,
         nax_verify_sdpa_calls_by_width},
 };
 
@@ -312,6 +313,14 @@ impl Gate {
         self.plan.contains(Plan::C_DS41_VERIFY_NAX)
     }
 
+    fn dsv41_sparse_decode(&self) -> bool {
+        self.plan.contains(Plan::C_DS41_SPARSE_DECODE_NAX)
+    }
+
+    fn max_probe_width(&self) -> usize {
+        if self.dsv41_wide() || self.dsv41_sparse_decode() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 }
+    }
+
     fn batch_decode(
         &self, lanes: &mut [(&mut TextSession<'_>, u32)], health: Option<&mut [VfHealth]>,
         capture: Option<i32>,
@@ -384,7 +393,7 @@ impl Gate {
         } else {
             TextModel::load(&self.model_path)?
         };
-        if self.dsv41_wide() && loaded.kind() != ModelKind::DeepSeek41 {
+        if (self.dsv41_wide() || self.dsv41_sparse_decode()) && loaded.kind() != ModelKind::DeepSeek41 {
             return Err("DeepSeek verify NAX probes require a DeepSeek-V4.1 model".into());
         }
         if let Some((manifest, quant, target)) = &self.draft {
@@ -830,7 +839,7 @@ impl Gate {
         if steps == 0 {
             return Err("width needs at least one step".into());
         }
-        let max_width = if self.dsv41_wide() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 };
+        let max_width = self.max_probe_width();
         validate_widths(widths, max_width)?;
         if self.dsv41_wide() && !widths.iter().any(|&width| width >= DEEPSEEK_WIDE_ROWS) {
             return Err(format!("DeepSeek verify NAX probes require a width of at least {DEEPSEEK_WIDE_ROWS}").into());
@@ -1341,7 +1350,7 @@ impl Gate {
         max_tokens: usize,
     ) -> Result<Value> {
         let chat = self.chat.as_ref().ok_or("session_batch requires a model directory with tokenizer.json")?;
-        let max_width = if self.dsv41_wide() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 };
+        let max_width = self.max_probe_width();
         if !(1..=max_width).contains(&items.len()) {
             return Err(format!("session_batch requires 1 to {max_width} items").into());
         }
@@ -1497,7 +1506,7 @@ impl Gate {
         max_tokens: usize,
     ) -> Result<Value> {
         let chat = self.chat.as_ref().ok_or("session_prefix_batch requires tokenizer.json")?;
-        let max_width = if self.dsv41_wide() { DEEPSEEK_MAX_WIDE_ROWS } else { 4 };
+        let max_width = self.max_probe_width();
         if !(1..=max_width).contains(&lanes.len()) || lanes.iter().any(|l| l.questions.is_empty()) {
             return Err(format!("session_prefix_batch requires 1 to {max_width} non-empty prefix lanes").into());
         }
@@ -5295,6 +5304,8 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                 gate.verify_steps.set(0);
                 gate.max_verify_rows.set(0);
                 let ds41_before = (gate.dsv41_wide() && op != "encode").then(dsv41_verify_nax_hits);
+                let sparse_decode_before = (gate.dsv41_sparse_decode() && op != "encode")
+                    .then(dsv41_sparse_decode_nax_hits);
                 let started = Instant::now();
                 let dflash_sdpa_before = (gate.draft.is_some() && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA))
                     .then(nax_verify_sdpa_calls_by_width);
@@ -5337,6 +5348,10 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                     if let Some(before) = ds41_before {
                         row["dsv41_verify_nax_hits"] = json!(dsv41_verify_nax_hits().wrapping_sub(before));
                         row["max_verify_rows"] = json!(gate.max_verify_rows.get());
+                    }
+                    if let Some(before) = sparse_decode_before {
+                        row["dsv41_sparse_decode_nax_hits"] =
+                            json!(dsv41_sparse_decode_nax_hits().wrapping_sub(before));
                     }
                     if gate.draft.is_some() && !matches!(probe, Probe::Encode { .. }) {
                         let steps = gate.verify_steps.get();

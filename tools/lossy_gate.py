@@ -561,6 +561,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
     nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"])
     nax_projections = bool(plan & catalog["masks"]["NAX_VERIFY_PROJECTIONS"])
     ds41_verify_nax = bool(plan & catalog["plans"].get("C_DS41_VERIFY_NAX", 0))
+    ds41_sparse_decode = bool(plan & catalog["plans"].get("C_DS41_SPARSE_DECODE_NAX", 0))
     dflash_sdpa = nax_sdpa and has_dflash
     dflash_qmv = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"]) and has_dflash
     if ds41_verify_nax:
@@ -598,6 +599,15 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
             "probes": len(probes),
             "missing": [r.get("id") for r in probes if not _ds41_wide_hit(r)],
         }
+    if ds41_sparse_decode:
+        probes = [r for r in records if r.get("op") != "encode" and "error" not in r]
+        summary["dsv41_sparse_decode_nax_exercised"] = {
+            "probes": len(probes),
+            "missing": [
+                r.get("id") for r in probes
+                if type(hits := r.get("dsv41_sparse_decode_nax_hits")) is not int or hits <= 0
+            ],
+        }
     if plan & catalog["plans"]["C_QWEN_DFLASH_QMM"] or dflash_sdpa or dflash_qmv:
         probes = [r for r in records if r.get("op") != "encode"]
         summary["dflash_verify_exercised"] = {
@@ -618,7 +628,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
             require_nax=nax_projections,
             require_nax_sdpa=nax_sdpa,
             dflash_sdpa=dflash_sdpa,
-            allow_wide=ds41_verify_nax,
+            allow_wide=ds41_verify_nax or ds41_sparse_decode,
         )
     if by_op["mtp"]:
         summary["mtp"] = summarize_width(
@@ -656,6 +666,10 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog):
             {"min_hits": 1, "min_verify_rows": DSV41_MIN_VERIFY_ROWS},
             exercise["probes"] > 0 and not exercise["missing"],
         ))
+    if plan & catalog["plans"].get("C_DS41_SPARSE_DECODE_NAX", 0):
+        exercise = summary.get("dsv41_sparse_decode_nax_exercised", {"probes": 0, "missing": []})
+        checks.append(check("dsv41_sparse_decode_nax_exercised", exercise, {"min_hits": 1},
+                            exercise["probes"] > 0 and not exercise["missing"]))
     if "rollback" in required:
         rollback = summary.get("rollback")
         checks.append(check("stage0_rollback_evidence", rollback and rollback["invalid"], [],
@@ -907,16 +921,17 @@ def main(argv=None):
         if "mtp" not in required:
             probes = [probe for probe in probes if probe["op"] != "mtp"]
         ds41_verify_nax = bool(plan & catalog["plans"].get("C_DS41_VERIFY_NAX", 0))
+        ds41_sparse_decode = bool(plan & catalog["plans"].get("C_DS41_SPARSE_DECODE_NAX", 0))
         widths = None
         if args.widths is not None:
             try:
                 widths = [int(width) for width in args.widths.split(",")]
             except ValueError:
                 parser.error("--widths requires a comma-separated list of integers")
-            if ds41_verify_nax:
+            if ds41_verify_nax or ds41_sparse_decode:
                 if not all(1 <= w <= DSV41_MAX_WIDE_ROWS for w in widths) or len(set(widths)) != len(widths):
                     parser.error(f"DeepSeek probe widths must be unique integers from 1 to {DSV41_MAX_WIDE_ROWS}")
-                if max(widths) < DSV41_MIN_VERIFY_ROWS:
+                if ds41_verify_nax and max(widths) < DSV41_MIN_VERIFY_ROWS:
                     parser.error(f"DeepSeek verify NAX probes require a width of at least {DSV41_MIN_VERIFY_ROWS}")
         configure_width_probes(probes, widths, ds41_verify_nax)
         if args.draft_model is not None and plan & catalog["plans"]["C_VERIFY_NAX_QMV"]:

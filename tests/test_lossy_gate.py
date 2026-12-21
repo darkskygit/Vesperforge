@@ -155,6 +155,22 @@ class PlanClassTest(unittest.TestCase):
         self.assertEqual(offline["masks"]["FAST"] & ds41_nax, 0)
         self.assertEqual(offline["masks"]["NAX_VERIFY_PROJECTIONS"] & ds41_nax, 0)
 
+    def test_dsv41_sparse_decode_nax_requires_hits_without_wide_projections(self):
+        offline = gate.load_plans(None)
+        plan = gate.parse_plan("C_DS41_SPARSE_DECODE_NAX", catalog=offline)
+        self.assertEqual(plan, 1 << 26)
+        self.assertEqual(gate.plan_class(plan, catalog=offline), "C")
+        records = [row | {"dsv41_sparse_decode_nax_hits": 4} for row in suite_records()]
+        records[3] |= width_record("width", widths=(1, 4, 6))
+        self.assertTrue(gate.receipt(plan, "C", records, catalog=offline)["pass"])
+
+        for value in (None, False, 0):
+            with self.subTest(value=value):
+                records[3]["dsv41_sparse_decode_nax_hits"] = value
+                result = gate.receipt(plan, "C", records, catalog=offline)
+                self.assertFalse(result["pass"])
+                self.assertEqual(result["summary"]["dsv41_sparse_decode_nax_exercised"]["missing"], ["width"])
+
     def test_dsv41_verify_nax_rejects_narrow_fixture_without_wide_hit_evidence(self):
         offline = gate.load_plans(None)
         plan = offline["plans"]["C_DS41_VERIFY_NAX"]

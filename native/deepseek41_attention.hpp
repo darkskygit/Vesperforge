@@ -6123,6 +6123,8 @@ inline Array sparse_attn_decode_nax_gpu(std::span<const SparseAttnLane> lanes,
     return parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
 }
 
+enum class SparseDecodeNax : int { disabled = 0, all_rows = 1, wide = kVerifyNaxMinRows };
+
 // Single-row decode attention for every lane. Returns [lanes, H, D] bf16.
 inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                    const Array& attn_sink,
@@ -6132,7 +6134,7 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                    const Array* topk_batched = nullptr,
                                    const Array* inv_freqs = nullptr,
                                    int rope_dim = 0,
-                                   bool use_nax_sparse_attn = false) {
+                                   SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
     if (lanes.empty()) throw std::invalid_argument("sparse_attn_split_gpu requires lanes");
     if (q_batched != nullptr &&
         (q_batched->ndim() != 3 || q_batched->shape(0) != static_cast<int>(lanes.size()))) {
@@ -6141,7 +6143,8 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
     const int num_heads = q_batched ? q_batched->shape(1) : lanes[0].q.shape(1);
     const int head_dim = q_batched ? q_batched->shape(2) : lanes[0].q.shape(2);
     const bool nax_active =
-        use_nax_sparse_attn && static_cast<int>(lanes.size()) >= kVerifyNaxMinRows &&
+        sparse_nax != SparseDecodeNax::disabled &&
+        static_cast<int>(lanes.size()) >= static_cast<int>(sparse_nax) &&
         sparse_attn_split_nax_supported(num_heads, head_dim, swa_gs, global_gs);
     if (nax_active) {
         auto out = sparse_attn_decode_nax_gpu(lanes, attn_sink, swa_gs, global_gs, q_batched, topk_batched,
@@ -7591,12 +7594,12 @@ inline Array attention_run_exact_rows(const std::vector<SparseAttnLane>& row_lan
                                       const Array& attn_sink,
                                       bool single_row_mqa8,
                                       bool split_attn,
-                                      bool use_nax_sparse_attn = false) {
+                                      SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
     if (split_attn && sparse_attn_split_supported(cfg.num_heads, cfg.head_dim,
                                                   cfg.swa_main_group_size, cfg.global_kv_group_size)) {
         return sparse_attn_split_gpu(row_lanes, attn_sink, cfg.swa_main_group_size, cfg.global_kv_group_size,
                                      nullptr, nullptr, &row_lanes.front().inv_freqs, cfg.rope_head_dim,
-                                     use_nax_sparse_attn);
+                                     sparse_nax);
     }
     std::vector<Array> parts;
     parts.reserve(row_lanes.size());
@@ -7626,13 +7629,13 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                           const Array& inv_freqs,
                                           bool single_row_mqa8,
                                           bool split_attn,
-                                          bool use_nax_sparse_attn = false) {
+                                          SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
     const auto row_lanes = attention_prepare_exact_rows(x_norm, q_in, wkv_in, iq_in, iw_in,
                                                         start_pos, layer, session, shared, weights,
                                                         layer_prefix, inv_freqs);
     return attention_run_exact_rows(row_lanes, start_pos, session.config,
                                     weights.get(layer_prefix + ".attn.attn_sink"),
-                                    single_row_mqa8, split_attn, use_nax_sparse_attn);
+                                    single_row_mqa8, split_attn, sparse_nax);
 }
 
 // Prepare contiguous [G, N, K] activations for grouped matrix multiplication.

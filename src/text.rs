@@ -5581,7 +5581,9 @@ impl TextSession<'_> {
 
     /// Select the precision plan for later calls. Prefill calls drop decode-only knobs.
     pub fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
-        self.plan = plan.validate().map_err(TextError::other)?;
+        let plan = plan.validate().map_err(TextError::other)?;
+        self.prewarm_decode_plan(plan)?;
+        self.plan = plan;
         self.guard_nax_width = false;
         Ok(())
     }
@@ -5601,8 +5603,18 @@ impl TextSession<'_> {
             plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
         }
         plan = plan.admit_dsv41_verify_nax(self.model.kind, self.model.has_dsv41_verify_nax());
+        self.prewarm_decode_plan(plan)?;
         self.plan = plan;
         self.guard_nax_width = guard;
+        Ok(())
+    }
+
+    fn prewarm_decode_plan(&self, plan: Plan) -> Result<(), TextError> {
+        if plan.contains(Plan::C_DS41_SPARSE_DECODE_NAX) && self.model.has_dsv41_verify_nax() {
+            native_call(|err, cap| unsafe {
+                vf_dsv41_prewarm_decode(self.model.native.as_ptr(), plan.bits(), err, cap)
+            })?;
+        }
         Ok(())
     }
 
@@ -8796,6 +8808,11 @@ pub fn dsv41_nax_sparse_prefill_calls() -> u64 {
     unsafe { vf_dsv41_nax_sparse_prefill_calls() }
 }
 
+/// Read the current thread's DeepSeek single-pass NAX sparse decode attention launches.
+pub fn dsv41_sparse_decode_nax_hits() -> u64 {
+    unsafe { vf_dsv41_sparse_decode_nax_hits() }
+}
+
 /// Read the current thread's DeepSeek segmented MoE and WOA8 verify NAX launches.
 pub fn dsv41_verify_nax_hits() -> u64 {
     unsafe { vf_dsv41_verify_nax_hits() }
@@ -8828,6 +8845,8 @@ pub fn nax_verify_sdpa_calls_by_width() -> [u64; 33] {
 }
 
 unsafe extern "C" {
+    fn vf_dsv41_prewarm_decode(model: *const c_void, plan: u32, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_dsv41_sparse_decode_nax_hits() -> u64;
     fn vf_dsv41_verify_nax_hits() -> u64;
     fn vf_dsv41_reset_verify_nax_hits();
     fn vf_text_model_has_nax_verify(model: *const c_void) -> bool;

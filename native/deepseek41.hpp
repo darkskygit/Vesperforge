@@ -214,7 +214,7 @@ void forward_prefill_cohort(const Model& model,
 
 // Decode one token per session across W >= 1 active sessions sharing weights.
 // Preserves 0-ULP parity against W = 1 when plan is exact. Greedy decode can opt into
-// C_DS41_VERIFY_NAX for eligible affine and sparse attention routes.
+// NAX candidates for eligible affine and sparse attention routes.
 void forward_decode_batch(const Model& model,
                           std::vector<Session*>& sessions,
                           const std::vector<int32_t>& tokens,
@@ -353,5 +353,8 @@ struct DecodePrewarmStats {
 
 // Compile deduplicated multi-row affine decode and shared FFN kernels at load time.
 DecodePrewarmStats prewarm_decode(const Model& model);
+
+// Compile the narrow sparse attention variants when a session installs the candidate plan.
+size_t prewarm_decode(const Config& cfg, vf::precision::Plan plan);
 
 }  // namespace vf::dsv41
