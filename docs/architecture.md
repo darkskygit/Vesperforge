@@ -338,8 +338,9 @@ directly, packs contiguous attention and controller projection banks in place
 with strided SConv/QKVR/gate consumers, and crops the readout to 200,058 tokens.
 Relative attention runs without RoPE across 40 sliding windows in 1,040 row
 rings and eight global caches in 4,096 row pages using tiled FlashAttention
-prefill (Metal 4 NAX and Metal 3 SIMD fallback) and 1-simdgroup Split-K GQA
-decode/verify, including batched multi-lane SWA and global decode.
+prefill (Metal 4 NAX and Metal 3 SIMD fallback, pairing two remote pages per
+launch) and 1-simdgroup Split-K GQA decode/verify, including batched multi-lane
+SWA and global decode.
 On the default SIMT path, single-stream global decode and multi-token verify
 bind up to eight pages per first-pass dispatch when `active_pages > 2` and
 `page_rows % 256 == 0`, with groups split at the relative-bias boundary, and

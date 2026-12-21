@@ -732,6 +732,169 @@ void test_prefill_window_specialization() {
     std::cout << "PASS: prefill_window_specialization (max_ulp=0)\n";
 }
 
+void test_global_prefill_remote_batch_0ulp() {
+    std::mt19937 rng(4096);
+    constexpr int num_q = 24;
+    constexpr int num_kv = 8;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 1024;
+    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+
+    // Page counts exercising odd/even remote pairs, near/remote rel_extent boundaries,
+    // non-64-aligned page_rows, partial q_len, and qk32/qk64 tail steps (31, 32, 33).
+    struct Case {
+        int page_rows;
+        int total_len;
+        int seq_q;
+        int start_pos;
+    };
+    const std::vector<Case> cases = {
+        {256, 256 * 5 + 37, 17, 256 * 5 + 37 - 17},               // 1 remote page + near pages
+        {256, 256 * 10 + 19, 31, 256 * 10 + 19 - 31},             // even remote pairs (6) + near pages
+        {256, 256 * 11 + 33, 33, 256 * 11 + 33 - 33},             // odd remote pages (7 = 3*2 + 1) + near pages
+        {300, 300 * 7 + 45, 24, 300 * 7 + 45 - 24},               // non-64-multiple page_rows (300 % 64 = 44)
+        {256, 256 + 31, 19, 256 + 31 + rel_extent + 64},          // first-pair finalize, tail step=31 (qk32)
+        {256, 256 + 32, 19, 256 + 32 + rel_extent + 64},          // first-pair finalize, tail step=32 (qk32)
+        {256, 256 + 33, 19, 256 + 33 + rel_extent + 64},          // first-pair finalize, tail step=33 (qk64)
+        {256, 3 * 256 + 32, 21, 3 * 256 + 32 + rel_extent + 64},  // carry-in second pair finalize, tail step=32 (qk32)
+        {256, 256 * 5 + 45, 21, 256 * 5 + 45 + rel_extent + 64},  // odd remote-only finalize (2*2 + 1)
+        // Exact rel_extent boundary on second page's last key (key 511):
+        // distance == rel_extent (remote pair) vs rel_extent - 1 (second page has relative bias).
+        {256, 256 * 2 + rel_extent + 16, 16, 256 * 2 - 1 + rel_extent},
+        {256, 256 * 2 + rel_extent + 15, 16, 256 * 2 - 1 + rel_extent - 1},
+    };
+
+    std::vector<bool> backends{false};
+    if (mx::metal::is_nax_available()) {
+        backends.push_back(true);
+    }
+
+    for (const auto& tc : cases) {
+        PagedKvPool pool(num_kv, hd, tc.page_rows, tc.total_len + tc.page_rows);
+        for (int off = 0; off < tc.total_len; off += tc.page_rows) {
+            const int n = std::min(tc.page_rows, tc.total_len - off);
+            pool.append(rand_bf16({n, num_kv, hd}, rng, 0.25f),
+                        rand_bf16({n, num_kv, hd}, rng, 0.25f));
+        }
+        // Poison the unused tail of the final page with NaN to prove unread tail safety.
+        const int rem_tail = tc.page_rows - (tc.total_len % tc.page_rows);
+        if (rem_tail > 0 && rem_tail < tc.page_rows) {
+            const Array nan_tail = mx::full({rem_tail, num_kv, hd},
+                                            std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            pool.append(nan_tail, nan_tail);
+        }
+        const Array q = rand_bf16({tc.seq_q, num_q, hd}, rng, 0.25f);
+        const Array r = rand_bf16({tc.seq_q, num_q, d_rel}, rng, 0.2f);
+        const Array sink = rand_bf16({tc.seq_q, num_q}, rng, 0.3f);
+        mx::eval({q, r, sink});
+
+        for (bool use_nax : backends) {
+            const Array ref = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, tc.start_pos, tc.total_len, rel_extent, d_rel, 1, use_nax);
+            const Array got = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, tc.start_pos, tc.total_len, rel_extent, d_rel, 2, use_nax);
+            const std::string label =
+                std::string(use_nax ? "nax " : "simd ") +
+                "page_rows=" + std::to_string(tc.page_rows) +
+                " total=" + std::to_string(tc.total_len) +
+                " start_pos=" + std::to_string(tc.start_pos) +
+                " seq_q=" + std::to_string(tc.seq_q);
+            check(mx::all(mx::isfinite(got)).item<bool>(), "batched remote prefill NaN: " + label);
+            check(bits_equal(got, ref), "batched remote prefill broke 0-ULP: " + label);
+        }
+    }
+    std::cout << "PASS: global_prefill_remote_batch_0ulp (max_ulp=0, backends="
+              << (backends.size() == 2 ? "simd+nax" : "simd") << ")\n";
+}
+
+void run_prefill_remote_probe() {
+    std::mt19937 rng(777);
+    constexpr int num_q = 24;
+    constexpr int num_kv = 8;
+    constexpr int hd = 128;
+    constexpr int d_rel = 16;
+    constexpr int rel_extent = 1024;
+    constexpr int page_rows = kDefaultKvPageRows;  // 4096
+
+    const Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.15f);
+    // 128 MiB SLC thrash buffer to guarantee cold SLC before every timed call.
+    const Array slc_buf = mx::ones({64 * 1024 * 1024}, mx::bfloat16);
+    mx::eval({rel_proj_t, slc_buf});
+    mx::synchronize();
+
+    auto thrash_slc = [&]() {
+        Array s = mx::sum(slc_buf);
+        mx::eval(s);
+        mx::synchronize();
+    };
+
+    for (int pages : {16, 32}) {
+        const int total_len = pages * page_rows;  // 64K (16p) and 128K (32p)
+        PagedKvPool pool(num_kv, hd, page_rows, total_len);
+        for (int p = 0; p < pages; ++p) {
+            pool.append(rand_bf16({page_rows, num_kv, hd}, rng, 0.2f),
+                        rand_bf16({page_rows, num_kv, hd}, rng, 0.2f));
+            const auto& raw = pool.raw_page(static_cast<size_t>(p));
+            mx::eval({raw.k, raw.v});
+        }
+        mx::synchronize();
+
+        for (int seq_q : {2048, 4096}) {
+            const int start_pos = total_len - seq_q;
+            const Array q = rand_bf16({seq_q, num_q, hd}, rng, 0.2f);
+            const Array r = rand_bf16({seq_q, num_q, d_rel}, rng, 0.2f);
+            const Array sink = rand_bf16({seq_q, num_q}, rng, 0.3f);
+            mx::eval({q, r, sink});
+            mx::synchronize();
+
+            // Warmup & strict 0-ULP verification
+            const Array out1 = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, 1);
+            const Array out2 = inkling2_global_attention_prefill(
+                q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, 2);
+            mx::eval({out1, out2});
+            mx::synchronize();
+            check(bits_equal(out2, out1), "probe 2p != 1p at 0-ULP");
+
+            // Cold-SLC ABBA timing: 5 rounds of [1, 2, 2, 1] = 10 samples per variant
+            constexpr int kRounds = 5;
+            std::vector<double> t1, t2;
+            size_t peak1 = 0, peak2 = 0;
+            auto measure_one = [&](int batch, std::vector<double>& out_ms, size_t& peak_bytes) {
+                thrash_slc();
+                mx::reset_peak_memory();
+                const auto t0 = std::chrono::steady_clock::now();
+                Array res = inkling2_global_attention_prefill(
+                    q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel, batch);
+                mx::eval(res);
+                mx::synchronize();
+                const auto t1_tp = std::chrono::steady_clock::now();
+                out_ms.push_back(std::chrono::duration<double, std::milli>(t1_tp - t0).count());
+                peak_bytes = std::max(peak_bytes, mx::get_peak_memory());
+            };
+            for (int r_idx = 0; r_idx < kRounds; ++r_idx) {
+                measure_one(1, t1, peak1);
+                measure_one(2, t2, peak2);
+                measure_one(2, t2, peak2);
+                measure_one(1, t1, peak1);
+            }
+            auto median = [](std::vector<double> v) {
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+            const double m1 = median(t1);
+            const double m2 = median(t2);
+            std::printf(
+                "PREFILL_PROBE ctx=%dK (%dp) seq_q=%d | 0-ULP=PASS | "
+                "1p=%.3f ms (peak=%.1f MiB) | 2p=%.3f ms (%+.2f%%, %.3fx, peak=%.1f MiB)\n",
+                total_len / 1024, pages, seq_q,
+                m1, peak1 / (1024.0 * 1024.0),
+                m2, (m1 - m2) / m1 * 100.0, m1 / m2, peak2 / (1024.0 * 1024.0));
+        }
+    }
+}
+
 void test_split_merge_prefetch() {
     constexpr int heads = 6;
     constexpr float nan = std::numeric_limits<float>::quiet_NaN();
@@ -1966,6 +2129,7 @@ void test_nax_remote_decode() {
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
+    bool prefill_remote_probe = false;
     bool mtp_probe = false;
     bool long_context = false;
     bool bench = false;
@@ -1973,6 +2137,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mtp-probe") == 0) mtp_probe = true;
         if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
+        if (std::strcmp(argv[i], "--prefill-remote-probe") == 0) prefill_remote_probe = true;
         if (std::strcmp(argv[i], "--1m") == 0) long_context = true;
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
         if (std::strcmp(argv[i], "--200k") == 0) include_200k = true;
@@ -1985,10 +2150,15 @@ int main(int argc, char** argv) {
         run_global_decode_probe(long_context);
         return 0;
     }
+    if (prefill_remote_probe) {
+        run_prefill_remote_probe();
+        return 0;
+    }
     test_swa_1040_real_geometry();
     test_prefill_v_tail_nan_regression();
     test_global_prefill_relative_tile_boundary();
     test_prefill_window_specialization();
+    test_global_prefill_remote_batch_0ulp();
     test_split_merge_prefetch();
     test_bound_merge_prefetch();
     test_global_4096_real_geometry();
