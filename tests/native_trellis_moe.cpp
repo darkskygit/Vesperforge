@@ -743,6 +743,7 @@ void check_decode_union_fp32_rot_and_hits() {
                     "constexpr constant bool DN = " + std::string(dn ? "true" : "false") + ";\n"
                     "constexpr constant bool COMPACT = false;\n"
                     "constexpr constant bool SINGLE_ROW = false;\n"
+                    "constexpr constant int PARTS = 1;\n"
                     "constexpr constant bool GROUPED = true;\n"
                     "constexpr constant int TABLE_STRIDE = " +
                     std::to_string(vf::dsv41::moe_fused::kMaxTableStride) + ";\n"
@@ -1325,6 +1326,25 @@ void bench_decode_union() {
 
 } // namespace
 
+void check_decode_union_parts() {
+    const auto entry = [](int n, int k) {
+        return TrellisLinearEntry{TrellisCode::T3, n, k, 512, Array(0u), Array(0u), Array(0u), Array(0u),
+                                  Array(0u), true};
+    };
+    const auto gu = entry(3072, 5120), dn = entry(5120, 1536);
+    constexpr int k_topk = 2;
+    struct Case { int rows, experts; bool compact; int gu_parts, dn_parts; };
+    for (const auto& c : {Case{8, 4096, false, 5, 3}, Case{8, 4097, false, 5, 3},
+                          Case{9, 4096, true, 1, 1}, Case{9, 4097, false, 1, 1}, Case{1, 384, false, 5, 3}}) {
+        const bool compact = gpu::decode_union_compact(c.rows, c.rows * k_topk, c.experts);
+        const std::string tag = "rows=" + std::to_string(c.rows) + " experts=" + std::to_string(c.experts);
+        require(compact == c.compact, "decode_union compact choice " + tag);
+        require(gpu::decode_union_parts(gu, c.rows, compact) == c.gu_parts, "decode_union gu parts " + tag);
+        require(gpu::decode_union_parts(dn, c.rows, compact) == c.dn_parts, "decode_union dn parts " + tag);
+    }
+    std::cout << "PASS decode_union K split only up to 8 rows without the compact table\n";
+}
+
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
@@ -1346,6 +1366,7 @@ int main(int argc, char** argv) {
         check_bank(TrellisCode::T2, TrellisCode::T2p5, 256, 256, 256, 256, true, true);
         check_bank(TrellisCode::T2p5, TrellisCode::T3, 256, 384, 256, 128, false, true);
         check_bank(TrellisCode::T3, TrellisCode::T2, 5120, 2304, 1024, 256, false, false);
+        check_decode_union_parts();
         check_decode_union();
         check_decode_union_fp32_rot_and_hits();
         check_constant_address_space_small_bank();

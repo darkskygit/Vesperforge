@@ -113,6 +113,12 @@ inline constexpr auto decode_union_source = R"metal(
     constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
 
     const uint u = threadgroup_position_in_grid.y;
+    // PARTS > 1 gives each threadgroup along grid z a run of XG segments. It stores each segment
+    // partial in y as [route, S, N] and `decode_union_finish` adds them in segment order.
+    const int part = int(threadgroup_position_in_grid.z);
+    const int split_lo = (part * S) / PARTS;
+    const int split_hi = ((part + 1) * S) / PARTS;
+    const int k_end = split_hi * XG;
     uint count = 0u;
     uint expert = 0u;
     size_t hits_base = 0u;
@@ -197,11 +203,14 @@ inline constexpr auto decode_union_source = R"metal(
         const uint xs_hit = (tid < n_hits) ? row_hits[tid] : 0u;
         const uint xs_xrow = SHARED_X ? (xs_hit / uint(TOPK)) : xs_hit;
 
-        #pragma unroll
-        for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
+        if constexpr (PARTS == 1) {
+            #pragma unroll
+            for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
+        }
 
-        auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, kc_tile, group);
-        for (int split = 0; split < S; ++split) {
+        auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(
+            wrow, split_lo * (XG / 16) + kc_tile, group);
+        for (int split = split_lo; split < split_hi; ++split) {
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
             if (tid < BM) {
@@ -219,7 +228,7 @@ inline constexpr auto decode_union_source = R"metal(
                     }
                 }
                 const int next_k = k + BK;
-                if (next_k < K) {
+                if (next_k < k_end) {
                     words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, next_k / 16 + kc_tile, group);
                 }
                 uint4 aval = uint4(0u);
@@ -239,14 +248,21 @@ inline constexpr auto decode_union_source = R"metal(
             }
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-                const int m_loc = int(acc.get_multidimensional_index(i)[1]);
+                const auto idx = acc.get_multidimensional_index(i);
+                const int m_loc = int(idx[1]);
                 if (m_loc < n_hits) {
                     const float partial_s = (acc[i] * 64.0f) - (centre * row_xsum[m_loc]);
-                    total[i] = total[i] + partial_s;
+                    if constexpr (PARTS == 1) {
+                        total[i] = total[i] + partial_s;
+                    } else {
+                        ((device float*)y)[(size_t(row_hits[m_loc]) * S + split) * N + col + sg * SN + int(idx[0])] =
+                            partial_s;
+                    }
                 }
             }
-            if (split + 1 < S) threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (split + 1 < split_hi) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        if constexpr (PARTS > 1) continue;
 
         #pragma unroll
         for (int phase = 0; phase < 2; ++phase) {
@@ -282,6 +298,59 @@ inline constexpr auto decode_union_source = R"metal(
     }
 )metal";
 
+// Adds the segment partials of one route row and 128 columns in segment order, then runs the
+// decode_union epilogue.
+inline constexpr auto decode_union_finish_source = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int BN = 128;
+    constexpr float rs_scale = as_type<float>(uint(RS_SCALE_BITS));
+    const uint hit = threadgroup_position_in_grid.y;
+    const int col = int(threadgroup_position_in_grid.x) * BN;
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float4 row4[BN / 4];
+    threadgroup float* row = (threadgroup float*)row4;
+    const device float* p = partial + size_t(hit) * S * N + col + tid;
+    float total = 0.0f;
+    for (int s = 0; s < S; ++s) total = total + p[size_t(s) * N];
+    row[tid] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdgroup_index_in_threadgroup != 0u) return;
+    const uint expert = experts[hit];
+    float zz[4];
+    trellis_exact_fwht128_row(row, rs + size_t(expert) * N, rs_scale, osign + size_t(expert) * (N / 32),
+                              col, lane, zz);
+    const int rb = 4 * int(lane);
+    if constexpr (DN) {
+        const float rw = route_w[hit];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) zz[q] *= rw;
+        trellis_store_bf16_quad((device bfloat*)y + size_t(hit) * N + col + rb, zz);
+    } else {
+        *(device float4*)((device float*)y + size_t(hit) * N + col + rb) = float4(zz[0], zz[1], zz[2], zz[3]);
+    }
+)metal";
+
+// Threadgroups per expert that keep a decode_union launch from ending in a long single-wave tail.
+inline constexpr int union_target_tiles = 128;
+
+// Widest batch that splits K. Wider batches keep one part and the fused epilogue.
+inline constexpr int union_split_max_rows = 8;
+
+inline bool decode_union_compact(int rows, int total_routes, int experts) {
+    return rows > 1 &&
+        (rows > 8 || total_routes > dsv41::moe_fused::kSmallMaxRoutes) &&
+        experts <= dsv41::moe_fused::kCompactMaxExperts;
+}
+
+// Number of K parts per expert tile. One part keeps the fused epilogue.
+inline int decode_union_parts(const TrellisLinearEntry& tr, int rows, bool compact) {
+    if (compact || rows > union_split_max_rows) return 1;
+    const int segments = tr.k / trellis::rotation_group(tr.rot_in);
+    const int tiles = tr.n / 128;
+    return std::clamp((union_target_tiles + tiles / 2) / tiles, 1, segments);
+}
+
 inline const std::string& decode_union_header() {
     static const std::string header = std::string(
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
@@ -303,17 +372,30 @@ inline Array decode_union(const TrellisLinearEntry& tr, const std::vector<Array>
     const auto spec = trellis::parameters(tr.code);
     const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
-    return kernel(
+    const int parts = decode_union_parts(tr, total_routes / routes.topk, compact);
+    const int segments = tr.k / xg;
+    const auto stage_type = parts == 1 ? output_type : mx::float32;
+    auto out = kernel(
         {tr.words, rotated[0], rotated[1], tr.rscale, tr.osign, routes.weights, table, route_hits},
-        {{total_routes, tr.n}}, {output_type},
-        {tr.n, u_cap, 1}, {trellis::threads, 1, 1},
-        {{"Y", output_type}, {"K", tr.k}, {"N", tr.n}, {"XG", xg},
+        {parts == 1 ? mx::Shape{total_routes, tr.n} : mx::Shape{total_routes * segments, tr.n}}, {stage_type},
+        {tr.n, u_cap, parts}, {trellis::threads, 1, 1},
+        {{"Y", stage_type}, {"PARTS", parts}, {"K", tr.k}, {"N", tr.n}, {"XG", xg},
          {"W", static_cast<int>(tr.code)}, {"STEP", spec.step}, {"FINE", spec.fine},
          {"TOPK", routes.topk}, {"SHARED_X", shared_x}, {"DN", dn},
          {"COMPACT", compact}, {"SINGLE_ROW", single_row},
          {"GROUPED", tr.grouped_words},
          {"TABLE_STRIDE", dsv41::moe_fused::kMaxTableStride},
          {"CENTRE_BITS", std::bit_cast<int>(spec.centre)},
+         {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
+        std::nullopt, false, mx::Device::gpu)[0];
+    if (parts == 1) return out;
+    static const auto finish = vf::metal_kernel(
+        "trellis_moe_decode_union_finish", {"partial", "rs", "osign", "route_w", "experts"}, {"y"},
+        decode_union_finish_source, decode_union_header());
+    return finish(
+        {out, tr.rscale, tr.osign, routes.weights, routes.experts},
+        {{total_routes, tr.n}}, {output_type}, {tr.n, total_routes, 1}, {trellis::threads, 1, 1},
+        {{"Y", output_type}, {"N", tr.n}, {"S", segments}, {"DN", dn},
          {"RS_SCALE_BITS", std::bit_cast<int>(rs_scale)}},
         std::nullopt, false, mx::Device::gpu)[0];
 }
@@ -340,10 +422,7 @@ inline Array trellis_moe_decode_union(const TrellisExpertBank& bank, const Array
     auto flat_ids = mx::contiguous(mx::reshape(ids, {-1}));
     auto flat_weights = mx::contiguous(mx::reshape(weights, {-1}));
     const bool single_row = (rows == 1);
-    const bool use_compact =
-        !single_row &&
-        (rows > 8 || total_routes > dsv41::moe_fused::kSmallMaxRoutes) &&
-        bank.num_experts <= dsv41::moe_fused::kCompactMaxExperts;
+    const bool use_compact = decode_union_compact(rows, total_routes, bank.num_experts);
     if (!single_row && !use_compact && total_routes > dsv41::moe_fused::kSmallMaxRoutes) {
         return trellis_moe_decode(bank, x_in, ids, weights, limit);
     }
