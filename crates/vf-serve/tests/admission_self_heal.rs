@@ -6,6 +6,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use vesperforge::context_store::memory::MemoryStore;
 use vesperforge::governor::DualGateBudget;
 use vesperforge::precision::{Plan, PrecisionMode};
 use vesperforge::text_engine::{LaneSpec, Opened, Readout, SessionOpen};
@@ -103,6 +104,7 @@ struct MockHostState {
     paused: bool,
 }
 
+#[derive(Default)]
 struct MockHost(Arc<Mutex<MockHostState>>);
 
 impl HostMemory for MockHost {
@@ -134,6 +136,16 @@ impl HostMemory for MockHost {
     }
 }
 
+fn engine_with_host(
+    config: AdmissionConfig,
+    registry: ModelRegistry,
+    host: MockHost,
+) -> AdmissionEngine {
+    let mut engine = AdmissionEngine::new(config, registry).unwrap();
+    engine.set_host_memory(Box::new(host));
+    engine
+}
+
 fn take_events(state: &Arc<Mutex<MockHostState>>) -> Vec<String> {
     std::mem::take(&mut state.lock().unwrap().events)
 }
@@ -144,12 +156,12 @@ fn l0a_reclaims_with_active_text_lane_respects_1s_cooldown_and_cross_thread_safe
     spec_a.l1_reclaimable_bytes = 0;
     let spec_b = model_spec("b", 8 * MIB, 8 * MIB);
     let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         device_sample: Some(RESERVE),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
     // Admit one active text lane on `a`.
@@ -203,8 +215,8 @@ fn l0b_pauses_before_reclaim_prefers_live_resample_and_resumes_only_when_unblock
         events: Vec::new(),
     }));
     {
-        let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
-        engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+        let mut engine =
+            engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
         engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
         let (_, actions) = engine.enqueue(req("a", LANE, 10), 10, RESERVE).unwrap();
@@ -244,7 +256,8 @@ fn l1_evicts_bystander_idle_then_busy_then_self_and_returns_early_on_os_shortfal
     idle_spec.l1_reclaimable_bytes = 2 * MIB;
 
     let registry = ModelRegistry::new(vec![self_spec, busy_spec, idle_spec]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost::default());
     engine.mark_preloaded("self_m", 16 * MIB, 16 * MIB, 1, 0, 0).unwrap();
     engine.mark_preloaded("busy_m", 16 * MIB, 16 * MIB, 1, 0, 0).unwrap();
     engine.mark_preloaded("idle_m", 16 * MIB, 16 * MIB, 1, 0, 0).unwrap();
@@ -278,7 +291,7 @@ fn l2_aged_waiter_overrides_min_residency_while_preserving_zero_progress_guard()
 
     let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
     let budget = default_budget(30 * MIB);
-    let mut engine = AdmissionEngine::new(admission_config(budget), registry).unwrap();
+    let mut engine = engine_with_host(admission_config(budget), registry, MockHost::default());
 
     // Load `a` at t=0 and serve 1 request so `served_since_load == 1`.
     engine.mark_preloaded("a", 20 * MIB, 20 * MIB, 1, 0, 0).unwrap();
@@ -309,7 +322,7 @@ fn l2_aged_waiter_overrides_min_residency_while_preserving_zero_progress_guard()
     spec_c.min_residency_override_ms = Some(30_000);
     let spec_d = model_spec("d", 20 * MIB, 20 * MIB);
     let reg2 = ModelRegistry::new(vec![spec_c, spec_d]).unwrap();
-    let mut eng2 = AdmissionEngine::new(admission_config(budget), reg2).unwrap();
+    let mut eng2 = engine_with_host(admission_config(budget), reg2, MockHost::default());
     eng2.mark_preloaded("c", 20 * MIB, 20 * MIB, 1, 0, 0).unwrap();
     // Queue a waiter on `c` while blocked on OS so `c` has `served_since_load == 0 && has_waiters`.
     let _ = eng2.enqueue(req("c", LANE, 1), 1, RESERVE).unwrap();
@@ -329,7 +342,8 @@ fn l2_pure_os_evicts_one_lru_at_a_time_and_mixed_prunes_to_wired_and_peak() {
     spec_c.min_residency_override_ms = Some(0);
 
     let registry = ModelRegistry::new(vec![spec_a, spec_b, spec_c]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost::default());
     engine.mark_preloaded("a", 16 * MIB, 16 * MIB, 1, 10, 10).unwrap();
     engine.mark_preloaded("b", 16 * MIB, 16 * MIB, 1, 20, 20).unwrap();
     engine.mark_preloaded("c", 16 * MIB, 16 * MIB, 1, 30, 30).unwrap();
@@ -362,7 +376,7 @@ fn l3_internal_hard_deadlock_fast_fails_immediately_at_0ms() {
     // Cap = 44 MiB: pinned(20) + target.min(10) + LANE(4) = 34 <= 44 (passes static preflight),
     // but target is loaded with measured resident 42 MiB -> target(42) + LANE(4) = 46 > 44!
     let budget = default_budget(44 * MIB);
-    let mut engine = AdmissionEngine::new(admission_config(budget), registry).unwrap();
+    let mut engine = engine_with_host(admission_config(budget), registry, MockHost::default());
     engine.mark_preloaded("pin", 20 * MIB, 20 * MIB, 1, 0, 0).unwrap();
     engine.mark_preloaded("target", 22 * MIB, 22 * MIB, 1, 0, 0).unwrap();
 
@@ -386,12 +400,12 @@ fn l3_internal_hard_deadlock_fast_fails_immediately_at_0ms() {
 #[test]
 fn l3_pure_os_shortfall_settles_5s_resets_on_progress_and_fast_fails_after_final_l0a() {
     let registry = ModelRegistry::new(vec![model_spec("a", 8 * MIB, 8 * MIB)]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         device_sample: Some(RESERVE - 16 * MIB),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
     // Enqueue at t=100 with 20 MiB OS shortfall (os_avail = RESERVE - 16 MiB, need 4 MiB lane -> short 20 MiB).
@@ -433,12 +447,12 @@ fn l3_pure_os_shortfall_settles_5s_resets_on_progress_and_fast_fails_after_final
 #[test]
 fn l3_final_l0a_recheck_at_settle_expiry_admits_when_memory_recovers() {
     let registry = ModelRegistry::new(vec![model_spec("a", 8 * MIB, 8 * MIB)]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         device_sample: Some(RESERVE),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
     let (_, actions) = engine.enqueue(req("a", LANE, 100), 100, RESERVE).unwrap();
@@ -464,7 +478,8 @@ fn l3_never_fast_fails_while_bystander_is_in_min_residency_or_grant_active() {
     spec_b.switch_aging_ms = 20_000;
 
     let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(30 * MIB)), registry).unwrap();
+    let mut engine =
+        engine_with_host(admission_config(default_budget(30 * MIB)), registry, MockHost::default());
     engine.mark_preloaded("a", 20 * MIB, 20 * MIB, 1, 0, 0).unwrap();
 
     // `b` needs wired memory while `a` is inside 30s min_residency: must NOT L3 fast-fail!
@@ -565,12 +580,14 @@ static PROCESS_PAUSE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 #[tokio::test]
 async fn coordinator_virtual_clock_drives_l3_fast_fail_deterministically_without_sleep() {
     let _pause_guard = PROCESS_PAUSE_LOCK.lock().await;
+    let snapshots = MemoryStore::process(1024);
     let clock_ms = Arc::new(AtomicU64::new(1_000));
     let clock = {
         let clock_ms = clock_ms.clone();
         Arc::new(move || clock_ms.load(Ordering::Acquire))
     };
-    let os_avail = Arc::new(AtomicU64::new(RESERVE));
+    // Keep the OS below its reserve after the rejected request leaves the queue.
+    let os_avail = Arc::new(AtomicU64::new(RESERVE - MIB));
     let avail_fn = {
         let os_avail = os_avail.clone();
         move || os_avail.load(Ordering::Acquire)
@@ -663,18 +680,25 @@ async fn coordinator_virtual_clock_drives_l3_fast_fail_deterministically_without
 
     server.abort();
     let _ = server.await;
+
+    assert!(snapshots.paused());
+
+    // Restore headroom and wait for the device thread to resume snapshots.
+    os_avail.store(RESERVE + GIB, Ordering::Release);
+    app.device.tick_admission_for_test(0).await.unwrap();
+    assert!(!snapshots.paused(), "snapshots should resume after memory is available");
     drop(app);
 }
 
 #[test]
 fn l3_head_cancellation_resets_watch_and_expiry_cascades_across_same_queue() {
     let registry = ModelRegistry::new(vec![model_spec("a", 8 * MIB, 8 * MIB)]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         device_sample: Some(RESERVE - 16 * MIB),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
     // Enqueue 3 unsolvable waiters at t=100.
@@ -721,7 +745,8 @@ fn l3_hard_shortfall_exceeding_global_reclaimable_total_fast_fails_even_with_l1(
 
     let registry = ModelRegistry::new(vec![pinned, target]).unwrap();
     // Cap = 44 MiB: pinned(20, L1=2) + target(22) + lane(8) = 50 > 44 (shortfall = 6 MiB > 2 MiB max L1).
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(44 * MIB)), registry).unwrap();
+    let mut engine =
+        engine_with_host(admission_config(default_budget(44 * MIB)), registry, MockHost::default());
     engine.mark_preloaded("pin", 20 * MIB, 20 * MIB, 1, 0, 0).unwrap();
     engine.mark_preloaded("target", 22 * MIB, 22 * MIB, 1, 0, 0).unwrap();
 
@@ -752,12 +777,12 @@ fn directed_cold_eviction_failure_runs_l3_and_unblocks_other_models() {
     let spec_c = model_spec("c", 8 * MIB, 8 * MIB);
 
     let registry = ModelRegistry::new(vec![spec_a, spec_b, spec_c]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         device_sample: Some(RESERVE + 10 * MIB),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 16 * MIB, 16 * MIB, 1, 0, 0).unwrap();
 
     // Enqueue cold model `b` (needs 16 MiB OS, only 10 MiB above reserve): evicts `a` with directed_target = Some("b").
@@ -791,7 +816,8 @@ fn directed_cold_eviction_failure_runs_l3_and_unblocks_other_models() {
 #[test]
 fn single_tick_admit_deducts_os_headroom_per_granted_lane() {
     let registry = ModelRegistry::new(vec![model_spec("a", 8 * MIB, 8 * MIB)]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost::default());
     engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
     // Queue two 4 MiB lanes while OS is at RESERVE (blocked).
@@ -813,7 +839,7 @@ fn single_tick_admit_deducts_os_headroom_per_granted_lane() {
 
 #[test]
 fn memory_store_pause_is_refcounted_and_inherited_by_new_stores() {
-    use vesperforge::context_store::memory::{MemoryStore, set_paused_all};
+    use vesperforge::context_store::memory::set_paused_all;
 
     let _pause_guard = PROCESS_PAUSE_LOCK.blocking_lock();
 
@@ -842,13 +868,13 @@ fn memory_store_pause_is_refcounted_and_inherited_by_new_stores() {
 #[test]
 fn single_tick_resample_still_deducts_pending_os_committed_in_same_round() {
     let registry = ModelRegistry::new(vec![model_spec("a", 8 * MIB, 8 * MIB)]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         // Raw OS sample stays RESERVE + 6 MiB (before the newly admitted 4 MiB lane allocates).
         device_sample: Some(RESERVE + 6 * MIB),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
 
     // Queue two 4 MiB lanes at t=10 when OS is at RESERVE (blocked).
@@ -887,12 +913,12 @@ fn hard_wired_fast_fail_does_not_cascade_reject_smaller_os_waiter_behind_it() {
 
     let registry = ModelRegistry::new(vec![pinned, target]).unwrap();
     // Cap = 48 MiB: pin(20) + target(22) = 42 MiB -> 6 MiB wired/peak headroom left.
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(48 * MIB)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         device_sample: Some(RESERVE),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(48 * MIB)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("pin", 20 * MIB, 20 * MIB, 1, 0, 0).unwrap();
     engine.mark_preloaded("target", 22 * MIB, 22 * MIB, 1, 0, 0).unwrap();
 
@@ -955,13 +981,13 @@ fn manual_load_timeout_does_not_leak_committed_os_into_next_passive_pressure_tic
     spec_b.load_timeout_ms = 5_000;
 
     let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
-    let mut engine = AdmissionEngine::new(admission_config(default_budget(1 << 40)), registry).unwrap();
     let host_state = Arc::new(Mutex::new(MockHostState {
         // On the next tick's L0a resample, raw OS headroom recovers above RESERVE (RESERVE + 8 MiB).
         device_sample: Some(RESERVE + 8 * MIB),
         ..Default::default()
     }));
-    engine.set_host_memory(Box::new(MockHost(host_state.clone())));
+    let mut engine =
+        engine_with_host(admission_config(default_budget(1 << 40)), registry, MockHost(host_state.clone()));
     engine.mark_preloaded("a", 16 * MIB, 16 * MIB, 1, 0, 0).unwrap();
 
     // Start manual load of `b` (32 MiB) at t=100 with plenty of OS headroom.
