@@ -154,6 +154,11 @@ void test_all_shapes_zero_ulp() {
 
         // 2. Layer-entry hc_mixes_and_pre_norm vs stock (BF16 norm weight)
         auto entry_bf = ds::hc_mixes_and_pre_norm(h, hc_fn, hc_scale, hc_base, pre_in, nw_bf16, cfg, true);
+        if (n <= 8) {
+            require_true(entry_bf.mix.pre.has_primitive() &&
+                             std::string_view(entry_bf.mix.pre.primitive().name()) == "Dsv41HcDecodeFused",
+                         tag + " hc_mixes_and_pre_norm must dispatch Dsv41HcDecodeFused");
+        }
         auto ref_x_bf = ds::rms_norm_stock(ds::hc_pre_stock(h, pre_in), nw_bf16, cfg.norm_eps);
         require_bits_equal(entry_bf.x_norm, ref_x_bf, tag + " hc_mixes_and_pre_norm x_out bf16w");
         require_bits_equal(entry_bf.mix.pre, mix_stock.pre, tag + " hc_mixes_and_pre_norm pre bf16w");

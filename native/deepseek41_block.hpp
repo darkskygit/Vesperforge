@@ -512,7 +512,6 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
                                              bool exact_lanes) {
     constexpr int hc = 4;
     constexpr int dim = 5120;
-    constexpr int k_dim = hc * dim;
     const int n = validate_hc_mixes_inputs(h, hc_fn, hc_scale, hc_base, cfg);
     if (n <= 0 || cfg.hc_mult != hc || cfg.hidden_size != dim ||
         mx::default_device() != mx::Device::gpu ||
@@ -530,17 +529,17 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
     auto w_c = mx::contiguous(norm_weight);
     auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
 
+    auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
+    auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
     if (n > 8) {
-        auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
-        auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
         auto res = detail::hc_pre_mixes_prefill_gpu(
             h_bf, fn_f32, sc_f32, bs_f32, pre_c, w_c, n, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
         return {{res[0], res[1], res[2]}, res[3]};
     }
 
-    auto [x_out, rsqrt_val] = detail::hc_pre_norm_rms_gpu(h_bf, pre_c, w_c, n, cfg.norm_eps);
-    auto proj = detail::hc_proj_tiled_gpu(h_bf, fn_f32, n, k_dim);
-    return {hc_split_sinkhorn(proj, rsqrt_val, hc_scale, hc_base, n, cfg), x_out};
+    auto res = detail::hc_pre_mixes_decode_gpu(
+        h_bf, fn_f32, sc_f32, bs_f32, pre_c, w_c, n, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+    return {{res[0], res[1], res[2]}, res[3]};
 }
 
 inline Array hc_post_stock(const Array& x, const Array& residual, const Array& post, const Array& comb) {
@@ -1672,6 +1671,14 @@ inline Array moe_forward_routed(const Array& x,
         weights.quant(w1).bits == weights.quant(w3).bits;
     auto sh_act = shared_ffn::project_shared_w13_swiglu(
         weights, x, sp, cfg.swiglu_limit, exact_lanes, use_verify_nax || narrow_nax_w13);
+    if (!sh_act) {
+        if (const auto* tr1 = weights.trellis_linear(w1);
+            tr1 != nullptr && x.dtype() == mx::bfloat16) {
+            if (const auto* tr3 = weights.trellis_linear(w3)) {
+                sh_act = trellis::project_paired_swiglu(*tr1, *tr3, x, cfg.swiglu_limit);
+            }
+        }
+    }
     if (!sh_act) {
         const auto shared_gate_up = [&](const std::string& key) {
             return narrow_nax_w13 ? narrow_verify_nax_project(weights, x, key)

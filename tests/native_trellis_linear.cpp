@@ -2,6 +2,7 @@
 // Also links native/deepseek41.cpp to exercise the decode readout.
 // See trellis_linear.hpp and THIRD_PARTY.md for the FITQ and oMLX source hashes.
 
+#include "../native/deepseek41_block.hpp"
 #include "../native/deepseek41_linear.hpp"
 #include "../native/trellis_reference.hpp"
 #include "deepseek41_fixture.hpp"
@@ -871,25 +872,30 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     require(gpu::nax_fuses_rotation(3, 2048, 512), "m_cap=3 kr=2048 must fuse rotation");
     require(!gpu::nax_fuses_rotation(4, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
     require(!gpu::nax_fuses_rotation(6, 2048, 512), "m_cap=6 kr=2048 must use device rotation");
-    // Verify nax_split_k and nax_rows_supported (K=2304 -> KR=2304, N=128, rot=512/2048/8192).
+    // Verify nax_split_k and nax_rows_supported across legal Trellis dense shapes.
     {
         std::mt19937 rng(777);
-        for (const auto& [shape, want_kr] : {
-                 std::pair{Shape{128, 512, 128}, 512},
-                 std::pair{Shape{128, 1024, 512}, 1024},
-                 std::pair{Shape{128, 1280, 256}, 1280},
-                 std::pair{Shape{128, 2048, 2048}, 2048},
-                 std::pair{Shape{128, 2304, 256}, 2304},
-                 std::pair{Shape{128, 5120, 1024}, 1024},
-                 std::pair{Shape{128, 8192, 4096}, 2048},
-                 std::pair{Shape{128, 8192, 8192}, 2048},
-                 std::pair{Shape{5120, 2304, 256}, 2304},
+        for (const Shape shape : {
+                 Shape{128, 512, 128},
+                 Shape{128, 1024, 512},
+                 Shape{128, 1280, 256},
+                 Shape{128, 2048, 2048},
+                 Shape{128, 2304, 256},
+                 Shape{128, 5120, 1024},
+                 Shape{128, 8192, 4096},
+                 Shape{128, 8192, 8192},
+                 Shape{5120, 2304, 256},
              }) {
             vf::TrellisLinearEntry tr{
                 TrellisCode::T2p5, shape.n, shape.k, shape.rot,
                 Array(0), Array(0), Array(0), Array(0), Array(0),
             };
-            require(gpu::nax_split_k(tr) == want_kr, "nax_split_k mismatch");
+            const int xg = gpu::rotation_group(shape.rot);
+            for (int r : {1, 4, 6, 16}) {
+                const int kr = gpu::nax_split_k(tr, r);
+                require(kr > 0 && shape.k % kr == 0 && kr % 128 == 0 && kr % xg == 0,
+                        "nax_split_k returned illegal kr");
+            }
             require(gpu::nax_rows_supported(tr), "nax_rows_supported must accept all legal Trellis dense shapes");
         }
         // Repeated consecutive nax_rows calls (batched in one eval and sequential evals) must not
@@ -947,6 +953,148 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
     for (const auto index : {2, 3, 4, 5, 7}) test_nax_poisoned_pool(shapes[index]);
     test_nax_poisoned_pool(Shape{5120, 5120, 1024});
     test_nax_signed_zero_bits();
+
+    // Test NaxPairedSwigluPrimitive 0-ULP parity across shapes, same/diff isign, and rows 1..16.
+    {
+        std::mt19937 rng(919);
+        for (const Shape shape : {Shape{256, 1280, 256}, Shape{256, 2304, 256},
+                                  Shape{2304, 5120, 1024}, Shape{256, 4096, 2048}}) {
+            for (const bool same_isign : {true, false}) {
+                vf::Weights w;
+                add_trellis_weights(w, "w1", TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
+                add_trellis_weights(w, "w3", TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
+                auto tr1 = *w.trellis_linear("w1");
+                auto tr3 = *w.trellis_linear("w3");
+                if (same_isign) {
+                    tr3.isign = tr1.isign;
+                    tr3.signs_concat = mx::concatenate({mx::reshape(tr1.isign, {shape.k / 32}),
+                                                        mx::reshape(tr3.osign, {shape.n / 32})}, 0);
+                }
+                mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
+                          tr3.words, tr3.rscale, tr3.signs_concat});
+                require(gpu::same_input_signs(tr1, tr3) == same_isign, "same_input_signs mismatch");
+                for (const int rows : {1, 2, 4, 6, 8, 16}) {
+                    std::vector<Bf> bx(size_t(rows) * shape.k);
+                    for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                    const Array x(bx.data(), {rows, shape.k}, mx::bfloat16);
+                    for (const float limit : {0.0f, 7.0f}) {
+                        const uint64_t before = gpu::nax_paired_swiglu_calls;
+                        const auto got = gpu::project_paired_swiglu(tr1, tr3, x, limit);
+                        require(got.has_value(), "project_paired_swiglu must dispatch");
+                        require(gpu::nax_paired_swiglu_calls > before, "nax_paired_swiglu_calls must increment");
+                        const auto g = gpu::dense_decode(tr1, x);
+                        const auto u = gpu::dense_decode(tr3, x);
+                        const auto ref = vf::dsv41::swiglu_clamped_bf16(g, u, limit, mx::bfloat16);
+                        mx::eval({*got, ref});
+                        equal_bits({got->data<Bf>(), got->size()}, {ref.data<Bf>(), ref.size()},
+                                   "paired_swiglu N=" + std::to_string(shape.n) +
+                                       " K=" + std::to_string(shape.k) +
+                                       " rot=" + std::to_string(shape.rot) +
+                                       " same=" + std::to_string(same_isign) +
+                                       " M=" + std::to_string(rows) +
+                                       " lim=" + std::to_string(int(limit)));
+                    }
+                }
+            }
+        }
+        // Single-split (NSPLIT == 1) paired SwiGLU coverage: fused (K=rot=512) and device-rotated (K=8704, rot=512, rows=8).
+        struct SingleSplitCase {
+            Shape shape;
+            int rows;
+            bool expect_fused;
+        };
+        for (const SingleSplitCase& tc : {SingleSplitCase{Shape{256, 512, 512}, 4, true},
+                                          SingleSplitCase{Shape{256, 512, 512}, 6, true},
+                                          SingleSplitCase{Shape{256, 512, 512}, 8, false},
+                                          SingleSplitCase{Shape{256, 8704, 512}, 8, false}}) {
+            for (const bool same_isign : {true, false}) {
+                vf::Weights w;
+                add_trellis_weights(w, "w1", TrellisCode::T2p5, tc.shape.n, tc.shape.k, tc.shape.rot, rng);
+                add_trellis_weights(w, "w3", TrellisCode::T2p5, tc.shape.n, tc.shape.k, tc.shape.rot, rng);
+                auto tr1 = *w.trellis_linear("w1");
+                auto tr3 = *w.trellis_linear("w3");
+                if (same_isign) {
+                    tr3.isign = tr1.isign;
+                    tr3.signs_concat = mx::concatenate({mx::reshape(tr1.isign, {tc.shape.k / 32}),
+                                                        mx::reshape(tr3.osign, {tc.shape.n / 32})}, 0);
+                }
+                mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
+                          tr3.words, tr3.rscale, tr3.signs_concat});
+                require(gpu::nax_split_k(tr1, tc.rows) == tc.shape.k, "single-split case must use kr == K");
+                require(gpu::nax_can_fuse_rotation(tr1, tc.rows, tc.shape.k) == tc.expect_fused,
+                        "single-split case fused flag mismatch");
+                require(gpu::same_input_signs(tr1, tr3) == same_isign, "single-split same_input_signs mismatch");
+                std::vector<Bf> bx(size_t(tc.rows) * tc.shape.k);
+                for (auto& v : bx) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x(bx.data(), {tc.rows, tc.shape.k}, mx::bfloat16);
+                for (const float limit : {0.0f, 7.0f}) {
+                    const uint64_t before = gpu::nax_paired_swiglu_calls;
+                    const auto got = gpu::project_paired_swiglu(tr1, tr3, x, limit);
+                    require(got.has_value(), "single-split project_paired_swiglu must dispatch");
+                    require(gpu::nax_paired_swiglu_calls > before, "single-split nax_paired_swiglu_calls must increment");
+                    const auto g = gpu::dense_decode(tr1, x);
+                    const auto u = gpu::dense_decode(tr3, x);
+                    const auto ref = vf::dsv41::swiglu_clamped_bf16(g, u, limit, mx::bfloat16);
+                    mx::eval({*got, ref});
+                    equal_bits({got->data<Bf>(), got->size()}, {ref.data<Bf>(), ref.size()},
+                               "paired_swiglu_s1 N=" + std::to_string(tc.shape.n) +
+                                   " K=" + std::to_string(tc.shape.k) +
+                                   " rot=" + std::to_string(tc.shape.rot) +
+                                   " same=" + std::to_string(same_isign) +
+                                   " M=" + std::to_string(tc.rows) +
+                                   " lim=" + std::to_string(int(limit)));
+                }
+            }
+        }
+
+        // Lazy (unevaluated) broadcast, transpose, and slice regression tests for fused rotation inputs.
+        {
+            for (const Shape shape : {Shape{256, 512, 512}, Shape{256, 1280, 256}}) {
+                vf::Weights w;
+                add_trellis_weights(w, "w1", TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
+                add_trellis_weights(w, "w3", TrellisCode::T2p5, shape.n, shape.k, shape.rot, rng);
+                auto tr1 = *w.trellis_linear("w1");
+                auto tr3 = *w.trellis_linear("w3");
+                tr3.isign = tr1.isign;
+                tr3.signs_concat = mx::concatenate({mx::reshape(tr1.isign, {shape.k / 32}),
+                                                    mx::reshape(tr3.osign, {shape.n / 32})}, 0);
+                mx::eval({tr1.words, tr1.rscale, tr1.signs_concat,
+                          tr3.words, tr3.rscale, tr3.signs_concat});
+
+                std::vector<Bf> row1(size_t(shape.k));
+                for (auto& v : row1) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x_row(row1.data(), {1, shape.k}, mx::bfloat16);
+                const Array x_bcast = mx::broadcast_to(x_row, {4, shape.k});
+
+                std::vector<Bf> cols(size_t(shape.k) * 4);
+                for (auto& v : cols) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x_col(cols.data(), {shape.k, 4}, mx::bfloat16);
+                const Array x_trans = mx::transpose(x_col);
+
+                std::vector<Bf> wide(size_t(4) * (shape.k + 64));
+                for (auto& v : wide) v = Bf(float(int(rng() % 2047) - 1023) / 1024.0f);
+                const Array x_wide(wide.data(), {4, shape.k + 64}, mx::bfloat16);
+                const Array x_slice = mx::slice(x_wide, {0, 32}, {4, shape.k + 32});
+
+                for (const auto& [name, x_lazy] : std::vector<std::pair<std::string, Array>>{
+                         {"bcast", x_bcast}, {"trans", x_trans}, {"slice", x_slice}}) {
+                    // Do NOT eval x_lazy before calling nax_rows / project_paired_swiglu.
+                    const auto got_lin = gpu::nax_rows(tr1, x_lazy);
+                    const auto ref_lin = gpu::dense_decode(tr1, mx::contiguous(x_lazy));
+                    const auto got_sw = gpu::project_paired_swiglu(tr1, tr3, x_lazy, 7.0f);
+                    require(got_sw.has_value(), "lazy " + name + " project_paired_swiglu must dispatch");
+                    const auto ref_sw = vf::dsv41::swiglu_clamped_bf16(
+                        ref_lin, gpu::dense_decode(tr3, mx::contiguous(x_lazy)), 7.0f, mx::bfloat16);
+                    mx::eval({got_lin, ref_lin, *got_sw, ref_sw});
+                    equal_bits({got_lin.data<Bf>(), got_lin.size()}, {ref_lin.data<Bf>(), ref_lin.size()},
+                               "lazy_" + name + "_nax_rows K=" + std::to_string(shape.k));
+                    equal_bits({got_sw->data<Bf>(), got_sw->size()}, {ref_sw.data<Bf>(), ref_sw.size()},
+                               "lazy_" + name + "_paired_swiglu K=" + std::to_string(shape.k));
+                }
+            }
+        }
+        std::cout << "NAX paired w1/w3+SwiGLU 0-ULP parity passed\n";
+    }
 }
 
 } // namespace

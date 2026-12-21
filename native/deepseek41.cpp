@@ -2413,6 +2413,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_moe_nax;
     uint64_t saved_trellis_moe_exact_prefill;
     uint64_t saved_trellis_rows;
+    uint64_t saved_trellis_paired_swiglu;
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
     RestorePrewarmCalls() noexcept
@@ -2422,6 +2423,7 @@ struct RestorePrewarmCalls {
           saved_trellis_moe_nax(trellis_moe::nax_launches),
           saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
+          saved_trellis_paired_swiglu(trellis::nax_paired_swiglu_calls),
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
           saved_trellis_nax_prefill(trellis::nax_prefill_calls) {}
     ~RestorePrewarmCalls() noexcept {
@@ -2431,6 +2433,7 @@ struct RestorePrewarmCalls {
         trellis_moe::nax_launches = saved_trellis_moe_nax;
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis::nax_rows_calls = saved_trellis_rows;
+        trellis::nax_paired_swiglu_calls = saved_trellis_paired_swiglu;
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
     }
@@ -2908,10 +2911,19 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             const int dim = cfg.hidden_size;
             const int k = streams * dim;
             const Array fn = mx::zeros({24, k}, mx::float32);
+            const Array sc = mx::zeros({3}, mx::float32);
+            const Array bs = mx::zeros({24}, mx::float32);
             const Array residual = mx::contiguous(mx::zeros({8, streams, dim}, mx::bfloat16));
+            const Array nw_bf16 = mx::ones({dim}, mx::bfloat16);
+            const Array nw_f32 = mx::ones({dim}, mx::float32);
             for (int rows = 1; rows <= 8; ++rows) {
-                roots.push_back(detail::hc_proj_tiled_gpu(
-                    mx::slice(residual, {0, 0, 0}, {rows, streams, dim}), fn, rows, k));
+                const Array h = mx::contiguous(mx::slice(residual, {0, 0, 0}, {rows, streams, dim}));
+                const Array pre = mx::contiguous(make_identity_pre_mix(rows, streams));
+                roots.push_back(detail::hc_proj_tiled_gpu(h, fn, rows, k));
+                roots.push_back(detail::hc_pre_mixes_decode_gpu(
+                    h, fn, sc, bs, pre, nw_bf16, rows, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters)[3]);
+                roots.push_back(detail::hc_pre_mixes_decode_gpu(
+                    h, fn, sc, bs, pre, nw_f32, rows, cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters)[3]);
             }
 
             // MLX specializes the mix buffers by address space at eight elements.
@@ -2920,9 +2932,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 const Array pre = make_identity_pre_mix(rows, streams);
                 const Array post = mx::zeros({rows, streams}, mx::float32);
                 const Array comb = mx::zeros({rows, streams, streams}, mx::float32);
-                for (const auto dtype : {mx::bfloat16, mx::float32}) {
-                    const Array weight = mx::ones({dim}, dtype);
-                    roots.push_back(detail::hc_pre_norm_rms_gpu(h, pre, weight, rows, cfg.norm_eps).first);
+                for (const Array& weight : {nw_bf16, nw_f32}) {
                     roots.push_back(detail::hc_post_pre_norm_rms_gpu(
                         zeros_for(rows, dim), h, post, comb, pre, weight, rows, cfg.norm_eps).x_out);
                 }
@@ -3017,6 +3027,24 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                         }
                     } else {
                         roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
+                    }
+                }
+            }
+        }
+        if (has_nax && cfg.shared_experts > 0) {
+            std::set<std::tuple<TrellisCode, int, int, int, bool>> trellis_paired_shapes;
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                const std::string sp = model.layer_key(layer) + ".ffn.shared_experts";
+                const auto* tr1 = weights.trellis_linear(sp + ".w1");
+                const auto* tr3 = weights.trellis_linear(sp + ".w3");
+                if (tr1 && tr3 &&
+                    trellis_paired_shapes.emplace(tr1->code, tr1->k, tr1->n, tr1->rot_in,
+                                                  trellis::same_input_signs(*tr1, *tr3)).second) {
+                    for (const int rows : {1, 3, 6, 16}) {
+                        if (auto out = trellis::project_paired_swiglu(
+                                *tr1, *tr3, zeros_for(rows, tr1->k), cfg.swiglu_limit)) {
+                            roots.push_back(std::move(*out));
+                        }
                     }
                 }
             }
