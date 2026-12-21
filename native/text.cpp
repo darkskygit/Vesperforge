@@ -403,6 +403,10 @@ struct Session {
     Ernie55DsparkStats ernie55_dspark_stats{};
     transaction::Stack<ernie55::Ernie55Mark> ernie55_savepoints;
     transaction::Stack<std::optional<bailing::BailingSession>> bailing_savepoints;
+    // Committed Bailing trunk inputs since trunk position `bailing_copy_base`. A single NextN
+    // lane copies verification rows from it while it covers every input up to the trunk.
+    std::optional<flash_mtp::CopyHistory> bailing_copy;
+    int64_t bailing_copy_base = 0;
     std::optional<flash_mtp::CopyHistory> deepseek_copy;
     dsv41::CopyDraftWindow deepseek_copy_window;
     dsv41::DsparkDraftBudget deepseek_dspark_budget;
@@ -436,6 +440,23 @@ struct Session {
 
     bool stops(uint32_t token) const {
         return std::find(stop_ids.begin(), stop_ids.end(), token) != stop_ids.end();
+    }
+
+    void restart_bailing_copy() {
+        if (bailing_copy) {
+            bailing_copy->reset();
+            bailing_copy_base = bailing ? bailing->position() : 0;
+        }
+    }
+
+    void append_bailing_copy(std::span<const uint32_t> ids) {
+        if (bailing_copy) {
+            bailing_copy->append(ids);
+        }
+    }
+
+    bool bailing_copy_ready() const {
+        return bailing_copy && bailing && bailing_copy_base + bailing_copy->length() == bailing->position();
     }
 
     // A trunk step outside the single-session MTP timeline ends drafting.
@@ -560,6 +581,7 @@ struct Session {
             const bool mtp_enabled = bailing && bailing->mtp_enabled;
             bailing.emplace(model.bailing->config, model.bailing_kv_mode);
             bailing->mtp_enabled = mtp_enabled;
+            restart_bailing_copy();
             return;
         }
         if (model.deepseek) {
@@ -655,6 +677,7 @@ struct Session {
         }
         if (bailing) {
             bailing = bailing_savepoints.rollback_to(id);
+            restart_bailing_copy();
             return;
         }
         if (deepseek) {
@@ -1598,6 +1621,7 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
         Array emb = embed_vision(mx::take(model.word_embeddings, tok_arr, 0), vision);
         const auto scores = bailing::forward_prefill_multimodal(
             model, session, emb, positions, next_rope_pos, plan, false, seed != nullptr);
+        state.bailing_copy.reset();
         if (seed) *seed = read_scores(scores, logits);
         return;
     }
@@ -1615,6 +1639,7 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
     const auto scores = decoding
         ? bailing::forward_decode_batch(model, sessions, tokens, plan)
         : bailing::forward_prefill(model, session, tokens, plan, false, seed != nullptr);
+    state.append_bailing_copy(ids);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2680,6 +2705,9 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             lanes.push_back({&*state->bailing, tokens.back(), want_readout});
         }
         const auto logits = bailing::forward_prefill_cohort(*model.bailing, lanes, plan);
+        for (const auto& segment : segments) {
+            static_cast<Session*>(segment.session)->append_bailing_copy({segment.tokens, segment.rows});
+        }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
                 seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
@@ -2945,6 +2973,9 @@ void decode_bailing_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t>
         tokens[i] = static_cast<int32_t>(lane.token);
     }
     auto scores = bailing::forward_decode_batch(*model.bailing, sessions, {tokens.data(), lanes.size()}, plan);
+    for (const auto& lane : lanes) {
+        lane.session->append_bailing_copy({&lane.token, 1});
+    }
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.bailing->config.vocab_size, "Bailing", sample);
 }
@@ -9143,26 +9174,61 @@ extern "C" int vf_bailing_mtp_ready(const void* handle, bool* ready, char* error
     });
 }
 
+namespace vf {
+
+// Verify one Bailing NextN lane: [tok0, draft1] and, when the session's committed inputs
+// continue the current 6-gram past draft1, the copy rows after it (4, 6 or 8 rows in all, at
+// most `max_rows`). Every row runs the exact verification, so copy rows change only how many
+// tokens a step commits.
+void verify_bailing_lane(Session& state, uint32_t tok0, uint32_t draft1, int32_t position, int max_rows,
+                         MtpStep& step) {
+    auto& session = state.bailing.value();
+    const auto& model = *state.model.bailing;
+    const uint32_t pair[] = {tok0, draft1};
+    bailing_validate(state, pair, nullptr, 1);
+    if (max_rows < 2 || position != session.position() || !session.mtp_enabled ||
+        session.mla_kv(session.config().num_hidden_layers).length() != position) {
+        throw std::invalid_argument("Bailing MTP draft is not aligned");
+    }
+    std::array<uint32_t, flash_mtp::max_verify_rows> ids{tok0, draft1};
+    int rows = 2;
+    const int first_level = flash_mtp::CopyHistory::levels.front();
+    const bool copy = state.bailing_copy_ready() && max_rows >= first_level && !state.stops(draft1);
+    if (copy) {
+        const auto vocab = static_cast<uint32_t>(model.config.vocab_size);
+        const int limit = std::min({state.bailing_copy->level(), max_rows, flash_mtp::max_verify_rows}) - 2;
+        const int copied = state.bailing_copy->propose(tok0, draft1, limit, std::span(ids).subspan(2),
+                                                       [&](uint32_t token) { return token >= vocab || state.stops(token); });
+        // Copy steps keep even row counts.
+        const int even = (2 + copied) & ~1;
+        rows = even >= first_level ? even : 2;
+    }
+    std::array<int32_t, flash_mtp::max_verify_rows> tokens{};
+    std::copy_n(ids.begin(), rows, tokens.begin());
+    const auto result = bailing::forward_mtp_verify(model, session, {tokens.data(), static_cast<size_t>(rows)},
+                                                    precision::exact, state.stop_ids);
+    state.append_bailing_copy({ids.data(), static_cast<size_t>(result.kept_inputs)});
+    if (copy) {
+        state.bailing_copy->settle(rows, result.kept_inputs);
+    }
+    step.count = result.kept_inputs;
+    step.draft = UINT32_MAX;
+    std::copy(result.emitted.begin(), result.emitted.end(), step.tokens);
+    // A step counts one NextN hit when the head's draft is kept, however many copy rows follow.
+    ++session.mtp_stats[1];
+    session.mtp_stats[2] += result.kept_inputs > 1;
+    session.mtp_stats[3] += result.kept_inputs;
+}
+
+}  // namespace vf
+
 extern "C" int vf_bailing_mtp_step(void* handle, uint32_t token, uint32_t draft, int32_t position,
-                                   vf::MtpStep* step, char* error, size_t capacity) noexcept {
+                                   uint32_t max_rows, vf::MtpStep* step, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle || !step) throw std::invalid_argument("invalid Bailing MTP step arguments");
         auto& state = *static_cast<vf::Session*>(handle);
-        auto& session = state.bailing.value();
-        const uint32_t ids[] = {token, draft};
-        vf::bailing_validate(state, ids, nullptr, 1);
-        if (position != session.position() || !session.mtp_enabled || session.mla_kv(session.config().num_hidden_layers).length() != position) {
-            throw std::invalid_argument("Bailing MTP draft is not aligned");
-        }
-        const int32_t tokens[] = {static_cast<int32_t>(token), static_cast<int32_t>(draft)};
-        auto result = vf::bailing::forward_mtp_verify(*state.model.bailing, session, tokens,
-                                                     vf::precision::exact, state.stop_ids);
-        step->count = result.kept_inputs;
-        step->draft = UINT32_MAX;
-        std::copy(result.emitted.begin(), result.emitted.end(), step->tokens);
-        ++session.mtp_stats[1];
-        session.mtp_stats[2] += result.accepted_drafts;
-        session.mtp_stats[3] += result.kept_inputs;
+        const int rows = static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows));
+        vf::verify_bailing_lane(state, token, draft, position, rows, *step);
     });
 }
 
@@ -9225,6 +9291,16 @@ extern "C" int vf_bailing_mtp_verify_batch(const vf::MtpLane* lanes, size_t coun
             throw std::invalid_argument("Bailing MTP verify batch requires a Bailing model");
         }
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::decode, nullptr, count));
+        if (count == 1) {
+            const auto& lane = lanes[0];
+            if (!lane.session->bailing) {
+                throw std::invalid_argument("Bailing MTP verify batch requires a Bailing session");
+            }
+            const int rows = static_cast<int>(std::min<uint32_t>(lane.max_rows, vf::flash_mtp::max_verify_rows));
+            vf::verify_bailing_lane(*lane.session, lane.tok0, lane.draft1, lane.position, rows, out[0]);
+            ++vf::mtp_batch_steps_by_width[count];
+            return;
+        }
         std::array<std::array<int32_t, 2>, 4> ids{};
         std::array<vf::bailing::PrefillLane, 4> verify_lanes{};
         std::array<std::span<const uint32_t>, 4> lane_stops{};
@@ -9253,6 +9329,8 @@ extern "C" int vf_bailing_mtp_verify_batch(const vf::MtpLane* lanes, size_t coun
             out[i].count = res.kept_inputs;
             out[i].draft = UINT32_MAX;
             std::copy(res.emitted.begin(), res.emitted.end(), out[i].tokens);
+            const uint32_t pair[] = {lanes[i].tok0, lanes[i].draft1};
+            lanes[i].session->append_bailing_copy({pair, static_cast<size_t>(res.kept_inputs)});
             auto& session = *lanes[i].session->bailing;
             if (session.mtp_enabled) {
                 ++session.mtp_stats[1];
@@ -9298,6 +9376,11 @@ extern "C" int vf_text_mtp_enable(void* handle, char* error, size_t capacity) no
                 throw std::invalid_argument("enable Bailing MTP before prefill with NextN weights loaded");
             }
             session.bailing->mtp_enabled = true;
+            // Set VESPERFORGE_COPY_DRAFT=0 to verify only the NextN draft pair.
+            if (vf::copy_draft_enabled()) {
+                session.bailing_copy.emplace();
+                session.bailing_copy_base = 0;
+            }
             return;
         }
         if (model.glm) {
@@ -10220,6 +10303,15 @@ extern "C" int vf_text_session_snapshot_finish(
             } catch (...) {
                 session.reset();
                 throw;
+            }
+            session.restart_bailing_copy();
+            if (session.bailing_copy && tokens && length > 0) {
+                const size_t n = static_cast<size_t>(length);
+                const size_t cap = static_cast<size_t>(vf::flash_mtp::CopyHistory::window);
+                const size_t skip = n > cap ? n - cap : 0;
+                session.bailing_copy->rebuild({tokens + skip, n - skip});
+                session.bailing_copy_base = static_cast<int64_t>(session.bailing->position()) -
+                    static_cast<int64_t>(n - skip);
             }
             return;
         }

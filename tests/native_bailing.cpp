@@ -763,6 +763,131 @@ void test_mtp_shifted_embeddings_and_verify_rollback() {
     std::cout << "PASS test_mtp_shifted_embeddings_and_verify_rollback\n";
 }
 
+// Copy rows widen single-lane NextN verification to 4, 6 or 8 rows. Each width and each
+// rejection point must leave the session exactly as sequential decode of the kept inputs does.
+void test_mtp_verify_wide_rows_match_sequential_decode() {
+    auto cfg = BailingV3Config::mini_air();
+    auto model = build_synth_model(cfg, 1201, false);
+    const int mtp_layer = cfg.num_hidden_layers;
+    const std::vector<int32_t> prompt = {3, 17, 29, 41, 53, 67, 79, 91};
+    const auto argmax_of = [](const Array& logits) {
+        return static_cast<int32_t>(mx::argmax(logits, -1).item<uint32_t>());
+    };
+    const auto decode = [&](BailingSession& s, int32_t token) {
+        std::vector<BailingSession*> one{&s};
+        return forward_decode_batch(model, one, {&token, 1}, vf::precision::exact);
+    };
+    std::vector<int32_t> oracle;
+    {
+        BailingSession s(cfg);
+        oracle.push_back(argmax_of(forward_prefill(model, s, prompt, vf::precision::exact)));
+        while (oracle.size() < 10) oracle.push_back(argmax_of(decode(s, oracle.back())));
+    }
+    const auto same_state = [&](BailingSession& a, BailingSession& b, const std::string& label) {
+        check(a.position() == b.position(), label + ": position");
+        check(bits_equal(a.last_hidden(), b.last_hidden()), label + ": last hidden");
+        for (int l = 0; l <= mtp_layer; ++l) {
+            if (cfg.is_mla_layer(l)) {
+                auto& ka = a.mla_kv(l);
+                auto& kb = b.mla_kv(l);
+                check(ka.length() == kb.length(), label + ": MLA KV length at layer " + std::to_string(l));
+                auto [ca, pa] = ka.read_latent(ka.length());
+                auto [cb, pb] = kb.read_latent(kb.length());
+                check(bits_equal(ca, cb) && bits_equal(pa, pb), label + ": MLA KV at layer " + std::to_string(l));
+            } else {
+                const auto& sa = a.kda_state(l);
+                const auto& sb = b.kda_state(l);
+                check(bits_equal(sa.recurrent, sb.recurrent) && bits_equal(sa.conv_q, sb.conv_q) &&
+                          bits_equal(sa.conv_k, sb.conv_k) && bits_equal(sa.conv_v, sb.conv_v),
+                      label + ": KDA state at layer " + std::to_string(l));
+            }
+        }
+    };
+
+    struct Case {
+        int rows;
+        int wrong;  // First wrong row, or rows when every row is right.
+        bool stop;  // Mark the last right row's prediction as a stop token instead.
+    };
+    std::vector<Case> cases;
+    for (int rows : {2, 4, 6, 8}) {
+        for (int wrong = 1; wrong <= rows; ++wrong) cases.push_back({rows, wrong, false});
+        cases.push_back({rows, rows, true});
+    }
+    for (const auto& c : cases) {
+        const std::string label = "rows " + std::to_string(c.rows) + " wrong " + std::to_string(c.wrong) +
+                                  (c.stop ? " stop" : "");
+        BailingSession ver(cfg), ref(cfg);
+        ver.mtp_enabled = true;
+        ref.mtp_enabled = true;
+        (void)forward_prefill(model, ver, prompt, vf::precision::exact);
+        (void)forward_prefill(model, ref, prompt, vf::precision::exact);
+        (void)forward_mtp_draft(model, ver, ver.last_hidden(), oracle[0], ver.position() - 1);
+        std::vector<int32_t> tokens(oracle.begin(), oracle.begin() + c.rows);
+        if (c.wrong < c.rows) tokens[static_cast<size_t>(c.wrong)] = (tokens[static_cast<size_t>(c.wrong)] + 1) % cfg.vocab_size;
+        std::vector<uint32_t> stops;
+        int kept = c.wrong;
+        if (c.stop) {
+            const int32_t stop = oracle[static_cast<size_t>(c.rows / 2)];
+            stops.push_back(static_cast<uint32_t>(stop));
+            kept = static_cast<int>(std::find(oracle.begin() + 1, oracle.end(), stop) - oracle.begin());
+        }
+        const auto res = forward_mtp_verify(model, ver, tokens, vf::precision::exact, stops);
+        check(res.kept_inputs == kept && res.accepted_drafts == kept - 1, label + ": kept rows");
+        for (int i = 0; i < kept; ++i) {
+            const int32_t next = argmax_of(decode(ref, tokens[static_cast<size_t>(i)]));
+            check(next == res.emitted[static_cast<size_t>(i)], label + ": emitted token");
+        }
+        same_state(ver, ref, label);
+        const int32_t follow = res.emitted.back();
+        check(bits_equal(decode(ver, follow), decode(ref, follow)), label + ": next logits");
+        same_state(ver, ref, label + " after decode");
+    }
+
+    // A non-finite eight-row step keeps the trunk and the drafted NextN row.
+    auto bad_model = build_synth_model(cfg, 1201, false);
+    bad_model.final_norm = mx::full(bad_model.final_norm.shape(), std::numeric_limits<float>::quiet_NaN(),
+                                    bad_model.final_norm.dtype());
+    BailingSession s(cfg);
+    s.mtp_enabled = true;
+    (void)forward_prefill(model, s, prompt, vf::precision::exact);
+    (void)forward_mtp_draft(model, s, s.last_hidden(), oracle[0], s.position() - 1);
+    const int pos = s.position();
+    const int mtp_len = s.mla_kv(mtp_layer).length();
+    bool threw = false;
+    try {
+        (void)forward_mtp_verify(bad_model, s, {oracle.data(), 8}, vf::precision::exact);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "non-finite eight-row verify must throw");
+    check(s.position() == pos && s.mla_kv(mtp_layer).length() == mtp_len, "non-finite verify keeps positions");
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_mla_layer(l)) check(s.mla_kv(l).length() == pos, "non-finite verify drops tentative MLA rows");
+    }
+
+    // A failure after the readout (here the NextN prefix rows) leaves every trunk state as it was.
+    std::mt19937 late_rng(1202);
+    auto late_model = build_synth_model(cfg, 1201, false);
+    late_model.mtp->eh_proj = make_dense_linear(cfg.hidden_size, cfg.hidden_size, late_rng);
+    BailingSession late(cfg);
+    late.mtp_enabled = true;
+    (void)forward_prefill(model, late, prompt, vf::precision::exact);
+    (void)forward_mtp_draft(model, late, late.last_hidden(), oracle[0], late.position() - 1);
+    BailingSession before = late;
+    const auto stats_before = std::vector<uint64_t>(late.mtp_stats, late.mtp_stats + 6);
+    bool late_threw = false;
+    try {
+        (void)forward_mtp_verify(late_model, late, {oracle.data(), 8}, vf::precision::exact);
+    } catch (const std::exception&) {
+        late_threw = true;
+    }
+    check(late_threw, "late NextN prefix failure must throw");
+    same_state(late, before, "late failure");
+    check(std::equal(stats_before.begin(), stats_before.end(), late.mtp_stats), "late failure keeps stats");
+    std::cout << "PASS test_mtp_verify_wide_rows_match_sequential_decode\n";
+}
+
 void test_packed_kda_prefill_and_decode() {
     auto cfg = BailingV3Config::mini_air();
     cfg.num_hidden_layers = 1;
@@ -1817,6 +1942,7 @@ int main() {
     test_mla_multipage_streaming_online_softmax();
     test_paged_latent_kv_pools();
     test_mtp_shifted_embeddings_and_verify_rollback();
+    test_mtp_verify_wide_rows_match_sequential_decode();
     test_packed_kda_prefill_and_decode();
     test_full_graph_w1_vs_w4_parity("air-fp8", BailingV3Config::mini_air(), 801, false);
     test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);

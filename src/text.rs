@@ -4509,7 +4509,7 @@ impl TextModel {
     /// per lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B, GLM NextN and Ling-3.2 NextN). Each lane commits exactly
     /// what `TextSession::mtp_verify` commits for it alone. `max_rows` counts the tokens the
     /// lane can still take and must be at least two (use `decode_batch` when fewer than two
-    /// tokens remain). A single Flash lane uses it for copy rows.
+    /// tokens remain). A single Flash or Ling-3.2 lane uses it for copy rows.
     pub fn mtp_verify_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, u32, usize)],
@@ -6793,7 +6793,7 @@ impl TextSession<'_> {
 
     /// Verify `[token, draft]` in one trunk step. `max_rows` counts the tokens the caller can
     /// still take and must be at least two (use `decode` when fewer than two tokens remain).
-    /// A Flash session adds copy rows within it. Returns the committed greedy tokens, which
+    /// A Flash or Ling-3.2 session adds copy rows within it. Returns the committed greedy tokens, which
     /// equal those of as many plain decode steps, and the head's next proposal.
     pub fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError> {
         self.mtp_verify_observed(token, draft, max_rows, None)
@@ -6823,7 +6823,7 @@ impl TextSession<'_> {
             self.ready = false;
             native_call(|err, cap| unsafe {
                 bailing_runtime::vf_bailing_mtp_step(
-                    self.native.as_ptr(), token, draft, self.next_position, &mut step, err, cap,
+                    self.native.as_ptr(), token, draft, self.next_position, rows as u32, &mut step, err, cap,
                 )
             })?;
         } else if let Some(flags) = self.glm_decode_schedule {

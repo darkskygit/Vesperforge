@@ -144,6 +144,48 @@ fn nextn_accepts_tokens_and_keeps_exact_plain_state() {
 }
 
 #[test]
+fn single_nextn_lane_commits_copy_rows_like_plain_decode() {
+    let fixture = support::session_fixture("copy-rows", false, false);
+    let plain_model = TextModel::load(fixture.root()).unwrap();
+    let model = TextModel::load_mtp(fixture.root()).unwrap();
+    // The synthetic air model decodes 3 after any prompt. The second [7, 7, 7, 5, 9] lets the
+    // history continue the first steps with the run of 3 that followed the first one.
+    let prompt: &[u32] = &[7, 7, 7, 5, 9, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 7, 7, 5, 9];
+    let mut plain = plain_model.session(256).unwrap();
+    let mut expected = vec![plain.prefill(prompt).unwrap().token_id];
+    while expected.len() < 120 {
+        let next = plain.decode_greedy(*expected.last().unwrap()).unwrap();
+        expected.push(next);
+    }
+    for one_lane_batch in [false, true] {
+        let mut session = model.session(256).unwrap();
+        session.enable_mtp().unwrap();
+        let mut input = session.prefill(prompt).unwrap().token_id;
+        assert_eq!(input, expected[0]);
+        let mut next = 1;
+        let mut wide_steps = 0;
+        while next + 8 < expected.len() {
+            let draft = session.mtp_draft(input).unwrap();
+            let step = if one_lane_batch {
+                model.mtp_verify_batch(&mut [(&mut session, input, draft, 8)]).unwrap().remove(0)
+            } else {
+                session.mtp_verify(input, draft, 8).unwrap()
+            };
+            wide_steps += usize::from(step.count > 2);
+            for &token in step.committed() {
+                assert_eq!(token, expected[next], "one-lane batch: {one_lane_batch}");
+                next += 1;
+            }
+            input = expected[next - 1];
+        }
+        let stats = session.mtp_stats();
+        assert!(wide_steps > 0, "{stats:?}");
+        // Copy rows commit more tokens per step but count one NextN hit at most.
+        assert!(stats.accepted <= stats.verify_steps && stats.committed > 2 * stats.accepted, "{stats:?}");
+    }
+}
+
+#[test]
 fn batch_stream_stops_inside_literal_without_leaking_it() {
     let fixture = support::session_fixture("batch-stop", false, true);
     let requests = fixture.root().join("requests.jsonl");

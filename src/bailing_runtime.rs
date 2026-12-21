@@ -639,6 +639,7 @@ unsafe extern "C" {
         token: u32,
         draft: u32,
         pos: i32,
+        max_rows: u32,
         step: *mut NativeMtpStep,
         error: *mut c_char,
         capacity: usize,

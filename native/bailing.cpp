@@ -846,6 +846,26 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
         throw std::invalid_argument("Bailing NextN verification needs an aligned draft");
     }
     std::vector<KdaReplayRecord> kda_records(static_cast<size_t>(cfg.num_kda_slots()));
+    // A failed step drops the tentative MLA rows and keeps the drafted NextN row.
+    const int saved_mtp_len = cfg.num_nextn_layers > 0 ? session.mla_kv(cfg.num_hidden_layers).length() : 0;
+    struct RollbackGuard {
+        BailingSession& session;
+        const BailingV3Config& cfg;
+        int saved_pos;
+        int saved_mtp_len;
+        bool committed = false;
+        ~RollbackGuard() noexcept {
+            if (committed) return;
+            for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                if (cfg.is_mla_layer(l) && session.mla_kv(l).length() > saved_pos) {
+                    session.mla_kv(l).truncate(saved_pos);
+                }
+            }
+            if (cfg.num_nextn_layers > 0 && session.mla_kv(cfg.num_hidden_layers).length() > saved_mtp_len) {
+                session.mla_kv(cfg.num_hidden_layers).truncate(saved_mtp_len);
+            }
+        }
+    } guard{session, cfg, saved_pos, saved_mtp_len};
 
     // Non-mutating KDA verify (zero state snapshots) + tentative MLA KV append.
     Array h = embed_tokens(model.word_embeddings, tokens);
@@ -874,47 +894,55 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
 
+    // Only the kept rows must be finite: a rejected row is never read.
     MtpVerifyResult res;
     res.argmax.reserve(static_cast<size_t>(seq_len));
     const auto* summary = readout.data<uint32_t>();
+    int accepted = 0;
     for (int i = 0; i < seq_len; ++i) {
         if (!summary[i * 2 + 1]) throw std::runtime_error("non-finite Bailing verification logits");
-        res.argmax.push_back(static_cast<int32_t>(summary[i * 2]));
-    }
-
-    int accepted = 0;
-    for (int i = 0; i + 1 < seq_len; ++i) {
-        if (res.argmax[i] == tokens[i + 1] &&
-            std::find(stop_ids.begin(), stop_ids.end(), static_cast<uint32_t>(res.argmax[i])) == stop_ids.end()) {
-            ++accepted;
-        } else {
+        const auto token = static_cast<int32_t>(summary[i * 2]);
+        res.argmax.push_back(token);
+        if (i + 1 == seq_len || token != tokens[i + 1] ||
+            std::find(stop_ids.begin(), stop_ids.end(), static_cast<uint32_t>(token)) != stop_ids.end()) {
             break;
         }
+        ++accepted;
     }
     const int kept = accepted + 1;
     res.accepted_drafts = accepted;
     res.kept_inputs = kept;
-    for (int i = 0; i < kept; ++i) {
-        res.emitted.push_back(res.argmax[static_cast<size_t>(i)]);
-    }
+    res.emitted = res.argmax;
 
-    // Commit exact prefix [0, kept) via rs_replay on KDA and O(1) truncate on MLA KV.
+    // Stage the kept prefix. KDA replay states and the last hidden row become session state
+    // only after they evaluate. The guard drops the NextN prefix rows if a step fails.
+    std::vector<Array> pending;
+    std::vector<KdaLayerState> kda_next(static_cast<size_t>(cfg.num_kda_slots()));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        if (cfg.is_mla_layer(l)) {
-            session.mla_kv(l).truncate(saved_pos + kept);
-        } else {
-            const int slot = cfg.kda_slot(l);
-            kda_commit_replay(session.kda_state(l), *model.layers[static_cast<size_t>(l)].kda,
-                              cfg, kda_records[static_cast<size_t>(slot)], kept);
+        if (!cfg.is_mla_layer(l)) {
+            const auto slot = static_cast<size_t>(cfg.kda_slot(l));
+            kda_next[slot] = session.kda_state(l);
+            kda_commit_replay(kda_next[slot], *model.layers[static_cast<size_t>(l)].kda, cfg, kda_records[slot], kept);
+            kda_next[slot].collect_roots(pending);
         }
     }
-    std::vector<Array> pending;
+    Array last_hidden = mx::slice(h_norm, {kept - 1, 0}, {kept, cfg.hidden_size});
+    pending.push_back(last_hidden);
     if (session.mtp_enabled && kept > 1) {
         forward_mtp_cache_prefix_kv_only(model, session,
             mx::slice(h_norm, {0, 0}, {kept - 1, cfg.hidden_size}),
             tokens.subspan(1, kept - 1), saved_pos, plan);
         session.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos, pending);
-        session.mtp_stats[4] += kept - 1;
+    }
+    mx::eval(pending);
+
+    // Commit the prefix [0, kept): O(1) truncate on MLA KV and the evaluated KDA states.
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_mla_layer(l)) {
+            session.mla_kv(l).truncate(saved_pos + kept);
+        } else {
+            session.kda_state(l) = std::move(kda_next[static_cast<size_t>(cfg.kda_slot(l))]);
+        }
     }
     if (cfg.num_nextn_layers > 0) {
         auto& mtp_kv = session.mla_kv(cfg.num_hidden_layers);
@@ -922,11 +950,12 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
             mtp_kv.truncate(saved_pos + kept - 1);
         }
     }
-
-    session.set_last_hidden(mx::slice(h_norm, {kept - 1, 0}, {kept, cfg.hidden_size}));
-    session.collect_state_roots(pending);
-    mx::eval(pending);
+    if (session.mtp_enabled && kept > 1) {
+        session.mtp_stats[4] += kept - 1;
+    }
+    session.set_last_hidden(last_hidden);
     session.set_position(saved_pos + kept);
+    guard.committed = true;
     return res;
 }
 

@@ -100,7 +100,11 @@ lanes of `2,048` tokens each, keeping the same `4,096` rows per call
 The exact plan shares projections across up to four decode
 lanes. NextN drafts and verifies two rows per lane across widths 1 to 4 (up to
 eight total rows in one exact trunk pass) and maintains its prefix across
-ordinary decode steps. When the trunk ends in MLA, paged Flash-MLA prefill
+ordinary decode steps. A single NextN lane extends the pair with the same
+anchored copy rows as Flash-Next (`flash_mtp::CopyHistory`, `4`, `6` or `8`
+rows from the session's committed inputs). A snapshot restore rebuilds the
+history from its tokens, a rollback restarts it, and `VESPERFORGE_COPY_DRAFT=0`
+verifies only the pair. When the trunk ends in MLA, paged Flash-MLA prefill
 runs only the final query tile of each chunk for lanes without NextN when full
 logits are not requested. It keeps every latent KV row and preserves the
 projection and MoE batch shapes. Each chunk retains its last hidden row for
