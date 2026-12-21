@@ -13,7 +13,7 @@
 use super::key::{BlockKey, RecordId};
 use super::segment::{BlockLease, MAX_PAYLOAD_BYTES, PAGE_BYTES, Payload, padded, valid_layout};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// The scope of the records every durable request reads and writes.
@@ -440,14 +440,13 @@ static PAUSED_HOLDERS: AtomicUsize = AtomicUsize::new(0);
 pub fn set_paused_all(paused: bool) {
     let stores = {
         let mut list = registry().lock().unwrap();
+        let prev = PAUSED_HOLDERS.load(Acquire);
         let count = if paused {
-            PAUSED_HOLDERS.fetch_add(1, AcqRel) + 1
+            prev.saturating_add(1)
         } else {
-            PAUSED_HOLDERS
-                .fetch_update(AcqRel, Acquire, |n| Some(n.saturating_sub(1)))
-                .map(|prev| prev.saturating_sub(1))
-                .unwrap_or(0)
+            prev.saturating_sub(1)
         };
+        PAUSED_HOLDERS.store(count, Release);
         let active = count > 0;
         list.retain(|store| store.strong_count() > 0);
         let stores: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
