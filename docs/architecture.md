@@ -237,11 +237,16 @@ Engram history and RNG state. Global attention blocks and anchors both carry a
 version and checkpoint identity. The identity covers the Engram token
 compression map and row hash.
 
-DeepSeek prefill with more than 65,536 visible Indexer keys keeps each shard's
-best keys and merges them before sorting the selected positions. The selector
-keeps the original score and key order. On NAX, the prefill candidate
-source also emits each eight-key block maximum during FP4 scoring. It
-selects tokens and blocks from the shard keys without joining score arrays.
+On NAX, wide tiles in the full DeepSeek prefill Indexer write 16-bit score ranks
+for up to 512 query rows at a time. The row count drops as the visible key range
+grows, down to a 64-row tile. Each row's histogram finds the cutoff rank, then
+prefix sums write selected token IDs in ascending order. Tied scores keep the
+lowest token IDs. The candidate source also emits the rank of each eight-key
+block's maximum score, then writes the candidate mask and ordered block IDs.
+Each tile after the first depends on the prior tile's selection so the lazy
+graph can release the larger rank buffers earlier. Other full
+selectors with more than 65,536 visible keys keep the best keys in each shard
+and merge them before sorting the selected positions.
 Set `VESPERFORGE_DSV41_STOCK_INDEXER=1` to measure the full selector in an A/B
 run, or `VESPERFORGE_DSV41_INDEXER_BLOCK_MAX=0` to measure candidate selection
 with full score arrays while retaining NAX scoring.

@@ -220,6 +220,20 @@ void test_split_order() {
         auto [got_s, got_k] = indexer_score_and_keys_gpu(q, iw, packed, mask, start, 1, 1, 1, false, kGroup);
         require_same(got_s, want_s, "cancellation scores rows=" + std::to_string(rows));
         require_same(got_k, want_k, "cancellation keys rows=" + std::to_string(rows));
+        if (rows == indexer_nax_prefill_rows) {
+            constexpr int tail = 17;
+            const auto split_keys = indexer_score_nax_gpu<true>(
+                q, iw, packed, mask, width - tail, tail, start, 1, kBlock, 1, false, kGroup, true, false).back();
+            const auto want_ranks = mx::astype(mx::right_shift(split_keys, Array(48, mx::uint64)), mx::uint16);
+            const auto ranks = [&](bool split) {
+                return indexer_score_nax_gpu<false, false, true>(
+                    q, iw, packed, mask, width - tail, tail, start, 1, kBlock, 1, false, kGroup, split, false).back();
+            };
+            const auto got_ranks = ranks(true);
+            require_same(got_ranks, want_ranks, "non-source split-K tail ranks");
+            require_true(mx::any(mx::not_equal(got_ranks, ranks(false))).item<bool>(),
+                         "cancellation must distinguish serial and split K ranks");
+        }
     }
     unsetenv("VESPERFORGE_DSV41_INDEXER_BM64");
     std::puts("[indexer nax] split and serial K order on cancelling keys exact");
@@ -232,8 +246,10 @@ IndexerBlockSelection full_block_selection(const Array& iq, const Array& iw, con
     auto [scores, keys] = indexer_score_and_keys_gpu(iq, iw, packed, mask, start, ratio, kBlock, 1, false, kGroup);
     auto [block_scores, block_keys] = block_scores_and_keys_gpu(scores, start, ratio, kBlock);
     const int blocks = block_keys.shape(1);
-    const int topk = cfg.candidate_topk_blocks;
-    auto selected = mx::astype(mx::slice(mx::argpartition(block_keys, topk, -1), {0, 0}, {rows, topk}), mx::int32);
+    const int topk = std::min(cfg.candidate_topk_blocks, blocks);
+    auto selected = topk < blocks
+        ? mx::astype(mx::slice(mx::argpartition(block_keys, topk, -1), {0, 0}, {rows, topk}), mx::int32)
+        : mx::broadcast_to(mx::expand_dims(mx::arange(0, blocks, mx::int32), 0), {rows, blocks});
     return {select_topk_gpu(scores, keys, cfg.index_topk),
             pack_candidate_bitmask_gpu(selected, block_scores, blocks), mx::sort(selected, -1)};
 }
@@ -575,6 +591,162 @@ void bench_pairs(const std::string& cell, int pairs, Run run) {
     const double mb = base[pairs / 2], mc = cand[pairs / 2];
     std::printf("%s,median,,%.4f,%.4f,speedup=%.3fx\n", cell.c_str(), mb, mc, mb / mc);
     std::fflush(stdout);
+}
+
+// Run the original selector at its query and key shard boundaries. The
+// boundaries matter when the last shard or query tile changes the K order.
+IndexerBlockSelection legacy_prefill_selection(const Array& q, const Array& w, const Array& packed,
+                                                const Array& mask, int start, int ratio, const Config& cfg,
+                                                bool source, bool masked, bool keep_blocks) {
+    const int rows = q.shape(0);
+    const int visible = packed.shape(0);
+    const int full_tile = visible > indexer_long_visible ? indexer_long_query_tile : 64;
+    std::vector<Array> ids, masks, blocks;
+    for (int q0 = 0; q0 < rows;) {
+        const bool wide = rows - q0 >= 64;
+        const int qn = wide ? 64 : std::min(full_tile, rows - q0);
+        const int shard = wide ? indexer_shard_width(full_tile) : 0;
+        const auto iq = mx::slice(q, {q0, 0, 0}, {q0 + qn, kHeads, kDim});
+        const auto iw = mx::slice(w, {q0, 0}, {q0 + qn, kHeads});
+        auto cm = masked ? mx::slice(mask, {q0, 0}, {q0 + qn, mask.shape(1)}) : mask;
+        if (source) {
+            const int block_count = (visible + kBlock - 1) / kBlock;
+            const bool fused = cfg.candidate_topk_blocks < block_count && cfg.index_topk < visible &&
+                visible > (shard ? shard : indexer_shard_width(qn));
+            auto selected = fused
+                ? select_indexer_blocks(iq, iw, packed, cm, start + q0, ratio, cfg, keep_blocks, shard)
+                : full_block_selection(iq, iw, packed, start + q0, ratio, cfg);
+            ids.push_back(std::move(selected.topk));
+            masks.push_back(std::move(selected.mask));
+            if (keep_blocks) blocks.push_back(std::move(*selected.blocks));
+        } else {
+            ids.push_back(select_indexer_tile(iq, iw, packed, cm, start + q0, ratio, cfg, masked, nullptr,
+                                             true, shard));
+        }
+        q0 += qn;
+    }
+    return {mx::concatenate(ids, 0),
+            source ? mx::concatenate(masks, 0) : mask,
+            keep_blocks ? std::optional<Array>{mx::concatenate(blocks, 0)} : std::nullopt};
+}
+
+struct PrefillIndexerCase {
+    int rows;
+    int visible;
+    bool source;
+    bool masked;
+    bool poison;
+};
+
+struct PrefillIndexerFixture {
+    Config cfg;
+    Session session;
+    int layer;
+    int start;
+    int ratio;
+    Array q;
+    Array w;
+    Array mask;
+    bool source;
+    bool masked;
+    bool keep_blocks;
+
+    static int layer_for(const PrefillIndexerCase& test, const Config& cfg) {
+        return test.source ? cfg.candidate_source_layer : test.masked ? 24 : 2;
+    }
+
+    static Config config(const PrefillIndexerCase& test) {
+        auto cfg = Config::production_40();
+        cfg.index_topk = 2048;
+        if (test.visible <= 8192 + 64) cfg.candidate_topk_blocks = 97;
+        cfg.max_position_embeddings = std::max(cfg.max_position_embeddings,
+                                               test.visible * cfg.compress_ratio(layer_for(test, cfg)));
+        return cfg;
+    }
+
+    explicit PrefillIndexerFixture(const PrefillIndexerCase& test)
+        : cfg(config(test)), session(cfg), layer(layer_for(test, cfg)),
+          start(test.visible * cfg.compress_ratio(layer) - test.rows), ratio(cfg.compress_ratio(layer)),
+          q(test.poison ? mx::ones({test.rows, kHeads, kDim}, mx::bfloat16)
+                        : synth_array({test.rows, kHeads, kDim}, mx::bfloat16, 4341u, 0.7f)),
+          w(synth_array({test.rows, kHeads}, mx::bfloat16, 4342u, 0.7f)),
+          mask(test.masked ? synth_mask(test.rows, (test.visible + 255) / 256, 4343u)
+                           : mx::zeros({1, 1}, mx::uint32)),
+          source(test.source), masked(test.masked),
+          keep_blocks(source && test.visible >= indexer_long_visible && use_compact_cone(cfg, test.visible)) {
+        auto raw = test.poison ? mx::ones({test.visible, kDim}, mx::bfloat16)
+                               : synth_array({test.visible, kDim}, mx::bfloat16, 4344u, 0.7f);
+        auto packed = quant::pack_fp4_ue8m0_gpu(raw, kGroup);
+        if (test.poison) {
+            const float inf = std::numeric_limits<float>::infinity();
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            const std::array<float, 8> values{1.0f, inf, -inf, nan, -nan, -1.0f, 0.0f, -0.0f};
+            auto first = mx::reshape(mx::tile(Array(values.data(), {8}, mx::float32), {(test.rows + 7) / 8}),
+                                     {((test.rows + 7) / 8) * 8, 1});
+            w = mx::pad(mx::astype(mx::slice(first, {0, 0}, {test.rows, 1}), mx::bfloat16),
+                        {1}, {0}, {kHeads - 1});
+            const int stride = packed.shape(1);
+            packed = mx::slice_update(packed, mx::full({1, stride}, 255, mx::uint8),
+                                      {test.visible - 1, 0}, {test.visible, stride});
+        }
+        pool().append_gpu(mx::zeros({test.visible, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+        mx::eval(q, w, mask, pool().index_view(test.visible));
+    }
+
+    PagedGlobalPool& pool() { return session.global_pools[static_cast<size_t>(cfg.kv_source_index(layer))]; }
+
+    IndexerBlockSelection select(bool candidate) {
+        if (!candidate) {
+            return legacy_prefill_selection(q, w, pool().index_view((start + q.shape(0)) / ratio), mask,
+                                            start, ratio, cfg, source, masked, keep_blocks);
+        }
+        LaneSharedAttn shared;
+        if (masked) shared.cand_mask = mask;
+        auto [global, top, has_global] = attention_select_globals(&q, &w, start, q.shape(0), layer,
+                                                                  session, shared, true);
+        require_true(has_global, "rank prefill must have global selection");
+        return {std::move(top), source ? std::move(*shared.cand_mask) : mask, std::move(shared.cand_blocks)};
+    }
+};
+
+void check_prefill_rank_selection(PrefillIndexerFixture& fixture, const std::string& label) {
+    const auto expected = fixture.select(false);
+    const auto selected = fixture.select(true);
+    require_same(selected.topk, expected.topk, label + " token slots");
+    require_same(selected.mask, expected.mask, label + " block mask");
+    require_true(selected.blocks.has_value() == expected.blocks.has_value(), label + " compact blocks presence");
+    if (selected.blocks) require_same(*selected.blocks, *expected.blocks, label + " compact block IDs");
+}
+
+void test_prefill_rank_selection() {
+    for (const auto& test : std::array<PrefillIndexerCase, 7>{{
+        {513, 2048, true, false, true},
+        {577, 2039, false, true, true},
+        {577, 4097, false, true, false},
+        {514, 8192 + 33, true, false, true},
+        {513, 65536 + 17, true, false, false},
+        {579, 65536 + 33, false, false, false},
+        {579, 65536 + 65, false, false, false},
+    }}) {
+        PrefillIndexerFixture fixture(test);
+        check_prefill_rank_selection(fixture, "rank prefill rows=" + std::to_string(test.rows) +
+                                     " visible=" + std::to_string(test.visible));
+    }
+    std::puts("[indexer nax] rank prefill matches legacy token slots, block masks and compact IDs, including masked histogram and split-K tails");
+}
+
+void bench_prefill_ranks(int rows, int visible) {
+    for (bool source : {false, true}) {
+        PrefillIndexerFixture fixture({rows, visible, source, false, false});
+        const std::string cell = (source ? "source_" : "tokens_") + std::to_string(rows) +
+                                 "_" + std::to_string(visible);
+        check_prefill_rank_selection(fixture, cell);
+        bench_pairs(cell, 4, [&](bool candidate) {
+            auto selected = fixture.select(candidate);
+            if (selected.blocks) mx::eval(selected.topk, selected.mask, *selected.blocks);
+            else mx::eval(selected.topk, selected.mask);
+        });
+    }
 }
 
 // The compact cone of one consumer layer: the stock gathered graph in the row tiles of the
@@ -1556,6 +1728,17 @@ void bench_cohort() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--bench-prefill-ranks") {
+        try {
+            require_true(mx::metal::is_nax_available(), "benchmark needs a NAX GPU");
+            mx::set_default_device(mx::Device::gpu);
+            bench_prefill_ranks(std::stoi(argv[2]), std::stoi(argv[3]));
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "prefill rank benchmark FAILED: %s\n", e.what());
+            return 1;
+        }
+    }
     if (argc == 5 && std::string_view(argv[1]) == "--prefill-indexer-cell") {
         try {
             require_true(mx::metal::is_nax_available(), "benchmark needs a NAX GPU");
@@ -1567,11 +1750,12 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    const bool ranks_only = argc == 2 && std::string_view(argv[1]) == "--test-prefill-ranks";
     const bool run_bench = argc == 2 && std::string_view(argv[1]) == "--bench";
     const bool run_bench_cohort = argc == 2 && std::string_view(argv[1]) == "--bench-cohort";
     const bool run_bench_cohort_mixed = argc == 2 && std::string_view(argv[1]) == "--bench-cohort-mixed";
     const bool run_bench_cone = argc == 2 && std::string_view(argv[1]) == "--bench-cone";
-    if (argc != 1 && !run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone) {
+    if (argc != 1 && !ranks_only && !run_bench && !run_bench_cohort && !run_bench_cohort_mixed && !run_bench_cone) {
         std::fprintf(stderr, "usage: %s [--bench|--bench-cohort|--bench-cohort-mixed|--bench-cone]\n", argv[0]);
         return 2;
     }
@@ -1601,6 +1785,8 @@ int main(int argc, char** argv) {
             bench_cone();
             return 0;
         }
+        test_prefill_rank_selection();
+        if (ranks_only) return 0;
         test_split_order();
         test_fused_candidate_block_selection();
         test_shared_rows();

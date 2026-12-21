@@ -1996,17 +1996,18 @@ inline bool indexer_nax_wide_prefill() {
 // (`indexer_nax_split_k`) and the head reduction matches `indexer_reduce_dots_gpu` bit for bit.
 // With `key_u32` each token key holds the score rank above its position in the shard
 // (`indexer_u32_key_width`) and `indexer_local_shortlist` restores the full key.
-template <bool StoreScores, bool StoreBlocks = false>
+template <bool StoreScores, bool StoreBlocks = false, bool StoreRanks = false>
 inline std::vector<Array> indexer_score_nax_gpu(
     const Array& iq, const Array& iw, const Array& index_k_packed, const Array& cand_mask,
     int k_offset, int kn, int q_start_pos, int ratio, int block_size, int mask_words,
     bool uses_cands, int gs, bool split_k, bool key_u32) {
-    static_assert(!StoreScores || !StoreBlocks);
-    assert(!(StoreScores && key_u32) && (!key_u32 || kn <= indexer_u32_key_width));
+    static_assert(!StoreScores || (!StoreBlocks && !StoreRanks));
+    assert(!((StoreScores || StoreRanks) && key_u32) && (!key_u32 || kn <= indexer_u32_key_width));
     const int q_len = iq.shape(0);
     const int idx_stride = index_k_packed.shape(1);
     static const auto kernel = vf::metal_kernel(
         StoreScores ? "vf_dsv41_indexer_nax_scores" :
+            StoreRanks ? (StoreBlocks ? "vf_dsv41_indexer_nax_block_ranks" : "vf_dsv41_indexer_nax_ranks") :
             StoreBlocks ? "vf_dsv41_indexer_nax_blocks" : "vf_dsv41_indexer_nax_keys",
         {"iq", "iw", "index_k", "cand_mask", "params"},
         StoreScores ? std::vector<std::string>{"scores", "keys"} :
@@ -2110,6 +2111,7 @@ inline std::vector<Array> indexer_score_nax_gpu(
             }
             // A wide tile keeps the key bank while each simdgroup streams four query rows
             // through the same head reduction buffer.
+            DSV41_UNROLL_RANK_ROWS
             for (int group = 0; group < ROW_GROUPS; ++group) {
                 const int row = first_row + group * ROWS + sg;
                 const bool row_live = row < q_len;
@@ -2229,7 +2231,9 @@ inline std::vector<Array> indexer_score_nax_gpu(
                 if (row_live && g_loc < kn) {
                     const size_t out_idx = size_t(row) * kn + g_loc;
                     DSV41_STORE_SCORE(out_idx, score);
-                    if constexpr (KEY_U32) {
+                    if constexpr (STORE_RANKS) {
+                        keys[out_idx] = ushort(dsv41_score_rank16(score));
+                    } else if constexpr (KEY_U32) {
                         keys[out_idx] = (dsv41_score_rank16(score) << 16) | uint(g_loc);
                     } else {
                         keys[out_idx] = dsv41_score_to_sort_key(score, uint(g));
@@ -2240,6 +2244,8 @@ inline std::vector<Array> indexer_score_nax_gpu(
         )metal",
         std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
             quant::kQuantMetalHeader +
+            (StoreRanks ? "\n#define DSV41_UNROLL_RANK_ROWS _Pragma(\"clang loop unroll(full)\")\n"
+                        : "\n#define DSV41_UNROLL_RANK_ROWS\n") +
             (StoreScores ? "\n#define DSV41_STORE_SCORE(i, x) scores[i] = (x)\n"
                          : "\n#define DSV41_STORE_SCORE(i, x) ((void)0)\n") +
             (StoreBlocks ? R"metal(
@@ -2254,7 +2260,8 @@ inline std::vector<Array> indexer_score_nax_gpu(
         const int block = g / block_width; \
         if (comp_len > 0 && block == (comp_len - 1) / block_width) best = INFINITY; \
         const size_t dst = size_t(row) * ((kn + block_width - 1) / block_width) + g_loc / block_width; \
-        block_keys[dst] = dsv41_score_to_sort_key(best, uint(block)); \
+        if constexpr (STORE_RANKS) block_keys[dst] = ushort(dsv41_score_rank16(best)); \
+        else block_keys[dst] = dsv41_score_to_sort_key(best, uint(block)); \
     } \
 } while (false)
 )metal" : "\n#define DSV41_STORE_BLOCK() ((void)0)\n"));
@@ -2279,12 +2286,13 @@ inline std::vector<Array> indexer_score_nax_gpu(
     }
     auto dtypes = StoreScores ? std::vector<mx::Dtype>{mx::float32, mx::uint64}
                               : std::vector<mx::Dtype>(StoreBlocks ? 2 : 1, mx::uint64);
+    if constexpr (StoreRanks) std::fill(dtypes.begin(), dtypes.end(), mx::uint16);
     if (key_u32) dtypes.back() = mx::uint32;
     return kernel({mx::contiguous(iq), mx::contiguous(iw), index_k_packed,
                    mx::contiguous(cand_mask), params},
                   shapes, dtypes, {spans * rows * 32, groups, 1}, {rows * 32, 1, 1},
                   {{"ROWS", rows}, {"ROW_GROUPS", row_groups}, {"TILES", indexer_nax_tiles}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
-                   {"SPLIT_K", split_k}, {"KEY_U32", key_u32}},
+                   {"SPLIT_K", split_k}, {"KEY_U32", key_u32}, {"STORE_RANKS", StoreRanks}},
                   std::nullopt, false, {});
 }
 
@@ -2732,6 +2740,143 @@ inline IndexerShardStats& indexer_shard_stats(bool masked) {
     return stats[masked ? 1 : 0];
 }
 
+// The histogram finds the rank of the last winner. The prefix sums keep ties
+// and output slots in source order, including selected slots that later become -1.
+inline constexpr auto kIndexerHistogramSelection = R"metal(
+    static_assert(TG == bins && TG / simd_width == 8 && bins / simd_width == 8);
+    // The stock scorer promotes BF16 to FP32 before encoding the key.
+    // Its first 16 bits preserve score order and ties. Source IDs are
+    // ascending within each shard, so ties retain the first IDs.
+    constexpr uint copies = 4;
+    threadgroup atomic_uint histogram[copies][bins];
+    threadgroup uint cutoff_byte, remaining;
+    uint cutoff = 0, need = topk;
+    for (int shift = 8; shift >= 0; shift -= 8) {
+        for (uint bank = 0; bank < copies; ++bank) {
+            atomic_store_explicit(&histogram[bank][tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint mask = shift == 8 ? 0u : (~0u << uint(shift + 8));
+        for (uint base = 0; base < size; base += TG) {
+            const uint pos = base + tid;
+            uint bin = bins;
+            if (pos < size) {
+                const uint key = rank(read(pos));
+                if ((key & mask) == cutoff) {
+                    bin = (key >> uint(shift)) & 255u;
+                }
+            }
+            const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
+            if (bin < bins && (!uniform || lane == 0u)) {
+                atomic_fetch_add_explicit(&histogram[sg % copies][bin], uniform ? simd_width : 1u,
+                                          memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            uint counts[8];
+            uint total = 0;
+            for (uint j = 0; j < 8; ++j) {
+                uint bin_count = 0;
+                for (uint bank = 0; bank < copies; ++bank) {
+                    bin_count += atomic_load_explicit(&histogram[bank][lane * 8u + j],
+                                                      memory_order_relaxed);
+                }
+                counts[j] = bin_count;
+                total += bin_count;
+            }
+            uint before = simd_prefix_exclusive_sum(total);
+            if (before < need && need <= before + total) {
+                for (uint j = 0; j < 8; ++j) {
+                    if (need <= before + counts[j]) {
+                        cutoff_byte = lane * 8u + j;
+                        remaining = need - before;
+                        break;
+                    }
+                    before += counts[j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cutoff |= cutoff_byte << uint(shift);
+        need = remaining;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup uint by_group[TG / simd_width];
+    const auto exclusive = [&](uint value) -> uint {
+        const uint local = simd_prefix_exclusive_sum(value);
+        if (lane == simd_width - 1u) by_group[sg] = local + value;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint count = lane < TG / simd_width ? by_group[lane] : 0u;
+            const uint before = simd_prefix_exclusive_sum(count);
+            if (lane < TG / simd_width) by_group[lane] = before;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint result = by_group[sg] + local;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return result;
+    };
+
+    if constexpr (COALESCED_OUTPUT) {
+        // Each SIMD group scans a contiguous span with one rank per lane.
+        const uint span = ((size + TG - 1u) / TG) * simd_width;
+        const uint begin = sg * span, end = min(begin + span, size);
+        uint better_count = 0, equal_count = 0;
+        for (uint base = begin; base < end; base += simd_width) {
+            const uint pos = base + lane;
+            const uint key = pos < end ? rank(read(pos)) : 0x10000u;
+            better_count += uint(key < cutoff);
+            equal_count += uint(key == cutoff);
+        }
+        const uint equal_total = simd_sum(equal_count);
+        const uint better_total = simd_sum(better_count);
+        const uint equal_before = simd_broadcast_first(exclusive(lane == 0u ? equal_total : 0u));
+        const uint better_before = simd_broadcast_first(exclusive(lane == 0u ? better_total : 0u));
+        uint remaining_equal = need - min(need, equal_before);
+        uint slot = better_before + min(need, equal_before);
+        for (uint base = begin; base < end; base += simd_width) {
+            const uint pos = base + lane;
+            const auto key = pos < end ? read(pos) : decltype(read(pos))(0);
+            const uint score = pos < end ? rank(key) : 0x10000u;
+            const bool equal = score == cutoff && remaining_equal != 0u;
+            const bool better = score < cutoff;
+            if (!simd_any(equal || better)) continue;
+            bool take = better;
+            if (simd_any(equal)) {
+                const uint before = simd_prefix_exclusive_sum(uint(equal));
+                take = take || (equal && before < remaining_equal);
+                remaining_equal -= min(remaining_equal, simd_broadcast(before + uint(equal), 31));
+            }
+            const uint before = simd_prefix_exclusive_sum(uint(take));
+            if (take) emit(pos, key, slot + before);
+            slot += simd_broadcast(before + uint(take), 31);
+        }
+        return;
+    }
+
+    const uint span = (size + TG - 1u) / TG;
+    const uint begin = tid * span, end = min(begin + span, size);
+    uint first_count = 0, equal_count = 0;
+    for (uint i = begin; i < end; ++i) {
+        const uint key = rank(read(i));
+        first_count += uint(key < cutoff);
+        equal_count += uint(key == cutoff);
+    }
+    const uint equal_before = exclusive(equal_count);
+    uint take = equal_before < need ? min(need - equal_before, equal_count) : 0u;
+    uint slot = exclusive(first_count + take);
+    for (uint i = begin; i < end; ++i) {
+        const auto key = read(i);
+        const uint score = rank(key);
+        if (score < cutoff || (score == cutoff && take != 0u)) {
+            if (score == cutoff) --take;
+            emit(i, key, slot++);
+        }
+    }
+)metal";
+
 // Input keys are u64 sort keys or u32 keys from `indexer_score_nax_gpu`. Shard `i` starts
 // at token `first_id` plus the widths of the shards before it, which restores the u64 key of a u32 key
 // bit for bit: a BF16 score leaves the low half of its rank all ones when positive and zero
@@ -2744,7 +2889,7 @@ inline const mx::fast::CustomKernelFunction& indexer_shortlist_kernel(Shortlist 
         std::vector<std::string> inputs{"params"};
         std::string body = R"metal(
             constexpr uint bins = 256, simd_width = 32;
-            static_assert(TG == bins && TG / simd_width == 8 && bins / simd_width == 8);
+            constexpr uint topk = TOPK;
             const uint shard = threadgroup_position_in_grid.x;
             const uint row = threadgroup_position_in_grid.y;
             const uint lane = thread_index_in_simdgroup;
@@ -2766,7 +2911,7 @@ inline const mx::fast::CustomKernelFunction& indexer_shortlist_kernel(Shortlist 
             };
             const auto rank = [](ulong key) -> uint { return KEY_U32 ? uint(key >> 16) : uint(key >> 48); };
             const uint first_id = uint(params[MAX_SHARDS + shard]);
-            const auto emit = [&](ulong key) -> ulong {
+            const auto encode = [&](ulong key) -> ulong {
                 if (CONE) {
                     // The stock FP32 test is score > -inf, so NaNs and -inf both fail.
                     const uint ordered = ~rank(key) & 0xffffu;
@@ -2778,109 +2923,17 @@ inline const mx::fast::CustomKernelFunction& indexer_shortlist_kernel(Shortlist 
                 const ulong fill = (rank(key) & 0x8000u) == 0u ? 0xffffu : 0u;
                 return (ulong(rank(key)) << 48) | (fill << 32) | ulong(first_id + uint(key & 0xffffu));
             };
-            const auto dst = out + (size_t(row) * uint(params[2 * MAX_SHARDS]) + shard) * TOPK;
-            if (size <= TOPK) {
-                for (uint i = tid; i < TOPK; i += TG) {
-                    dst[i] = i < size ? emit(read(i)) : ~0ul;
+            const auto dst = out + (size_t(row) * uint(params[2 * MAX_SHARDS]) + shard) * topk;
+            if (size <= topk) {
+                for (uint i = tid; i < topk; i += TG) {
+                    dst[i] = i < size ? encode(read(i)) : ~0ul;
                 }
                 return;
             }
 
-            // The stock scorer promotes BF16 to FP32 before encoding the key.
-            // Its first 16 bits preserve score order and ties. Source IDs are
-            // ascending within each shard, so ties retain the first IDs.
-            constexpr uint copies = 4;
-            threadgroup atomic_uint histogram[copies][bins];
-            threadgroup uint cutoff_byte, remaining;
-            uint cutoff = 0, need = TOPK;
-            for (int shift = 8; shift >= 0; shift -= 8) {
-                for (uint bank = 0; bank < copies; ++bank) {
-                    atomic_store_explicit(&histogram[bank][tid], 0u, memory_order_relaxed);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                const uint mask = shift == 8 ? 0u : (~0u << uint(shift + 8));
-                for (uint base = 0; base < size; base += TG) {
-                    const uint pos = base + tid;
-                    uint bin = bins;
-                    if (pos < size) {
-                        const uint key = rank(read(pos));
-                        if ((key & mask) == cutoff) {
-                            bin = (key >> uint(shift)) & 255u;
-                        }
-                    }
-                    const bool uniform = simd_all(simd_broadcast_first(bin) == bin);
-                    if (bin < bins && (!uniform || lane == 0u)) {
-                        atomic_fetch_add_explicit(&histogram[sg % copies][bin], uniform ? simd_width : 1u,
-                                                  memory_order_relaxed);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg == 0u) {
-                    uint counts[8];
-                    uint total = 0;
-                    for (uint j = 0; j < 8; ++j) {
-                        uint bin_count = 0;
-                        for (uint bank = 0; bank < copies; ++bank) {
-                            bin_count += atomic_load_explicit(&histogram[bank][lane * 8u + j],
-                                                              memory_order_relaxed);
-                        }
-                        counts[j] = bin_count;
-                        total += bin_count;
-                    }
-                    uint before = simd_prefix_exclusive_sum(total);
-                    if (before < need && need <= before + total) {
-                        for (uint j = 0; j < 8; ++j) {
-                            if (need <= before + counts[j]) {
-                                cutoff_byte = lane * 8u + j;
-                                remaining = need - before;
-                                break;
-                            }
-                            before += counts[j];
-                        }
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                cutoff |= cutoff_byte << uint(shift);
-                need = remaining;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            threadgroup uint by_group[TG / simd_width];
-            const auto exclusive = [&](uint value) -> uint {
-                const uint local = simd_prefix_exclusive_sum(value);
-                if (lane == simd_width - 1u) by_group[sg] = local + value;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg == 0u) {
-                    const uint count = lane < TG / simd_width ? by_group[lane] : 0u;
-                    const uint before = simd_prefix_exclusive_sum(count);
-                    if (lane < TG / simd_width) by_group[lane] = before;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                const uint result = by_group[sg] + local;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                return result;
-            };
-
-            const uint span = (size + TG - 1u) / TG;
-            const uint begin = tid * span, end = min(begin + span, size);
-            uint first_count = 0, equal_count = 0;
-            for (uint i = begin; i < end; ++i) {
-                const uint key = rank(read(i));
-                first_count += uint(key < cutoff);
-                equal_count += uint(key == cutoff);
-            }
-            const uint equal_before = exclusive(equal_count);
-            uint take = equal_before < need ? min(need - equal_before, equal_count) : 0u;
-            uint slot = exclusive(first_count + take);
-            for (uint i = begin; i < end; ++i) {
-                const ulong key = read(i);
-                const uint score = rank(key);
-                if (score < cutoff || (score == cutoff && take != 0u)) {
-                    if (score == cutoff) --take;
-                    dst[slot++] = emit(key);
-                }
-            }
+            const auto emit = [&](uint, ulong key, uint slot) { dst[slot] = encode(key); };
         )metal";
+        body += kIndexerHistogramSelection;
         const char* name = mode == Shortlist::u64 ? "vf_dsv41_indexer_local_shortlist"
             : mode == Shortlist::u32 ? "vf_dsv41_indexer_local_shortlist_u32" : "vf_dsv41_indexer_cone_shortlist";
         return vf::metal_kernel(name, inputs, {"out"}, body);
@@ -2915,8 +2968,87 @@ inline Array indexer_local_shortlist(std::span<const Array> keys, int topk, int 
         inputs, {{rows, shards * topk}}, {cone ? mx::uint32 : mx::uint64},
         {shards * indexer_select_threads, rows, 1}, {indexer_select_threads, 1, 1},
         {{"TG", indexer_select_threads}, {"TOPK", topk}, {"MAX_SHARDS", indexer_shards_per_dispatch},
-         {"KEY_U32", key_u32}, {"CONE", cone}},
+         {"KEY_U32", key_u32}, {"CONE", cone}, {"COALESCED_OUTPUT", false}},
         std::nullopt, false, {})[0];
+}
+
+// A full rank tile has implicit token IDs. A short final shard may be a
+// separate input to keep its original split-K accumulation order.
+inline std::vector<Array> select_indexer_ranks(const Array& ranks, const Array* split_ranks,
+                                              int k, bool block_mask) {
+    static const auto build = [](bool mask) {
+        const std::string body = R"metal(
+            constexpr uint bins = 256, simd_width = 32;
+            const uint row = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = sg * simd_width + lane;
+            const uint first = uint(params[0]);
+            const uint tail = uint(params[1]);
+            const uint topk = uint(params[3]);
+            const uint size = first + tail;
+            const size_t row_base = size_t(row) * first;
+            const size_t tail_base = size_t(row) * tail;
+            const auto read = [&](uint column) {
+                if constexpr (HAS_TAIL) {
+                    if (column >= first) return split_ranks[tail_base + column - first];
+                }
+                return ranks[row_base + column];
+            };
+            const auto rank = [](ushort key) -> uint { return uint(key); };
+            const auto dst = ids + size_t(row) * topk;
+            const auto valid = [](ushort key) {
+                // Include +inf and exclude -inf and both signs of NaN.
+                return key >= 0x007fu && key < 0xff80u;
+            };
+            const auto emit = [&](uint column, ushort key, uint slot) {
+                DSV41_EMIT_ID();
+            };
+            if (size == topk) {
+                for (uint column = tid; column < size; column += TG) {
+                    emit(column, read(column), column);
+                }
+                return;
+            }
+        )metal";
+        const std::string header = mask ? R"metal(
+#define DSV41_EMIT_ID() do { \
+    dst[slot] = int(column); \
+    if (valid(key)) { \
+        auto word = bits + size_t(row) * uint(params[2]) + (column >> 5); \
+        atomic_fetch_or_explicit((device atomic_uint*)word, 1u << (column & 31u), memory_order_relaxed); \
+    } \
+} while (false)
+)metal" : "\n#define DSV41_EMIT_ID() dst[slot] = valid(key) ? int(column) : -1\n";
+        return vf::metal_kernel(mask ? "vf_dsv41_indexer_block_ranks" : "vf_dsv41_indexer_rank_slots",
+            {"ranks", "split_ranks", "params"}, mask ? std::vector<std::string>{"ids", "bits"}
+                                                   : std::vector<std::string>{"ids"},
+            body + kIndexerHistogramSelection, header);
+    };
+    static const auto tokens = build(false);
+    static const auto blocks = build(true);
+    const int rows = ranks.shape(0);
+    const int tail = split_ranks ? split_ranks->shape(1) : 0;
+    const int size = ranks.shape(1) + tail;
+    const int words = (size + 31) / 32;
+    assert(k <= size);
+    if (k <= 0) {
+        return block_mask ? std::vector<Array>{mx::full({rows, 1}, -1, mx::int32),
+                                               mx::zeros({rows, words}, mx::uint32)}
+                          : std::vector<Array>{mx::full({rows, 1}, -1, mx::int32)};
+    }
+    auto shapes = std::vector<mx::Shape>{{rows, k}};
+    auto types = std::vector<mx::Dtype>{mx::int32};
+    if (block_mask) {
+        shapes.push_back({rows, words});
+        types.push_back(mx::uint32);
+    }
+    return (block_mask ? blocks : tokens)(
+        {ranks, split_ranks ? *split_ranks : ranks, Array({ranks.shape(1), tail, words, k}, {4}, mx::int32)},
+        shapes, types,
+        {indexer_select_threads, rows, 1}, {indexer_select_threads, 1, 1},
+        {{"TG", indexer_select_threads}, {"HAS_TAIL", tail != 0}, {"COALESCED_OUTPUT", true}},
+        block_mask ? std::optional<float>{0.0f} : std::nullopt, false, {});
 }
 
 inline Array indexer_take_smallest(const Array& keys, int topk) {
@@ -3016,6 +3148,40 @@ struct IndexerBlockSelection {
     Array mask;
     std::optional<Array> blocks;
 };
+
+inline constexpr int indexer_rank_tile_rows = 512;
+inline constexpr size_t indexer_rank_tile_bytes = 100 * 1024 * 1024;
+static_assert(std::has_single_bit(unsigned(indexer_rank_tile_rows)) &&
+              std::has_single_bit(unsigned(indexer_nax_prefill_rows)) &&
+              indexer_rank_tile_rows >= indexer_nax_prefill_rows);
+
+template <bool StoreBlocks>
+inline auto select_indexer_rank_tile(
+    const Array& iq, const Array& iw, const Array& packed, const Array& mask,
+    int start, int ratio, const Config& cfg, bool uses_cands, int shard_width) {
+    const int visible = packed.shape(0);
+    const int last_shard = visible % shard_width;
+    // The legacy scorer splits K only for a short last shard. Treat it as a
+    // second span of the same rank row so token IDs and ties keep their order.
+    const int tail = last_shard <= 64 ? last_shard : 0;
+    const auto score = [&](int offset, int width, bool split_k) {
+        return indexer_score_nax_gpu<false, StoreBlocks, true>(
+            iq, iw, packed, mask, offset, width, start, ratio, cfg.candidate_block_size,
+            mask.shape(1), uses_cands, cfg.index_k_group_size, split_k, false);
+    };
+    const auto ranks = score(0, visible - tail, false);
+    const auto split = tail ? score(visible - tail, tail, true) : std::vector<Array>{};
+    auto tokens = select_indexer_ranks(ranks.back(), tail ? &split.back() : nullptr,
+                                       std::min(cfg.index_topk, visible), false);
+    if constexpr (StoreBlocks) {
+        const int count = (visible + 7) / 8;
+        auto blocks = select_indexer_ranks(ranks.front(), tail ? &split.front() : nullptr,
+                                          std::min(cfg.candidate_topk_blocks, count), true);
+        return IndexerBlockSelection{std::move(tokens[0]), std::move(blocks[1]), std::move(blocks[0])};
+    } else {
+        return std::move(tokens[0]);
+    }
+}
 
 inline IndexerBlockSelection select_indexer_blocks(const Array& iq, const Array& iw,
                                                     const Array& packed, const Array& mask,
@@ -6041,10 +6207,16 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                 const int full_tile_rows = max_vis_len > indexer_long_visible ? indexer_long_query_tile : 64;
                 const bool wide = !select_compact && shard_prefill && indexer_nax_wide_prefill() &&
                     indexer_nax_route(iq->dtype(), cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size);
+                const bool rank16 = wide && max_vis_len >= 256 && !stock_indexer_control() &&
+                    (!is_cand_src || (cfg.candidate_block_size == 8 && indexer_block_max_enabled()));
                 std::vector<Array> topk_tiles;
                 std::vector<Array> cand_tiles;
                 std::vector<Array> block_tiles;
                 const int num_blocks = (max_vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                const size_t rank_row_bytes = (size_t(max_vis_len) + (is_cand_src ? num_blocks : 0)) * sizeof(uint16_t);
+                const int max_rank_rows = std::clamp(
+                    int(std::bit_floor(indexer_rank_tile_bytes / rank_row_bytes)),
+                    indexer_nax_prefill_rows, indexer_rank_tile_rows);
                 const int cand_words = uses_cands && shared.cand_mask ? shared.cand_mask->shape(1) : 1;
                 const int block_cols = select_compact ? shared.cand_blocks->shape(1) : 0;
 
@@ -6052,7 +6224,12 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                 for (int q0 = 0, qn = 0; q0 < seqlen; q0 += qn) {
                     const int remaining_rows = seqlen - q0;
                     const bool wide_tile = wide && remaining_rows >= indexer_nax_prefill_rows;
+                    const bool rank_tile = rank16 && wide_tile;
                     qn = wide_tile ? indexer_nax_prefill_rows : std::min(full_tile_rows, remaining_rows);
+                    if (rank_tile) {
+                        const int wide_rows = remaining_rows - remaining_rows % indexer_nax_prefill_rows;
+                        qn = std::min(max_rank_rows, wide_rows);
+                    }
                     // Keep the old key shard boundaries so short tails still split K at the same positions.
                     const int shard_width = wide_tile ? indexer_shard_width(full_tile_rows) : 0;
                     if (select_compact && qn != 2) {
@@ -6081,6 +6258,27 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                                             ? *shared.cand_mask
                                             : mx::slice(*shared.cand_mask, {q0, 0}, {q0 + qn, cand_words}))
                                      : mx::zeros({1, 1}, mx::uint32);
+
+                    if (rank_tile) {
+                        // Limit how many rank buffers the lazy graph can hold at once.
+                        if (!topk_tiles.empty()) {
+                            std::vector<Array> previous{topk_tiles.back()};
+                            if (is_cand_src) previous.push_back(cand_tiles.back());
+                            if (!block_tiles.empty()) previous.push_back(block_tiles.back());
+                            iq_t = mx::depends({iq_t}, previous)[0];
+                        }
+                        if (is_cand_src) {
+                            auto selected = select_indexer_rank_tile<true>(
+                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, false, shard_width);
+                            topk_tiles.push_back(std::move(selected.topk));
+                            cand_tiles.push_back(std::move(selected.mask));
+                            if (compact) block_tiles.push_back(std::move(*selected.blocks));
+                        } else {
+                            topk_tiles.push_back(select_indexer_rank_tile<false>(
+                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, uses_cands, shard_width));
+                        }
+                        continue;
+                    }
 
                     if (!is_cand_src) {
                         topk_tiles.push_back(select_indexer_tile(
