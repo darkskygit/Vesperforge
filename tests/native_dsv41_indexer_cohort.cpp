@@ -344,6 +344,37 @@ void fill_row(float* scores_out, uint64_t* keys_out, int vis_len, int max_kn, Pa
     }
 }
 
+Array keys64_to_keys16(const Array& keys64) {
+    return mx::astype(mx::right_shift(keys64, Array(uint64_t{48}, mx::uint64)), mx::uint16);
+}
+
+Array scores_to_block_keys16_cpu(const float* scores, std::span<const int32_t> vis_lens, int max_kn, int block_size) {
+    const int c_lanes = static_cast<int>(vis_lens.size());
+    const int max_blocks = (max_kn + block_size - 1) / block_size;
+    const float pos_inf = std::numeric_limits<float>::infinity();
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    std::vector<uint16_t> out(static_cast<size_t>(c_lanes) * static_cast<size_t>(max_blocks), uint16_t{0xFFFFu});
+    for (int r = 0; r < c_lanes; ++r) {
+        const int vis = vis_lens[static_cast<size_t>(r)];
+        const int nb = (vis + block_size - 1) / block_size;
+        for (int b = 0; b < nb; ++b) {
+            float mx_v = neg_inf;
+            if (b == nb - 1) {
+                mx_v = pos_inf;
+            } else {
+                const int p0 = b * block_size;
+                const int p1 = std::min(p0 + block_size, vis);
+                for (int p = p0; p < p1; ++p) {
+                    mx_v = std::fmax(mx_v, scores[static_cast<size_t>(r) * static_cast<size_t>(max_kn) + p]);
+                }
+            }
+            out[static_cast<size_t>(r) * static_cast<size_t>(max_blocks) + b] =
+                static_cast<uint16_t>(score_to_sort_key_cpu(mx_v, static_cast<uint32_t>(b)) >> 48);
+        }
+    }
+    return Array(out.data(), {c_lanes, max_blocks}, mx::uint16);
+}
+
 void test_dispatch_and_guards() {
     require_true(indexer_choose_segments(32768, 1) == 1, "32K must stay single-TG");
     require_true(indexer_choose_segments(65536, 1) == 1, "64K must use wide single-TG");
@@ -407,8 +438,8 @@ void test_dispatch_and_guards() {
         require_true(threw, std::string(label) + ": expected std::invalid_argument");
     };
 
-    Array keys = mx::zeros({1, 64}, mx::uint64);
-    Array scores = mx::zeros({1, 64}, mx::float32);
+    Array keys = mx::zeros({1, 64}, mx::uint16);
+    Array block_keys = mx::zeros({1, 8}, mx::uint16);
     const std::array<int32_t, 1> vis1{64};
     const std::array<int32_t, 2> vis2{64, 64};
     const std::array<int32_t, 1> zero1{0};
@@ -424,9 +455,9 @@ void test_dispatch_and_guards() {
     expect_invalid([&]() {
         (void)indexer_topk_ragged_hist_chunks_gpu(chunks1, zero1, zero1, vis1, vis1, 0);
     }, "chunks topk_k=0");
-    expect_invalid([&]() { (void)cohort_cand_mask_topk_gpu(scores, vis1, 8, 0); }, "topk_blocks=0");
-    expect_invalid([&]() { (void)cohort_cand_mask_topk_gpu(scores, vis1, 0, 8); }, "block_size=0");
-    expect_invalid([&]() { (void)cohort_cand_mask_topk_gpu(scores, vis2, 8, 8); }, "cand vis mismatch");
+    expect_invalid([&]() { (void)cohort_cand_mask_topk_gpu(block_keys, vis1, 8, 0); }, "topk_blocks=0");
+    expect_invalid([&]() { (void)cohort_cand_mask_topk_gpu(block_keys, vis1, 0, 8); }, "block_size=0");
+    expect_invalid([&]() { (void)cohort_cand_mask_topk_gpu(block_keys, vis2, 8, 8); }, "cand vis mismatch");
 
     std::puts("[dsv41 guards & dispatch] host entry guards and segment policy passed");
 }
@@ -448,12 +479,13 @@ void test_topk_grid_and_patterns() {
                          s, s, pat, 1009u + static_cast<uint32_t>(s) * 7u + static_cast<uint32_t>(r));
             }
             Array keys(kh.data(), {w, s}, mx::uint64);
-            mx::eval(keys);
+            Array keys16 = keys64_to_keys16(keys);
+            mx::eval(keys, keys16);
 
             for (int k : {512, 2048}) {
                 if (k > s) continue;
                 Array want = ref_indexer_topk_256_gpu(keys, vis_lens, k);
-                Array got = indexer_topk_ragged_hist_gpu(keys, vis_lens, k);
+                Array got = indexer_topk_ragged_hist_gpu(keys16, vis_lens, k);
                 mx::eval(want, got);
                 require_equal_i32(want, got,
                                   "topk S=" + std::to_string(s) + " W=" + std::to_string(w) +
@@ -479,9 +511,10 @@ void test_topk_grid_and_patterns() {
                          7001u + static_cast<uint32_t>(s) + static_cast<uint32_t>(r) * 31u);
             }
             Array keys(kh.data(), {w, s}, mx::uint64);
-            mx::eval(keys);
+            Array keys16 = keys64_to_keys16(keys);
+            mx::eval(keys, keys16);
             Array want = ref_indexer_topk_256_gpu(keys, vis_lens, 512);
-            Array got = indexer_topk_ragged_hist_gpu(keys, vis_lens, 512);
+            Array got = indexer_topk_ragged_hist_gpu(keys16, vis_lens, 512);
             mx::eval(want, got);
             require_equal_i32(want, got,
                               "width-matrix S=" + std::to_string(s) + " W=" + std::to_string(w));
@@ -506,9 +539,10 @@ void test_stock_mlx_parity() {
         fill_row(sh.data() + 2 * max_kn, kh.data() + 2 * max_kn, 65536, max_kn, Pattern::extremes_nan_inf, 333u);
         Array scores(sh.data(), {3, max_kn}, mx::float32);
         Array keys(kh.data(), {3, max_kn}, mx::uint64);
-        mx::eval(scores, keys);
+        Array keys16 = keys64_to_keys16(keys);
+        mx::eval(scores, keys, keys16);
 
-        Array got = indexer_topk_ragged_hist_gpu(keys, vis_lens, kTopk);
+        Array got = indexer_topk_ragged_hist_gpu(keys16, vis_lens, kTopk);
         mx::eval(got);
         for (int r = 0; r < 3; ++r) {
             const int v = vis_lens[static_cast<size_t>(r)];
@@ -528,7 +562,7 @@ void test_stock_mlx_parity() {
     // 2. Multi-chunk (> 4 chunks, 6 chunks across 2 launch groups) mixing short, wide, and segmented vs stock MLX.
     {
         const std::array<int, 6> chunk_max{400, 16385, 65536, 131072, 65536, 200003};
-        std::vector<Array> score_chunks, key_chunks;
+        std::vector<Array> score_chunks, key_chunks, key16_chunks;
         std::vector<int32_t> chunk_ids, local_rows, vis_lens, max_kns;
         for (int c = 0; c < 6; ++c) {
             const int mk = chunk_max[static_cast<size_t>(c)];
@@ -541,6 +575,7 @@ void test_stock_mlx_parity() {
             fill_row(sh.data(), kh.data(), v, mk, pat, 5001u + static_cast<uint32_t>(c * 29));
             score_chunks.emplace_back(sh.data(), mx::Shape{1, mk}, mx::float32);
             key_chunks.emplace_back(kh.data(), mx::Shape{1, mk}, mx::uint64);
+            key16_chunks.push_back(keys64_to_keys16(key_chunks.back()));
             chunk_ids.push_back(c);
             local_rows.push_back(0);
             vis_lens.push_back(v);
@@ -548,9 +583,10 @@ void test_stock_mlx_parity() {
         }
         mx::eval(score_chunks);
         mx::eval(key_chunks);
+        mx::eval(key16_chunks);
 
         Array got = indexer_topk_ragged_hist_chunks_gpu(
-            key_chunks, chunk_ids, local_rows, vis_lens, max_kns, kTopk);
+            key16_chunks, chunk_ids, local_rows, vis_lens, max_kns, kTopk);
         mx::eval(got);
         for (int r = 0; r < 6; ++r) {
             const int v = vis_lens[static_cast<size_t>(r)];
@@ -577,10 +613,11 @@ void test_stock_mlx_parity() {
         }
         Array scores(sh.data(), {1, kOneM}, mx::float32);
         Array keys(kh.data(), {1, kOneM}, mx::uint64);
-        mx::eval(scores, keys);
+        Array keys16 = keys64_to_keys16(keys);
+        mx::eval(scores, keys, keys16);
         const std::array<int32_t, 1> vis{kOneM};
 
-        Array got = indexer_topk_ragged_hist_gpu(keys, vis, kTopk);
+        Array got = indexer_topk_ragged_hist_gpu(keys16, vis, kTopk);
         Array want_ref = ref_indexer_topk_256_gpu(keys, vis, kTopk);
         Array want_stock = select_topk_gpu(scores, keys, kTopk);
         mx::eval(got, want_ref, want_stock);
@@ -589,21 +626,23 @@ void test_stock_mlx_parity() {
         mx::synchronize();
     }
 
-    // 4. cohort_cand_mask_topk_gpu direct parity against stock MLX block_scores + argpartition + pack_bitmask.
-    {
+    // 4. cohort_cand_mask_topk_gpu direct parity (both single-TG and segmented paths, 64K & 200K).
+    for (int s : {16384, 65537, 200003}) {
         constexpr int kBlockSize = 8;
         constexpr int kTopkBlocks = 2048;
-        constexpr int s = 65537;
-        const std::array<int32_t, 2> vis{1000, s};
-        std::vector<float> sh(static_cast<size_t>(2) * s);
-        fill_row(sh.data() + 0 * s, nullptr, 1000, s, Pattern::extremes_nan_inf, 8101u);
-        fill_row(sh.data() + 1 * s, nullptr, s, s, Pattern::duplicate_buckets, 8102u);
-        Array scores(sh.data(), {2, s}, mx::float32);
-        mx::eval(scores);
+        const std::array<int32_t, 4> vis{1000, std::min(s, 32768), s - 13, s};
+        std::vector<float> sh(static_cast<size_t>(4) * s);
+        fill_row(sh.data() + 0 * s, nullptr, vis[0], s, Pattern::extremes_nan_inf, 8101u + s);
+        fill_row(sh.data() + 1 * s, nullptr, vis[1], s, Pattern::all_equal, 8102u + s);
+        fill_row(sh.data() + 2 * s, nullptr, vis[2], s, Pattern::duplicate_buckets, 8103u + s);
+        fill_row(sh.data() + 3 * s, nullptr, vis[3], s, Pattern::random_bf16, 8104u + s);
+        Array scores(sh.data(), {4, s}, mx::float32);
+        Array bkeys16 = scores_to_block_keys16_cpu(sh.data(), vis, s, kBlockSize);
+        mx::eval(scores, bkeys16);
 
-        auto [got_mask, got_blocks] = cohort_cand_mask_topk_gpu(scores, vis, kBlockSize, kTopkBlocks);
+        auto [got_mask, got_blocks] = cohort_cand_mask_topk_gpu(bkeys16, vis, kBlockSize, kTopkBlocks);
         mx::eval(got_mask, got_blocks);
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < 4; ++r) {
             const int v = vis[static_cast<size_t>(r)];
             const int nb = 1 + (v - 1) / kBlockSize;
             const int mw = 1 + (nb - 1) / 32;
@@ -618,13 +657,14 @@ void test_stock_mlx_parity() {
             Array want_mask = pack_candidate_bitmask_gpu(top_b, b_sc, nb);
             mx::eval(want_mask, top_b);
             require_equal_u32(want_mask, mx::slice(got_mask, {r, 0}, {r + 1, mw}),
-                              "stock-cand mask row=" + std::to_string(r));
+                              "stock-cand mask S=" + std::to_string(s) + " row=" + std::to_string(r));
             require_equal_i32(top_b, mx::slice(got_blocks, {r, 0}, {r + 1, k_blk}),
-                              "stock-cand blocks row=" + std::to_string(r));
+                              "stock-cand blocks S=" + std::to_string(s) + " row=" + std::to_string(r));
         }
+        mx::synchronize();
     }
 
-    std::puts("[dsv41 stock MLX parity] wide short-row, 6-chunk concat, 1M all-equal & cand_mask exact at 0 ULP");
+    std::puts("[dsv41 stock MLX parity] wide short-row, 6-chunk concat, 1M all-equal & cand_mask (single+seg) exact at 0 ULP");
 }
 
 void require_equal_bits(const Array& want, const Array& got, std::string_view label) {
@@ -716,10 +756,10 @@ void test_grouped_slab_scorer_parity() {
                 iq, iw, zmask, slabs, v1, s1, q1, kS, false, kBlock, 1, kIdxStride, kGs);
             mx::eval(want);
             require_equal_bits(want[0], mx::slice(got_both[0], {r, 0}, {r + 1, kS}),
-                               "grouped cancel scores R=" + std::to_string(rows) + " r=" + std::to_string(r));
-            require_equal_bits(want[1], mx::slice(got_both[1], {r, 0}, {r + 1, kS}),
                                "grouped cancel keys R=" + std::to_string(rows) + " r=" + std::to_string(r));
-            require_equal_bits(want[1], mx::slice(got_keys[0], {r, 0}, {r + 1, kS}),
+            require_equal_bits(want[1], mx::slice(got_both[1], {r, 0}, {r + 1, kS / kBlock}),
+                               "grouped cancel block_keys R=" + std::to_string(rows) + " r=" + std::to_string(r));
+            require_equal_bits(want[0], mx::slice(got_keys[0], {r, 0}, {r + 1, kS}),
                                "grouped cancel keys-only R=" + std::to_string(rows) + " r=" + std::to_string(r));
         }
     }
@@ -762,9 +802,9 @@ void test_grouped_slab_scorer_parity() {
                 iq, iw, m1, slabs, v1, s1, q1, kS, true, kBlock, words, kIdxStride, kGs);
             mx::eval(want);
             require_equal_bits(want[0], mx::slice(got[0], {r, 0}, {r + 1, kS}),
-                               "grouped mixed masked scores r=" + std::to_string(r));
-            require_equal_bits(want[1], mx::slice(got[1], {r, 0}, {r + 1, kS}),
                                "grouped mixed masked keys r=" + std::to_string(r));
+            require_equal_bits(want[1], mx::slice(got[1], {r, 0}, {r + 1, kS / kBlock}),
+                               "grouped mixed masked block_keys r=" + std::to_string(r));
         }
     }
 
@@ -1170,14 +1210,13 @@ void test_compact_cone_4sg_and_w16_long_parity() {
         const std::array<int32_t, 2> vis{kS, kS - 1};
         const std::array<int32_t, 2> sids{0, 0};
         const std::array<int32_t, 2> src{0, 1};
-        auto want = ref_indexer_score_nax_compact_4sg_gpu<true>(
+        auto want = ref_indexer_score_nax_compact_4sg_gpu<false>(
             iq, iw, zmask, slabs, vis, sids, src, kSlots, false, kBlock, 1, kIdxStride, kGs, blocks);
-        auto got = indexer_score_nax_cohort_chunk_gpu<true>(
+        auto got = indexer_score_nax_cohort_chunk_gpu<false>(
             iq, iw, zmask, slabs, vis, sids, src, kSlots, false, kBlock, 1, kIdxStride, kGs, &blocks);
         mx::eval(want);
         mx::eval(got);
-        require_equal_bits(want[0], got[0], "compact 4sg-red cancel scores");
-        require_equal_bits(want[1], got[1], "compact 4sg-red cancel keys");
+        require_equal_bits(keys64_to_keys16(want[0]), got[0], "compact 4sg-red cancel keys16");
     }
 
     // 1. W=16 (4 sessions x 4 rows), 200K table, compact_cone 2048 blocks (16,384 slots) bit-exact vs 4-SG ref.
@@ -1233,21 +1272,12 @@ void test_compact_cone_4sg_and_w16_long_parity() {
             iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, &blocks);
         mx::eval(want_keys);
         mx::eval(got_keys);
-        require_equal_bits(want_keys[0], got_keys[0], "compact 4sg-red W=16 200K keys");
-
-        auto want_both = ref_indexer_score_nax_compact_4sg_gpu<true>(
-            iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, blocks);
-        auto got_both = indexer_score_nax_cohort_chunk_gpu<true>(
-            iq, iw, mask, slabs, vis, sids, src, kCompactSlots, true, kBlock, mask_words, kIdxStride, kGs, &blocks);
-        mx::eval(want_both);
-        mx::eval(got_both);
-        require_equal_bits(want_both[0], got_both[0], "compact 4sg-red W=16 200K scores");
-        require_equal_bits(want_both[1], got_both[1], "compact 4sg-red W=16 200K both-keys");
+        require_equal_bits(keys64_to_keys16(want_keys[0]), got_keys[0], "compact 4sg-red W=16 200K keys16");
 
         // Also check end-to-end Top-K parity on compact 16,384 slots.
         std::vector<int32_t> cvis(kC, kCompactSlots);
         Array want_topk = ref_indexer_topk_256_gpu(want_keys[0], cvis, 512);
-        Array got_topk = indexer_topk_ragged_hist_gpu(got_keys[0], cvis, 512);
+        Array got_topk = indexer_topk_ragged_hist_gpu(got_keys[0], cvis, 512, &blocks, kBlock);
         mx::eval(want_topk, got_topk);
         require_equal_i32(want_topk, got_topk, "compact 4sg-red W=16 topk");
 
@@ -1370,11 +1400,12 @@ void run_bench(std::string_view single_mode) {
                          31337u + static_cast<uint32_t>(s) + static_cast<uint32_t>(r) * 17u);
             }
             Array keys(kh.data(), {w, s}, mx::uint64);
-            mx::eval(keys);
+            Array keys16 = keys64_to_keys16(keys);
+            mx::eval(keys, keys16);
             mx::synchronize();
 
             auto run_topk_ref = [&]() { return ref_indexer_topk_256_gpu(keys, vis_lens, kTopk); };
-            auto run_topk_new = [&]() { return indexer_topk_ragged_hist_gpu(keys, vis_lens, kTopk); };
+            auto run_topk_new = [&]() { return indexer_topk_ragged_hist_gpu(keys16, vis_lens, kTopk); };
 
             if (single_mode == "ref") {
                 auto t = measure_kernel(run_topk_ref, kWarmup, kReps, batch_iters);
@@ -1514,7 +1545,7 @@ void run_bench(std::string_view single_mode) {
                           iq, iw, zmask, u_slabs, v_sub, s_sub, q_sub, mk, false, kBlock, 1, kIdxStride, kGs)
                     : indexer_score_nax_cohort_chunk_gpu<false>(
                           iq, iw, zmask, u_slabs, v_sub, s_sub, q_sub, mk, false, kBlock, 1, kIdxStride, kGs);
-                key_chunks.push_back(std::move(sc.back()));
+                key_chunks.push_back(std::move(sc[0]));
                 off += cnt;
             }
             return indexer_topk_ragged_hist_chunks_gpu(key_chunks, cids, lrows, cv, cmk, kTopk);
@@ -1530,6 +1561,190 @@ void run_bench(std::string_view single_mode) {
                    [&]() { return run_chunk_plan(vis100, p100_old, false); },
                    [&]() { return run_chunk_plan(vis100, p100_new, false); }, 2);
     }
+}
+
+void test_inline_block_keys_nan_and_mixed_compact_parity() {
+    if (!indexer_nax_route(mx::bfloat16, 32, 128, 32)) {
+        std::puts("[dsv41 inline block_keys & mixed compact] skipped (NAX unavailable)");
+        return;
+    }
+    constexpr int kHeads = 32;
+    constexpr int kDim = 128;
+    constexpr int kGs = 32;
+    constexpr int kIdxStride = kDim / 2 + kDim / kGs;
+
+    // 1. Direct GPU EmitBlockKeys=true (single-row + grouped multi-row) for block_size=4 and 8,
+    //    covering all-NaN full non-last blocks, partial tail blocks, and out-of-range tail blocks.
+    {
+        constexpr int kMaxKn = 136;
+        Array slab = quant::pack_fp4_ue8m0_gpu(synth_bf16({kMaxKn, kDim}, 9101u, 0.7f), kGs);
+        Array iq_base = synth_bf16({4, kHeads, kDim}, 9102u, 0.7f);
+        Array iw_base = synth_bf16({4, kHeads}, 9103u, 0.7f);
+        // Make rows 1 and 3 produce all-NaN scores via NaN iw while rows 0 and 2 are finite.
+        Array nan_row = mx::full({1, kHeads}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        Array iw = mx::slice_update(iw_base, nan_row, {1, 0}, {2, kHeads});
+        iw = mx::slice_update(iw, nan_row, {3, 0}, {4, kHeads});
+        Array zmask = make_host_zero_uint32_1x1();
+        mx::eval(slab, iq_base, iw, zmask);
+
+        const std::array<Array, 1> slabs{slab};
+        const std::array<int32_t, 4> vis{131, 123, 64, 32};
+        const std::array<int32_t, 4> sids{0, 0, 0, 0};
+        const std::array<int32_t, 4> srcs{0, 1, 2, 3};
+
+        for (const int bs : {4, 8}) {
+            const int max_blocks = (kMaxKn + bs - 1) / bs;
+            auto grouped = indexer_score_nax_cohort_chunk_gpu<true>(
+                iq_base, iw, zmask, slabs, vis, sids, srcs, kMaxKn, false, bs, 1, kIdxStride, kGs);
+            mx::eval(grouped);
+            auto [got_mask, got_blocks] = cohort_cand_mask_topk_gpu(grouped[1], vis, bs, 8);
+            mx::eval(got_mask, got_blocks);
+
+            // Check single-row kernel matches grouped kernel bit-for-bit on both finite and all-NaN rows.
+            for (int r = 0; r < 4; ++r) {
+                const std::array<int32_t, 1> v1{vis[static_cast<size_t>(r)]};
+                const std::array<int32_t, 1> s1{0};
+                const std::array<int32_t, 1> q1{r};
+                auto single = indexer_score_nax_cohort_chunk_gpu<true>(
+                    iq_base, iw, zmask, slabs, v1, s1, q1, kMaxKn, false, bs, 1, kIdxStride, kGs);
+                mx::eval(single);
+                require_equal_bits(single[0], mx::slice(grouped[0], {r, 0}, {r + 1, kMaxKn}),
+                                   "emit_bk single-vs-grouped keys bs=" + std::to_string(bs) + " r=" + std::to_string(r));
+                require_equal_bits(single[1], mx::slice(grouped[1], {r, 0}, {r + 1, max_blocks}),
+                                   "emit_bk single-vs-grouped bkeys bs=" + std::to_string(bs) + " r=" + std::to_string(r));
+
+                // Verify block_keys16 directly against CPU reference derived from token keys16.
+                auto k16_c = mx::contiguous(single[0]);
+                auto bk16_c = mx::contiguous(single[1]);
+                mx::eval(k16_c, bk16_c);
+                const auto* kp = k16_c.data<uint16_t>();
+                const auto* bkp = bk16_c.data<uint16_t>();
+                const int v = vis[static_cast<size_t>(r)];
+                const int nb = (v + bs - 1) / bs;
+                const bool is_nan_row = (r == 1 || r == 3);
+                for (int b = 0; b < max_blocks; ++b) {
+                    uint16_t want_bk = 0xFFFFu;
+                    if (b < nb) {
+                        if (b == nb - 1) {
+                            want_bk = 0x007Fu;
+                        } else {
+                            uint16_t best = 0xFF80u;
+                            const int end = std::min(v, (b + 1) * bs);
+                            for (int t = b * bs; t < end; ++t) {
+                                const uint16_t rk = kp[t];
+                                if (rk >= 0x007Fu && rk <= 0xFF80u && rk < best) best = rk;
+                            }
+                            want_bk = best;
+                        }
+                    }
+                    if (is_nan_row && b < nb - 1 && want_bk != 0xFF80u) {
+                        throw std::runtime_error("expected all-NaN non-last block ref=0xFF80");
+                    }
+                    if (bkp[b] != want_bk) {
+                        throw std::runtime_error("emit_bk mismatch bs=" + std::to_string(bs) +
+                                                 " r=" + std::to_string(r) + " b=" + std::to_string(b) +
+                                                 " got=" + std::to_string(bkp[b]) +
+                                                 " want=" + std::to_string(want_bk));
+                    }
+                }
+                if (is_nan_row) {
+                    // Only the pinned last block is active in mask and selected first in cand_blocks.
+                    const int last_b = nb - 1;
+                    const int mw = 1 + (max_blocks - 1) / 32;
+                    auto m_c = mx::contiguous(mx::slice(got_mask, {r, 0}, {r + 1, mw}));
+                    auto cb_c = mx::contiguous(mx::slice(got_blocks, {r, 0}, {r + 1, 8}));
+                    mx::eval(m_c, cb_c);
+                    const auto* mp = m_c.data<uint32_t>();
+                    const auto* cbp = cb_c.data<int32_t>();
+                    for (int w = 0; w < mw; ++w) {
+                        const uint32_t want_w = (w == (last_b / 32)) ? (1u << (last_b % 32)) : 0u;
+                        if (mp[w] != want_w) {
+                            throw std::runtime_error("all-NaN cand_mask mismatch bs=" + std::to_string(bs) +
+                                                     " r=" + std::to_string(r) + " w=" + std::to_string(w));
+                        }
+                    }
+                    // cand_blocks is emitted in ascending block-ID order: {0..6, last_b} when nb > 8,
+                    // or {0..nb-1, -1..} when nb <= 8.
+                    const int k_sel = std::min(8, nb);
+                    for (int j = 0; j < 8; ++j) {
+                        const int want_b = (j >= k_sel) ? -1 : ((nb > 8 && j == 7) ? last_b : j);
+                        if (cbp[j] != want_b) {
+                            throw std::runtime_error("all-NaN cand_blocks[" + std::to_string(j) +
+                                                     "] mismatch bs=" + std::to_string(bs) +
+                                                     " r=" + std::to_string(r) +
+                                                     " got=" + std::to_string(cbp[j]) +
+                                                     " want=" + std::to_string(want_b));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Mixed normal (chunk 0, [1,1] placeholder blocks) + COMPACT (chunk 1, multi-block)
+    //    across short (<=32K), wide (40K/64K), and segmented (>64K) Top-K emission kernels.
+    {
+        constexpr int kBlockSize = 8;
+        constexpr int kTopk = 2048;
+        require_true(indexer_choose_segments(65544, 2) > 1, "65544 must exercise segmented Top-K emission");
+        for (const int n_slots : {16384, 40960, 65536, 65544}) {
+            const int blocks_per_row = n_slots / kBlockSize;
+            std::vector<float> s0(static_cast<size_t>(n_slots));
+            std::vector<uint64_t> k0(static_cast<size_t>(n_slots));
+            fill_row(s0.data(), k0.data(), n_slots, n_slots, Pattern::random_bf16, 9201u + n_slots);
+
+            std::vector<float> s1(static_cast<size_t>(n_slots));
+            std::vector<uint64_t> k1(static_cast<size_t>(n_slots));
+            fill_row(s1.data(), k1.data(), n_slots, n_slots, Pattern::duplicate_buckets, 9202u + n_slots);
+
+            std::vector<int32_t> blk1(static_cast<size_t>(blocks_per_row));
+            for (int b = 0; b < blocks_per_row; ++b) {
+                blk1[static_cast<size_t>(b)] = b * 3 + 1;
+            }
+            Array k0_u64(k0.data(), {1, n_slots}, mx::uint64);
+            Array k1_u64(k1.data(), {1, n_slots}, mx::uint64);
+            Array k0_u16 = keys64_to_keys16(k0_u64);
+            Array k1_u16 = keys64_to_keys16(k1_u64);
+            Array blk0 = make_host_zero_int32_1x1();
+            Array blk1_arr(blk1.data(), {1, blocks_per_row}, mx::int32);
+            mx::eval(k0_u64, k1_u64, k0_u16, k1_u16, blk0, blk1_arr);
+
+            const std::array<Array, 2> key_chunks{k0_u16, k1_u16};
+            const std::array<Array, 2> blk_chunks{blk0, blk1_arr};
+            const std::array<int32_t, 2> cids{0, 1};
+            const std::array<int32_t, 2> lrows{0, 0};
+            const std::array<int32_t, 2> vis{n_slots, n_slots};
+            const std::array<int32_t, 2> mks{n_slots, n_slots};
+
+            Array got = indexer_topk_ragged_hist_chunks_gpu(
+                key_chunks, cids, lrows, vis, mks, kTopk, blk_chunks, kBlockSize);
+            mx::eval(got);
+
+            // Reference: chunk 0 direct token IDs, chunk 1 remapped via blk1.
+            Array want0 = select_topk_gpu(Array(s0.data(), {1, n_slots}, mx::float32), k0_u64, kTopk);
+            Array want1_pos = select_topk_gpu(Array(s1.data(), {1, n_slots}, mx::float32), k1_u64, kTopk);
+            mx::eval(want0, want1_pos);
+            require_equal_i32(want0, mx::slice(got, {0, 0}, {1, kTopk}),
+                              "mixed-compact chunk0 n=" + std::to_string(n_slots));
+
+            auto w1_c = mx::contiguous(want1_pos);
+            auto g1_c = mx::contiguous(mx::slice(got, {1, 0}, {2, kTopk}));
+            mx::eval(w1_c, g1_c);
+            const auto* wp = w1_c.data<int32_t>();
+            const auto* gp = g1_c.data<int32_t>();
+            for (int i = 0; i < kTopk; ++i) {
+                const int32_t pos = wp[i];
+                const int32_t want_id = (pos < 0) ? -1 : blk1[static_cast<size_t>(pos / kBlockSize)] * kBlockSize + (pos % kBlockSize);
+                if (gp[i] != want_id) {
+                    throw std::runtime_error("mixed-compact chunk1 mismatch n=" + std::to_string(n_slots) +
+                                             " i=" + std::to_string(i) + " got=" + std::to_string(gp[i]) +
+                                             " want=" + std::to_string(want_id));
+                }
+            }
+        }
+    }
+
+    std::puts("[dsv41 inline block_keys & mixed compact] EmitBlockKeys=true (bs=4/8, all-NaN, partial tail) & mixed normal+COMPACT exact at 0 ULP");
 }
 
 }  // namespace
@@ -1562,5 +1777,6 @@ int main(int argc, char** argv) {
     test_sparse_attention_binds_one_global_slab();
     test_grouped_slab_scorer_parity();
     test_compact_cone_4sg_and_w16_long_parity();
+    test_inline_block_keys_nan_and_mixed_compact_parity();
     return 0;
 }

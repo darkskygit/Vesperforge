@@ -251,7 +251,7 @@ void test_long_compact_case(Fixture& data, int layer) {
                             : mx::pad(mask, {0, 1}, {0, 0}, {0, mask_words - mask.shape(1)}));
     }
     const auto compact_blocks = mx::concatenate(blocks, 0);
-    auto scored = indexer_score_nax_cohort_chunk_gpu<true>(
+    auto scored = indexer_score_nax_cohort_chunk_gpu<false>(
         data.iq[layer], data.iw[layer], mx::concatenate(masks, 0), slabs, visible, rows, rows,
         slots, true, kBlockSize, mask_words, stride, kGroup, &compact_blocks);
     mx::eval(scored.front());
@@ -268,12 +268,12 @@ void test_long_compact_case(Fixture& data, int layer) {
         auto [scores, sort_keys] = indexer_reduce_dots_and_keys_gpu(
             mx::matmul(q, mx::transpose(keys, {0, 2, 1})), w, mask, 1, kHeads, slots, 0,
             data.starts[lane], 1, kBlockSize, mask.shape(1), true, &ids);
-        mx::eval(scores);
-        const auto* expected = scores.data<float>();
-        const auto* actual = scored.front().data<float>() + lane * slots;
+        mx::eval(sort_keys);
+        const auto* expected = sort_keys.data<uint64_t>();
+        const auto* actual = scored.front().data<uint16_t>() + lane * slots;
         for (int slot = 0; slot < slots; ++slot) {
-            if (std::bit_cast<uint32_t>(expected[slot]) != std::bit_cast<uint32_t>(actual[slot])) {
-                throw std::runtime_error("compact score differs at visibility " +
+            if (static_cast<uint16_t>(expected[slot] >> 48) != actual[slot]) {
+                throw std::runtime_error("compact rank16 key differs at visibility " +
                                          std::to_string(visible[lane]) + " slot " + std::to_string(slot));
             }
         }

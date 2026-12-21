@@ -757,9 +757,36 @@ void test_cohort_nan_inf_and_store_scores() {
     }
     Array scores_arr(scores_host.data(), {2, max_kn}, mx::float32);
     Array keys_arr(keys_host.data(), {2, max_kn}, mx::uint64);
-    mx::eval(scores_arr, keys_arr);
+    std::vector<uint16_t> keys16_host(keys_host.size());
+    for (size_t i = 0; i < keys_host.size(); ++i) {
+        keys16_host[i] = static_cast<uint16_t>(keys_host[i] >> 48);
+    }
+    Array keys16_arr(keys16_host.data(), {2, max_kn}, mx::uint16);
+    const int max_blks = (max_kn + kBlock - 1) / kBlock;
+    std::vector<uint16_t> bkeys16_host(static_cast<size_t>(2 * max_blks), uint16_t{0xFFFFu});
+    for (int r = 0; r < 2; ++r) {
+        const int vis = vis_lens[static_cast<size_t>(r)];
+        const int nb = (vis + kBlock - 1) / kBlock;
+        for (int b = 0; b < nb; ++b) {
+            float mx_v = neg_inf;
+            if (b == nb - 1) {
+                mx_v = pos_inf;
+            } else {
+                const int p0 = b * kBlock;
+                const int p1 = std::min(p0 + kBlock, vis);
+                for (int p = p0; p < p1; ++p) {
+                    const float v = scores_host[static_cast<size_t>(r * max_kn + p)];
+                    mx_v = std::fmax(mx_v, v);
+                }
+            }
+            bkeys16_host[static_cast<size_t>(r * max_blks + b)] =
+                static_cast<uint16_t>(score_to_sort_key_cpu(mx_v, static_cast<uint32_t>(b)) >> 48);
+        }
+    }
+    Array bkeys16_arr(bkeys16_host.data(), {2, max_blks}, mx::uint16);
+    mx::eval(scores_arr, keys_arr, keys16_arr, bkeys16_arr);
 
-    Array got_topk = indexer_topk_ragged_hist_gpu(keys_arr, vis_lens, 512);
+    Array got_topk = indexer_topk_ragged_hist_gpu(keys16_arr, vis_lens, 512);
     mx::eval(got_topk);
     for (int r = 0; r < 2; ++r) {
         const int vis = vis_lens[static_cast<size_t>(r)];
@@ -777,8 +804,8 @@ void test_cohort_nan_inf_and_store_scores() {
     }
 
     // L20 cand_mask: fast path (all blocks) and histogram path (both <= topk_blocks and > topk_blocks).
-    Array got_mask_fast = cohort_cand_mask_all_blocks_gpu(scores_arr, vis_lens, kBlock);
-    auto [got_mask_hist, got_blocks_hist] = cohort_cand_mask_topk_gpu(scores_arr, vis_lens, kBlock, 40);
+    Array got_mask_fast = cohort_cand_mask_all_blocks_gpu(bkeys16_arr, vis_lens, kBlock);
+    auto [got_mask_hist, got_blocks_hist] = cohort_cand_mask_topk_gpu(bkeys16_arr, vis_lens, kBlock, 40);
     mx::eval(got_mask_fast, got_mask_hist, got_blocks_hist);
     for (int r = 0; r < 2; ++r) {
         const int vis = vis_lens[static_cast<size_t>(r)];
@@ -800,9 +827,10 @@ void test_cohort_nan_inf_and_store_scores() {
                      "nan/inf cand_mask hist row=" + std::to_string(r));
     }
 
-    // 2. Direct parity of StoreScores=true and StoreScores=false scorer instances including tail ~0ul sentinels.
+    // 2. Direct parity of EmitBlockKeys=true and EmitBlockKeys=false scorer instances including tail 0xFFFF sentinels.
     const std::array<int32_t, 3> scorer_vis{300, 513, 1024};
     const int scorer_max_kn = 1024;
+    const int scorer_max_blks = (scorer_max_kn + kBlock - 1) / kBlock;
     auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({3, kHeads, kDim}, mx::bfloat16, 7301u, 0.7f), kGroup);
     auto iw = synth_array({3, kHeads}, mx::bfloat16, 7302u, 0.7f);
     std::vector<Array> slabs;
@@ -821,33 +849,40 @@ void test_cohort_nan_inf_and_store_scores() {
     auto scored_false = indexer_score_nax_cohort_chunk_gpu<false>(
         iq, iw, zero_mask, slabs, scorer_vis, slab_ids, src_rows,
         scorer_max_kn, false, kBlock, 1, idx_stride, kGroup);
-    require_true(scored_true.size() == 2 && scored_false.size() == 1, "StoreScores output count mismatch");
-    require_same(scored_false[0], scored_true[1], "StoreScores=false keys vs StoreScores=true keys");
+    require_true(scored_true.size() == 2 && scored_false.size() == 1, "EmitBlockKeys output count mismatch");
+    require_same(scored_false[0], scored_true[0], "EmitBlockKeys=false keys vs EmitBlockKeys=true keys");
 
     for (int r = 0; r < 3; ++r) {
         const int vis = scorer_vis[static_cast<size_t>(r)];
+        const int nb = (vis + kBlock - 1) / kBlock;
         auto [want_s, want_k] = indexer_score_and_keys_gpu(
             mx::slice(iq, {r, 0, 0}, {r + 1, kHeads, kDim}),
             mx::slice(iw, {r, 0}, {r + 1, kHeads}),
             slabs[static_cast<size_t>(r)], zero_mask, vis - 1, 1, kBlock, 1, false, kGroup);
-        require_same(mx::slice(scored_true[0], {r, 0}, {r + 1, vis}), want_s,
-                     "StoreScores=true scores row=" + std::to_string(r));
-        require_same(mx::slice(scored_true[1], {r, 0}, {r + 1, vis}), want_k,
-                     "StoreScores=true keys row=" + std::to_string(r));
+        auto [want_bs, want_bk] = block_scores_and_keys_gpu(want_s, vis - 1, 1, kBlock);
+        Array want_k16 = mx::astype(mx::right_shift(want_k, Array(uint64_t{48}, mx::uint64)), mx::uint16);
+        Array want_bk16 = mx::astype(mx::right_shift(want_bk, Array(uint64_t{48}, mx::uint64)), mx::uint16);
+        require_same(mx::slice(scored_true[0], {r, 0}, {r + 1, vis}), want_k16,
+                     "EmitBlockKeys=true keys row=" + std::to_string(r));
+        require_same(mx::slice(scored_true[1], {r, 0}, {r + 1, nb}), want_bk16,
+                     "EmitBlockKeys=true block_keys row=" + std::to_string(r));
         if (vis < scorer_max_kn) {
             const int tail = scorer_max_kn - vis;
             require_same(mx::slice(scored_true[0], {r, vis}, {r + 1, scorer_max_kn}),
-                         mx::full({1, tail}, neg_inf, mx::float32),
-                         "StoreScores=true tail -inf row=" + std::to_string(r));
-            require_same(mx::slice(scored_true[1], {r, vis}, {r + 1, scorer_max_kn}),
-                         mx::full({1, tail}, ~uint64_t{0}, mx::uint64),
-                         "StoreScores=true tail ~0ul row=" + std::to_string(r));
+                         mx::full({1, tail}, uint16_t{0xFFFFu}, mx::uint16),
+                         "EmitBlockKeys=true tail 0xFFFF row=" + std::to_string(r));
             require_same(mx::slice(scored_false[0], {r, vis}, {r + 1, scorer_max_kn}),
-                         mx::full({1, tail}, ~uint64_t{0}, mx::uint64),
-                         "StoreScores=false tail ~0ul row=" + std::to_string(r));
+                         mx::full({1, tail}, uint16_t{0xFFFFu}, mx::uint16),
+                         "EmitBlockKeys=false tail 0xFFFF row=" + std::to_string(r));
+        }
+        if (nb < scorer_max_blks) {
+            const int btail = scorer_max_blks - nb;
+            require_same(mx::slice(scored_true[1], {r, nb}, {r + 1, scorer_max_blks}),
+                         mx::full({1, btail}, uint16_t{0xFFFFu}, mx::uint16),
+                         "EmitBlockKeys=true block tail 0xFFFF row=" + std::to_string(r));
         }
     }
-    std::puts("[indexer cohort] NaN/inf Top-K, L20 cand_mask and StoreScores=true/false tail sentinels exact");
+    std::puts("[indexer cohort] NaN/inf Top-K, L20 cand_mask and EmitBlockKeys=true/false tail sentinels exact");
 }
 
 void populate_cohort_sessions(const Config& cfg,
@@ -1300,8 +1335,15 @@ void test_cohort_mixed_multirow_parity() {
         mx::eval(score_chunks);
         mx::eval(key_chunks);
 
+        std::vector<Array> key16_chunks;
+        key16_chunks.reserve(key_chunks.size());
+        for (const auto& kc : key_chunks) {
+            key16_chunks.push_back(mx::astype(mx::right_shift(kc, Array(uint64_t{48}, mx::uint64)), mx::uint16));
+        }
+        mx::eval(key16_chunks);
+
         Array got = indexer_topk_ragged_hist_chunks_gpu(
-            key_chunks, chunk_ids, local_rows, vis_lens, max_kns, 512);
+            key16_chunks, chunk_ids, local_rows, vis_lens, max_kns, 512);
         mx::eval(got);
         for (size_t idx = 0; idx < vis_lens.size(); ++idx) {
             const int c = chunk_ids[idx];
