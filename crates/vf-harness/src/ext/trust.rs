@@ -17,13 +17,60 @@ const MANIFEST_LIMIT: u64 = 256 * 1024;
 pub(crate) const ENTRY_LIMIT: u64 = 32 * 1024 * 1024;
 const STORE_LIMIT: u64 = 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PinnedEntries {
+    None,
+    Single(String),
+    Multi(Vec<String>),
+}
+
 pub(crate) struct PluginContent {
     pub validated: ValidatedManifest,
     pub workspace: PathBuf,
     pub directory: PathBuf,
     pub hash: String,
     pub entry: Option<Vec<u8>>,
+    pub pinned_entries: PinnedEntries,
     pub surfaces: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+fn open_plugin_root(
+    workspace: &Path,
+    directory: &Path,
+    require_canonical_workspace: bool,
+    observe: &mut dyn FnMut(&Path, bool),
+) -> Result<(PathBuf, PathBuf, File, Vec<u8>), Diagnostic> {
+    let canonical = workspace
+        .canonicalize()
+        .map_err(|err| Diagnostic::new("", err))?;
+    if require_canonical_workspace && canonical != workspace {
+        return Err(Diagnostic::new("", "workspace path changed after approval"));
+    }
+    let relative = if directory.is_absolute() {
+        directory
+            .strip_prefix(&canonical)
+            .or_else(|_| directory.strip_prefix(workspace))
+            .map_err(|_| Diagnostic::new("", "plugin directory must be within the workspace"))?
+    } else {
+        directory
+    };
+    let directory = canonical.join(relative);
+    observe(&directory, false);
+    let root =
+        safe_files::directory(&canonical, relative).map_err(|err| Diagnostic::new("", err))?;
+    observe(&directory.join("plugin.toml"), false);
+    let manifest = safe_files::read(&root, Path::new("plugin.toml"), MANIFEST_LIMIT)
+        .map_err(|err| Diagnostic::new("", err))?;
+    Ok((canonical, directory, root, manifest))
+}
+
+fn framed_entry_header_len(path: &str, body_len: usize) -> u64 {
+    let digits = if body_len == 0 {
+        1
+    } else {
+        body_len.ilog10() as u64 + 1
+    };
+    "/*#vf-entry::*/\n".len() as u64 + digits + path.len() as u64
 }
 
 impl PluginContent {
@@ -42,25 +89,8 @@ impl PluginContent {
     pub(crate) fn read_from(
         workspace: &Path, directory: &Path, origin: Origin, observe: &mut dyn FnMut(&Path, bool),
     ) -> Result<Self, Diagnostic> {
-        let canonical = workspace
-            .canonicalize()
-            .map_err(|err| Diagnostic::new("", err))?;
-        let relative = if directory.is_absolute() {
-            directory
-                .strip_prefix(&canonical)
-                .or_else(|_| directory.strip_prefix(workspace))
-                .map_err(|_| Diagnostic::new("", "plugin directory must be within the workspace"))?
-        } else {
-            directory
-        };
-        let directory = canonical.join(relative);
-        observe(&directory, false);
-        let root =
-            safe_files::directory(&canonical, relative).map_err(|err| Diagnostic::new("", err))?;
-        let workspace = canonical;
-        observe(&directory.join("plugin.toml"), false);
-        let manifest = safe_files::read(&root, Path::new("plugin.toml"), MANIFEST_LIMIT)
-            .map_err(|err| Diagnostic::new("", err))?;
+        let (workspace, directory, root, manifest) =
+            open_plugin_root(workspace, directory, false, observe)?;
         let validated = ValidatedManifest::parse(
             std::str::from_utf8(&manifest).map_err(|err| Diagnostic::new("", err))?,
             origin,
@@ -79,19 +109,19 @@ impl PluginContent {
             safe_files::read(&root, Path::new(path), limit)
                 .map_err(|err| Diagnostic::new(pointer, err))
         };
-        let entry = match &validated.manifest.runner {
+        let (entry, pinned_entries) = match &validated.manifest.runner {
             PluginRunner::Command { argv } => {
                 let path = argv[0].as_str();
                 let bytes = read_entry("/run/0", path, ENTRY_LIMIT, observe)?;
                 hash_part(&mut hasher, path.as_bytes());
                 hash_part(&mut hasher, &bytes);
-                Some(bytes)
+                (Some(bytes), PinnedEntries::Single(argv[0].clone()))
             }
             PluginRunner::JsWorker { entry, entries } if entries.is_empty() => {
                 let bytes = read_entry("/entry", entry.as_str(), ENTRY_LIMIT, observe)?;
                 hash_part(&mut hasher, entry.as_bytes());
                 hash_part(&mut hasher, &bytes);
-                Some(bytes)
+                (Some(bytes), PinnedEntries::Single(entry.clone()))
             }
             PluginRunner::JsWorker { entries, .. } => {
                 let mut framed = Vec::new();
@@ -108,9 +138,9 @@ impl PluginContent {
                     framed.extend_from_slice(header.as_bytes());
                     framed.extend_from_slice(&bytes);
                 }
-                Some(framed)
+                (Some(framed), PinnedEntries::Multi(entries.clone()))
             }
-            PluginRunner::Declarative => None,
+            PluginRunner::Declarative => (None, PinnedEntries::None),
         };
         let surfaces = read_surfaces(&root, &directory, observe)?;
         for (i, view) in validated.manifest.views.iter().enumerate() {
@@ -129,8 +159,55 @@ impl PluginContent {
             directory,
             hash: format!("{:x}", hasher.finalize()),
             entry,
+            pinned_entries,
             surfaces,
         })
+    }
+
+    pub(crate) fn hash_from(
+        workspace: &Path,
+        directory: &Path,
+        pinned_entries: &PinnedEntries,
+    ) -> Result<String, Diagnostic> {
+        let (_, directory, root, manifest) =
+            open_plugin_root(workspace, directory, true, &mut |_, _| {})?;
+        let mut hasher = Sha256::new();
+        hash_part(&mut hasher, b"vf-plugin-v1");
+        hash_part(&mut hasher, &manifest);
+        match pinned_entries {
+            PinnedEntries::None => {}
+            PinnedEntries::Single(path) => {
+                let bytes = safe_files::read(&root, Path::new(path), ENTRY_LIMIT)
+                    .map_err(|err| Diagnostic::new("/entry", err))?;
+                hash_part(&mut hasher, path.as_bytes());
+                hash_part(&mut hasher, &bytes);
+            }
+            PinnedEntries::Multi(paths) => {
+                let mut framed_len = 0u64;
+                for (i, path) in paths.iter().enumerate() {
+                    let pointer = format!("/entries/{i}");
+                    let remaining = ENTRY_LIMIT.saturating_sub(framed_len);
+                    let bytes = safe_files::read(&root, Path::new(path), remaining)
+                        .map_err(|err| Diagnostic::new(&pointer, err))?;
+                    hash_part(&mut hasher, path.as_bytes());
+                    hash_part(&mut hasher, &bytes);
+                    let next_len = framed_len
+                        .saturating_add(framed_entry_header_len(path, bytes.len()))
+                        .saturating_add(bytes.len() as u64);
+                    if next_len > ENTRY_LIMIT {
+                        return Err(Diagnostic::new(pointer, "entries exceed size limit"));
+                    }
+                    framed_len = next_len;
+                }
+            }
+        }
+        let surfaces = read_surfaces(&root, &directory, &mut |_, _| {})?;
+        for (path, bytes) in &surfaces {
+            hash_part(&mut hasher, b"surface");
+            hash_part(&mut hasher, path.as_os_str().as_encoded_bytes());
+            hash_part(&mut hasher, bytes);
+        }
+        Ok(format!("{:x}", hasher.finalize()))
     }
 }
 
@@ -647,6 +724,63 @@ mod tests {
             )
             .unwrap();
             assert!(PluginContent::read(root.path(), &plugin).is_err());
+        }
+    }
+
+    #[test]
+    fn hash_from_matches_read_from_across_runners_and_surfaces() {
+        let cases: &[(&str, &str, &[(&str, &str)])] = &[
+            (
+                "single",
+                "id = \"demo.single\"\nversion = \"1\"\nentry = \"main.js\"\n",
+                &[("main.js", "export default {};\n")],
+            ),
+            (
+                "multi",
+                "id = \"demo.multi\"\nversion = \"1\"\nentries = [\"src/a.js\", \"src/b.js\"]\n",
+                &[("src/a.js", "const A = 1;\n"), ("src/b.js", "const B = 2;\n")],
+            ),
+            (
+                "command",
+                "id = \"demo.cmd\"\nversion = \"1\"\nrun = [\"bin/worker\"]\n",
+                &[("bin/worker", "#!/bin/sh\nexit 0\n")],
+            ),
+            (
+                "declarative",
+                "id = \"demo.decl\"\nversion = \"1\"\n",
+                &[],
+            ),
+            (
+                "surfaces",
+                "id = \"demo.surf\"\nversion = \"1\"\nentry = \"index.js\"\n",
+                &[
+                    ("index.js", "const S = 1;\n"),
+                    ("surfaces/index.html", "<!doctype html><html></html>\n"),
+                    ("surfaces/nested/app.js", "console.log('ok');\n"),
+                ],
+            ),
+        ];
+
+        for (name, manifest, files) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let plugin = root.path().join(".vf/plugins").join(name);
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+            for (rel, body) in *files {
+                let path = plugin.join(rel);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(path, body).unwrap();
+            }
+            let content = PluginContent::read(root.path(), &plugin).unwrap();
+            let fast_hash = PluginContent::hash_from(
+                &content.workspace,
+                &content.directory,
+                &content.pinned_entries,
+            )
+            .unwrap();
+            assert_eq!(fast_hash, content.hash, "case {name} hash mismatch");
         }
     }
 }

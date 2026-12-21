@@ -41,3 +41,6 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
+
+[profile.dev.package.sha2]
+opt-level = 2

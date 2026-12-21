@@ -27,7 +27,7 @@ use super::proc::{
     process_points, process_tool_policy,
 };
 use super::services::{NetworkConnector, Service, ServiceHostCallbacks, ServiceSupervisor, ServiceTool};
-use super::trust::{PluginContent, TrustStore};
+use super::trust::{PinnedEntries, PluginContent, TrustStore};
 use super::{Contribution, Item, Registry, RegistrySnapshot, ToolSpec};
 
 /// Host-owned trust, health and sandbox policy for plugins.
@@ -274,6 +274,7 @@ pub(crate) struct PluginGate {
     /// Sandbox boundary the plugin's tools, services and processes were built under.
     pub boundary: SandboxPolicy,
     directory: PathBuf,
+    pinned_entries: PinnedEntries,
     staging_trust: AtomicBool,
     requires_trust: bool,
     reads_source_at_runtime: bool,
@@ -344,8 +345,10 @@ impl PluginGate {
 
     pub(crate) fn check_source(&self) -> Result<(), RpcFailure> {
         self.check_enabled()?;
-        let content = self.source().map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
-        if content.hash != self.hash {
+        let hash = self
+            .source_hash()
+            .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
+        if hash != self.hash {
             return Err(RpcFailure::Unavailable(
                 "plugin contents changed after approval".into(),
             ));
@@ -353,8 +356,8 @@ impl PluginGate {
         Ok(())
     }
 
-    fn source(&self) -> Result<PluginContent, Diagnostic> {
-        PluginContent::read_from(&self.workspace, &self.directory, self.origin, &mut |_, _| {})
+    fn source_hash(&self) -> Result<String, Diagnostic> {
+        PluginContent::hash_from(&self.workspace, &self.directory, &self.pinned_entries)
     }
 
     pub(crate) fn scope_root(&self) -> Option<&Path> {
@@ -427,8 +430,10 @@ pub(crate) struct PublishedPlugin {
 impl PublishedPlugin {
     pub(crate) fn source_is_current(&self) -> bool {
         !self.gate.reads_source_at_runtime
-            || self.gate.source()
-                .is_ok_and(|source| source.hash == self.gate.hash)
+            || self
+                .gate
+                .source_hash()
+                .is_ok_and(|hash| hash == self.gate.hash)
     }
 
     fn doc(&self) -> PluginDoc {
@@ -724,6 +729,7 @@ async fn prepare(
         hash: content.hash,
         boundary: policy.clone(),
         directory: content.directory,
+        pinned_entries: content.pinned_entries,
         staging_trust: AtomicBool::new(staging_trust),
         requires_trust: origin == Origin::Project && (has_surfaces || executable || !allow_declarative),
         reads_source_at_runtime,
@@ -1009,8 +1015,8 @@ fn resolve_js_worker_exe(exe: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_js_worker_exe;
-    use std::path::Path;
+    use super::*;
+    use std::fs;
 
     #[test]
     fn resolves_worker_across_cargo_layouts() {
@@ -1033,6 +1039,132 @@ mod tests {
             .unwrap(),
             Path::new("/tmp/target/release/vesperforge-harness")
         );
+    }
+
+    fn make_gate(content: PluginContent) -> PluginGate {
+        PluginGate {
+            processes: Arc::default(),
+            workspace: content.workspace,
+            origin: Origin::Project,
+            registered: AtomicBool::new(true),
+            plugin_id: content.validated.manifest.id,
+            hash: content.hash,
+            boundary: SandboxPolicy::read_only(),
+            directory: content.directory,
+            pinned_entries: content.pinned_entries,
+            staging_trust: AtomicBool::new(false),
+            requires_trust: false,
+            reads_source_at_runtime: true,
+            trust: Arc::new(TrustStore::default()),
+            breaker: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn check_source_rejects_manifest_entry_and_surface_tampering() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin = root.path().join(".vf/plugins/tamper");
+        fs::create_dir_all(plugin.join("src")).unwrap();
+        fs::create_dir_all(plugin.join("surfaces")).unwrap();
+        let manifest_path = plugin.join("plugin.toml");
+        let entry_a = plugin.join("src/a.js");
+        let entry_b = plugin.join("src/b.js");
+        let surface = plugin.join("surfaces/index.html");
+        let manifest = "id = \"demo.tamper\"\nversion = \"1\"\nentries = [\"src/a.js\", \"src/b.js\"]\n";
+        fs::write(&manifest_path, manifest).unwrap();
+        fs::write(&entry_a, "const A = 1;\n").unwrap();
+        fs::write(&entry_b, "const B = 2;\n").unwrap();
+        fs::write(&surface, "<html>ok</html>\n").unwrap();
+
+        let gate = make_gate(PluginContent::read(root.path(), &plugin).unwrap());
+        assert!(gate.check_source().is_ok());
+
+        // Modified valid manifest
+        fs::write(&manifest_path, format!("{manifest}# altered\n")).unwrap();
+        assert!(matches!(
+            gate.check_source(),
+            Err(RpcFailure::Unavailable(ref msg)) if msg == "plugin contents changed after approval"
+        ));
+
+        // Broken TOML syntax in manifest
+        fs::write(&manifest_path, "id = [broken toml\n").unwrap();
+        assert!(matches!(
+            gate.check_source(),
+            Err(RpcFailure::Unavailable(ref msg)) if msg == "plugin contents changed after approval"
+        ));
+        fs::write(&manifest_path, manifest).unwrap();
+        assert!(gate.check_source().is_ok());
+
+        // Modified entry file
+        fs::write(&entry_b, "const B = 999;\n").unwrap();
+        assert!(matches!(
+            gate.check_source(),
+            Err(RpcFailure::Unavailable(ref msg)) if msg == "plugin contents changed after approval"
+        ));
+
+        // Deleted entry file
+        fs::remove_file(&entry_b).unwrap();
+        assert!(matches!(gate.check_source(), Err(RpcFailure::Unavailable(_))));
+
+        // Symlinked entry file
+        #[cfg(unix)]
+        {
+            let outside = root.path().join("outside.js");
+            fs::write(&outside, "const B = 2;\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &entry_b).unwrap();
+            assert!(matches!(gate.check_source(), Err(RpcFailure::Unavailable(_))));
+            fs::remove_file(&entry_b).unwrap();
+        }
+        fs::write(&entry_b, "const B = 2;\n").unwrap();
+        assert!(gate.check_source().is_ok());
+
+        // Added surface file
+        let extra_surface = plugin.join("surfaces/extra.js");
+        fs::write(&extra_surface, "alert(1);\n").unwrap();
+        assert!(matches!(
+            gate.check_source(),
+            Err(RpcFailure::Unavailable(ref msg)) if msg == "plugin contents changed after approval"
+        ));
+        fs::remove_file(&extra_surface).unwrap();
+
+        // Modified surface file
+        fs::write(&surface, "<html>changed</html>\n").unwrap();
+        assert!(matches!(
+            gate.check_source(),
+            Err(RpcFailure::Unavailable(ref msg)) if msg == "plugin contents changed after approval"
+        ));
+
+        // Deleted surface file
+        fs::remove_file(&surface).unwrap();
+        assert!(matches!(
+            gate.check_source(),
+            Err(RpcFailure::Unavailable(ref msg)) if msg == "plugin contents changed after approval"
+        ));
+        fs::write(&surface, "<html>ok</html>\n").unwrap();
+        assert!(gate.check_source().is_ok());
+
+        // Workspace root replaced with a symlink after approval
+        #[cfg(unix)]
+        {
+            let parent = tempfile::tempdir().unwrap();
+            let ws_real = parent.path().join("ws_real");
+            let ws_alt = parent.path().join("ws_alt");
+            let plugin_real = ws_real.join(".vf/plugins/ws");
+            fs::create_dir_all(&plugin_real).unwrap();
+            fs::create_dir_all(ws_alt.join(".vf/plugins/ws")).unwrap();
+            fs::write(plugin_real.join("plugin.toml"), "id = \"demo.ws\"\nversion = \"1\"\nentry = \"a.js\"\n").unwrap();
+            fs::write(plugin_real.join("a.js"), "const X = 1;\n").unwrap();
+            fs::write(ws_alt.join(".vf/plugins/ws/plugin.toml"), "id = \"demo.ws\"\nversion = \"1\"\nentry = \"a.js\"\n").unwrap();
+            fs::write(ws_alt.join(".vf/plugins/ws/a.js"), "const X = 1;\n").unwrap();
+            let ws_gate = make_gate(PluginContent::read(&ws_real, &plugin_real).unwrap());
+            assert!(ws_gate.check_source().is_ok());
+            fs::remove_dir_all(&ws_real).unwrap();
+            std::os::unix::fs::symlink(&ws_alt, &ws_real).unwrap();
+            assert!(matches!(
+                ws_gate.check_source(),
+                Err(RpcFailure::Unavailable(ref msg)) if msg.contains("workspace path changed after approval")
+            ));
+        }
     }
 }
 
