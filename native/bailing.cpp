@@ -4,6 +4,8 @@
 #include <mlx/config.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -378,7 +380,7 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
                                       std::span<const PrefillLane> lanes,
                                       const std::vector<int>& ends, int layer,
                                       const BailingV3Config& config, bool exact_lanes,
-                                      std::vector<Array>& pending) {
+                                      std::vector<Array>& pending, bool prune_queries) {
     const int total_rows = ends.back();
     const int num_heads = config.num_heads;
     const int qk_dim = config.qk_head_dim();
@@ -442,9 +444,24 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
             if (!kv_b_bf16) {
                 kv_b_bf16 = mla_cached_kv_b_bf16(weights);
             }
-            attn_lanes.push_back(mla_prefill_flash_paged(
-                q_nope, q_pe_rot, kv_pool, g_lane, *kv_b_bf16, start_pos, scale,
-                nope_dim, config.v_head_dim));
+            const int tile_rows = mla_prefill_detail::kBlockQ;
+            const int skip = prune_queries && !sess.mtp_enabled
+                ? ((lane_len - 1) / tile_rows) * tile_rows : 0;
+            if (skip == 0) {
+                attn_lanes.push_back(mla_prefill_flash_paged(
+                    q_nope, q_pe_rot, kv_pool, g_lane, *kv_b_bf16, start_pos, scale,
+                    nope_dim, config.v_head_dim));
+            } else {
+                // Keep the final query tile in its original lane order and at its original KV offset.
+                Array tail = mla_prefill_flash_paged(
+                    mx::slice(q_nope, {skip, 0, 0}, {lane_len, num_heads, nope_dim}),
+                    mx::slice(q_pe_rot, {skip, 0, 0}, {lane_len, num_heads, rope_dim}),
+                    kv_pool, mx::slice(g_lane, {skip, 0}, {lane_len, num_heads}),
+                    *kv_b_bf16, start_pos + skip, scale, nope_dim, config.v_head_dim);
+                // Preserve the cohort row count for the output projection and MoE kernel dispatch.
+                Array prefix = mx::zeros({skip, num_heads * config.v_head_dim}, tail.dtype());
+                attn_lanes.push_back(mx::concatenate({prefix, tail}, 0));
+            }
         } else if (lane_len >= 1 && lane_len <= 8 &&
                    mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
             auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
@@ -642,11 +659,15 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
 
     Array h = embed_tokens(model.word_embeddings, tokens);
     std::vector<Array> pending;
+    // Set VESPERFORGE_BAILING_PRUNE_FINAL_MLA=0 for the full-query prefill control.
+    const char* prune_env = std::getenv("VESPERFORGE_BAILING_PRUNE_FINAL_MLA");
+    const bool prune_final = !full_logits && (prune_env == nullptr || std::strcmp(prune_env, "0") != 0);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = model.layers[static_cast<size_t>(l)];
         Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
         Array attn = cfg.is_mla_layer(l)
-            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, exact_lanes, pending)
+            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, exact_lanes, pending,
+                                       prune_final && l + 1 == cfg.num_hidden_layers)
             : kda_layer_prefill_cohort(u, *lw.kda, lanes, ends, l, cfg, exact_lanes, pending);
         h = residual_add(h, attn);
         Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
@@ -1094,7 +1115,7 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         const auto& lw = model.layers[static_cast<size_t>(l)];
         Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
         Array attn = cfg.is_mla_layer(l)
-            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, unused_pending)
+            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, unused_pending, false)
             : kda_layer_verify_batch(u, *lw.kda, lanes, ends, l, cfg, kda_records);
         h = residual_add(h, attn);
 

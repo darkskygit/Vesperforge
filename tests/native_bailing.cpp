@@ -9,6 +9,7 @@
 //   /tmp/native_bailing
 
 #include "bailing_load.hpp"
+#include "bailing_snapshot.hpp"
 
 #include <mlx/config.h>
 
@@ -1021,6 +1022,121 @@ void test_mla_prefill_precision_plan() {
               << (flash_supported ? "paged Flash-MLA" : "reference only") << ")\n";
 }
 
+void test_final_mla_query_pruning() {
+    if (!mla_prefill_flash_supported(128, 64, 128)) {
+        std::cout << "SKIP test_final_mla_query_pruning (no Flash-MLA)\n";
+        return;
+    }
+    auto cfg = BailingV3Config::mini_air();
+    cfg.num_experts = 512;
+    cfg.top_k = 8;
+    cfg.n_group = 8;
+    cfg.topk_group = 4;
+    cfg.qk_nope_dim = 128;
+    cfg.qk_rope_dim = 64;
+    cfg.v_head_dim = 128;
+    cfg.kv_lora_rank = 512;
+    cfg.kv_page_rows = 73;
+    const int last_layer = cfg.num_hidden_layers - 1;
+    const auto model = build_synth_model(cfg, 917, false);
+    const char* prune_env = "VESPERFORGE_BAILING_PRUNE_FINAL_MLA";
+    const char* original_env = std::getenv(prune_env);
+    const auto saved_env = original_env ? std::optional<std::string>(original_env) : std::nullopt;
+    using enum LatentKvMode;
+    struct Case {
+        int width;
+        LatentKvMode mode;
+        unsigned mtp_mask;
+        bool full_logits;
+        precision::Plan plan = precision::c_bailing_prefill;
+    };
+    const Case cases[] = {
+        {1, bf16, 0, false}, {1, q8_0, 1, false},
+        {4, q8_0, 0, false}, {4, bf16, 0b0101, false}, {4, bf16, 0b1111, false},
+        {1, q8_0, 0, true}, {4, bf16, 0, true},
+        {1, bf16, 0, false, precision::exact},
+    };
+    for (const auto& tc : cases) {
+        const auto identity = compute_identity(model, tc.mode);
+        const std::string tag = "W=" + std::to_string(tc.width) +
+            " mode=" + std::to_string(static_cast<int>(tc.mode)) +
+            " NextN mask=" + std::to_string(tc.mtp_mask) +
+            " full_logits=" + std::to_string(tc.full_logits) +
+            " plan=" + std::to_string(tc.plan);
+        std::vector<BailingSession> ref, candidate;
+        std::array<std::vector<int32_t>, 4> ids;
+        for (int i = 0; i < tc.width; ++i) {
+            ref.emplace_back(cfg, tc.mode);
+            candidate.emplace_back(cfg, tc.mode);
+            ref.back().mtp_enabled = candidate.back().mtp_enabled = (tc.mtp_mask & (1u << i)) != 0;
+            ids[i].resize(389 + 3 * i);
+            for (size_t p = 0; p < ids[i].size(); ++p) {
+                ids[i][p] = static_cast<int32_t>((13 * p + 29 * i + 5) % cfg.vocab_size);
+            }
+        }
+        const auto check_cache = [&](int layer, int lane) {
+            const auto& a = ref[lane].mla_kv(layer);
+            const auto& b = candidate[lane].mla_kv(layer);
+            check(a.length() == b.length() && a.capacity_rows() == b.capacity_rows() &&
+                      a.page_count() == b.page_count(), tag + " KV geometry");
+            for (size_t p = 0; p < a.page_count(); ++p) {
+                const int rows = a.page_valid_rows(p, a.capacity_rows());
+                const auto raw_page = [&](const PagedLatentKvPool& pool) {
+                    return tc.mode == q8_0 ? pool.read_page_q8_packed(p, rows)
+                                          : pool.read_page_packed_bf16(p, rows);
+                };
+                check(bits_equal(raw_page(a), raw_page(b)), tag + " physical KV page");
+            }
+        };
+        const auto check_state = [&](int lane) {
+            check(bits_equal(ref[lane].last_hidden(), candidate[lane].last_hidden()), tag + " last_hidden");
+            check_cache(last_layer, lane);
+            if (ref[lane].mtp_enabled) check_cache(cfg.num_hidden_layers, lane);
+        };
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            std::vector<PrefillLane> ref_lanes, candidate_lanes;
+            for (int i = 0; i < tc.width; ++i) {
+                const int offset = ref[i].position();
+                const int len = chunk == 0 ? 257 + 15 * i : i == 3 ? 7 : 97 - 5 * i;
+                const std::span<const int32_t> tokens(ids[i].data() + offset, len);
+                const bool readout = chunk != 0 && (tc.width == 1 || i != 1);
+                ref_lanes.push_back({&ref[i], tokens, readout});
+                candidate_lanes.push_back({&candidate[i], tokens, readout});
+            }
+            ::setenv(prune_env, "0", 1);
+            const auto a = forward_prefill_cohort(model, ref_lanes, tc.plan, tc.full_logits);
+            ::setenv(prune_env, "1", 1);
+            const auto b = forward_prefill_cohort(model, candidate_lanes, tc.plan, tc.full_logits);
+            check(bits_equal(a, b), tag + " prefill logits");
+            for (int i = 0; i < tc.width; ++i) {
+                check_state(i);
+                check(export_anchor(ref[i], identity) == export_anchor(candidate[i], identity),
+                      tag + " snapshot anchor");
+                check(export_block(ref[i], identity, kSnapshotBlockTokens) ==
+                          export_block(candidate[i], identity, kSnapshotBlockTokens),
+                      tag + " snapshot block");
+            }
+        }
+        std::vector<BailingSession*> ref_sessions, candidate_sessions;
+        for (int i = 0; i < tc.width; ++i) {
+            ref_sessions.push_back(&ref[i]);
+            candidate_sessions.push_back(&candidate[i]);
+        }
+        for (int step = 0; step < 4; ++step) {
+            std::array<int32_t, 4> next;
+            for (int i = 0; i < tc.width; ++i) next[i] = (17 * step + 7 * i + 3) % cfg.vocab_size;
+            const auto token_batch = std::span(next).first(static_cast<size_t>(tc.width));
+            const auto a = forward_decode_batch(model, ref_sessions, token_batch);
+            const auto b = forward_decode_batch(model, candidate_sessions, token_batch);
+            check(bits_equal(a, b), tag + " decode logits");
+            for (int i = 0; i < tc.width; ++i) check_state(i);
+        }
+    }
+    if (saved_env) ::setenv(prune_env, saved_env->c_str(), 1);
+    else ::unsetenv(prune_env);
+    std::cout << "PASS test_final_mla_query_pruning (0 ULP logits, state and snapshot bytes)\n";
+}
+
 void test_mtp_draft_and_verify_batch_parity() {
     auto cfg = BailingV3Config::mini_air();
     cfg.num_nextn_layers = 1;
@@ -1706,6 +1822,7 @@ int main() {
     test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);
     test_mla_bf16_nax_prefill_and_cohort_parity();
     test_mla_prefill_precision_plan();
+    test_final_mla_query_pruning();
     test_mtp_draft_and_verify_batch_parity();
     test_multimodal_3d_mrope_and_rope_pos_decoupling();
     test_want_readout_parity();

@@ -100,7 +100,14 @@ lanes of `2,048` tokens each, keeping the same `4,096` rows per call
 The exact plan shares projections across up to four decode
 lanes. NextN drafts and verifies two rows per lane across widths 1 to 4 (up to
 eight total rows in one exact trunk pass) and maintains its prefix across
-ordinary decode steps. Streaming disk prompt snapshots cover KDA recurrent state,
+ordinary decode steps. When the trunk ends in MLA, paged Flash-MLA prefill
+runs only the final query tile of each chunk for lanes without NextN when full
+logits are not requested. It keeps every latent KV row and preserves the
+projection and MoE batch shapes. Each chunk retains its last hidden row for
+snapshots, including chunks that skip readout. NextN lanes keep all query
+rows because their prefix cache consumes the full sequence of hidden rows.
+`VESPERFORGE_BAILING_PRUNE_FINAL_MLA=0` runs all query tiles for comparison.
+Streaming disk prompt snapshots cover KDA recurrent state,
 paged latent MLA blocks and NextN prefix caches in both BF16 and Q8 modes. Disk
 prompt snapshots are also supported on Inkling-2-Mini and remain unavailable only
 for ERNIE 5.5 Flash Preview.
