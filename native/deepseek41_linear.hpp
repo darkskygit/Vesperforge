@@ -66,6 +66,16 @@ inline Array narrow_verify_nax_project(const Weights& weights, const Array& x,
     return mx::quantized_matmul(x, w, scales, biases, true, params.group_size, params.bits);
 }
 
+// Prefer the shared affine kernel only for the measured decode projections and widths.
+inline bool prefer_row_exact_affine(std::string_view key, int rows, int k, int n, Quant params) {
+    if (params.group_size != 64) return false;
+    if (params.bits == 8) {
+        return (rows == 6 || rows == 15) && k == 5120 && n == 129280 &&
+               (key == "head" || key.ends_with(".head"));
+    }
+    return params.bits == 4 && rows == 8 && k == 8192 && n == 5120 && key.ends_with(".attn.wo_b");
+}
+
 inline Array decode_linear(const Weights& weights, const Array& x, const std::string& key,
                            bool exact_lanes, bool verify_nax = false, int original_rows = 0) {
     if (const auto* tr = weights.trellis_linear(key)) {
@@ -98,10 +108,16 @@ inline Array decode_linear(const Weights& weights, const Array& x, const std::st
                 context.phase == precision::Phase::decode &&
                 context.has(precision::nax_verify_qmv_bit(params.group_size));
             if (!defer_verify_nax) {
-                if (auto shared = affine_gemv::project(x, weights.get(key + ".weight"),
-                                                       weights.get(key + ".scales"),
-                                                       weights.get(key + ".biases"),
-                                                       params)) {
+                const auto& w = weights.get(key + ".weight");
+                const auto& scales = weights.get(key + ".scales");
+                const auto& biases = weights.get(key + ".biases");
+                if (context.phase == precision::Phase::decode && x.ndim() == 2 && w.ndim() == 2 &&
+                    prefer_row_exact_affine(key, x.shape(0), x.shape(1), w.shape(0), params) &&
+                    row_exact_qmv::enabled() && mx::metal::is_nax_available() &&
+                    affine_gemv::supports(x, w, scales, biases, params)) {
+                    return weights.linear(x, key, true);
+                }
+                if (auto shared = affine_gemv::project(x, w, scales, biases, params)) {
                     return *shared;
                 }
             }

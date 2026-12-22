@@ -2531,6 +2531,7 @@ void prewarm_long_indexer(const Config& cfg) {
 
 struct RestorePrewarmCalls {
     uint64_t saved_affine;
+    decltype(row_exact_qmv::calls) saved_row_exact;
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
@@ -2543,6 +2544,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_nax_prefill_preunpack;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
+          saved_row_exact(row_exact_qmv::calls),
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
@@ -2555,6 +2557,7 @@ struct RestorePrewarmCalls {
           saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
+        row_exact_qmv::calls = saved_row_exact;
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
@@ -2744,6 +2747,8 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         };
         std::map<ShapeKey, AffineTarget> affine_shapes;
         if (warm_affine) {
+            const bool warm_row_exact = mx::metal::is_nax_available();
+            std::set<std::pair<ShapeKey, int>> row_exact_shapes;
             constexpr std::string_view suffix = ".weight";
             for (const auto& entry : weights.tensors) {
                 const auto& name = entry.first;
@@ -2781,9 +2786,19 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     biases.shape(1) != scales.shape(1)) {
                     continue;
                 }
-                affine_shapes.try_emplace(
-                    ShapeKey{params.bits, params.group_size, k, n},
-                    AffineTarget{&weight, &scales, &biases, params, k});
+                const ShapeKey shape{params.bits, params.group_size, k, n};
+                affine_shapes.try_emplace(shape, AffineTarget{&weight, &scales, &biases, params, k});
+                if (warm_row_exact) {
+                    for (const int rows : {6, 8, 15}) {
+                        if (prefer_row_exact_affine(prefix, rows, k, n, params) &&
+                            row_exact_shapes.emplace(shape, rows).second) {
+                            if (auto out = row_exact_qmv::project(zeros_for(rows, k), weight, scales, biases,
+                                                                  params.group_size, params.bits)) {
+                                roots.push_back(std::move(*out));
+                            }
+                        }
+                    }
+                }
             }
         }
 

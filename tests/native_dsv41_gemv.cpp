@@ -538,6 +538,88 @@ void test_bf16_woa_grouped_parity() {
     std::printf("PASS [bf16_woa_grouped_parity]: W=2..128 x 8x[1024,4096] 0-ULP + decode_linear\n");
 }
 
+void test_affine_decode_row_exact_routing() {
+    vf::precision::Context decode;
+    decode.phase = vf::precision::Phase::decode;
+    decode.default_row_exact_qmv = true;
+    const vf::precision::Scope scope(decode);
+    const bool nax = mx::metal::is_nax_available();
+
+    struct Projection {
+        std::string key;
+        int k, n, bits;
+        std::vector<int> widths;
+    };
+    constexpr int group = 64;
+    for (const auto& [key, k, n, bits, widths] : std::vector<Projection>{
+             {"head", 5120, 129280, 8, {5, 6, 8, 14, 15, 16}},
+             {"layers.0.attn.wo_b", 8192, 5120, 4, {7, 8, 9, 12}},
+             {"layers.0.attn.wo_b", 8192, 5120, 8, {8}}}) {
+        vf::Weights weights;
+        weights.defaults = {group, bits};
+        const int packed_k = k * bits / 32;
+        auto words = mx::arange(n * packed_k, mx::uint32);
+        auto w = mx::reshape(words * array(uint32_t{2654435761}) + array(uint32_t{17431}), {n, packed_k});
+        auto affine = mx::arange(n * (k / group), mx::float32);
+        auto scales = mx::reshape(mx::astype(0.003f + 0.001f * mx::sin(affine), mx::bfloat16), {n, k / group});
+        auto biases = mx::astype(scales * -0.43f, mx::bfloat16);
+        mx::eval(w, scales, biases);
+        weights.tensors.emplace(key + ".weight", w);
+        weights.tensors.emplace(key + ".scales", scales);
+        weights.tensors.emplace(key + ".biases", biases);
+
+        for (const int rows : widths) {
+            auto x = make_distinct_lanes_bf16(rows, k, 8731u + rows);
+            mx::eval(x);
+            const std::string label = key + " Q" + std::to_string(bits) + " R=" + std::to_string(rows);
+            const bool expect_shared = nax && (key == "head" ? (rows == 6 || rows == 15) : (bits == 4 && rows == 8));
+            const auto launch = [&] {
+                const auto shared_before = vf::row_exact_qmv::calls[rows];
+                const auto affine_before = vf::dsv41::affine_gemv::calls;
+                auto out = vf::dsv41::decode_linear(weights, x, key, true);
+                if (vf::row_exact_qmv::calls[rows] != shared_before + expect_shared ||
+                    vf::dsv41::affine_gemv::calls != affine_before + !expect_shared) {
+                    throw std::runtime_error("incorrect affine decode dispatch for " + label);
+                }
+                return out;
+            };
+
+            std::vector<array> individual;
+            for (int row = 0; row < rows; ++row) {
+                individual.push_back(mx::quantized_matmul(mx::slice(x, {row, 0}, {row + 1, k}),
+                                                          w, scales, biases, true, group, bits));
+            }
+            auto ref = mx::concatenate(std::move(individual), 0);
+            mx::eval(ref);
+            std::vector<const uint16_t*> poisoned_addresses;
+            if (expect_shared) {
+                std::vector<array> poisoned;
+                for (int i = 0; i < 4; ++i) {
+                    poisoned.push_back(launch());
+                    mx::eval(poisoned.back());
+                    mx::synchronize();
+                    auto* data = poisoned.back().data<uint16_t>();
+                    std::fill_n(data, poisoned.back().size(), uint16_t{0x7fc0});
+                    poisoned_addresses.push_back(data);
+                }
+            }
+            auto out = launch();
+            mx::eval(out);
+            mx::synchronize();
+            if (expect_shared &&
+                std::find(poisoned_addresses.begin(), poisoned_addresses.end(), out.data<uint16_t>()) ==
+                    poisoned_addresses.end()) {
+                throw std::runtime_error("affine decode did not reuse a poisoned output buffer for " + label);
+            }
+            require_zero_diff(compare_bf16(ref, out), label);
+            std::printf("PASS [affine_decode] %s %s 0-ULP\n", label.c_str(),
+                        expect_shared ? "row-exact with qNaN buffer reuse" : "affine GEMV fallback");
+        }
+    }
+    mx::synchronize();
+    mx::clear_cache();
+}
+
 // Exhaustively verify all 256 E4M3 codes (including +/-0, subnormals, max, NaN)
 // and all 256 E8M0 scales (including 0x00=2^-127, 0xFE=2^127, 0xFF=NaN).
 void test_mxfp8_special_codes_parity() {
@@ -2247,6 +2329,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        test_affine_decode_row_exact_routing();
         test_router_four_row_parity();
         test_draft_seg_route_maps_parity();
         test_engram_fp8_dequant_parity();
