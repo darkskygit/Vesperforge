@@ -8,12 +8,14 @@ function* imageCatalog(optional = false) {
   }
 }
 // Applies `map` to each row of an image with the values that `compactProvenance` leaves out.
-function mapProvenanceDefaults(provenance, map) {
+function mapProvenanceDefaults(provenance, map, version) {
+  // The first compact form knew no bindings and tail of an item, so its images do not say whether an item had them.
+  const later = version > 1 ? { blocks: [], after_positive: "" } : {}
   const next = { ...provenance }
   if (next.picks) next.picks = next.picks.map(pick => ({
     ...map(pick, { pinned: false, modified: false, selection_label: pick.items.map(item => item.label).join(", ") }),
     items: pick.items.map(item => ({ ...map(item, { candidate_id: item.id, origin_slot_id: pick.slot_id }),
-      payload: map(item.payload ?? {}, { positive: "", negative: "", loras: [] }) })),
+      payload: map(item.payload ?? {}, { positive: "", negative: "", loras: [], ...later }) })),
   }))
   if (next.sources) next.sources = next.sources.map(row => map(row, { route: "", channel: "positive" }))
   return next
@@ -22,31 +24,33 @@ function mapProvenanceDefaults(provenance, map) {
 function hydrateProvenance(provenance) {
   if (!provenance?.compact) return provenance
   const { compact, ...stored } = provenance
-  return mapProvenanceTexts(mapProvenanceDefaults(stored, (row, defaults) => ({ ...defaults, ...row })),
+  return mapProvenanceTexts(mapProvenanceDefaults(stored, (row, defaults) => ({ ...defaults, ...row }), compact),
     (value, texts) => Array.isArray(value) ? texts[value[0]].slice(value[1], value[2]) : value)
 }
 function hydrateImage(image) {
   const provenance = hydrateProvenance(image.meta?.provenance)
   return provenance === image.meta?.provenance ? image : { ...image, meta: { ...image.meta, provenance } }
 }
-function* lookupImageOptional(image, sessionUid = null) {
-  if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`, sessionUid)
+// Only a person on a page reaches the images of global tasks. A chat names one of its own images or any chat image by number.
+function imageScope(caller, sessionUid = null) {
+  return caller === "ui" ? { include_global: true } : sessionUid ? { session_uid: sessionUid } : {}
+}
+function* lookupImageOptional(image, scope) {
+  if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`, scope)
   if (typeof image !== "string") fail("Enter an image number or blob hash")
   const ordinal = /^#([1-9]\d*)$/.exec(image)
   if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
   const selector = ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() }
-  if (sessionUid) selector.session_uid = sessionUid
-  else selector.include_global = true
-  const reply = yield rpc("receipts.lookup", selector)
+  const reply = yield rpc("receipts.lookup", { ...selector, ...scope })
   if (!reply.found || !reply.attachment) return null
   const { meta: attached, ...attachment } = reply.attachment
   const meta = reply.meta ?? attached
   return { ...attachment, ...meta, ...(meta?.provenance ? { provenance: hydrateProvenance(meta.provenance) } : {}),
     receipt: reply.receipt, label: meta?.ordinal ? `#${meta.ordinal}` : image }
 }
-function* lookupImage(image, sessionUid = null) {
-  const found = yield* lookupImageOptional(image, sessionUid)
-  if (!found) fail(sessionUid ? `Image '${image}' is unavailable in this chat` : `Image '${image}' is unavailable`)
+function* lookupImage(image, scope) {
+  const found = yield* lookupImageOptional(image, scope)
+  if (!found) fail(scope.session_uid ? `Image '${image}' is unavailable in this chat` : `Image '${image}' is unavailable`)
   return found
 }
 function* lookImages(args, sessionUid) {
@@ -56,7 +60,7 @@ function* lookImages(args, sessionUid) {
   const attachments = []
   const lines = []
   for (const ref of args.images) {
-    const image = yield* lookupImageOptional(ref, sessionUid)
+    const image = yield* lookupImageOptional(ref, { session_uid: sessionUid })
     if (!image) fail(`Image '${ref}' is unavailable in this chat`)
     if (!image.mime?.startsWith("image/")) fail(`'${ref}' is not an image`)
     const key = image.ordinal != null ? `#${image.ordinal}` : image.blob_hash
@@ -74,11 +78,11 @@ function* lookImages(args, sessionUid) {
   return { content: lines.join("\n"), attachments }
 }
 // An upscale names its direct parent and the first generated image up its chain. A deleted link resolves to null.
-function* resolveUpscaleLineage(image) {
+function* resolveUpscaleLineage(image, scope) {
   const parentOf = function* (child) {
     const ref = child.provenance?.parent_ordinal != null
       ? `#${child.provenance.parent_ordinal}` : child.provenance?.parent_blob_hash
-    return ref ? yield* lookupImageOptional(ref) : null
+    return ref ? yield* lookupImageOptional(ref, scope) : null
   }
   const parent = yield* parentOf(image)
   const identity = row => row.ordinal != null ? `#${row.ordinal}` : row.blob_hash
@@ -92,17 +96,17 @@ function* resolveUpscaleLineage(image) {
   }
   return { parent, origin }
 }
-function* lineageSource(image) {
+function* lineageSource(image, scope) {
   if (image.provenance?.derivation !== "upscale") return image
-  const { origin } = yield* resolveUpscaleLineage(image)
+  const { origin } = yield* resolveUpscaleLineage(image, scope)
   if (!origin) fail("Original image is unavailable")
   return origin
 }
-function* imageCount() {
+function* imageCount(scope) {
   let cursor = {}
   let images = 0
   for (;;) {
-    const page = yield rpc("receipts.list", { with_attachments: true, summary: true, include_global: true, limit: 64, ...cursor })
+    const page = yield rpc("receipts.list", { with_attachments: true, summary: true, limit: 64, ...scope, ...cursor })
     const rows = page.receipts
     images += rows.reduce((total, row) => total + row.attachments.filter(item => item.mime.startsWith("image/")).length, 0)
     if (!page.next && rows.length < 64) return images
@@ -125,10 +129,11 @@ function issueActions(note) {
 function usesLabel(count) { return count ? `${count} ${count === 1 ? "use" : "uses"}` : null }
 function byText(a, b) { return a < b ? -1 : a > b ? 1 : 0 }
 // Every adapter file on disk or with a profile, most referenced first. One refresh reads the same
-// documents and catalog several times, so the last result is kept for those two values.
-let adapterFilesMemo = null
+// documents and catalog several times, so the last result is kept as long as those documents.
+const adapterFilesMemo = new WeakMap()
 function adapterFiles(data, catalog) {
-  if (adapterFilesMemo?.data === data && adapterFilesMemo.catalog === catalog) return adapterFilesMemo.files
+  const memo = adapterFilesMemo.get(data)
+  if (memo?.catalog === catalog) return memo.files
   const incomplete = catalog.loras_complete === false
   const counts = new Map()
   for (const collection of ["slots", "recipes", "blocks", "workbench"]) for (const doc of Object.values(data[collection])) {
@@ -187,7 +192,7 @@ function adapterFiles(data, catalog) {
     }
   }
   files.sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file) || byText(a.model ?? "", b.model ?? ""))
-  adapterFilesMemo = { data, catalog, files }
+  adapterFilesMemo.set(data, { catalog, files })
   return files
 }
 function searchAdapters(files, catalog, query = "", model = null, scope = "create") {
@@ -533,7 +538,7 @@ function frozenProjection(data, image) {
     if (kind === "recipe") return !recipe ? "deleted" : inline.has(source.text) ? "" : "changed"
     if (kind === "block") {
       const block = data.blocks?.[id]?.value
-      return !block ? "deleted" : !source.label.startsWith("Part · ") || (block.positive ?? "") === source.text ? "" : "changed"
+      return !block ? "deleted" : source.region || !source.label.startsWith("Part · ") || (block.positive ?? "") === source.text ? "" : "changed"
     }
     if (kind === "item") {
       const [slotId, itemId] = id.split("=")

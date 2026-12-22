@@ -173,71 +173,25 @@ function subjectLinksProjection(data, catalog, subjectId) {
 
 function assetLinksProjection(data, catalog, target, row, asset) {
   if (target === "subject") return subjectLinksProjection(data, catalog, row.id)
-  const recipes = []
-  const parts = []
-  const slots = []
-  const adapters = []
-  if (target === "slot") {
-    for (const { value } of Object.values(data.recipes ?? {})) {
-      if ((value.slots ?? []).some(m => m.slot_id === row.id)
-        || (value.sequence ?? []).some(n => n.kind === "slot" && n.slot_id === row.id)) {
-        recipes.push({ label: value.name, route: `recipe:${value.id}`, note: "" })
-      }
-    }
-    for (const { value } of Object.values(data.blocks ?? {})) {
-      if ((value.slots ?? []).some(m => m.slot_id === row.id)
-        || (value.sequence ?? []).some(n => n.kind === "slot" && n.slot_id === row.id)
-        || (value.layout?.regions ?? []).some(r => r.bind === `slot:${row.id}`)) {
-        parts.push({ label: value.name, route: `block:${value.id}`, note: "" })
-      }
-    }
-    for (const { value } of Object.values(data.slots ?? {})) {
-      if ((value.include_slots ?? []).includes(row.id)) {
-        slots.push({ label: value.label, route: `slot:${value.id}`, note: "includes" })
-      }
-      for (const item of value.items ?? []) {
-        if (item.slots?.some(m => m.slot_id === row.id)) {
-          slots.push({ label: `${value.label} / ${item.label}`, route: `item:${value.id}=${item.id}`, note: "" })
-        }
-      }
-    }
-  } else if (target === "block") {
-    for (const { value } of Object.values(data.recipes ?? {})) {
-      if ((value.sequence ?? []).some(n => n.kind === "block" && n.block_id === row.id)) {
-        recipes.push({ label: value.name, route: `recipe:${value.id}`, note: "" })
-      }
-    }
-    for (const { value } of Object.values(data.blocks ?? {})) {
-      if (value.id !== row.id && (value.sequence ?? []).some(n => n.kind === "block" && n.block_id === row.id)) {
-        parts.push({ label: value.name, route: `block:${value.id}`, note: "" })
-      }
-    }
-    for (const { value } of Object.values(data.slots ?? {})) {
-      for (const item of value.items ?? []) {
-        if ((item.blocks ?? []).includes(row.id)) {
-          slots.push({ label: `${value.label} / ${item.label}`, route: `item:${value.id}=${item.id}`, note: "fragment" })
-        }
-      }
-    }
-  } else if (target === "adapter") {
-    const file = asset?.file || row.id
-    for (const { value } of Object.values(data.recipes ?? {})) {
-      if (bindingReferences(value, "recipes", file) > 0) {
-        recipes.push({ label: value.name, route: `recipe:${value.id}`, note: "" })
-      }
-    }
-    for (const { value } of Object.values(data.blocks ?? {})) {
-      if (bindingReferences(value, "blocks", file) > 0) {
-        parts.push({ label: value.name, route: `block:${value.id}`, note: "" })
-      }
-    }
-    for (const { value } of Object.values(data.slots ?? {})) {
-      if (bindingReferences(value, "slots", file) > 0) {
-        slots.push({ label: value.label, route: `slot:${value.id}`, note: "" })
+  const file = asset?.file || row.id
+  const mounts = value => [...(value.slots ?? []), ...(value.sequence ?? []).filter(node => node.kind === "slot")].some(node => node.slot_id === row.id)
+  const uses = {
+    slot: value => mounts(value) || (value.layout?.regions ?? []).some(region => region.bind === `slot:${row.id}`),
+    block: value => value.id !== row.id && (value.sequence ?? []).some(node => node.kind === "block" && node.block_id === row.id),
+    adapter: (value, collection) => bindingReferences(value, collection, file) > 0,
+  }[target] ?? (() => false)
+  const linked = (collection, kind) => Object.values(data[collection] ?? {}).filter(({ value }) => uses(value, collection))
+    .map(({ value }) => ({ label: value.name ?? value.label, route: `${kind}:${value.id}`, note: "" }))
+  const slots = target === "adapter" ? linked("slots", "slot") : []
+  if (target === "slot" || target === "block") for (const { value } of Object.values(data.slots ?? {})) {
+    if (target === "slot" && (value.include_slots ?? []).includes(row.id)) slots.push({ label: value.label, route: `slot:${value.id}`, note: "includes" })
+    for (const item of value.items ?? []) {
+      if (target === "slot" ? mounts({ slots: item.slots }) : (item.blocks ?? []).includes(row.id)) {
+        slots.push({ label: `${value.label} / ${item.label}`, route: `item:${value.id}=${item.id}`, note: target === "slot" ? "" : "fragment" })
       }
     }
   }
-  return { recipes, parts, slots, adapters }
+  return { recipes: linked("recipes", "recipe"), parts: linked("blocks", "block"), slots, adapters: [] }
 }
 
 function readSubjects(data, args) {
@@ -275,10 +229,11 @@ function lookupSubjects(data, catalog, args) {
   return { content: lines.join("\n") }
 }
 
-let adapterIndexMemo = null
+const adapterIndexMemo = new WeakMap()
 function adapterIndex(data) {
   const adapters = data?.adapters ?? {}
-  if (adapterIndexMemo?.adapters === adapters) return adapterIndexMemo
+  const memo = adapterIndexMemo.get(adapters)
+  if (memo) return memo
   const byFile = new Map()
   const byNorm = new Map()
   const add = (map, key, entry) => {
@@ -293,8 +248,9 @@ function adapterIndex(data) {
       if (typeof raw === "string" && raw.trim()) add(byNorm, normalizedPath(raw), entry)
     }
   }
-  adapterIndexMemo = { adapters, byFile, byNorm }
-  return adapterIndexMemo
+  const index = { byFile, byNorm }
+  adapterIndexMemo.set(adapters, index)
+  return index
 }
 
 function matchingAdapterEntries(data, ref, imgModel = null) {

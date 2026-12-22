@@ -105,7 +105,7 @@ function* editWorkbench(data, args, caller) {
     }
     return yield* detail(data, args.value)
   }
-  if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
+  if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value }, imageScope(caller))
   if (["new_item", "add_mount", "move_item", "new_group", "preview_set", "edit_group", "set_group_defaults",
     "attach_adapter", "edit_attached_adapter", "detach_adapter", "new_slot"].includes(args.op)) {
     return yield* editLibrary(data, args, caller)
@@ -134,7 +134,7 @@ function* editWorkbench(data, args, caller) {
     return yield* fillApplyOp(data, yield* imageCatalog(true), mutation, args, caller)
   }
   if (args.op === "use_settings" || args.op === "save_as_recipe") {
-    const image = yield* lineageSource(yield* lookupImage(args.image))
+    const image = yield* lineageSource(yield* lookupImage(args.image, imageScope(caller)), imageScope(caller))
     const draft = settingsFromImage(data, image)
     if (args.op === "save_as_recipe") {
       const request = frozenRequest(image)
@@ -352,7 +352,8 @@ function* editWorkbench(data, args, caller) {
       const slot = data.slots[orphan?.slot_id]?.value
       if (!orphan || !slot) fail("The original slot no longer exists")
       if (slot.items.some(item => item.id === orphan.item.id)) fail("An item already uses this id")
-      const item = { ...orphan.item.payload, id: orphan.item.id, label: orphan.item.label, slots: [] }
+      const { payload } = orphan.item
+      const item = { ...payload, blocks: (payload.blocks ?? []).filter(id => data.blocks[id]), id: orphan.item.id, label: orphan.item.label, slots: [] }
       itemEdit(mutation, slot, item, slot.items.length, null, null)
       draft.orphaned_picks = draft.orphaned_picks.filter(row => row.key !== args.path)
       draft.picks[orphan.path] = slot.selection === "multi"
@@ -365,7 +366,7 @@ function* editWorkbench(data, args, caller) {
       return yield* commit(mutation, change, caller)
     }
     case "delete_preview": {
-      const result = yield* readTool(data, { section: "delete_preview", path: args.path, target: args.target })
+      const result = yield* readTool(data, { section: "delete_preview", path: args.path, target: args.target }, caller)
       yield rpc("state.publish", { entity_id: "delete_preview", state: {
         path: args.path, target: args.target, route: `${args.target}:${args.path}`,
         content: result.content,
@@ -473,24 +474,24 @@ function* toolCall(name, args, caller, sessionUid = null) {
   const activeSession = typeof sessionUid === "string" && sessionUid.trim() ? sessionUid.trim() : null
   if (name === "studio.upscale") {
     if (caller === "agent" && !activeSession) fail("Image upscale requires an active chat session")
-    return yield* upscaleImage(args, caller === "agent" ? activeSession : null)
+    return yield* upscaleImage(args, imageScope(caller, activeSession))
   }
   if (name === "studio.look") return yield* lookImages(args, activeSession)
   if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
   if (name === "studio.save" && args.target === "keep") {
     if (caller === "agent" && !activeSession) fail("Keeping images requires an active chat session")
-    return yield* keepImages(args, caller === "agent" ? activeSession : null)
+    return yield* keepImages(args, imageScope(caller, activeSession))
   }
   switch (name) {
     case "studio.query": return yield* queryTool(args, caller)
-    case "studio.read": return yield* readTool(yield* assets(), args, activeSession)
+    case "studio.read": return yield* readTool(yield* assets(), args, caller, activeSession)
     case "studio.save":
       if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
       return yield* withCasRetry(data => saveTool(data, args, caller))
     case "studio.delete":
       if (args.target === "images") {
         if (caller === "agent" && !activeSession) fail("Deleting images requires an active chat session")
-        return yield* deleteImages(args, caller === "agent" ? activeSession : null)
+        return yield* deleteImages(args, imageScope(caller, activeSession))
       }
       return yield* withCasRetry(function* (data) {
         const mutation = new Mutation(data)

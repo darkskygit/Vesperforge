@@ -152,7 +152,13 @@ function profileOf(file, entry, adapter) {
 function payloadOf(value) {
   return {
     positive: value.positive ?? "", negative: value.negative ?? "", loras: value.loras ?? [],
+    blocks: value.blocks ?? [], after_positive: value.after_positive ?? "",
   }
+}
+// The fields that differ between an item and its words in an image. An older image stores no bindings and no tail.
+function payloadChanges(live, stored) {
+  const [now, was] = [payloadOf(live), payloadOf(stored ?? {})]
+  return Object.keys(now).filter(key => (stored?.[key] != null || !["blocks", "after_positive"].includes(key)) && !same(now[key], was[key]))
 }
 function splitClauses(source) {
   const close = { "(": ")", "[": "]", "{": "}", '"': '"' }
@@ -466,11 +472,6 @@ function acceptReply(id, result, error) {
 
 // Tools and view projections use the domain values and host RPCs above.
 const documentRpc = (method, args) => rpc(`docs.${method}`, { scope: "user", ...args })
-function* assets(collections = COLLECTIONS) {
-  const result = {}
-  for (const collection of collections) result[collection] = yield* loadCollectionPaged(collection, false)
-  return result
-}
 
 function checkBatchedOps(ops, action = "Change", chunked = false) {
   if (chunked && ops.length > 64) {

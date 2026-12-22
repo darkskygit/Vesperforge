@@ -18,13 +18,36 @@ function invalidateStudioIndex() {
   STUDIO_INDEX.queryMemo = null
 }
 
+const INDEX_TOKEN_CHARS = 64
+// A word keeps the hyphens, dots and underscores inside it. Only its start is stored, so text without spaces stays small.
 function indexTokenize(parts) {
   const out = new Set()
   for (const part of parts) {
-    if (typeof part !== "string" || !part) continue
-    for (const tok of part.toLowerCase().split(/[^a-z0-9\u4e00-\u9fff]+/u)) if (tok) out.add(tok)
+    if (typeof part !== "string") continue
+    for (const word of part.toLowerCase().match(/[\p{L}\p{M}\p{N}]+(?:[-._]+[\p{L}\p{M}\p{N}]+)*/gu) ?? []) out.add(word.slice(0, INDEX_TOKEN_CHARS))
   }
-  return out
+  return [...out]
+}
+function queryText(args) { return String(args.query ?? args.q ?? "").trim().toLowerCase() }
+// One test for each word of a query. Every search finds what passes all of them, in any order.
+// A single letter or digit is part of almost every text, so it must start a word.
+function queryWords(q) {
+  const words = indexTokenize([q])
+  return (words.length ? words : q.split(/\s+/).filter(Boolean)).map(word => {
+    const start = /^[a-z0-9]$/.test(word) ? new RegExp(`(^|[^\\p{L}\\p{M}\\p{N}])${word}`, "u") : null
+    return text => start ? start.test(text) : text.includes(word)
+  })
+}
+
+// Copies a document value without its prompt words. The index keeps this copy, and a reader of the words gets the document.
+function withoutWords(value) {
+  if (Array.isArray(value)) return value.map(withoutWords)
+  if (!value || typeof value !== "object") return value
+  const next = {}
+  for (const key of Object.keys(value)) {
+    if (typeof value[key] !== "string" || !/(^|_)(positive|negative|background)$/.test(key)) next[key] = withoutWords(value[key])
+  }
+  return next
 }
 
 function indexEntryOf(collection, id, doc) {
@@ -35,12 +58,11 @@ function indexEntryOf(collection, id, doc) {
     : collection === "slots" ? clipText((v.items ?? []).slice(0, 4).map(i => i.label).join(", "), 120)
     : collection === "adapters" ? (v.file ?? "")
     : collection === "subjects" ? (v.series ?? "") : (v.model ?? "")
-  const fields = [id, name, v.file, v.series, v.model, ...(v.aliases ?? []), v.positive, preview]
+  const fields = [id, name, v.file, v.series, v.model, ...(v.aliases ?? []), v.positive, preview, ...(v.prompt_sets ?? []).map(set => set.positive)]
   return {
     id, key: `${collection}:${id}`, collection, name, name_lower: String(name).toLowerCase(), kind, model: v.model ?? null,
     subject_ids: v.subject_ids ?? [], preview,
-    search_text: fields.filter(Boolean).join("\n").toLowerCase(),
-    tokens: indexTokenize(fields),
+    tokens: indexTokenize(fields), has_words: adapterHasTriggerWords(v),
   }
 }
 
@@ -70,147 +92,190 @@ function indexRemove(collection, id) {
   delete STUDIO_INDEX.entries[collection][id]
 }
 
-function* loadCollectionPaged(collection, index = true) {
-  const docs = dict()
+function adapterUseKey(value) {
+  const files = []
+  if (value) eachBinding(value, "workbench", file => files.push(file))
+  return files.sort().join("\n")
+}
+
+// Stores or removes one document. A workbench edit expires cursors only when it changes which adapters are in use.
+function indexDoc(collection, id, doc) {
+  const docs = STUDIO_INDEX.collections[collection] ??= dict()
+  const before = docs[id]?.value
+  indexRemove(collection, id)
+  if (doc?.value == null) delete docs[id]
+  else {
+    docs[id] = { rev: doc.rev, value: withoutWords(doc.value) }
+    if (collection !== "workbench") indexInsert(indexEntryOf(collection, id, doc))
+  }
+  if (collection === "adapters") adapterIndexMemo.delete(docs)
+  if (collection === "workbench" && adapterUseKey(before) === adapterUseKey(docs[id]?.value)) return
+  STUDIO_INDEX.assetRev++
+  STUDIO_INDEX.queryMemo = null
+}
+
+function* readCollection(collection, visit) {
   for (let afterKey = null; ;) {
-    const req = afterKey == null
-      ? { collection, max_bytes: STUDIO_INDEX_PAGE_BYTES }
-      : { collection, max_bytes: STUDIO_INDEX_PAGE_BYTES, after_key: afterKey }
-    const page = yield documentRpc("list", req)
-    const isPaged = page && typeof page === "object" && Array.isArray(page.items)
-    const pairs = isPaged
-      ? page.items.map(r => [r.key, { rev: r.rev, value: r.value }])
-      : Object.entries(page ?? {})
-    for (const [id, doc] of pairs) {
-      if (!doc || doc.value == null) continue
-      docs[id] = doc
-      if (index && collection !== "workbench") indexInsert(indexEntryOf(collection, id, doc))
+    const page = yield documentRpc("list", {
+      collection, max_bytes: STUDIO_INDEX_PAGE_BYTES, ...(afterKey == null ? {} : { after_key: afterKey }),
+    })
+    const isPaged = Array.isArray(page?.items)
+    for (const [id, doc] of isPaged ? page.items.map(row => [row.key, { rev: row.rev, value: row.value }]) : Object.entries(page ?? {})) {
+      if (doc?.value != null) visit(id, doc)
     }
-    if (!isPaged || !page.next_key) break
+    if (!isPaged || !page.next_key) return
     afterKey = page.next_key
   }
-  return docs
 }
 
 function* ensureStudioIndex(refresh = false) {
   if (!refresh && STUDIO_INDEX.built) return STUDIO_INDEX.collections
   invalidateStudioIndex()
-  const cols = {}
-  for (const collection of COLLECTIONS) cols[collection] = yield* loadCollectionPaged(collection)
-  STUDIO_INDEX.collections = cols
+  for (const collection of COLLECTIONS) {
+    STUDIO_INDEX.collections[collection] = dict()
+    yield* readCollection(collection, (id, doc) => indexDoc(collection, id, doc))
+  }
   STUDIO_INDEX.built = true
-  STUDIO_INDEX.assetRev++
-  return cols
+  return STUDIO_INDEX.collections
+}
+
+// Every full read of a collection brings in what another writer saved since the index read it.
+function syncIndex(collection, docs) {
+  if (!STUDIO_INDEX.built) return
+  const held = STUDIO_INDEX.collections[collection]
+  for (const id of Object.keys(held)) if (!docs[id]) indexDoc(collection, id, null)
+  for (const [id, doc] of Object.entries(docs)) if (held[id]?.rev !== doc.rev) indexDoc(collection, id, doc)
+}
+
+function* assets(collections = COLLECTIONS) {
+  const result = {}
+  for (const collection of collections) {
+    const docs = result[collection] = dict()
+    yield* readCollection(collection, (id, doc) => { docs[id] = doc })
+    syncIndex(collection, docs)
+  }
+  return result
+}
+
+function* readIndexed(collection, id) {
+  const doc = yield documentRpc("get", { collection, key: id })
+  if (doc?.rev !== STUDIO_INDEX.collections[collection]?.[id]?.rev) indexDoc(collection, id, doc)
+  if (doc?.value == null) fail(`'${id}' was deleted`)
+  return doc
 }
 
 function updateIndexFromMutation(mutation, batchResult) {
-  let assetTouched = false
+  if (!STUDIO_INDEX.built) return
   let idx = 0
   for (const edit of mutation.edits.values()) {
     const rev = batchResult?.[idx++]?.rev ?? ((edit.before?.rev ?? 0) + 1)
-    if (edit.collection !== "workbench") assetTouched = true
-    else if (edit.key === "stage" && !same(edit.before?.value?.adapter_overrides ?? {}, edit.value?.adapter_overrides ?? {})) {
-      assetTouched = true
-    }
-    if (!STUDIO_INDEX.built) continue
-    STUDIO_INDEX.collections[edit.collection] ??= dict()
-    indexRemove(edit.collection, edit.key)
-    if (edit.value == null) {
-      delete STUDIO_INDEX.collections[edit.collection][edit.key]
-    } else {
-      const doc = { rev, value: clone(edit.value) }
-      STUDIO_INDEX.collections[edit.collection][edit.key] = doc
-      if (edit.collection !== "workbench") indexInsert(indexEntryOf(edit.collection, edit.key, doc))
-    }
+    indexDoc(edit.collection, edit.key, { rev, value: edit.value })
   }
-  if (assetTouched) { STUDIO_INDEX.assetRev++; STUDIO_INDEX.queryMemo = null }
 }
 
-function indexedIdsForQuery(col, q) {
-  const qTokens = [...indexTokenize([q])]
-  if (!qTokens.length) return null
+function indexedIds(col, hit) {
   const prefix = `${col}:`
-  let hit = null
-  for (const qt of qTokens) {
-    const matched = new Set()
-    for (const [tok, keys] of STUDIO_INDEX.tokens.entries()) {
-      if (!tok.includes(qt)) continue
-      for (const k of keys) {
-        if (k.startsWith(prefix)) {
-          matched.add(k.slice(prefix.length))
-        } else if (k.startsWith("subjects:")) {
-          const sid = k.slice(9)
-          for (const linked of STUDIO_INDEX.bySubject.get(sid) ?? []) {
-            if (linked.startsWith(prefix)) matched.add(linked.slice(prefix.length))
-          }
-        }
-      }
+  const matched = new Set()
+  for (const [tok, keys] of STUDIO_INDEX.tokens.entries()) {
+    if (!hit(tok)) continue
+    for (const k of keys) {
+      const linked = k.startsWith(prefix) ? [k] : k.startsWith("subjects:") ? STUDIO_INDEX.bySubject.get(k.slice(9)) ?? [] : []
+      for (const key of linked) if (key.startsWith(prefix)) matched.add(key.slice(prefix.length))
     }
-    hit = hit == null ? matched : new Set([...hit].filter(id => matched.has(id)))
-    if (!hit.size) return hit
   }
-  return hit
+  return matched
+}
+// Tells whether an indexed document, or else the fields of its row, hold every word of the query.
+function wordMatcher(data, col, q) {
+  const words = queryWords(q).map(hit => ({ hit, ids: indexedIds(col, hit) }))
+  return (id, fields, subjectIds = []) => {
+    let text
+    return words.every(({ hit, ids }) => ids.has(id) || hit(text ??= [...fields,
+      ...subjectIds.map(sid => data.subjects?.[sid]?.value).filter(Boolean).flatMap(s => [s.name, s.series, ...(s.aliases ?? [])]),
+    ].filter(Boolean).join("\n").toLowerCase()))
+  }
 }
 
 function decodeQueryCursor(raw, expectedRev, expectedCondHash) {
   let p
   try { p = typeof raw === "string" ? JSON.parse(raw) : raw } catch { fail("Invalid query cursor") }
-  if (!p || p.r !== expectedRev || p.c !== expectedCondHash || !Array.isArray(p.a) || p.a.length !== 2) {
+  if (!p || p.r !== expectedRev || p.c !== expectedCondHash || !Array.isArray(p.a) || p.a.length !== 3) {
     fail("Query cursor expired or does not match current filter")
   }
-  return p.a
+  const [rank, key0, id] = p.a
+  return { rank, key0, id }
 }
 
-function compareKeyId(aKey, aId, bKey, bId, desc = false) {
-  if (aKey !== bKey) {
-    const cmp = typeof aKey === "number" && typeof bKey === "number"
-      ? aKey - bKey
-      : byText(String(aKey), String(bKey))
-    return desc ? -cmp : cmp
+function compareRows(a, b, desc) {
+  if (a.rank !== b.rank) return byText(a.rank, b.rank)
+  if (a.key0 === b.key0) return byText(String(a.id), String(b.id))
+  const cmp = typeof a.key0 === "number" && typeof b.key0 === "number" ? a.key0 - b.key0 : byText(String(a.key0), String(b.key0))
+  return desc ? -cmp : cmp
+}
+
+// The heading of each group in the rows. Subjects sort by name before the fixed groups, which keep their own order.
+// A subject shows its id only when another heading reads the same.
+function queryGroups(data, rows, bySubject) {
+  const groups = new Map()
+  const subjects = bySubject ? Object.values(data.subjects ?? {}).map(doc => doc.value).sort((a, b) => byText(a.id, b.id)) : []
+  const names = new Map([["Shared", 1]])
+  for (const subject of subjects) names.set(subjectDisplay(subject), (names.get(subjectDisplay(subject)) ?? 0) + 1)
+  const used = new Set(["Shared"])
+  for (const subject of subjects) {
+    let id = subjectDisplay(subject)
+    if (names.get(id) > 1) id += ` (${subject.id})`
+    while (used.has(id)) id += ` (${subject.id})`
+    used.add(id)
+    groups.set(subject.id, { id, label: id, group_id: subject.id, rank: `0${id.toLowerCase()}\n${subject.id}`, count: 0 })
   }
-  return byText(String(aId), String(bId))
-}
-
-function queryMatchesText(entry, q, data) {
-  if (!q || entry.search_text.includes(q)) return true
-  return (entry.subject_ids ?? []).some(sid => {
-    const s = data.subjects?.[sid]?.value
-    return s && [s.name, s.series, ...(s.aliases ?? [])].some(x => x && x.toLowerCase().includes(q))
-  })
+  for (const { group_id } of rows) {
+    if (!groups.has(group_id)) {
+      const at = [...BLOCK_KINDS, "on_disk", "missing", "exclusive", "shared"].indexOf(group_id)
+      const label = group_id.replace(/^-/, "").replace(/_/g, " ")
+      const id = label[0].toUpperCase() + label.slice(1)
+      groups.set(group_id, { id, label: id, group_id, rank: `1${at < 0 ? group_id : at}`, count: 0 })
+    }
+    groups.get(group_id).count++
+  }
+  return groups
 }
 
 function countAssetUses(data, col, id) {
   if (col === "slots") return mountedIn(data, id).length
   if (col !== "blocks") return 0
-  let uses = 0
-  for (const { value: r } of Object.values(data.recipes ?? {})) if (recipeSequence(r).some(n => n.kind === "block" && n.block_id === id)) uses++
-  for (const { value: b } of Object.values(data.blocks ?? {})) if (b.id !== id && blockSequence(b).some(n => n.kind === "block" && n.block_id === id)) uses++
-  for (const { value: s } of Object.values(data.slots ?? {})) if ((s.items ?? []).some(it => (it.blocks ?? []).includes(id))) uses++
-  return uses
+  const count = (collection, hit) => Object.values(data[collection] ?? {}).filter(({ value }) => hit(value)).length
+  return count("recipes", recipe => recipeSequence(recipe).some(node => node.kind === "block" && node.block_id === id))
+    + count("blocks", block => block.id !== id && blockSequence(block).some(node => node.kind === "block" && node.block_id === id))
+    + count("slots", slot => (slot.items ?? []).some(item => (item.blocks ?? []).includes(id)))
 }
 
-function queryScopeCandidates(data, catalog, args, q) {
-  const category = args.category === "blocks"
-    ? "parts"
-    : (args.category ?? (args.scope === "add_part" ? "parts"
-      : args.scope === "slot" || args.scope === "look" ? "slot_items"
-      : args.scope === "adapter" ? "adapters"
-      : args.scope === "recipe" ? "recipes" : "parts"))
+function queryCategory(args) {
+  if (args.category === "blocks") return "parts"
+  return args.category ?? ({ slot: "slot_items", look: "slot_items", adapter: "adapters", recipe: "recipes" }[args.scope] ?? "parts")
+}
+
+function queryScopeCandidates(data, catalog, args, q, bySubject) {
+  const category = queryCategory(args)
   const filter = args.filter && typeof args.filter === "object" ? args.filter : {}
   const modelId = args.model ?? filter.model
   const model = modelId ? (models(catalog).find(m => m.id === modelId) ?? { id: modelId }) : null
   const needUses = args.sort === "uses"
+  const col = category === "parts" ? "blocks" : category
+  const matches = q ? wordMatcher(data, col, q) : () => true
+  // A subject may itself have the id "shared".
+  const noSubject = data.subjects?.shared ? "-shared" : "shared"
+  const groupOf = (ids, fixed) => bySubject ? ids.find(id => data.subjects?.[id]) ?? noSubject : fixed
   const rows = []
   if (category === "slot_items") {
     const slot = data.slots?.[args.slot_id]?.value
     if (!slot) fail(`Slot '${args.slot_id}' does not exist`)
     for (const e of effectiveSlotItems(data, slot)) {
+      if (!matches(null, [e.candidate_id, e.item.label, e.item.positive])) continue
       rows.push({
-        id: e.candidate_id, label: e.item.label, group: e.is_included ? "shared" : "exclusive",
+        id: e.candidate_id, label: e.item.label, group_id: e.is_included ? "shared" : "exclusive",
         origin_slot_id: e.origin_slot_id, item_id: e.item.id, is_included: e.is_included,
         preview: clipText(e.item.positive ?? "", 120), uses: 0,
         key0: needUses ? 0 : e.item.label.toLowerCase(),
-        search_text: `${e.candidate_id}\n${e.item.label}\n${e.item.positive ?? ""}`.toLowerCase(),
       })
     }
     return rows
@@ -221,24 +286,19 @@ function queryScopeCandidates(data, catalog, args, q) {
       if (filter.unregistered && f.registered) continue
       if (filter.file_missing && !f.missing) continue
       if (filter.unused && f.references > 0) continue
-      if (filter.needs_info && f.registered && f.profile_label && f.groups) continue
+      if (filter.needs_info && f.registered && f.profile_label && STUDIO_INDEX.entries.adapters?.[f.profile_id]?.has_words) continue
       if (filter.subject && !(f.subject_ids ?? []).includes(filter.subject)) continue
+      if (!matches(f.profile_id, [f.key, f.label, f.file, f.model, f.trigger_words, ...f.aliases], f.subject_ids)) continue
       rows.push({
-        id: f.key, file: f.file, label: f.label, group: f.on_disk ? "on_disk" : "missing",
+        id: f.key, file: f.file, label: f.label, group_id: groupOf(f.subject_ids, f.on_disk ? "on_disk" : "missing"),
         preview: f.groups || f.file, uses: f.references, on_disk: f.on_disk,
         registered: f.registered, missing: f.missing, model: f.model, subject_ids: f.subject_ids ?? [],
         key0: needUses ? f.references : f.label.toLowerCase(),
-        search_text: [f.key, f.label, f.file, f.model, f.trigger_words, ...(f.aliases ?? [])]
-          .filter(Boolean).join("\n").toLowerCase(),
       })
     }
     return rows
   }
-  const col = category === "parts" ? "blocks" : category
-  const colEntries = STUDIO_INDEX.entries[col] ?? {}
-  const candidateIds = q ? indexedIdsForQuery(col, q) : null
-  const entries = candidateIds ? [...candidateIds].map(id => colEntries[id]).filter(Boolean) : Object.values(colEntries)
-  for (const e of entries) {
+  for (const e of Object.values(STUDIO_INDEX.entries[col] ?? {})) {
     const doc = data[col]?.[e.id]?.value
     if (!doc) continue
     if (col === "blocks") {
@@ -250,11 +310,11 @@ function queryScopeCandidates(data, catalog, args, q) {
     if (col === "slots" && !doc.shared && !filter.include_private) continue
     if (filter.subject && !(e.subject_ids ?? []).includes(filter.subject)) continue
     if (filter.needs_info && e.name && e.preview) continue
-    const group = args.group === "subject" ? (e.subject_ids?.[0] ?? "shared") : (col === "blocks" ? e.kind : col)
+    if (!matches(e.id, [e.id, e.name, e.preview], e.subject_ids)) continue
     const uses = needUses ? countAssetUses(data, col, e.id) : 0
     rows.push({
-      id: e.id, label: e.name, kind: e.kind, group, preview: e.preview,
-      subject_ids: e.subject_ids, model: e.model, search_text: e.search_text,
+      id: e.id, label: e.name, kind: e.kind, group_id: groupOf(e.subject_ids, e.kind ?? col), preview: e.preview,
+      subject_ids: e.subject_ids, model: e.model,
       key0: needUses ? uses : e.name_lower, uses,
     })
   }
@@ -263,52 +323,81 @@ function queryScopeCandidates(data, catalog, args, q) {
 
 function queryCollectionOrPicker(data, catalog, args) {
   const limit = integer(args.limit ?? 50, 1, 200, "Query limit")
-  const q = typeof args.query === "string" ? args.query.trim().toLowerCase() : ""
+  const q = queryText(args)
+  const picker = args.op === "picker"
+  const bySubject = (args.group_by ?? (picker ? null : args.group)) === "subject"
+  const onlyGroup = (picker ? args.group : null) || (args.filter?.group ?? null)
   const sort = args.sort ?? "name"
   const desc = sort === "uses"
   const rev = studioIndexRev()
   const selectedIds = Array.isArray(args.selected) ? [...new Set(args.selected.filter(Boolean))] : []
   const selectedSet = new Set(selectedIds)
+  const collapsed = Array.isArray(args.collapsed_groups) ? [...new Set(args.collapsed_groups.map(String))].sort() : null
   const condHash = JSON.stringify([
     args.op, args.category ?? null, args.kind ?? null, args.scope ?? null, args.model ?? null,
-    args.slot_id ?? null, q, args.filter ?? null, sort, args.group ?? null, [...selectedIds].sort(),
+    args.slot_id ?? null, q, args.filter ?? null, sort, args.group ?? null, args.group_by ?? null, [...selectedIds].sort(), collapsed,
   ])
-  const afterTuple = args.cursor ? decodeQueryCursor(args.cursor, rev, condHash) : null
+  const after = args.cursor ? decodeQueryCursor(args.cursor, rev, condHash) : null
   // Cache sorted rows only for cursor continuation of the same rev and condHash.
-  const memo = STUDIO_INDEX.queryMemo
-  let all, groupCounts
-  if (afterTuple !== null && memo && memo.rev === rev && memo.condHash === condHash) {
-    all = memo.all
-    groupCounts = memo.groupCounts
-  } else {
-    all = queryScopeCandidates(data, catalog, args, q).filter(row => queryMatchesText(row, q, data))
-    groupCounts = dict()
-    for (const row of all) groupCounts[row.group] = (groupCounts[row.group] ?? 0) + 1
-    all.sort((a, b) => compareKeyId(a.key0, a.id, b.key0, b.id, desc))
-    STUDIO_INDEX.queryMemo = { rev, condHash, all, groupCounts }
-  }
-  const strip = ({ search_text: _s, key0: _k, ...item }) => item
-  const pinnedSelected = !args.cursor && selectedIds.length ? all.filter(r => selectedSet.has(r.id)).map(strip) : []
-  let startIdx = 0
-  if (afterTuple) {
-    let lo = 0, hi = all.length
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1
-      const row = all[mid]
-      if (compareKeyId(row.key0, row.id, afterTuple[0], afterTuple[1], desc) > 0) hi = mid
-      else lo = mid + 1
+  let view = STUDIO_INDEX.queryMemo
+  if (!after || view?.rev !== rev || view.condHash !== condHash) {
+    let all = queryScopeCandidates(data, catalog, args, q, bySubject)
+    const groups = queryGroups(data, all, bySubject)
+    // A page names a group by its heading. A caller can also pass the id behind it.
+    const groupId = name => [...groups.values()].find(group => group.id === String(name))?.group_id ?? String(name)
+    if (onlyGroup != null) all = all.filter(row => row.group_id === groupId(onlyGroup))
+    // A list that shows groups keeps the rows of one group together.
+    const grouped = picker || args.group != null || args.group_by != null || collapsed != null
+    for (const row of all) {
+      const group = groups.get(row.group_id)
+      row.group = group.id
+      row.rank = grouped ? group.rank : ""
     }
-    startIdx = lo < all.length ? lo : -1
+    all.sort((a, b) => compareRows(a, b, desc))
+    const closed = new Set(collapsed?.map(groupId))
+    view = {
+      rev, condHash, total: all.length, pinned: all.filter(row => selectedSet.has(row.id)),
+      rows: all.filter(row => !closed.has(row.group_id)),
+      groups: [...new Set(all.map(row => groups.get(row.group_id)))].map(({ rank: _rank, ...group }) => group),
+    }
+    STUDIO_INDEX.queryMemo = view
   }
-  const slice = startIdx < 0 ? [] : all.slice(startIdx, startIdx + limit)
-  const hasMore = startIdx >= 0 && startIdx + slice.length < all.length
-  const nextCursor = hasMore && slice.length
-    ? JSON.stringify({ r: rev, c: condHash, a: [slice[slice.length - 1].key0, slice[slice.length - 1].id] })
-    : null
+  const { rows, groups, total } = view
+  let start = 0
+  let end = limit
+  if (after) {
+    let hi = rows.length
+    while (start < hi) {
+      const mid = (start + hi) >> 1
+      if (compareRows(rows[mid], after, desc) > 0) hi = mid
+      else start = mid + 1
+    }
+    end = start + limit
+  } else if (args.anchor_item_key != null && !selectedSet.has(args.anchor_item_key)) {
+    const at = rows.findIndex(row => row.id === String(args.anchor_item_key))
+    // The page replaces its list with this reply, so the rows before the anchor come along.
+    if (at > 0) end = at - at % limit + limit
+  }
+  const strip = ({ key0: _k, rank: _r, ...item }) => item
+  const slice = rows.slice(start, end)
+  const last = slice[slice.length - 1]
+  const hasMore = start + slice.length < rows.length
   return {
-    rev, total: all.length, group_counts: groupCounts, pinned_selected: pinnedSelected,
-    items: slice.filter(r => !selectedSet.has(r.id)).map(strip), next_cursor: nextCursor, has_more: hasMore,
+    rev, total, groups, group_counts: Object.fromEntries(groups.flatMap(group => [[group.id, group.count], [group.group_id, group.count]])),
+    pinned_selected: after ? [] : view.pinned.map(strip), items: slice.filter(row => !selectedSet.has(row.id)).map(strip),
+    next_cursor: hasMore ? JSON.stringify({ r: rev, c: condHash, a: [last.rank, last.key0, last.id] }) : null, has_more: hasMore,
   }
+}
+
+// The words of one slot and of the slots it includes.
+function* withSlotWords(data, id) {
+  if (!data.slots[id]) return data
+  const slots = dict(data.slots)
+  slots[id] = yield* readIndexed("slots", id)
+  for (const included of slots[id].value.include_slots ?? []) {
+    if (slots[included]) slots[included] = yield* readIndexed("slots", included)
+  }
+  return { ...data, slots }
 }
 
 function queryPreviewLook(data, catalog, args) {
@@ -346,23 +435,20 @@ function queryPreviewLook(data, catalog, args) {
   }
 }
 
-function queryDetail(data, catalog, args) {
+function* queryDetail(data, catalog, args) {
   const target = args.category === "parts" ? "block" : (args.category ?? args.target ?? "block").replace(/s$/, "")
   const rawId = args.id ?? args.path
-  if (target === "adapter") {
-    const fileRow = adapterFiles(data, catalog).find(f => f.key === rawId || f.profile_id === rawId || f.file === rawId)
-    if (fileRow && (!fileRow.profile_id || !data.adapters?.[fileRow.profile_id])) {
-      return { rev: studioIndexRev(), target, id: fileRow.key, asset: fileRow, used_by: [] }
-    }
-    if (fileRow?.profile_id && data.adapters?.[fileRow.profile_id]) {
-      const row = { id: fileRow.profile_id, doc: data.adapters[fileRow.profile_id] }
-      const asset = row.doc.value
-      const links = assetLinksProjection(data, catalog, target, row, asset)
-      return { rev: studioIndexRev(), target, id: row.id, asset, used_by: [...links.recipes, ...links.parts, ...links.slots, ...links.adapters] }
-    }
+  const file = target === "adapter" ? adapterFiles(data, catalog).find(f => f.key === rawId || f.profile_id === rawId || f.file === rawId) : null
+  let row
+  let asset
+  if (file && !data.adapters[file.profile_id]) {
+    row = { id: file.key }
+    asset = file
+  } else {
+    row = file ? { id: file.profile_id, doc: data.adapters[file.profile_id] } : assetPath(data, rawId, target, activeRecipe(data))
+    const { value } = yield* readIndexed(target === "item" ? "slots" : `${target}s`, row.doc.value.id)
+    asset = row.item ? value.items.find(item => item.id === row.item.id) : value
   }
-  const row = assetPath(data, rawId, target, activeRecipe(data))
-  const asset = row.item ?? row.doc.value
   const links = assetLinksProjection(data, catalog, target, row, asset)
   return { rev: studioIndexRev(), target, id: row.id, asset, used_by: [...links.recipes, ...links.parts, ...links.slots, ...links.adapters] }
 }
@@ -405,7 +491,7 @@ function decodeGalleryCursor(raw, expectedCond) {
   const validList = list && typeof list === "object"
     && Number.isSafeInteger(list.before_ms)
     && (Number.isSafeInteger(list.before_node_id) || typeof list.before_task_id === "string")
-  if (!c || c.c !== expectedCond || !validList || !Number.isSafeInteger(c.skip) || c.skip < 0) {
+  if (!c || c.c !== expectedCond || !validList || !Array.isArray(c.seen)) {
     fail("Gallery cursor expired or does not match current filter")
   }
   return c
@@ -413,14 +499,14 @@ function decodeGalleryCursor(raw, expectedCond) {
 
 function* queryGallery(data, args) {
   const limit = integer(args.limit ?? 50, 1, 200, "Gallery limit")
-  const condHash = JSON.stringify([args.kept ? 1 : 0, args.source ?? null, args.recipe ?? null, args.model ?? null, args.adapter ?? null, args.query ?? ""])
+  const condHash = JSON.stringify([args.kept ? 1 : 0, args.source ?? null, args.recipe ?? null, args.model ?? null, args.adapter ?? null, queryText(args)])
   const parsed = args.cursor ? decodeGalleryCursor(args.cursor, condHash) : null
-  const summary = !(args.recipe || args.model || args.query || args.adapter)
+  const summary = !(args.recipe || args.model || queryText(args) || args.adapter)
   const items = []
   const dateGroups = dict()
   let listCursor = parsed ? parsed.list : {}
   let skipRowKey = parsed?.row_key ?? null
-  let skipRemaining = parsed?.skip ?? 0
+  const returned = parsed?.seen ?? []
   let hasMore = false
   let resumeCursor = null
   scan: for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
@@ -438,28 +524,28 @@ function* queryGallery(data, args) {
         : (isTask ? { before_ms: row.created_ms, before_node_id: 0, before_task_id: row.task_id } : { before_ms: row.created_ms, before_node_id: row.call_node_id })
       const rowStartList = (rIdx === 0 && listCursor.after_slot != null) ? listCursor
         : (isTask ? { before_ms: row.created_ms, before_node_id: 0, before_task_id: row.task_id, after_slot: "" } : { before_ms: row.created_ms, before_node_id: row.call_node_id + 1 })
-      const baseSkip = (skipRowKey != null && rowKey === skipRowKey) ? skipRemaining : 0
+      // Images are known by number, so a page resumes at the right one after an earlier image leaves the list.
+      const seen = skipRowKey === rowKey ? [...returned] : []
       const isChat = !isTask && Boolean(row.session_uid)
       if ((args.source === "chat" && !isChat) || (args.source === "studio" && isChat)) {
         listCursor = afterRowCursor
         skipRowKey = null
-        skipRemaining = 0
         continue
       }
-      let seenImages = 0
       for (const raw of row.attachments ?? []) {
         if (!raw.mime?.startsWith("image/")) continue
-        seenImages++
-        if (seenImages <= baseSkip) continue
         const image = hydrateImage(raw)
+        const imageKey = image.meta?.ordinal ?? image.blob_hash
+        if (seen.includes(imageKey)) continue
         if (args.recipe && image.meta?.provenance?.recipe_id !== args.recipe) continue
         if (args.model && (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) !== args.model) continue
-        if (!imageMatchesAdapter(image, args.adapter) || !imageMatchesQuery(image, args.query, data)) continue
+        if (!imageMatchesAdapter(image, args.adapter) || !imageMatchesQuery(image, queryText(args), data)) continue
         if (items.length === limit) {
           hasMore = true
-          resumeCursor = { c: condHash, list: rowStartList, row_key: rowKey, skip: seenImages - 1 }
+          resumeCursor = { c: condHash, list: rowStartList, row_key: rowKey, seen }
           break scan
         }
+        seen.push(imageKey)
         const ms = row.created_ms ?? 0
         const date = new Date(ms).toISOString().slice(0, 10)
         items.push({
@@ -471,7 +557,6 @@ function* queryGallery(data, args) {
       }
       listCursor = afterRowCursor
       skipRowKey = null
-      skipRemaining = 0
     }
     if (lastPage) break
     if (!rows.length) {
@@ -480,7 +565,7 @@ function* queryGallery(data, args) {
     }
     if (pageIdx === 15) {
       hasMore = true
-      resumeCursor = { c: condHash, list: listCursor, row_key: null, skip: 0 }
+      resumeCursor = { c: condHash, list: listCursor, row_key: null, seen: [] }
     }
   }
   const nextCursor = hasMore && resumeCursor ? JSON.stringify(resumeCursor) : null
@@ -493,10 +578,12 @@ function* queryTool(args) {
   if (args.op === "gallery") payload = yield* queryGallery(data, args)
   else {
     const catalog = yield* imageCatalog(true)
-    if (args.op === "collection" || args.op === "picker") payload = queryCollectionOrPicker(data, catalog, args)
-    else if (args.op === "preview_look") payload = queryPreviewLook(data, catalog, args)
-    else if (args.op === "detail") payload = queryDetail(data, catalog, args)
-    else if (args.op === "fill_preview") payload = queryFillPreview(data, catalog, args)
+    if (args.op === "collection" || args.op === "picker") {
+      const source = queryCategory(args) === "slot_items" ? yield* withSlotWords(data, args.slot_id) : data
+      payload = queryCollectionOrPicker(source, catalog, args)
+    } else if (args.op === "preview_look") payload = queryPreviewLook(yield* assets(), catalog, args)
+    else if (args.op === "detail") payload = yield* queryDetail(data, catalog, args)
+    else if (args.op === "fill_preview") payload = queryFillPreview({ ...data, ...yield* assets(["adapters"]) }, catalog, args)
     else fail(`Unknown query operation '${args.op}'`)
   }
   return { ...payload, content: JSON.stringify(payload) }

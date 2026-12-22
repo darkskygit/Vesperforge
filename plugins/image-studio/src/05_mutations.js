@@ -258,9 +258,9 @@ function eachBinding(value, collection, visit) {
   for (const orphan of value.orphaned_picks ?? []) for (const entry of orphan.entries) {
     for (const item of entry.items) list(item.payload.loras)
   }
-  for (const file of Object.keys(value.adapter_overrides ?? {})) visit(file, to => {
-    value.adapter_overrides[to] = { ...value.adapter_overrides[file], ...value.adapter_overrides[to] }
-    delete value.adapter_overrides[file]
+  for (const map of [value.adapter_overrides ?? {}, value.frozen_adapters ?? {}]) for (const file of Object.keys(map)) visit(file, to => {
+    map[to] = { ...map[file], ...map[to] }
+    delete map[file]
   })
   const target = value.vary?.target
   if (typeof target === "string" && target.startsWith("adapter:")) {
@@ -591,7 +591,7 @@ function saveDraft(mutation, recipe, draft, args) {
   const nextStage = {
     ...stageFor(mutation.data), ...draft, active_recipe_id: saved.id, overlay_memory: overlayMemory,
     picks: overlayPicks, switch_notes: {}, param_overrides: {}, orphaned_picks: [],
-    frozen_word_overrides: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
+    frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
   }
   writeStage(mutation, nextStage)
   if (saved.id !== recipe.id && recipe.id == null) mutation.set("workbench", draftKey(recipe.id), null)

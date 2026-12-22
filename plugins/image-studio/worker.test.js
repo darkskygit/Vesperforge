@@ -75,6 +75,7 @@ function reset() {
   fixture.pins = {}
   fixture.conflict = false
   fixture.conflictsRemaining = 0
+  fixture.beforeBatch = null
   fixture.rejectRecords = false
   fixture.planIssues = null
   fixture.httpHandler = null
@@ -163,8 +164,15 @@ function mock(method, params) {
     }
     return { items, next_key: hasMore ? items[items.length - 1].key : null }
   }
+  if (method === "docs.get") {
+    const doc = fixture.collections[params.collection][params.key]
+    return doc?.value == null ? null : doc
+  }
   if (method === "docs.batch") {
     fixture.countBatches++
+    const beforeBatch = fixture.beforeBatch
+    fixture.beforeBatch = null
+    beforeBatch?.()
     const ops = params.ops
     assert(params.scope === "user")
     assert(ops.length > 0 && ops.length <= 64)
@@ -215,6 +223,7 @@ function mock(method, params) {
   }
   if (method === "receipts.lookup") {
     const receipt = fixture.media.find(row => (!params.session_uid || row.session_uid === params.session_uid)
+      && (!row.task_id || params.include_global && !params.session_uid)
       && row.attachments.some(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash))
     const attachment = receipt?.attachments.find(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash)
     return { found: Boolean(attachment), receipt, attachment, meta: attachment?.meta }
@@ -4022,7 +4031,7 @@ test("studio.query resident inverted index pages 2000 parts, intersects tokens, 
       firstPage = res
       eq(res.total, 2000)
       eq(res.pinned_selected.map(r => r.id), pinned)
-      eq(Object.values(res.group_counts).reduce((a, b) => a + b, 0), 2000)
+      eq(res.groups.reduce((sum, group) => sum + group.count, 0), 2000)
       for (const r of res.pinned_selected) seen.add(r.id)
     } else eq(res.pinned_selected.length, 0)
     for (const r of res.items) { assert(!seen.has(r.id), `dup ${r.id}`); seen.add(r.id) }
@@ -4046,12 +4055,11 @@ test("studio.query resident inverted index pages 2000 parts, intersects tokens, 
   assert(!/[\ud800-\udfff]$/.test(emojiHit.preview.replace(/…$/, "")), `split surrogate: ${emojiHit.preview}`)
   eq(ok("query", { op: "collection", category: "parts", query: "emoji_tail" }).items.map(r => r.id), ["part-0012"])
   eq(ok("query", { op: "collection", category: "parts", query: "Hero 7" }).items.map(r => r.id), ["part-0015"])
-  // Verify STUDIO_INDEX.tokens is actually consulted (removing token from postings hides it from text query).
-  const savedTok = STUDIO_INDEX.tokens.get("1998")
-  STUDIO_INDEX.tokens.delete("1998")
-  eq(ok("query", { op: "collection", category: "parts", query: "1998" }).total, 0)
-  STUDIO_INDEX.tokens.set("1998", savedTok)
-  eq(ok("query", { op: "collection", category: "parts", query: "1998" }).items.map(r => r.id), ["part-1998"])
+  // Only the index knows words past the preview.
+  const savedTok = STUDIO_INDEX.tokens.get("emoji_tail")
+  STUDIO_INDEX.tokens.delete("emoji_tail")
+  eq(ok("query", { op: "collection", category: "parts", query: "emoji_tail" }).total, 0)
+  STUDIO_INDEX.tokens.set("emoji_tail", savedTok)
   // Picker, scale counts, unregistered adapter detail and workbench adapter_overrides cursor invalidation.
   const addable = ok("query", { op: "picker", scope: "add_part", model: "image-a", limit: 10 })
   eq(addable.total, 1200)
@@ -4360,5 +4368,422 @@ test("kept_byte_len tracks multi-byte UTF-8 and trailing-comma byte ranges, 3-an
   const reqFixed = genFixed.backend_task.items[0].request
   eq([reqFixed.steps, reqFixed.cfg, reqFixed.sampler], [undefined, undefined, undefined])
 })
+
+test("query groups keep the result order, leave out collapsed rows and return every row up to an anchor", () => {
+  reset()
+  const kinds = ["fragment", "scene", "camera"]
+  for (let i = 0; i < 30; i++) put("blocks", `p${String(i).padStart(2, "0")}`, { schema: 1, id: `p${String(i).padStart(2, "0")}`, name: `Part ${String(i).padStart(2, "0")}`, kind: kinds[i % 3], positive: `word ${i}` })
+  const ask = args => ok("query", { op: "collection", category: "parts", limit: 4, collapsed_groups: [], ...args })
+  const walk = args => {
+    const rows = []
+    for (let cursor = null; ;) {
+      const page = ask({ ...args, ...(cursor ? { cursor } : {}) })
+      rows.push(...page.items)
+      if (!page.has_more) return rows
+      cursor = page.next_cursor
+    }
+  }
+  const open = ask({})
+  eq(open.groups, ["Scene", "Camera", "Fragment"].map(id => ({ id, label: id, group_id: id.toLowerCase(), count: 10 })))
+  eq(open.group_counts, { Scene: 10, scene: 10, Camera: 10, camera: 10, Fragment: 10, fragment: 10 })
+  eq([...new Set(walk({}).map(row => row.group))], ["Scene", "Camera", "Fragment"])
+  const names = walk({}).map(row => row.id)
+  eq(new Set(names).size, 30)
+  // A collapsed group keeps its header count and sends no rows.
+  const folded = ask({ collapsed_groups: ["fragment", "scene", "scene"] })
+  eq([folded.total, folded.groups], [30, open.groups])
+  eq([...new Set(walk({ collapsed_groups: ["Scene", "fragment"] }).map(row => row.group))], ["Camera"])
+  // The same groups in another order continue the same list. Another set of groups does not.
+  eq(ask({ collapsed_groups: ["scene", "fragment"], cursor: folded.next_cursor }).items.length, 4)
+  bad("query", { op: "collection", category: "parts", limit: 4, collapsed_groups: ["scene"], cursor: folded.next_cursor }, /cursor expired/i)
+  // A list without groups keeps its plain order and still names them in the order they appear.
+  const plain = ok("query", { op: "collection", category: "parts", limit: 4 })
+  eq([plain.items.map(row => row.id), plain.groups.map(group => group.id)], [["p00", "p01", "p02", "p03"], ["Fragment", "Scene", "Camera"]])
+  const at = names.indexOf("p20")
+  const deep = ask({ anchor_item_key: "p20" })
+  eq(deep.items.map(row => row.id), names.slice(0, at - at % 4 + 4))
+  eq(ask({ cursor: deep.next_cursor }).items.map(row => row.id), names.slice(at - at % 4 + 4, at - at % 4 + 8))
+  for (const args of [{ anchor_item_key: "gone" }, { anchor_item_key: "p20", collapsed_groups: ["camera"] }, { anchor_item_key: "p20", query: "part 1" }]) {
+    const { anchor_item_key: _anchor, ...rest } = args
+    eq(ask(args).items, ask(rest).items)
+  }
+})
+
+test("subject groups have one readable title each, and a title or an id collapses a group", () => {
+  reset()
+  // Two subjects read the same, one is named like the group of no subject, and one has its id.
+  for (const [id, name] of [["z-id", "Aki"], ["a-id", "Aki"], ["b-id", "Shared"], ["shared", "Zoe"]]) put("subjects", id, { schema: 1, id, name })
+  const owners = [["z-id"], ["a-id"], ["b-id"], ["shared"], [], ["gone"], ["gone", "z-id"]]
+  for (const [i, subject_ids] of owners.entries()) put("blocks", `p${i}`, { schema: 1, id: `p${i}`, name: `Part ${i}`, kind: "scene", positive: "word", subject_ids })
+  const ask = args => ok("query", { op: "collection", category: "parts", ...args })
+  const titles = [["Aki (a-id)", 1], ["Aki (z-id)", 2], ["Shared (b-id)", 1], ["Zoe", 1], ["Shared", 2]]
+  for (const args of [{ group: "subject" }, { group_by: "subject" }]) {
+    const { groups, items } = ask(args)
+    eq(groups.map(group => [group.id, group.count]), titles)
+    eq([...new Set(items.map(row => row.group))], titles.map(([title]) => title))
+    for (const { id, group_id } of groups) for (const name of [id, group_id]) {
+      eq(ask({ ...args, collapsed_groups: [name] }).items.map(row => row.id), items.filter(row => row.group !== id).map(row => row.id))
+    }
+  }
+})
+
+test("a picker searches with q, filters by its chosen group and keeps the rows of a group together", () => {
+  reset()
+  const kinds = ["effect", "scene", "camera"]
+  for (let i = 0; i < 9; i++) put("blocks", `p${i}`, { schema: 1, id: `p${i}`, name: `Part ${i}`, kind: kinds[i % 3], overlayable: true, positive: i < 6 ? "early word" : "late word" })
+  const ask = args => ok("query", { op: "picker", scope: "add_part", ...args })
+  const ids = args => ask(args).items.map(row => row.id)
+  eq(ids({}), ["p1", "p4", "p7", "p2", "p5", "p8", "p0", "p3", "p6"])
+  eq(ids({ q: "late" }), ["p7", "p8", "p6"])
+  for (const group of ["Scene", "scene"]) eq([ids({ group }), ask({ group }).total, ids({ group, q: "word early" })], [["p1", "p4", "p7"], 3, ["p1", "p4"]])
+  eq(ids({ group: "" }).length, 9)
+  const page = ask({ group: "scene", limit: 2 })
+  eq(ids({ group: "scene", limit: 2, cursor: page.next_cursor }), ["p7"])
+  bad("query", { op: "picker", scope: "add_part", limit: 2, cursor: page.next_cursor }, /cursor expired/i)
+  eq(ok("query", { op: "collection", category: "parts", filter: { group: "Camera" } }).items.map(row => row.id), ["p2", "p5", "p8"])
+  fixture.media = ["neon rain", "plain sun"].map((prompt, i) => ({ call_node_id: 9 - i, created_ms: 9 - i, session_uid: "s1", attachments: [
+    { blob_hash: `h${i}`, mime: "image/png", pinned: false, meta: { ordinal: i, result: { effective: { prompt } }, provenance: {} } }] }))
+  eq(ok("query", { op: "gallery", q: "rain neon" }).items.map(row => row.blob_hash), ["h0"])
+})
+
+test("a save brings writes of another process into the index, with and without a revision race", () => {
+  reset()
+  const part = (id, positive) => ({ schema: 1, id, name: id, kind: "scene", overlayable: true, positive, negative: "" })
+  for (const id of ["part-a", "part-b", "part-c"]) put("blocks", id, part(id, "before"))
+  const found = query => ok("query", { op: "collection", category: "parts", query }).items.map(row => row.id)
+  const first = ok("query", { op: "collection", category: "parts", limit: 1 })
+  put("blocks", "part-a", part("part-a", "outside"), 2)
+  put("blocks", "part-d", part("part-d", "outside"))
+  fixture.collections.blocks["part-c"] = { rev: 2, value: null }
+  ok("save", { target: "block", path: "part-b", block: { positive: "inside" } })
+  eq(fixture.countBatches, 1)
+  eq([found("outside"), found("inside"), found("before")], [["part-a", "part-d"], ["part-b"], []])
+  bad("query", { op: "collection", category: "parts", limit: 1, cursor: first.next_cursor }, /cursor expired/i)
+  // Another process saves the same part between the read and the write of this save.
+  fixture.beforeBatch = () => put("blocks", "part-b", { ...part("part-b", "raced"), negative: "theirs" }, 9)
+  ok("save", { target: "block", path: "part-b", block: { positive: "mine" } })
+  eq(fixture.countBatches, 3)
+  eq([fixture.collections.blocks["part-b"].value.positive, fixture.collections.blocks["part-b"].value.negative], ["mine", "theirs"])
+  eq([found("mine"), found("raced"), found("inside")], [["part-b"], [], []])
+  // Opening an item reads its document, so a newer revision reaches the list as well.
+  put("blocks", "part-a", part("part-a", "opened"), 3)
+  eq(ok("query", { op: "detail", category: "parts", id: "part-a" }).asset.positive, "opened")
+  eq(found("opened"), ["part-a"])
+})
+
+test("each workbench adapter use expires a uses cursor and other edits keep it", () => {
+  const lora = file => ({ loras: [{ file, scale: null, use_sets: null }] })
+  const file = "raw.safetensors"
+  const use = {
+    vary: { target: `adapter:${file}`, values: [] },
+    frozen_word_overrides: { look: { a: { positive: "a", ...lora(file) } } },
+    changed_picks: { look: [{ id: "a", payload: { positive: "a", ...lora(file) } }] },
+    orphaned_picks: [{ key: "o", path: "look", entries: [{ items: [{ id: "a", label: "A", payload: lora(file) }] }] }],
+    adapter_overrides: { [file]: { scale: 0.5 } },
+    frozen_adapters: { [file]: { default_sets: [], prompt_sets: [] } },
+  }
+  for (const [field, value] of Object.entries(use)) {
+    reset()
+    const query = { op: "collection", category: "adapters", sort: "uses", limit: 1 }
+    const first = ok("query", query)
+    eq(first.items.map(row => row.id), ["mix.safetensors"])
+    wb("prompt", { value: "words only" })
+    eq(ok("query", { ...query, cursor: first.next_cursor }).items.map(row => row.id), [file])
+    const stage = fixture.collections.workbench.stage
+    put("workbench", "stage", { ...stage.value, [field]: value }, stage.rev + 1)
+    wb("refresh")
+    bad("query", { ...query, cursor: first.next_cursor }, /cursor expired/i)
+    eq(ok("query", query).items.map(row => row.id), [file])
+  }
+})
+
+test("chat tools never ask for global task images and pages always do", () => {
+  composition()
+  const generated = ok("generate", { recipe: "portraits", params: { seed: 5 } }).backend_task.items[0]
+  receiptFrom(generated, 21)
+  receiptFrom(generated, 22)
+  const upscaled = ok("upscale", { image: "#22", scale: 2 }, "ui").backend_task.items[0]
+  receiptFrom(upscaled, 23)
+  receiptFrom(generated, 30)
+  fixture.media[0].task_id = "task-30"
+  const scopes = (tool, args, caller, session = null) => {
+    fixture.calls = []
+    ok(tool, args, caller, session)
+    const calls = fixture.calls.filter(frame => ["receipts.list", "receipts.lookup", "receipts.delete_attachments"].includes(frame.method))
+      .flatMap(frame => frame.params.selectors ?? [frame.params])
+    assert(calls.length, `${tool} reads no receipts`)
+    return [...new Set(calls.map(params => `${params.include_global ?? "-"}/${params.session_uid ?? "-"}`))]
+  }
+  // A chat reaches an image of another chat by number.
+  for (const [tool, args] of [
+    ["read", { section: "images", path: "#21" }], ["read", { section: "images", images: ["#21", "#22"] }],
+    ["read", { section: "delete_preview", path: "portraits", target: "recipe" }], ["read", { section: "compose", base: "#23" }],
+    ["plan", { base: "#21" }], ["plan", { base: "#23" }], ["plan", { replay_of: "#23" }], ["plan", { vary_of: "#21" }], ["plan", { modify_of: "#21", prompt: "new" }],
+  ]) {
+    eq([tool, args, scopes(tool, args, "agent", "session-21")], [tool, args, ["-/-"]])
+    eq([tool, args, scopes(tool, args, "ui")], [tool, args, ["true/-"]])
+  }
+  eq(scopes("read", { section: "images" }, "agent", "session-21"), ["-/session-21"])
+  eq(scopes("look", { images: ["#21"] }, "agent", "session-21"), ["-/session-21"])
+  eq(scopes("upscale", { image: "#21" }, "agent", "session-21"), ["-/session-21"])
+  eq(scopes("save", { target: "keep", images: ["#21"], keep: true }, "agent", "session-21"), ["-/session-21"])
+  eq(scopes("save", { target: "keep", images: ["#21"], keep: false }, "ui"), ["true/-"])
+  // With kept images on the page, a chat marks the listed ones and loads none.
+  wb("gallery_filter", { field: "kept", value: true })
+  eq(scopes("save", { target: "keep", images: ["#21"], keep: true }, "ui"), ["true/-"])
+  eq(fixture.state.gallery.images.map(image => [image.meta.ordinal, image.pinned]), [[21, true]])
+  eq(scopes("save", { target: "keep", images: ["#21"], keep: false }, "agent", "session-21"), ["-/session-21"])
+  eq(fixture.state.gallery.images.map(image => [image.meta.ordinal, image.pinned]), [[21, false]])
+  wb("gallery_filter", { field: "kept", value: false })
+  bad("read", { section: "images", path: "#30" }, /unavailable/, "agent", "session-21")
+  ok("read", { section: "images", path: "#30" }, "ui")
+  for (const [op, args] of [["open", { value: { target: "image", path: "#23" } }], ["gallery_select", { value: 30 }], ["use_settings", { image: "#23" }],
+    ["continue_as_it_was", { image: "#30" }], ["continue_current", { image: "#23" }], ["keep_image", { image: "#30", value: false }]]) {
+    eq([op, scopes("workbench", { op, ...args }, "ui")], [op, ["true/-"]])
+  }
+  eq(scopes("delete", { target: "images", ordinals: [22] }, "agent", "session-22"), ["-/session-22"])
+  eq(scopes("delete", { target: "images", ordinals: [30] }, "ui"), ["true/-"])
+})
+
+test("the index holds no prompt text and details read whole documents", () => {
+  reset()
+  const words = "marker_word, kept only in the document"
+  put("blocks", "body", { schema: 1, id: "body", name: "Body", kind: "scene", overlayable: true, positive: `${"p".repeat(130)} ${words}`, negative: words,
+    adapters: [{ file: "raw.safetensors", scale: null, use_sets: null }] })
+  put("slots", "extra", { schema: 1, id: "extra", label: "Extra", shared: true, selection: "single", items: [item("e", "E", `${words} e`)], default: [] })
+  put("slots", "looks", { schema: 1, id: "looks", label: "Looks", shared: true, selection: "single", include_slots: ["extra"], allow_none: true, default: [],
+    items: [item("a", "A", `${words} かわいい`, { negative: words, after_positive: words })] })
+  put("adapters", "mix", { schema: 1, id: "mix", file: "mix.safetensors", label: "Mix", default_sets: ["base"], prompt_sets: [{ id: "base", label: "Base", positive: words, negative: "" }] })
+  put("recipes", "r", { schema: 1, id: "r", name: "R", prefix: { positive: words, loras: [{ file: "raw.safetensors", scale: null, use_sets: null }] }, suffix_positive: words, slots: [], defaults: {}, params: {} })
+  eq(ok("query", { op: "collection", category: "parts", query: "marker_word document" }).items.map(row => row.id), ["body"])
+  assert(!JSON.stringify([STUDIO_INDEX.collections, STUDIO_INDEX.entries]).includes("kept only"), "The index keeps prompt text")
+  for (const [category, id, collection] of [["parts", "body", "blocks"], ["slots", "looks", "slots"], ["adapters", "mix", "adapters"], ["recipes", "r", "recipes"]]) {
+    eq(ok("query", { op: "detail", category, id }).asset, fixture.collections[collection][id].value)
+  }
+  eq(ok("query", { op: "detail", category: "items", id: "looks=a" }).asset, fixture.collections.slots.looks.value.items[0])
+  // The item picker shows and searches words, those of an included slot too.
+  const pick = query => ok("query", { op: "picker", scope: "slot", slot_id: "looks", query }).items
+  eq([pick("marker_word").map(row => row.id), pick("かわ").map(row => row.id)], [["a", "e"], ["a"]])
+  assert(pick("marker_word")[1].preview.endsWith(" e"))
+  eq(ok("query", { op: "fill_preview", ids: ["mix"] }).entries.flatMap(row => row.fields).find(row => row.field === "trigger_words").current, words)
+  // A file without a profile names the same users that its row counts.
+  const row = ok("query", { op: "collection", category: "adapters", query: "raw.safetensors" }).items[0]
+  const detail = ok("query", { op: "detail", category: "adapters", id: "raw.safetensors" })
+  eq([row.registered, row.uses, detail.used_by.map(link => link.route)], [false, 2, ["recipe:r", "block:body"]])
+})
+
+test("every search needs all words, and an adapter is found by its registered words", () => {
+  reset()
+  put("subjects", "s", { schema: 1, id: "s", name: "Mira Vale", series: "Harbor" })
+  for (const [id, text] of [["part-c", "red coat"], ["part-d", "red hat, coat rack v1.5"]]) {
+    put("blocks", id, { schema: 1, id, name: id, kind: "scene", positive: text })
+    put("recipes", id, { schema: 1, id, name: text, slots: [], defaults: {}, params: {} })
+    put("slots", id, { schema: 1, id, label: text, shared: true, selection: "single", default: [], items: [item("a", text, "words")] })
+    put("adapters", id, { schema: 1, id, file: `${id}.safetensors`, label: id, prompt_sets: [{ id: "base", label: "Base", positive: text }], default_sets: [] })
+  }
+  put("adapters", "part-e", { schema: 1, id: "part-e", file: "part-e.safetensors", label: "part-e", prompt_sets: [{ id: "base", label: "Base", positive: "", negative: "blur" }], default_sets: [] })
+  const ids = (category, query, more = {}) => ok("query", { op: "collection", category, query, ...more }).items.map(row => row.id)
+  for (const category of ["parts", "recipes", "slots", "adapters"]) {
+    eq([category, ids(category, "coat red").length, ids(category, "hat red"), ids(category, "red absent")], [category, 2, ["part-d"], []])
+    eq(ids(category, "v1.5 hat"), ["part-d"])
+  }
+  eq([ids("parts", "part-c"), ids("subjects", "harbor mira"), ids("subjects", "mira absent")], [["part-c"], ["s"], []])
+  eq([ids("slot_items", "hat red", { slot_id: "part-d" }), ids("slot_items", "hat absent", { slot_id: "part-d" })], [["a"], []])
+  eq([ids("parts", "red k"), ids("parts", "red r").length], [[], 2])
+  eq(ids("adapters", "", { filter: { needs_info: true } }).filter(id => id.startsWith("part-")), ["part-e"])
+})
+
+test("long text without spaces adds little to the index", () => {
+  reset()
+  const long = "x".repeat(36 * 1024)
+  for (let i = 0; i < 20; i++) put("blocks", `p${i}`, { schema: 1, id: `p${i}`, name: `Part ${i}`, kind: "scene", positive: `n${i}y${long}`, layout: { background: long, regions: [{ id: "r", label: "R", rect: [0, 0, 1, 1], positive: long }] } })
+  eq(ok("query", { op: "collection", category: "parts", query: `n7y${long}` }).items.map(row => row.id), ["p7"])
+  assert(JSON.stringify([STUDIO_INDEX.collections, STUDIO_INDEX.entries, [...STUDIO_INDEX.tokens.keys()]]).length < 20 * 1024, "The index keeps long text")
+})
+
+test("a gallery page of a chat or task resumes at the same image after an earlier one is no longer kept", () => {
+  const image = task => ordinal => ({ blob_hash: ordinal === 4 && !task ? "h1" : `h${ordinal}`, mime: "image/png", pinned: true, meta: { ordinal, result: {}, provenance: {} } })
+  for (const task of [false, true]) for (const [removed, split, expected] of [[[], null, [2, 3, 4]], [[1, 2], 2, [3, 4]], [[1], null, [2, 3, 4]], [[2], null, [3, 4]], [[1, 2], null, [3, 4]], [[1, 2, 3, 4], null, []], [[1], 2, [2, 3, 4]]]) {
+    reset()
+    fixture.receiptSplitAt = split
+    fixture.media = [
+      { ...(task ? { task_id: "task-9" } : { call_node_id: 9, session_uid: "s1" }), created_ms: 1700000000000, attachments: [1, 2, 3, 4].map(image(task)) },
+      { call_node_id: 8, created_ms: 1600000000000, session_uid: "s1", attachments: [image(task)(5)] },
+    ]
+    let page = ok("query", { op: "gallery", kept: true, limit: 1 })
+    eq(page.items.map(row => row.ordinal), [1])
+    for (const row of fixture.media[0].attachments) if (removed.includes(row.meta.ordinal)) row.pinned = false
+    const rest = []
+    while (page.next_cursor) {
+      page = ok("query", { op: "gallery", kept: true, limit: 1, cursor: page.next_cursor })
+      rest.push(...page.items.map(row => row.ordinal))
+    }
+    eq([task, removed, rest], [task, removed, [...expected, 5]])
+  }
+  fixture.receiptSplitAt = null
+})
+
+function multiPick() {
+  reset()
+  put("adapters", "mix", { schema: 1, id: "mix", file: "mix.safetensors", label: "Mix", default_scale: 1, default_sets: ["base"], prompt_sets: [
+    { id: "base", label: "Base", positive: "old trigger", negative: "old avoid" }, { id: "extra", label: "Extra", positive: "extra trigger" }] })
+  put("blocks", "fa", { schema: 1, id: "fa", name: "FA", kind: "fragment", positive: "frag a", negative: "avoid a" })
+  put("blocks", "fb", { schema: 1, id: "fb", name: "FB", kind: "fragment", positive: "frag b", negative: "" })
+  put("blocks", "ov", { schema: 1, id: "ov", name: "Ov", kind: "scene", overlayable: true, positive: "rain", adapters: [{ file: "raw.safetensors", scale: 0.5, use_sets: null }] })
+  put("slots", "looks", testMount("looks", null, [
+    item("a", "A", "item a", { blocks: ["fa"], after_positive: "tail a", loras: [{ file: "mix.safetensors", scale: 0.8, use_sets: null }] }),
+    item("b", "B", "item b", { blocks: ["fb"], loras: [{ file: "mix.safetensors", scale: 0.8, use_sets: ["extra"] }] }),
+    item("c", "C", "item c", { blocks: ["fa"], after_positive: "tail c" }),
+  ], { selection: "multi", default: ["a", "b", "c"] }))
+  put("recipes", "multi", { schema: 1, id: "multi", name: "Multi", model: "image-a", slots: [mount("looks")], defaults: {}, params: {} })
+  wb("switch", { value: "multi" })
+  wb("add_part", { value: "ov" })
+  const made = ok("generate", { base: "workbench", params: { seed: 5 } }, "ui").backend_task.items[0]
+  receiptFrom(made, 1)
+  eq(made.request.prompt, "item a, old trigger, frag a, tail a, item b, extra trigger, frag b, item c, tail c, rain, raw triggers")
+  return made.request
+}
+const continued = op => JSON.parse(wb(op, { image: "#1" }).content).changed_since
+
+test("continuing several items as they were keeps the place and old words of each item, part and adapter", () => {
+  const request = multiPick()
+  const asItWas = () => {
+    const plan = ok("generate", { base: "workbench" }, "ui").backend_task.items[0]
+    eq([plan.request.prompt, plan.request.negative_prompt, plan.request.loras], [request.prompt, request.negative_prompt, request.loras])
+    return plan
+  }
+  eq(continued("continue_as_it_was"), [])
+  const again = asItWas()
+  // Every source changes, then an item is deleted and the rest change order.
+  const adapter = fixture.collections.adapters.mix.value
+  put("adapters", "mix", { ...adapter, default_sets: ["extra"], prompt_sets: [{ id: "base", label: "Base", positive: "new trigger", negative: "" }, { id: "extra", label: "Extra", positive: "new extra" }] }, 2)
+  fixture.catalog.loras[1].trigger_words = ["new raw"]
+  for (const id of ["fa", "fb", "ov"]) put("blocks", id, { ...fixture.collections.blocks[id].value, positive: `new ${id}`, negative: "new avoid" }, 2)
+  const [a, , c] = fixture.collections.slots.looks.value.items
+  put("slots", "looks", { ...fixture.collections.slots.looks.value, items: [{ ...c, blocks: [] }, { ...a, positive: "new a", after_positive: "new tail" }], default: ["a"] }, 2)
+  continued("continue_as_it_was")
+  asItWas()
+  // An image made from the restored stage restores the same words again.
+  fixture.media = []
+  receiptFrom(again, 1)
+  continued("continue_as_it_was")
+  asItWas()
+  continued("continue_current")
+  eq(fixture.state.workbench.positive, "item c, tail c, new a, new extra, new fa, new tail, new ov, new raw")
+})
+
+test("continuing an image without stored word groups takes adapter words from its sources", () => {
+  const request = multiPick()
+  const { provenance } = fixture.media[0].attachments[0].meta
+  fixture.media[0].attachments[0].meta.provenance = { ...hydrateProvenance(provenance), adapter_words: undefined }
+  eq(continued("continue_as_it_was"), [])
+  put("adapters", "mix", { ...fixture.collections.adapters.mix.value, prompt_sets: [{ id: "base", label: "Base", positive: "new trigger" }, { id: "extra", label: "Extra", positive: "extra trigger" }] }, 2)
+  const changes = continued("continue_as_it_was")
+  eq(changes.map(row => [row.kind, row.id, row.field, row.was, row.now]), [["adapter", "mix", "positive", "old trigger", "new trigger"], ["adapter", "mix", "negative", "old avoid", ""]])
+  eq(fixture.state.workbench.positive, request.prompt)
+})
+
+test("changed_since names an edited tail, an unbound part and changed adapter words", () => {
+  for (const [change, expected] of [
+    [items => { items[0].after_positive = "tail z" }, ["item", "looks=a", "after_positive", "tail a", "tail z"]],
+    [items => { items[1].blocks = [] }, ["item", "looks=b", "blocks", "fb", ""]],
+    [items => { items[2].negative = "added" }, ["item", "looks=c", "negative", "", "added"]],
+    [items => { items[2].loras = [{ file: "raw.safetensors", scale: null, use_sets: null }] }, ["item", "looks=c", "loras", "", "raw.safetensors"]],
+    [(_, sets) => { sets[0].positive = "new trigger" }, ["adapter", "mix", "positive", "old trigger", "new trigger"]],
+  ]) {
+    multiPick()
+    const slot = clone(fixture.collections.slots.looks.value)
+    const adapter = clone(fixture.collections.adapters.mix.value)
+    change(slot.items, adapter.prompt_sets)
+    put("slots", "looks", slot, 2)
+    put("adapters", "mix", adapter, 2)
+    eq(continued("continue_current").map(row => [row.kind, row.id, row.field, row.was, row.now]), [expected])
+  }
+})
+
+test("an image from before stored bindings reports only real changes and keeps its words", () => {
+  const request = multiPick()
+  // The stored form from before items kept their bindings and tail and images kept adapter words.
+  const { provenance } = fixture.media[0].attachments[0].meta
+  Object.assign(provenance, { compact: 1, adapter_words: undefined })
+  for (const { payload } of provenance.picks[0].items) for (const key of ["blocks", "after_positive"]) delete payload[key]
+  const sameWords = () => eq([fixture.state.workbench.positive, fixture.state.workbench.negative], [request.prompt, request.negative_prompt])
+  wb("open", { value: { target: "image", path: "#1" } })
+  eq([continued("continue_as_it_was"), fixture.state.image.rows.filter(row => row.note)], [[], []])
+  sameWords()
+  wb("use_settings", { image: "#1" })
+  eq(fixture.collections.workbench.stage.value.changed_picks, {})
+  // An upscale stores the older image again and still does not claim that its items had no parts.
+  const upscaled = ok("upscale", { image: "#1", model: "upscale-a" }, "ui").backend_task.items[0]
+  for (const { payload } of hydrateProvenance(upscaled.provenance).picks[0].items) eq([payload.blocks, payload.after_positive], [null, null])
+  // The adapter had other default words, and an item loses its part and tail.
+  const adapter = fixture.collections.adapters.mix.value
+  put("adapters", "mix", { ...adapter, default_sets: ["extra"] }, 2)
+  eq(continued("continue_as_it_was").map(row => [row.id, row.field, row.was, row.now]), [["mix", "default_sets", "base", "extra"]])
+  sameWords()
+  const [a, b, c] = fixture.collections.slots.looks.value.items
+  put("slots", "looks", { ...fixture.collections.slots.looks.value, items: [{ ...a, blocks: [], after_positive: "" }, b, c] }, 2)
+  put("blocks", "fa", { ...fixture.collections.blocks.fa.value, positive: "new a" }, 2)
+  eq(continued("continue_as_it_was").map(row => [row.id, row.field]), [["fa", "positive"], ["mix", "default_sets"]])
+  sameWords()
+  // A deleted item brings its part and tail back too.
+  put("slots", "looks", { ...fixture.collections.slots.looks.value, items: [b, c], default: ["b"] }, 3)
+  continued("continue_as_it_was")
+  sameWords()
+})
+
+test("a deleted item stays in the second image made from an image as it was", () => {
+  const request = multiPick()
+  const looks = fixture.collections.slots.looks.value
+  put("slots", "looks", { ...looks, items: [looks.items[0], looks.items[2]], default: ["a"] }, 2)
+  for (let round = 0; round < 3; round++) {
+    eq(continued("continue_as_it_was").map(row => [row.id, row.status]), [["looks=b", "deleted"]])
+    const made = ok("generate", { base: "workbench" }, "ui").backend_task.items[0]
+    eq([made.request.prompt, made.request.loras], [request.prompt, request.loras])
+    eq(hydrateProvenance(made.provenance).picks.map(pick => [pick.path, pick.items.map(row => row.id)]), [["looks", ["a", "b", "c"]]])
+    fixture.media = []
+    receiptFrom(made, 1)
+  }
+})
+
+test("items with one id from two slots keep their own old words", () => {
+  reset()
+  const save = (own, common, rev = 1) => {
+    put("slots", "common", { schema: 1, id: "common", label: "Common", shared: true, selection: "multi", default: [], items: [item("coat", "Common coat", common)] }, rev)
+    put("slots", "looks", testMount("looks", null, [item("hat", "Hat", "hat"), ...(own ? [item("coat", "Coat", own)] : [])], { selection: "multi", include_slots: ["common"], allow_none: true, default: [] }), rev)
+  }
+  save("red coat", "blue coat")
+  put("recipes", "r", { schema: 1, id: "r", name: "R", model: "image-a", slots: [mount("looks")], defaults: {}, params: {} })
+  wb("switch", { value: "r" })
+  wb("set_pick", { path: "looks", value: ["coat", "common:coat"] })
+  receiptFrom(ok("generate", { base: "workbench", params: { seed: 5 } }, "ui").backend_task.items[0], 1)
+  save("new red", "new blue", 2)
+  wb("use_settings", { image: "#1" })
+  eq(fixture.state.workbench.positive, "new red, new blue")
+  wb("use_old_words", { path: "looks" })
+  eq(fixture.state.workbench.positive, "red coat, blue coat")
+  eq([continued("continue_as_it_was").length, fixture.state.workbench.positive], [2, "red coat, blue coat"])
+  // The other item with that id does not take the place of a deleted one.
+  save(null, "new blue", 3)
+  eq([continued("continue_as_it_was").map(row => row.status), fixture.state.workbench.positive], [["deleted", "changed"], "red coat, blue coat"])
+})
+
+test("a part with only a background reports no change and adds its background once", () => {
+  reset()
+  put("blocks", "bg", { schema: 1, id: "bg", name: "Bg", kind: "scene", overlayable: true, positive: "", negative: "",
+    layout: { background: "sunlit window", regions: [{ id: "r", label: "R", rect: [0, 0, 1, 1], positive: "fern", negative: "weeds" }] } })
+  put("recipes", "r", { schema: 1, id: "r", name: "R", model: "image-a", prefix: { positive: "portrait" }, slots: [], defaults: {}, params: {} })
+  wb("switch", { value: "r" })
+  wb("add_part", { value: "bg" })
+  const make = () => ok("generate", { base: "workbench", params: { seed: 5 } }, "ui").backend_task.items[0]
+  const made = make()
+  receiptFrom(made, 1)
+  const { request } = made
+  eq(request.prompt, "portrait, sunlit window, fern")
+  eq(continued("continue_as_it_was"), [])
+  const again = make().request
+  eq([again.prompt, again.negative_prompt], [request.prompt, request.negative_prompt])
+})
+
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

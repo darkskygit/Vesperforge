@@ -41,19 +41,29 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     return !deduped
   }
 
+  // An image keeps the word groups its adapters had. Groups it did not use stay as they are now.
+  function adapterEntry(file) {
+    const { entry } = profileFor(data, catalog, file, modelId)
+    const frozen = draft.frozen_adapters?.[file]
+    if (!frozen) return entry
+    const sets = (entry.prompt_sets ?? []).map(set => frozen.prompt_sets.find(old => old.id === set.id) ?? set)
+    for (const old of frozen.prompt_sets) if (!sets.includes(old)) sets.push(old)
+    return { ...entry, default_sets: frozen.default_sets, prompt_sets: sets }
+  }
+
   function binding(bind, source, recordSource = true, opts = {}) {
     const file = resolveAdapterKey(data, bind.file, modelId).file
     const override = adapterOverrides[file] ?? (bind.file !== file ? adapterOverrides[bind.file] : undefined)
     const ovW = override?.weights != null ? Boolean(override.weights) : override?.enabled
     const bdW = bind.weights != null ? Boolean(bind.weights) : bind.enabled
     if (!adapterMap.has(file)) {
-      const { entry } = profileFor(data, catalog, file, modelId)
+      const entry = adapterEntry(file)
       const defaultScale = entry.default_scale ?? 1
       const effectiveScale = override?.scale ?? bind.scale ?? defaultScale
       const wOn = (ovW ?? bdW ?? true) !== false && effectiveScale !== 0
       adapterMap.set(file, {
         file, label: entry.label ?? file, profile_id: entry.id, scale: effectiveScale, default_scale: defaultScale,
-        recommended_scale: entry.recommended_scale ?? null, sources: [], active_sets: [], prompt_sets: entry.prompt_sets ?? [],
+        recommended_scale: entry.recommended_scale ?? null, sources: [], active_sets: [], default_sets: entry.default_sets ?? [], prompt_sets: entry.prompt_sets ?? [],
         weights: wOn, enabled: wOn, modified: Boolean(override),
       })
     }
@@ -64,7 +74,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       row.scale = bind.scale
       if (ovW !== false && override?.scale == null) { row.weights = bdW !== false && row.scale !== 0; row.enabled = row.weights }
     }
-    const entry = profileFor(data, catalog, file, modelId).entry
+    const entry = adapterEntry(file)
     const weightsOff = !row.weights || row.scale === 0
     const keepWords = Boolean(override?.keep_words || (override?.keep_words !== false && bdW === false && !owns(bind, "enabled")))
     const borrowed = Array.isArray(override?.use_sets) ? override.use_sets
@@ -99,14 +109,21 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     })
     for (const bind of value.adapters ?? value.loras ?? []) binding(bind, source, true, opts)
   }
-  function takeOrphanRows(path, depth) {
+  function emitOrphan(orphan, depth) {
+    const source = { path: orphan.path, depth, label: orphan.label, orphan: true, route: "" }
+    for (const entry of orphan.entries) for (const item of entry.items) {
+      const itemSource = { ...source, label: item.label }
+      payload(item.payload, itemSource)
+      emitItemFragments(data, draft, item.payload, itemSource, {}, addSegment)
+    }
+  }
+  function takeOrphanRows(path, depth, emitNow = true) {
     const out = []
     for (const orphan of draft.orphaned_picks ?? []) {
       if (displayedOrphans.has(orphan.key)) continue
       if (orphan.path !== path && (path !== null || visited.has(orphan.path))) continue
       displayedOrphans.add(orphan.key)
       const indent = path === null ? orphan.depth : depth
-      const source = { path: orphan.path, depth: indent, label: orphan.label, orphan: true, route: "" }
       const note = `Deleted since ${draft.locked_from_image}`
       issues.push(issue(`${orphan.label}: ${note}`, "/slots"))
       out.push({
@@ -115,13 +132,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
           [item.payload.positive, item.payload.negative].filter(Boolean))).join(" · "),
         can_recreate: Boolean(data.slots[orphan.slot_id]),
       })
-      for (const entry of orphan.entries) {
-        for (const item of entry.items) {
-          payload(item.payload, { ...source, label: item.label })
-          if (item.payload?.frozen_after_positive) addSegment(item.payload.frozen_after_positive, { ...source, label: item.label }, "positive", { originKey: null, allowRepeat: true })
-          if (item.payload?.frozen_after_negative) addSegment(item.payload.frozen_after_negative, { ...source, label: item.label }, "negative", { originKey: null, allowRepeat: true })
-        }
-      }
+      if (emitNow) emitOrphan(orphan, indent)
     }
     return out
   }
@@ -149,6 +160,10 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const selectedEntries = !pinned && owns(overrides, path)
       ? selectSlotEntries(slot, wasRestored ? { ...mount, allow_none: true } : mount, overrides[path], full, data)
       : defaultEntries
+    // Old words also keep the order in which the image used the items.
+    if (draft.frozen_word_overrides?.[path] && !pinned && owns(overrides, path)) {
+      selectedEntries.sort((a, b) => overrides[path].indexOf(a.candidate_id) - overrides[path].indexOf(b.candidate_id))
+    }
     if (pinned && !defaultEntries.length) fail(`Pinned slot '${full}' needs a default`)
     const selectedIds = selectedEntries.map(e => e.candidate_id)
     const defaultIds = new Set(defaultEntries.map(e => e.candidate_id))
@@ -169,10 +184,12 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const noneLabel = mount.none_label ?? slot.none_label ?? "None"
     if (allowNone || wasRestored) options.unshift({ value: NONE, label: noneLabel, badge: defaultEntries.length ? undefined : "default" })
     const varied = draft.mode === "compare" && draft.vary?.target === path
-    const changed = draft.changed_picks?.[path]?.filter(entry =>
-      selectedIds.includes(entry.id) || selectedEntries.some(e => e.item.id === entry.id)) ?? []
+    const changed = draft.changed_picks?.[path]?.filter(entry => selectedEntries.some(e => wordKey(e) === entry.id)) ?? []
     const hasOldWords = changed.length > 0 && !draft.frozen_word_overrides?.[path]
-    const removed = takeOrphanRows(path, indent)
+    // The words of a deleted item stay between the items it was chosen with.
+    const deleted = (draft.orphaned_picks ?? []).filter(orphan => orphan.path === path && !displayedOrphans.has(orphan.key))
+    const emitDeleted = before => { while (deleted.length && (deleted[0].at ?? 0) <= before) emitOrphan(deleted.shift(), indent) }
+    const removed = takeOrphanRows(path, indent, false)
     const orphan = !pinned && !varied ? removed.shift() : null
     const changedNote = hasOldWords ? `Changed since ${draft.locked_from_image}` : null
     const switchNote = switchNotes[path] ?? null
@@ -200,7 +217,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       selection_label: selectedEntries.map(e => e.item.label).join(", ") || noneLabel,
       items: selectedEntries.map(e => ({
         id: e.item.id, candidate_id: e.candidate_id, origin_slot_id: e.origin_slot_id, label: e.item.label,
-        payload: draft.frozen_word_overrides?.[path]?.[e.item.id] ?? payloadOf(e.item),
+        payload: payloadOf(draft.frozen_word_overrides?.[path]?.[wordKey(e)] ?? e.item),
       })),
     })
     if (pinned) build.push({ ...source, text: selectedEntries.map(e => e.item.label).join(", "), caption: true, route: `slot:${slot.id}` })
@@ -208,21 +225,17 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       positive: mount.join_before !== undefined ? mount.join_before : ctx.pendingJoin?.positive,
       negative: mount.neg_join_before !== undefined ? mount.neg_join_before : ctx.pendingJoin?.negative,
     }
-    for (const entry of selectedEntries) {
+    for (const [index, entry] of selectedEntries.entries()) {
+      emitDeleted(index)
       const item = entry.item
       const itemSource = { ...source, label: `${label} · ${item.label}`, route: `item:${entry.origin_slot_id}=${item.id}`, scope: section, slot_ids: [...ancestry] }
-      const frozen = draft.frozen_word_overrides?.[path]?.[item.id]
+      const words = draft.frozen_word_overrides?.[path]?.[wordKey(entry)] ?? item
       const segOpts = {
         originKey: `item:${entry.origin_slot_id}:${item.id}`, allowRepeat: Boolean(mount.allow_repeat || ctx.allowRepeat),
         pendingJoin: slotPending, scope: section, slotIds: [...ancestry],
       }
-      payload(frozen ?? item, itemSource, segOpts)
-      if (frozen?.frozen_blocks) {
-        if (frozen.frozen_after_positive) addSegment(frozen.frozen_after_positive, itemSource, "positive", { ...segOpts, originKey: null, allowRepeat: true })
-        if (frozen.frozen_after_negative) addSegment(frozen.frozen_after_negative, itemSource, "negative", { ...segOpts, originKey: null, allowRepeat: true })
-      } else if (item.blocks?.length || item.after_positive) {
-        emitItemFragments(data, item, itemSource, segOpts, addSegment)
-      }
+      payload(words, itemSource, segOpts)
+      emitItemFragments(data, draft, words, itemSource, segOpts, addSegment)
       if (hasChildren(item) && (pinned || (mode === "multi" && selectedEntries.length > 1))) {
         rows.push({
           key: `${path}=${entry.candidate_id}`, section, owner_key: ownerKey, row_kind: "caption", label, slot_id: slot.id,
@@ -236,6 +249,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         })
       }
     }
+    emitDeleted(Infinity)
     if (ctx.pendingJoin) {
       if (slotPending.positive === undefined && mount.join_before === undefined) ctx.pendingJoin.positive = undefined
       if (slotPending.negative === undefined && mount.neg_join_before === undefined) ctx.pendingJoin.negative = undefined
@@ -244,7 +258,8 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   }
 
   function visitBlock(blockId, node, ctx = {}, blockAncestors = new Set()) {
-    const block = data.blocks?.[blockId]?.value
+    const live = data.blocks?.[blockId]?.value
+    const block = live && { ...live, ...draft.frozen_word_overrides?.[`block:${blockId}`], name: live.name }
     if (!block || blockAncestors.has(blockId) || blockAncestors.size >= MAX_SLOT_DEPTH) {
       issues.push(issue(!block ? `Missing part '${blockId}'` : `Stopped expanding part '${blockId}' at a cycle or depth limit`, "/slots"))
       return
@@ -264,12 +279,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const blockDefaultsHost = { defaults: block.defaults ?? {} }
     for (const inner of blockSequence(block)) {
       if (inner.kind === "block_body") {
-        const frozenBlock = draft.frozen_word_overrides?.[`block:${block.id}`]
-        payload({
-          positive: frozenBlock ? frozenBlock.positive : block.positive,
-          negative: frozenBlock ? frozenBlock.negative : block.negative,
-          adapters: block.adapters ?? block.loras ?? [],
-        }, bodySource, {
+        payload({ positive: block.positive, negative: block.negative, adapters: block.adapters ?? block.loras ?? [] }, bodySource, {
           originKey: `block:${block.id}`, allowRepeat, pendingJoin,
         })
       } else if (inner.kind === "block") {
@@ -484,10 +494,12 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
   return {
     request, label, provenance: {
       recipe_id: recipe.id, recipe_name: recipe.name, recipe_rev: data.recipes[recipe.id]?.rev ?? null,
-      overlays, picks: resolved.picks, ...(resolved.layout ? { layout: resolved.layout } : {}),
+      overlays, picks: picksWithDeleted(resolved.picks, draft.orphaned_picks), ...(resolved.layout ? { layout: resolved.layout } : {}),
       run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
-      adapters, frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
+      adapters, adapter_words: resolved.adapters.map(row => ({
+        file: row.file, default_sets: row.default_sets, prompt_sets: row.prompt_sets.filter(set => row.active_sets.includes(set.id)),
+      })), frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
       // Words a region took in stay listed, so Frozen settings and Save as recipe still see them.
       sources: [...resolved.consumed ?? [], ...resolved.build].filter(row => !row.deduped && !row.caption && row.full_text).map(row => ({
         label: row.label, text: row.full_text, route: row.route ?? "", channel: row.channel, scope: row.scope, join_before: row.join_before,
@@ -515,6 +527,9 @@ function mapProvenanceTexts(provenance, map) {
   if (next.sources) next.sources = next.sources.map(row => walk(row, "text"))
   if (next.layout) next.layout = { ...walk(next.layout, "background"), regions: next.layout.regions?.map(row => walk(row, "positive", "negative")) }
   if (next.picks) next.picks = next.picks.map(pick => ({ ...pick, items: pick.items.map(item => ({ ...item, payload: walk(item.payload, "positive", "negative") })) }))
+  // These come last, because an image stored without them counts only the texts above.
+  if (next.picks) next.picks = next.picks.map(pick => ({ ...pick, items: pick.items.map(item => ({ ...item, payload: walk(item.payload, "after_positive") })) }))
+  if (next.adapter_words) next.adapter_words = next.adapter_words.map(row => ({ ...row, prompt_sets: row.prompt_sets.map(set => walk(set, "positive", "negative")) }))
   return next
 }
 function compactProvenance(provenance) {
@@ -533,7 +548,7 @@ function compactProvenance(provenance) {
       else if (same(row[key], defaults[key])) delete next[key]
     }
     return next
-  }), compact: 1 }
+  }, 2), compact: 2 }
 }
 const SWEEP_PARAMETERS = ["prompt", "cfg", "steps", "sampler", "model", "seed"]
 function varyTarget(resolved, target) {

@@ -190,7 +190,7 @@ function emptyStage(recipeId = null) {
     schema: 2, active_recipe_id: recipeId,
     overlays: [], overlay_memory: {}, picks: {}, switch_notes: {},
     mode: "single", locked_from_image: null, source_blob: null,
-    frozen_word_overrides: {}, changed_picks: {}, orphaned_picks: [],
+    frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {}, orphaned_picks: [],
     run_positive: "", run_negative: "", param_overrides: {}, adapter_overrides: {},
     skip_upscale_once: false, vary: null, compare_seed: null,
   }
@@ -198,37 +198,13 @@ function emptyStage(recipeId = null) {
 
 function stageFor(data) {
   const saved = data.workbench?.stage?.value
-  if (saved) {
-    return {
-      ...emptyStage(saved.active_recipe_id ?? null), ...saved,
-      overlays: Array.isArray(saved.overlays) ? [...saved.overlays] : [],
-      overlay_memory: saved.overlay_memory ? clone(saved.overlay_memory) : {},
-      picks: saved.picks ? clone(saved.picks) : {},
-      switch_notes: saved.switch_notes ? clone(saved.switch_notes) : {},
-      param_overrides: saved.param_overrides ? clone(saved.param_overrides) : {},
-      adapter_overrides: saved.adapter_overrides ? clone(saved.adapter_overrides) : {},
-    }
-  }
-  const activeId = data.workbench?.active?.value?.recipe_id ?? null
-  const legacy = draftFor(data, activeId)
-  return {
-    ...emptyStage(activeId),
-    picks: clone(legacy.picks ?? {}),
-    mode: legacy.mode ?? "single",
-    locked_from_image: legacy.locked_from_image ?? null,
-    source_blob: legacy.source_blob ?? null,
-    frozen_word_overrides: clone(legacy.frozen_word_overrides ?? {}),
-    changed_picks: clone(legacy.changed_picks ?? {}),
-    orphaned_picks: clone(legacy.orphaned_picks ?? []),
-    run_positive: legacy.run_positive ?? "",
-    run_negative: legacy.run_negative ?? "",
-    param_overrides: clone(legacy.param_overrides ?? {}),
-    adapter_overrides: clone(legacy.adapter_overrides ?? {}),
-    vary: legacy.vary ? clone(legacy.vary) : null,
-    compare_seed: legacy.compare_seed ?? null,
-  }
+  const id = (saved ? saved.active_recipe_id : data.workbench?.active?.value?.recipe_id) ?? null
+  const { schema: _schema, recipe_id: _recipe, ...stage } = clone(saved ?? draftFor(data, id))
+  return { ...emptyStage(id), ...stage }
 }
 
+// Two slots can hold items with the same id, so stored words also name the slot of their item.
+function wordKey(entry) { return `${entry.origin_slot_id}:${entry.item.id}` }
 function isOverlayPath(draft, path, embeddedBlocks = null) {
   return (draft?.overlays ?? []).some(id => !embeddedBlocks?.has(id) && path.startsWith(`@${id}/`))
 }
@@ -236,10 +212,7 @@ function isOverlayPath(draft, path, embeddedBlocks = null) {
 function findLiveSlotEntry(data, slot, chosen) {
   if (!slot) return null
   const entries = effectiveSlotItems(data, slot)
-  if (chosen.origin_slot_id) {
-    const byOrigin = entries.find(e => e.origin_slot_id === chosen.origin_slot_id && e.item.id === chosen.id)
-    if (byOrigin) return byOrigin
-  }
+  if (chosen.origin_slot_id) return entries.find(e => e.origin_slot_id === chosen.origin_slot_id && e.item.id === chosen.id) ?? null
   const cid = chosen.candidate_id ?? chosen.id
   return entries.find(e => e.candidate_id === cid) ?? entries.find(e => e.item.id === chosen.id) ?? null
 }
@@ -372,7 +345,7 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
     param_overrides: strippedParams,
     skip_upscale_once: false,
     locked_from_image: null, source_blob: null,
-    frozen_word_overrides: {}, changed_picks: {}, orphaned_picks: [],
+    frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {}, orphaned_picks: [],
   }
   const prevEmbedded = recipeEmbeddedBlockIds(data, prevRecipe)
   const nextEmbedded = recipeEmbeddedBlockIds(data, nextRecipe)
@@ -557,11 +530,11 @@ function settingsFromImage(data, image) {
     }
   }
   if (!snapshot.picks) return restored
-  for (const entry of snapshot.picks) {
+  for (const [at, entry] of imagePicks(snapshot).entries()) {
     const match = known.get(entry.path)
     const slot = match?.doc.value
     const selected = []
-    for (const oldItem of entry.items) {
+    for (const [index, oldItem] of entry.items.entries()) {
       const ancestor = orphans.find(orphan => entry.path.startsWith(`${orphan.path}=${orphan.item.id}/`))
       if (ancestor) {
         let row = ancestor.entries.find(row => row.path === entry.path)
@@ -572,15 +545,15 @@ function settingsFromImage(data, image) {
       const live = findLiveSlotEntry(data, slot, oldItem)
       if (live) {
         selected.push(live.candidate_id)
-        if (!same(payloadOf(live.item), payloadOf(oldItem.payload))) {
+        if (payloadChanges(live.item, snapshot.picks[at].items[index].payload).length) {
           const row = changes[entry.path] ??= []
-          row.push({ id: live.item.id, payload: oldItem.payload })
+          row.push({ id: wordKey(live), payload: oldItem.payload })
         }
       } else {
         orphans.push({
           key: `orphan:${entry.path}=${oldItem.id}`, path: entry.path, depth: entry.depth,
           slot_id: slot?.id ?? entry.slot_id, label: `${entry.slot_label} · ${oldItem.label}`, item: oldItem,
-          entries: [{ ...entry, items: [oldItem] }],
+          at: selected.length, entries: [{ ...entry, items: [oldItem] }],
         })
       }
     }

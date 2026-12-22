@@ -1,13 +1,13 @@
-function* deleteImages(args, sessionUid = null) {
+function* deleteImages(args, scope) {
   if (!Array.isArray(args.ordinals) || !args.ordinals.length || args.ordinals.length > 64) fail("Select 1 to 64 images")
   const ordinals = [...new Set(args.ordinals.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
   const selectors = []
   const hashes = new Set()
   for (const ordinal of ordinals) {
-    const image = yield* lookupImage(`#${ordinal}`, sessionUid)
+    const image = yield* lookupImage(`#${ordinal}`, scope)
     if (!image.mime.startsWith("image/")) fail("Select an image")
     if (image.pinned) fail("Kept images cannot be deleted. Unkeep them first.")
-    selectors.push(sessionUid ? { ordinal, session_uid: sessionUid } : { ordinal, include_global: true })
+    selectors.push({ ordinal, ...scope })
     hashes.add(image.blob_hash)
   }
   const deletedOrdinals = new Set(ordinals)
@@ -28,7 +28,7 @@ function* deleteImages(args, sessionUid = null) {
 }
 
 const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "base", "overlays", "lock_seed"]
-function* historicalItems(args, catalog, preview) {
+function* historicalItems(args, catalog, preview, scope) {
   const replay = Boolean(args.replay_of)
   const mode = replay ? "replay_of" : "vary_of"
   const conflicts = HISTORICAL_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
@@ -42,7 +42,7 @@ function* historicalItems(args, catalog, preview) {
       fail(`${mode} keeps the image's settings, so it cannot override ${disallowed.join(", ")}. Leave ${disallowed.length === 1 ? "it" : "them"} out, or generate without ${mode}.`)
     }
   }
-  const image = yield* lookupImage(args.replay_of ?? args.vary_of)
+  const image = yield* lookupImage(args.replay_of ?? args.vary_of, scope)
   const request = frozenRequest(image)
   const upscale = request.operation === "upscale"
   if (!replay && upscale) fail("Vary a generated image")
@@ -50,7 +50,7 @@ function* historicalItems(args, catalog, preview) {
   const input = upscale ? image.provenance?.parent_blob_hash : undefined
   const parentRef = upscale
     ? (image.provenance?.parent_ordinal != null ? `#${image.provenance.parent_ordinal}` : input) : null
-  const parent = parentRef ? yield* lookupImageOptional(parentRef) : null
+  const parent = parentRef ? yield* lookupImageOptional(parentRef, scope) : null
   if (upscale && !parent) fail("Original image is unavailable")
   const images = replay ? 1 : count(args.params?.count ?? 4)
   const cells = Array.from({ length: images }, () => {
@@ -103,12 +103,12 @@ function* planItems(generation) {
   return { valid: !unique.some(note => note.severity === "error"), issues: unique, peak_bytes: peak, reports }
 }
 const MODIFY_CONFLICTS = ["recipe", "picks", "base", "overlays", "lock_seed"]
-function* modifyItems(data, catalog, args, preview) {
+function* modifyItems(data, catalog, args, preview, scope) {
   const conflicts = MODIFY_CONFLICTS.filter(key => owns(args, key) && args[key] != null)
   if (conflicts.length) {
     fail(`modify_of edits the image's settings, so it cannot take ${conflicts.join(", ")}. Leave ${conflicts.length === 1 ? "it" : "them"} out, or generate without modify_of.`)
   }
-  const image = yield* lookupImage(args.modify_of)
+  const image = yield* lookupImage(args.modify_of, scope)
   const base = frozenRequest(image)
   if (base.operation !== "generate") fail("Modify a generated image")
   const issues = replayBlockers(image, catalog)
@@ -201,14 +201,16 @@ function* modifyItems(data, catalog, args, preview) {
 function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   const modes = ["replay_of", "vary_of", "modify_of"].filter(key => Boolean(args[key]))
   if (modes.length > 1) fail("Choose only one of replay_of, vary_of or modify_of")
+  // A chat derives from any chat image by number, so its session does not limit the lookup.
+  const scope = imageScope(caller)
   let generation
   let droppedPicks = []
   if (args.replay_of || args.vary_of) {
-    generation = yield* historicalItems(args, catalog, planOnly)
+    generation = yield* historicalItems(args, catalog, planOnly, scope)
   } else if (args.modify_of) {
-    generation = yield* modifyItems(data, catalog, args, planOnly)
+    generation = yield* modifyItems(data, catalog, args, planOnly, scope)
   } else {
-    const resolvedBase = yield* resolveBaseState(data, catalog, args)
+    const resolvedBase = yield* resolveBaseState(data, catalog, args, scope)
     droppedPicks = resolvedBase.dropped_picks
     const runDraft = caller === "ui" ? resolvedBase.draft : { ...resolvedBase.draft, skip_upscale_once: false }
     generation = generationItems(data, catalog, resolvedBase.recipe, runDraft, Math.random, planOnly)
@@ -258,7 +260,7 @@ function backendTask(items, summary) {
     idempotency_key: key, items, summary_header: summary,
   } }
 }
-function* upscaleImage(args, sessionUid = null) {
+function* upscaleImage(args, scope) {
   const hasSingle = owns(args, "image") && args.image != null
   const hasBatch = owns(args, "images") && args.images != null
   if (hasSingle && hasBatch) fail("Pass either image or images, not both")
@@ -271,7 +273,7 @@ function* upscaleImage(args, sessionUid = null) {
   if (args.scale != null && ![2, 4].includes(args.scale)) fail("Choose 2× or 4×")
   const images = []
   for (const ref of refs) {
-    const image = yield* lookupImage(ref, sessionUid)
+    const image = yield* lookupImage(ref, scope)
     if (!image.mime?.startsWith("image/")) fail(`'${ref}' is not an image`)
     images.push(image)
   }
@@ -304,17 +306,18 @@ function* upscaleImage(args, sessionUid = null) {
   return backendTask(items, title)
 }
 
-function* keepImages(args, sessionUid = null) {
+function* keepImages(args, scope) {
   if (!Array.isArray(args.images) || !args.images.length) fail("Choose at least one image")
   if (typeof args.keep !== "boolean") fail("Keep must be true or false")
   const images = []
-  for (const reference of args.images) images.push(yield* lookupImage(reference, sessionUid))
+  for (const reference of args.images) images.push(yield* lookupImage(reference, scope))
   for (const image of images) yield rpc("blobs.pin", { blob_hash: image.blob_hash, pinned: args.keep })
   const hashes = new Set(images.map(image => image.blob_hash))
   const selected = [...gallerySelection.values()].filter(image => hashes.has(image.blob_hash))
   for (const image of selected) image.pinned = args.keep
   if (selected.length) yield* publishGallerySelection()
-  if (galleryFilters.kept) yield* galleryPage()
+  // A chat only marks the images already listed. The page loads the rest, because it can reach every image.
+  if (galleryFilters.kept && scope.include_global) yield* galleryPage()
   else if (olderGallery?.images.some(image => hashes.has(image.blob_hash))) {
     for (const image of olderGallery.images) if (hashes.has(image.blob_hash)) image.pinned = args.keep
     yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
@@ -327,7 +330,6 @@ function* keepImages(args, sessionUid = null) {
 }
 
 function* saveTool(data, args, caller) {
-  if (args.target === "keep") return yield* keepImages(args)
   if (args.target === "undo") return yield* undoChange(data, args.change_id, caller)
   if (owns(SAVE_FIELDS, args.target)) rejectUnknownKeys(args[args.target] ?? {}, SAVE_FIELDS[args.target], args.target)
   const mutation = new Mutation(data)
@@ -381,7 +383,7 @@ function imageSummaryFields(image) {
   }
 }
 const DIFF_FIELDS = ["model", "size", "seed", "steps", "cfg", "sampler", "prompt", "negative_prompt", "adapters", "recipe"]
-function* readImages(args, sessionUid, data = null) {
+function* readImages(args, scope, sessionUid, data) {
   let compareRefs = Array.isArray(args.images) ? args.images : null
   if (!compareRefs && typeof args.path === "string" && /[\s,]/.test(args.path.trim())) {
     const parts = args.path.trim().split(/[\s,]+/).filter(Boolean)
@@ -390,7 +392,7 @@ function* readImages(args, sessionUid, data = null) {
   if (compareRefs) {
     if (compareRefs.length < 2 || compareRefs.length > 4) fail("Compare 2 to 4 images")
     const images = []
-    for (const ref of compareRefs) images.push(yield* lookupImage(ref))
+    for (const ref of compareRefs) images.push(yield* lookupImage(ref, scope))
     const rows = images.map(image => ({ label: image.label, fields: imageSummaryFields(image) }))
     const lines = [`Compare ${rows.map(row => row.label).join(" vs ")}`]
     const sameFields = []
@@ -409,7 +411,7 @@ function* readImages(args, sessionUid, data = null) {
     return { content: lines.join("\n") }
   }
   if (args.path) {
-    const image = yield* lookupImage(args.path.trim())
+    const image = yield* lookupImage(args.path.trim(), scope)
     const fields = imageSummaryFields(image)
     const lines = [
       `${image.label} · ${fields.recipe}${fields.model ? ` · ${fields.model}` : ""}${fields.size ? ` · ${fields.size}` : ""}`,
@@ -460,11 +462,12 @@ function* readImages(args, sessionUid, data = null) {
   }
   return { content: lines.join("\n") || "No images found" }
 }
-function* readTool(data, args, sessionUid = null) {
+function* readTool(data, args, caller, sessionUid = null) {
+  const scope = imageScope(caller)
   const section = args.section ?? "overview"
   if (section === "images" || (section === "overview" && (Array.isArray(args.images)
     || (typeof args.path === "string" && args.path.trim().startsWith("#"))))) {
-    return yield* readImages(args, sessionUid, data)
+    return yield* readImages(args, scope, sessionUid, data)
   }
   if (section === "delete_preview") {
     const mutation = new Mutation(data)
@@ -479,7 +482,7 @@ function* readTool(data, args, sessionUid = null) {
     ]
     const row = args.target ? { type: args.target } : choose(target, choices, "asset")
     const change = deleteAsset(mutation, { target: row.type, path: target })
-    const count = yield* imageCount()
+    const count = yield* imageCount(scope)
     let preflight = "Undo available"
     try {
       checkBatchedOps(mutation.operations(), "Deletion", Boolean(change.chunked))
@@ -489,7 +492,7 @@ function* readTool(data, args, sessionUid = null) {
     }
     return { content: [...change.lines, `${count} historical images unchanged`, preflight].join("\n") }
   }
-  if (section === "compose") return yield* readCompose(data, yield* imageCatalog(true), args)
+  if (section === "compose") return yield* readCompose(data, yield* imageCatalog(true), args, scope)
   const catalog = ["overview", "adapters", "lookup", "models", "workbench"].includes(section) ? yield* imageCatalog(true) : null
   if (section === "lookup") return lookupSubjects(data, catalog, args)
   const depth = args.depth == null ? MAX_SLOT_DEPTH : integer(args.depth, 1, MAX_SLOT_DEPTH, "Depth")

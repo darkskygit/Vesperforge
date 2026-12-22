@@ -120,10 +120,6 @@ function layoutNoteFor(layoutExecution, model, modelId) {
   return `${modelLabel(model) ?? modelId ?? "This model"} does not place regions. Region words are added in order.`
 }
 
-function joinSegmentList(list, channel) {
-  return joinSegmentListWithRanges(list, channel)
-}
-
 function effectiveAspectRatio(params, model) {
   const sz = imageSize(params ?? {}, model)
   if (sz?.mode === "exact" && sz.width > 0 && sz.height > 0) return sz.width / sz.height
@@ -373,7 +369,7 @@ function resolveOverlayIds(data, list) {
   return out
 }
 
-function* resolveBaseState(data, catalog, args) {
+function* resolveBaseState(data, catalog, args, scope) {
   const base = args.base ?? "defaults"
   let recipe
   let draft
@@ -401,7 +397,7 @@ function* resolveBaseState(data, catalog, args) {
       draft.locked_from_image = null
     }
   } else if (typeof base === "string" && (/^#[1-9]\d*$/.test(base.trim()) || /^[a-f\d]{64}$/i.test(base.trim()))) {
-    const image = yield* lineageSource(yield* lookupImage(base.trim()))
+    const image = yield* lineageSource(yield* lookupImage(base.trim(), scope), scope)
     const baseDraft = settingsFromImage(data, image)
     const baseRecipe = data.recipes[baseDraft.active_recipe_id]?.value ?? EMPTY_RECIPE
     if (args.lock_seed !== true) {
@@ -499,14 +495,14 @@ function formatPlanResult(generation, report, droppedPicks = []) {
   }
 }
 
-function* readCompose(data, catalog, args) {
+function* readCompose(data, catalog, args, scope) {
   const composeArgs = {
     base: args.base ?? (args.recipe == null && args.path == null && args.overlays == null && args.picks == null ? "workbench" : "defaults"),
     recipe: args.recipe ?? args.path,
     overlays: args.overlays,
     picks: args.picks,
   }
-  const { recipe, draft, dropped_picks } = yield* resolveBaseState(data, catalog, composeArgs)
+  const { recipe, draft, dropped_picks } = yield* resolveBaseState(data, catalog, composeArgs, scope)
   const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
   const lines = [`${recipe.name} (${recipe.id ?? "-untitled"})`]
   const activeParts = (resolved.part_rows ?? []).filter(row => row.value)

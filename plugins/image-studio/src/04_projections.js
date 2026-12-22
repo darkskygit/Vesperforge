@@ -38,7 +38,7 @@ function imageMatchesQuery(image, query, data = null) {
     ...imageAdapters(image).flatMap(item => [item.file, item.name]),
     ...imageSubjectTokens(image, data),
   ].filter(Boolean).join("\n").toLowerCase()
-  return haystack.includes(q)
+  return queryWords(q).every(hit => hit(haystack))
 }
 
 function isDismissKey(id) {
@@ -201,7 +201,7 @@ function* editGallery(args, caller = "ui") {
     if (gallerySelection.has(ordinal)) gallerySelection.delete(ordinal)
     else {
       if (gallerySelection.size === 64) fail("Select up to 64 images")
-      const image = yield* lookupImage(`#${ordinal}`)
+      const image = yield* lookupImage(`#${ordinal}`, imageScope("ui"))
       if (!image.mime.startsWith("image/")) fail("Select an image")
       gallerySelection.set(ordinal, image)
     }
@@ -388,7 +388,7 @@ function imageRows(data, image) {
     for (const chosen of entry.items) {
       const current = findLiveSlotEntry(data, slot, chosen)?.item
       if (!current) warnings.push(`${chosen.label} deleted since ${image.label}`)
-      else if (!same(payloadOf(current), payloadOf(chosen.payload))) warnings.push(`${chosen.label} changed since ${image.label}`)
+      else if (payloadChanges(current, chosen.payload).length) warnings.push(`${chosen.label} changed since ${image.label}`)
     }
     rows.push({
       key: entry.path, label: entry.slot_label, value: entry.selection_label ?? (entry.items.map(item => item.label).join(", ") || "None"),
@@ -410,7 +410,7 @@ function* detail(data, args, catalog) {
   if (target !== "adapter" && target !== "image") adapterLookup = null
   let value
   if (target === "image") {
-    const image = yield* lookupImage(path)
+    const image = yield* lookupImage(path, imageScope("ui"))
     catalog ??= yield* imageCatalog(true)
     const blockers = replayBlockers(image, catalog)
     const provenance = image.provenance ?? {}
@@ -419,7 +419,7 @@ function* detail(data, args, catalog) {
     const originReq = provenance.origin_request ?? {}
     const upscale = provenance.derivation === "upscale"
     const scale = upscale ? provenance.upscale_scale ?? saved.scale ?? 2 : null
-    const { parent, origin } = upscale ? yield* resolveUpscaleLineage(image) : { parent: null, origin: image }
+    const { parent, origin } = upscale ? yield* resolveUpscaleLineage(image, imageScope("ui")) : { parent: null, origin: image }
     const missing = upscale && !parent
     const notes = [...(missing ? ["Original image is unavailable"] : []), ...blockers.map(row => row.message)]
     shownImage = [image, parent, origin].filter(Boolean).map(row => ({ ordinal: row.ordinal ?? null, blob_hash: row.blob_hash }))
