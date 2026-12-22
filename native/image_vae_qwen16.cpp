@@ -344,7 +344,13 @@ std::vector<std::filesystem::path> collect_safetensors(const std::filesystem::pa
 }
 
 Array silu(const Array& x) {
-    return x * mx::sigmoid(x);
+    if (mx::default_device() != mx::Device::gpu) {
+        return x * mx::sigmoid(x);
+    }
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& in) {
+        return std::vector<Array>{in[0] * mx::sigmoid(in[0])};
+    }, true);
+    return compiled({x})[0];
 }
 
 Array rms_norm_nhwc(const Array& x, const Weights& w, const std::string& gamma_key) {

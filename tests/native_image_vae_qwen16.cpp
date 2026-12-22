@@ -2,20 +2,25 @@
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_image_vae_qwen16.cpp \
-//     native/image_vae_qwen16.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
 //     -lmlx -lobjc -o target/native_image_vae_qwen16
 //   target/native_image_vae_qwen16
 
-#include "image_vae_qwen16.hpp"
+#include "../native/image_vae_qwen16.cpp"
+
+#include <mlx/primitives.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -204,6 +209,164 @@ Array ref_rms_norm_nchw(const Array& x_nchw, const std::unordered_map<std::strin
 
 Array ref_silu(const Array& x) {
     return x * mx::sigmoid(x);
+}
+
+bool same_bits(const Array& a, const Array& b) {
+    return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+           std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0;
+}
+
+Array silu_input(int width, mx::Dtype dtype) {
+    const mx::Shape shape{1, 5, 7, width};
+    constexpr std::array<uint32_t, 8> bits{
+        0x80000000, 0x00000000, 0x7fc01234, 0xffc03567, 0xbf800000, 0x40000000, 0x3e9abcde, 0xc0ab1234,
+    };
+    std::vector<uint32_t> words(5 * 7 * width);
+    for (size_t i = 0; i < words.size(); ++i) {
+        words[i] = bits[i % bits.size()];
+    }
+    if (dtype == mx::float32) {
+        return mx::view(Array(words.data(), shape, mx::uint32), dtype);
+    }
+    std::vector<uint16_t> halves(words.size());
+    std::transform(words.begin(), words.end(), halves.begin(),
+                   [](uint32_t value) { return static_cast<uint16_t>(value >> 16); });
+    return mx::view(Array(halves.data(), shape, mx::uint16), dtype);
+}
+
+bool test_silu_device_switch() {
+    for (const auto dtype : {mx::float32, mx::bfloat16}) {
+        for (const auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+            mx::set_default_device(device);
+            const auto input = silu_input(96, dtype);
+            const auto stock = ref_silu(input);
+            const auto actual = silu(input);
+            if (device == mx::Device::cpu &&
+                (!actual.has_primitive() || std::string_view(actual.primitive().name()) != stock.primitive().name())) {
+                std::fputs("CPU SiLU must use the unfused graph\n", stderr);
+                return false;
+            }
+            mx::eval(stock, actual);
+            mx::synchronize();
+            if (!same_bits(stock, actual)) {
+                std::fprintf(stderr, "SiLU differs from stock after switching to %s for %s\n",
+                             device == mx::Device::gpu ? "GPU" : "CPU", dtype == mx::float32 ? "FP32" : "BF16");
+                return false;
+            }
+        }
+        std::printf("SiLU GPU to CPU to GPU matches same-device stock at 0 ULP for %s\n",
+                    dtype == mx::float32 ? "FP32" : "BF16");
+    }
+    return true;
+}
+
+bool test_silu_parity_and_reuse() {
+    for (const auto dtype : {mx::float32, mx::bfloat16}) {
+        for (int width : {96, 65}) {
+            const auto input = silu_input(width, dtype);
+            const auto stock = ref_silu(input);
+            mx::eval(input, stock);
+            mx::synchronize();
+            mx::clear_cache();
+            std::array<std::uintptr_t, 4> addresses{};
+            {
+                std::vector<Array> buffers;
+                for (auto& address : addresses) {
+                    auto buffer = mx::allocator::malloc(input.nbytes());
+                    auto* data = buffer.buffer().raw_ptr();
+                    if (dtype == mx::float32) {
+                        std::fill_n(static_cast<uint32_t*>(data), input.size(), uint32_t{0x7fc05173});
+                    } else {
+                        std::fill_n(static_cast<uint16_t*>(data), input.size(), uint16_t{0x7fd1});
+                    }
+                    address = reinterpret_cast<std::uintptr_t>(data);
+                    buffers.emplace_back(std::move(buffer), input.shape(), dtype);
+                }
+            }
+            const auto bits = dtype == mx::float32 ? mx::uint32 : mx::uint16;
+            const auto other = mx::bitwise_xor(mx::view(input, bits), Array(1, bits));
+            const auto actual = silu(input);
+            mx::eval(actual, other);
+            const auto address = reinterpret_cast<std::uintptr_t>(actual.data<uint8_t>());
+            check(std::find(addresses.begin(), addresses.end(), address) != addresses.end(),
+                  "silu_reuses_nan_poisoned_output");
+            check(same_bits(stock, actual), "silu_matches_stock_bits_for_signed_zero_and_qnan");
+            const auto pristine = silu_input(width, dtype);
+            const auto other_stock = mx::bitwise_xor(mx::view(pristine, bits), Array(1, bits));
+            mx::eval(pristine, other_stock);
+            check(same_bits(input, pristine) && same_bits(other, other_stock),
+                  "silu_preserves_input_with_multiple_consumers");
+
+            const mx::Shape rms_shape = width == 96 ? mx::Shape{1, 257, 257, width} : input.shape();
+            const auto x = mx::astype(mx::random::normal(rms_shape, mx::float32, mx::random::key(38)), dtype);
+            const auto gamma = mx::ones({width}, dtype);
+            const auto rms_stock = ref_silu(mx::fast::rms_norm(x, gamma, 1e-12f));
+            mx::eval(rms_stock);
+            mx::synchronize();
+            mx::clear_cache();
+            // Materialize the candidate's independent RMS output before testing its last use.
+            auto normed = mx::fast::rms_norm(x, gamma, 1e-12f);
+            mx::eval(normed);
+            mx::synchronize();
+            const auto norm_address = reinterpret_cast<std::uintptr_t>(normed.data<uint8_t>());
+            const auto donated = silu(normed);
+            normed = Array(0.0f);
+            mx::eval(donated);
+            const bool reused = reinterpret_cast<std::uintptr_t>(donated.data<uint8_t>()) == norm_address;
+            std::printf("SiLU RMS output %s width %d reused=%d\n", dtype == mx::float32 ? "FP32" : "BF16",
+                        width, reused);
+            if (!same_bits(rms_stock, donated)) {
+                const auto* old_bits = rms_stock.data<uint8_t>();
+                const auto* new_bits = donated.data<uint8_t>();
+                for (size_t i = 0; i < donated.size(); ++i) {
+                    const auto offset = i * donated.itemsize();
+                    if (std::memcmp(old_bits + offset, new_bits + offset, donated.itemsize()) != 0) {
+                        uint32_t old_word = 0;
+                        uint32_t new_word = 0;
+                        std::memcpy(&old_word, old_bits + offset, donated.itemsize());
+                        std::memcpy(&new_word, new_bits + offset, donated.itemsize());
+                        std::fprintf(stderr, "SiLU RMS bit mismatch at %zu: %08x != %08x\n", i, old_word, new_word);
+                        break;
+                    }
+                }
+                return false;
+            }
+            check(true, "silu_matches_stock_rms_output_bits");
+            if (width == 96) {
+                check(reused, "silu_reuses_unique_rms_output");
+            }
+        }
+    }
+    return true;
+}
+
+void test_silu_peak_memory() {
+    constexpr int channels = 96;
+    for (const auto dtype : {mx::float32, mx::bfloat16}) {
+        const auto input = mx::astype(mx::random::normal({1, 257, 257, channels}, mx::float32,
+                                                        mx::random::key(19)), dtype);
+        const auto gamma = mx::ones({channels}, dtype);
+        mx::eval(input, gamma);
+        const auto peak = [&](bool fused) {
+            const auto run = [&] {
+                const auto normed = mx::fast::rms_norm(input, gamma, 1e-12f);
+                return fused ? silu(normed) : ref_silu(normed);
+            };
+            mx::eval(run());
+            mx::synchronize();
+            mx::clear_cache();
+            const auto active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            mx::eval(run());
+            mx::synchronize();
+            return mx::get_peak_memory() - active;
+        };
+        const auto stock = peak(false);
+        const auto fused = peak(true);
+        std::printf("RMSNorm SiLU MLX peak above live input: %zu -> %zu bytes\n", stock, fused);
+        check(stock >= fused + input.nbytes() / 2, "silu_reduces_peak_by_half_an_activation");
+    }
+    mx::clear_cache();
 }
 
 Array ref_resblock_3d(const Array& x, const std::unordered_map<std::string, Array>& w,
@@ -543,6 +706,14 @@ void test_tiled_256_consistency_and_rgb8() {
 } // namespace
 
 int main() {
+    if (!mx::metal::is_available()) {
+        std::fputs("Qwen16 VAE tests require a Metal GPU\n", stderr);
+        return 1;
+    }
+    mx::set_default_device(mx::Device::gpu);
+    if (!test_silu_device_switch()) return 1;
+    if (!test_silu_parity_and_reuse()) return 1;
+    test_silu_peak_memory();
     test_t1_collapse_and_dual_schema(mx::bfloat16, "bf16");
     test_t1_collapse_and_dual_schema(mx::float32, "f32");
     test_large_resblocks_match_lazy_decode();

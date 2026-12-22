@@ -15,7 +15,7 @@ Array conv(const Weights& w, const Array& x, const std::string& key) {
         + mx::astype(w.get(key + ".bias"), mx::float32);
 }
 
-Array group_norm(const Weights& w, const Array& x, const std::string& key) {
+std::vector<Array> group_norm_inputs(const Weights& w, const Array& x, const std::string& key) {
     constexpr int groups = 32;
     const int channels = x.shape(-1);
     if (channels % groups != 0) {
@@ -27,19 +27,36 @@ Array group_norm(const Weights& w, const Array& x, const std::string& key) {
     static const auto squared_deviation = mx::compile(+[](const std::vector<Array>& inputs) {
         return std::vector<Array>{mx::square(inputs[0] - inputs[1])};
     });
-    static const auto affine = mx::compile(+[](const std::vector<Array>& inputs) {
-        return std::vector<Array>{((inputs[0] - inputs[1]) * inputs[2]) * inputs[3] + inputs[4]};
-    });
     const auto var = mx::mean(squared_deviation({grouped, mean})[0], {1, 3}, true);
     const mx::Shape affine_shape{1, 1, groups, channels / groups};
     const auto weight = mx::reshape(mx::astype(w.get(key + ".weight"), mx::float32), affine_shape);
     const auto bias = mx::reshape(mx::astype(w.get(key + ".bias"), mx::float32), affine_shape);
-    return mx::reshape(affine({grouped, mean, mx::rsqrt(var + 1e-6f), weight, bias})[0], x.shape());
+    return {grouped, mean, mx::rsqrt(var + 1e-6f), weight, bias};
+}
+
+template <bool activate>
+Array apply_group_norm(const Weights& w, const Array& x, const std::string& key) {
+    static const auto affine = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto y = ((inputs[0] - inputs[1]) * inputs[2]) * inputs[3] + inputs[4];
+        if constexpr (activate) {
+            return std::vector<Array>{silu(y)};
+        }
+        return std::vector<Array>{y};
+    });
+    return mx::reshape(affine(group_norm_inputs(w, x, key))[0], x.shape());
+}
+
+Array group_norm(const Weights& w, const Array& x, const std::string& key) {
+    return apply_group_norm<false>(w, x, key);
+}
+
+Array group_norm_silu(const Weights& w, const Array& x, const std::string& key) {
+    return apply_group_norm<true>(w, x, key);
 }
 
 Array residual(const Weights& w, const Array& x, const std::string& key, bool diffusers) {
-    auto y = conv(w, silu(group_norm(w, x, key + ".norm1")), key + ".conv1");
-    y = conv(w, silu(group_norm(w, y, key + ".norm2")), key + ".conv2");
+    auto y = conv(w, group_norm_silu(w, x, key + ".norm1"), key + ".conv1");
+    y = conv(w, group_norm_silu(w, y, key + ".norm2"), key + ".conv2");
     const auto shortcut = key + (diffusers ? ".conv_shortcut" : ".nin_shortcut");
     return y + (w.has(shortcut + ".weight") ? conv(w, x, shortcut) : x);
 }
@@ -89,7 +106,7 @@ DecodedImage decode_image(const Weights& w, const Array& latent) {
                      key + (diffusers ? ".upsamplers.0.conv" : ".upsample.conv"));
         }
     }
-    const auto y = silu(group_norm(w, x, dec + (diffusers ? "conv_norm_out" : "norm_out")));
+    const auto y = group_norm_silu(w, x, dec + (diffusers ? "conv_norm_out" : "norm_out"));
     return clip_decoded_image((conv(w, y, dec + "conv_out") + 1.0f) / 2.0f);
 }
 
