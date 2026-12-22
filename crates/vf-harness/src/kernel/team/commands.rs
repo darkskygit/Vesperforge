@@ -721,7 +721,9 @@ fn commit_retirement(
         session: uid.clone(),
         branch: "main".to_owned(),
     };
-    super::mail::acknowledge_closed_recipients(None, tx, None, Some(id), &mut envs)?;
+    super::mail::acknowledge_closed_recipients(
+        None, tx, None, Some(id), super::mail::AckMode::Closed, &mut envs,
+    )?;
     super::mail::refuse_in_tx(tx, team, id, &addr, "the member retired", &mut envs)?;
     let entry = TeamFeedEntry::Run {
         member: uid.clone(),

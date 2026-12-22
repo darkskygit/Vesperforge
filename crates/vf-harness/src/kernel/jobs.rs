@@ -1361,6 +1361,12 @@ impl SessionKernel {
                 true,
                 &mut envs,
             )?;
+            if addr.branch == "main" && team::member_for(tx, s.id)?.is_some() {
+                team::mail::acknowledge_closed_recipients(
+                    Some(self), tx, Some(s.id), None, team::mail::AckMode::Sweep, &mut envs,
+                )?;
+                team::mail::adopt_in_tx(tx, addr, &start, &mut envs)?;
+            }
             Ok((envs, Some(start)))
         });
         if let Ok((envs, start)) = opened {

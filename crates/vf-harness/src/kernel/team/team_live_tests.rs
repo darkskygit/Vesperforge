@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokio::sync::watch;
-use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
+use tokio::sync::{Notify, watch};
+use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent, StopTarget};
+use vf_harness_proto::team::TeamEvent;
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use crate::builtin::{self, guard::PermissionMode};
@@ -43,7 +44,11 @@ impl Model for Live {
                 self.results.lock().unwrap().insert(call_id.clone(), (content.clone(), *is_error));
             }
             self.requests.lock().unwrap().push(request);
-            Ok((self.step)(last).await)
+            let turn = (self.step)(last).await;
+            if turn.text == UNAVAILABLE {
+                return Err(ModelError { kind: "model".to_owned(), message: UNAVAILABLE.to_owned() });
+            }
+            Ok(turn)
         })
     }
 
@@ -63,6 +68,13 @@ fn call(id: &str, name: &str, args: Value) -> ModelTurn {
         }],
         ..ModelTurn::default()
     }
+}
+
+/// The text of a step that the model answers with an error instead of a turn.
+const UNAVAILABLE: &str = "HTTP 503: the model is unavailable";
+
+fn unavailable() -> ModelTurn {
+    text(UNAVAILABLE)
 }
 
 fn text(text: &str) -> ModelTurn {
@@ -96,6 +108,11 @@ struct Team {
 
 /// A lead that leads team 1 and got the prompt `lead`.
 async fn team(dir: &Path, step: Step) -> Team {
+    team_with(dir, step, None).await
+}
+
+/// `team` whose runs may call at most `tool_calls` tools each.
+async fn team_with(dir: &Path, step: Step, tool_calls: Option<usize>) -> Team {
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let (open, gate) = watch::channel(false);
@@ -106,8 +123,9 @@ async fn team(dir: &Path, step: Step) -> Team {
         requests: Mutex::default(),
         probes: Mutex::default(),
     });
-    let kernel =
-        builtin::start_kernel(dir.join("data"), model.clone(), PermissionMode::Ask, None).unwrap();
+    let kernel = builtin::start_kernel(dir.join("data"), model.clone(), PermissionMode::Ask, None)
+        .unwrap()
+        .with_loop_budget(None, tool_calls);
     let lead = kernel.open(workspace, HostInjection::default()).await.unwrap();
     let events = kernel.subscribe(&lead, Cursor::Live).unwrap();
     kernel
@@ -852,4 +870,387 @@ async fn member_diff_reports_shared_and_retired_members() {
             alpha.session
         )
     );
+}
+
+impl Team {
+    /// The system notices that answer request `request`.
+    fn notices(&self, request: i64) -> i64 {
+        self.i64("SELECT COUNT(*) FROM message WHERE sender_scope = 'system' AND reply_to = ?1", request)
+    }
+
+    fn count(&self, sql: &str) -> i64 {
+        self.conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn all_notices(&self) -> i64 {
+        self.count("SELECT COUNT(*) FROM message WHERE sender_scope = 'system'")
+    }
+
+    fn lead_runs(&self) -> Vec<String> {
+        let lead = self.i64("SELECT lead_session_id FROM team WHERE id = ?1", 1);
+        let mut stmt = self.conn.prepare("SELECT status FROM run WHERE session_id = ?1 ORDER BY id").unwrap();
+        stmt.query_map([lead], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// Waits until members other than the lead closed `count` runs, and returns their statuses.
+    async fn member_closes(&self, count: usize) -> Vec<String> {
+        let mut stream = self.kernel.subscribe_team(1, 0).unwrap();
+        let mut closed = Vec::new();
+        while closed.len() < count {
+            let event = stream.next().await.expect("the team stream closed");
+            if let TeamEvent::Journal(event) = event
+                && event.kind == "run_closed"
+                && event.subject["member"].as_str() != Some(self.lead.session.as_str())
+            {
+                closed.push(event.subject["status"].as_str().unwrap().to_owned());
+            }
+        }
+        closed
+    }
+
+    /// Waits until no member runs and no post waits for adoption.
+    async fn idle(&self) {
+        let mut stream = self.kernel.subscribe_team(1, 0).unwrap();
+        loop {
+            let running = self.kernel.team_snapshot(1).unwrap().members.iter().any(|m| m.run.is_some());
+            let waiting = self.count("SELECT COUNT(*) FROM delivery WHERE status = 'delivered'");
+            if !running && waiting == 0 {
+                return;
+            }
+            let _ = stream.next().await;
+        }
+    }
+
+    async fn post(&self, op: &str, body: &str) {
+        self.kernel
+            .dispatch(KernelCommand::Post {
+                op: OpId(op.into()),
+                team: 1,
+                targets: vec!["lead".into()],
+                body: body.into(),
+                reply_to: None,
+                needs_reply: false,
+                selected_ids: Vec::new(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// Counts the notices the stream commits before the next run turns `running`.
+async fn notices_before_running(events: &mut EventStream) -> usize {
+    let mut notices = 0;
+    loop {
+        match events.next().await.expect("the event stream closed").ev {
+            ServerEvent::NodeCommitted { node, .. } if node.body.contains("without replying") => notices += 1,
+            ServerEvent::RunState { phase: RunPhase::Running, .. } => return notices,
+            _ => {}
+        }
+    }
+}
+
+fn ask(to: &str, body: &str) -> ModelTurn {
+    call("l-ask", "send", json!({ "to": to, "body": body, "needs_reply": true }))
+}
+
+#[tokio::test]
+async fn lead_run_that_fails_before_waiting_is_woken_once_its_member_finishes_unanswered() {
+    // (the lead also asks with needs_reply, the member stops at its step budget, its status)
+    for (asks, budget, status) in [
+        (false, false, "completed"),
+        (false, true, "stopped: step budget reached"),
+        (true, false, "completed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (down, lead_down) = watch::channel(false);
+        let step: Step = Box::new(move |last| {
+            let mut lead_down = lead_down.clone();
+            Box::pin(async move {
+                match result(&last) {
+                    ("l-start", _) if asks => ask("tester", "run the tests"),
+                    ("l-start" | "l-ask", _) => unavailable(),
+                    ("w-1", _) => call("w-2", "wait_for", json!({ "message": 999_999 })),
+                    ("", _) if user(&last) == "lead" => start("tester", "check the build"),
+                    ("", _) if user(&last).ends_with("check the build") => {
+                        let _ = lead_down.wait_for(|down| *down).await;
+                        if budget {
+                            call("w-1", "wait_for", json!({ "message": 999_999 }))
+                        } else {
+                            text("on it")
+                        }
+                    }
+                    ("", _) if user(&last).ends_with("run the tests") => text("on it"),
+                    ("", _) if user(&last).starts_with("The run reached its budget") => text("stopped"),
+                    ("", _) if user(&last).contains("without replying to message") => text("finished"),
+                    _ => text("unexpected"),
+                }
+            })
+        });
+        let mut team = team_with(dir.path(), step, budget.then_some(1)).await;
+        assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Failed);
+        down.send_replace(true);
+        assert_eq!(ended_after(&mut team.events, "finished").await, RunPhase::Done);
+
+        let (member, _) = team.member("tester");
+        let brief = team.brief(member);
+        assert_eq!(team.notices(brief), 1);
+        let body: String = team
+            .conn
+            .query_row("SELECT body FROM message WHERE sender_scope = 'system' AND reply_to = ?1", [brief], |r| r.get(0))
+            .unwrap();
+        assert!(body.contains(&format!("ended run ({status}) without replying to message #{brief}")), "{body}");
+        if asks {
+            let asked = team.i64("SELECT id FROM message WHERE body = 'run the tests' AND needs_reply = ?1", 1);
+            assert_eq!(team.notices(asked), 1);
+        }
+        assert_eq!(team.lead_runs(), ["failed", "done"]);
+        assert_eq!(team.run_status(member), "done");
+        team.idle().await;
+        assert_eq!(team.all_notices(), if asks { 2 } else { 1 });
+        assert_eq!(team.lead_runs().len(), 2);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Outage {
+    MembersFirst,
+    LeadFirst,
+    Stopped,
+}
+
+#[tokio::test]
+async fn team_that_fails_or_stops_wakes_nobody_and_the_next_lead_turn_adopts_each_notice_once() {
+    for outage in [Outage::MembersFirst, Outage::LeadFirst, Outage::Stopped] {
+        let dir = tempfile::tempdir().unwrap();
+        let (down, gate) = watch::channel(false);
+        let (blocked, blocked_count) = watch::channel(0_u8);
+        let blocked = Arc::new(blocked);
+        let step: Step = Box::new(move |last| {
+            let (mut gate, blocked) = (gate.clone(), blocked.clone());
+            Box::pin(async move {
+                let stall = move || async move {
+                    blocked.send_modify(|count| *count += 1);
+                    std::future::pending::<ModelTurn>().await
+                };
+                match (result(&last), outage) {
+                    (("l-start", _), Outage::MembersFirst) => {
+                        let _ = gate.wait_for(|down| *down).await;
+                        unavailable()
+                    }
+                    (("l-start", _), Outage::LeadFirst) => unavailable(),
+                    (("l-start", _), Outage::Stopped) => stall().await,
+                    (("", _), _) if user(&last) == "lead" => call(
+                        "l-start",
+                        "start_member",
+                        json!({ "members": [
+                            { "name": "linter", "brief": "lint the code" },
+                            { "name": "writer", "brief": "write the notes" }
+                        ] }),
+                    ),
+                    (("", _), _) if user(&last).ends_with("lint the code") || user(&last).ends_with("write the notes") => {
+                        match outage {
+                            Outage::MembersFirst => unavailable(),
+                            Outage::LeadFirst => {
+                                let _ = gate.wait_for(|down| *down).await;
+                                unavailable()
+                            }
+                            Outage::Stopped => stall().await,
+                        }
+                    }
+                    (("", _), _) if user(&last).contains("without replying to message") => text("caught up"),
+                    (("", _), _) if user(&last) == "status?" => text("idle"),
+                    _ => text("unexpected"),
+                }
+            })
+        });
+        let mut team = team(dir.path(), step).await;
+        match outage {
+            Outage::MembersFirst => {
+                assert_eq!(team.member_closes(2).await, ["failed", "failed"]);
+                down.send_replace(true);
+                assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Failed);
+            }
+            Outage::LeadFirst => {
+                assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Failed);
+                down.send_replace(true);
+                assert_eq!(team.member_closes(2).await, ["failed", "failed"]);
+            }
+            Outage::Stopped => {
+                let _ = blocked_count.clone().wait_for(|count| *count == 3).await;
+                let mut stmt = team
+                    .conn
+                    .prepare("SELECT s.uid, r.id, r.epoch FROM run r JOIN session s ON s.id = r.session_id WHERE r.status = 'running'")
+                    .unwrap();
+                let targets = stmt
+                    .query_map([], |row| Ok(StopTarget { session: row.get(0)?, run: row.get(1)?, epoch: row.get(2)? }))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                drop(stmt);
+                assert_eq!(targets.len(), 3);
+                team.kernel.dispatch(KernelCommand::StopMembers { team: 1, targets }).await.unwrap();
+                assert_eq!(team.member_closes(2).await, ["aborted", "aborted"]);
+                assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Aborted);
+            }
+        }
+        team.idle().await;
+        assert_eq!(team.all_notices(), 0, "{outage:?}");
+        assert_eq!(team.lead_runs().len(), 1, "{outage:?}");
+
+        team.post("p-check", "check in").await;
+        // The wake adopts both notices as inputs of the turn it opens, so no notice is left
+        // `delivered` once the turn exists.
+        assert_eq!(notices_before_running(&mut team.events).await, 2, "{outage:?}");
+        assert_eq!(ended_after(&mut team.events, "caught up").await, RunPhase::Done);
+        team.idle().await;
+        let briefs = [team.member("linter").0, team.member("writer").0].map(|member| team.brief(member));
+        assert_eq!(briefs.map(|brief| team.notices(brief)), [1, 1], "{outage:?}");
+        let adopted = team.i64(
+            "SELECT COUNT(*) FROM delivery d JOIN message m ON m.id = d.message_id
+             WHERE m.sender_scope = 'system' AND d.status = 'picked_up' AND d.recipient = (SELECT lead_session_id FROM team WHERE id = ?1)",
+            1,
+        );
+        assert_eq!(adopted, 2, "{outage:?}");
+        // The turn the post opened reads both notices before its first model step.
+        let requests = team.model.requests.lock().unwrap();
+        let first = requests
+            .iter()
+            .find(|request| user(&request.messages.last().cloned()).contains("without replying"))
+            .unwrap();
+        let seen = first
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::User { text, .. } if text.contains("without replying to message")))
+            .count();
+        assert_eq!(seen, 2, "{outage:?}");
+        drop(requests);
+
+        team.post("p-status", "status?").await;
+        assert_eq!(ended_after(&mut team.events, "idle").await, RunPhase::Done);
+        team.idle().await;
+        assert_eq!(team.all_notices(), 2, "{outage:?}");
+        assert_eq!(team.lead_runs().len(), 3, "{outage:?}");
+    }
+}
+
+#[tokio::test]
+async fn running_lead_gets_no_notice_until_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(Notify::new());
+    let held = release.clone();
+    let step: Step = Box::new(move |last| {
+        let held = held.clone();
+        Box::pin(async move {
+            match result(&last) {
+                ("l-start", content) => {
+                    held.notified().await;
+                    call("l-wait", "wait_for", json!({ "message": briefed(content) }))
+                }
+                ("", _) if user(&last) == "lead" => start("tester", "check the build"),
+                ("", _) if user(&last).ends_with("check the build") => text("on it"),
+                ("", _) if user(&last).contains("without replying to message") => text("finished"),
+                _ => text("unexpected"),
+            }
+        })
+    });
+    let mut team = team(dir.path(), step).await;
+    assert_eq!(team.member_closes(1).await, ["done"]);
+    let (member, _) = team.member("tester");
+    let brief = team.brief(member);
+    assert_eq!(team.notices(brief), 0);
+    assert_eq!(team.lead_runs(), ["running"]);
+
+    release.notify_one();
+    assert_eq!(ended_after(&mut team.events, "finished").await, RunPhase::Done);
+    assert_eq!(team.notices(brief), 1);
+    assert_eq!(team.lead_runs(), ["done"]);
+    // No lead request carries the notice ahead of the wait that asked for it.
+    let requests = team.model.requests.lock().unwrap();
+    assert!(requests.iter().any(|request| result(&request.messages.last().cloned()).0 == "l-start"));
+    for request in requests.iter() {
+        let at = |found: &dyn Fn(&Message) -> bool| request.messages.iter().position(found);
+        let notice = at(&|m| matches!(m, Message::User { text, .. } if text.contains("without replying")));
+        let waited = at(&|m| matches!(m, Message::ToolResult { call_id, .. } if call_id == "l-wait"));
+        assert!(notice.is_none() || waited.is_some_and(|w| Some(w) < notice), "{:?}", request.messages);
+    }
+}
+
+#[tokio::test]
+async fn lead_run_that_ends_cleanly_without_waiting_gets_no_notice() {
+    for asks in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (down, lead_down) = watch::channel(false);
+        let step: Step = Box::new(move |last| {
+            let mut lead_down = lead_down.clone();
+            Box::pin(async move {
+                match result(&last) {
+                    ("l-start", _) if asks => ask("tester", "run the tests"),
+                    ("l-start" | "l-ask", _) => text("delegated"),
+                    ("", _) if user(&last) == "lead" => start("tester", "check the build"),
+                    ("", _) if user(&last).ends_with("check the build") => {
+                        let _ = lead_down.wait_for(|down| *down).await;
+                        text("on it")
+                    }
+                    ("", _) if user(&last).ends_with("run the tests") => text("on it"),
+                    _ => text("unexpected"),
+                }
+            })
+        });
+        let mut team = team(dir.path(), step).await;
+        assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Done);
+        down.send_replace(true);
+        assert_eq!(team.member_closes(1).await, ["done"]);
+        team.idle().await;
+        assert_eq!(team.all_notices(), 0, "asks={asks}");
+        assert_eq!(team.lead_runs(), ["done"], "asks={asks}");
+    }
+}
+
+#[tokio::test]
+async fn lead_working_in_a_later_turn_adopts_the_notice_of_its_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release_member, member_gate) = watch::channel(false);
+    let (entered, resumed) = watch::channel(false);
+    let entered = Arc::new(entered);
+    let hold = Arc::new(Notify::new());
+    let held = hold.clone();
+    let step: Step = Box::new(move |last| {
+        let (mut member_gate, entered, held) = (member_gate.clone(), entered.clone(), held.clone());
+        Box::pin(async move {
+            match result(&last) {
+                ("l-start", _) => unavailable(),
+                ("", _) if user(&last) == "lead" => start("tester", "check the build"),
+                ("", _) if user(&last).ends_with("check the build") => {
+                    let _ = member_gate.wait_for(|open| *open).await;
+                    text("on it")
+                }
+                ("", _) if user(&last) == "resume" => {
+                    entered.send_replace(true);
+                    held.notified().await;
+                    text("resumed")
+                }
+                ("", _) if user(&last).contains("without replying to message") => text("finished"),
+                _ => text("unexpected"),
+            }
+        })
+    });
+    let mut team = team(dir.path(), step).await;
+    assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Failed);
+    team.post("p-resume", "resume").await;
+    let _ = resumed.clone().wait_for(|entered| *entered).await;
+    release_member.send_replace(true);
+    assert_eq!(team.member_closes(1).await, ["done"]);
+    let (member, _) = team.member("tester");
+    let brief = team.brief(member);
+    // The member finished while the lead works in its next turn, so the notice waits for it.
+    assert_eq!(team.notices(brief), 1);
+    assert_eq!(team.lead_runs(), ["failed", "running"]);
+
+    hold.notify_one();
+    assert_eq!(ended_after(&mut team.events, "finished").await, RunPhase::Done);
+    assert_eq!(team.lead_runs(), ["failed", "done"]);
+    assert_eq!(team.notices(brief), 1);
+    team.idle().await;
+    assert_eq!(team.count("SELECT COUNT(*) FROM delivery WHERE status = 'delivered'"), 0);
 }

@@ -754,7 +754,7 @@ pub(in crate::kernel) fn wait_in_tx(
             }),
         },
     )?);
-    acknowledge_closed_recipients(kernel, tx, Some(session), None, envs)?;
+    acknowledge_closed_recipients(kernel, tx, Some(session), None, AckMode::Closed, envs)?;
     Ok(ToolOutput::ok(
         json!({ "waiting_for": message }).to_string(),
     ))
@@ -1222,7 +1222,7 @@ pub(in crate::kernel) fn run_closed_in_tx(
             value,
         },
     )?);
-    acknowledge_closed_recipients(kernel, tx, None, Some(session), envs)?;
+    acknowledge_closed_recipients(kernel, tx, None, Some(session), AckMode::Closed, envs)?;
     Ok(())
 }
 
@@ -1258,13 +1258,27 @@ fn validate_answer(question: &PostDetails, selected: &[String]) -> Result<(), Ke
     Ok(())
 }
 
+/// Which unanswered requests get a notice once their recipient stops. A request the sender waits
+/// for always does. A request whose sending run broke off before it waited depends on the mode.
+#[derive(Clone, Copy)]
+pub(in crate::kernel) enum AckMode {
+    /// A recipient closed, retired or a wait began. The notice goes out only when the sending run
+    /// failed, was interrupted or reached its step budget and the recipient finished its run. It
+    /// wakes an idle sender, and a sender in a later turn adopts it at its next step.
+    Closed,
+    /// The sender wakes for posts or a job. Every request a broken-off run of the sender left
+    /// gets a notice for each stopped recipient, and the new turn adopts it at once.
+    Sweep,
+}
+
 /// A wait can be recorded before or after the recipient closes. Both paths use the same
 /// durable check so a real reply or a previously committed system reply always wins.
-pub(super) fn acknowledge_closed_recipients(
+pub(in crate::kernel) fn acknowledge_closed_recipients(
     kernel: Option<&crate::kernel::SessionKernel>,
     tx: &Transaction<'_>,
     waiter: Option<i64>,
     recipient: Option<i64>,
+    mode: AckMode,
     envs: &mut Vec<Envelope>,
 ) -> Result<(), KernelError> {
     let sql = format!(
@@ -1274,14 +1288,18 @@ pub(super) fn acknowledge_closed_recipients(
                 r.reason,
                 COALESCE(r.tail_node_id, b.head_node_id),
                 CASE WHEN recipient.status = 'exited' OR r.status <> 'failed' THEN NULL ELSE NULLIF(r.error_text, '') END
-         FROM member waiter JOIN session ws ON ws.id = waiter.session_id
-         JOIN message request ON request.id = json_extract(waiter.wait_for, '$.request_id')
+         FROM message request LEFT JOIN node sn ON sn.id = request.source_node
+         JOIN member waiter ON waiter.session_id = sn.session_id
+             OR json_extract(waiter.wait_for, '$.request_id') = request.id
+         JOIN session ws ON ws.id = waiter.session_id
          JOIN delivery d ON d.message_id = request.id
          JOIN member recipient ON recipient.session_id = d.recipient
          JOIN session rs ON rs.id = recipient.session_id
          JOIN branch b ON b.session_id = recipient.session_id AND b.id = 'main'
          LEFT JOIN run r ON r.id = (SELECT x.id FROM run x WHERE x.session_id = recipient.session_id
              ORDER BY x.id DESC LIMIT 1)
+         LEFT JOIN exec e ON e.call_node_id = request.source_node
+         LEFT JOIN run wr ON wr.id = e.run_id
          WHERE (?1 IS NULL OR waiter.session_id = ?1) AND (?2 IS NULL OR recipient.session_id = ?2)
            AND waiter.status = 'active' AND NOT ws.archived
            AND (request.needs_reply OR request.sender_scope = 'brief')
@@ -1291,11 +1309,17 @@ pub(super) fn acknowledge_closed_recipients(
                 AND {live} AND recipient.status = 'active')
            AND NOT EXISTS (SELECT 1 FROM message reply
                JOIN delivery rd ON rd.message_id = reply.id AND rd.recipient = waiter.session_id
-               WHERE reply.reply_to = request.id AND rd.status <> 'refused')",
+               WHERE reply.reply_to = request.id AND rd.status <> 'refused')
+           AND (json_extract(waiter.wait_for, '$.request_id') = request.id
+                OR ((wr.status IN ('failed', 'aborted', 'interrupted')
+                     OR (wr.status = 'done' AND wr.reason IS NOT NULL))
+                    AND (?3 OR (wr.status <> 'aborted' AND recipient.status = 'active'
+                        AND r.status = 'done'))))",
         live = super::super::LIVE,
     );
+    let sweep = matches!(mode, AckMode::Sweep);
     let mut stmt = tx.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params![waiter, recipient])?;
+    let mut rows = stmt.query(params![waiter, recipient, sweep])?;
     let mut handled = std::collections::HashSet::new();
     while let Some(row) = rows.next()? {
         let request: i64 = row.get(0)?;

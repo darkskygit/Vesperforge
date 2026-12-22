@@ -3699,6 +3699,12 @@ impl SessionKernel {
                 team::mail::wake_refused_in_tx(tx, team_id, s.id, &addr, limit, &mut envs)?;
                 return Ok((None, envs));
             }
+            // The wake also reports each request an earlier run sent and broke off from before
+            // it waited. The turn adopts those notices with the posts that woke it.
+            team::mail::acknowledge_closed_recipients(
+                Some(self), tx, Some(s.id), None, team::mail::AckMode::Sweep, &mut envs,
+            )?;
+            let posts = team::mail::waiting_posts(tx, s.id)?;
             let b = tree::branch(tx, s.id, &addr)?;
             let inputs = team::mail::post_nodes(&posts);
             let attachments = team::mail::post_attachments(&posts);
