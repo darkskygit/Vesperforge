@@ -719,9 +719,11 @@ pub fn render_workbench_frame(
             app.settle_turn_detail_draw(scene, &pal);
             app.settle_review_scroll();
             app.register_right_scroll(rect, right_uses_overlay);
+            app.register_plugin_layout_scrolls();
             if let Some((sidebar, max)) = app.page_frame.sidebar_scroll {
                 app.page_interaction.sidebar_scroll = app.page_interaction.sidebar_scroll.min(max);
-                app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, true);
+                let modal = app.page_frame.inspector_resize.is_none() && app.page_frame.category_scroll.is_none();
+                app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, modal);
             }
             if let Some((menu, max)) = app.page_frame.choice_scroll {
                 app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, right_uses_overlay);
@@ -764,6 +766,7 @@ pub fn render_workbench_frame(
     if global.is_some() {
         active_deck_rect = None;
         crate::global_stage::render_body(app, &mut scene, &pal, &mut plates, stage, touch);
+        app.register_plugin_layout_scrolls();
         if let Some(overflow) = global_tabs {
             let (rect, max) = crate::ui::tabs::overflow_menu(&mut scene, &pal, overflow,
                 app.plugin_views.overflow_scroll, touch, &mut plates);
@@ -772,7 +775,8 @@ pub fn render_workbench_frame(
         }
         if let Some((sidebar, max)) = app.page_frame.sidebar_scroll {
             app.page_interaction.sidebar_scroll = app.page_interaction.sidebar_scroll.min(max);
-            app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, true);
+            let modal = app.page_frame.inspector_resize.is_none() && app.page_frame.category_scroll.is_none();
+            app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, modal);
         }
         if let Some((rect, max)) = app.page_frame.choice_scroll {
             app.register_scroll("plugin_choice", rect, ScrollAxes::Vertical,

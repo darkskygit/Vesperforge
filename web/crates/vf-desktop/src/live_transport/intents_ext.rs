@@ -624,6 +624,23 @@ impl LiveTransport {
                 ),
                 None,
             ),
+            ClientIntent::PluginQuery {
+                session_uid,
+                plugin_id,
+                request,
+                tool,
+                args,
+            } => self.send_plugin(
+                g,
+                "query",
+                plugin_id.clone(),
+                request.clone(),
+                "POST",
+                &format!("{}/ui-call", plugin_path(&session_uid, &plugin_id)),
+                to_json_bytes(
+                    &json!({ "tool": tool, "args": args, "op_id": request, "confirmed": false }),
+                ),
+            ),
             ClientIntent::PluginUiCall {
                 session_uid,
                 plugin_id,

@@ -133,7 +133,7 @@ impl VfWebApp {
         if self.global.route.is_some() && !mod_primary && !ctrl && !alt && !shift && key == "Escape" {
             if let Some(surface) = self.top_escape_surface() {
                 surface.close(self);
-            } else if self.page_interaction.escape() {
+            } else if self.page_interaction.escape() || self.escape_query_layer(&mut intents) {
             } else if self.panels.drawer_left_open {
                 self.panels.drawer_left_open = false;
             } else if !prefer_text && !self.has_blocking_dialog() && !repeat {
@@ -144,7 +144,7 @@ impl VfWebApp {
         }
         if self.state.is_read_only_member() {
             if key == "Escape" {
-                return (self.close_escape_layer(), intents);
+                return (self.close_escape_layer_with_intents(&mut intents), intents);
             }
             if !prefer_text && !alt && !shift && !self.has_drawer_blocking_overlay() {
                 if mod_primary && self.turn_detail_target().is_some() && matches!(key.as_str(), "ArrowUp" | "ArrowDown") {
@@ -245,6 +245,7 @@ impl VfWebApp {
         if !prefer_text && !mod_primary && !ctrl && !alt && !self.composer.focused
             && self.plugin_page_accepts_keys()
         {
+            if self.query_key(&key, &mut intents) { return (true, intents); }
             if key == "Tab" && self.move_page_focus(shift).is_some() {
                 return (true, intents);
             }
@@ -598,7 +599,7 @@ impl VfWebApp {
 
         let handled = match self.key_router.route(&chord, ctx, self.state.safe_mode) {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
-                if self.close_escape_layer() || self.dismiss_btw(&mut intents) {
+                if self.close_escape_layer_with_intents(&mut intents) || self.dismiss_btw(&mut intents) {
                 } else if let Some(intent) = self.stop_active_run(session_uid, branch_id) {
                     self.escape_stopped_ms = Some(self.now_ms);
                     self.last_escape_ms = Some(self.now_ms);
@@ -916,11 +917,14 @@ impl VfWebApp {
         true
     }
 
-    pub(super) fn close_escape_layer(&mut self) -> bool {
+    #[cfg(test)]
+    pub(super) fn close_escape_layer(&mut self) -> bool { self.close_escape_layer_with_intents(&mut Vec::new()) }
+
+    pub(super) fn close_escape_layer_with_intents(&mut self, intents: &mut Vec<ClientIntent>) -> bool {
         if let Some(surface) = self.top_escape_surface() {
             surface.close(self);
         } else if self.plugin_page_accepts_keys()
-            && (self.page_interaction.escape())
+            && (self.page_interaction.escape() || self.escape_query_layer(intents))
         {
             self.needs_rerender = true;
         } else if self.tree_nav.open.is_some() {
@@ -966,12 +970,11 @@ impl VfWebApp {
             self.needs_rerender = true;
             return Some(Vec::new());
         }
-        if self.plugin_page_accepts_keys()
-            && (self.page_interaction.escape())
-        {
+        let mut intents = Vec::new();
+        if self.plugin_page_accepts_keys() && (self.page_interaction.escape() || self.escape_query_layer(&mut intents)) {
             self.last_escape_ms = None;
             self.needs_rerender = true;
-            return Some(Vec::new());
+            return Some(intents);
         }
         if self.panels.drawer_left_open {
             self.panels.drawer_left_open = false;

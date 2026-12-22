@@ -43,10 +43,13 @@ pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
     if !prefix.is_empty() {
         let measure_width = |text: &str| measure.measure_width(text, tm.size, false, FontWeight::Regular);
         let gap = measure_width(" / ");
-        let shown = crate::tokens::truncate_end(measure, prefix, tm.size, false, FontWeight::Regular, width * 0.65 - gap);
+        let name_w = measure.measure_width(name, tm.size, false, weight);
+        let floor = (measure_width(prefix) + gap).min(64.0).min(width * 0.65);
+        let prefix_w = (width - name_w).max(floor);
+        let shown = crate::tokens::truncate_end(measure, prefix, tm.size, false, FontWeight::Regular, prefix_w - gap);
         truncated = shown != prefix;
         if !shown.is_empty() {
-            let w = (measure_width(shown.as_str()) + gap).min(width * 0.65);
+            let w = (measure_width(shown.as_str()) + gap).min(prefix_w);
             super::label(scene, x, y, format!("{shown} / "), pal.fg3, tm, FontWeight::Regular, w);
             x += w;
             width -= w;
@@ -62,7 +65,6 @@ pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
 pub(crate) fn tag_face(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, selected: bool) -> Color {
     let face = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
     scene.fill_rect(face, if selected { pal.accent_soft } else { pal.well }, R_CHIP);
-    if selected { scene.stroke_rect(face, pal.active, HAIRLINE, R_CHIP, false); }
     if selected { pal.accent_ink } else { pal.fg2 }
 }
 

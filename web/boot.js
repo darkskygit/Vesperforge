@@ -2154,6 +2154,8 @@ const HTTP_INTENT_SPECS = {
   plugin_view_state: pluginRequest("view_state", (i) => `${pluginPath(i)}/view-state`),
   plugin_receipts: pluginRequest("receipts", (i) => `${pluginPath(i)}/receipts?${new URLSearchParams({
     before_ms: i.before_ms, before_node_id: i.before_node_id, limit: "64" })}`),
+  plugin_query: pluginRequest("query", (i) => `${pluginPath(i)}/ui-call`, "POST",
+    (i) => ({ tool: i.tool, args: i.args, op_id: i.request, confirmed: false })),
   plugin_ui_call: pluginRequest("ui_call", (i) => `${pluginPath(i)}/ui-call`, "POST",
     (i) => ({ tool: i.tool, args: i.args, op_id: i.op_id, confirmed: i.confirmed })),
 };

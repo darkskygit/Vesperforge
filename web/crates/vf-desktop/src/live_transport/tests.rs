@@ -2267,3 +2267,37 @@ fn plugin_undo_reply_preserves_inverse_arguments() {
         Some(vf_web::app::UiEvent::PluginReply { payload: body, .. }) if body == payload
     ));
 }
+
+#[test]
+fn plugin_query_intent_reaches_the_transport() {
+    let (url, harness) = spawn_loopback_harness(false);
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        url,
+        None,
+        None,
+        Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    transport.execute_intents(
+        &mut app,
+        vec![ClientIntent::PluginQuery {
+            session_uid: String::new(),
+            plugin_id: "catalog".into(),
+            request: "q1".into(),
+            tool: "lookup".into(),
+            args: json!({"cursor":"next"}),
+        }],
+    );
+    pump_until(&rx, &mut transport, &mut app, |_, _| {
+        harness
+            .lock()
+            .unwrap()
+            .request_auth_headers
+            .iter()
+            .any(|(path, _)| path == "/v1/plugins/catalog/ui-call")
+    });
+    transport.shutdown();
+}

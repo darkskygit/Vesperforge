@@ -433,6 +433,9 @@ takes its own height. An item can place up to three compact controls beside its 
 level, appends objects and skips null. It enforces the same operation and collection budgets
 as other expressions.
 
+A collection `query` runs a read tool without confirmation and keeps its cursor pages
+in the initiating window. Refreshes preserve the current item key.
+
 An item template that declares `leading` reserves an icon slot in every row. The slot stays
 blank when the icon name is empty or unknown. `leading` accepts these icon names from `IconId::ALL`.
 

@@ -11,12 +11,16 @@ use crate::{
     view_renderer::{ViewButtonAction, document, instance},
 };
 
+mod query;
+pub(crate) use query::{QueryPage, QueryPlan};
+
 const RECEIPT_PAGE: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginRequest {
     ViewState,
+    Query,
     Receipts,
     UiCall,
 }
@@ -58,6 +62,8 @@ struct ReceiptPage {
 
 #[derive(Default)]
 pub(crate) struct PluginViewStore {
+    pub(crate) queries: BTreeMap<String, QueryPage>,
+    query_address: Option<(String, String, String)>,
     loading: BTreeMap<String, (String, PluginViewPatch)>,
     pub(super) refreshed: Option<String>,
     ready: BTreeMap<String, (Value, PluginViewPatch)>,
@@ -91,6 +97,7 @@ impl PluginViewStore {
     }
 
     pub(super) fn address_loading(&mut self) {
+        self.queries.clear();
         self.loading.clear();
         self.ready.clear();
         self.buffered.clear();
@@ -145,6 +152,7 @@ impl VfWebApp {
         if let RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
             self.plugin_views.scrolls.insert(instance(plugin_id, view_id, param.as_deref()), self.diff_scroll_y);
         }
+        self.plugin_views.queries.clear();
         self.page_interaction = Default::default();
         self.plugin_views.anchor = None;
         self.plugin_views.run_after_edit = None;
@@ -187,6 +195,8 @@ impl VfWebApp {
             self.plugin_views.last_update.insert(patch.plugin_id.clone(), self.local_clock_ms);
         }
         if self.active_plugin() == Some(patch.plugin_id.as_str()) {
+            for page in self.plugin_views.queries.values_mut() { page.invalidate(&patch); }
+
             PluginViewStore::merge_patch(self.plugin_views.buffered.entry(patch.plugin_id.clone()).or_default(), patch);
         } else {
             self.state.apply_plugin_view_patch(patch);
@@ -289,6 +299,9 @@ impl VfWebApp {
     }
 
     pub(super) fn finish_plugin_frame(&mut self) {
+        if self.page_frame.drawer_key.is_none() { self.page_interaction.drawer_closed = None; }
+        if !self.page_frame.narrow_detail && self.close_collection_detail() { self.needs_rerender = true; }
+        self.finish_queries();
         self.plugin_views.anchor = None;
         if self.global.route.is_some() || !self.page_frame.receipts { return; }
         let Some(plugin) = self.active_plugin().map(str::to_owned) else { return; };
@@ -310,6 +323,7 @@ impl VfWebApp {
     pub(super) fn plugin_reply(&mut self, kind: PluginRequest, plugin: String, request: String, status: u16, payload: Value, intents: &mut Vec<ClientIntent>) {
         if !self.state.plugin_enabled(&plugin) { return; }
         match kind {
+            PluginRequest::Query => return self.query_reply(&request, status, &payload),
             PluginRequest::ViewState => {
                 if self.plugin_views.loading.get(&plugin).is_none_or(|(id, _)| id != &request) { return; }
                 let (_, replay) = self.plugin_views.loading.remove(&plugin).unwrap();

@@ -16,6 +16,11 @@ use crate::{
     ui::{self, ButtonHit, ButtonKind, status::StatusDot, toggle::ControlSurface},
 };
 
+mod collection;
+mod layout;
+
+use crate::app::plugin_pages::{QueryPage, QueryPlan};
+
 const VIEW_PROGRAM_CACHE_MAX: usize = 2048;
 
 #[derive(Default)]
@@ -95,7 +100,7 @@ impl InputKind {
         let span = max - min;
         let value = min + span * f64::from(((x - track.x) / track.w).clamp(0.0, 1.0));
         let mark = marks.iter().copied().min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
-        mark.filter(|mark| (mark - value).abs() <= span * 0.015).or_else(|| self.number(value))
+        mark.filter(|mark| (mark - value).abs() <= span * (6.0 / f64::from(track.w))).or_else(|| self.number(value))
     }
 }
 
@@ -106,6 +111,14 @@ pub(crate) struct PageInteraction {
     pub menu_query: String,
     pub menu_search_focused: bool,
     pub sidebar_scroll: f32,
+    pub inspector_width: Option<f32>,
+    pub inspector_drag: Option<(f32, f32, f32, f32)>,
+    pub drawer_closed: Option<Value>,
+    pub drawer_offset: f32,
+    pub category_offset: f32,
+    pub detail_back: Option<f32>,
+    pub query_focus: Option<String>,
+    pub query_search: Option<String>,
     pub focus: Option<String>,
     pub edit: Option<(ViewButtonAction, String)>,
     pub edit_due: Option<u64>,
@@ -160,6 +173,16 @@ impl PageRunPhase {
 #[derive(Default)]
 pub(crate) struct PageFrame {
     pub actions: Vec<ViewButtonAction>,
+    pub queries: Vec<QueryPlan>,
+    pub inspector_resize: Option<(f32, f32, f32)>,
+    pub drawer_key: Option<Value>,
+    pub drawer_scroll: Option<(Rect, f32)>,
+    pub category_scroll: Option<(Rect, f32, bool)>,
+    pub batch_lists: BTreeSet<String>,
+    pub drawer_open: bool,
+    pub narrow_detail: bool,
+    pub collection_viewports: BTreeMap<String, (Rect, f32, f32, Option<usize>, f32)>,
+
     pub busy: bool,
     pub choice_scroll: Option<(Rect, f32)>,
     pub live_choice: bool,
@@ -305,6 +328,9 @@ fn interaction_matches(k: &InteractionSnap, i: &PageInteraction) -> bool {
 
 fn clone_page_frame(s: &PageFrame) -> PageFrame {
     PageFrame {
+        queries: Vec::new(), collection_viewports: BTreeMap::new(),
+        inspector_resize: None, drawer_key: None, drawer_scroll: None, category_scroll: None,
+        batch_lists: BTreeSet::new(), drawer_open: false, narrow_detail: false,
         actions: s.actions.clone(), busy: s.busy, choice_scroll: s.choice_scroll, live_choice: s.live_choice,
         sidebar_scroll: s.sidebar_scroll, footer: s.footer, overflow: None,
         first_visible: s.first_visible.clone(), anchor_position: s.anchor_position, receipts: s.receipts, scroll_y: s.scroll_y,
@@ -354,10 +380,12 @@ impl Page<'_> {
             built
         };
         if (matches!(self.service, Some(ServiceHealthView::Starting)) && !self.offline)
+            || !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default)
+            || !app.plugin_views.queries.is_empty()
             || app.force_full_frame || self.interaction.menu.is_some() || scene.clip_depth() != 0
         {
             if let Some(entry) = slot.as_mut() { entry.paint = None; }
-            return self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, Some(doc));
+            return self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, Some(doc), Some(&app.plugin_views.queries));
         }
         let local = self.state.local_states.get(&instance(self.plugin, &self.view.id, self.param)).unwrap_or(&Value::Null);
         let motion = app.control_motion();
@@ -389,12 +417,12 @@ impl Page<'_> {
         let active_view_motions: Vec<_> = motion.iter().filter(|(id, _)| is_view_hit(id)).map(|(id, m)| (id.clone(), *m)).collect();
         sub.set_interaction(motion);
         sub.set_palette_hover(pal.hover, pal.sel);
-        let max_scroll = self.render_with_doc(&mut sub, pal, measure, body, scroll, plates, frame, Some(Arc::clone(&doc)));
+        let max_scroll = self.render_with_doc(&mut sub, pal, measure, body, scroll, plates, frame, Some(Arc::clone(&doc)), Some(&app.plugin_views.queries));
         let baked = sub.finish();
         replay_scene(scene, &baked);
         if let Some(entry) = slot.as_mut() {
             let i = self.interaction;
-            entry.paint = (!frame.busy).then(|| CachedPageScene {
+            entry.paint = (!frame.busy && frame.queries.is_empty()).then(|| CachedPageScene {
                 scalars, plugin_reg: reg.cloned(), service: self.service.clone(),
                 hovered_view_hit: hovered.map(str::to_owned),
                 busy_action: self.busy_action.map(|(a, b)| (a.to_owned(), b.to_owned())),
@@ -411,12 +439,12 @@ impl Page<'_> {
 
     pub(crate) fn render(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
         body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame) -> f32 {
-        self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, None)
+        self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, None, None)
     }
 
     fn render_with_doc(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
         body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame,
-        cached_doc: Option<Arc<Value>>) -> f32 {
+        cached_doc: Option<Arc<Value>>, queries: Option<&BTreeMap<String, QueryPage>>) -> f32 {
         let mut body = body;
         if self.offline || self.service.as_ref().is_some_and(|health| *health != ServiceHealthView::Running) {
             let notice_h = body.h.min(28.0);
@@ -449,9 +477,12 @@ impl Page<'_> {
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, menu: None,
-            in_scroll_column: false, canvas: false,
+            in_scroll_column: false, canvas: false, queries, collection_row: None, query_sidebar: false,
             title, item_title: None, plugin_title,
         };
+        if !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default) {
+            return draw.layout(spec, body, scroll);
+        }
         let mut sidebar = Rect { w: form_w.unwrap_or(body.w), ..body };
         let footer = spec.footer.as_ref().map(|footer| {
             let height = sidebar.h.min(56.0);
@@ -462,7 +493,9 @@ impl Page<'_> {
         let mut y = body.y + 16.0 - scroll;
         if split {
             let side_scroll = self.interaction.sidebar_scroll;
+            draw.query_sidebar = true;
             let side_y = draw.column(&spec.sidebar, sidebar, sidebar.y + 16.0 - side_scroll, "side", false);
+            draw.query_sidebar = false;
             draw.frame.sidebar_scroll = Some((sidebar, (side_y + side_scroll - sidebar.bottom()).max(0.0)));
             results.x += sidebar.w;
             results.w -= sidebar.w;
@@ -698,6 +731,9 @@ struct Draw<'a, 'b> {
     title: String,
     item_title: Option<String>,
     plugin_title: &'a str,
+    queries: Option<&'a BTreeMap<String, QueryPage>>,
+    collection_row: Option<bool>,
+    query_sidebar: bool,
 }
 
 impl Draw<'_, '_> {
@@ -850,6 +886,10 @@ impl Draw<'_, '_> {
                             available >= 0.0
                         }).count()
                     } else { actions.len() };
+                    let mut measured: Vec<_> = actions.into_iter().zip(widths).collect();
+                    let (shown, hidden) = measured.split_at_mut(show);
+                    shown.sort_by_key(|((j, _), _)| *j);
+                    hidden.sort_by_key(|((j, _), _)| *j);
                     let bar_h = if *collapsible { fold_h } else if lead.is_some() { 44.0 }
                         else if *emphasis == SectionEmphasis::Title { action_h.max(36.0) } else { action_h };
                     let actions_y = y + (bar_h - action_h) * 0.5;
@@ -857,12 +897,12 @@ impl Draw<'_, '_> {
                     if overflow {
                         right -= min;
                         let overflow_id = format!("{id}/more");
-                        let controls = actions[show..].iter().map(|(j, node)|
+                        let controls = hidden.iter().map(|((j, node), _)|
                             (format!("{overflow_id}/a{j}"), (*node).clone())).collect();
                         self.control_menu(Rect::new(right, actions_y, min, action_h), &overflow_id, controls, None, Some(IconId::More), modified);
                         right -= gap;
                     }
-                    for ((j, control), width) in actions.into_iter().zip(widths).take(show).rev() {
+                    for ((j, control), width) in shown.iter().copied().rev() {
                         let dx = match control {
                             ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, menu_actions, .. }
                                 if !card && right == x + w && !action.opens_url() && menu_actions.is_empty() =>
@@ -1282,7 +1322,8 @@ impl Draw<'_, '_> {
     fn node(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, metrics: RowMetrics) -> f32 {
         if !self.visible(node, item) { return 0.0; }
         match node {
-            ViewNode::List { source, layout, key, empty, group_by, group_meta, surface, template, templates } => {
+            ViewNode::List { query: Some(_), .. } => self.collection(node, rect, id, metrics),
+            ViewNode::List { source, layout, key, empty, group_by, group_meta, surface, template, templates, .. } => {
                 let items = self.value(source, None);
                 let mut group_indices = BTreeMap::new();
                 let mut groups = Vec::<(String, Vec<(String, &Value, &ViewNode)>)>::new();
@@ -1439,7 +1480,7 @@ impl Draw<'_, '_> {
             }
             ViewNode::Item { .. } => self.item(node, Rect { h: self.item_height(node, item), ..rect }, id, item),
             ViewNode::Field { label, control, notice, modified, on_reset, indent, muted, locked, origin, status_text, menu_actions, .. } => {
-                let (_, depth) = self.indent(rect, indent.as_deref(), item);
+                let (indented, depth) = self.indent(rect, indent.as_deref(), item);
                 let title = self.text(label, item);
                 let touch = self.touch();
                 let menu_id = format!("{id}/more");
@@ -1465,7 +1506,7 @@ impl Draw<'_, '_> {
                 let muted = self.test(muted.as_deref(), item, false);
                 let mut label_area = available;
                 if locked {
-                    self.scene.icon(IconId::Lock, Rect::new(rect.x, rect.y + (rect.h - 12.0) * 0.5, 12.0, 12.0),
+                    self.scene.icon(IconId::Lock, Rect::new(indented.x, rect.y + (rect.h - 12.0) * 0.5, 12.0, 12.0),
                         self.pal.fg3, vf_gpui::scene::ICON_STROKE);
                     label_area.x += 16.0;
                     label_area.w = (label_area.w - 16.0).max(0.0);
@@ -1669,6 +1710,7 @@ impl Draw<'_, '_> {
             let next = choice_value(&value, Some(&option.value), true, false);
             let enabled = self.bind(&key, on_change, item, next, None) && scroll_hit_visible(touch, self.body, face);
             let ink = ui::chip::tag_face(self.scene, self.pal, face, selected && !remove);
+            let ink = if remove { self.pal.fg1 } else { ink };
             let label = Rect { x: face.x + 10.0, w: (face.w - 20.0 - if remove { size } else { 0.0 }).max(0.0), ..face };
             ui::row::label_with_tip(self.scene, ink, self.measure, label, &option.label, tm, FontWeight::Regular, &key);
             if remove {
@@ -1711,7 +1753,7 @@ impl Draw<'_, '_> {
         };
         let act = action.as_ref().is_some_and(|a| self.bind(id, a, item, Value::Null, None));
         let hit = if stop { ButtonHit::new("view:stop", &self.instance) }
-            else { ButtonHit::new(if act { "view:button" } else { "" }, id) };
+            else { ButtonHit::new(if self.collection_row.is_some() { "view:query_row" } else if act && self.frame.narrow_detail && id.starts_with("list") { "view:detail_open" } else if act { "view:button" } else { "" }, id) };
         let touch = self.touch();
         let hit = if scroll_hit_visible(touch, self.body, rect) { hit } else { ButtonHit::new("", id) };
         let controls: Vec<_> = actions.iter().enumerate().filter(|(_, node)| self.visible(node, item)).collect();
@@ -1736,7 +1778,7 @@ impl Draw<'_, '_> {
         let progress = progress.as_deref().and_then(|s| self.value(s, item).as_f64()).map(|v| v as f32);
         let locked = self.test(locked.as_deref(), item, false);
         let icon = if locked { Some(IconId::Lock) } else { leading.as_deref().and_then(|s| icon_named(&self.text(s, item))) };
-        let selected = self.test(selected.as_deref(), item, false);
+        let selected = self.collection_row.unwrap_or_default() || self.test(selected.as_deref(), item, false);
         let leading = if status.is_some() {
             Some(ui::row::RowLeading::Status { dot, icon, has_icon_slot: leading.is_some() || locked })
         } else {
@@ -2263,13 +2305,13 @@ impl Draw<'_, '_> {
                     for (value, label, emphasis) in marks {
                         let x = track.x + track.w * ((value - lo) / (hi - lo)) as f32;
                         ui::input::slider_mark(self.scene, pal, track, x, emphasis);
-                        if let Some(label) = label && hittable {
+                        if hittable && (enabled || label.is_some()) {
                             let mark = Rect::new(x - 3.0, slider.y, 6.0, slider.h).intersect(slider);
                             let hit_id = format!("view:mark:{id}/{value}");
-                            self.scene.tooltip(&hit_id, label, None);
+                            if let Some(label) = label { self.scene.tooltip(&hit_id, label, None); }
                             self.scene.push_hit(vf_gpui::input::HitRegion {
                                 id: hit_id, rect: mark, payload: id.into(),
-                                cursor: vf_gpui::input::CursorKind::Default,
+                                cursor: if enabled { vf_gpui::input::CursorKind::Pointer } else { vf_gpui::input::CursorKind::Default },
                                 action: if enabled { "view:slide".into() } else { String::new() },
                             });
                         }
@@ -2364,6 +2406,25 @@ mod tests {
         assert_eq!(pointer.payload, removes[0].payload);
         let next = scene.hit_regions.iter().find(|hit| hit.payload == "s0/1").unwrap();
         assert!(next.rect.y >= removes[4].rect.bottom());
+    }
+
+    #[test]
+    fn header_paints_actions_in_declaration_order_with_or_without_overflow() {
+        let action = json!({"kind":"set_local","key":"pressed"});
+        let view: PluginView = serde_json::from_value(json!({"id":"settings","title":"Settings","spec":{"sections":[
+            {"kind":"section","actions":[{"kind":"button","label":"Reset","action":action},
+                {"kind":"button","label":"Save","variant":"primary","action":action},
+                {"kind":"button","label":"Restore all default values for this configuration","action":action}]}
+        ]}})).unwrap();
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        for (width, overflow) in [(520.0, false), (240.0, true)] {
+            let scene = draw_at_width(&mut app, view.clone(), false, width);
+            let x = |label| scene.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::Text { x, text, .. } if text == label => Some(*x), _ => None,
+            }).unwrap();
+            assert!(x("Reset") < x("Save"));
+            assert_eq!(scene.hit_regions.iter().any(|hit| hit.payload == "s0/more"), overflow);
+        }
     }
 
     #[test]

@@ -388,7 +388,9 @@ impl ValidatedManifest {
                 (ViewKind::Spec, Some(spec), None) => {
                     let tool = |name: &str| capabilities.tools.iter().find(|tool| tool.name() == name);
                     check_view_tools(spec, |name| tool(name).is_some_and(|entry| entry.costly()),
-                        |name| tool(name).is_some_and(|entry| entry.costly() && !entry.confirm()))
+                        |name| tool(name).is_some_and(|entry| entry.costly() && !entry.confirm()),
+                        |name| tool(name).is_some_and(|entry| entry.class() == vf_harness_proto::ext::PluginToolClass::Read
+                            && !entry.costly() && !entry.confirm()))
                         .map_err(|err| Diagnostic::new(format!("{pointer}/spec{}", err.pointer), err))?;
                 }
                 (ViewKind::Canvas, None, Some(entry)) if valid_canvas_entry(entry) => {}
@@ -801,5 +803,27 @@ impl Table {
             ));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn collection_query_requires_a_read_tool_without_confirmation() {
+    let manifest = r#"
+id = "catalog"
+version = "1"
+run = ["./worker"]
+[capabilities]
+slots = ["page"]
+tools = [{ name = "lookup", description = "Read rows", parameters = { type = "object" }, class = "read" }]
+[[view]]
+id = "catalog"
+title = "Catalog"
+[[view.spec.sections]]
+kind = "section"
+children = [{ kind = "list", query = { tool = "lookup" }, template = { kind = "item", title = '{$item.name}' } }]
+"#;
+    assert!(Manifest::parse(manifest).is_ok());
+    for tool in ["class = \"write\"", "class = \"read\", costly = true", "class = \"read\", confirm = true"] {
+        assert!(Manifest::parse(&manifest.replace("class = \"read\"", tool)).is_err(), "{tool}");
     }
 }

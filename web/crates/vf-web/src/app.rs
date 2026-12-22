@@ -1877,6 +1877,7 @@ impl VfWebApp {
         self.discard_pending_tree_write();
         self.close_tree();
         self.global.pending_compose = None;
+        self.plugin_views.queries.clear();
         self.state.fence_stream(status);
     }
 
@@ -4103,6 +4104,18 @@ impl VfWebApp {
         self.scroll_router_regions.push(scroll_region(id, rect, axes, offset, max, modal));
     }
 
+    pub(crate) fn register_plugin_layout_scrolls(&mut self) {
+        if let Some((rect, max)) = self.page_frame.drawer_scroll {
+            self.page_interaction.drawer_offset = self.page_interaction.drawer_offset.min(max);
+            self.register_scroll("plugin_drawer", rect, ScrollAxes::Vertical, self.page_interaction.drawer_offset, max, self.page_frame.inspector_resize.is_none());
+        }
+        if let Some((rect, max, horizontal)) = self.page_frame.category_scroll {
+            self.page_interaction.category_offset = self.page_interaction.category_offset.min(max);
+            let axes = if horizontal { ScrollAxes::Horizontal } else { ScrollAxes::Vertical };
+            self.register_scroll("plugin_categories", rect, axes, self.page_interaction.category_offset, max, false);
+        }
+    }
+
     pub(crate) fn sync_mention_menu_scroll(&mut self, key: Option<(bool, String, usize)>) -> bool {
         let same_query = match (&self.mention_menu_key, &key) {
             (Some((old_at, old_query, _)), Some((at, query, _))) => old_at == at && old_query == query,
@@ -4320,6 +4333,8 @@ impl VfWebApp {
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
             "plugin_sidebar" => self.page_interaction.sidebar_scroll = y,
+            "plugin_drawer" => self.page_interaction.drawer_offset = y,
+            "plugin_categories" => self.page_interaction.category_offset = x + y,
             "plugin_tabs" => self.plugin_views.overflow_scroll = y,
             "palette" => self.palette_scroll = y,
             "mention_menu" => self.mention_menu_scroll = y,
@@ -4400,8 +4415,13 @@ impl VfWebApp {
 
     fn start_page_slide(&mut self, x: f32, y: f32, intents: &mut Vec<ClientIntent>) -> bool {
         if self.has_modal_overlay() { return false; }
-        let action = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y))
-            .filter(|hit| hit.action == "view:slide")
+        let hit = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y));
+        if hit.is_some_and(|hit| hit.action == "view:resize_inspector")
+            && let Some((width, min, max)) = self.page_frame.inspector_resize {
+            self.page_interaction.inspector_drag = Some((x, width, min, max));
+            return true;
+        }
+        let action = hit.filter(|hit| hit.action == "view:slide")
             .and_then(|hit| self.page_action(&hit.payload));
         let Some(action) = action else { return false };
         let Some(value) = action.input.as_ref().and_then(|input| input.at(x)) else { return false };
@@ -4414,6 +4434,11 @@ impl VfWebApp {
     }
 
     fn move_page_slide(&mut self, x: f32) -> bool {
+        if let Some((start, width, min, max)) = self.page_interaction.inspector_drag {
+            self.page_interaction.inspector_width = Some((width + start - x).clamp(min, max));
+            self.pointer_changed = true;
+            return true;
+        }
         let Some((action, value)) = &mut self.page_interaction.drag else { return false };
         if let Some(next) = action.input.as_ref().and_then(|input| input.at(x)) {
             self.pointer_changed = next != *value;
@@ -4423,6 +4448,12 @@ impl VfWebApp {
     }
 
     fn release_page_slide(&mut self, x: f32, cancelled: bool, intents: &mut Vec<ClientIntent>) -> bool {
+        if self.page_interaction.inspector_drag.is_some() {
+            if !cancelled { self.move_page_slide(x); }
+            self.page_interaction.inspector_drag = None;
+            self.needs_rerender = true;
+            return true;
+        }
         let Some((mut action, value)) = self.page_interaction.drag.take() else { return false };
         self.page_interaction.focus = None;
         if !cancelled && !self.has_modal_overlay() {
@@ -4901,7 +4932,7 @@ impl VfWebApp {
                 if key == "Escape" && !is_composing && !self.composer.is_composing && key_code != 229 {
                     if self.composer.slash_menu_open || self.mention_open {
                         self.last_escape_ms = None;
-                    } else if self.close_escape_layer() {
+                    } else if self.close_escape_layer_with_intents(&mut intents) {
                         return intents;
                     }
                 }

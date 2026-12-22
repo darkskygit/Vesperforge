@@ -317,6 +317,11 @@ The sidebar leaves 8 px between sections. The boundary at the fixed footer uses 
 Tile lists use an explicit aspect for cover. Without an explicit aspect they fit the full image
 when its aspect is outside 2:3 to 3:2.
 
+A stage layout keeps a resizable right inspector from 760 px and stacks it beneath the canvas below that width.
+A three pane layout moves navigation to one horizontally scrollable row below 1100 px and opens details with Back below 720 px.
+The stage drawer has its own scroll and a fixed close button. Its `stage_drawer_key` can bind the target identity,
+and `stage_drawer_on_dismiss` can clear the plugin's open state.
+
 Flat list rows can show labels, settings, compact actions and notices. Each indentation level
 adds 14 px and a guide line. A label that cannot fit beside its control moves to the line above
 it. A collapsed section shows a single truncated summary. A modified field shows a neutral marker dot.
@@ -1008,6 +1013,10 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 | `↵`, `e`, `c` | In turn details, toggle the focused step, toggle all steps, or copy the focused step output | No |
 | `n`, `p` | In `Changes`: focus the next or previous review finding | No |
 | `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
+
+In a focused collection, `↑` and `↓` move focus, `Enter` opens the row, and `/` focuses search.
+The row checkbox and Space toggle batch selection. Batch actions receive the selected keys in `$item.keys`.
+Escape can close the drawer, clear search or batch selection, and return to the list from details.
 
 | Tree key | Action |
 |---|---|

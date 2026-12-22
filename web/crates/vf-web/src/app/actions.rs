@@ -781,6 +781,20 @@ impl VfWebApp {
                     self.state.toggle_local_bool(&instance, key, default_open);
                 }
             }
+            "view:query_row" => {
+                self.commit_page_edit(false, intents);
+                self.activate_query_row(payload, intents);
+            }
+            "view:query_group" => self.toggle_query_group(payload),
+            "view:query_select" => self.toggle_query_selection(payload),
+            "view:query_retry" => self.retry_query(payload),
+            "view:dismiss_drawer" => self.dismiss_stage_drawer(intents),
+            "view:drawer_body" | "view:selection_bar" => {}
+            "view:detail_open" => {
+                self.open_collection_detail();
+                if let Some(action) = self.page_action(payload) { self.activate_view_action(action, intents); }
+            }
+            "view:detail_back" => { self.close_collection_detail(); }
             "view:menu" => {
                 self.commit_page_edit(false, intents);
                 let open = self.page_interaction.menu.as_deref() != Some(payload);

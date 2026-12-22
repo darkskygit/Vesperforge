@@ -36,11 +36,73 @@ pub struct PluginView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewSpec {
+    #[serde(default, skip_serializing_if = "ViewLayout::is_default")]
+    pub layout: ViewLayout,
     pub sections: Vec<ViewNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidebar: Vec<ViewNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub footer: Option<ViewFooter>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewLayout {
+    #[default]
+    Default,
+    StageRightInspector {
+        #[serde(default = "fixed_u16::<400>")]
+        default_width: u16,
+        #[serde(default = "fixed_u16::<360>")]
+        min_width: u16,
+        #[serde(default = "fixed_u16::<480>")]
+        max_width: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_drawer: Option<Box<ViewNode>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_drawer_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_drawer_on_dismiss: Option<ViewAction>,
+    },
+    ThreePane {
+        #[serde(default = "fixed_u16::<200>")]
+        nav_width: u16,
+        #[serde(default = "fixed_u16::<340>")]
+        list_width: u16,
+    },
+}
+
+fn fixed_u16<const N: u16>() -> u16 { N }
+
+impl ViewLayout {
+    fn is_default(&self) -> bool { matches!(self, Self::Default) }
+}
+
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionQuerySpec {
+    pub tool: String,
+    pub args: Option<String>,
+    #[serde(default = "fixed_u16::<50>")]
+    pub limit: u16,
+    #[serde(default)]
+    pub row_height: CollectionRowHeight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionRowHeight {
+    Compact,
+    #[default]
+    Standard,
+    Media,
+}
+
+impl CollectionRowHeight {
+    pub fn pixels(self) -> f32 {
+        match self { Self::Compact => 32.0, Self::Standard => 44.0, Self::Media => 64.0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -253,7 +315,18 @@ pub enum ViewNode {
         children: Vec<ViewNode>,
     },
     List {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<CollectionQuerySpec>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        collapsible_groups: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selection_bar: Vec<ViewNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expanded_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expanded_body: Vec<ViewNode>,
         #[serde(skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -485,16 +558,32 @@ fn invalid(pointer: &str, message: impl ToString) -> ViewValidationError {
 }
 
 pub fn validate_view_spec(spec: &ViewSpec) -> Check {
-    check_view_tools(spec, |_| false, |_| true)
+    check_view_tools(spec, |_| false, |_| true, |_| true)
 }
 
 pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
-    runnable: impl Fn(&str) -> bool) -> Check {
-    let tools = |name: &str| (costly(name), runnable(name));
+    runnable: impl Fn(&str) -> bool, readable: impl Fn(&str) -> bool) -> Check {
+    let tools = |name: &str| (costly(name), runnable(name), readable(name));
     if spec.sections.is_empty() {
         return Err(invalid("/sections", "expected at least one section"));
     }
     let mut counts = (0, false);
+    if let ViewLayout::StageRightInspector { min_width, default_width, max_width, stage_drawer, stage_drawer_key, stage_drawer_on_dismiss } = &spec.layout {
+        if !(360..=480).contains(min_width) || !(360..=480).contains(max_width)
+            || !(*min_width..=*max_width).contains(default_width)
+        {
+            return Err(invalid("/layout", "expected ordered inspector widths between 360 and 480"));
+        }
+        if let Some(key) = stage_drawer_key {
+            parse_expr(key, &EvalBudget::default()).map_err(|err| invalid("/layout/stage_drawer_key", err))?;
+        }
+        if let Some(action) = stage_drawer_on_dismiss {
+            check_action(action, "/layout/stage_drawer_on_dismiss", &tools)?;
+        }
+        if let Some(drawer) = stage_drawer {
+            check_node(drawer, "/layout/stage_drawer", &["section"], 1, &mut counts, &tools)?;
+        }
+    }
     for (i, section) in spec.sections.iter().enumerate() {
         check_node(section, &format!("/sections/{i}"), &["section"], 1, &mut counts, &tools)?;
     }
@@ -540,12 +629,12 @@ fn check_binding(value: &str, path: &str) -> Check {
 }
 
 fn check_controls(controls: &[ViewNode], path: &str, allowed: &[&str], depth: usize,
-    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool, bool)) -> Check {
     check_controls_limit(controls, 3, path, allowed, depth, counts, tools)
 }
 
 fn check_controls_limit(controls: &[ViewNode], max: usize, path: &str, allowed: &[&str], depth: usize,
-    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool, bool)) -> Check {
     if controls.len() > max {
         return Err(invalid(path, format!("expected at most {max} actions")));
     }
@@ -556,7 +645,7 @@ fn check_controls_limit(controls: &[ViewNode], max: usize, path: &str, allowed: 
 }
 
 fn check_notice(notice: &ViewNotice, path: &str, depth: usize,
-    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool, bool)) -> Check {
     check_text(Some(&notice.text), &format!("{path}/text"))?;
     check_text(notice.detail.as_deref(), &format!("{path}/detail"))?;
     if let Some(when) = &notice.when { check_binding(when, &format!("{path}/when"))?; }
@@ -564,7 +653,7 @@ fn check_notice(notice: &ViewNotice, path: &str, depth: usize,
 }
 
 fn check_menu(items: &[ViewActionItem], path: &str, depth: usize,
-    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool, bool)) -> Check {
     counts.0 += items.len();
     if items.len() > 6 || !items.is_empty() && (depth > MAX_VIEW_DEPTH || counts.0 > 2000) {
         return Err(invalid(path, "too many or too deeply nested actions"));
@@ -581,7 +670,7 @@ fn check_menu(items: &[ViewActionItem], path: &str, depth: usize,
 }
 
 fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
-    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool, bool)) -> Check {
     counts.0 += 1;
     if depth > MAX_VIEW_DEPTH || counts.0 > 2000 || !allowed.contains(&node.kind()) {
         return Err(invalid(path, format!("{} is not allowed here", node.kind())));
@@ -644,8 +733,25 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption", "tag_group"], counts)?;
             }
         }
-        ViewNode::List { source, key, empty, group_by, group_meta, layout, template, templates, .. } => {
-            binding(source, "source")?;
+        ViewNode::List { source, key, empty, group_by, group_meta, layout, template, templates,
+            query, selection_bar, expanded_key, expanded_body, .. } => {
+            if let Some(query) = query {
+                if query.tool.trim().is_empty() || !tools(&query.tool).2 {
+                    return Err(invalid(&format!("{path}/query/tool"), "expected a read tool without confirmation"));
+                }
+                if layout.is_tiles() || !(1..=200).contains(&query.limit) {
+                    return Err(invalid(&format!("{path}/query"), "expected rows and a limit between 1 and 200"));
+                }
+                if let Some(args) = &query.args { binding(args, "query/args")?; }
+            } else {
+                binding(source, "source")?;
+            }
+            text(expanded_key.as_deref(), "expanded_key")?;
+            check_controls_limit(selection_bar, 4, &format!("{path}/selection_bar"), &["button", "choice", "toggle"],
+                depth + 1, counts, tools)?;
+            for (i, node) in expanded_body.iter().enumerate() {
+                child(node, &format!("expanded_body/{i}"), &["field", "input", "notice", "text", "caption", "tag_group"], counts)?;
+            }
             for (expr, name) in [(key, "key"), (group_by, "group_by"), (group_meta, "group_meta")] {
                 if let Some(expr) = expr { binding(expr, name)?; }
             }
@@ -790,7 +896,7 @@ const BUTTON_ICONS: &[&str] = &[
     "handoff", "arrow_up", "at", "folder", "checklist", "lock", "sun", "power",
 ];
 
-fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool, bool, bool)) -> Check {
     let expr = |value: &str, field: &str| parse_expr(value, &EvalBudget::default())
         .map(|_| ()).map_err(|e| invalid(&format!("{path}/{field}"), e));
     let text = |value: &str, field: &str| compile_view_text(value)
@@ -970,8 +1076,8 @@ mod tests {
         let button = json!({"kind":"button","label":"Analyze","action":run});
         let item = json!({"kind":"item","title":"Mix","action":run});
         let valid = spec(json!([item]), json!([button]));
-        assert!(check_view_tools(&valid, |_| true, |name| name == "analyze").is_ok());
-        assert_eq!(check_view_tools(&valid, |_| true, |_| false).unwrap_err().pointer,
+        assert!(check_view_tools(&valid, |_| true, |name| name == "analyze", |_| false).is_ok());
+        assert_eq!(check_view_tools(&valid, |_| true, |_| false, |_| false).unwrap_err().pointer,
             "/sections/0/actions/0/action/tool");
         let encoded = serde_json::to_value(&valid).unwrap();
         assert_eq!(encoded["sections"][0]["actions"][0]["action"], run);
@@ -1114,7 +1220,7 @@ mod tests {
             "kind":"section","lead":{"kind":"button","label":"Open","action":{"kind":"compose","text":"Open"},
                 "menu_actions":[{"label":"Close","action":{"kind":"set_local","key":"open","value":"false"}}]}
         })).unwrap();
-        let check = |depth, count| check_node(&node, "/section", &["section"], depth, &mut (count, false), &|_| (false, false));
+        let check = |depth, count| check_node(&node, "/section", &["section"], depth, &mut (count, false), &|_| (false, false, false));
         check(MAX_VIEW_DEPTH - 2, 1997).unwrap();
         assert_eq!(check(MAX_VIEW_DEPTH, 0).unwrap_err().pointer, "/section/lead");
         assert_eq!(check(MAX_VIEW_DEPTH - 1, 0).unwrap_err().pointer, "/section/lead/menu_actions");

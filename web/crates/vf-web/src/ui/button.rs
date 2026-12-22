@@ -542,12 +542,15 @@ pub fn split_button(
 ) -> (Rect, Color) {
     let r = button_height(rect, style.size);
     let tail_style = style.disabled(!split_enabled);
-    let fg = button_fill(scene, pal, r, tail_style);
     let main_rect = Rect::new(r.x, r.y, (r.w - split_w).max(0.0), r.h);
     let end = Rect::new(main_rect.right(), r.y, split_w, r.h);
-    let main_ink = if style.disabled != tail_style.disabled {
+    let mixed = style.disabled != tail_style.disabled;
+    if mixed { scene.push_clip(end); }
+    let fg = button_fill(scene, pal, r, tail_style);
+    if mixed { scene.pop_clip(); }
+    let main_ink = if mixed {
         scene.push_clip(main_rect);
-        if style.disabled { scene.fill_rect(r, pal.well, style.size.radius()); }
+        if style.disabled && !matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed) { scene.fill_rect(r, pal.well, style.size.radius()); }
         let ink = button_fill(scene, pal, r, style.focused(false));
         scene.pop_clip();
         ink
@@ -588,6 +591,16 @@ mod tests {
 
     #[test]
     fn disabled_button_face_uses_neutral_ink_and_keeps_only_tooltip_hits() {
+        let pal = Palette2026::light();
+        let rect = Rect::new(8.0, 8.0, 96.0, 28.0);
+        let mut scene = SceneBuilder::new(120.0, 90.0, 1.0);
+        let (main, ink) = split_button(&mut scene, &pal, rect, 24.0, ButtonKind::Primary.style().disabled(true),
+            ButtonHit::new("main", ""), ButtonHit::new("tail", ""), true);
+        assert_eq!(ink, pal.fg3);
+        let frame = scene.finish();
+        let accent = frame.commands.iter().position(|cmd| matches!(cmd,
+            DrawCommand::FillRect { color, .. } if *color == pal.accent_bg.to_css())).unwrap();
+        assert!(matches!(frame.commands[accent - 1], DrawCommand::PushClip { rect } if rect.x == main.right() && rect.w == 24.0));
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let pal = Palette2026::for_mode(mode);
             let r = Rect::new(8.0, 8.0, 96.0, 28.0);

@@ -199,6 +199,7 @@ impl VfWebApp {
             return;
         }
         self.discard_opening_page_runs();
+        self.plugin_views.queries.clear();
         self.plugin_views.run_after_edit = None;
         // Leaving the page drops a draft that waits for a new conversation. One for the origin stays.
         if route.is_some() || self.global.pending_compose.as_ref().is_some_and(|pending| pending.target.is_none()) {

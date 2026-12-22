@@ -685,6 +685,7 @@ pub enum ClientIntent {
     FetchWorkspaceSkills {
         session_uid: String,
     },
+    PluginQuery { session_uid: String, plugin_id: String, request: String, tool: String, args: Value },
     PluginUiCall { session_uid: String, plugin_id: String, op_id: String, tool: String, args: Value, confirmed: bool },
     PluginViewState { session_uid: String, plugin_id: String, request: String },
     PluginReceipts { session_uid: String, plugin_id: String, request: String, before_ms: String, before_node_id: String },
@@ -1350,6 +1351,7 @@ impl ClientIntent {
             | Self::SessionTree { .. }
             | Self::SaveTreeSummary { .. }
             | Self::ResolveApproval { .. }
+            | Self::PluginQuery { .. }
             | Self::PluginUiCall { .. }
             | Self::PluginViewState { .. }
             | Self::PluginReceipts { .. }
@@ -4836,7 +4838,7 @@ mod tests {
         st.raw_toggles.insert(99);
         st.set_local_value("inst", "k", json!(1));
 
-        let invalid_spec = ViewSpec { sections: Vec::new(), sidebar: Vec::new(), footer: None };
+        let invalid_spec = ViewSpec { layout: Default::default(), sections: Vec::new(), sidebar: Vec::new(), footer: None };
 
         st.load_snapshot(SessionSnapshot {
             session: SessionMeta {
