@@ -176,11 +176,13 @@ inline constexpr auto nax_partials_source = R"metal(
     using Strides = metal::array<int32_t, 2>;
     using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
     using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+    using ShFloat = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
 
     constexpr int H = 16;
     constexpr int BK = 32;
     constexpr int BD = 64;
-    constexpr int QK_K = 32;
+    constexpr int QK_K = 64;
+    constexpr int PAD_BK = 33;
     constexpr int ACTIVE_ROWS = ROWS * 6;
     constexpr int M_TILES = (ACTIVE_ROWS + H - 1) / H;
     constexpr auto accumulate = matmul2d_descriptor::mode::multiply_accumulate;
@@ -204,54 +206,43 @@ inline constexpr auto nax_partials_source = R"metal(
     const int length = past + ROWS;
     const int block_start = block * BLOCK_K;
 
-    const int r = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+    const int local_row = sg * 4 + int(lane >> 3);
+    const int global_row = first_m * H + local_row;
+    const bool row_active = global_row < ACTIVE_ROWS;
+    const int first_col = int(lane & 7u) * 4;
+    const int mtp_row = global_row / 6;
+    const int head = kv_head * 6 + global_row % 6;
+    const size_t part =
+        (size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
     if (block_start >= length) {
-        if (sg == 0 && (lane & 9u) == 0u) {
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int row = first_m * H + r + i * 8;
-                if (row < ACTIVE_ROWS) {
-                    const int mtp_row = row / 6;
-                    const int head = kv_head * 6 + (row % 6);
-                    const size_t part =
-                        (size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
-                    sums[part] = 0.0f;
-                    maxs[part] = -INFINITY;
-                }
-            }
+        if ((lane & 7u) == 0u && row_active) {
+            sums[part] = 0.0f;
+            maxs[part] = -INFINITY;
         }
         return;
     }
     const int block_count = min(BLOCK_K, length - block_start);
 
-    threadgroup float partial_scores[3][H][BK];
-    threadgroup bfloat prob[H][BK];
+    threadgroup float partial_scores[4][H][PAD_BK];
+    alignas(16) threadgroup bfloat prob[H][BK];
     threadgroup float alpha_sh[H];
 
-    auto q_ct0 = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto q_ct1 = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    const auto load_q_half = [&](auto& dst, int d_off) {
-        #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < dst.get_capacity(); ++e) {
-            if (dst.is_valid_element(e)) {
-                const auto xy = dst.get_multidimensional_index(e);
-                const int row = first_m * H + int(xy[1]);
-                const int d = int(xy[0]);
-                if (row < ACTIVE_ROWS) {
-                    const int mtp_row = row / 6;
-                    const int head = kv_head * 6 + (row % 6);
-                    const size_t q_off =
-                        (size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * 256u +
-                        size_t(d_base + d_off + d);
-                    dst[e] = queries[q_off];
-                } else {
-                    dst[e] = bfloat(0.0f);
-                }
+    auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < q_ct.get_capacity(); ++e) {
+        if (q_ct.is_valid_element(e)) {
+            const auto xy = q_ct.get_multidimensional_index(e);
+            const int row = first_m * H + int(xy[1]);
+            const int d = int(xy[0]);
+            if (row < ACTIVE_ROWS) {
+                const int mtp_row = row / 6;
+                const int head = kv_head * 6 + (row % 6);
+                q_ct[e] = queries[(size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * 256u + size_t(d_base + d)];
+            } else {
+                q_ct[e] = bfloat(0.0f);
             }
         }
-    };
-    load_q_half(q_ct0, 0);
-    load_q_half(q_ct1, QK_K);
+    }
 
     const device bfloat* k_base = k0 + size_t(kv_head) * size_t(k0_strides[0]) + size_t(d_base);
     const device bfloat* v_base = v0 + size_t(kv_head) * size_t(v0_strides[0]) + size_t(d_base);
@@ -277,81 +268,64 @@ inline constexpr auto nax_partials_source = R"metal(
     auto s_acc = qk_op.template get_destination_cooperative_tensor<DevBf, DevBf, float>();
     auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, DevBf, float>();
     #pragma clang loop unroll(full)
-    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
-        o_acc[e] = 0.0f;
-    }
+    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) o_acc[e] = 0.0f;
 
-    float2 m(-INFINITY);
-    float2 l(0.0f);
+    float m_row = -INFINITY;
+    float l_row = 0.0f;
     ShBf p_view(&prob[0][0], Extents(BK, H), Strides{1, BK});
+    ShFloat own_scores(&partial_scores[sg][0][0], Extents(BK, H), Strides{1, PAD_BK});
 
     for (int tile_off = 0; tile_off < block_count; tile_off += BK) {
         const int tile_start = block_start + tile_off;
         const int tc = min(BK, block_count - tile_off);
         #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-            s_acc[e] = 0.0f;
-        }
-        const device bfloat* k_ptr = k_base + size_t(tile_start) * size_t(ks1);
-        DevBf k_view0((device bfloat*)k_ptr, Extents(QK_K, tc), Strides{1, ks1});
-        DevBf k_view1((device bfloat*)(k_ptr + QK_K), Extents(QK_K, tc), Strides{1, ks1});
-        qk_op.run(q_ct0, k_view0, s_acc);
-        qk_op.run(q_ct1, k_view1, s_acc);
+        for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) s_acc[e] = 0.0f;
 
-        if (sg != 0) {
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-                if (s_acc.is_valid_element(e)) {
-                    const auto xy = s_acc.get_multidimensional_index(e);
-                    partial_scores[sg - 1][xy[1]][xy[0]] = s_acc[e];
-                }
-            }
-        }
+        const device bfloat* k_ptr = k_base + size_t(tile_start) * size_t(ks1);
+        DevBf k_view((device bfloat*)k_ptr, Extents(QK_K, tc), Strides{1, ks1});
+        qk_op.run(q_ct, k_view, s_acc);
+        s_acc.store(own_scores);
+        // Publish the scores and finish reading the previous tile's probabilities.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sg == 0) {
-            float2 next = m;
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-                if (s_acc.is_valid_element(e)) {
-                    const auto xy = s_acc.get_multidimensional_index(e);
-                    const int local_row = int(xy[1]);
-                    const int row = first_m * H + local_row;
-                    const int t = int(xy[0]);
-                    const int slot = tile_start + t;
-                    const bool valid = t < tc && row < ACTIVE_ROWS && slot <= past + row / 6;
-                    const float s = (s_acc[e] + partial_scores[0][local_row][t]) +
-                                    (partial_scores[1][local_row][t] + partial_scores[2][local_row][t]);
-                    s_acc[e] = valid ? (s * 0.0625f) : -INFINITY;
-                    next[local_row >> 3] = max(next[local_row >> 3], s_acc[e]);
-                }
-            }
-            next = max(next, simd_shuffle_xor(next, ushort(1)));
-            next = max(next, simd_shuffle_xor(next, ushort(8)));
-            float2 keep;
-            float2 weights(0.0f);
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                keep[i] = isfinite(next[i]) ? fast::exp(m[i] - next[i]) : 1.0f;
-                if ((lane & 9u) == 0u) {
-                    alpha_sh[r + i * 8] = keep[i];
-                }
-            }
-            m = next;
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-                if (s_acc.is_valid_element(e)) {
-                    const auto xy = s_acc.get_multidimensional_index(e);
-                    const int row = int(xy[1]);
-                    const int i = row >> 3;
-                    const float w = isfinite(m[i]) ? fast::exp(s_acc[e] - m[i]) : 0.0f;
-                    weights[i] += w;
-                    prob[row][xy[0]] = bfloat(w);
-                }
-            }
-            weights += simd_shuffle_xor(weights, ushort(1));
-            l = l * keep + weights + simd_shuffle_xor(weights, ushort(8));
+        float logits[4];
+        float next = m_row;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = first_col + j;
+            const int slot = tile_start + t;
+            const bool valid = row_active && t < tc && slot <= past + mtp_row;
+            const float s = (partial_scores[0][local_row][t] + partial_scores[1][local_row][t]) +
+                            (partial_scores[2][local_row][t] + partial_scores[3][local_row][t]);
+            logits[j] = valid ? (s * 0.0625f) : -INFINITY;
+            next = max(next, logits[j]);
         }
+        next = max(next, simd_shuffle_xor(next, ushort(4)));
+        next = max(next, simd_shuffle_xor(next, ushort(1)));
+        next = max(next, simd_shuffle_xor(next, ushort(2)));
+
+        const float keep = isfinite(next) ? fast::exp(m_row - next) : 1.0f;
+        if ((lane & 7u) == 0u) alpha_sh[local_row] = keep;
+        m_row = next;
+
+        float weights[4];
+        bfloat4 pb4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            weights[j] = isfinite(m_row) ? fast::exp(logits[j] - m_row) : 0.0f;
+            pb4[j] = bfloat(weights[j]);
+        }
+        *(threadgroup bfloat4*)(&prob[local_row][first_col]) = pb4;
+
+        // Keep the original column order within each mass subtotal. The row writer
+        // starts with columns 0 to 3, then 16 to 19, before the pairwise lane sums.
+        float mass = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) mass += weights[j];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) mass += simd_shuffle_xor(weights[j], ushort(4));
+        mass += simd_shuffle_xor(mass, ushort(1));
+        l_row = l_row * keep + mass + simd_shuffle_xor(mass, ushort(2));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
@@ -360,25 +334,13 @@ inline constexpr auto nax_partials_source = R"metal(
                 o_acc[e] *= alpha_sh[o_acc.get_multidimensional_index(e)[1]];
             }
         }
-
-        DevBf v_view((device bfloat*)(v_base + size_t(tile_start) * size_t(vs1)),
-                     Extents(BD, tc), Strides{1, vs1});
+        DevBf v_view((device bfloat*)(v_base + size_t(tile_start) * size_t(vs1)), Extents(BD, tc), Strides{1, vs1});
         pv_op.run(p_view, v_view, o_acc);
     }
 
-    if (sg == 0 && (lane & 9u) == 0u) {
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int row = first_m * H + r + i * 8;
-            if (row < ACTIVE_ROWS) {
-                const int mtp_row = row / 6;
-                const int head = kv_head * 6 + (row % 6);
-                const size_t part =
-                    (size_t(stream * ROWS + mtp_row) * 24u + size_t(head)) * size_t(blocks) + size_t(block);
-                sums[part] = l[i];
-                maxs[part] = m[i];
-            }
-        }
+    if ((lane & 7u) == 0u && row_active) {
+        sums[part] = l_row;
+        maxs[part] = m_row;
     }
 
     #pragma clang loop unroll(full)

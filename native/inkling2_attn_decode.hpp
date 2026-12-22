@@ -1171,13 +1171,13 @@ inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& 
 // A remote split sits at least `rel_extent` rows behind every query, so it has no relative
 // bias and no causal clip. Four simdgroups split head_dim into 32-wide slices. Each 16-row tile
 // of `t_len * GQA_RATIO` query rows runs QK and PV through matmul2d with FP32 partials in the
-// same (m, l, acc) layout as the SIMT pass 1, so pass 2 is unchanged. PV takes each FP32
+// same (m, l, acc) layout as the SIMT pass 1. Each simdgroup computes softmax for four rows. PV takes each FP32
 // probability as two BF16 terms, w = bfloat(w) + bfloat(w - bfloat(w)), with two runs into the
 // same FP32 accumulator: one BF16 probability alone moves the output by up to 2^-9 of each
 // weight, the pair by about 2^-17.
 //
-// Threadgroup memory per launch: partial_scores 3 x 16 x 32 FP32 (6,144 B), prob and prob_lo
-// 16 x 32 BF16 each (1,024 B each), alpha_sh 16 FP32 (64 B): 8,256 B of the 32 KiB limit.
+// Threadgroup memory per launch: partial_scores 4 x 16 x 33 FP32 (8,448 B), prob and prob_lo
+// 16 x 32 BF16 each (1,024 B each), alpha_sh 16 FP32 (64 B): 10,560 B of the 32 KiB limit.
 inline constexpr char kNaxRemoteHeader[] = R"metal(
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
@@ -1193,9 +1193,11 @@ inline constexpr char kNaxRemoteBody[] = R"metal(
     using Strides = metal::array<int32_t, 2>;
     using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
     using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+    using ShFloat = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
 
     constexpr int H = 16;
     constexpr int BK = 32;
+    constexpr int PAD_BK = 33;
     constexpr int BD = HEAD_DIM / 4;
     constexpr int SPLIT = 256;
     constexpr auto accumulate = matmul2d_descriptor::mode::multiply_accumulate;
@@ -1219,7 +1221,6 @@ inline constexpr char kNaxRemoteBody[] = R"metal(
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
     const int d_base = sg * BD;
-    const int lr = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
     const int splits_per_page = page_rows / SPLIT;
     const int page = split_id / splits_per_page;
     const int page_row = (split_id % splits_per_page) * SPLIT;
@@ -1230,9 +1231,9 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
         return (size_t(split_id) * t_len + row / GQA_RATIO) * num_q_heads + kv_head * GQA_RATIO + row % GQA_RATIO;
     };
 
-    threadgroup float partial_scores[3][H][BK];
-    threadgroup bfloat prob[H][BK];
-    threadgroup bfloat prob_lo[H][BK];
+    threadgroup float partial_scores[4][H][PAD_BK];
+    alignas(16) threadgroup bfloat prob[H][BK];
+    alignas(16) threadgroup bfloat prob_lo[H][BK];
     threadgroup float alpha_sh[H];
 
     auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
@@ -1258,77 +1259,70 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
     auto s_acc = qk_op.template get_destination_cooperative_tensor<DevBf, DevBf, float>();
     auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, DevBf, float>();
     #pragma clang loop unroll(full)
-    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
-        o_acc[e] = 0.0f;
-    }
+    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) o_acc[e] = 0.0f;
 
     const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
-    float2 m(-INFINITY);
-    float2 l(0.0f);
+    // Each simdgroup owns four rows, with eight lanes sharing each row.
+    const int local_row = sg * 4 + int(lane >> 3);
+    const int first_col = int(lane & 7u) * 4;
+    const int global_row = first_m * H + local_row;
+    const bool row_active = global_row < active_rows;
+
+    float m_row = -INFINITY;
+    float l_row = 0.0f;
     ShBf p_view(&prob[0][0], Extents(BK, H), Strides{1, BK});
     ShBf p_lo_view(&prob_lo[0][0], Extents(BK, H), Strides{1, BK});
+    ShFloat own_scores(&partial_scores[sg][0][0], Extents(BK, H), Strides{1, PAD_BK});
 
     for (int tile = 0; tile < SPLIT; tile += BK) {
         #pragma clang loop unroll(full)
-        for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-            s_acc[e] = 0.0f;
-        }
+        for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) s_acc[e] = 0.0f;
         DevBf k_view((device bfloat*)(k_base + size_t(tile) * row_stride), Extents(BD, BK), Strides{1, row_stride});
         qk_op.run(q_ct, k_view, s_acc);
-
-        if (sg != 0) {
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-                if (s_acc.is_valid_element(e)) {
-                    const auto xy = s_acc.get_multidimensional_index(e);
-                    partial_scores[sg - 1][xy[1]][xy[0]] = s_acc[e];
-                }
-            }
-        }
+        s_acc.store(own_scores);
+        // Publish the scores and finish reading the previous tile's probabilities.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sg == 0) {
-            float2 next = m;
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-                if (s_acc.is_valid_element(e)) {
-                    const auto xy = s_acc.get_multidimensional_index(e);
-                    const int local_row = int(xy[1]);
-                    const int t = int(xy[0]);
-                    const float s = (s_acc[e] + partial_scores[0][local_row][t]) +
-                                    (partial_scores[1][local_row][t] + partial_scores[2][local_row][t]);
-                    s_acc[e] = first_m * H + local_row < active_rows ? s * inv_sqrt_d : -INFINITY;
-                    next[local_row >> 3] = max(next[local_row >> 3], s_acc[e]);
-                }
-            }
-            next = max(next, simd_shuffle_xor(next, ushort(1)));
-            next = max(next, simd_shuffle_xor(next, ushort(8)));
-            float2 keep;
-            float2 weights(0.0f);
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                keep[i] = isfinite(next[i]) ? exp(m[i] - next[i]) : 1.0f;
-                if ((lane & 9u) == 0u) {
-                    alpha_sh[lr + i * 8] = keep[i];
-                }
-            }
-            m = next;
-            #pragma clang loop unroll(full)
-            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
-                if (s_acc.is_valid_element(e)) {
-                    const auto xy = s_acc.get_multidimensional_index(e);
-                    const int row = int(xy[1]);
-                    const int i = row >> 3;
-                    const float w = isfinite(m[i]) ? exp(s_acc[e] - m[i]) : 0.0f;
-                    weights[i] += w;
-                    const bfloat w_hi = bfloat(w);
-                    prob[row][xy[0]] = w_hi;
-                    prob_lo[row][xy[0]] = bfloat(w - float(w_hi));
-                }
-            }
-            weights += simd_shuffle_xor(weights, ushort(1));
-            l = l * keep + weights + simd_shuffle_xor(weights, ushort(8));
+        float logits[4];
+        float next = m_row;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = first_col + j;
+            const float s = (partial_scores[0][local_row][t] + partial_scores[1][local_row][t]) +
+                            (partial_scores[2][local_row][t] + partial_scores[3][local_row][t]);
+            logits[j] = row_active ? (s * inv_sqrt_d) : -INFINITY;
+            next = max(next, logits[j]);
         }
+        next = max(next, simd_shuffle_xor(next, ushort(4)));
+        next = max(next, simd_shuffle_xor(next, ushort(1)));
+        next = max(next, simd_shuffle_xor(next, ushort(2)));
+
+        const float keep = isfinite(next) ? exp(m_row - next) : 1.0f;
+        if ((lane & 7u) == 0u) alpha_sh[local_row] = keep;
+        m_row = next;
+
+        float weights[4];
+        bfloat4 pb_hi, pb_lo;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float w = isfinite(m_row) ? exp(logits[j] - m_row) : 0.0f;
+            weights[j] = w;
+            const bfloat hi = bfloat(w);
+            pb_hi[j] = hi;
+            pb_lo[j] = bfloat(w - float(hi));
+        }
+        *(threadgroup bfloat4*)(&prob[local_row][first_col]) = pb_hi;
+        *(threadgroup bfloat4*)(&prob_lo[local_row][first_col]) = pb_lo;
+
+        // Keep the original column order within each mass subtotal. The row writer
+        // starts with columns 0 to 3, then 16 to 19, before the pairwise lane sums.
+        float mass = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) mass += weights[j];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) mass += simd_shuffle_xor(weights[j], ushort(4));
+        mass += simd_shuffle_xor(mass, ushort(1));
+        l_row = l_row * keep + mass + simd_shuffle_xor(mass, ushort(2));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
@@ -1342,15 +1336,9 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
         pv_op.run(p_lo_view, v_view, o_acc);
     }
 
-    if (sg == 0 && (lane & 9u) == 0u) {
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int row = first_m * H + lr + i * 8;
-            if (row < active_rows) {
-                m_part[part_index(row)] = m[i];
-                l_part[part_index(row)] = l[i];
-            }
-        }
+    if ((lane & 7u) == 0u && row_active) {
+        m_part[part_index(global_row)] = m_row;
+        l_part[part_index(global_row)] = l_row;
     }
     #pragma clang loop unroll(full)
     for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
