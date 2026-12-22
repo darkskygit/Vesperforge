@@ -787,6 +787,88 @@ void test_woa_input_zero_ulp() {
     }
 }
 
+void test_grouped_woa_prefill() {
+    if (!mx::metal::is_nax_available()) return;
+    // Sweep every BF16 pattern, including halfway values and signed zero, at
+    // each scale reachable with the 1e-4 floor in the group maximum.
+    static const auto roundtrip = vf::metal_kernel(
+        "vf_test_grouped_woa_roundtrip", {}, {"expected", "actual"}, R"metal(
+        const uint i = thread_position_in_grid.x;
+        const float v = as_type<float>((i & 65535u) << 16);
+        const float scale = as_type<float>(((i >> 16) + 105u) << 23);
+        const uchar q = dsv41_f32_to_e4m3fn(clamp(v / scale, -448.0f, 448.0f));
+        expected[i] = bfloat(dsv41_e4m3fn_to_f32(q) * scale);
+        actual[i] = woa_qdq(v, scale);
+        )metal", std::string(quant::kQuantMetalHeader) + kGroupedWoaHeader);
+    constexpr int count = 150 * 65536;
+    auto pair = roundtrip({}, {{count}, {count}}, {mx::bfloat16, mx::bfloat16},
+                          {count, 1, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+    require_true(compare_exact_bf16(pair[0], pair[1], "wo_a FP8 rounding").equal, "wo_a FP8 rounding");
+
+    const auto cfg = Config::production_40();
+    const rope::LayerInvFreqs freqs(cfg);
+    const auto& inv = freqs.for_ratio(2);
+    constexpr int bank = 1024;
+    auto global = quant::pack_fp4_e4m3_gpu(synth_array({bank, 512}, mx::bfloat16, 431u, 0.5f), 16);
+    auto sink = synth_array({64}, mx::float32, 432u, 1.5f);
+    for (int top : {0, 7, 512}) {
+        const int rows = top == 512 ? 33 : 16;
+        const int start = top == 0 ? 0 : 131073;
+        const int base = std::max(0, start - cfg.window_size);
+        const int columns = std::max(top, 1);
+        auto q = synth_array({rows, 64, 512}, mx::bfloat16, 433u, 0.8f);
+        auto swa = quant::pack_fp8_ue8m0_gpu(
+            synth_array({start - base + rows, 512}, mx::bfloat16, 434u, 0.6f), 32);
+        std::vector<int32_t> ids(rows * columns);
+        for (int i = 0; i < rows * columns; ++i) ids[i] = i % 23 == 0 ? -1 : (7919 * i) % bank;
+        const Array indices(ids.data(), {rows, columns}, mx::int32);
+        const SparseAttnLane lane{q, swa, global, indices, inv, start, cfg.window_size, cfg.swa_ring_size,
+                                  base, base, false, top > 0};
+        const auto before = grouped_woa_prefill_calls;
+        const auto raw = attention_run_lane(lane, cfg, sink, false, true, PrefillOutput::raw);
+        const auto expected = woa_input_gpu(raw, inv, mx::arange(start, start + rows, mx::int32), 8, 64, 32);
+        mx::eval(expected);
+        mx::synchronize();
+        mx::clear_cache();
+        std::set<const void*> poisoned;
+        {
+            std::vector<Array> pool;
+            for (int i = 0; i < 3; ++i) {
+                auto buffer = mx::allocator::malloc(expected.nbytes());
+                auto* ptr = static_cast<uint16_t*>(buffer.buffer().raw_ptr());
+                std::fill_n(ptr, expected.size(), uint16_t{0x7fc0});
+                poisoned.insert(ptr);
+                pool.emplace_back(std::move(buffer), expected.shape(), mx::bfloat16);
+            }
+        }
+        const auto mode = prefill_output(cfg, 1, rows, true, true, true);
+        const auto actual = attention_run_lane(lane, cfg, sink, false, true, mode);
+        mx::eval(actual);
+        const std::string label = "grouped wo_a top=" + std::to_string(top);
+        require_true(grouped_woa_prefill_calls == before + 1, label + " dispatch count");
+        require_true(actual.shape() == mx::Shape{8, rows, 4096} && actual.dtype() == mx::bfloat16,
+                     label + " layout");
+        require_true(poisoned.contains(actual.data<mx::bfloat16_t>()), label + " missed poisoned pool");
+        require_true(mx::all(mx::isfinite(actual)).item<bool>(), label + " nonfinite output");
+        require_true(compare_exact_bf16(actual, expected, label).equal, label);
+
+        auto other = cfg;
+        other.o_groups = 4;
+        for (const auto control : {prefill_output(cfg, 2, rows, true, true, true),
+                                   prefill_output(cfg, 1, rows, true, true, false),
+                                   prefill_output(other, 1, rows, true, true, true)}) {
+            const auto result = attention_run_lane(lane, cfg, sink, false, true, control);
+            require_true(compare_exact_bf16(result, raw, label + " row layout").equal, label);
+        }
+        require_true(grouped_woa_prefill_calls == before + 1, label + " unexpected grouped dispatch");
+        std::printf("%s: 0 ULP, poisoned output reused\n", label.c_str());
+    }
+    require_true(prefill_output(cfg, 1, 15, true, true, true) == PrefillOutput::raw &&
+                 prefill_output(cfg, 1, 16, true, false, true) == PrefillOutput::raw &&
+                 prefill_output(cfg, 1, 16, false, true, true) == PrefillOutput::inverse_rope,
+                 "grouped wo_a requires NAX prefill and fused input");
+}
+
 void bench_decode_fusions() {
     const auto cfg = Config::production_40();
     for (const auto kind : {std::string_view("rms_norm"), std::string_view("swiglu")}) {
@@ -10858,6 +10940,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--woa-input") {
             test_woa_input_zero_ulp();
+            test_grouped_woa_prefill();
             test_woa8_model_lifecycle();
             return 0;
         }
@@ -10976,6 +11059,7 @@ int main(int argc, char** argv) {
         test_gate_e_dspark_contract_oracle();
         test_gate_f_production_gpu_and_quant();
         test_sparse_nax_prefill();
+        test_grouped_woa_prefill();
         test_sparse_split_nax_decode();
         test_sparse_decode_nax_candidate();
         test_verify_nax_affine_woa_row_boundary();

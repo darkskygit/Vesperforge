@@ -783,6 +783,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const bool fused_woa_input = !exact_lanes && !verify_split && total_n > 1 &&
         (!woa_input_control || std::string_view(woa_input_control) != "0");
 
+    const auto output = prefill_output(cfg, sessions.size(), total_n, fused_woa_input, nax_sparse_prefill,
+                                       fused_woa_input && model.weights.has_trellis_projection(ap + ".wo_b"));
     const Array o_all = [&] {
         if (batch_single_rows) {
             Array q_in = std::move(*q_flat);
@@ -953,7 +955,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                         swa_valid_start, shard_prefill);
                     o_parts.push_back(attention_run_lane(
                         lane, cfg, model.weights.get(ap + ".attn_sink"),
-                        single_row_mqa8, nax_sparse_prefill, !fused_woa_input));
+                        single_row_mqa8, nax_sparse_prefill, output));
                 }
             } else {
                 auto wkv_lane = single ? wkv_all : mx::slice(wkv_all, {offset, 0}, {offset + len, cfg.head_dim});
@@ -991,7 +993,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                              shared_attns[i], model.weights, lp, inv_freqs,
                                                              exact_lanes, skip_owner_compress, swa_valid_start,
                                                              single_row_mqa8, nax_sparse_prefill, shard_prefill,
-                                                             !fused_woa_input));
+                                                             output));
                 }
             }
             offset += len;
@@ -1008,7 +1010,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     }();
     profile_eval(ProfilePhase::sparse_attn, o_all);
     const auto woa_input = [&] {
-        if (!fused_woa_input) return o_all;
+        if (output != PrefillOutput::raw) return o_all;
         std::vector<int32_t> positions;
         positions.reserve(static_cast<size_t>(total_n));
         for (size_t i = 0; i < lane_lengths.size(); ++i) {

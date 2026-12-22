@@ -395,9 +395,11 @@ cache when memory permits.
 `VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` sets its budget, which defaults to
 1024 MiB (scaling down to 256 MiB only when less than 16 GiB of the Metal
 recommended working set remains above resident weights). `VESPERFORGE_DSV41_WOA8=0` keeps the BF16 output
-weights for comparison. Prefill prepares grouped output activations with a
-single inverse RoPE and FP8 quantization dispatch that writes group-major
-output. Set `VESPERFORGE_DSV41_WOA_INPUT_FUSED=0` to use separate inverse RoPE
+weights for comparison. Prefill normally combines inverse RoPE and FP8 quantization
+in one dispatch that writes group-major output. For a single Trellis lane with
+64 heads of 512 channels and eight output groups, NAX sparse prefill can write
+that layout directly. It reuses the final KV tile and preserves both BF16
+rounding steps before quantization. Set `VESPERFORGE_DSV41_WOA_INPUT_FUSED=0` to use separate inverse RoPE
 and quantization before the transpose. Each packed replacement must preserve the original BF16
 values and the stock output probe bit for bit. When a checkpoint includes the
 3-layer DSpark drafter (`mtp.0..2.*`) and the host keeps at least `16 GiB` of

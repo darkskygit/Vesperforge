@@ -3777,10 +3777,49 @@ inline constexpr auto kSparseAttnNaxSource = R"metal(
         if (o_acc.is_valid_element(e)) {
             const auto xy = o_acc.get_multidimensional_index(e);
             const int h = int(xy[1]);
+#ifdef VF_GROUPED_WOA
+            // PV has finished reading this group's KV tile. Keep the original BF16 rounding.
+            kv_slice[sg][h][int(xy[0])] = bfloat(o_acc[e] * alpha_sh[h]);
+#else
             const size_t off = (size_t(t) * NUM_HEADS + size_t(h0 + h)) * HEAD_DIM;
             out[off + size_t(d_base + int(xy[0]))] = bfloat(o_acc[e] * alpha_sh[h]);
+#endif
         }
     }
+#ifdef VF_GROUPED_WOA
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // Each half of the SIMD group reads one head. Eight lanes share one FP8 scale.
+    const int ch = d_base + kl * 4;
+    const auto rotate_pair = [&](float re, float im, uint c) {
+        const float angle = float(abs_pos) * inv_freqs[(c - 448u) / 2u];
+        const float cs = cos(angle);
+        const float sn = -sin(angle);
+        return bfloat2(bfloat(re * cs - im * sn), bfloat(re * sn + im * cs));
+    };
+    for (int j = 0; j < H; j += 2) {
+        const int h = j + sub_half;
+        const int head = h0 + h;
+        const size_t dst = ((size_t(head / 8) * params[8] + t) * 8 + (head & 7)) * HEAD_DIM + ch;
+        bfloat4 v = *reinterpret_cast<threadgroup bfloat4*>(&kv_slice[sg][h][kl * 4]);
+        if (sg == 7) {
+            const bfloat2 a = rotate_pair(float(v.x), float(v.y), ch);
+            const bfloat2 b = rotate_pair(float(v.z), float(v.w), ch + 2u);
+            v = bfloat4(a, b);
+        }
+        float amax = 1e-4f;
+        amax = max(amax, fabs(float(v.x)));
+        amax = max(amax, fabs(float(v.y)));
+        amax = max(amax, fabs(float(v.z)));
+        amax = max(amax, fabs(float(v.w)));
+        amax = max(amax, simd_shuffle_xor(amax, 1u));
+        amax = max(amax, simd_shuffle_xor(amax, 2u));
+        amax = max(amax, simd_shuffle_xor(amax, 4u));
+        const float scale = dsv41_ue8m0_to_f32(dsv41_f32_ceil_pow2_ue8m0(amax * (1.0f / 448.0f)));
+        *reinterpret_cast<device packed_bfloat4*>(out + dst) =
+            packed_bfloat4(woa_qdq(float(v.x), scale), woa_qdq(float(v.y), scale),
+                           woa_qdq(float(v.z), scale), woa_qdq(float(v.w), scale));
+    }
+#endif
 #endif
 )metal";
 
@@ -3788,6 +3827,21 @@ inline std::atomic<uint64_t>& nax_sparse_prefill_calls() noexcept {
     static std::atomic<uint64_t> calls{0};
     return calls;
 }
+
+inline thread_local uint64_t grouped_woa_prefill_calls = 0;
+
+inline constexpr auto kGroupedWoaHeader = R"metal(
+#define VF_GROUPED_WOA
+inline bfloat woa_qdq(float v, float scale) {
+    // For normals keep three fraction bits and round ties to even. E4M3 subnormals
+    // have a fixed spacing of 2^-9. Both paths preserve the sign of zero.
+    const float z = clamp(v / scale, -448.0f, 448.0f);
+    const uint bits = as_type<uint>(z);
+    const float normal = as_type<float>((bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u);
+    const float sub = rint(z * 512.0f) * 0.001953125f;
+    return bfloat((fabs(z) < 0.015625f ? sub : normal) * scale);
+}
+)metal";
 
 // Unpacks 512-wide FP8 SWA rows with UE8M0 group-32 scales into BF16 rows. The NAX prefill kernel
 // reads each row once per query in its window and per head group, so it unpacks the rows once.
@@ -3832,7 +3886,8 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                              int swa_gs,
                              int global_gs,
                              bool single_row_mqa8 = false,
-                             bool nax_prefill = false) {
+                             bool nax_prefill = false,
+                             const Array* grouped_inv_freqs = nullptr) {
     const int seqlen = q.shape(0);
     const int num_heads = q.shape(1);
     const int head_dim = q.shape(2);
@@ -3850,18 +3905,24 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
     std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
     Array params(std::move(pbuf), {9}, mx::int32);
 
-    if (nax_prefill && seqlen >= 16 && num_heads % 16 == 0 && head_dim == 512 &&
+    const bool use_nax = nax_prefill && seqlen >= 16 && num_heads % 16 == 0 && head_dim == 512 &&
         swa_gs == 32 && global_gs == 16 &&
-        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
-        static const auto nax_kernel = vf::metal_kernel(
-            "vf_dsv41_sparse_attn_nax",
-            {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"}, {"out"},
-            kSparseAttnNaxSource, std::string(quant::kQuantMetalHeader) + R"metal(
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    if (grouped_inv_freqs && (!use_nax || num_heads != 64 || grouped_inv_freqs->dtype() != mx::float32 ||
+                               grouped_inv_freqs->shape() != mx::Shape{32})) {
+        throw std::invalid_argument("invalid grouped wo_a prefill geometry");
+    }
+    if (use_nax) {
+        static const auto header = std::string(quant::kQuantMetalHeader) + R"metal(
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
-)metal");
+)metal";
+        static const auto nax_kernel = vf::metal_kernel(
+            "vf_dsv41_sparse_attn_nax",
+            {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"}, {"out"},
+            kSparseAttnNaxSource, header);
         if (swa_src.shape(0) == 0 && window_size > 0) {
             throw std::invalid_argument("sparse_attn_gpu needs SWA rows for a nonzero window");
         }
@@ -3869,13 +3930,25 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
         // FP4-only call binds one zero row that the kernel never reads.
         auto swa_bf16 = swa_src.shape(0) == 0 ? mx::zeros({1, head_dim}, mx::bfloat16)
                                               : unpack_swa_bf16_gpu(swa_src);
-        auto out = nax_kernel(
-            {mx::contiguous(q), swa_bf16, global_main,
-             mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
-            {{seqlen, num_heads, head_dim}}, {mx::bfloat16},
+        std::vector<Array> inputs{mx::contiguous(q), swa_bf16, global_main,
+                                  mx::contiguous(topk_idxs), mx::contiguous(mx::astype(attn_sink, mx::float32)), params};
+        const auto* kernel = &nax_kernel;
+        mx::Shape shape{seqlen, num_heads, head_dim};
+        if (grouped_inv_freqs) {
+            static const auto grouped_kernel = vf::metal_kernel(
+                "vf_dsv41_sparse_attn_nax_woa",
+                {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params", "inv_freqs"}, {"out"},
+                kSparseAttnNaxSource, header + kGroupedWoaHeader);
+            inputs.push_back(*grouped_inv_freqs);
+            kernel = &grouped_kernel;
+            shape = {8, seqlen, 4096};
+        }
+        auto out = (*kernel)(
+            inputs, {shape}, {mx::bfloat16},
             {static_cast<uint32_t>(seqlen) * 256u, static_cast<uint32_t>(num_heads / 16), 1u},
             {256u, 1u, 1u}, {{"NUM_HEADS", num_heads}, {"MAIN_STRIDE", main_stride}},
             std::nullopt, false, {})[0];
+        if (grouped_inv_freqs && !process_counters_paused) ++grouped_woa_prefill_calls;
         if (!process_counters_paused) nax_sparse_prefill_calls().fetch_add(1, std::memory_order_relaxed);
         return out;
     }
@@ -7424,18 +7497,34 @@ inline Array attention_finish_lane(const Array& o, const SparseAttnLane& lane, c
     return rope::apply_partial_traditional_gpu(o, lane.inv_freqs, lane.start_pos, 1, cfg.rope_head_dim, true);
 }
 
+enum class PrefillOutput { inverse_rope, raw, grouped_woa };
+
+inline PrefillOutput prefill_output(const Config& cfg, size_t width, int rows, bool fused_woa_input,
+                                    bool nax_prefill, bool trellis) {
+    if (!fused_woa_input) return PrefillOutput::inverse_rope;
+    // Multi-lane cohorts concatenate row-major outputs before grouping.
+    if (nax_prefill && width == 1 && trellis && rows >= 16 && cfg.num_heads == 64 &&
+        cfg.head_dim == 512 && cfg.o_groups == 8 && cfg.rope_head_dim == 64 &&
+        cfg.swa_main_group_size == 32 && cfg.global_kv_group_size == 16 &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
+        return PrefillOutput::grouped_woa;
+    }
+    return PrefillOutput::raw;
+}
+
 inline Array attention_run_lane(const SparseAttnLane& lane,
                                 const Config& cfg,
                                 const Array& attn_sink,
                                 bool single_row_mqa8 = false,
                                 bool nax_prefill = false,
-                                bool inverse_rope = true) {
+                                PrefillOutput output = PrefillOutput::inverse_rope) {
     Array o = sparse_attn_gpu(lane.q, lane.swa_src, lane.global_main, lane.topk_idxs,
                               attn_sink, lane.start_pos, lane.window_size,
                               lane.ring_size, lane.swa_valid_start, lane.swa_base, lane.use_ring,
                               lane.has_global, cfg.swa_main_group_size, cfg.global_kv_group_size,
-                              single_row_mqa8, nax_prefill);
-    return inverse_rope ? attention_finish_lane(o, lane, cfg) : o;
+                              single_row_mqa8, nax_prefill,
+                              output == PrefillOutput::grouped_woa ? &lane.inv_freqs : nullptr);
+    return output == PrefillOutput::inverse_rope ? attention_finish_lane(o, lane, cfg) : o;
 }
 
 inline Array attention_forward_lane(const Array& x_norm,
@@ -7456,12 +7545,12 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     bool single_row_mqa8 = false,
                                     bool nax_prefill = false,
                                     bool shard_prefill = false,
-                                    bool inverse_rope = true) {
+                                    PrefillOutput output = PrefillOutput::inverse_rope) {
     const auto lane = attention_prepare_lane(x_norm, q, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, inv_freqs, exact_lanes, skip_owner_compress,
                                              swa_valid_start, shard_prefill);
     return attention_run_lane(lane, session.config, weights.get(layer_prefix + ".attn.attn_sink"),
-                              single_row_mqa8, nax_prefill, inverse_rope);
+                              single_row_mqa8, nax_prefill, output);
 }
 
 // Post-SWA-write causal exact-row preparation with shared index-key dequantization.
