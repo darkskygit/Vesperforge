@@ -149,12 +149,12 @@ inline float dspark_markov_max_row_norm(const Array& head_w) {
 
 struct DsparkMarkovShortlist {
     Array tokens;    // [draft rows, 256]
-    Array limits;    // [draft rows, 2] {256th base logit, largest absolute base logit}
+    Array limits;    // [draft rows, 2] {largest omitted base logit, largest absolute base logit}
     Array head_norm;
 };
 
 // Set VESPERFORGE_DSV41_MARKOV_TOP256=0 to scan the full head for every step.
-inline std::optional<DsparkMarkovShortlist> dspark_markov_top256(const Array& base, const Array& head) {
+inline std::optional<DsparkMarkovShortlist> dspark_markov_shortlist(const Array& base, const Array& head) {
     const char* control = std::getenv("VESPERFORGE_DSV41_MARKOV_TOP256");
     if (mx::default_device() != mx::Device::gpu || base.ndim() != 2 || head.ndim() != 2 ||
         base.dtype() != mx::float32 || head.dtype() != mx::bfloat16 || head.shape(1) != 256 ||
@@ -166,86 +166,64 @@ inline std::optional<DsparkMarkovShortlist> dspark_markov_top256(const Array& ba
     if (!std::isfinite(norm)) return std::nullopt;
     const int vocab = base.shape(1);
     const int rows = base.shape(0);
+    // Each SIMD group keeps one candidate from a disjoint interval. Removing
+    // only its winner leaves the largest omitted score, including ties.
     static const auto select = vf::metal_kernel(
-        "vf_dsv41_markov_top256", {"base"}, {"tokens", "limits"},
+        "vf_dsv41_markov_intervals", {"base"}, {"tokens", "bounds"},
+        R"metal(
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tile = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint begin = uint(size_t(tile) * V / 256u);
+        const uint end = uint(size_t(tile + 1u) * V / 256u);
+        const device float* logits = base + size_t(row) * V;
+        uint first = 0, second = 0, index = 0xffffffffu, abs_bits = 0;
+        for (uint id = begin + lane; id < end; id += 32u) {
+            const uint bits = as_type<uint>(logits[id]);
+            const uint key = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+            abs_bits = max(abs_bits, bits & 0x7fffffffu);
+            if (key > first || index == 0xffffffffu) {
+                second = first;
+                first = key;
+                index = id;
+            } else {
+                second = max(second, key);
+            }
+        }
+        const uint best = simd_max(first);
+        const uint token = simd_min(first == best ? index : 0xffffffffu);
+        const uint omitted = simd_max(index == token ? second : first);
+        const uint magnitude = simd_max(abs_bits);
+        if (lane == 0) {
+            tokens[row * 256u + tile] = token;
+            bounds[row * 512u + tile] = omitted;
+            bounds[row * 512u + 256u + tile] = magnitude;
+        }
+        )metal");
+    static const auto reduce = vf::metal_kernel(
+        "vf_dsv41_markov_limits", {"bounds"}, {"limits"},
         R"metal(
         const uint row = threadgroup_position_in_grid.x;
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const device float* logits = base + size_t(row) * V;
-        threadgroup atomic_uint hist[8][256];
-        threadgroup uint max_abs[256];
-        threadgroup uint prefix;
-        threadgroup uint need;
-        threadgroup atomic_uint count;
-        const auto order_key = [](uint x) {
-            return x ^ ((x >> 31) != 0 ? 0xffffffffu : 0x80000000u);
-        };
-        if (tid == 0) {
-            prefix = 0;
-            need = 256;
-            atomic_store_explicit(&count, 0, memory_order_relaxed);
+        const uint lane = thread_index_in_simdgroup;
+        // The ordered key for -infinity covers an empty complement.
+        uint key = 0x007fffffu, abs_bits = 0;
+        for (uint i = lane; i < 256u; i += 32u) {
+            key = max(key, bounds[row * 512u + i]);
+            abs_bits = max(abs_bits, bounds[row * 512u + 256u + i]);
         }
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            for (int i = 0; i < 8; ++i) atomic_store_explicit(&hist[i][tid], 0, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint high = prefix;
-            const uint mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-            uint abs_bits = 0;
-            for (uint id = tid; id < uint(V); id += 256) {
-                const uint bits = as_type<uint>(logits[id]);
-                const uint key = order_key(bits);
-                if (shift == 24) abs_bits = max(abs_bits, bits & 0x7fffffffu);
-                if ((key & mask) == high) {
-                    atomic_fetch_add_explicit(&hist[sg][(key >> shift) & 255], 1, memory_order_relaxed);
-                }
-            }
-            if (shift == 24) max_abs[tid] = abs_bits;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint total = 0;
-            for (int i = 0; i < 8; ++i) total += atomic_load_explicit(&hist[i][tid], memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            atomic_store_explicit(&hist[0][tid], total, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
-                for (int digit = 255; digit >= 0; --digit) {
-                    const uint n = atomic_load_explicit(&hist[0][digit], memory_order_relaxed);
-                    if (n >= need) {
-                        prefix |= uint(digit) << shift;
-                        break;
-                    }
-                    need -= n;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        for (uint id = tid; id < uint(V); id += 256) {
-            if (order_key(as_type<uint>(logits[id])) > prefix) {
-                const uint slot = atomic_fetch_add_explicit(&count, 1, memory_order_relaxed);
-                tokens[row * 256 + slot] = id;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Any IDs tied at the cutoff are valid candidates. The strict
-        // certification check still protects the final lowest-ID tie rule.
-        for (uint id = tid; id < uint(V); id += 256) {
-            if (atomic_load_explicit(&count, memory_order_relaxed) >= 256) break;
-            if (order_key(as_type<uint>(logits[id])) == prefix) {
-                const uint slot = atomic_fetch_add_explicit(&count, 1, memory_order_relaxed);
-                if (slot < 256) tokens[row * 256 + slot] = id;
-            }
-        }
-        if (tid == 0) {
-            uint abs_bits = 0;
-            for (uint i = 0; i < 256; ++i) abs_bits = max(abs_bits, max_abs[i]);
-            limits[row * 2] = as_type<float>(prefix ^ ((prefix >> 31) != 0 ? 0x80000000u : 0xffffffffu));
+        key = simd_max(key);
+        abs_bits = simd_max(abs_bits);
+        if (lane == 0) {
+            limits[row * 2] = as_type<float>(key ^ ((key >> 31) ? 0x80000000u : 0xffffffffu));
             limits[row * 2 + 1] = as_type<float>(abs_bits);
         }
         )metal");
-    auto selected = select({base}, {{rows, 256}, {rows, 2}}, {mx::uint32, mx::float32},
-                           {rows * 256, 1, 1}, {256, 1, 1}, {{"V", vocab}},
+    auto selected = select({base}, {{rows, 256}, {rows, 512}}, {mx::uint32, mx::uint32},
+                           {256 * 32, rows, 1}, {128, 1, 1}, {{"V", vocab}},
                            std::nullopt, false, {});
-    return DsparkMarkovShortlist{std::move(selected[0]), std::move(selected[1]), Array(norm)};
+    auto limits = reduce({selected[1]}, {{rows, 2}}, {mx::float32},
+                         {rows * 32, 1, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+    return DsparkMarkovShortlist{std::move(selected[0]), std::move(limits[0]), Array(norm)};
 }
 
 // A certified winner beats the upper score of every omitted row. Include the
@@ -1007,7 +985,7 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
         const bool use_fused_markov = supports_dspark_markov_fused(
             weights, markov_embed_key, markov_head_key, cfg.vocab_size, 1);
         const auto shortlist = use_fused_markov && block_len >= 2
-            ? dspark_markov_top256(base_logits, weights.get(markov_head_key + ".weight"))
+            ? dspark_markov_shortlist(base_logits, weights.get(markov_head_key + ".weight"))
             : std::nullopt;
         std::vector<Array> fused_prev_toks;
         if (use_fused_markov && eval_confidence) {

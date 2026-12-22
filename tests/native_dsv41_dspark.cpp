@@ -1758,7 +1758,7 @@ void test_dspark_markov_fused_zero_ulp_parity() {
             "fused markov NaN on tail row must clear ok flag and emit next_tok=0");
 }
 
-void test_dspark_markov_top256_fallback() {
+void test_dspark_markov_shortlist_fallback() {
     constexpr int vocab = 4097;
     constexpr int rank = 256;
     std::vector<float> embedding(vocab * rank);
@@ -1769,60 +1769,100 @@ void test_dspark_markov_top256_fallback() {
     const Array idx(&zero, {1}, mx::int32);
     struct Case {
         const char* name;
-        int shortlist_begin;
-        int omitted_id;
-        float omitted_bias;
-        float omitted_logit;
+        int leader;
+        int other;
+        float other_bias;
+        float other_logit;
         uint32_t status;
         uint32_t expected;
         uint32_t valid;
     };
     for (const auto& test : {
-            Case{"certified lowest token on a tie", 0, 4000, 1.0f, -6.0f, 1, 0, 1},
-            Case{"omitted winner falls inside the bound", 0, 4000, 7.0f, -6.0f, 2, 4000, 1},
-            Case{"nonfinite base outside the shortlist", 0, 4000, 1.0f, -INFINITY, 0, 0, 0},
-            Case{"omitted lower ID wins a tie", 100, 5, 6.0f, -6.0f, 2, 5, 1},
+            Case{"certified tie across intervals", 0, 16, 0.0f, 0.0f, 1, 0, 1},
+            Case{"omitted winner inside the bound", 0, 15, 7.0f, -6.0f, 2, 15, 1},
+            Case{"nonfinite base outside the shortlist", 0, 15, 1.0f, -INFINITY, 0, 0, 0},
+            Case{"NaN in the final interval", 0, vocab - 1, 0.0f, NAN, 0, 0, 0},
+            Case{"omitted lower ID wins a tie", 10, 5, 6.0f, -6.0f, 2, 5, 1},
+            Case{"equal maxima in one interval", 10, 5, 0.0f, 0.0f, 2, 5, 1},
+            Case{"winner at the uneven tail", vocab - 2, vocab - 1, 7.0f, -6.0f, 2, vocab - 1, 1},
         }) {
         std::vector<float> weights(vocab * rank);
         std::vector<float> logits(vocab, -7.0f);
-        const auto first = logits.begin() + test.shortlist_begin;
-        std::fill(first, first + 256, -4.0f);
-        first[0] = first[1] = 0.0f;
-        weights[test.omitted_id * rank] = test.omitted_bias;
-        logits[test.omitted_id] = test.omitted_logit;
+        logits[test.leader] = 0.0f;
+        weights[test.other * rank] = test.other_bias;
+        logits[test.other] = test.other_logit;
         const Array head = mx::astype(Array(weights.data(), {vocab, rank}, mx::float32), mx::bfloat16);
         const Array base(logits.data(), {1, vocab}, mx::float32);
-        const auto shortlist = dspark_markov_top256(base, head).value();
+        const auto shortlist = dspark_markov_shortlist(base, head).value();
         const auto candidate = dspark_markov_shortlist_winner(base, embed, head, prev, idx, shortlist);
         const auto got = dspark_markov_step_fused(base, embed, head, prev, idx, &shortlist);
         const auto ref = dspark_markov_step_fused(base, embed, head, prev, idx);
-        mx::eval({candidate, got.readout, ref.readout});
+        mx::eval({candidate, got.readout, ref.readout, got.next_tok, ref.next_tok});
         require(candidate.data<uint32_t>()[0] == test.status, test.name);
-        if (test.shortlist_begin == 100) {
-            require(candidate.data<uint32_t>()[1] == 100 &&
-                    std::bit_cast<float>(candidate.data<uint32_t>()[2]) == 0.0f, test.name);
-        }
         require(got.readout.data<uint32_t>()[0] == test.valid &&
                 got.readout.data<uint32_t>()[1] == test.expected, test.name);
         require(std::memcmp(got.readout.data<uint32_t>(), ref.readout.data<uint32_t>(),
-                            2 * sizeof(uint32_t)) == 0, test.name);
-        if (test.valid) {
-            mx::eval(shortlist.tokens);
-            const auto* ids = shortlist.tokens.data<uint32_t>();
-            auto selected = std::vector<uint32_t>(ids, ids + 256);
-            std::sort(selected.begin(), selected.end());
-            for (uint32_t i = 0; i < 256; ++i) {
-                require(selected[i] == static_cast<uint32_t>(test.shortlist_begin) + i, test.name);
-            }
+                            2 * sizeof(uint32_t)) == 0 &&
+                got.next_tok.data<int32_t>()[0] == ref.next_tok.data<int32_t>()[0], test.name);
+        if (test.other_bias > 0.0f && test.valid) {
+            require(candidate.data<uint32_t>()[1] == static_cast<uint32_t>(test.leader), test.name);
         }
     }
     const Array nan_head = mx::full({vocab, rank}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
     const Array base = mx::zeros({1, vocab}, mx::float32);
-    require(!dspark_markov_top256(base, nan_head), "nonfinite head must keep the full fallback");
-    std::puts("DSpark Markov Top-256 shortlist, omitted winner, tie and nonfinite parity");
+    require(!dspark_markov_shortlist(base, nan_head), "nonfinite head must keep the full fallback");
+    std::puts("DSpark Markov shortlist, omitted winner, tie and nonfinite parity");
 }
 
-void test_dspark_markov_top256_autoregressive_zero_ulp() {
+void test_dspark_markov_interval_bounds() {
+    constexpr int rows = 5;
+    for (int vocab : {256, 4097, Config::production_40().vocab_size}) {
+        const auto head = mx::zeros({vocab, 256}, mx::bfloat16);
+        std::vector<float> values(rows * vocab, -12.0f);
+        for (int i = 0; i < vocab; ++i) {
+            values[i] = -float(1 + (17 * i) % 113);
+            values[vocab + i] = float(i);
+            values[2 * vocab + i] = float(vocab - i);
+        }
+        // The runner-up and winner can belong to the same SIMD lane.
+        values[3 * vocab] = 17.0f;
+        values[3 * vocab + 32] = 16.0f;
+        const Array base(values.data(), {rows, vocab}, mx::float32);
+        mx::eval(head);
+        mx::synchronize();
+        mx::clear_cache();
+        {
+            const Array nan(std::numeric_limits<float>::quiet_NaN());
+            const auto tokens = mx::contiguous(mx::full({rows, 256}, nan, mx::float32));
+            const auto bounds = mx::contiguous(mx::full({rows, 512}, nan, mx::float32));
+            const auto limits = mx::contiguous(mx::full({rows, 2}, nan, mx::float32));
+            mx::eval({tokens, bounds, limits});
+            mx::synchronize();
+        }
+        const auto selected = dspark_markov_shortlist(base, head).value();
+        mx::eval({selected.tokens, selected.limits});
+        for (int row = 0; row < rows; ++row) {
+            const float* scores = values.data() + row * vocab;
+            float omitted = -INFINITY, magnitude = 0.0f;
+            for (int tile = 0; tile < 256; ++tile) {
+                const int begin = tile * vocab / 256;
+                const int end = (tile + 1) * vocab / 256;
+                const auto best = std::max_element(scores + begin, scores + end) - scores;
+                require(selected.tokens.data<uint32_t>()[row * 256 + tile] == uint32_t(best),
+                        "Markov interval must select its first maximum");
+                for (int i = begin; i < end; ++i) {
+                    if (i != best) omitted = std::max(omitted, scores[i]);
+                    magnitude = std::max(magnitude, std::abs(scores[i]));
+                }
+            }
+            require(selected.limits.data<float>()[row * 2] == omitted &&
+                    selected.limits.data<float>()[row * 2 + 1] == magnitude,
+                    "Markov bounds must cover all omitted and all absolute logits");
+        }
+    }
+}
+
+void test_dspark_markov_shortlist_autoregressive_zero_ulp() {
     constexpr int vocab = 4097;
     constexpr int rank = 256;
     constexpr int steps = 5;
@@ -1845,15 +1885,15 @@ void test_dspark_markov_top256_autoregressive_zero_ulp() {
         const std::string saved_control = old_control ? old_control : "";
         const bool restore_control = old_control != nullptr;
         setenv(control, "1", 1);
-        const auto enabled = dspark_markov_top256(base, head);
+        const auto enabled = dspark_markov_shortlist(base, head);
         setenv(control, "0", 1);
-        const auto disabled = dspark_markov_top256(base, head);
+        const auto disabled = dspark_markov_shortlist(base, head);
         if (restore_control) {
             setenv(control, saved_control.c_str(), 1);
         } else {
             unsetenv(control);
         }
-        require(enabled.has_value() && !disabled.has_value(), "Markov Top-256 stock control");
+        require(enabled.has_value() && !disabled.has_value(), "Markov shortlist stock control");
 
         const int32_t anchor = 37;
         Array prev_ref(&anchor, {1}, mx::int32);
@@ -1867,28 +1907,28 @@ void test_dspark_markov_top256_autoregressive_zero_ulp() {
             const auto row = mx::slice(base, {step, 0}, {step + 1, vocab});
             const auto ref = vf::verify_readout(mx::add(row, bias));
             const auto candidate = dspark_markov_shortlist_winner(base, embed, head, prev_enabled, row_idx, *enabled);
-            auto with_top256 = dspark_markov_step_fused(base, embed, head, prev_enabled, row_idx, &*enabled);
+            auto with_shortlist = dspark_markov_step_fused(base, embed, head, prev_enabled, row_idx, &*enabled);
             auto with_full_head = dspark_markov_step_fused(base, embed, head, prev_disabled, row_idx,
                                                          disabled ? &*disabled : nullptr);
-            mx::eval({candidate, ref, with_top256.readout, with_top256.next_tok,
+            mx::eval({candidate, ref, with_shortlist.readout, with_shortlist.next_tok,
                       with_full_head.readout, with_full_head.next_tok});
             saw_expected_status |= candidate.data<uint32_t>()[0] == expected_status;
             const auto* expected = ref.data<uint32_t>();
             const int32_t next_ref = expected[0] ? static_cast<int32_t>(expected[1]) : 0;
-            for (const auto* result : {&with_top256, &with_full_head}) {
+            for (const auto* result : {&with_shortlist, &with_full_head}) {
                 require(std::memcmp(expected, result->readout.data<uint32_t>(), 2 * sizeof(uint32_t)) == 0 &&
                         result->next_tok.data<int32_t>()[0] == next_ref,
-                        "Markov Top-256 autoregressive readout mismatch at row " + std::to_string(step));
+                        "Markov shortlist autoregressive readout mismatch at row " + std::to_string(step));
             }
             prev_ref = Array(&next_ref, {1}, mx::int32);
-            prev_enabled = std::move(with_top256.next_tok);
+            prev_enabled = std::move(with_shortlist.next_tok);
             prev_disabled = std::move(with_full_head.next_tok);
         }
-        require(saw_expected_status, "Markov Top-256 did not exercise status " + std::to_string(expected_status));
+        require(saw_expected_status, "Markov shortlist did not exercise status " + std::to_string(expected_status));
     };
     verify(random_base, 2);
     verify(separated_base, 1);
-    std::puts("DSpark Markov Top-256 multi-row autoregressive 0-ULP parity with certification and fallback");
+    std::puts("DSpark Markov shortlist multi-row autoregressive 0-ULP parity with certification and fallback");
 }
 
 void test_dspark_mxfp4_moe_zero_ulp_parity() {
@@ -1898,6 +1938,8 @@ void test_dspark_mxfp4_moe_zero_ulp_parity() {
     cfg.moe_inter_dim = 256;
     cfg.dspark_n_routed_experts = 16;
     cfg.dspark_num_experts_per_tok = 3;
+    cfg.vocab_size = 1024;
+    cfg.dspark_markov_rank = 256;
     cfg.validate();
 
     Model model = build_mini_dspark_model(cfg, 913u);
@@ -1961,13 +2003,17 @@ void test_dspark_mxfp4_moe_zero_ulp_parity() {
     // W=1 single-session propose (R=5: [anchor, 4x noise]).
     unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
     const uint64_t w1_before = moe_fused::calls;
+    const uint64_t markov_before = dspark_markov_fused_calls;
     const auto w1_fused = forward_dspark_propose(model, sessions[0], 19u, 5, 0.0f, true, false, true);
+    require(dspark_markov_fused_calls == markov_before + 5, "DSpark must run all five Markov steps");
     require(w1_fused.raw_block_size == 5, "DSpark MXFP4 W=1 propose must run a 5-row block");
     require(moe_fused::calls == w1_before + static_cast<uint64_t>(cfg.dspark_num_stages),
             "DSpark MXFP4 W=1 propose must invoke fused MoE on all 3 stages");
     setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
     const uint64_t w1_off = moe_fused::calls;
+    setenv("VESPERFORGE_DSV41_MARKOV_TOP256", "0", 1);
     const auto w1_stock = forward_dspark_propose(model, sessions[0], 19u, 5, 0.0f, true, false, true);
+    unsetenv("VESPERFORGE_DSV41_MARKOV_TOP256");
     unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
     require(moe_fused::calls == w1_off, "VESPERFORGE_DSV41_MOE_FUSED=0 must bypass fused MoE");
     assert_proposal_eq(w1_fused, w1_stock, "DSpark MXFP4 W=1");
@@ -2285,8 +2331,9 @@ int main() {
         test_batched_dspark_cohort_verify_and_rollback();
         test_dspark_woa8_zero_ulp_parity();
         test_dspark_markov_fused_zero_ulp_parity();
-        test_dspark_markov_top256_fallback();
-        test_dspark_markov_top256_autoregressive_zero_ulp();
+        test_dspark_markov_interval_bounds();
+        test_dspark_markov_shortlist_fallback();
+        test_dspark_markov_shortlist_autoregressive_zero_ulp();
         test_dspark_mxfp4_moe_zero_ulp_parity();
         test_dspark_anchored_copy16_zero_ulp();
         std::printf("ALL native_dsv41_dspark TESTS PASSED (0 ULP)\n");
