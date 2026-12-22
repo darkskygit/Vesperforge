@@ -28,7 +28,7 @@ use crate::{
 };
 use vesperforge::{
     chat::GenerationDefaults,
-    text_engine::{self, Device, LaneId, Opened, TextEngine},
+    text_engine::{self, Device, Interrupts, LaneId, Opened, TextEngine},
 };
 
 #[derive(Deserialize)]
@@ -558,13 +558,27 @@ impl TextBatch {
             })
     }
 
-    pub(crate) fn tick(&mut self, mut on_event: impl FnMut(BatchEvent) -> Result<()>) {
+    /// Run one tick. `waiting` reports submissions that the device thread has not taken yet. A
+    /// long prefill step can stop early for them. Any prefill step stops for a request that is
+    /// cancelled meanwhile.
+    pub(crate) fn tick(
+        &mut self, waiting: impl Fn() -> bool, mut on_event: impl FnMut(BatchEvent) -> Result<()>,
+    ) {
         let ids: Vec<LaneId> = self.hosts.keys().copied().collect();
         for id in ids {
             self.boundary(id, &mut on_event);
         }
         let tick_at = Instant::now();
-        let events = self.engine.tick();
+        let hosts = &self.hosts;
+        let events = self.engine.tick_until(Interrupts {
+            arrived: &waiting,
+            cancelled: &|| hosts.values().any(|host| host.link.cancelled()),
+        });
+        for lane in self.engine.paused() {
+            if let Some(host) = self.hosts.get_mut(&lane) {
+                host.prefill_at.get_or_insert(tick_at);
+            }
+        }
         let _ = on_event(BatchEvent::ReleaseResident(
             self.engine.take_evicted_table_bytes(),
         ));
@@ -2652,7 +2666,7 @@ mod tests {
         batch.join(lane, lease);
         assert!(batch.runnable());
 
-        batch.tick(|_| Ok(()));
+        batch.tick(|| false, |_| Ok(()));
         assert!(!batch.idle(), "closed lane with pending events must keep its lease");
         assert!(!batch.runnable(), "stalled lane waits while stall_limit has not elapsed");
         assert_eq!(coord.reserve_text(mem).err().unwrap().code, "lane_limit");
@@ -2663,7 +2677,7 @@ mod tests {
             "tightening stall limit to zero must wake a final-batch stalled lane"
         );
 
-        batch.tick(|_| Ok(()));
+        batch.tick(|| false, |_| Ok(()));
         assert!(batch.idle(), "stalled lane must terminate and release its lease");
         let terminal = terminal_rx.try_recv().expect("terminal event");
         match terminal.event {

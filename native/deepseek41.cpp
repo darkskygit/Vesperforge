@@ -418,6 +418,32 @@ struct ConeCohort {
     std::deque<std::vector<LaneChunk>> chunks;
 };
 
+struct PrefillTrunk {
+    // The arguments of the call. The session in caller slot i holds the pause ID `id + i`.
+    uint64_t id = 0;
+    std::vector<PrefillSegment> segments;
+    vf::precision::Plan plan = vf::precision::exact;
+    bool use_cone = false;
+    // The routing guard of each session. It must not change between the layers of a chunk.
+    std::vector<bool> bos_sink_guards;
+
+    std::vector<size_t> caller_by_lane;
+    bool cone_enabled = false;
+    bool shard_prefill = false;
+    int next_layer = 0;
+    Array h{0.0f};
+    Array pre_mix{0.0f};
+    std::vector<LaneSharedAttn> shared_attns;
+    std::vector<Array> taps;
+};
+
+int PrefillPause::next_layer() const { return trunk ? trunk->next_layer : 0; }
+
+size_t PrefillPause::next_engram_table(const Config& config) const {
+    return static_cast<size_t>(std::count_if(config.engram_layers.begin(), config.engram_layers.end(),
+                                             [this](int layer) { return layer < next_layer(); }));
+}
+
 namespace {
 
 struct CohortRouteMasks {
@@ -1343,6 +1369,7 @@ bool cone_midpoint_resident(const Session& session) {
 
 void flush_cone_tail(const Model& model, Session& session, vf::precision::Plan plan) {
     vf::precision::check(plan);
+    session.check_not_paused();
     if (session.cone.active) {
         std::optional<ProfileScope> profile;
         if (session.prefill_profile) profile.emplace(session.prefill_profile, true);
@@ -1361,6 +1388,7 @@ std::pair<Array, Array> forward_prefill_layer(const Model& model,
                                               vf::precision::Plan plan,
                                               HessianTap* tap) {
     vf::precision::check(plan);
+    session.check_not_paused();
     if (layer < 0 || layer >= model.config.num_layers) {
         throw std::out_of_range("DeepSeek prefill layer out of range");
     }
@@ -1507,105 +1535,145 @@ Array forward_prefill_multimodal(const Model& model,
     }
 }
 
-void forward_prefill_cohort(const Model& model,
+bool forward_prefill_cohort(const Model& model,
                             std::vector<Session*>& caller_sessions,
                             const std::vector<PrefillSegment>& segments,
                             const EngramBatchInput* engram_inputs,
                             vf::precision::Plan plan,
                             bool use_cone,
-                            std::vector<Array>& out_logits) {
+                            std::vector<Array>& out_logits,
+                            PrefillPause* pause) {
     vf::precision::check(plan);
     if (caller_sessions.size() != segments.size() || caller_sessions.size() > MAX_PREFILL_LANES) {
         throw std::invalid_argument("DeepSeek prefill needs matching sessions and segments for up to four lanes");
     }
+    const bool resuming = pause && pause->trunk;
+    if (resuming) {
+        const auto& held = *pause->trunk;
+        bool same = held.segments == segments && held.plan == plan && held.use_cone == use_cone;
+        for (size_t i = 0; same && i < caller_sessions.size(); ++i) {
+            same = caller_sessions[i]->prefill_pause == held.id + i &&
+                caller_sessions[i]->bos_sink_guard == held.bos_sink_guards[i];
+        }
+        if (!same) throw std::invalid_argument("DeepSeek prefill resume needs the arguments of the paused call");
+    }
     out_logits.clear();
     out_logits.resize(caller_sessions.size(), Array(0.0f));
-    if (caller_sessions.empty()) return;
+    if (caller_sessions.empty()) return true;
 
     const Config& cfg = model.config;
     const bool nax_sparse_prefill = (plan & vf::precision::c_ds41_prefill) != 0;
-    const bool shard_prefill = !stock_indexer_control();
+    PrefillTrunk trunk;
+    if (resuming) {
+        trunk = std::move(*pause->trunk);
+        pause->trunk.reset();
+    } else {
+        trunk.shard_prefill = !stock_indexer_control();
+    }
+    const bool shard_prefill = trunk.shard_prefill;
 
     int total_n = 0;
     bool any_full_logits = false;
     for (size_t i = 0; i < caller_sessions.size(); ++i) {
         const int len = static_cast<int>(segments[i].tokens.size());
-        caller_sessions[i]->check_capacity(len);
+        if (!resuming) caller_sessions[i]->check_capacity(len);
         if (!segments[i].is_image.empty() && static_cast<int>(segments[i].is_image.size()) != len) {
             throw std::invalid_argument("segment is_image mask length mismatch");
         }
         total_n += len;
         any_full_logits = any_full_logits || segments[i].full_logits;
     }
-    if (total_n == 0) return;
+    if (total_n == 0) return true;
 
     const int mid = cfg.candidate_source_layer;
     for (auto* session : caller_sessions) {
         if (session->cone.active && session->cone.active->chunks.empty()) adopt_cone(*session);
     }
     auto cohort = caller_sessions.front()->cone.active;
-    bool cone_eligible = use_cone && !any_full_logits &&
-        mid > 0 && mid < cfg.num_layers && cfg.is_kv_source(mid) && cfg.compress_ratio(mid) == 1 &&
-        cfg.cone_rows >= cfg.default_cone_rows() &&
-        std::none_of(cfg.kv_sources.begin(), cfg.kv_sources.end(), [mid](int layer) { return layer > mid; }) &&
-        std::none_of(cfg.engram_layers.begin(), cfg.engram_layers.end(), [mid](int layer) { return layer >= mid; }) &&
-        std::none_of(cfg.dspark_target_layer_ids.begin(), cfg.dspark_target_layer_ids.end(),
-                     [mid](int layer) { return layer < mid; });
-    const size_t width = caller_sessions.size();
-    for (size_t caller = 0; cone_eligible && caller < width; ++caller) {
-        const auto& session = *caller_sessions[caller];
-        const int len = static_cast<int>(segments[caller].tokens.size());
-        cone_eligible = !session.active_turn && !session.active_step && len > 0 && len <= cfg.prefill_chunk_rows;
-    }
-
-    std::optional<size_t> expired = 0;
-    std::vector<size_t> caller_by_lane;
-    bool reuse_cohort = cone_eligible;
-    if (reuse_cohort) {
-        reuse_cohort = !cohort || (cohort->lanes.size() == width &&
-                                   cohort->nax_sparse_prefill == nax_sparse_prefill &&
-                                   cohort->shard_prefill == shard_prefill);
-        if (cohort) caller_by_lane.resize(width, width);
-        std::vector<int> heads(width);
-        for (size_t caller = 0; reuse_cohort && caller < width; ++caller) {
-            const auto& session = *caller_sessions[caller];
-            const int len = static_cast<int>(segments[caller].tokens.size());
-            reuse_cohort = session.cone.active == cohort;
-            if (reuse_cohort && cohort) {
-                const size_t lane = session.cone.lane;
-                reuse_cohort = lane < width && caller_by_lane[lane] == width;
-                if (reuse_cohort) {
-                    caller_by_lane[lane] = caller;
-                    heads[lane] = session.cursor + len;
-                }
-            }
-        }
-        if (reuse_cohort && cohort) {
-            expired = expired_cone_chunks(cfg, *cohort, heads);
-            reuse_cohort = expired.has_value();
-        }
-    }
-    if (!reuse_cohort) {
-        caller_by_lane.clear();
-        for (auto* session : caller_sessions) flush_cone_tail(model, *session, plan);
-        cohort.reset();
-        expired = 0;
-    }
     const bool any_flush_cone = std::any_of(segments.begin(), segments.end(), [](const PrefillSegment& segment) {
         return segment.flush_cone;
     });
+    const auto count_pinned = [&] {
+        size_t lanes = 0;
+        for (const auto& entry : model.prefill_cones) {
+            if (const auto live = entry.lock(); live && !live->chunks.empty()) lanes += live->lanes.size();
+        }
+        return lanes;
+    };
     size_t pinned = 0;
-    for (const auto& entry : model.prefill_cones) {
-        if (const auto live = entry.lock(); live && !live->chunks.empty()) pinned += live->lanes.size();
+    std::optional<size_t> expired = 0;
+    auto& caller_by_lane = trunk.caller_by_lane;
+    if (resuming) {
+        pinned = count_pinned();
+        // Another cohort can replay this one during the pause to reclaim its midpoints.
+        // The chunk then opens a new cohort in the lane order of its trunk.
+        if (cohort) {
+            std::vector<int> heads(caller_sessions.size());
+            for (size_t caller = 0; caller < heads.size(); ++caller) {
+                const auto& session = *caller_sessions[caller];
+                heads[session.cone.lane] = session.cursor + static_cast<int>(segments[caller].tokens.size());
+            }
+            expired = expired_cone_chunks(cfg, *cohort, heads);
+        }
+    } else {
+        bool cone_eligible = use_cone && !any_full_logits &&
+            mid > 0 && mid < cfg.num_layers && cfg.is_kv_source(mid) && cfg.compress_ratio(mid) == 1 &&
+            cfg.cone_rows >= cfg.default_cone_rows() &&
+            std::none_of(cfg.kv_sources.begin(), cfg.kv_sources.end(), [mid](int layer) { return layer > mid; }) &&
+            std::none_of(cfg.engram_layers.begin(), cfg.engram_layers.end(),
+                         [mid](int layer) { return layer >= mid; }) &&
+            std::none_of(cfg.dspark_target_layer_ids.begin(), cfg.dspark_target_layer_ids.end(),
+                         [mid](int layer) { return layer < mid; });
+        const size_t width = caller_sessions.size();
+        for (size_t caller = 0; cone_eligible && caller < width; ++caller) {
+            const auto& session = *caller_sessions[caller];
+            const int len = static_cast<int>(segments[caller].tokens.size());
+            cone_eligible = !session.active_turn && !session.active_step && len > 0 && len <= cfg.prefill_chunk_rows;
+        }
+
+        bool reuse_cohort = cone_eligible;
+        if (reuse_cohort) {
+            reuse_cohort = !cohort || (cohort->lanes.size() == width &&
+                                       cohort->nax_sparse_prefill == nax_sparse_prefill &&
+                                       cohort->shard_prefill == shard_prefill);
+            if (cohort) caller_by_lane.resize(width, width);
+            std::vector<int> heads(width);
+            for (size_t caller = 0; reuse_cohort && caller < width; ++caller) {
+                const auto& session = *caller_sessions[caller];
+                const int len = static_cast<int>(segments[caller].tokens.size());
+                reuse_cohort = session.cone.active == cohort;
+                if (reuse_cohort && cohort) {
+                    const size_t lane = session.cone.lane;
+                    reuse_cohort = lane < width && caller_by_lane[lane] == width;
+                    if (reuse_cohort) {
+                        caller_by_lane[lane] = caller;
+                        heads[lane] = session.cursor + len;
+                    }
+                }
+            }
+            if (reuse_cohort && cohort) {
+                expired = expired_cone_chunks(cfg, *cohort, heads);
+                reuse_cohort = expired.has_value();
+            }
+        }
+        if (!reuse_cohort) {
+            caller_by_lane.clear();
+            for (auto* session : caller_sessions) flush_cone_tail(model, *session, plan);
+            cohort.reset();
+            expired = 0;
+        }
+        // Count after the flush, which can free lanes of this call.
+        pinned = count_pinned();
+        const bool may_start = pinned + width <= MAX_PREFILL_LANES ||
+            std::any_of(segments.begin(), segments.end(), [](const auto& segment) { return segment.replay_others; });
+        trunk.cone_enabled = cone_eligible && (cohort != nullptr || (!any_flush_cone && may_start));
+        if (std::is_sorted(caller_by_lane.begin(), caller_by_lane.end())) caller_by_lane.clear();
     }
-    const bool may_start = pinned + width <= MAX_PREFILL_LANES ||
-        std::any_of(segments.begin(), segments.end(), [](const auto& segment) { return segment.replay_others; });
-    const bool cone_enabled = cone_eligible && (cohort != nullptr || (!any_flush_cone && may_start));
-    if (std::is_sorted(caller_by_lane.begin(), caller_by_lane.end())) caller_by_lane.clear();
+    const bool cone_enabled = trunk.cone_enabled;
 
     std::optional<ProfileScope> profile;
     begin_profile(profile, caller_sessions, cfg, true);
-    if (profile) {
+    if (profile && !resuming) {
         ++profile->totals.chunk_count;
         profile->totals.prompt_tokens += total_n;
     }
@@ -1633,50 +1701,81 @@ void forward_prefill_cohort(const Model& model,
     const auto route_masks = build_cohort_route_masks(model, sessions, lane_tokens, lane_image_masks);
 
     const rope::LayerInvFreqs rope_freqs(cfg);
-    const auto run_trunk = [&](int layers, std::vector<Array>* captured_taps) {
-        auto tok_buf = mx::allocator::malloc(flat_tokens.size() * sizeof(int32_t));
-        std::memcpy(tok_buf.buffer().raw_ptr(), flat_tokens.data(), flat_tokens.size() * sizeof(int32_t));
-        Array tok_arr(std::move(tok_buf), {total_n}, mx::int32);
+    // Returns false when the caller pauses the trunk.
+    const auto run_trunk = [&](int layers) {
+        auto& h = trunk.h;
+        auto& pre_mix = trunk.pre_mix;
+        if (!resuming) {
+            auto tok_buf = mx::allocator::malloc(flat_tokens.size() * sizeof(int32_t));
+            std::memcpy(tok_buf.buffer().raw_ptr(), flat_tokens.data(), flat_tokens.size() * sizeof(int32_t));
+            Array tok_arr(std::move(tok_buf), {total_n}, mx::int32);
 
-        auto emb = model.weights.embedding(tok_arr, model.key("embed"));
-        if (emb.dtype() != mx::bfloat16) emb = mx::astype(emb, mx::bfloat16);
-        auto h = mx::broadcast_to(mx::expand_dims(emb, 1), {total_n, cfg.hc_mult, cfg.hidden_size});
-        auto pre_mix = make_identity_pre_mix(total_n, cfg.hc_mult);
-        std::vector<LaneSharedAttn> shared_attns(sessions.size());
-        for (int l = 0; l < layers; ++l) {
-            Array* tap_ptr = nullptr;
-            if (captured_taps != nullptr) {
-                const int tap_idx = cfg.dspark_tap_index(l);
-                if (tap_idx >= 0) {
-                    tap_ptr = &(*captured_taps)[static_cast<size_t>(tap_idx)];
-                }
-            }
+            auto emb = model.weights.embedding(tok_arr, model.key("embed"));
+            if (emb.dtype() != mx::bfloat16) emb = mx::astype(emb, mx::bfloat16);
+            h = mx::broadcast_to(mx::expand_dims(emb, 1), {total_n, cfg.hc_mult, cfg.hidden_size});
+            pre_mix = make_identity_pre_mix(total_n, cfg.hc_mult);
+            trunk.shared_attns.resize(sessions.size());
+        }
+        for (int l = trunk.next_layer; l < layers; ++l) {
+            const int tap_idx = trunk.taps.empty() ? -1 : cfg.dspark_tap_index(l);
+            Array* tap_ptr = tap_idx >= 0 ? &trunk.taps[static_cast<size_t>(tap_idx)] : nullptr;
             auto [h_next, pre_next] = run_layer_cohort(model, l, rope_freqs.for_ratio(cfg.compress_ratio(l)),
                                                        h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
-                                                       route_masks.lane_masks, shared_attns,
+                                                       route_masks.lane_masks, trunk.shared_attns,
                                                        engram_inputs, false, false, 0, false,
                                                        caller_by_lane, false, tap_ptr, nax_sparse_prefill, shard_prefill,
                                                        nullptr, false, nullptr,
                                                        route_masks.all_non_bos);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (l + 1 < layers &&
-                (async_eval_before_engram(cfg, engram_inputs, l + 1) || ((l + 1) % 8) == 0)) {
-                std::vector<Array> step_roots{h, pre_mix};
-                for (const Session* session : sessions) append_state_roots(*session, step_roots);
-                vf::async_eval(std::move(step_roots));
+            if (l + 1 == layers) break;
+            // Submit each layer, so that `yield` runs close to the layer the GPU has reached.
+            // This also starts the earlier layers before an Engram provider blocks.
+            const bool yield = pause && pause->yield && pause->yield(l + 1);
+            std::vector<Array> step_roots{h, pre_mix};
+            for (const Session* session : sessions) append_state_roots(*session, step_roots);
+            if (yield) {
+                // Detach everything the pause holds, so that it keeps no graph inputs alive.
+                for (const auto& shared : trunk.shared_attns) {
+                    for (const auto* rows : {&shared.topk_idxs, &shared.cand_blocks, &shared.cand_mask}) {
+                        if (*rows) step_roots.push_back(**rows);
+                    }
+                }
+                step_roots.insert(step_roots.end(), trunk.taps.begin(), trunk.taps.end());
+            }
+            vf::async_eval(std::move(step_roots));
+            if (yield) {
+                trunk.next_layer = l + 1;
+                return false;
             }
         }
-        return std::pair{std::move(h), std::move(pre_mix)};
+        trunk.shared_attns.clear();
+        for (auto* session : sessions) session->prefill_pause = 0;
+        return true;
+    };
+    const auto pause_trunk = [&] {
+        static std::atomic<uint64_t> next_id{1};
+        if (!resuming) {
+            trunk.id = next_id.fetch_add(caller_sessions.size(), std::memory_order_relaxed);
+            trunk.segments = segments;
+            trunk.plan = plan;
+            trunk.use_cone = use_cone;
+            for (const auto* session : caller_sessions) trunk.bos_sink_guards.push_back(session->bos_sink_guard);
+        }
+        auto held = std::make_shared<PrefillTrunk>(std::move(trunk));
+        for (size_t i = 0; i < caller_sessions.size(); ++i) caller_sessions[i]->prefill_pause = held->id + i;
+        pause->trunk = std::move(held);
+        return false;
     };
 
     if (!cone_enabled) {
-        std::vector<Array> trunk_taps;
+        auto& trunk_taps = trunk.taps;
         if (cfg.has_dspark()) {
             trunk_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
         }
-        auto [h, pre_mix] = run_trunk(cfg.num_layers, cfg.has_dspark() ? &trunk_taps : nullptr);
+        if (!run_trunk(cfg.num_layers)) return pause_trunk();
+        auto [h, pre_mix] = std::pair{std::move(trunk.h), std::move(trunk.pre_mix)};
         std::vector<Array> roots;
         int offset = 0;
         for (size_t i = 0; i < sessions.size(); ++i) {
@@ -1717,11 +1816,12 @@ void forward_prefill_cohort(const Model& model,
         }
         mx::eval(roots);
         finish_prefill_profile(profile, caller_sessions, segments);
-        return;
+        return true;
     }
 
     {
-        auto [h, pre_mix] = run_trunk(mid, nullptr);
+        if (!run_trunk(mid)) return pause_trunk();
+        auto [h, pre_mix] = std::pair{std::move(trunk.h), std::move(trunk.pre_mix)};
         if (!cohort) {
             // Reclaim deferred midpoint buffers before reserving rows for a new cohort.
             // Replayed lanes adopt their materialized state on their next call.
@@ -1801,6 +1901,7 @@ void forward_prefill_cohort(const Model& model,
         for (auto* session : sessions) adopt_cone(*session);
     }
     finish_prefill_profile(profile, caller_sessions, segments);
+    return true;
 }
 
 void forward_decode_batch(const Model& model,
@@ -2430,6 +2531,7 @@ DsparkProposal forward_dspark_propose(const Model& model,
                                       bool exact_lanes,
                                       bool causal_block_for_test,
                                       bool always_eval_confidence) {
+    session.check_not_paused();
     std::optional<ProfileScope> profile;
     const std::array profile_lanes{&session};
     begin_profile(profile, profile_lanes, model.config, false, false);
@@ -2451,6 +2553,7 @@ std::vector<DsparkProposal> forward_dspark_propose_batch(
     profile_lanes.reserve(lanes.size());
     for (const auto& lane : lanes) {
         if (lane.session) {
+            lane.session->check_not_paused();
             profile_lanes.push_back(const_cast<Session*>(lane.session));
         }
     }

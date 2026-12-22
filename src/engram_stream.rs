@@ -1618,6 +1618,17 @@ impl RowTableReader {
         }
     }
 
+    /// Wait until no queued prefetch reads. The results stay queued.
+    #[cfg(test)]
+    pub(crate) fn wait_for_queued_prefetches(&self) {
+        for table in self.tables.values() {
+            let slot = table.request.lock().unwrap().pending.as_ref().and_then(|pending| pending.slot.clone());
+            if let Some(slot) = slot {
+                slot.wait_cloned().unwrap();
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_for_row_prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> bool {
         let Some(table) = self.tables.get(&table_id) else {

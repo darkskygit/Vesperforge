@@ -159,6 +159,7 @@ inline uint64_t config_digest(const Config& cfg) {
 
 // Batch-evaluate any unevaluated global KV slabs once before exporting blocks or anchor.
 inline void prepare_export_eval(const Session& session) {
+    session.check_not_paused();
     std::vector<Array> roots;
     roots.reserve(session.global_pools.size() * 2);
     for (const auto& pool : session.global_pools) {
@@ -318,6 +319,7 @@ public:
           anchor_bytes_(anchor_bytes.begin(), anchor_bytes.end()),
           ar_(anchor_bytes_),
           staged_(session.config, session.context_limit, session.rng.state) {
+        session.check_not_paused();
         staged_.bos_sink_guard = session.bos_sink_guard;
         if (ar_.u32() != kAnchorMagic) {
             throw std::invalid_argument("deepseek41 snapshot: invalid anchor magic");
@@ -392,6 +394,8 @@ public:
     }
 
     void finish() {
+        // The session can start and pause a prefill while the import runs.
+        session_.check_not_paused();
         if (next_block_ != expected_blocks_) {
             throw std::invalid_argument("deepseek41 snapshot: block count does not match anchor cursor");
         }

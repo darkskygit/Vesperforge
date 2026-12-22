@@ -129,6 +129,67 @@ enum Submission {
     },
 }
 
+impl Submission {
+    /// Whether someone waits for the device thread to take this submission.
+    fn awaited(&self) -> bool {
+        !matches!(self, Self::CancelTicket { .. } | Self::ActivateGrant { .. } | Self::ReleaseGrant { .. })
+    }
+}
+
+/// Sends submissions to the device thread and counts the awaited ones that it has not taken.
+#[derive(Clone)]
+struct Outbox {
+    tx: mpsc::Sender<Submission>,
+    awaited: Arc<AtomicUsize>,
+}
+
+/// The device thread's end of an [`Outbox`].
+struct Inbox {
+    rx: mpsc::Receiver<Submission>,
+    awaited: Arc<AtomicUsize>,
+}
+
+fn mailbox() -> (Outbox, Inbox) {
+    let (tx, rx) = mpsc::channel();
+    let awaited = Arc::new(AtomicUsize::new(0));
+    (Outbox { tx, awaited: awaited.clone() }, Inbox { rx, awaited })
+}
+
+impl Outbox {
+    fn send(&self, submission: Submission) -> std::result::Result<(), mpsc::SendError<Submission>> {
+        if submission.awaited() {
+            self.awaited.fetch_add(1, Ordering::Relaxed);
+        }
+        self.tx.send(submission)
+    }
+}
+
+impl Inbox {
+    /// Whether an awaited submission is in the queue.
+    fn waiting(&self) -> bool {
+        self.awaited.load(Ordering::Relaxed) > 0
+    }
+
+    fn take(&self, submission: Submission) -> Submission {
+        if submission.awaited() {
+            self.awaited.fetch_sub(1, Ordering::Relaxed);
+        }
+        submission
+    }
+
+    fn try_recv(&self) -> std::result::Result<Submission, mpsc::TryRecvError> {
+        self.rx.try_recv().map(|submission| self.take(submission))
+    }
+
+    fn recv(&self) -> std::result::Result<Submission, mpsc::RecvError> {
+        self.rx.recv().map(|submission| self.take(submission))
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> std::result::Result<Submission, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout).map(|submission| self.take(submission))
+    }
+}
+
 // Declare `lease` before `work` so `Entry::drop` releases reservations before `work::drop` notifies callers.
 struct Entry {
     lease: Lease,
@@ -357,7 +418,7 @@ impl Shared {
 
 pub(crate) struct PendingAdmission {
     shared: Arc<Shared>,
-    tx: mpsc::Sender<Submission>,
+    tx: Outbox,
     ticket_id: u64,
     cancel: CancellationToken,
     grant_rx: Option<oneshot::Receiver<Result<AdmittedGrant>>>,
@@ -420,7 +481,7 @@ pub(crate) struct Lease {
     /// True when this lease is governed by multi-model `AdmissionEngine` rather than `Shared`.
     is_multi: bool,
     /// Present while the multi-model grant has not yet been returned to `AdmissionEngine`.
-    multi_grant: Option<(u64, mpsc::Sender<Submission>)>,
+    multi_grant: Option<(u64, Outbox)>,
 }
 
 impl Lease {
@@ -531,7 +592,7 @@ pub type MonotonicMsFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct Coordinator {
     preload_models: Vec<String>,
     shared: Arc<Shared>,
-    tx: Option<mpsc::Sender<Submission>>,
+    tx: Option<Outbox>,
     handle: Option<std::thread::JoinHandle<()>>,
     clock: MonotonicMsFn,
 }
@@ -633,7 +694,7 @@ impl Coordinator {
             snapshots: RwLock::new(initial_snapshots),
             ticks: Default::default(),
         });
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mailbox();
         let health = shared.clone();
         let thread_clock = clock.clone();
         let handle = std::thread::Builder::new()
@@ -691,7 +752,7 @@ impl Coordinator {
             snapshots: RwLock::new(Vec::new()),
             ticks: Default::default(),
         });
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mailbox();
         let health = shared.clone();
         let (started, ready) = mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
@@ -933,7 +994,7 @@ impl Coordinator {
         let (grant_tx, grant_rx) = oneshot::channel();
         let tx = self.tx.clone().ok_or_else(device_unavailable)?;
         struct EnqueueReplyGuard {
-            tx: Option<mpsc::Sender<Submission>>,
+            tx: Option<Outbox>,
             reply_rx: Option<oneshot::Receiver<Result<u64>>>,
             grant_rx: Option<oneshot::Receiver<Result<AdmittedGrant>>>,
         }
@@ -1250,7 +1311,7 @@ fn pick_round_robin_batch(
 }
 
 fn run_single(
-    rx: mpsc::Receiver<Submission>,
+    rx: Inbox,
     shared: &Shared,
     max_wait: Duration,
     mut batches: BTreeMap<String, TextBatch>,
@@ -1338,7 +1399,7 @@ fn run_single(
             let (id, _) = runnable_batch.unwrap();
             let batch = batches.get_mut(&id).unwrap();
             shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
-            batch.tick(|event| match event {
+            batch.tick(|| rx.waiting(), |event| match event {
                 BatchEvent::ReleaseResident(bytes) => {
                     shared.release_resident(bytes);
                     Ok(())
@@ -1440,7 +1501,7 @@ fn unload_text_batch(
 }
 
 fn run_multi(
-    rx: mpsc::Receiver<Submission>,
+    rx: Inbox,
     shared: &Shared,
     max_wait: Duration,
     options: TextOptions,
@@ -2047,7 +2108,7 @@ fn run_multi(
                 shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
                 let (el, ew, ep) = shared.external_usage();
                 engine.set_external_usage(el, ew, ep);
-                batch.tick(|event| match event {
+                batch.tick(|| rx.waiting(), |event| match event {
                     BatchEvent::ReleaseResident(bytes) => {
                         if bytes > 0 {
                             engine.record_internal_l1_eviction(&id, bytes);

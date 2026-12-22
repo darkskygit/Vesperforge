@@ -1113,6 +1113,8 @@ struct Session {
     std::optional<TurnMark> active_turn;
     std::optional<StepMark> active_step;
     uint64_t next_mark_id = 1;
+    // Nonzero while a paused prefill has written the rows of some layers but not the others.
+    uint64_t prefill_pause = 0;
 
     Session() = default;
     Session(Session&&) noexcept = default;
@@ -1175,6 +1177,7 @@ struct Session {
     }
 
     void set_context_limit(int limit) {
+        check_not_paused();
         if (limit <= 0 || limit < cursor || limit > config.max_position_embeddings) {
             throw std::invalid_argument("invalid DeepSeek session context limit");
         }
@@ -1184,7 +1187,14 @@ struct Session {
         }
     }
 
+    void check_not_paused() const {
+        if (prefill_pause != 0) {
+            throw std::logic_error("DeepSeek session has a paused prefill");
+        }
+    }
+
     void check_capacity(int add_tokens) const {
+        check_not_paused();
         if (add_tokens < 0) {
             throw std::invalid_argument("negative token append");
         }
@@ -1207,6 +1217,7 @@ struct Session {
     }
 
     uint64_t save_turn_mark() {
+        check_not_paused();
         if (active_turn.has_value()) {
             throw std::logic_error("turn mark already active");
         }
@@ -1261,9 +1272,11 @@ struct Session {
         eng_hist_image = mark.eng_hist_image;
         rng = mark.rng;
         multimodal_ = mark.multimodal;
+        prefill_pause = 0;
     }
 
     void commit_turn(uint64_t mark_id) {
+        check_not_paused();
         if (!active_turn.has_value() || active_turn->id != mark_id) {
             throw std::invalid_argument("unknown or inactive turn mark");
         }
@@ -1272,6 +1285,7 @@ struct Session {
     }
 
     uint64_t save_step_mark() {
+        check_not_paused();
         if (active_step.has_value()) {
             throw std::logic_error("step mark already active");
         }
@@ -1395,9 +1409,11 @@ struct Session {
         if (accepted_tokens == 0) {
             multimodal_ = mark.multimodal;
         }
+        prefill_pause = 0;
     }
 
     void commit_step(uint64_t mark_id) {
+        check_not_paused();
         if (!active_step.has_value() || active_step->id != mark_id) {
             throw std::invalid_argument("unknown or inactive step mark");
         }

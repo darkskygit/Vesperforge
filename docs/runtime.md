@@ -36,9 +36,20 @@ exports every due snapshot first, so lanes that reach a snapshot boundary
 together keep prefilling as one cohort. A decode tick exports at most one. Wall-clock
 deficit round robin gives decode and prefill equal device time while both have
 work and all of it to the side with work when the other has none. A decoding
-lane waits at most one prefill step between two of its decode steps. In a mixed
-prefill queue, short prompts (`<= 2048` remaining tokens, `PREFILL_SHORT_TOKENS`)
-run ahead of long prompts for at most `3` consecutive short-priority steps
+lane runs again once prefill has taken `100 ms` (`PREFILL_SLICE`) since its last
+decode step, after the running layer or step ends. This holds even when a decode
+step costs more than the slice and prefill is owed more time. On
+DeepSeek-V4.1-Flash, a text prefill step can stop between two layers. Any step
+stops at the end of the slice when other lanes decode, and when a request is
+cancelled. A step of long prompts also stops when a request arrives, except in
+the long turn that follows a burst of short steps. The rest of a stopped step
+continues with the same bits. The engine holds at most one stopped step of short
+prompts and one of long prompts, and each class finishes its stopped step before
+it starts another. A held step keeps the trunk state of its rows in memory. A
+step that nothing waits for runs whole. Cancelling one lane of a stopped cohort
+finishes the step for the others. In a mixed prefill queue, short prompts
+(`<= 2048` remaining tokens, `PREFILL_SHORT_TOKENS`) run ahead of long prompts
+for at most `3` consecutive short-priority steps
 (`PREFILL_SHORT_BURST_LIMIT`) before a long prompt gets a turn, and ragged
 cohorts pack under `CohortOrder::Fair` so short tails finish without waiting on
 a long lead while long prompts still advance in fair rotation. On

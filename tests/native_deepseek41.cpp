@@ -10930,6 +10930,447 @@ void test_sliced_cone_replay(bool benchmark = false) {
     }
 }
 
+// A chunk paused at any layer boundary must finish with the bytes of an uninterrupted chunk,
+// whatever other sessions run during the pause.
+void test_prefill_pause_zero_ulp() {
+    auto cfg = Config::production_40();
+    cfg.hidden_size = 64;
+    cfg.vocab_size = 256;
+    cfg.num_heads = 8;
+    cfg.head_dim = 64;
+    cfg.rope_head_dim = 32;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 32;
+    cfg.moe_experts = 8;
+    cfg.moe_topk = 2;
+    cfg.moe_inter_dim = 64;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 64;
+    cfg.index_topk = 16;
+    cfg.candidate_topk_blocks = 32;
+    cfg.max_position_embeddings = 8192;
+    cfg.prefill_chunk_rows = 256;
+    cfg.engram_n_cols = 4;
+    cfg.engram_head_dim = 32;
+    cfg.dspark_num_stages = 1;
+    cfg.dspark_noise_token_id = cfg.vocab_size - 1;
+    cfg.dspark_target_layer_ids = {37, 38, 39};
+    cfg.dspark_n_routed_experts = cfg.moe_experts;
+    cfg.dspark_num_experts_per_tok = cfg.moe_topk;
+    auto model = build_mini_model(cfg, 6101u);
+    const auto attn = model.layer_key(0) + ".attn";
+    const auto stage = model.key("mtp.0");
+    insert_tensor(model.weights, stage + ".attn.wkv.weight", model.weights.get(attn + ".wkv.weight"));
+    insert_tensor(model.weights, stage + ".attn.kv_norm.weight", model.weights.get(attn + ".kv_norm.weight"));
+    insert_tensor(model.weights, stage + ".main_proj.weight",
+                  synth_array({cfg.hidden_size, 3 * cfg.hidden_size}, mx::bfloat16, 6102u, 0.08f));
+    insert_tensor(model.weights, stage + ".main_norm.weight", mx::ones({cfg.hidden_size}, mx::bfloat16));
+    const std::array<BosSinkExpertEntry, 3> sinks{{{3, 1}, {17, 5}, {30, 2}}};
+    model.enable_bos_sink_guard_for_test(sinks);
+    const SnapshotIdentity identity{6101u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const int mid = cfg.candidate_source_layer;
+
+    const auto make_session = [&] {
+        Session session(cfg);
+        session.bos_sink_guard = true;
+        return session;
+    };
+    const auto make_segment = [&](int rows, int salt, bool last) {
+        std::vector<int32_t> tokens(rows);
+        std::vector<uint8_t> images(rows);
+        for (int t = 0; t < rows; ++t) {
+            tokens[t] = (t * 17 + salt * 31) % cfg.vocab_size;
+            images[t] = (t + salt) % 29 == 0;
+        }
+        return PrefillSegment{.tokens = std::move(tokens), .is_image = std::move(images),
+                              .flush_cone = last, .emit_logits = last};
+    };
+    // Lane inputs come in caller order. The provider packs them in the lane order of the trunk.
+    const auto make_engram = [&](const std::vector<PrefillSegment>& segments, int salt) {
+        std::vector<Array> lanes;
+        for (size_t i = 0; i < segments.size(); ++i) {
+            lanes.push_back(synth_array({static_cast<int>(segments[i].tokens.size()),
+                                         cfg.engram_n_cols * cfg.engram_head_dim},
+                                        mx::bfloat16, 6200u + salt * 97 + i * 1579, 0.25f));
+        }
+        EngramBatchInput engram;
+        engram.provider = [lanes = std::move(lanes)](int, int, std::span<const size_t> order) {
+            std::vector<Array> rows;
+            for (size_t i = 0; i < lanes.size(); ++i) rows.push_back(lanes[order.empty() ? i : order[i]]);
+            return std::optional<EngramLayerInput>{{.embeddings_bf16 = mx::concatenate(rows, 0)}};
+        };
+        return engram;
+    };
+    const auto pointers = [](std::vector<Session>& sessions) {
+        std::vector<Session*> out;
+        for (auto& session : sessions) out.push_back(&session);
+        return out;
+    };
+    const auto make_group = [&](size_t width) {
+        std::vector<Session> out;
+        for (size_t i = 0; i < width; ++i) out.push_back(make_session());
+        return out;
+    };
+    const auto throws = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    // Whether the call failed because its session has a paused prefill.
+    const auto rejects_pause = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::logic_error& error) {
+            return std::string_view(error.what()) == "DeepSeek session has a paused prefill";
+        }
+        return false;
+    };
+    const auto require_same_state = [&](Session& expected, Session& actual, const std::string& label) {
+        flush_cone_tail(model, expected, vf::precision::exact);
+        flush_cone_tail(model, actual, vf::precision::exact);
+        require_true(expected.cursor == actual.cursor && expected.eng_hist == actual.eng_hist &&
+                         expected.eng_hist_image == actual.eng_hist_image,
+                     label + ": host state differs");
+        require_true(export_blocks(expected, identity) == export_blocks(actual, identity) &&
+                         export_anchor(expected, identity) == export_anchor(actual, identity),
+                     label + ": saved state differs");
+        const auto& want = expected.dspark_rings[0];
+        const auto& got = actual.dspark_rings[0];
+        require_true(want.length() == got.length() && want.valid_start() == got.valid_start() &&
+                         compare_exact_bf16(want.ring_array(), got.ring_array(), label + " DSpark ring").equal,
+                     label + ": DSpark state differs");
+    };
+    const auto require_same_decode = [&](std::vector<Session>& expected, std::vector<Session>& actual,
+                                         const std::string& label) {
+        auto want_lanes = pointers(expected), got_lanes = pointers(actual);
+        for (int step = 0; step < 2; ++step) {
+            const std::vector<int32_t> tokens(expected.size(), 61 + step);
+            Array want(0.0f), got(0.0f);
+            forward_decode_batch(model, want_lanes, tokens, nullptr, nullptr, vf::precision::exact, want);
+            forward_decode_batch(model, got_lanes, tokens, nullptr, nullptr, vf::precision::exact, got);
+            require_true(compare_exact_f32(want, got, label + " decode").equal, label + ": decode differs");
+        }
+        for (size_t i = 0; i < expected.size(); ++i) require_same_state(expected[i], actual[i], label);
+    };
+
+    // Sessions that run during a pause: one decodes and verifies, the other prefills in chunks.
+    struct Visitors {
+        std::vector<Session> decoding, prefilling;
+        int visits = 0;
+    };
+    const auto make_visitors = [&](size_t prefill_width) {
+        Visitors out{make_group(1), make_group(prefill_width)};
+        auto lanes = pointers(out.decoding);
+        std::vector<Array> logits;
+        forward_prefill_cohort(model, lanes, {make_segment(40, 91, true)}, nullptr, vf::precision::exact, true, logits);
+        return out;
+    };
+    const auto visit = [&](Visitors& visitors) {
+        auto decoding = pointers(visitors.decoding), prefilling = pointers(visitors.prefilling);
+        Array token(0.0f), verify(0.0f);
+        forward_decode_batch(model, decoding, {7 + visitors.visits}, nullptr, nullptr, vf::precision::exact, token);
+        forward_verify_step(model, *decoding[0], {11, 13, 19}, nullptr, nullptr, vf::precision::exact, 0, {}, &verify);
+        std::vector<PrefillSegment> segments;
+        for (size_t i = 0; i < prefilling.size(); ++i) {
+            segments.push_back(make_segment(33, 70 + visitors.visits + static_cast<int>(i), false));
+        }
+        std::vector<Array> logits;
+        require_true(forward_prefill_cohort(model, prefilling, segments, nullptr, vf::precision::exact, true, logits),
+                     "a call without a pause must finish");
+        ++visitors.visits;
+        return std::array{token, verify};
+    };
+
+    struct Case {
+        const char* name;
+        size_t width;
+        bool use_cone;
+        bool last;
+        bool rotate;            // Reuse the cohort in another caller order.
+        size_t visitor_width;   // Four prefilling visitors evict the paused cohort's midpoints.
+        vf::precision::Plan plan = vf::precision::exact;
+        bool every = false;     // Pause once per boundary in separate runs, instead of at all boundaries in one.
+    };
+    const std::array<Case, 10> cases{{
+        {"cone, each boundary", 1, true, true, false, 1, vf::precision::exact, true},
+        {"full trunk, each boundary", 1, false, true, false, 1, vf::precision::exact, true},
+        {"cone", 1, true, false, false, 1},
+        {"cone evicted", 1, true, true, false, 4},
+        {"cone evicted, deferred", 1, true, false, false, 4},
+        {"ragged cone", 4, true, true, true, 1},
+        {"ragged cone evicted", 4, true, true, true, 4},
+        {"ragged cone evicted, deferred", 3, true, false, true, 4},
+        {"ragged full trunk", 4, false, true, false, 1},
+        {"ragged cone with the prefill plan", 4, true, true, true, 4, vf::precision::c_ds41_prefill},
+    }};
+    for (const auto& test : cases) {
+        const int layers = test.use_cone ? mid : cfg.num_layers;
+        // Boundary 0 stands for a pause at every boundary of one chunk.
+        for (int boundary = test.every ? 1 : 0; boundary < (test.every ? layers : 1); ++boundary) {
+            const std::string label = std::string(test.name) + " boundary " + std::to_string(boundary);
+            auto expected = make_group(test.width), actual = make_group(test.width);
+            auto want_lanes = pointers(expected), got_lanes = pointers(actual);
+            auto want_visitors = make_visitors(test.visitor_width), got_visitors = make_visitors(test.visitor_width);
+            std::vector<Array> want, got;
+            size_t pauses = 0;
+            for (int chunk = 0; chunk < 3; ++chunk) {
+                std::vector<PrefillSegment> segments;
+                for (size_t i = 0; i < test.width; ++i) {
+                    segments.push_back(make_segment(131 - 9 * static_cast<int>(i), chunk * 5 + static_cast<int>(i),
+                                                    test.last && chunk == 2));
+                }
+                if (test.rotate && chunk > 0) {
+                    std::rotate(want_lanes.begin(), want_lanes.begin() + 1, want_lanes.end());
+                    std::rotate(got_lanes.begin(), got_lanes.begin() + 1, got_lanes.end());
+                }
+                const auto engram = make_engram(segments, chunk);
+                require_true(forward_prefill_cohort(model, want_lanes, segments, &engram, test.plan, test.use_cone, want),
+                             label + ": reference did not finish");
+                std::vector<int> polled;
+                PrefillPause pause{.yield = [&](int next_layer) {
+                    polled.push_back(next_layer);
+                    return chunk > 0 && (boundary == 0 || boundary == next_layer);
+                }, .trunk = nullptr};
+                while (!forward_prefill_cohort(model, got_lanes, segments, &engram, test.plan, test.use_cone, got,
+                                               &pause)) {
+                    ++pauses;
+                    require_true(pause.active(), label + ": a stopped call must hold its trunk");
+                    // Layers 1 and 14 read the two Engram tables.
+                    const int next = polled.back();
+                    require_true(pause.next_layer() == next &&
+                                     pause.next_engram_table(cfg) == (next <= 1 ? 0u : next <= 14 ? 1u : 2u),
+                                 label + ": wrong next layer or Engram table");
+                    const auto want_out = visit(want_visitors);
+                    const auto got_out = visit(got_visitors);
+                    for (size_t i = 0; i < want_out.size(); ++i) {
+                        require_true(compare_exact_f32(want_out[i], got_out[i], label + " visitor").equal,
+                                     label + ": the pause changed a visiting session");
+                    }
+                    if (test.use_cone && test.visitor_width == 4) {
+                        require_true(std::none_of(actual.begin(), actual.end(), cone_midpoint_resident),
+                                     label + ": visitors did not evict the paused cohort");
+                    }
+                }
+                require_true(!pause.active(), label + ": a finished call must release its trunk");
+                std::vector<int> boundaries(layers - 1);
+                std::iota(boundaries.begin(), boundaries.end(), 1);
+                require_true(polled == boundaries, label + ": each layer must run once");
+            }
+            require_true(pauses == (boundary == 0 ? 2u * (layers - 1) : 2u), label + ": wrong pause count");
+            if (test.last) {
+                for (size_t i = 0; i < test.width; ++i) {
+                    require_true(compare_exact_f32(want[i], got[i], label + " prefill").equal,
+                                 label + ": prefill logits differ");
+                }
+            }
+            for (size_t i = 0; i < test.width; ++i) require_same_state(expected[i], actual[i], label);
+            require_same_decode(expected, actual, label);
+            for (size_t i = 0; i < want_visitors.prefilling.size(); ++i) {
+                require_same_state(want_visitors.prefilling[i], got_visitors.prefilling[i], label + " visitor");
+            }
+            require_same_decode(want_visitors.decoding, got_visitors.decoding, label + " visitor");
+        }
+        std::printf("[prefill-pause] %s 0-ULP\n", test.name);
+        std::fflush(stdout);
+    }
+
+    // Two trunks can wait at once and finish in either order.
+    {
+        auto expected = make_group(2), actual = make_group(2);
+        std::array<PrefillPause, 2> pauses;
+        std::array<std::vector<PrefillSegment>, 2> segments;
+        std::array<std::vector<Array>, 2> want, got;
+        const auto run = [&](std::vector<Session>& group, size_t i, std::vector<Array>& out, PrefillPause* pause) {
+            std::vector<Session*> lane{&group[i]};
+            return forward_prefill_cohort(model, lane, segments[i], nullptr, vf::precision::exact, true, out, pause);
+        };
+        for (size_t i = 0; i < 2; ++i) {
+            segments[i] = {make_segment(130, 40 + static_cast<int>(i), true)};
+            run(expected, i, want[i], nullptr);
+            pauses[i].yield = [i](int next_layer) { return next_layer == 5 + static_cast<int>(i) * 6; };
+            require_true(!run(actual, i, got[i], &pauses[i]), "trunk did not pause");
+        }
+        for (size_t i : {size_t{0}, size_t{1}}) {
+            require_true(run(actual, i, got[i], &pauses[i]) &&
+                             compare_exact_f32(want[i][0], got[i][0], "two paused trunks").equal,
+                         "a second paused trunk changed logits");
+        }
+        require_same_decode(expected, actual, "two paused trunks");
+    }
+
+    // Another cohort keeps its midpoints when a cohort that lost a lane continues with the rest.
+    for (bool paused : {false, true}) {
+        const auto run = [&](std::vector<Session>& group, int salt, bool use_cone, PrefillPause* pause = nullptr) {
+            auto lanes = pointers(group);
+            std::vector<PrefillSegment> segments;
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                segments.push_back(make_segment(64, salt + static_cast<int>(i), false));
+            }
+            std::vector<Array> logits;
+            return forward_prefill_cohort(model, lanes, segments, nullptr, vf::precision::exact, use_cone, logits, pause);
+        };
+        auto reduced = make_group(2), kept = make_group(2), want_reduced = make_group(2), want_kept = make_group(2);
+        run(reduced, 50, true);
+        run(kept, 60, true);
+        run(want_reduced, 50, false);
+        run(want_kept, 60, false);
+        reduced.pop_back();
+        want_reduced.pop_back();
+        run(want_reduced, 55, false);
+        PrefillPause pause{.yield = [&](int next_layer) { return paused && next_layer == 9; }, .trunk = nullptr};
+        require_true(run(reduced, 55, true, &pause) == !paused, "wrong pause of the reduced cohort");
+        if (paused) require_true(run(reduced, 55, true, &pause), "the reduced cohort did not resume");
+        require_true(std::all_of(kept.begin(), kept.end(), cone_midpoint_resident) &&
+                         cone_midpoint_resident(reduced[0]),
+                     "lanes freed by a flush still counted against the other cohort");
+        require_same_decode(want_reduced, reduced, "reduced cohort");
+        require_same_decode(want_kept, kept, "kept cohort");
+    }
+
+    // A paused session accepts only the resume with the arguments of its call.
+    {
+        auto expected = make_group(2), actual = make_group(2);
+        auto want_lanes = pointers(expected), got_lanes = pointers(actual);
+        const std::vector<PrefillSegment> segments{make_segment(80, 3, true), make_segment(80, 4, true)};
+        std::vector<Array> want, got;
+        forward_prefill_cohort(model, want_lanes, segments, nullptr, vf::precision::exact, true, want);
+        PrefillPause pause{.yield = [](int next_layer) { return next_layer == 11; }, .trunk = nullptr};
+        const auto resume = [&](std::vector<Session*> lanes, const std::vector<PrefillSegment>& with,
+                                vf::precision::Plan plan, bool use_cone) {
+            return forward_prefill_cohort(model, lanes, with, nullptr, plan, use_cone, got, &pause);
+        };
+        require_true(!resume(got_lanes, segments, vf::precision::exact, true), "trunk did not pause");
+        auto changed = segments;
+        changed[1].tokens[7] ^= 1;
+        Array scores(0.0f);
+        std::vector<Session*> first{got_lanes[0]};
+        const auto blocks = export_blocks(expected[0], identity);
+        const auto anchor = export_anchor(expected[0], identity);
+        const Array hidden = mx::zeros({1, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16);
+        const Array pre_mix = mx::zeros({1, cfg.hc_mult}, mx::float32);
+        LaneSharedAttn shared;
+        const std::array propose{DsparkProposeLane{first[0], 5, 1}};
+        const std::vector<std::pair<const char*, std::function<void()>>> guarded{
+            {"turn commit", [&] { first[0]->commit_turn(1); }},
+            {"step commit", [&] { first[0]->commit_step(1); }},
+            {"context limit", [&] { first[0]->set_context_limit(cfg.max_position_embeddings); }},
+            {"single layer", [&] {
+                forward_prefill_layer(model, 0, hidden, pre_mix, *first[0], shared, nullptr, vf::precision::exact);
+            }},
+            {"DSpark proposal", [&] { forward_dspark_propose(model, *first[0], 5, 1); }},
+            {"DSpark proposal batch", [&] { forward_dspark_propose_batch(model, propose); }},
+            {"snapshot importer", [&] { SnapshotImporter(*first[0], anchor, identity); }},
+            {"snapshot import", [&] { import_snapshot(*first[0], blocks, anchor, identity); }},
+        };
+        for (const auto& [name, call] : guarded) {
+            require_true(rejects_pause(call), std::string("a paused session accepted: ") + name);
+        }
+        const std::vector<std::pair<const char*, std::function<void()>>> rejected{
+            {"other routing guard", [&] {
+                struct Restore {
+                    Session& session;
+                    ~Restore() { session.bos_sink_guard = true; }
+                } restore{*got_lanes[1]};
+                got_lanes[1]->bos_sink_guard = false;
+                resume(got_lanes, segments, vf::precision::exact, true);
+            }},
+            {"other tokens", [&] { resume(got_lanes, changed, vf::precision::exact, true); }},
+            {"other lane order", [&] { resume({got_lanes[1], got_lanes[0]}, segments, vf::precision::exact, true); }},
+            {"other lanes", [&] { resume({got_lanes[0], want_lanes[1]}, segments, vf::precision::exact, true); }},
+            {"other plan", [&] { resume(got_lanes, segments, vf::precision::c_ds41_prefill, true); }},
+            {"other trunk", [&] { resume(got_lanes, segments, vf::precision::exact, false); }},
+            {"new prefill", [&] {
+                forward_prefill_cohort(model, got_lanes, segments, nullptr, vf::precision::exact, true, got);
+            }},
+            {"decode", [&] {
+                forward_decode_batch(model, first, {5}, nullptr, nullptr, vf::precision::exact, scores);
+            }},
+            {"verify", [&] {
+                forward_verify_step(model, *first[0], {5, 6}, nullptr, nullptr, vf::precision::exact);
+            }},
+            {"flush", [&] { flush_cone_tail(model, *first[0], vf::precision::exact); }},
+            {"turn savepoint", [&] { first[0]->save_turn_mark(); }},
+            {"step savepoint", [&] { first[0]->save_step_mark(); }},
+            {"snapshot", [&] { export_anchor(*first[0], identity); }},
+        };
+        for (const auto& [name, call] : rejected) {
+            require_true(throws(call), std::string("a paused session accepted: ") + name);
+        }
+        require_true(pause.active() && resume(got_lanes, segments, vf::precision::exact, true),
+                     "rejected calls must leave the pause usable");
+        for (size_t i = 0; i < 2; ++i) {
+            require_true(compare_exact_f32(want[i], got[i], "resume after rejected calls").equal,
+                         "a rejected call changed the paused trunk");
+        }
+        require_same_decode(expected, actual, "resume after rejected calls");
+    }
+
+    // Cancel a paused chunk: destroy its session, or roll back to the savepoint before it.
+    for (bool step_mark : {false, true}) {
+        auto expected = make_group(1), actual = make_group(1);
+        auto want_lanes = pointers(expected), got_lanes = pointers(actual);
+        std::vector<Array> want, got;
+        const std::vector<PrefillSegment> prefix{make_segment(151, 21, true)};
+        forward_prefill_cohort(model, want_lanes, prefix, nullptr, vf::precision::exact, true, want);
+        forward_prefill_cohort(model, got_lanes, prefix, nullptr, vf::precision::exact, true, got);
+        for (int boundary : {1, 3, 9, 15, 21, 39}) {
+            const std::vector<PrefillSegment> chunk{make_segment(step_mark ? 7 : 200, 22, true)};
+            const uint64_t mark = step_mark ? actual[0].save_step_mark() : actual[0].save_turn_mark();
+            {
+                PrefillPause pause{.yield = [&](int next_layer) { return next_layer == boundary; }, .trunk = nullptr};
+                require_true(!forward_prefill_cohort(model, got_lanes, chunk, nullptr, vf::precision::exact, true, got,
+                                                     &pause),
+                             "trunk did not pause inside a savepoint");
+                require_true(rejects_pause([&] {
+                    if (step_mark) actual[0].commit_step(mark);
+                    else actual[0].commit_turn(mark);
+                }), "a paused session committed its savepoint");
+            }
+            if (step_mark) {
+                actual[0].rollback_step(mark);
+                actual[0].commit_step(mark);
+            } else {
+                actual[0].rollback_turn(mark);
+                actual[0].commit_turn(mark);
+            }
+            require_same_state(expected[0], actual[0], "rollback of a paused chunk");
+        }
+        const std::vector<PrefillSegment> next{make_segment(66, 23, true)};
+        forward_prefill_cohort(model, want_lanes, next, nullptr, vf::precision::exact, true, want);
+        forward_prefill_cohort(model, got_lanes, next, nullptr, vf::precision::exact, true, got);
+        require_true(compare_exact_f32(want[0], got[0], "prefill after rollback of a paused chunk").equal,
+                     "a cancelled chunk changed the next prefill");
+        require_same_decode(expected, actual, "rollback of a paused chunk");
+    }
+    {
+        PrefillPause pause{.yield = [](int next_layer) { return next_layer == 5; }, .trunk = nullptr};
+        const std::vector<PrefillSegment> segments{make_segment(90, 31, true)};
+        std::vector<Array> want, got;
+        {
+            auto cancelled = make_group(1);
+            auto lanes = pointers(cancelled);
+            require_true(!forward_prefill_cohort(model, lanes, segments, nullptr, vf::precision::exact, true, got, &pause),
+                         "trunk did not pause");
+        }
+        auto expected = make_group(1), actual = make_group(1);
+        auto want_lanes = pointers(expected), got_lanes = pointers(actual);
+        require_true(throws([&] {
+            forward_prefill_cohort(model, got_lanes, segments, nullptr, vf::precision::exact, true, got, &pause);
+        }), "a new session resumed the trunk of a destroyed session");
+        pause = {};
+        forward_prefill_cohort(model, want_lanes, segments, nullptr, vf::precision::exact, true, want);
+        forward_prefill_cohort(model, got_lanes, segments, nullptr, vf::precision::exact, true, got, &pause);
+        require_true(compare_exact_f32(want[0], got[0], "prefill after a destroyed paused session").equal,
+                     "a cancelled session changed the next prefill");
+        require_same_decode(expected, actual, "prefill after a destroyed paused session");
+    }
+    std::puts("[prefill-pause] resume checks, savepoint rollback and cancelled sessions passed");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -10978,6 +11419,10 @@ int main(int argc, char** argv) {
             test_dspark_copy_priority();
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--prefill-pause") {
+            test_prefill_pause_zero_ulp();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--batched-topk") {
@@ -11043,6 +11488,7 @@ int main(int argc, char** argv) {
         test_dspark_copy_priority();
         test_decode_engram_prefetch_order_and_zero_ulp();
         test_prefill_cone_width_transition_and_engram_async_eval();
+        test_prefill_pause_zero_ulp();
         test_speculative_verify_zero_ulp();
         test_single_stream_dspark_verify_zero_ulp();
         test_independent_wide_prefill_groups_resume_at_zero_ulp();

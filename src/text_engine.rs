@@ -6,8 +6,17 @@
 //! decode tick exports at most one, which bounds the copy work between two decode steps.
 //! Wall-clock deficit round robin picks the step: decode and prefill get equal device time
 //! while both have work, and all of it goes to the side that has work when the other has
-//! none. A ready lane therefore waits at most one prefill step between two decode steps, and
-//! a mixed prefill queue gives short prompts priority for a bounded number of steps.
+//! none. Prefill that has run for [`PREFILL_SLICE`] since the last decode step gives the device
+//! back even when decode owes it more time. A ready lane therefore waits for that slice and the
+//! rest of a running layer or step. A mixed prefill queue gives short prompts priority for a
+//! bounded number of steps.
+//!
+//! A device can stop a prefill step between two layers and hold it. Any step stops when its
+//! slice ends while other lanes decode, and when a running request is cancelled. A step of long
+//! prompts also stops when other work arrives, unless its long turn follows a burst of short
+//! steps. The engine holds at most one stopped step of short prompts and one of long prompts.
+//! The next turn of a class finishes its held step before any other step of that class, so every
+//! step that runs can stop. A step that nothing waits for runs whole.
 //!
 //! - Decode takes the ready lanes of one precision plan, up to the model's decode width from a
 //!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass,
@@ -41,7 +50,7 @@ use crate::{
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan, shared_prefix_boundary},
     text::{
         CohortOrder, CohortPrefill, CopyStep, DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
-        SavepointId, StreamingWeights, TextError, TextModel, TextSession,
+        PrefillPause, PrefillUntil, SavepointId, StreamingWeights, TextError, TextModel, TextSession,
     },
     vision::{DecodedImageInput, ImageEmbedding, VisionEncoder},
 };
@@ -54,6 +63,10 @@ pub const PREFILL_SHORT_TOKENS: usize = 2048;
 
 /// Consecutive mixed prefill steps without progress at the head of the long-lane rotation.
 pub const PREFILL_SHORT_BURST_LIMIT: u32 = 3;
+
+/// Device time that prefill takes after a decode step before the lanes that decode run again. A
+/// step that the device cannot stop runs to its end first.
+pub const PREFILL_SLICE: Duration = Duration::from_millis(100);
 
 /// Resolve a lane's precision plan and report an invalid candidate override.
 pub fn try_lane_plan(
@@ -304,6 +317,20 @@ pub trait Device {
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
     /// Run one cohort step of two to four greedy lanes.
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>>;
+    /// Run the next prefill step of `slots`: [`Self::prefill`] for one lane, whose outcome lists no
+    /// chunks, and [`Self::prefill_cohort`] for more. A device that can stop between two layers
+    /// calls `stop` there with the current time. When `stop` returns true, the device holds the
+    /// step and returns `None`. The next call must name the same slots, and it runs the rest.
+    /// Until then the device runs other slots, whose steps it can hold too. Closing a held slot
+    /// drops its step.
+    fn prefill_until(
+        &mut self, slots: &[usize], readout: &Readout, _stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
+        Some(match slots {
+            &[slot] => vec![self.prefill(slot, readout).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
+            _ => self.prefill_cohort(slots),
+        })
+    }
     /// Decode one greedy token for each lane. A lossy lane with non-finite logits replays the step
     /// with the exact plan. A lane that stays non-finite fails.
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>>;
@@ -398,6 +425,15 @@ pub enum Event {
     Failed { lane: LaneId, error: TextError },
 }
 
+impl Event {
+    pub fn lane(&self) -> LaneId {
+        match *self {
+            Self::Prefilled { lane, .. } | Self::Started { lane, .. } | Self::Tokens { lane, .. }
+            | Self::Captured { lane, .. } | Self::SnapshotMiss { lane } | Self::Failed { lane, .. } => lane,
+        }
+    }
+}
+
 enum Phase {
     Prefill,
     /// The next decode input.
@@ -421,6 +457,33 @@ struct Lane {
     long: bool,
 }
 
+/// What the caller can only handle between ticks. A prefill step asks between two layers.
+#[derive(Clone, Copy)]
+pub struct Interrupts<'a> {
+    /// A new request waits for admission.
+    pub arrived: &'a dyn Fn() -> bool,
+    /// A running request was cancelled.
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+/// The ready prefill lanes of each class, as one step sees them.
+#[derive(Default)]
+struct PrefillQueue {
+    /// Remaining tokens, whether the slot is before the prefill cursor, and the slot.
+    short: Vec<(usize, bool, usize)>,
+    short_slots: Vec<usize>,
+    long: Vec<usize>,
+}
+
+/// A prefill step that the device holds between two layers.
+struct PausedPrefill {
+    slots: Vec<usize>,
+    /// The step ran in the turn of the long class. Its lanes keep that class while it is held.
+    long: bool,
+    /// The step is the long turn after a burst of short steps, so arrivals do not stop it.
+    forced: bool,
+}
+
 impl Lane {
     fn remaining(&self) -> u64 {
         self.limit.saturating_sub(self.produced)
@@ -439,9 +502,15 @@ pub struct TextEngine {
     short_skip_streak: u32,
     long_prefill_cursor: usize,
     short_prefill_streak: u32,
+    /// At most one held step of each class.
+    paused: Vec<PausedPrefill>,
+    /// Events of a held step that finished between ticks. The next tick reports them.
+    settled: Vec<Event>,
     capture_cursor: usize,
     /// Decode minus prefill device time while both have work, in nanoseconds.
     balance: i128,
+    /// Prefill device time since the last decode step while lanes decode.
+    prefill_run: Duration,
     /// Lanes that failed in the last tick while their prefill cohort stayed held by peers.
     failed_cohorts: Vec<(LaneId, u64)>,
     /// The device keeps state of lanes that ended.
@@ -463,8 +532,11 @@ impl TextEngine {
             short_skip_streak: 0,
             long_prefill_cursor: 0,
             short_prefill_streak: 0,
+            paused: Vec::new(),
+            settled: Vec::new(),
             capture_cursor: 0,
             balance: 0,
+            prefill_run: Duration::ZERO,
             failed_cohorts: Vec::new(),
             retired: false,
             retired_lanes: Vec::new(),
@@ -503,10 +575,54 @@ impl TextEngine {
     }
 
     /// Close a lane. Returns its shared prefill cohort id if surviving peers still
-    /// retain that cohort's deferred workspace.
+    /// retain that cohort's deferred workspace. A held step that other lanes share runs to its
+    /// end first, because those lanes cannot continue without it. That run counts against the slice
+    /// and the class turns like the rest of the step. No later tick reports an event of a released
+    /// lane.
     pub fn release(&mut self, lane: LaneId) -> Option<u64> {
-        self.lane(lane)?;
-        self.close(lane.slot as usize)
+        let slot = lane.slot as usize;
+        if self.lane(lane).is_some()
+            && let Some(at) = self.paused.iter().position(|paused| paused.slots.contains(&slot))
+        {
+            let ready = self.ready_prefill();
+            let queue = self.prefill_queue(&ready);
+            let paused = self.paused.swap_remove(at);
+            if paused.slots.len() > 1 {
+                let both = self.decoding();
+                let start = self.device.now();
+                let readout = self.slot(paused.slots[0]).readout.clone();
+                let outcomes = self.device.prefill_until(&paused.slots, &readout, &mut |_| false)
+                    .expect("a step that nothing stops");
+                let mut events = std::mem::take(&mut self.settled);
+                let forced = paused.forced && !queue.short.is_empty();
+                self.finish_prefill(&paused.slots, outcomes, &queue, forced, false, &mut events);
+                self.settled = events;
+                self.charge(self.device.now().saturating_sub(start), both, false);
+            } else if !paused.long && !queue.long.is_empty() {
+                // The dropped step took a turn that the long lanes waited for.
+                self.short_prefill_streak += 1;
+            }
+        }
+        // The step can also have finished in the release of another lane.
+        self.settled.retain(|event| event.lane() != lane);
+        if self.lane(lane).is_none() {
+            return self.take_retained_cohort(lane);
+        }
+        self.close(slot)
+    }
+
+    /// The lanes of the prefill steps that the device holds between two layers.
+    pub fn paused(&self) -> impl Iterator<Item = LaneId> + '_ {
+        self.paused.iter().flat_map(|paused| &paused.slots).map(|&slot| self.id(slot))
+    }
+
+    fn holds(&self, slot: usize) -> bool {
+        self.held_long(slot).is_some()
+    }
+
+    /// Whether the held step of `slot` is in the long class, or `None` when no step holds it.
+    fn held_long(&self, slot: usize) -> Option<bool> {
+        self.paused.iter().find(|paused| paused.slots.contains(&slot)).map(|paused| paused.long)
     }
 
     /// Whether the device still keeps state of lanes that ended.
@@ -607,14 +723,24 @@ impl TextEngine {
 
     /// The next tick has work.
     pub fn has_work(&self) -> bool {
-        self.decoding() || self.open_slots().any(|slot| {
+        !self.paused.is_empty() || !self.settled.is_empty() || self.decoding() || self.open_slots().any(|slot| {
             let lane = self.lanes[slot].as_ref().expect("open lane");
             matches!(lane.phase, Phase::Prefill) && !lane.stalled
         })
     }
 
     pub fn tick(&mut self) -> Vec<Event> {
-        let mut events = Vec::new();
+        self.tick_until(Interrupts { arrived: &|| false, cancelled: &|| false })
+    }
+
+    /// Run one tick. Any prefill step can stop early for a cancelled request, and a step of long
+    /// prompts for an arrival. A tick that has events of a step that finished in
+    /// [`Self::release`] reports them and runs no step.
+    pub fn tick_until(&mut self, interrupts: Interrupts<'_>) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.settled);
+        if !events.is_empty() {
+            return events;
+        }
         // Prefill runs this tick when nothing decodes or prefill is owed device time. Read the
         // ready lanes again after the exports, which can fail and close lanes.
         let prefill_turn = self.ready_decode().is_empty() || self.balance > 0;
@@ -643,15 +769,26 @@ impl TextEngine {
         if run_decode {
             self.decode_step(&decode, &mut events);
         } else {
-            self.prefill_step(&prefill, &mut events);
+            let slice = both.then(|| PREFILL_SLICE.saturating_sub(self.prefill_run));
+            self.prefill_step(&prefill, slice, interrupts, &mut events);
         }
-        let spent = self.device.now().saturating_sub(start).as_nanos() as i128;
+        self.charge(self.device.now().saturating_sub(start), both, run_decode);
+        events
+    }
+
+    /// Account the device time of a step. `both` tells whether decode and prefill had work.
+    fn charge(&mut self, spent: Duration, both: bool, run_decode: bool) {
+        let nanos = spent.as_nanos() as i128;
+        self.prefill_run = if both && !run_decode { self.prefill_run + spent } else { Duration::ZERO };
         self.balance = match (both, run_decode) {
             (false, _) => 0,
-            (true, true) => self.balance + spent,
-            (true, false) => self.balance - spent,
+            (true, true) => self.balance + nanos,
+            (true, false) => self.balance - nanos,
         };
-        events
+        if self.prefill_run >= PREFILL_SLICE {
+            // The slice is over, so decode runs next. Device time it still owes is dropped.
+            self.balance = self.balance.min(0);
+        }
     }
 
     fn lane(&self, id: LaneId) -> Option<&Lane> {
@@ -720,7 +857,9 @@ impl TextEngine {
         self.open_slots()
             .filter(|&slot| {
                 let lane = self.lanes[slot].as_ref().expect("open lane");
-                matches!(lane.phase, Phase::Prefill) && !lane.stalled && !self.device.facts(slot).capture_due
+                // A held step finishes even when one of its lanes stalls.
+                matches!(lane.phase, Phase::Prefill) && (!lane.stalled || self.holds(slot))
+                    && !self.device.facts(slot).capture_due
             })
             .collect()
     }
@@ -793,36 +932,108 @@ impl TextEngine {
         }
     }
 
-    fn prefill_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
-        let mut short = Vec::new();
-        let mut short_slots = Vec::new();
-        let mut long = Vec::new();
+    /// Report the outcome of a prefill step for each lane.
+    fn settle_prefill(
+        &mut self, outcomes: Vec<(usize, Result<CohortPrefill, TextError>)>, events: &mut Vec<Event>,
+    ) {
+        let alone = outcomes.len() == 1;
+        for (slot, outcome) in outcomes {
+            match outcome {
+                Ok(CohortPrefill { chunks, seed }) => {
+                    self.slot(slot).ragged |= !chunks.is_empty();
+                    if alone || seed.is_some() || !chunks.is_empty() {
+                        self.report_prefill(slot, events);
+                    }
+                    if let Some(token) = seed {
+                        self.start(slot, token, events);
+                    }
+                }
+                Err(error) => self.prefill_error(slot, error, events),
+            }
+        }
+    }
+
+    /// Split the ready prefill lanes by class.
+    fn prefill_queue(&mut self, ready: &[usize]) -> PrefillQueue {
+        let mut queue = PrefillQueue::default();
         for &slot in ready {
             let facts = self.device.facts(slot);
             let is_short = (1..=PREFILL_SHORT_TOKENS).contains(&facts.prefill_remaining);
+            let held = self.held_long(slot);
             let lane = self.slot(slot);
             // A long lane keeps its class while it holds a cohort. Leaving the cohort near the
             // end of the prompt would make the device replay the deferred work of every lane.
-            lane.long = !is_short || (lane.long && facts.prefill_cohort.is_some());
+            // The class of a held step decides when it resumes, so its lanes keep that class.
+            lane.long = held.unwrap_or(!is_short || (lane.long && facts.prefill_cohort.is_some()));
             if lane.long {
-                long.push(slot);
+                queue.long.push(slot);
             } else {
-                short.push((facts.prefill_remaining, slot < self.prefill_cursor, slot));
-                short_slots.push(slot);
+                queue.short.push((facts.prefill_remaining, slot < self.prefill_cursor, slot));
+                queue.short_slots.push(slot);
             }
         }
+        queue
+    }
+
+    /// Settle a prefill step that ran to its end and advance the turns of both classes.
+    fn finish_prefill(
+        &mut self, group: &[usize], outcomes: Vec<Result<CohortPrefill, TextError>>, queue: &PrefillQueue,
+        forced_long: bool, forced_short: bool, events: &mut Vec<Event>,
+    ) {
+        let PrefillQueue { short_slots, long, .. } = queue;
+        let mut advanced_short = Vec::new();
+        let mut advanced_long = Vec::new();
+        let outcomes = lanes_with(group, outcomes);
+        for &(slot, ref outcome) in &outcomes {
+            // A cohort lane without chunks did not run. Failed lanes leave the queue, so they count
+            // as served for rotation.
+            if group.len() == 1 || !matches!(outcome, Ok(prefill) if prefill.chunks.is_empty()) {
+                if short_slots.binary_search(&slot).is_ok() {
+                    advanced_short.push(slot);
+                } else if long.binary_search(&slot).is_ok() {
+                    advanced_long.push(slot);
+                }
+            }
+        }
+        self.settle_prefill(outcomes, events);
+        if advance_rotation(short_slots, &mut self.short_prefill_cursor, &advanced_short) {
+            self.short_skip_streak = 0;
+        } else if !short_slots.is_empty() && !forced_long && !forced_short {
+            self.short_skip_streak += 1;
+        }
+        if advance_rotation(long, &mut self.long_prefill_cursor, &advanced_long) {
+            self.short_prefill_streak = 0;
+        } else if !long.is_empty() && !forced_long {
+            self.short_prefill_streak += 1;
+        }
+        // Lanes that change class together keep their rotation. The other class has no lane to wait.
+        if long.is_empty() {
+            self.long_prefill_cursor = self.short_prefill_cursor;
+        } else if short_slots.is_empty() {
+            self.short_prefill_cursor = self.long_prefill_cursor;
+        }
+    }
+
+    /// Run one prefill step. `slice` is the device time it takes before it stops for the lanes that
+    /// decode.
+    fn prefill_step(
+        &mut self, ready: &[usize], slice: Option<Duration>, interrupts: Interrupts<'_>, events: &mut Vec<Event>,
+    ) {
+        let mut queue = self.prefill_queue(ready);
+        let PrefillQueue { short, short_slots, long } = &mut queue;
         let mixed = !short.is_empty() && !long.is_empty();
-        let forced_long = mixed && self.short_prefill_streak >= PREFILL_SHORT_BURST_LIMIT;
+        let forced = self.paused.iter().any(|paused| paused.forced);
+        let forced_long = mixed && (forced || self.short_prefill_streak >= PREFILL_SHORT_BURST_LIMIT);
         let forced_short = mixed && !forced_long && self.short_skip_streak >= PREFILL_SHORT_BURST_LIMIT;
         let long_turn = short.is_empty() || forced_long;
         let mut candidates: Vec<_> = if long_turn {
-            rotated(&long, self.long_prefill_cursor).collect()
+            rotated(long, self.long_prefill_cursor).collect()
         } else if forced_short || !mixed {
-            rotated(&short_slots, self.short_prefill_cursor).collect()
+            rotated(short_slots, self.short_prefill_cursor).collect()
         } else {
             // Sort by remaining work. For equal prompts, put slots before the cursor last.
             short.sort_unstable();
-            short.into_iter().map(|(_, _, slot)| slot).collect()
+            short.iter().map(|&(_, _, slot)| slot).collect()
         };
         if forced_long {
             self.short_prefill_streak = 0;
@@ -830,15 +1041,18 @@ impl TextEngine {
             self.short_skip_streak = 0;
         }
         // Short lanes that join or leave a cohort of long lanes make the device replay it. Run
-        // each class in its own steps there, so the long lanes keep one cohort.
-        let split = mixed && self.device.defers_prefill();
+        // each class in its own steps there, so the long lanes keep one cohort. A held step
+        // keeps its lanes, so no other lane can join them.
+        let split = mixed && (!self.paused.is_empty() || self.device.defers_prefill());
         if mixed && !split {
             if long_turn {
-                candidates.extend(rotated(&short_slots, self.short_prefill_cursor));
+                candidates.extend(rotated(short_slots, self.short_prefill_cursor));
             } else {
-                candidates.extend(rotated(&long, self.long_prefill_cursor));
+                candidates.extend(rotated(long, self.long_prefill_cursor));
             }
         }
+        let resumed = self.paused.iter().position(|paused| paused.long == long_turn)
+            .map(|at| self.paused.swap_remove(at));
         let wide_prefill = ready.len() > MAX_BATCH && self.device.decode_width() > MAX_BATCH;
         let lead = if wide_prefill && (!mixed || (split && long_turn)) {
             candidates.iter().copied().find(|&slot| {
@@ -851,7 +1065,9 @@ impl TextEngine {
         let cohort = !facts.has_media
             && self.slot(lead).readout.greedy()
             && facts.mode.allows_certified_defaults();
-        let group: Vec<usize> = if cohort {
+        let group: Vec<usize> = if let Some(resumed) = &resumed {
+            resumed.slots.clone()
+        } else if cohort {
             std::iter::once(lead).chain(candidates.into_iter().filter(|&slot| slot != lead))
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
@@ -866,67 +1082,22 @@ impl TextEngine {
         } else {
             vec![lead]
         };
-        if !forced_long {
+        if !forced_long && resumed.is_none() {
             self.prefill_cursor = lead + 1;
         }
-        let mut advanced_short = Vec::new();
-        let mut advanced_long = Vec::new();
-        if let [slot] = group[..] {
-            if short_slots.binary_search(&slot).is_ok() {
-                advanced_short.push(slot);
-            } else if long.binary_search(&slot).is_ok() {
-                advanced_long.push(slot);
-            }
-            let readout = self.slot(slot).readout.clone();
-            match self.device.prefill(slot, &readout) {
-                Ok(Some(token)) => {
-                    self.report_prefill(slot, events);
-                    self.start(slot, token, events);
-                }
-                Ok(None) => self.report_prefill(slot, events),
-                Err(error) => self.prefill_error(slot, error, events),
-            }
-        } else {
-            let outcomes = self.device.prefill_cohort(&group);
-            for (slot, outcome) in lanes_with(&group, outcomes) {
-                // Failed lanes leave the queue, so they count as served for rotation.
-                if !matches!(&outcome, Ok(prefill) if prefill.chunks.is_empty()) {
-                    if short_slots.binary_search(&slot).is_ok() {
-                        advanced_short.push(slot);
-                    } else if long.binary_search(&slot).is_ok() {
-                        advanced_long.push(slot);
-                    }
-                }
-                match outcome {
-                    Ok(CohortPrefill { chunks, seed }) => {
-                        self.slot(slot).ragged |= !chunks.is_empty();
-                        if seed.is_some() || !chunks.is_empty() {
-                            self.report_prefill(slot, events);
-                        }
-                        if let Some(token) = seed {
-                            self.start(slot, token, events);
-                        }
-                    }
-                    Err(error) => self.prefill_error(slot, error, events),
-                }
-            }
-        }
-        if advance_rotation(&short_slots, &mut self.short_prefill_cursor, &advanced_short) {
-            self.short_skip_streak = 0;
-        } else if !short_slots.is_empty() && !forced_long && !forced_short {
-            self.short_skip_streak += 1;
-        }
-        if advance_rotation(&long, &mut self.long_prefill_cursor, &advanced_long) {
-            self.short_prefill_streak = 0;
-        } else if !long.is_empty() && !forced_long {
-            self.short_prefill_streak += 1;
-        }
-        // Lanes that change class together keep their rotation. The other class has no lane to wait.
-        if long.is_empty() {
-            self.long_prefill_cursor = self.short_prefill_cursor;
-        } else if short_slots.is_empty() {
-            self.short_prefill_cursor = self.long_prefill_cursor;
-        }
+        let readout = self.slot(group[0]).readout.clone();
+        let forced = long_turn && (forced || forced_long);
+        let start = self.device.now();
+        let mut stop = |now: Duration| {
+            (interrupts.cancelled)()
+                || (long_turn && !forced && (interrupts.arrived)())
+                || slice.is_some_and(|slice| now.saturating_sub(start) >= slice)
+        };
+        let Some(outcomes) = self.device.prefill_until(&group, &readout, &mut stop) else {
+            self.paused.push(PausedPrefill { slots: group, long: long_turn, forced });
+            return;
+        };
+        self.finish_prefill(&group, outcomes, &queue, forced_long, forced_short, events);
     }
 
     fn decode_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
@@ -1334,6 +1505,8 @@ pub struct ModelDevice<'m> {
     media_cache: MediaLruCache<Arc<ImageEmbedding>>,
     lanes: Vec<Option<ModelLane<'m>>>,
     retired: Retired<TextSession<'m>>,
+    /// The prefill steps held between two layers, with their slots.
+    paused: Vec<(Vec<usize>, PrefillPause)>,
     origin: Instant,
 }
 
@@ -1352,6 +1525,7 @@ impl<'m> ModelDevice<'m> {
             media_cache: MediaLruCache::new(Self::MEDIA_CACHE_MAX_ENTRIES, Self::MEDIA_CACHE_MAX_BYTES),
             lanes: Vec::new(),
             retired: Retired::default(),
+            paused: Vec::new(),
             origin: Instant::now(),
         }
     }
@@ -1613,6 +1787,7 @@ impl Device for ModelDevice<'_> {
     }
 
     fn close(&mut self, slot: usize) {
+        self.paused.retain(|(slots, _)| !slots.contains(&slot));
         self.lanes[slot] = None;
     }
 
@@ -1663,6 +1838,32 @@ impl Device for ModelDevice<'_> {
         match model.prefill_cohort_with_order(&mut sessions, CohortOrder::Fair) {
             Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
             Err(error) => slots.iter().map(|_| Err(error.clone())).collect(),
+        }
+    }
+
+    fn prefill_until(
+        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
+        let (origin, model) = (self.origin, self.model);
+        let mut poll = || stop(origin.elapsed());
+        let held = self.paused.iter().position(|(held, _)| held == slots);
+        let mut pause = held.map(|at| self.paused.swap_remove(at).1).unwrap_or_default();
+        let until = PrefillUntil { pause: &mut pause, poll: &mut poll };
+        let outcomes = if let &[slot] = slots {
+            self.lane_mut(slot).session.prefill_step_until(&readout.spec, readout.mask_words(), until)
+                .map(|seed| seed.map(|seed| vec![CohortPrefill { chunks: Vec::new(), seed }]))
+        } else {
+            let mut lanes = self.group(slots);
+            let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
+            model.prefill_cohort_until(&mut sessions, CohortOrder::Fair, Some(until))
+        };
+        match outcomes {
+            Ok(Some(outcomes)) => Some(outcomes.into_iter().map(Ok).collect()),
+            Ok(None) => {
+                self.paused.push((slots.to_vec(), pause));
+                None
+            }
+            Err(error) => Some(slots.iter().map(|_| Err(error.clone())).collect()),
         }
     }
 
@@ -1852,6 +2053,8 @@ mod tests {
     enum Call {
         Prefill(usize),
         Cohort(Vec<usize>),
+        /// The slots of a step that stopped and the layers it ran so far.
+        Pause(Vec<usize>, usize),
         Decode(Vec<usize>),
         Sampled(usize),
         SampledBatch(Vec<usize>),
@@ -1959,6 +2162,14 @@ mod tests {
         started_cohorts: Rc<RefCell<Vec<u64>>>,
         /// The id of every cohort whose deferred work the device ran before a lane finished.
         replayed_cohorts: Rc<RefCell<Vec<u64>>>,
+        /// Layers of a prefill step that can stop between them. Each costs 10 ms (off when zero).
+        layers: usize,
+        /// What a greedy decode step costs (10 ms when unset).
+        decode_cost: Option<Duration>,
+        /// The slots of each stopped step and the layers it ran.
+        held: Vec<(Vec<usize>, usize)>,
+        /// How often a prefill step asked whether to stop.
+        polls: Rc<RefCell<usize>>,
     }
 
     impl Fake {
@@ -2100,6 +2311,7 @@ mod tests {
         }
         fn close(&mut self, slot: usize) {
             self.calls.borrow_mut().push(Call::Close(slot));
+            self.held.retain(|(slots, _)| !slots.contains(&slot));
             self.lanes[slot] = None;
         }
         fn retire(&mut self, slot: usize) -> bool {
@@ -2151,6 +2363,30 @@ mod tests {
                 has_media: lane.has_media && lane.cursor < lane.prompt,
             }
         }
+        fn prefill_until(
+            &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+        ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
+            let held = self.held.iter().position(|(held, _)| held == slots);
+            let mut layer = held.map_or(0, |at| self.held.swap_remove(at).1);
+            assert!(
+                !self.held.iter().any(|(held, _)| slots.iter().any(|slot| held.contains(slot))),
+                "a held lane joined another step",
+            );
+            while layer + 1 < self.layers {
+                layer += 1;
+                self.clock += Duration::from_millis(10);
+                *self.polls.borrow_mut() += 1;
+                if stop(self.clock) {
+                    self.calls.borrow_mut().push(Call::Pause(slots.to_vec(), layer));
+                    self.held.push((slots.to_vec(), layer));
+                    return None;
+                }
+            }
+            Some(match slots {
+                &[slot] => vec![self.prefill(slot, readout).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
+                _ => self.prefill_cohort(slots),
+            })
+        }
         fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
             self.calls.borrow_mut().push(Call::Prefill(slot));
             self.clock += Duration::from_millis(50);
@@ -2182,7 +2418,7 @@ mod tests {
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
-            self.clock += Duration::from_millis(10);
+            self.clock += self.decode_cost.unwrap_or(Duration::from_millis(10));
             let leaves_mtp = lanes.len() == 4
                 && lanes.iter().all(|&(slot, _)| self.facts(slot).plan == Plan::C_QWEN_WIDE_M4);
             lanes.iter().map(|&(slot, _)| {
@@ -2382,6 +2618,312 @@ mod tests {
             Event::Tokens { lane: id, tokens } if *id == lane => tokens.clone(),
             _ => Vec::new(),
         }).collect()
+    }
+
+    /// A device with 40-layer prefill steps of 1024 tokens that can stop between layers.
+    fn layered() -> Fake {
+        Fake { chunk_rows: Some(1024), layers: 40, ..Fake::default() }
+    }
+
+    fn on_arrival(arrived: &dyn Fn() -> bool) -> Interrupts<'_> {
+        Interrupts { arrived, cancelled: &|| false }
+    }
+
+    fn auto(prompt: usize, limit: u64) -> LaneSpec {
+        spec(prompt, limit, PrecisionMode::Auto, true, false)
+    }
+
+    #[test]
+    fn a_long_step_runs_whole_while_nothing_waits() {
+        let (mut engine, calls) = engine_with(layered());
+        let long = engine.admit(auto(5000, 3)).unwrap().0;
+        let events = run(&mut engine);
+        assert_eq!(tokens_of(&events, long), [1, 2, 3]);
+        let calls = calls.borrow();
+        assert_eq!(calls[..5], [0; 5].map(Call::Prefill));
+        assert!(calls[5..].iter().all(|call| *call == Call::Decode(vec![0])));
+    }
+
+    #[test]
+    fn an_arrival_stops_a_long_step_and_a_short_prompt_runs_first() {
+        for (lanes, held) in [(1, vec![0]), (3, vec![0, 1, 2])] {
+            let device = layered();
+            let polls = device.polls.clone();
+            let (mut engine, calls) = engine_with(device);
+            let long: Vec<_> = (0..lanes).map(|_| engine.admit(auto(5000, 1)).unwrap().0).collect();
+            let events = engine.tick_until(on_arrival(&|| *polls.borrow() >= 5));
+            assert!(events.is_empty());
+            assert_eq!(engine.paused().collect::<Vec<_>>(), long);
+            let short = engine.admit(auto(300, 1)).unwrap().0;
+            // Another long prompt waits until the held step ends.
+            engine.admit(auto(5000, 1)).unwrap();
+            assert_eq!(tokens_of(&engine.tick(), short), [lanes as u32 * 1000 + 1]);
+            assert_eq!(engine.paused().count(), lanes);
+            engine.release(short);
+            engine.tick();
+            assert_eq!(engine.paused().count(), 0);
+            let step = if lanes == 1 { Call::Prefill(0) } else { Call::Cohort(held.clone()) };
+            assert_eq!(calls.borrow()[..], [
+                Call::Pause(held, 5), Call::Prefill(lanes), Call::Close(lanes), step,
+            ]);
+            let events = run(&mut engine);
+            for lane in long {
+                assert_eq!(tokens_of(&events, lane), [lane.slot * 1000 + 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_of_short_arrivals_leaves_long_steps_their_turn() {
+        let (mut engine, calls) = engine_with(Fake { cohorts: Some(Cohorts::default()), ..layered() });
+        engine.admit(auto(5000, 1)).unwrap();
+        for _ in 0..60 {
+            for event in engine.tick_until(on_arrival(&|| true)) {
+                if let Event::Started { lane, .. } = event {
+                    engine.release(lane);
+                }
+            }
+            if engine.open_slots().count() == 0 {
+                break;
+            }
+            if engine.open_slots().all(|slot| slot == 0) {
+                engine.admit(auto(300, 1)).unwrap();
+            }
+        }
+        let calls = calls.borrow();
+        let long: Vec<_> = calls.iter().enumerate().filter(|(_, call)| **call == Call::Prefill(0)).map(|(i, _)| i).collect();
+        assert_eq!(long.len(), 5, "{calls:?}");
+        for pair in long.windows(2) {
+            let shorts = calls[pair[0] + 1..pair[1]].iter().filter(|call| **call == Call::Prefill(1)).count();
+            assert!(shorts <= PREFILL_SHORT_BURST_LIMIT as usize, "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn a_prefill_step_stops_for_decode_after_its_share_of_device_time() {
+        let (mut engine, calls) = engine_with(layered());
+        let live = engine.admit(auto(100, 1000)).unwrap().0;
+        engine.tick();
+        // The last chunk leaves the long class, because this device holds no cohort.
+        let long = engine.admit(auto(5000, 1)).unwrap().0;
+        let (mut prefill, mut decode) = (Duration::ZERO, Duration::ZERO);
+        let mut events = Vec::new();
+        while tokens_of(&events, long).is_empty() {
+            let before = (engine.device.now(), calls.borrow().len());
+            events.extend(engine.tick());
+            let spent = engine.device.now() - before.0;
+            if matches!(calls.borrow()[before.1], Call::Decode(_)) {
+                decode += spent;
+            } else {
+                // The final layer of a step costs the fake device 50 ms.
+                assert!(spent <= PREFILL_SLICE + Duration::from_millis(60), "{spent:?}");
+                prefill += spent;
+            }
+        }
+        assert!(prefill.abs_diff(decode) <= 2 * PREFILL_SLICE, "{prefill:?} {decode:?}");
+        assert!(!tokens_of(&events, live).is_empty());
+        assert_eq!(calls.borrow().iter().filter(|call| **call == Call::Prefill(1)).count(), 5);
+    }
+
+    /// A decode step longer than the slice leaves prefill with owed time. Decode still runs after
+    /// each slice, also while a short and a long step are both held.
+    #[test]
+    fn decode_runs_after_each_slice_when_it_costs_more_than_one() {
+        let (mut engine, calls) = engine_with(Fake { decode_cost: Some(Duration::from_millis(300)), ..layered() });
+        let live = engine.admit(auto(100, 1000)).unwrap().0;
+        engine.tick();
+        let long = engine.admit(auto(5000, 1)).unwrap().0;
+        let mut short = None;
+        let (mut events, mut waited, mut both_held) = (Vec::new(), Duration::ZERO, false);
+        while tokens_of(&events, long).is_empty() {
+            if short.is_none() && engine.paused().count() == 1 {
+                short = Some(engine.admit(auto(300, 1)).unwrap().0);
+            }
+            let before = (engine.device.now(), calls.borrow().len());
+            events.extend(engine.tick());
+            if matches!(calls.borrow()[before.1], Call::Decode(_)) {
+                waited = Duration::ZERO;
+            } else {
+                waited += engine.device.now() - before.0;
+                // The final layer of a step costs the fake device 50 ms.
+                assert!(waited <= PREFILL_SLICE + Duration::from_millis(50), "{waited:?}");
+            }
+            both_held |= engine.paused().count() == 2;
+        }
+        assert!(both_held, "{:?}", calls.borrow());
+        assert_eq!(tokens_of(&events, short.unwrap()), [2001]);
+        assert!(!tokens_of(&events, live).is_empty());
+    }
+
+    /// The long turn after a burst of short steps ignores an arrival and stops for a cancelled
+    /// client at the same layer.
+    #[test]
+    fn a_forced_long_step_stops_for_a_cancelled_request_and_not_for_an_arrival() {
+        for cancel in [false, true] {
+            let device = Fake { cohorts: Some(Cohorts::default()), ..layered() };
+            let polls = device.polls.clone();
+            let (mut engine, calls) = engine_with(device);
+            let long = engine.admit(auto(5000, 1)).unwrap().0;
+            engine.tick_until(on_arrival(&|| true));
+            engine.admit(auto(8000, 1)).unwrap();
+            engine.short_prefill_streak = PREFILL_SHORT_BURST_LIMIT;
+            engine.admit(auto(300, 1)).unwrap();
+            calls.borrow_mut().clear();
+            let at = *polls.borrow() + 5;
+            let signal = || *polls.borrow() >= at;
+            let quiet = || false;
+            let interrupts = if cancel {
+                Interrupts { arrived: &quiet, cancelled: &signal }
+            } else {
+                Interrupts { arrived: &signal, cancelled: &quiet }
+            };
+            engine.tick_until(interrupts);
+            if cancel {
+                assert_eq!(calls.borrow()[..], [Call::Pause(vec![0], 6)]);
+                engine.release(long);
+                assert_eq!(engine.paused().count(), 0);
+                assert_eq!(calls.borrow()[1..], [Call::Close(0)]);
+            } else {
+                assert_eq!(calls.borrow()[..], [Call::Prefill(0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_request_stops_a_short_step() {
+        let (mut engine, calls) = engine_with(layered());
+        let lane = engine.admit(auto(300, 1)).unwrap().0;
+        engine.tick_until(on_arrival(&|| true));
+        assert_eq!(calls.borrow()[..], [Call::Prefill(0)]);
+        engine.release(lane);
+        let lane = engine.admit(auto(300, 1)).unwrap().0;
+        calls.borrow_mut().clear();
+        engine.tick_until(Interrupts { arrived: &|| false, cancelled: &|| true });
+        assert_eq!(engine.paused().collect::<Vec<_>>(), [lane]);
+        engine.release(lane);
+        assert_eq!(calls.borrow()[..], [Call::Pause(vec![0], 1), Call::Close(0)]);
+        assert!(!engine.has_work());
+    }
+
+    /// The first release finishes the held step for the other lanes. A later release drops the
+    /// events of its own lane, and the next tick reports the rest before it runs a step.
+    #[test]
+    fn repeated_releases_of_a_held_cohort_leave_only_the_events_of_open_lanes() {
+        // The last chunk gives every lane its first token, and lane 2 can fail in it.
+        for fail in [None, Some((2, 3000))] {
+            let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(3000), fail_cohort: fail, ..layered() });
+            let lanes: Vec<_> = (0..4).map(|_| engine.admit(auto(3000, 1)).unwrap().0).collect();
+            engine.tick_until(on_arrival(&|| true));
+            assert_eq!(engine.paused().count(), 4);
+            for lane in &lanes[..3] {
+                assert_eq!(engine.release(*lane), None);
+                assert_eq!(engine.release(*lane), None, "a second release of one lane");
+            }
+            engine.admit(auto(3000, 1)).unwrap();
+            let steps = calls.borrow().len();
+            let events = engine.tick();
+            assert_eq!(calls.borrow().len(), steps, "a step ran before the settled events");
+            assert!(events.iter().all(|event| event.lane() == lanes[3]), "{events:?}");
+            assert_eq!(tokens_of(&events, lanes[3]), [3001]);
+        }
+    }
+
+    /// The rest of a held step that a release runs counts against the slice, so decode runs next.
+    #[test]
+    fn decode_runs_after_a_release_that_finished_a_held_step() {
+        let (mut engine, calls) = engine_with(Fake { decode_cost: Some(Duration::from_millis(300)), ..layered() });
+        engine.admit(auto(100, 1000)).unwrap();
+        engine.tick();
+        let lanes: Vec<_> = (0..2).map(|_| engine.admit(auto(5000, 1)).unwrap().0).collect();
+        calls.borrow_mut().clear();
+        engine.tick();
+        engine.tick_until(Interrupts { arrived: &|| false, cancelled: &|| true });
+        assert!(engine.balance > 0, "decode owes prefill device time");
+        engine.release(lanes[0]);
+        while calls.borrow().len() < 5 {
+            engine.tick();
+        }
+        assert_eq!(calls.borrow()[..], [
+            Call::Decode(vec![0]), Call::Pause(vec![1, 2], 1), Call::Cohort(vec![1, 2]), Call::Close(1),
+            Call::Decode(vec![0]),
+        ]);
+    }
+
+    /// Short steps that end in a release count toward the burst limit, whether the release
+    /// finishes the step for a peer or drops it.
+    #[test]
+    fn short_steps_that_a_release_ends_leave_the_long_lane_its_turn() {
+        for width in [1, 2] {
+            let (mut engine, calls) = engine_with(Fake { cohorts: Some(Cohorts::default()), ..layered() });
+            engine.admit(auto(5000, 1)).unwrap();
+            for burst in 1..=PREFILL_SHORT_BURST_LIMIT {
+                let lanes: Vec<_> = (0..width).map(|_| engine.admit(auto(300, 1)).unwrap().0).collect();
+                engine.tick_until(Interrupts { arrived: &|| false, cancelled: &|| true });
+                // The rotation decides which lane leads the step.
+                assert_eq!(engine.paused().count(), width);
+                assert!(engine.paused().all(|lane| lanes.contains(&lane)));
+                engine.release(lanes[0]);
+                assert_eq!(engine.short_prefill_streak, burst, "width {width}");
+                for lane in &lanes[1..] {
+                    assert_eq!(tokens_of(&engine.tick(), *lane).len(), 1);
+                    engine.release(*lane);
+                }
+            }
+            for _ in 0..width {
+                engine.admit(auto(300, 1)).unwrap();
+            }
+            calls.borrow_mut().clear();
+            engine.tick();
+            assert_eq!(calls.borrow()[..], [Call::Prefill(0)], "width {width}");
+        }
+    }
+
+    #[test]
+    fn releasing_a_held_lane_drops_its_step_or_finishes_it_for_its_peers() {
+        let (mut engine, calls) = engine_with(layered());
+        let lone = engine.admit(auto(5000, 1)).unwrap().0;
+        engine.tick_until(on_arrival(&|| true));
+        engine.release(lone);
+        assert!(!engine.has_work());
+        assert_eq!(calls.borrow()[..], [Call::Pause(vec![0], 1), Call::Close(0)]);
+
+        let (mut engine, calls) = engine_with(layered());
+        let lanes: Vec<_> = (0..3).map(|_| engine.admit(auto(5000, 1)).unwrap().0).collect();
+        engine.tick_until(on_arrival(&|| true));
+        engine.release(lanes[1]);
+        assert_eq!(calls.borrow()[..], [Call::Pause(vec![0, 1, 2], 1), Call::Cohort(vec![0, 1, 2]), Call::Close(1)]);
+        assert_eq!(engine.paused().count(), 0);
+        let events = run(&mut engine);
+        assert!(events.iter().all(|event| event.lane() != lanes[1]));
+        for lane in [lanes[0], lanes[2]] {
+            let progress: Vec<_> = events.iter().filter_map(|event| match event {
+                Event::Prefilled { lane: id, completed, .. } if *id == lane => Some(*completed),
+                _ => None,
+            }).collect();
+            assert_eq!(progress, [1024, 2048, 3072, 4096, 5000]);
+            assert_eq!(tokens_of(&events, lane), [lane.slot * 1000 + 1]);
+        }
+
+        // A lane that fails while the step finishes leaves its peer running.
+        let (mut engine, _) = engine_with(Fake { fail_cohort: Some((0, 1024)), ..layered() });
+        let lanes: Vec<_> = (0..2).map(|_| engine.admit(auto(5000, 1)).unwrap().0).collect();
+        engine.tick_until(on_arrival(&|| true));
+        assert_eq!(engine.release(lanes[0]), None);
+        assert_eq!(tokens_of(&run(&mut engine), lanes[1]), [1001]);
+    }
+
+    #[test]
+    fn a_held_step_finishes_after_its_lane_stalls() {
+        let (mut engine, calls) = engine_with(layered());
+        let lane = engine.admit(auto(5000, 1)).unwrap().0;
+        engine.tick_until(on_arrival(&|| true));
+        engine.set_stalled(lane, true);
+        assert!(engine.has_work());
+        engine.tick();
+        assert_eq!(calls.borrow()[..], [Call::Pause(vec![0], 1), Call::Prefill(0)]);
+        assert!(!engine.has_work());
+        engine.set_stalled(lane, false);
+        assert_eq!(tokens_of(&run(&mut engine), lane), [1]);
     }
 
     #[test]
@@ -2634,14 +3176,14 @@ mod tests {
         let short = engine.admit(spec(2048, 1, PrecisionMode::Auto, true, false)).unwrap().0;
         let mut events = Vec::new();
         for _ in 0..2 {
-            engine.prefill_step(&[short.slot as usize], &mut events);
+            engine.prefill_step(&[short.slot as usize], None, on_arrival(&|| false), &mut events);
         }
         assert_eq!(tokens_of(&events, short).len(), 1);
         assert_eq!(*started.borrow(), [1, 2, 3]);
         assert!(replayed.borrow().is_empty());
         // A long prompt still gets a cone, and pays with the oldest one.
         let long = engine.admit(spec(16 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
-        engine.prefill_step(&[long.slot as usize], &mut events);
+        engine.prefill_step(&[long.slot as usize], None, on_arrival(&|| false), &mut events);
         assert_eq!(*started.borrow(), [1, 2, 3, 4]);
         assert_eq!(*replayed.borrow(), [1]);
     }
@@ -3048,7 +3590,7 @@ mod tests {
         let mut events = Vec::new();
         for _ in 0..8 {
             let ready: Vec<_> = (0..8).filter(|&slot| matches!(engine.slot(slot).phase, Phase::Prefill)).collect();
-            engine.prefill_step(&ready, &mut events);
+            engine.prefill_step(&ready, None, on_arrival(&|| false), &mut events);
         }
         let groups: Vec<_> = calls.borrow().iter().filter_map(|call| match call {
             Call::Cohort(slots) => Some(slots.clone()),
@@ -3073,7 +3615,7 @@ mod tests {
             }
             let mut events = Vec::new();
             for group in slots.chunks(MAX_PREFILL_LANES) {
-                engine.prefill_step(group, &mut events);
+                engine.prefill_step(group, None, on_arrival(&|| false), &mut events);
             }
             assert!(calls.borrow().iter().filter_map(|call| {
                 if let Call::Cohort(slots) = call { Some(slots.len()) } else { None }

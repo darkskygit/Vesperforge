@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -171,6 +172,29 @@ struct PrefillSegment {
     // Let a new cone replay the deferred work of other sessions when every cone lane is taken.
     // A step runs its whole trunk instead when no segment allows it.
     bool replay_others = true;
+
+    bool operator==(const PrefillSegment&) const = default;
+};
+
+// The trunk of one forward_prefill_cohort call, held at a layer boundary.
+struct PrefillTrunk;
+
+// Lets a caller run other sessions in the middle of a prefill chunk. The trunk calls `yield`
+// after each layer except its last. When `yield` returns true, the call submits the work so
+// far, stores the trunk here and returns false. To resume, repeat the call with equal
+// arguments. Each call runs at least one layer. A false `yield` adds no evaluation.
+// Between the calls, other sessions can prefill, decode and verify. The paused sessions reject
+// every use except the resume and a rollback to an active savepoint. The pause owns no
+// session, so to cancel, drop it and then reset, destroy or roll back its sessions.
+struct PrefillPause {
+    std::function<bool(int next_layer)> yield;
+    std::shared_ptr<PrefillTrunk> trunk;
+
+    bool active() const { return trunk != nullptr; }
+    // The first layer that has not run, or zero without a trunk.
+    int next_layer() const;
+    // The first Engram table that the chunk has not read, or the table count after the last read.
+    size_t next_engram_table(const Config& config) const;
 };
 
 // One layer of a one-lane text prefill without DS_CONE: the rows of `h` and `pre_mix`
@@ -209,13 +233,15 @@ Array forward_prefill_multimodal(const Model& model,
 // Prefill a ragged cohort of W >= 1 sessions sharing weights in one pass.
 // `out_logits` receives one [1, vocab_size] (or [len, vocab_size] if full_logits)
 // FP32 array per session that emits logits. Other entries hold a scalar placeholder.
-void forward_prefill_cohort(const Model& model,
+// Returns false when `pause` stopped the trunk before the chunk finished.
+bool forward_prefill_cohort(const Model& model,
                             std::vector<Session*>& sessions,
                             const std::vector<PrefillSegment>& segments,
                             const EngramBatchInput* engram_inputs,
                             vf::precision::Plan plan,
                             bool use_cone,
-                            std::vector<Array>& out_logits);
+                            std::vector<Array>& out_logits,
+                            PrefillPause* pause = nullptr);
 
 // Decode one token per session across W >= 1 active sessions sharing weights.
 // Preserves 0-ULP parity against W = 1 when plan is exact. Greedy decode can opt into

@@ -125,7 +125,7 @@ struct DeepSeekEngramLane {
 
 using DeepSeekEngramRead = bool (*)(const void*, uint32_t, const DeepSeekEngramLane*,
                                   size_t, bool, uint8_t*, uint8_t*, uint8_t*, uint8_t*, char*, size_t);
-using DeepSeekEngramPrefetch = void (*)(const void*, const DeepSeekEngramLane*, size_t, bool);
+using DeepSeekEngramPrefetch = void (*)(const void*, uint32_t table, const DeepSeekEngramLane*, size_t, bool);
 
 struct Model {
     mutable Weights weights;
@@ -143,7 +143,7 @@ struct Model {
     bool bailing_finished = false;
     const void* deepseek_reader = nullptr;
     DeepSeekEngramRead deepseek_read = nullptr;
-    DeepSeekEngramPrefetch deepseek_prefetch_first = nullptr;
+    DeepSeekEngramPrefetch deepseek_prefetch = nullptr;
     uint32_t deepseek_engram_bits = 0;
     uint32_t deepseek_engram_group_size = 0;
     bool deepseek_cone = false;
@@ -1330,15 +1330,20 @@ inline uint32_t read_scores(const Array& scores, std::span<float> logits) {
     return read_scores(scores, logits, [](const auto&... outputs) { mx::eval(outputs...); });
 }
 
+// `next_table` is the first table that a prefill chunk has not read. A resumed chunk can be past
+// both tables, and then no read may start for it.
 dsv41::EngramBatchInput deepseek_engram(
-    const Model& model, std::span<const DeepSeekEngramLane> lanes, bool prefill = false) {
+    const Model& model, std::span<const DeepSeekEngramLane> lanes, bool prefill = false, size_t next_table = 0) {
     std::function<void()> prefetch_decode;
-    if (model.deepseek_prefetch_first != nullptr) {
+    if (model.deepseek_prefetch != nullptr) {
         if (prefill) {
-            model.deepseek_prefetch_first(model.deepseek_reader, lanes.data(), lanes.size(), true);
+            if (next_table < model.deepseek->config.engram_layers.size()) {
+                model.deepseek_prefetch(model.deepseek_reader, static_cast<uint32_t>(next_table), lanes.data(),
+                                        lanes.size(), true);
+            }
         } else {
             prefetch_decode = [&model, lanes] {
-                model.deepseek_prefetch_first(model.deepseek_reader, lanes.data(), lanes.size(), false);
+                model.deepseek_prefetch(model.deepseek_reader, 0, lanes.data(), lanes.size(), false);
             };
         }
     }
@@ -2640,7 +2645,8 @@ struct DeepSeekLookahead {
 };
 
 void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segments,
-                    std::span<uint32_t> seeds, std::span<const DeepSeekLookahead> lookahead = {}) {
+                    std::span<uint32_t> seeds, std::span<const DeepSeekLookahead> lookahead = {},
+                    dsv41::PrefillPause* pause = nullptr) {
     if (segments.empty() || segments.size() > 16) {
         throw std::invalid_argument("invalid prefill cohort size");
     }
@@ -2756,7 +2762,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
                 throw std::invalid_argument("DeepSeek multimodal sessions do not support cohort prefill");
             }
             const std::span tokens(segment.tokens, segment.rows);
-            deepseek_validate(*state, tokens, segment.positions, true);
+            // A resumed trunk compares its segments with the ones validated before the pause.
+            if (!pause || !pause->active()) deepseek_validate(*state, tokens, segment.positions, true);
             auto& session = *state->deepseek;
             sessions.push_back(&session);
             const bool emit = (segment.flags & vf_cohort_emit_seed) != 0;
@@ -2774,10 +2781,13 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             }
             lanes.push_back(lane);
         }
-        const auto engram = deepseek_engram(model, lanes, true);
+        const auto engram = deepseek_engram(model, lanes, true,
+                                            pause ? pause->next_engram_table(model.deepseek->config) : 0);
         std::vector<Array> scores;
-        dsv41::forward_prefill_cohort(*model.deepseek, sessions, inputs, &engram,
-                                     plan, model.deepseek_cone, scores);
+        if (!dsv41::forward_prefill_cohort(*model.deepseek, sessions, inputs, &engram,
+                                           plan, model.deepseek_cone, scores, pause)) {
+            return;
+        }
         for (size_t i = 0; i < segments.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
                 seeds[i] = read_scores(scores[i], {});
@@ -6703,7 +6713,7 @@ void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead re
     auto& model = *static_cast<vf::Model*>(handle);
     model.deepseek_reader = reader;
     model.deepseek_read = read;
-    model.deepseek_prefetch_first = prefetch_decode;
+    model.deepseek_prefetch = prefetch_decode;
     model.deepseek_engram_bits = engram_bits;
     model.deepseek_engram_group_size = engram_group_size;
     model.deepseek_identity.weight_digest = weight_digest;
@@ -7999,9 +8009,10 @@ extern "C" void vf_dsv41_session_set_bos_sink_guard(void* handle, bool enabled) 
 
 extern "C" int vf_dsv41_cohort_prefill_p(
     const VfCohortSegment* segments, const vf::DeepSeekLookahead* lookahead, size_t count,
-    uint32_t* seeds, uint32_t plan, char* error, size_t capacity) noexcept {
+    uint32_t* seeds, uint32_t plan, bool (*yield)(void*), void* context, void** paused,
+    char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!segments || !lookahead || !count || !segments[0].session) {
+        if (!segments || !lookahead || !count || !segments[0].session || (yield && !paused)) {
             throw std::invalid_argument("missing DeepSeek prefill cohort");
         }
         const auto& model = static_cast<vf::Session*>(segments[0].session)->model;
@@ -8009,8 +8020,29 @@ extern "C" int vf_dsv41_cohort_prefill_p(
             throw std::invalid_argument("DeepSeek cohort needs a DeepSeek model");
         }
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::prefill, nullptr, 0));
-        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count});
+        if (!paused) {
+            vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count});
+            return;
+        }
+        // A failed call drops the trunk, so its sessions need a reset.
+        std::unique_ptr<vf::dsv41::PrefillPause> pause(
+            static_cast<vf::dsv41::PrefillPause*>(std::exchange(*paused, nullptr)));
+        if (!pause) pause = std::make_unique<vf::dsv41::PrefillPause>();
+        pause->yield = [&](int) { return yield && yield(context); };
+        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count}, pause.get());
+        pause->yield = nullptr;
+        if (pause->active()) *paused = pause.release();
     });
+}
+
+// The first Engram table that the paused chunk of `session` has not read.
+extern "C" size_t vf_dsv41_prefill_pause_next_table(const void* paused, const void* session) noexcept {
+    return static_cast<const vf::dsv41::PrefillPause*>(paused)->next_engram_table(
+        static_cast<const vf::Session*>(session)->deepseek->config);
+}
+
+extern "C" void vf_dsv41_prefill_pause_free(void* paused) noexcept {
+    delete static_cast<vf::dsv41::PrefillPause*>(paused);
 }
 
 extern "C" bool vf_inkling2_dspark_ready(const void* handle) noexcept {

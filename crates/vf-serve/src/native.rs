@@ -2927,6 +2927,11 @@ impl Device for OwnedDevice {
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
         self.with_dependent_mut(|_, device| device.prefill_cohort(slots))
     }
+    fn prefill_until(
+        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> Option<Vec<std::result::Result<CohortPrefill, TextError>>> {
+        self.with_dependent_mut(|_, device| device.prefill_until(slots, readout, stop))
+    }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
         self.with_dependent_mut(|_, device| device.decode(lanes))
     }
@@ -3083,6 +3088,11 @@ impl Device for ArbiterDevice {
     }
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
         self.inner_mut().prefill_cohort(slots)
+    }
+    fn prefill_until(
+        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> Option<Vec<std::result::Result<CohortPrefill, TextError>>> {
+        self.inner_mut().prefill_until(slots, readout, stop)
     }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
         self.inner_mut().decode(lanes)

@@ -151,6 +151,15 @@ to release their midpoint buffers. A lane with at most 2,048 prompt tokens
 left never forces that replay. When four lanes already hold deferred chunks,
 its step runs the full trunk and defers nothing. The MLX buffer cache limit drops from
 `1.5 GiB` during prefill to `1.0 GiB` during decode.
+The prefill trunk submits each layer to the GPU without waiting for it.
+The native prefill call accepts a `PrefillPause`, which can stop the trunk after
+any layer, let other sessions run and resume at `0 ULP`. A paused chunk holds
+its hidden states: `160 MiB` for 4,096 rows at a hidden size of 5,120. The
+scheduler can hold one short and one long step, so two such chunks can wait at
+once. A resumed chunk needs the same sessions, tokens, plan and BOS sink guards,
+and it prefetches only the Engram tables that its next layers still read. The
+deferred decoder replay cannot stop. `docs/runtime.md` describes when the
+scheduler stops a step.
 The wide single-lane interface and CLI start with a four-token copy draft
 limit. Accepting the full limit advances it to eight and then fifteen drafts.
 A partial hit that accepts at least four drafts keeps the accepted count.

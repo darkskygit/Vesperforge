@@ -893,10 +893,12 @@ type DeepSeekEngramRead = unsafe extern "C" fn(
 ) -> bool;
 
 type DeepSeekEngramPrefetch =
-    unsafe extern "C" fn(*const c_void, *const DeepSeekEngramLane, usize, bool);
+    unsafe extern "C" fn(*const c_void, u32, *const DeepSeekEngramLane, usize, bool);
 
+/// Queue the rows of `table`. Table 0 starts the next generation. Table 1 follows the read of
+/// table 0, so it belongs to the current one.
 unsafe extern "C" fn deepseek_engram_prefetch(
-    reader: *const c_void, lanes: *const DeepSeekEngramLane, count: usize, prefill: bool,
+    reader: *const c_void, table: u32, lanes: *const DeepSeekEngramLane, count: usize, prefill: bool,
 ) {
     if reader.is_null() || lanes.is_null() || count == 0
         || count > isize::MAX as usize / std::mem::size_of::<DeepSeekEngramLane>()
@@ -920,11 +922,11 @@ unsafe extern "C" fn deepseek_engram_prefetch(
             }
             total_rows += lane.rows;
         }
-        let generation = engram.generation.load(Ordering::Relaxed) + 1;
-        let queued = engram.rows.prefetch_if_idle(0, generation, || {
+        let generation = engram.generation.load(Ordering::Relaxed) + u64::from(table == 0);
+        let queued = engram.rows.prefetch_if_idle(table, generation, || {
             lanes.iter().flat_map(|lane| {
                 let (tokens, history) = unsafe { lane.hash_input() };
-                engram.hash(0, tokens, history)
+                engram.hash(table as usize, tokens, history)
             }).collect()
         });
         if queued && !prefill {
@@ -1527,10 +1529,22 @@ impl TextModel {
         sessions: &mut [&mut TextSession<'_>],
         order: CohortOrder,
     ) -> Result<Vec<CohortPrefill>, TextError> {
+        self.prefill_cohort_until(sessions, order, None).map(|outcomes| outcomes.expect("a step without a pause"))
+    }
+
+    /// Run one cohort step that `until` can stop between two layers. A stopped step returns
+    /// `None` and holds its trunk in [`PrefillUntil::pause`]. Call again with the same sessions in
+    /// the same order to run the rest. Only DeepSeek-V4.1 steps stop.
+    pub fn prefill_cohort_until(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
+        until: Option<PrefillUntil<'_>>,
+    ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
         self.validate_prefill_cohort(sessions)?;
         let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
-            return self.prefill_cohort_lanes(sessions, order);
+            return self.prefill_cohort_lanes(sessions, order, until);
         }
         let run: Vec<usize> = if exact(sessions[0]) {
             vec![0]
@@ -1543,12 +1557,12 @@ impl TextModel {
             .filter(|(lane, _)| run.contains(lane))
             .map(|(_, session)| &mut **session)
             .collect();
-        let ran = self.prefill_cohort_lanes(&mut group, order)?;
+        let Some(ran) = self.prefill_cohort_lanes(&mut group, order, until)? else { return Ok(None) };
         let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
         for (lane, outcome) in run.into_iter().zip(ran) {
             outcomes[lane] = outcome;
         }
-        Ok(outcomes)
+        Ok(Some(outcomes))
     }
 
     fn validate_prefill_cohort(&self, sessions: &[&mut TextSession<'_>]) -> Result<(), TextError> {
@@ -1573,7 +1587,14 @@ impl TextModel {
         &self,
         sessions: &mut [&mut TextSession<'_>],
         order: CohortOrder,
-    ) -> Result<Vec<CohortPrefill>, TextError> {
+        mut until: Option<PrefillUntil<'_>>,
+    ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
+        let resumed = until.as_ref().is_some_and(|until| until.pause.is_active());
+        if let Some(until) = until.as_ref().filter(|_| resumed)
+            && !until.pause.matches(self, sessions)
+        {
+            return Err(TextError::other("a stopped prefill step needs the sessions of its first call".into()));
+        }
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => {
@@ -1640,6 +1661,22 @@ impl TextModel {
             // and ConeCohort lane identity stay aligned on every steady-state chunk.
             layout.sort_by_key(|&(lane, _)| sessions[lane].native.as_ptr() as usize);
         }
+        if let Some(until) = until.as_mut().filter(|_| resumed) {
+            layout.clone_from(&until.pause.layout);
+            // Another session can move the reader past this step or cancel its reads. Between the
+            // two tables the step then needs a generation of its own for the second one. The read
+            // of the first table starts a generation, and a step past both tables reads nothing.
+            if let Some(engram) = &self.deepseek_engram
+                && engram.generation.load(Ordering::Relaxed) != until.pause.generation
+                && unsafe {
+                    vf_dsv41_prefill_pause_next_table(until.pause.native, sessions[0].native.as_ptr())
+                } == 1
+            {
+                let generation = engram.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                // The rows that the other session queued for its next chunk do not match.
+                engram.rows.discard_prefetch(1, generation);
+            }
+        }
         // On admission, account for the pending prompts as a cohort. Later calls
         // only charge the new slabs needed by this dispatch.
         let growth = if pending.iter().any(|p| p.cursor == 0) {
@@ -1652,7 +1689,9 @@ impl TextModel {
                 .sum()
         };
         let projected_tokens = layout.iter().map(|(_, r)| r.end).max().unwrap_or(0);
-        self.maybe_evict_resident_tables(false, projected_tokens, growth)?;
+        if !resumed {
+            self.maybe_evict_resident_tables(false, projected_tokens, growth)?;
+        }
         let segments: Vec<_> = layout.iter().map(|(lane, range)| {
             let p = pending[*lane];
             NativeCohortSegment {
@@ -1694,8 +1733,17 @@ impl TextModel {
                             rows: p.deepseek_chunk(range.end, max_segment).len(),
                         }
                     }).collect();
+                    let (poll, context, paused) = match &mut until {
+                        Some(until) => (
+                            Some(poll_prefill as unsafe extern "C" fn(*mut c_void) -> bool),
+                            (&raw mut until.poll).cast(),
+                            &raw mut until.pause.native,
+                        ),
+                        None => (None, std::ptr::null_mut(), std::ptr::null_mut()),
+                    };
                     vf_dsv41_cohort_prefill_p(segments.as_ptr(), lookahead.as_ptr(), segments.len(),
-                                             seeds.as_mut_ptr(), plan.for_prefill().bits(), error, capacity)
+                                             seeds.as_mut_ptr(), plan.for_prefill().bits(),
+                                             poll, context, paused, error, capacity)
                 } else {
                     vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
                                             plan.for_prefill().bits(), error, capacity)
@@ -1712,6 +1760,16 @@ impl TextModel {
             }
             return Err(error);
         }
+        if let Some(until) = until.filter(|until| until.pause.is_active()) {
+            until.pause.model = self;
+            until.pause.sessions = sessions.iter()
+                .map(|s| (s.native.as_ptr(), s.pending_prefill.as_ref().expect("validated prefill").cursor))
+                .collect();
+            until.pause.layout = layout;
+            until.pause.generation = self.deepseek_engram.as_ref()
+                .map_or(0, |engram| engram.generation.load(Ordering::Relaxed));
+            return Ok(None);
+        }
         let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
         for ((lane, range), seed) in layout.into_iter().zip(seeds) {
             let session = &mut sessions[lane];
@@ -1724,7 +1782,7 @@ impl TextModel {
                 outcomes[lane].seed = Some(seed);
             }
         }
-        Ok(outcomes)
+        Ok(Some(outcomes))
     }
 
     pub fn prefill_batch_greedy(
@@ -5286,6 +5344,71 @@ pub struct CohortPrefill {
     pub seed: Option<u32>,
 }
 
+/// The trunk of one prefill step that stopped between two layers. Until the step resumes, its
+/// sessions reject every other use. To cancel it, drop this value and close or restart the
+/// sessions. Drop it on the device thread.
+pub struct PrefillPause {
+    native: *mut c_void,
+    model: *const TextModel,
+    /// The native handle and the prefill cursor of each session, in the order of the call.
+    sessions: Vec<(*mut c_void, usize)>,
+    /// The session and the token range of each segment.
+    layout: Vec<(usize, std::ops::Range<usize>)>,
+    /// The Engram reader generation when the step stopped.
+    generation: u64,
+}
+
+impl Default for PrefillPause {
+    fn default() -> Self {
+        Self {
+            native: std::ptr::null_mut(),
+            model: std::ptr::null(),
+            sessions: Vec::new(),
+            layout: Vec::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl PrefillPause {
+    pub fn is_active(&self) -> bool {
+        !self.native.is_null()
+    }
+
+    /// Whether `sessions` are the ones of the stopped call, in the same order and at the same
+    /// cursors, with the tokens that the held layout covers.
+    fn matches(&self, model: &TextModel, sessions: &[&mut TextSession<'_>]) -> bool {
+        let pending = |lane: usize| sessions[lane].pending_prefill.as_ref();
+        std::ptr::eq(self.model, model)
+            && self.sessions.len() == sessions.len()
+            && self.sessions.iter().enumerate().all(|(lane, &(native, cursor))| {
+                sessions[lane].native.as_ptr() == native && pending(lane).is_some_and(|p| p.cursor == cursor)
+            })
+            && self.layout.iter().all(|(lane, range)| pending(*lane).is_some_and(|p| range.end <= p.tokens.len()))
+    }
+}
+
+impl Drop for PrefillPause {
+    fn drop(&mut self) {
+        // SAFETY: The handle is null or came from a stopped prefill call, and nothing else owns it.
+        unsafe { vf_dsv41_prefill_pause_free(self.native) };
+    }
+}
+
+/// Lets a prefill step stop between two layers.
+pub struct PrefillUntil<'a> {
+    /// Holds the step while it is stopped.
+    pub pause: &'a mut PrefillPause,
+    /// The step calls this after each layer except the last and stops when it returns true.
+    pub poll: &'a mut dyn FnMut() -> bool,
+}
+
+unsafe extern "C" fn poll_prefill(context: *mut c_void) -> bool {
+    // SAFETY: The context points to the `poll` field, which outlives the native call.
+    let poll = unsafe { &mut *context.cast::<&mut dyn FnMut() -> bool>() };
+    poll()
+}
+
 #[cfg(test)]
 fn cohort_layout(
     pending: &[&TextPrefill],
@@ -6382,7 +6505,7 @@ impl TextSession<'_> {
             if self.pending_prefill.is_none() {
                 return Err(TextError::other("no text prefill is in progress".into()));
             }
-            return self.model.prefill_cohort_lanes(&mut [self], CohortOrder::LongestRemaining).map(|outcomes| outcomes[0].seed);
+            return self.model.prefill_cohort_with_order(&mut [self], CohortOrder::LongestRemaining).map(|outcomes| outcomes[0].seed);
         }
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
@@ -6498,7 +6621,7 @@ impl TextSession<'_> {
                 if !more_than_one {
                     break;
                 }
-                self.model.prefill_cohort_lanes(&mut [self], CohortOrder::LongestRemaining)?;
+                self.model.prefill_cohort_with_order(&mut [self], CohortOrder::LongestRemaining)?;
                 let done = self.pending_prefill.as_ref().map_or(token_ids.len(), |p| p.cursor);
                 progress(done);
             }
@@ -6667,6 +6790,28 @@ impl TextSession<'_> {
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?
             .tokens.len() as u64;
         self.with_sampling(spec, abs_pos, mask, false, |session| session.prefill_step_readout(None))
+    }
+
+    /// Like [`Self::prefill_step_sampled`], with a chunk that `until` can stop between two layers.
+    /// A stopped chunk returns `None`. Call again to run the rest of it.
+    pub fn prefill_step_until(
+        &mut self, spec: &SamplingSpec, mask: Option<&[u32]>, until: PrefillUntil<'_>,
+    ) -> Result<Option<Option<u32>>, TextError> {
+        let Some(pending) = self.pending_prefill.as_ref()
+            .filter(|_| self.model.kind == ModelKind::DeepSeek41 && !self.has_media_prefill())
+        else {
+            return self.prefill_step_sampled(spec, mask).map(Some);
+        };
+        let abs_pos = pending.tokens.len() as u64;
+        let step = |session: &mut Self| {
+            session.model.prefill_cohort_until(&mut [session], CohortOrder::LongestRemaining, Some(until))
+                .map(|outcomes| outcomes.map(|outcomes| outcomes[0].seed))
+        };
+        if spec.temperature <= 0.0 && mask.is_none() {
+            step(self)
+        } else {
+            self.with_sampling(spec, abs_pos, mask, false, step)
+        }
     }
 
     fn validate_sampling_inputs(
@@ -9181,8 +9326,11 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_cohort_prefill_p(
         segments: *const NativeCohortSegment, lookahead: *const DeepSeekLookahead, count: usize,
-        seeds: *mut u32, plan: u32, error: *mut c_char, capacity: usize,
+        seeds: *mut u32, plan: u32, poll: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+        context: *mut c_void, paused: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_dsv41_prefill_pause_next_table(paused: *const c_void, session: *const c_void) -> usize;
+    fn vf_dsv41_prefill_pause_free(paused: *mut c_void);
     fn vf_qwen27_prefill_batch_p(
         lanes: *const NativePrefillLane, count: usize, rows: i32, next: *mut u32, plan: u32,
         error: *mut c_char, capacity: usize,
@@ -9926,7 +10074,7 @@ mod tests {
             };
             let prefetch = |engram: &DeepSeekEngram, lanes: &[DeepSeekEngramLane]| unsafe {
                 deepseek_engram_prefetch(
-                    (engram as *const DeepSeekEngram).cast(), lanes.as_ptr(), lanes.len(), false,
+                    (engram as *const DeepSeekEngram).cast(), 0, lanes.as_ptr(), lanes.len(), false,
                 );
             };
 
@@ -9939,11 +10087,11 @@ mod tests {
             prefetch(&engram, &prefill_lanes);
             let reader = (&engram as *const DeepSeekEngram).cast();
             unsafe {
-                deepseek_engram_prefetch(std::ptr::null(), lanes.as_ptr(), lanes.len(), false);
-                deepseek_engram_prefetch(reader, std::ptr::null(), lanes.len(), false);
-                deepseek_engram_prefetch(reader, lanes.as_ptr(), 0, false);
+                deepseek_engram_prefetch(std::ptr::null(), 0, lanes.as_ptr(), lanes.len(), false);
+                deepseek_engram_prefetch(reader, 0, std::ptr::null(), lanes.len(), false);
+                deepseek_engram_prefetch(reader, 0, lanes.as_ptr(), 0, false);
                 deepseek_engram_prefetch(
-                    reader, lanes.as_ptr(),
+                    reader, 0, lanes.as_ptr(),
                     isize::MAX as usize / std::mem::size_of::<DeepSeekEngramLane>() + 1, false,
                 );
             }
@@ -10056,7 +10204,7 @@ mod tests {
             chunk[1].next_tokens = next.as_ptr();
             chunk[1].next_rows = next.len();
             let g = engram.generation.load(Ordering::Relaxed) + 1;
-            unsafe { deepseek_engram_prefetch(reader, chunk.as_ptr(), chunk.len(), true) };
+            unsafe { deepseek_engram_prefetch(reader, 0, chunk.as_ptr(), chunk.len(), true) };
             assert!(engram.rows.wait_for_row_prefetch(0, g, &key0));
             read(&engram, 0, &chunk, true);
             assert!(engram.rows.wait_for_row_prefetch(1, g, &key1));
@@ -17034,6 +17182,278 @@ mod tests {
         for (lane, (session, seed)) in lanes.iter_mut().zip(seeds).enumerate() {
             assert!(finish(session, seed.expect("the last chunk")) == expected[lane], "lane {lane}");
         }
+    }
+
+    /// Every step of one to four long lanes stops at every layer it can. Meanwhile another lane
+    /// decodes, and a text prompt and an image prompt run from admission to their last token. Each
+    /// lane keeps the logits of a lone run, and the long lanes keep their deferred cohort.
+    #[test]
+    fn deepseek41_prefill_stops_at_layers_for_other_lanes_zero_ulp() {
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
+
+        let DeepSeekVisionFixture { fixture, image_token_id, vision, img_input, .. } = deepseek41_vision_fixture();
+        let img_input = Arc::new(img_input);
+        let prompt = |lane: u32, len: u32| -> Vec<u32> { (0..len).map(|t| 9 + (t * 7 + lane * 31) % 190).collect() };
+        let long: Vec<Vec<u32>> = (0..4).map(|lane| prompt(lane, 700 + 20 * lane)).collect();
+        let mut image = prompt(6, 40);
+        image[10..18].fill(image_token_id);
+        type Trace = Vec<(u32, Vec<u32>)>;
+        let step = |device: &mut ModelDevice<'_>, slot: usize, token: u32| -> (u32, Vec<u32>) {
+            let output = device.lane_session_mut(slot).decode(token).unwrap();
+            (output.token_id, output.logits.iter().map(|value| value.to_bits()).collect())
+        };
+        let trace = |device: &mut ModelDevice<'_>, slot: usize, seed: u32| -> Trace {
+            let mut token = seed;
+            (0..3).map(|_| {
+                let (next, bits) = step(device, slot, token);
+                (std::mem::replace(&mut token, next), bits)
+            }).collect()
+        };
+        let greedy = Readout { spec: SamplingSpec::default(), mask: None };
+        let sampled = Readout {
+            spec: SamplingSpec { temperature: 0.7, seed: 11, ..SamplingSpec::default() }, mask: None,
+        };
+        let open = |device: &mut ModelDevice<'_>, slot: usize, prompt: &[u32], plan: Plan, media: bool| {
+            device.open(slot, SessionOpen {
+                prompt: prompt.to_vec(),
+                context: Some(2048),
+                plan: if media { Plan::EXACT } else { plan },
+                mode: PrecisionMode::Auto,
+                mtp: false,
+                stop_ids: Vec::new(),
+                snapshots: None,
+                media: if media {
+                    vec![MediaAttachment { input: img_input.clone(), offset: 10, first_row: 0, rows: 8 }]
+                } else {
+                    Vec::new()
+                },
+            }).unwrap();
+        };
+        let alone = |device: &mut ModelDevice<'_>, slot: usize, prompt: &[u32], plan: Plan, media: bool, readout: &Readout| {
+            open(device, slot, prompt, plan, media);
+            let seed = loop {
+                if let Some(seed) = device.prefill(slot, readout).unwrap() {
+                    break seed;
+                }
+            };
+            let trace = trace(device, slot, seed);
+            device.close(slot);
+            trace
+        };
+
+        let model = TextModel::load_deepseek41(&fixture.0, 4, None).unwrap();
+        let mut device = ModelDevice::with_vision(&model, Some(vision));
+        let (short, live) = (prompt(5, 300), prompt(7, 20));
+        for plan in [Plan::EXACT, Plan::C_DS41_PREFILL] {
+            let expected_short = alone(&mut device, 0, &short, plan, false, &greedy);
+            let expected_image = alone(&mut device, 0, &image, plan, true, &greedy);
+            for (width, readout) in [(1, &greedy), (1, &sampled), (2, &greedy), (4, &greedy)] {
+                let expected: Vec<_> = long[..width].iter()
+                    .map(|prompt| alone(&mut device, 0, prompt, plan, false, readout))
+                    .collect();
+                // The decoding lane repeats one position per stop, so compare it with a twin.
+                open(&mut device, 7, &live, plan, false);
+                open(&mut device, 8, &live, plan, false);
+                let mut token = device.prefill(7, &greedy).unwrap().unwrap();
+                assert_eq!(device.prefill(8, &greedy).unwrap(), Some(token));
+
+                let slots: Vec<usize> = (0..width).collect();
+                for (slot, prompt) in long[..width].iter().enumerate() {
+                    open(&mut device, slot, prompt, plan, false);
+                }
+                let mut seeds = vec![None; width];
+                let (mut stops, mut cohorts) = (0, Vec::new());
+                while seeds.iter().any(Option::is_none) {
+                    let Some(outcomes) = device.prefill_until(&slots, readout, &mut |_| true) else {
+                        stops += 1;
+                        let held: Vec<_> = slots.iter().map(|&slot| device.facts(slot).prefill_remaining).collect();
+                        let (next, bits) = step(&mut device, 7, token);
+                        assert!(alone(&mut device, 5, &short, plan, false, &greedy) == expected_short);
+                        assert!(alone(&mut device, 6, &image, plan, true, &greedy) == expected_image);
+                        assert!(step(&mut device, 8, token) == (next, bits));
+                        token = next;
+                        let after: Vec<_> = slots.iter().map(|&slot| device.facts(slot).prefill_remaining).collect();
+                        assert_eq!(held, after);
+                        continue;
+                    };
+                    cohorts.push(slots.iter().map(|&slot| device.facts(slot).prefill_cohort).collect::<Vec<_>>());
+                    for (seed, outcome) in seeds.iter_mut().zip(outcomes) {
+                        *seed = outcome.unwrap().seed;
+                    }
+                }
+                assert!(stops >= cohorts.len(), "{stops} stops in {} steps", cohorts.len());
+                if model.defers_prefill() {
+                    assert!(cohorts[0][0].is_some() && cohorts[0].iter().all(|id| *id == cohorts[0][0]));
+                    assert_eq!(cohorts[0], cohorts[1], "a stop broke the deferred cohort");
+                }
+                for (slot, seed) in seeds.into_iter().enumerate() {
+                    assert!(trace(&mut device, slot, seed.unwrap()) == expected[slot], "{plan:?} width {width} lane {slot}");
+                    device.close(slot);
+                }
+
+                // Closing a held lane drops its step, and the slot serves the next prompt.
+                open(&mut device, 0, &long[0], plan, false);
+                assert!(device.prefill_until(&[0], readout, &mut |_| true).is_none());
+                device.close(0);
+                assert!(alone(&mut device, 0, &long[0], plan, false, readout) == expected[0]);
+                device.close(7);
+                device.close(8);
+            }
+        }
+    }
+
+    /// Run one prefill step of `session` until layer `stop`, or to its end when `stop` is zero.
+    /// Returns whether the step finished.
+    fn deepseek_step_to_layer(session: &mut TextSession<'_>, pause: &mut PrefillPause, stop: usize) -> bool {
+        let mut layers = 0;
+        let mut poll = || {
+            layers += 1;
+            layers == stop
+        };
+        session.prefill_step_until(&SamplingSpec::default(), None, PrefillUntil { pause, poll: &mut poll })
+            .unwrap().is_some()
+    }
+
+    fn deepseek_decode_bits(session: &mut TextSession<'_>, token: u32) -> Vec<Vec<u32>> {
+        (0..3).map(|step| {
+            session.decode(token + step).unwrap().logits.iter().map(|value| value.to_bits()).collect()
+        }).collect()
+    }
+
+    /// The test checkpoint reads its Engram tables in layers 0 and 1. A step that stops between
+    /// them reads only the second table when it resumes. A step that stops after both reads
+    /// nothing, and the rows that another session queued for its next chunk stay queued.
+    #[test]
+    fn deepseek41_resumed_prefill_reads_only_the_engram_tables_it_still_needs() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        fixture.write_equivalent_engram(None);
+        let mut model = TextModel::load_deepseek41_for_test(&fixture.0, 1, None, Some(false)).unwrap();
+        model.ignore_live_host_pressure = true;
+        let engram = model.deepseek_engram.as_deref().unwrap();
+        let rows = &engram.rows;
+        rows.evict_to(0);
+        let long = engram.prefill_rows * 3 + 7;
+        let open = |salt: u32, len: usize| {
+            let mut session = model.session(long + 32).unwrap();
+            session.set_plan(Plan::EXACT).unwrap();
+            session.start_text_prefill((0..len as u32).map(|t| 9 + (t * 7 + salt * 31) % 190).collect()).unwrap();
+            session
+        };
+        let finish = |session: &mut TextSession<'_>| {
+            while !session.is_decode_ready() {
+                assert!(deepseek_step_to_layer(session, &mut PrefillPause::default(), 0));
+            }
+            deepseek_decode_bits(session, 40)
+        };
+        let expected_visitor = finish(&mut open(2, long));
+        let generation = || engram.generation.load(Ordering::Relaxed);
+        // A chunk that defers its upper layers can only stop between the tables. A prompt of one
+        // chunk runs all four layers.
+        for (stop, len) in [(1, long), (1, 100), (2, 100), (3, 100)] {
+            let expected = finish(&mut open(1, len));
+            for visited in [false, true] {
+                let label = format!("stop {stop} length {len} visited {visited}");
+                let (mut held, mut visitor) = (open(1, len), open(2, long));
+                let mut pause = PrefillPause::default();
+                assert!(!deepseek_step_to_layer(&mut held, &mut pause, stop), "{label}");
+                if visited {
+                    assert!(deepseek_step_to_layer(&mut visitor, &mut PrefillPause::default(), 0));
+                }
+                rows.wait_for_queued_prefetches();
+                let (before, at) = (rows.stats(), generation());
+                assert!(deepseek_step_to_layer(&mut held, &mut pause, 0), "{label}");
+                rows.wait_for_queued_prefetches();
+                let after = rows.stats();
+                if stop == 1 {
+                    // The second table arrives through a prefetch in either case. Another
+                    // session's reads make the step queue it again, under its own generation.
+                    assert_eq!(after.prefetches_hit, before.prefetches_hit + 1, "{label}");
+                    let launched = u64::from(visited) + u64::from(len == long);
+                    assert_eq!(after.prefetches_launched, before.prefetches_launched + launched, "{label}");
+                    assert_eq!(generation(), at + u64::from(visited), "{label}");
+                } else {
+                    assert_eq!(after, before, "{label}");
+                    assert_eq!(generation(), at, "{label}");
+                    if visited {
+                        // The visitor still finds both tables of its next chunk queued.
+                        assert!(deepseek_step_to_layer(&mut visitor, &mut PrefillPause::default(), 0));
+                        assert_eq!(rows.stats().prefetches_hit, before.prefetches_hit + 2, "{label}");
+                    }
+                }
+                assert!(finish(&mut held) == expected, "{label}");
+                assert!(finish(&mut visitor) == expected_visitor, "{label}");
+            }
+        }
+    }
+
+    /// A stopped step resumes only with the sessions of its first call. A rejected call leaves it
+    /// usable, and two stopped steps can take turns.
+    #[test]
+    fn deepseek41_stopped_prefill_checks_its_sessions_and_shares_the_device_zero_ulp() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let load = || TextModel::load_deepseek41_for_test(&fixture.0, 4, None, Some(false)).unwrap();
+        let (model, other_model) = (load(), load());
+        fn open(model: &TextModel, salt: u32, len: u32) -> TextSession<'_> {
+            let mut session = model.session(1024).unwrap();
+            session.start_text_prefill((0..len).map(|t| 9 + (t * 7 + salt * 31) % 190).collect()).unwrap();
+            session
+        }
+        let finish = |session: &mut TextSession<'_>| {
+            while !session.is_decode_ready() {
+                deepseek_step_to_layer(session, &mut PrefillPause::default(), 0);
+            }
+            deepseek_decode_bits(session, 40)
+        };
+        let lens = [700, 300];
+        let expected = [0, 1].map(|lane| finish(&mut open(&model, lane as u32, lens[lane])));
+
+        let mut held = [0, 1].map(|lane| open(&model, lane as u32, lens[lane]));
+        let mut pauses = [PrefillPause::default(), PrefillPause::default()];
+        let mut both = 0;
+        while held.iter().any(|session| !session.is_decode_ready()) {
+            for lane in 0..2 {
+                if !held[lane].is_decode_ready() {
+                    deepseek_step_to_layer(&mut held[lane], &mut pauses[lane], 1);
+                }
+            }
+            both += usize::from(pauses.iter().all(PrefillPause::is_active));
+        }
+        assert!(both > 0);
+        for (session, expected) in held.iter_mut().zip(&expected) {
+            assert!(deepseek_decode_bits(session, 40) == *expected);
+        }
+
+        let cohort = |model: &TextModel, sessions: &mut [&mut TextSession<'_>], pause: &mut PrefillPause, stop: bool| {
+            let until = PrefillUntil { pause, poll: &mut || stop };
+            model.prefill_cohort_until(sessions, CohortOrder::Fair, Some(until)).map(|outcomes| outcomes.is_some())
+        };
+        let (mut a, mut b) = (open(&model, 0, 700), open(&model, 1, 700));
+        let expected = [0, 1].map(|salt| finish(&mut open(&model, salt, 700)));
+        let mut pause = PrefillPause::default();
+        assert!(!cohort(&model, &mut [&mut a, &mut b], &mut pause, true).unwrap());
+        let (mut short, mut foreign) = (open(&model, 0, 20), [0, 1].map(|salt| open(&other_model, salt, 700)));
+        let rejected = |outcome: Result<bool, TextError>| {
+            assert_eq!(outcome.unwrap_err().to_string(), "a stopped prefill step needs the sessions of its first call");
+        };
+        rejected(cohort(&model, &mut [&mut b, &mut a], &mut pause, false));
+        rejected(cohort(&model, &mut [&mut a], &mut pause, false));
+        rejected(cohort(&model, &mut [&mut a, &mut short], &mut pause, false));
+        let [first, second] = &mut foreign;
+        rejected(cohort(&other_model, &mut [first, second], &mut pause, false));
+        let cursor = std::mem::replace(&mut a.pending_prefill.as_mut().unwrap().cursor, 1);
+        rejected(cohort(&model, &mut [&mut a, &mut b], &mut pause, false));
+        a.pending_prefill.as_mut().unwrap().cursor = cursor;
+        let tokens = b.pending_prefill.as_mut().unwrap().tokens.split_off(5);
+        rejected(cohort(&model, &mut [&mut a, &mut b], &mut pause, false));
+        b.pending_prefill.as_mut().unwrap().tokens.extend(tokens);
+        assert!(pause.is_active());
+        assert!(cohort(&model, &mut [&mut a, &mut b], &mut pause, false).unwrap());
+        assert!(!pause.is_active());
+        while !a.is_decode_ready() || !b.is_decode_ready() {
+            assert!(cohort(&model, &mut [&mut a, &mut b], &mut pause, false).unwrap());
+        }
+        assert!(deepseek_decode_bits(&mut a, 40) == expected[0]);
+        assert!(deepseek_decode_bits(&mut b, 40) == expected[1]);
     }
 
     #[test]

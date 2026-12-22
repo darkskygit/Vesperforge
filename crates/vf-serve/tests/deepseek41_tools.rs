@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::Duration,
 };
 
@@ -1654,11 +1654,32 @@ struct CohortSpy {
     steps: Arc<Mutex<Vec<Vec<usize>>>>,
     holds: std::collections::VecDeque<Hold>,
     gate: Arc<Gate>,
+    stops: Arc<Stops>,
+}
+
+/// Makes a prefill step wait between two layers until the scheduler wants it to stop. Dropping
+/// its [`StopGuard`] ends every wait, so a failed test still joins the device thread.
+#[derive(Default)]
+struct Stops {
+    armed: AtomicUsize,
+    aborted: AtomicBool,
+    /// Steps that reached their wait.
+    reached: tokio::sync::watch::Sender<usize>,
+    /// Open slots of the device.
+    open: tokio::sync::watch::Sender<usize>,
+}
+
+struct StopGuard(Arc<Stops>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.aborted.store(true, Ordering::SeqCst);
+    }
 }
 
 impl CohortSpy {
     fn new(inner: Box<dyn Device>, holds: &[Hold]) -> Self {
-        Self { inner, cohorts: Arc::default(), steps: Arc::default(), holds: holds.iter().copied().collect(), gate: Arc::default() }
+        Self { inner, cohorts: Arc::default(), steps: Arc::default(), holds: holds.iter().copied().collect(), gate: Arc::default(), stops: Arc::default() }
     }
 
     fn hold(&mut self, hold: Hold) {
@@ -1674,6 +1695,7 @@ impl CohortSpy {
         for slot in slots {
             cohorts.insert(slot, self.inner.facts(slot).prefill_cohort);
         }
+        self.stops.open.send_replace(cohorts.len());
     }
 }
 
@@ -1711,6 +1733,35 @@ impl Device for CohortSpy {
         let outcomes = self.inner.prefill_cohort(slots);
         self.refresh();
         self.hold(Hold::AfterCohort(slots.len()));
+        outcomes
+    }
+    fn prefill_until(
+        &mut self, slots: &[usize], readout: &Readout, stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> Option<Vec<std::result::Result<CohortPrefill, TextError>>> {
+        self.hold(Hold::BeforeCohort(slots.len()));
+        self.steps.lock().unwrap().push(slots.to_vec());
+        let stops = self.stops.clone();
+        let mut stop = |now| {
+            if stops.armed.load(Ordering::SeqCst) == 0 {
+                return stop(now);
+            }
+            stops.armed.fetch_sub(1, Ordering::SeqCst);
+            stops.reached.send_modify(|reached| *reached += 1);
+            loop {
+                if stop(now) {
+                    return true;
+                }
+                if stops.aborted.load(Ordering::SeqCst) {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        };
+        let outcomes = self.inner.prefill_until(slots, readout, &mut stop);
+        self.refresh();
+        if outcomes.is_some() {
+            self.hold(Hold::AfterCohort(slots.len()));
+        }
         outcomes
     }
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
@@ -1997,6 +2048,116 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
         assert_eq!(peer.await.unwrap().status(), reqwest::StatusCode::OK);
     }
     until(|| app.device.active_lanes() == 0 && open_lanes() == 0).await;
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+/// The daemon on the native device: a short request that arrives inside a long prefill step stops
+/// it between two layers and prefills first. The long request keeps its output. A client that
+/// leaves while its step runs frees the lane without the rest of the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_long_prefill_step_stops_for_a_short_request_and_a_cancelled_client() {
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    /// Wait for a value that the device thread reports. The limit only turns a hang into a failure.
+    async fn until(reports: &tokio::sync::watch::Sender<usize>, value: usize) {
+        tokio::time::timeout(Duration::from_secs(60), reports.subscribe().wait_for(|now| *now == value))
+            .await
+            .expect("the device did not report the expected value")
+            .unwrap();
+    }
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let path = fixture.0.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["text_config"]["max_position_embeddings"] = json!(8192);
+    std::fs::write(&path, config.to_string()).unwrap();
+    let native = Arc::new(
+        NativeText::load(TextModelConfig {
+            id: "deepseek-stop".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: Some(1),
+            lane_bytes_per_token: Some(1),
+            lane_reserve_tokens: 32,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: Some(fixture.0.join("cache")),
+        })
+        .unwrap(),
+    );
+    let budget = DualGateBudget {
+        metal_cap_bytes: u64::MAX, policy_cap_bytes: u64::MAX, os_reserve_bytes: 0, max_active_lanes: 8,
+    };
+    let shared = Arc::new(Mutex::new(None));
+    let (init, slot) = (native.clone(), shared.clone());
+    let device = Coordinator::with_text(
+        budget,
+        Duration::from_millis(50),
+        || u64::MAX,
+        native.resident_memory(),
+        native.resident_memory(),
+        TextOptions { stall_limit: Duration::from_secs(60) },
+        move || {
+            let spy = CohortSpy::new(init.start_device(None, Some(8 << 20), 4)?, &[]);
+            *slot.lock().unwrap() = Some((spy.stops.clone(), spy.steps.clone()));
+            Ok(Box::new(spy))
+        },
+    )
+    .unwrap();
+    let (stops, steps) = shared.lock().unwrap().clone().expect("a started device");
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { database: dir.path().join("serve.db"), websocket: true, ..Config::default() };
+    let app = App::new(config, None, native.clone(), Arc::new(vf_serve::native::NoImages), device).await.unwrap();
+    // Declared after the app, so a failure ends the waits before the app joins the device thread.
+    let _guard = StopGuard(stops.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
+    let request = |lane: u32, words: u32| {
+        let input = (0..words).map(|t| format!("token{}", 9 + (t * 7 + lane * 31) % 190)).collect::<Vec<_>>().join(" ");
+        json!({"model": "deepseek-stop", "input": input, "max_output_tokens": 4})
+    };
+    let respond = |lane: u32, words: u32| {
+        let request = client.post(format!("{base}/v1/responses")).json(&request(lane, words));
+        tokio::spawn(async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.json::<Value>().await.unwrap()["output"].clone()
+        })
+    };
+    let text = |output: &Value| -> Vec<Value> {
+        output.as_array().unwrap().iter().map(|item| item["content"].clone()).collect()
+    };
+    let (long, short) = (text(&respond(1, 3000).await.unwrap()), text(&respond(2, 100).await.unwrap()));
+    until(&stops.open, 0).await;
+
+    steps.lock().unwrap().clear();
+    stops.armed.store(1, Ordering::SeqCst);
+    let first = respond(1, 3000);
+    until(&stops.reached, 1).await;
+    let second = respond(2, 100);
+    assert_eq!(text(&second.await.unwrap()), short);
+    assert_eq!(text(&first.await.unwrap()), long);
+    assert_eq!(steps.lock().unwrap()[..3], [vec![0], vec![1], vec![0]]);
+    until(&stops.open, 0).await;
+
+    steps.lock().unwrap().clear();
+    stops.armed.store(1, Ordering::SeqCst);
+    let ws_request = format!("ws{}/v1/responses", &base[4..]).into_client_request().unwrap();
+    let (mut ws, _) = connect_async(ws_request).await.unwrap();
+    let mut create = request(3, 3000);
+    create["type"] = json!("response.create");
+    create["store"] = json!(false);
+    ws.send(Message::Text(create.to_string().into())).await.unwrap();
+    until(&stops.reached, 2).await;
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+    until(&stops.open, 0).await;
+    assert_eq!(*steps.lock().unwrap(), [vec![0]]);
+    assert_eq!(text(&respond(1, 3000).await.unwrap()), long);
 
     app.begin_shutdown();
     server.abort();
