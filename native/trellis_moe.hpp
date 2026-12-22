@@ -101,6 +101,13 @@ inline Array decode(const TrellisLinearEntry& tr, const Array& x, const Routes& 
 
 inline thread_local uint64_t nax_launches = 0;
 inline thread_local uint64_t exact_prefill_calls = 0;
+inline thread_local uint64_t folded_calls = 0;
+
+// Set VESPERFORGE_DSV41_FOLD_MOE=0 to select the separate routed and shared decode path.
+inline bool fold_moe_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_FOLD_MOE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
 
 inline constexpr auto decode_union_words = R"metal(
 // Each half of the SIMD group covers a different packet. Four lanes per
@@ -357,6 +364,14 @@ inline constexpr int union_target_tiles = 128;
 // Widest batch that splits K, with or without the compact route table. Wider batches keep one
 // part and the fused epilogue.
 inline constexpr int union_split_max_rows = 16;
+
+// GPUs above 32 cores fold up to 12 decode or verify rows, while 13 to 16 rows take the
+// separate multi-part path. GPUs at or below 32 cores fold up to 16 rows.
+inline constexpr int fold_high_core_max_rows = 12;
+
+inline int fold_max_rows(int gpu_cores = vf::device_gpu_cores()) {
+    return (gpu_cores > 32) ? fold_high_core_max_rows : union_split_max_rows;
+}
 
 inline bool decode_union_compact(int rows, int total_routes, int experts) {
     return rows > 1 &&
@@ -1199,6 +1214,2211 @@ inline Array forward_routed(const TrellisExpertBank& bank, const Array& x, const
         chunks.push_back(trellis_moe_decode_union(bank, x_chunk, id_chunk, w_chunk, limit));
     }
     return mx::reshape(mx::concatenate(chunks, 0), {rows, topk, bank.hidden});
+}
+
+struct FoldedHcInput {
+    const Array* residual = nullptr;
+    const Array* post = nullptr;
+    const Array* comb = nullptr;
+};
+
+struct FoldedSpec {
+    int hidden;
+    int inter_routed;
+    int inter_shared;
+    int num_experts;
+    int topk;
+    TrellisCode gu_code;
+    TrellisCode dn_code;
+    int rot_gu;
+    int rot_dn;
+    int rot_sh13;
+    int rot_sh2;
+    int parts_gu;
+    int parts_dn;
+    bool grouped_gu;
+    bool grouped_dn;
+    bool shared_gu_isign;
+    bool same_sh13_isign;
+    bool hc_enabled;
+    bool unified_wave24;
+
+    bool operator==(const FoldedSpec&) const = default;
+};
+
+// Folds the shared T6 projections, the routed MoE union projections, the routed and
+// shared FP32 reduction, and the optional four-stream residual update into a five-wave
+// Metal pipeline on one command encoder. Concurrent waves split into modular Metal
+// libraries keyed by their individual projection parameters, and route_mode runs as a
+// uniform scalar so single-row prefill or decode warms multi-row verification too.
+class TrellisFoldedMoEPrimitive : public mx::Primitive {
+public:
+    TrellisFoldedMoEPrimitive(mx::Stream stream, FoldedSpec spec, int rows, int route_mode, float swiglu_limit)
+        : Primitive(stream), spec_(spec), rows_(rows), route_mode_(route_mode), swiglu_limit_(swiglu_limit) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("trellis folded MoE decode requires Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        auto& d = mx::metal::device(stream().device);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+        auto* core_lib = build_core_library(d, spec_);
+        MTL::Library* unified_lib = nullptr;
+        MTL::Library* t6_lib = nullptr;
+        MTL::Library* gu_lib = nullptr;
+        MTL::Library* dn_lib = nullptr;
+        if (spec_.unified_wave24) {
+            unified_lib = build_unified_library(d, spec_);
+        } else {
+            t6_lib = build_t6_library(d, spec_);
+            gu_lib = build_routed_part_library(
+                d, false, 2 * spec_.inter_routed, spec_.hidden, spec_.topk,
+                spec_.gu_code, spec_.rot_gu, spec_.parts_gu, spec_.grouped_gu, spec_.shared_gu_isign);
+            dn_lib = build_routed_part_library(
+                d, true, spec_.hidden, spec_.inter_routed, spec_.topk,
+                spec_.dn_code, spec_.rot_dn, spec_.parts_dn, spec_.grouped_dn, false);
+        }
+
+        outputs[0].set_data(mx::allocator::malloc(outputs[0].nbytes()));
+
+        auto alloc_temp = [&](mx::Shape shape, mx::Dtype dtype) {
+            Array arr(std::move(shape), dtype, nullptr, {});
+            arr.set_data(mx::allocator::malloc(arr.nbytes()));
+            encoder.add_temporary(arr);
+            return arr;
+        };
+
+        const int H = spec_.hidden;
+        const int IR = spec_.inter_routed;
+        const int IS = spec_.inter_shared;
+        const int total_routes = rows_ * spec_.topk;
+        const int xg_gu = trellis::rotation_group(spec_.rot_gu);
+        const int xg_dn = trellis::rotation_group(spec_.rot_dn);
+        const int xg_sh13 = trellis::rotation_group(spec_.rot_sh13);
+        const int xg_sh2 = trellis::rotation_group(spec_.rot_sh2);
+        const int s_gu = H / xg_gu;
+        const int s_dn = IR / xg_dn;
+        const int s_sh13 = H / xg_sh13;
+        const int s_sh2 = IS / xg_sh2;
+        const int gu_slots = (spec_.parts_gu == 1) ? 1 : s_gu;
+        const int dn_slots = (spec_.parts_dn == 1) ? 1 : s_dn;
+        const int gu_x_rows = spec_.shared_gu_isign ? rows_ : total_routes;
+        const int u_cap = (route_mode_ == 0)
+            ? total_routes
+            : std::min(total_routes, spec_.num_experts);
+
+        Array xh_gu = alloc_temp({gu_x_rows, H}, mx::float16);
+        Array xs_gu = alloc_temp({gu_x_rows, s_gu}, mx::float32);
+        Array xh_sh1 = alloc_temp({rows_, H}, mx::float16);
+        Array xs_sh1 = alloc_temp({rows_, s_sh13}, mx::float32);
+        Array xh_sh3(0.0f);
+        Array xs_sh3(0.0f);
+        if (!spec_.same_sh13_isign) {
+            xh_sh3 = alloc_temp({rows_, H}, mx::float16);
+            xs_sh3 = alloc_temp({rows_, s_sh13}, mx::float32);
+        }
+        Array table(0.0f);
+        Array route_hits(0.0f);
+        if (route_mode_ == 1) {
+            table = alloc_temp({total_routes, dsv41::moe_fused::kMaxTableStride}, mx::uint32);
+        } else if (route_mode_ == 2) {
+            table = alloc_temp({u_cap, 3}, mx::uint32);
+            route_hits = alloc_temp({std::max(total_routes, 8)}, mx::uint32);
+        }
+        const Array& route_table_in = (route_mode_ == 0) ? inputs[1] : table;
+        const Array& route_hits_in = (route_mode_ == 0)
+            ? inputs[1]
+            : ((route_mode_ == 1) ? table : route_hits);
+
+        Array gu_partial = alloc_temp({total_routes * gu_slots, 2 * IR}, mx::float32);
+        Array partial_sh13 = alloc_temp({2 * s_sh13, rows_, IS}, mx::float32);
+        Array xh_dn = alloc_temp({total_routes, IR}, mx::float16);
+        Array xs_dn = alloc_temp({total_routes, s_dn}, mx::float32);
+        Array xh_sh2 = alloc_temp({rows_, IS}, mx::float16);
+        Array xs_sh2 = alloc_temp({rows_, s_sh2}, mx::float32);
+        Array dn_partial = (spec_.parts_dn == 1)
+            ? alloc_temp({total_routes, H}, mx::bfloat16)
+            : alloc_temp({total_routes * dn_slots, H}, mx::float32);
+        Array partial_sh2 = alloc_temp({s_sh2, rows_, H}, mx::float32);
+
+        auto check_pso = [](MTL::ComputePipelineState* pso, size_t req_threads, const char* label) {
+            if (pso->maxTotalThreadsPerThreadgroup() < req_threads) {
+                throw std::runtime_error(
+                    std::string(label) + ": pipeline maxTotalThreadsPerThreadgroup is too small");
+            }
+        };
+
+        {
+            auto* pso = d.get_kernel("trellis_fold_wave1_prep", core_lib);
+            check_pso(pso, 256, "trellis_fold_wave1_prep");
+            encoder.set_compute_pipeline_state(pso);
+            int idx = 0;
+            encoder.set_input_array(inputs[0], idx++);
+            encoder.set_input_array(inputs[1], idx++);
+            encoder.set_input_array(inputs[5], idx++);
+            encoder.set_input_array(inputs[13], idx++);
+            encoder.set_input_array(inputs[17], idx++);
+            encoder.set_bytes(rows_, idx++);
+            encoder.set_bytes(route_mode_, idx++);
+            encoder.set_output_array(xh_gu, idx++);
+            encoder.set_output_array(xs_gu, idx++);
+            encoder.set_output_array(xh_sh1, idx++);
+            encoder.set_output_array(xs_sh1, idx++);
+            if (!spec_.same_sh13_isign) {
+                encoder.set_output_array(xh_sh3, idx++);
+                encoder.set_output_array(xs_sh3, idx++);
+            }
+            if (route_mode_ == 0) {
+                encoder.set_input_array(inputs[1], idx++);
+                encoder.set_input_array(inputs[1], idx++);
+            } else if (route_mode_ == 1) {
+                encoder.set_output_array(table, idx++);
+                encoder.set_output_array(table, idx++);
+            } else {
+                encoder.set_output_array(table, idx++);
+                encoder.set_output_array(route_hits, idx++);
+            }
+
+            const int n_union_tgs = (route_mode_ == 0) ? 0 : 1;
+            const int gu_blocks = gu_x_rows * (H / spec_.rot_gu);
+            const int n_gu_tgs = (spec_.rot_gu >= 512) ? ((gu_blocks + 1) / 2) : ((gu_blocks + 7) / 8);
+            const int sh_rows = spec_.same_sh13_isign ? rows_ : (2 * rows_);
+            const int sh_blocks = sh_rows * (H / spec_.rot_sh13);
+            const int n_sh_tgs = (spec_.rot_sh13 >= 512) ? ((sh_blocks + 1) / 2) : ((sh_blocks + 7) / 8);
+            encoder.dispatch_threadgroups(MTL::Size(n_union_tgs + n_gu_tgs + n_sh_tgs, 1, 1),
+                                          MTL::Size(256, 1, 1));
+        }
+
+        const int t6_up_tgs = 2 * (IS / 64) * s_sh13;
+        const int t3_up_nx = (2 * IR) / 128;
+        if (spec_.unified_wave24) {
+            auto* pso = d.get_kernel("trellis_fold_wave2_unified", unified_lib);
+            check_pso(pso, 128, "trellis_fold_wave2_unified");
+            encoder.set_compute_pipeline_state(pso);
+            int idx = 0;
+            encoder.set_input_array(inputs[11], idx++);
+            encoder.set_input_array(inputs[15], idx++);
+            encoder.set_input_array(xh_sh1, idx++);
+            encoder.set_input_array(xs_sh1, idx++);
+            if (!spec_.same_sh13_isign) {
+                encoder.set_input_array(xh_sh3, idx++);
+                encoder.set_input_array(xs_sh3, idx++);
+            }
+            encoder.set_input_array(inputs[3], idx++);
+            encoder.set_input_array(xh_gu, idx++);
+            encoder.set_input_array(xs_gu, idx++);
+            encoder.set_input_array(inputs[4], idx++);
+            encoder.set_input_array(inputs[6], idx++);
+            encoder.set_input_array(route_table_in, idx++);
+            encoder.set_input_array(route_hits_in, idx++);
+            encoder.set_bytes(rows_, idx++);
+            encoder.set_bytes(u_cap, idx++);
+            encoder.set_bytes(route_mode_, idx++);
+            encoder.set_output_array(partial_sh13, idx++);
+            encoder.set_output_array(gu_partial, idx++);
+            const int total_tgs = t6_up_tgs + t3_up_nx * u_cap * spec_.parts_gu;
+            encoder.dispatch_threadgroups(MTL::Size(total_tgs, 1, 1), MTL::Size(128, 1, 1));
+        } else {
+            auto concurrent = encoder.start_concurrent();
+            {
+                auto* pso_t3 = d.get_kernel("trellis_fold_wave2_t3", gu_lib);
+                check_pso(pso_t3, 128, "trellis_fold_wave2_t3");
+                encoder.set_compute_pipeline_state(pso_t3);
+                int idx = 0;
+                encoder.set_input_array(inputs[3], idx++);
+                encoder.set_input_array(xh_gu, idx++);
+                encoder.set_input_array(xs_gu, idx++);
+                encoder.set_input_array(inputs[4], idx++);
+                encoder.set_input_array(inputs[6], idx++);
+                encoder.set_input_array(route_table_in, idx++);
+                encoder.set_input_array(route_hits_in, idx++);
+                encoder.set_bytes(route_mode_, idx++);
+                encoder.set_output_array(gu_partial, idx++);
+                encoder.dispatch_threadgroups(MTL::Size(t3_up_nx, spec_.parts_gu, u_cap),
+                                              MTL::Size(128, 1, 1));
+            }
+            {
+                auto* pso_t6 = d.get_kernel("trellis_fold_wave2_t6", t6_lib);
+                check_pso(pso_t6, 128, "trellis_fold_wave2_t6");
+                encoder.set_compute_pipeline_state(pso_t6);
+                int idx = 0;
+                encoder.set_input_array(inputs[11], idx++);
+                encoder.set_input_array(inputs[15], idx++);
+                encoder.set_input_array(xh_sh1, idx++);
+                encoder.set_input_array(xs_sh1, idx++);
+                if (!spec_.same_sh13_isign) {
+                    encoder.set_input_array(xh_sh3, idx++);
+                    encoder.set_input_array(xs_sh3, idx++);
+                }
+                encoder.set_bytes(rows_, idx++);
+                encoder.set_output_array(partial_sh13, idx++);
+                encoder.dispatch_threadgroups(MTL::Size(t6_up_tgs, 1, 1), MTL::Size(128, 1, 1));
+            }
+        }
+
+        {
+            auto* pso = d.get_kernel("trellis_fold_wave3_mid", core_lib);
+            check_pso(pso, 256, "trellis_fold_wave3_mid");
+            encoder.set_compute_pipeline_state(pso);
+            int idx = 0;
+            encoder.set_input_array(gu_partial, idx++);
+            encoder.set_input_array(inputs[4], idx++);
+            encoder.set_input_array(inputs[6], idx++);
+            encoder.set_input_array(inputs[9], idx++);
+            encoder.set_input_array(inputs[1], idx++);
+            encoder.set_input_array(partial_sh13, idx++);
+            encoder.set_input_array(inputs[12], idx++);
+            encoder.set_input_array(inputs[14], idx++);
+            encoder.set_input_array(inputs[16], idx++);
+            encoder.set_input_array(inputs[18], idx++);
+            encoder.set_input_array(inputs[21], idx++);
+            encoder.set_bytes(rows_, idx++);
+            encoder.set_bytes(swiglu_limit_, idx++);
+            encoder.set_output_array(xh_dn, idx++);
+            encoder.set_output_array(xs_dn, idx++);
+            encoder.set_output_array(xh_sh2, idx++);
+            encoder.set_output_array(xs_sh2, idx++);
+
+            const int dn_blocks = total_routes * (IR / spec_.rot_dn);
+            const int per_tg_dn = 512 / spec_.rot_dn;
+            const int n_routed_tgs = (dn_blocks + per_tg_dn - 1) / per_tg_dn;
+            const int sh2_blocks = rows_ * (IS / spec_.rot_sh2);
+            const int per_tg_sh2 = 512 / spec_.rot_sh2;
+            const int n_shared_tgs = (sh2_blocks + per_tg_sh2 - 1) / per_tg_sh2;
+            encoder.dispatch_threadgroups(MTL::Size(n_routed_tgs + n_shared_tgs, 1, 1),
+                                          MTL::Size(256, 1, 1));
+        }
+
+        const int t6_dn_tgs = (H / 64) * s_sh2;
+        const int t3_dn_nx = H / 128;
+        if (spec_.unified_wave24) {
+            auto* pso = d.get_kernel("trellis_fold_wave4_unified", unified_lib);
+            check_pso(pso, 128, "trellis_fold_wave4_unified");
+            encoder.set_compute_pipeline_state(pso);
+            int idx = 0;
+            encoder.set_input_array(inputs[19], idx++);
+            encoder.set_input_array(xh_sh2, idx++);
+            encoder.set_input_array(xs_sh2, idx++);
+            encoder.set_input_array(inputs[7], idx++);
+            encoder.set_input_array(xh_dn, idx++);
+            encoder.set_input_array(xs_dn, idx++);
+            encoder.set_input_array(inputs[8], idx++);
+            encoder.set_input_array(inputs[10], idx++);
+            encoder.set_input_array(inputs[2], idx++);
+            encoder.set_input_array(route_table_in, idx++);
+            encoder.set_input_array(route_hits_in, idx++);
+            encoder.set_bytes(rows_, idx++);
+            encoder.set_bytes(u_cap, idx++);
+            encoder.set_bytes(route_mode_, idx++);
+            encoder.set_output_array(partial_sh2, idx++);
+            encoder.set_output_array(dn_partial, idx++);
+            const int total_tgs = t6_dn_tgs + t3_dn_nx * u_cap * spec_.parts_dn;
+            encoder.dispatch_threadgroups(MTL::Size(total_tgs, 1, 1), MTL::Size(128, 1, 1));
+        } else {
+            auto concurrent = encoder.start_concurrent();
+            {
+                auto* pso_t3 = d.get_kernel("trellis_fold_wave4_t3", dn_lib);
+                check_pso(pso_t3, 128, "trellis_fold_wave4_t3");
+                encoder.set_compute_pipeline_state(pso_t3);
+                int idx = 0;
+                encoder.set_input_array(inputs[7], idx++);
+                encoder.set_input_array(xh_dn, idx++);
+                encoder.set_input_array(xs_dn, idx++);
+                encoder.set_input_array(inputs[8], idx++);
+                encoder.set_input_array(inputs[10], idx++);
+                encoder.set_input_array(inputs[2], idx++);
+                encoder.set_input_array(route_table_in, idx++);
+                encoder.set_input_array(route_hits_in, idx++);
+                encoder.set_bytes(route_mode_, idx++);
+                encoder.set_output_array(dn_partial, idx++);
+                encoder.dispatch_threadgroups(MTL::Size(t3_dn_nx, spec_.parts_dn, u_cap),
+                                              MTL::Size(128, 1, 1));
+            }
+            {
+                auto* pso_t6 = d.get_kernel("trellis_fold_wave4_t6", t6_lib);
+                check_pso(pso_t6, 128, "trellis_fold_wave4_t6");
+                encoder.set_compute_pipeline_state(pso_t6);
+                int idx = 0;
+                encoder.set_input_array(inputs[19], idx++);
+                encoder.set_input_array(xh_sh2, idx++);
+                encoder.set_input_array(xs_sh2, idx++);
+                encoder.set_bytes(rows_, idx++);
+                encoder.set_output_array(partial_sh2, idx++);
+                encoder.dispatch_threadgroups(MTL::Size(t6_dn_tgs, 1, 1), MTL::Size(128, 1, 1));
+            }
+        }
+
+        {
+            const size_t wave5_threads = (spec_.parts_dn == 1) ? 128u : 256u;
+            auto* pso = d.get_kernel("trellis_fold_wave5_epilogue", core_lib);
+            check_pso(pso, wave5_threads, "trellis_fold_wave5_epilogue");
+            encoder.set_compute_pipeline_state(pso);
+            int idx = 0;
+            encoder.set_input_array(dn_partial, idx++);
+            encoder.set_input_array(inputs[8], idx++);
+            encoder.set_input_array(inputs[10], idx++);
+            encoder.set_input_array(inputs[1], idx++);
+            encoder.set_input_array(inputs[2], idx++);
+            encoder.set_input_array(partial_sh2, idx++);
+            encoder.set_input_array(inputs[20], idx++);
+            encoder.set_input_array(inputs[22], idx++);
+            encoder.set_bytes(rows_, idx++);
+            if (spec_.hc_enabled) {
+                encoder.set_input_array(inputs[23], idx++);
+                encoder.set_input_array(inputs[24], idx++);
+                encoder.set_input_array(inputs[25], idx++);
+            }
+            encoder.set_output_array(outputs[0], idx++);
+            encoder.dispatch_threadgroups(MTL::Size(H / 128, rows_, 1),
+                                          MTL::Size(wave5_threads, 1, 1));
+        }
+    }
+
+    DEFINE_NAME(TrellisFoldedMoE)
+
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>&) override {
+        if (spec_.hc_enabled) {
+            return {{rows_, 4, spec_.hidden}};
+        }
+        return {{rows_, spec_.hidden}};
+    }
+
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const TrellisFoldedMoEPrimitive&>(other);
+        return spec_ == rhs.spec_ && rows_ == rhs.rows_ && route_mode_ == rhs.route_mode_ &&
+               std::bit_cast<uint32_t>(swiglu_limit_) == std::bit_cast<uint32_t>(rhs.swiglu_limit_);
+    }
+
+private:
+    static inline constexpr auto fold_fwht128_helper_metal = R"metal(
+inline uint4 trellis_load_half8_bits(const device half* p) { return *(const device uint4*)p; }
+
+inline void trellis_store_bf16_quad(device bfloat* dst, const thread float* zz) {
+    device uint* o = (device uint*)dst;
+    o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
+    o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
+}
+
+template <typename Scale, typename Signs>
+inline void trellis_exact_fwht128_row(const threadgroup float* smem_row,
+                                      Scale rs, float rs_scale,
+                                      Signs osign, int col, uint lane,
+                                      thread float* zz) {
+    #pragma clang fp reassociate(off) contract(off)
+    const int rb = 4 * int(lane);
+    const int col_n = col + rb;
+    const float4 v = *(const threadgroup float4*)(smem_row + rb);
+    zz[0] = v.x * (float(rs[col_n]) * rs_scale);
+    zz[1] = v.y * (float(rs[col_n + 1]) * rs_scale);
+    zz[2] = v.z * (float(rs[col_n + 2]) * rs_scale);
+    zz[3] = v.w * (float(rs[col_n + 3]) * rs_scale);
+    fwht128_simd(zz, lane);
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        zz[q] = with_sign(zz[q], osign, col_n + q);
+    }
+}
+)metal";
+
+    static inline constexpr auto fold_t6_body_metal = R"metal(
+template <int N_DIM, int K_DIM, int XG_DIM, int NUM_PASS>
+inline void fold_t6_partial_body(
+    const device uint* w_a,
+    const device uint* w_b,
+    const device half* xh_a,
+    const device float* xs_a,
+    const device half* xh_b,
+    const device float* xs_b,
+    int rows,
+    int tg_linear,
+    uint lane,
+    uint sg_u,
+    device float* partial,
+    threadgroup uint4* stage) {
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr float centre = as_type<float>(uint(CENTRE_T6_BITS));
+    constexpr int S = K_DIM / XG_DIM;
+    const int pass = (NUM_PASS > 1) ? (tg_linear / ((N_DIM / 64) * S)) : 0;
+    const int tile = (tg_linear / S) % (N_DIM / 64) * 4 + int(sg_u);
+    const int seg = tg_linear % S;
+    const int k0 = seg * XG_DIM;
+    const int dg = int(lane >> 3), dt = int(lane & 7u);
+    const device uint4* wrow = (const device uint4*)(pass ? w_b : w_a) + tile * ((K_DIM / 16) * 12);
+    const device half* xh = pass ? xh_b : xh_a;
+    const device float* xs = pass ? xs_b : xs_a;
+    threadgroup uchar* b_sg = (threadgroup uchar*)(stage + 128 * int(sg_u));
+    auto words = trellis_load_nax_row_group<K_DIM, 48, 8, 4>(wrow, k0 / 16 + dt, dg, lane);
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
+    using InputA = metal::tensor<device half, Extents, metal::tensor_inline>;
+    InputB tb(b_sg, Extents(128, 16), Strides{1, 128});
+    InputA ta((device half*)xh, Extents(K_DIM, rows), Strides{1, K_DIM});
+    using SliceA = decltype(ta.template slice<128, metal::dynamic_extent>(0, 0));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto c = op.template get_destination_cooperative_tensor<SliceA, InputB, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+    for (int s = 0; s < XG_DIM / 128; ++s) {
+        const int kb = s * 128;
+        #pragma unroll
+        for (int rl = 0; rl < 4; ++rl) {
+            uint4 v;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q)
+                v[q] = as_type<uint>(decode_quad<8, 4>(words, rl * 4 + q));
+            *(threadgroup uint4*)(b_sg + (dg * 4 + rl) * 128 + dt * 16) = v;
+        }
+        if (kb + 128 < XG_DIM) {
+            words = trellis_load_nax_row_group<K_DIM, 48, 8, 4>(wrow, (k0 + kb) / 16 + 8 + dt, dg, lane);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto a = ta.template slice<128, metal::dynamic_extent>(k0 + kb, 0);
+        op.run(a, tb, c);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint16_t i = 0; i < c.get_capacity(); ++i) {
+        auto ij = c.get_multidimensional_index(i);
+        const int m = int(ij[1]);
+        if (m < rows) {
+            const float v = (c[i] * 64.0f) - (centre * xs[m * S + seg]);
+            partial[((pass * S + seg) * rows + m) * N_DIM + tile * 16 + int(ij[0])] = v;
+        }
+    }
+}
+)metal";
+
+    static inline constexpr auto fold_routed_body_metal = R"metal(
+struct FoldedUnionSmem {
+    union {
+        struct {
+            uchar b[128 * 64];
+            half a[16 * 64];
+        };
+        float epilogue[16 * 128];
+    };
+    float row_xsum[16];
+    uint row_hits[16];
+};
+
+template <int N_DIM, int K_DIM, int XG_DIM, int W_CODE, int STEP_CODE, int FINE_CODE,
+          int PARTS_DIM, int CENTRE_BITS_C, int RS_BITS_C, bool GROUPED_CODE, bool SHARED_X_C, bool IS_DN>
+inline void fold_t3_union_partial_body(
+    const device uint* w,
+    const device half* xh,
+    const device float* xsum,
+    const device float* rs,
+    const device uint* osign,
+    const device float* route_w,
+    const device uint* table,
+    const device uint* route_hits,
+    int route_mode,
+    int tg_x,
+    uint u,
+    int part,
+    int tid,
+    uint lane,
+    int sg,
+    device void* y_out,
+    threadgroup FoldedUnionSmem& smem) {
+    #pragma clang fp reassociate(off) contract(off)
+    static_assert(PARTS_DIM >= 1);
+    constexpr int BM = 16;
+    constexpr int BN = 128;
+    constexpr int BK = 64;
+    constexpr int SN = 32;
+    constexpr int S = K_DIM / XG_DIM;
+    constexpr float centre = as_type<float>(uint(CENTRE_BITS_C));
+    constexpr float rs_scale = as_type<float>(uint(RS_BITS_C));
+    (void)rs;
+    (void)osign;
+    (void)route_w;
+
+    const int split_lo = (part * S) / PARTS_DIM;
+    const int split_hi = ((part + 1) * S) / PARTS_DIM;
+    const int k_end = split_hi * XG_DIM;
+    uint count = 0u;
+    uint expert = 0u;
+    size_t hits_base = 0u;
+    if (route_mode == 0) {
+        count = 1u;
+        expert = route_hits[u];
+        hits_base = size_t(u);
+    } else if (route_mode == 2) {
+        const size_t base = size_t(u) * 3u;
+        count = table[base];
+        if (count == 0u) return;
+        expert = table[base + 1u];
+        hits_base = size_t(table[base + 2u]);
+    } else {
+        const size_t base = size_t(u) * TABLE_STRIDE;
+        count = table[base];
+        if (count == 0u) return;
+        expert = table[base + 1u];
+        hits_base = base + 2u;
+    }
+    auto get_hit = [&](uint h) -> uint {
+        if (route_mode == 0) return uint(hits_base);
+        if (route_mode == 2) return route_hits[hits_base + h];
+        return table[hits_base + h];
+    };
+
+    const int col = tg_x * BN;
+    const device uint* bank = w + size_t(expert) * (size_t(N_DIM / 16) * (K_DIM / 16) * W_CODE);
+    const device float* expert_rs = rs + size_t(expert) * N_DIM;
+    const device uint* expert_osign = osign + size_t(expert) * (N_DIM / 32);
+    const int kc_tile = tid & 3;
+    const int group = (tid >> 2) & 3;
+    const int nr_tile = tid >> 4;
+    const device uint4* wrow = (const device uint4*)bank + size_t(col / 16 + nr_tile) * (K_DIM / 16) * (W_CODE / 4);
+    const int n_local_base = nr_tile * 16 + group * 4;
+    const int k_local_base = kc_tile * 16;
+    const int rb = 4 * int(lane);
+    const int a_kvec = tid & 7;
+    const int a_m = tid >> 3;
+
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using InputA = metal::tensor<threadgroup half, Extents, metal::tensor_inline>;
+    using InputB = metal::tensor<threadgroup uchar, Extents, metal::tensor_inline>;
+    InputA ta(smem.a, Extents(BK, BM), Strides{1, BK});
+    InputB tb(smem.b, Extents(BK, BN), Strides{1, BK});
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, SN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    using SliceA = decltype(ta.template slice<32, BM>(0, 0));
+    using SliceB = decltype(tb.template slice<32, SN>(0, 0));
+    auto acc = op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    auto make_pair0 = [&]() {
+        if constexpr (PARTS_DIM == 1) {
+            return op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+        } else {
+            return 0;
+        }
+    };
+    auto pair0 = make_pair0();
+    (void)pair0;
+
+    for (uint h0 = 0u; h0 < count; h0 += uint(BM)) {
+        if (h0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int n_hits = int(min(count - h0, uint(BM)));
+        if (tid < BM) {
+            smem.row_hits[tid] = (tid < n_hits) ? get_hit(h0 + uint(tid)) : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint a_hit = (a_m < n_hits) ? smem.row_hits[a_m] : 0u;
+        const uint a_xrow = SHARED_X_C ? (a_hit / uint(TOPK)) : a_hit;
+        const device half* a_row_ptr = xh + size_t(a_xrow) * K_DIM + a_kvec * 8;
+        const uint xs_hit = (tid < n_hits) ? smem.row_hits[tid] : 0u;
+        const uint xs_xrow = SHARED_X_C ? (xs_hit / uint(TOPK)) : xs_hit;
+
+        if constexpr (PARTS_DIM == 1) {
+            #pragma unroll
+            for (uint16_t i = 0; i < pair0.get_capacity(); ++i) pair0[i] = 0.0f;
+        }
+
+        auto words = trellis_load_union_words<K_DIM, W_CODE, STEP_CODE, FINE_CODE, GROUPED_CODE>(
+            wrow, split_lo * (XG_DIM / 16) + kc_tile, lane);
+        for (int split = split_lo; split < split_hi; ++split) {
+            #pragma unroll
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+            if (tid < BM) {
+                smem.row_xsum[tid] = (tid < n_hits) ? xsum[size_t(xs_xrow) * S + split] : 0.0f;
+            }
+            const int first = split * XG_DIM;
+            for (int k = first; k < first + XG_DIM; k += BK) {
+                #pragma unroll
+                for (int rl = 0; rl < 4; ++rl) {
+                    threadgroup uchar4* dst =
+                        (threadgroup uchar4*)(smem.b + (n_local_base + rl) * BK + k_local_base);
+                    #pragma unroll
+                    for (int kq = 0; kq < 4; ++kq) {
+                        dst[kq] = decode_quad<STEP_CODE, FINE_CODE>(words, rl * 4 + kq);
+                    }
+                }
+                const int next_k = k + BK;
+                if (next_k < k_end) {
+                    words = trellis_load_union_words<K_DIM, W_CODE, STEP_CODE, FINE_CODE, GROUPED_CODE>(
+                        wrow, next_k / 16 + kc_tile, lane);
+                }
+                uint4 aval = uint4(0u);
+                if (a_m < n_hits) {
+                    aval = trellis_load_half8_bits(a_row_ptr + k);
+                }
+                *(threadgroup uint4*)(smem.a + a_m * BK + a_kvec * 8) = aval;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                auto a0 = ta.template slice<32, BM>(0, 0);
+                auto b0 = tb.template slice<32, SN>(0, sg * SN);
+                op.run(a0, b0, acc);
+                auto a1 = ta.template slice<32, BM>(32, 0);
+                auto b1 = tb.template slice<32, SN>(32, sg * SN);
+                op.run(a1, b1, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma unroll
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                const auto idx = acc.get_multidimensional_index(i);
+                const int m_loc = int(idx[1]);
+                if (m_loc < n_hits) {
+                    const float partial_s = (acc[i] * 64.0f) - (centre * smem.row_xsum[m_loc]);
+                    if constexpr (PARTS_DIM == 1) {
+                        pair0[i] = pair0[i] + partial_s;
+                    } else {
+                        ((device float*)y_out)[(size_t(smem.row_hits[m_loc]) * size_t(S) + size_t(split)) * N_DIM + col + sg * SN + int(idx[0])] =
+                            partial_s;
+                    }
+                }
+            }
+            if (split + 1 < split_hi) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if constexpr (PARTS_DIM == 1) {
+            using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+            Output out_t(smem.epilogue, Extents(BN, BM), Strides{1, BN});
+            pair0.store(out_t.template slice<SN, BM>(sg * SN, 0));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int r = sg; r < n_hits; r += 4) {
+                float zz[4];
+                trellis_exact_fwht128_row(
+                    smem.epilogue + r * BN, expert_rs, rs_scale, expert_osign, col, lane, zz);
+                const uint hit = smem.row_hits[r];
+                if constexpr (IS_DN) {
+                    const float rw = route_w[hit];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) zz[q] *= rw;
+                    trellis_store_bf16_quad((device bfloat*)y_out + size_t(hit) * N_DIM + col + rb, zz);
+                } else {
+                    *(device float4*)((device float*)y_out + size_t(hit) * N_DIM + col + rb) =
+                        float4(zz[0], zz[1], zz[2], zz[3]);
+                }
+            }
+        }
+    }
+}
+)metal";
+
+    // Waves 1, 3 and 5 use pure scalar and SIMD Metal with no MPP headers and no dependence
+    // on routed Trellis code widths, so one cached library serves all mixed-code layers and
+    // all narrow batch sizes.
+    static MTL::Library* build_core_library(mx::metal::Device& device, const FoldedSpec& s) {
+        const std::string name =
+            "vf_trellis_fold_core_h" + std::to_string(s.hidden) +
+            "_ir" + std::to_string(s.inter_routed) +
+            "_is" + std::to_string(s.inter_shared) +
+            "_e" + std::to_string(s.num_experts) +
+            "_k" + std::to_string(s.topk) +
+            "_r" + std::to_string(s.rot_gu) + "_" + std::to_string(s.rot_dn) +
+            "_" + std::to_string(s.rot_sh13) + "_" + std::to_string(s.rot_sh2) +
+            "_p" + std::to_string(s.parts_gu) + "_" + std::to_string(s.parts_dn) +
+            (s.shared_gu_isign ? "_sgu1" : "_sgu0") +
+            (s.same_sh13_isign ? "_ssh1" : "_ssh0") +
+            (s.hc_enabled ? "_hc1" : "_hc0");
+
+        return device.get_library(name, [&] {
+            const int xg_gu = trellis::rotation_group(s.rot_gu);
+            const int xg_dn = trellis::rotation_group(s.rot_dn);
+            const int xg_sh13 = trellis::rotation_group(s.rot_sh13);
+            const int xg_sh2 = trellis::rotation_group(s.rot_sh2);
+            const int s_gu = s.hidden / xg_gu;
+            const int s_dn = s.inter_routed / xg_dn;
+            const int gu_slots = (s.parts_gu == 1) ? 1 : s_gu;
+            const int dn_slots = (s.parts_dn == 1) ? 1 : s_dn;
+            const int hist_cap = (s.num_experts <= dsv41::moe_fused::kCompactMaxExperts)
+                ? dsv41::moe_fused::compact_expert_cap(s.num_experts)
+                : 1;
+
+            std::string src =
+                "#include <metal_stdlib>\n"
+                "using namespace metal;\n";
+            src += trellis::signs_header;
+            src += trellis::nax_rows_header;
+            src += trellis::nax_swiglu_header;
+            src += activation_header;
+            src += fold_fwht128_helper_metal;
+
+            src += "constexpr constant int H = " + std::to_string(s.hidden) + ";\n";
+            src += "constexpr constant int IR = " + std::to_string(s.inter_routed) + ";\n";
+            src += "constexpr constant int N_GU = " + std::to_string(2 * s.inter_routed) + ";\n";
+            src += "constexpr constant int IS = " + std::to_string(s.inter_shared) + ";\n";
+            src += "constexpr constant int EXPERTS = " + std::to_string(s.num_experts) + ";\n";
+            src += "constexpr constant int HIST_CAP = " + std::to_string(hist_cap) + ";\n";
+            src += "constexpr constant int TOPK = " + std::to_string(s.topk) + ";\n";
+            src += "constexpr constant int TABLE_STRIDE = " + std::to_string(dsv41::moe_fused::kMaxTableStride) + ";\n";
+            src += "constexpr constant bool SHARED_GU_ISIGN = " + std::string(s.shared_gu_isign ? "true" : "false") + ";\n";
+            src += "#define SAME_SH13_ISIGN_M " + std::string(s.same_sh13_isign ? "1" : "0") + "\n";
+            src += "#define HC_ENABLED_M " + std::string(s.hc_enabled ? "1" : "0") + "\n";
+            src += "#define PARTS_DN_M " + std::to_string(s.parts_dn) + "\n";
+
+            src += "constexpr constant int ROT_GU = " + std::to_string(s.rot_gu) + ";\n";
+            src += "constexpr constant int PARTS_GU = " + std::to_string(s.parts_gu) + ";\n";
+            src += "constexpr constant int GU_SLOTS = " + std::to_string(gu_slots) + ";\n";
+            src += "constexpr constant int RS_GU_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(s.rot_gu))) + ";\n";
+
+            src += "constexpr constant int ROT_DN = " + std::to_string(s.rot_dn) + ";\n";
+            src += "constexpr constant int DN_SLOTS = " + std::to_string(dn_slots) + ";\n";
+            src += "constexpr constant int RS_DN_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(s.rot_dn))) + ";\n";
+
+            src += "constexpr constant int ROT_SH13 = " + std::to_string(s.rot_sh13) + ";\n";
+            src += "constexpr constant int XG_SH13 = " + std::to_string(xg_sh13) + ";\n";
+            src += "constexpr constant int S_SH13 = " + std::to_string(s.hidden / xg_sh13) + ";\n";
+            src += "constexpr constant int NORM_SH13_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(s.rot_sh13))) + ";\n";
+
+            src += "constexpr constant int ROT_SH2 = " + std::to_string(s.rot_sh2) + ";\n";
+            src += "constexpr constant int S_SH2 = " + std::to_string(s.inter_shared / xg_sh2) + ";\n";
+            src += "constexpr constant int NORM_SH2_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(s.rot_sh2))) + ";\n";
+
+            src += R"metal(
+template <int K_DIM, int ROT_DIM>
+inline void fold_rotate_bf16_256(
+    const device bfloat* x_base,
+    const device uint* sidx,
+    const device uint* signs_base,
+    bool per_route_x,
+    int total_rows,
+    int local_tg,
+    uint tid,
+    uint lane,
+    uint sg,
+    device half* xh_out,
+    device float* xs_out,
+    threadgroup float* smem_rot) {
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr int XG_DIM = ROT_DIM < 512 ? ROT_DIM : 512;
+    constexpr int NB = K_DIM / ROT_DIM;
+    const int total_blocks = total_rows * NB;
+    if constexpr (ROT_DIM <= 256) {
+        constexpr int VPL = ROT_DIM / 32;
+        const int blk = local_tg * 8 + int(sg);
+        if (blk >= total_blocks) return;
+        const int m = blk / NB;
+        const int b = blk % NB;
+        const int first = b * ROT_DIM;
+        const int src_row = per_route_x ? (m / TOPK) : m;
+        const device bfloat* in = x_base + size_t(src_row) * K_DIM + first;
+        const device uint* mask = per_route_x
+            ? (signs_base + size_t(sidx[m]) * (K_DIM / 32))
+            : signs_base;
+        const int base = int(lane) * VPL;
+        const uint s_word = mask[(first + base) >> 5];
+        const uint bit0 = uint((first + base) & 31);
+        float u[VPL];
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            const vec<bfloat, 4> g4 = *(const device vec<bfloat, 4>*)(in + base + r);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float val = float(g4[c]);
+                u[r + c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(r + c))) & 1u) << 31));
+            }
+        }
+        if (lane == 0u) xs_out[size_t(m) * NB + b] = float(ROT_DIM) * u[0];
+        #pragma unroll
+        for (int h = 1; h < VPL; h <<= 1) {
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                if ((r & h) == 0) {
+                    const float a = u[r], b2 = u[r + h];
+                    u[r] = a + b2;
+                    u[r + h] = a - b2;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < VPL; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+        device half* out = xh_out + size_t(m) * K_DIM + first;
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            *(device half4*)(out + base + r) = half4(
+                half(u[r] / 64.0f), half(u[r + 1] / 64.0f),
+                half(u[r + 2] / 64.0f), half(u[r + 3] / 64.0f));
+        }
+    } else {
+        static_assert(ROT_DIM == 512 || ROT_DIM == 1024);
+        constexpr int VPL = ROT_DIM / 128;
+        constexpr int Q = ROT_DIM / 4;
+        const int half_id = int(tid >> 7);
+        const int sub_tid = int(tid & 127u);
+        const int blk = local_tg * 2 + half_id;
+        const bool active = (blk < total_blocks);
+        int m = 0, b = 0, first = 0;
+        const int base = sub_tid * VPL;
+        float u[VPL];
+        #pragma unroll
+        for (int r = 0; r < VPL; ++r) u[r] = 0.0f;
+
+        if (active) {
+            m = blk / NB;
+            b = blk % NB;
+            first = b * ROT_DIM;
+            const int src_row = per_route_x ? (m / TOPK) : m;
+            const device bfloat* in = x_base + size_t(src_row) * K_DIM + first;
+            const device uint* mask = per_route_x
+                ? (signs_base + size_t(sidx[m]) * (K_DIM / 32))
+                : signs_base;
+            const uint s_word = mask[(first + base) >> 5];
+            const uint bit0 = uint((first + base) & 31);
+            #pragma unroll
+            for (int r = 0; r < VPL; r += 4) {
+                const vec<bfloat, 4> g4 = *(const device vec<bfloat, 4>*)(in + base + r);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float val = float(g4[c]);
+                    u[r + c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(r + c))) & 1u) << 31));
+                }
+            }
+            device float* sums = xs_out + size_t(m) * (K_DIM / XG_DIM) + first / XG_DIM;
+            if constexpr (ROT_DIM == 512) {
+                if (sub_tid == 0) sums[0] = 512.0f * u[0];
+            } else {
+                if (sub_tid < 2) {
+                    const float x0 = with_sign(float(in[0]), mask, first);
+                    const float x1 = with_sign(float(in[512]), mask, first + 512);
+                    sums[sub_tid] = 512.0f * (sub_tid == 0 ? (x0 + x1) : (x0 - x1));
+                }
+            }
+            #pragma unroll
+            for (int h = 1; h < VPL; h <<= 1) {
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    if ((r & h) == 0) {
+                        const float a = u[r], b2 = u[r + h];
+                        u[r] = a + b2;
+                        u[r + h] = a - b2;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint dl = 1u; dl < 32u; dl <<= 1) {
+                const bool up = (lane & dl) != 0u;
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    const float peer = simd_shuffle_xor(u[r], dl);
+                    u[r] = up ? (peer - u[r]) : (u[r] + peer);
+                }
+            }
+        }
+        threadgroup float* half_tmp = smem_rot + half_id * ROT_DIM;
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            *(threadgroup float4*)(half_tmp + base + r) = float4(u[r], u[r + 1], u[r + 2], u[r + 3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            device half* out = xh_out + size_t(m) * K_DIM + first;
+            for (int i = sub_tid; i < Q; i += 128) {
+                const float o0 = half_tmp[i];
+                const float o1 = half_tmp[i + Q];
+                const float o2 = half_tmp[i + 2 * Q];
+                const float o3 = half_tmp[i + 3 * Q];
+                const float t0 = o0 + o1, t1 = o0 - o1;
+                const float t2 = o2 + o3, t3 = o2 - o3;
+                out[i]         = half((t0 + t2) / 64.0f);
+                out[i + Q]     = half((t1 + t3) / 64.0f);
+                out[i + 2 * Q] = half((t0 - t2) / 64.0f);
+                out[i + 3 * Q] = half((t1 - t3) / 64.0f);
+            }
+        }
+    }
+}
+
+[[kernel]] void trellis_fold_wave1_prep(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* sidx [[buffer(1)]],
+    const device uint* gu_isign [[buffer(2)]],
+    const device uint* sh1_isign [[buffer(3)]],
+    const device uint* sh3_isign [[buffer(4)]],
+    constant int& rows [[buffer(5)]],
+    constant int& route_mode [[buffer(6)]],
+    device half* xh_gu [[buffer(7)]],
+    device float* xs_gu [[buffer(8)]],
+    device half* xh_sh1 [[buffer(9)]],
+    device float* xs_sh1 [[buffer(10)]]
+)metal";
+            int b_idx = 11;
+            if (!s.same_sh13_isign) {
+                src += ",\n    device half* xh_sh3 [[buffer(" + std::to_string(b_idx++) + ")]]";
+                src += ",\n    device float* xs_sh3 [[buffer(" + std::to_string(b_idx++) + ")]]";
+            }
+            src += ",\n    device uint* table [[buffer(" + std::to_string(b_idx++) + ")]]";
+            src += ",\n    device uint* route_hits [[buffer(" + std::to_string(b_idx++) + ")]]";
+            src += R"metal(,
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp reassociate(off) contract(off)
+    (void)sh3_isign;
+    constexpr int MAX_ROT = (ROT_GU > ROT_SH13 ? ROT_GU : ROT_SH13);
+    constexpr int ROT_SMEM = (MAX_ROT >= 512 ? 2 * MAX_ROT : 1);
+    union Wave1Smem {
+        float rot[ROT_SMEM];
+        struct {
+            uint ids[256];
+            uint counts[8];
+        } small_u;
+        struct {
+            uint sg_hits[8];
+            uint sg_acts[8];
+        } compact_u;
+    };
+    alignas(16) threadgroup Wave1Smem smem;
+    threadgroup atomic_uint tg_hist[HIST_CAP];
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int tg = int(threadgroup_position_in_grid.x);
+
+    const int n_union_tgs = (route_mode == 0) ? 0 : 1;
+    const int gu_rows = SHARED_GU_ISIGN ? rows : (rows * TOPK);
+    const int gu_blocks = gu_rows * (H / ROT_GU);
+    const int n_gu_tgs = (ROT_GU >= 512) ? ((gu_blocks + 1) / 2) : ((gu_blocks + 7) / 8);
+
+    if (route_mode == 1 && tg == 0) {
+        const uint routes = uint(rows * TOPK);
+        if (tid < routes) smem.small_u.ids[tid] = sidx[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bool first = tid < routes;
+        const uint expert = first ? smem.small_u.ids[tid] : 0u;
+        for (uint i = 0u; i < tid && first; ++i) first = smem.small_u.ids[i] != expert;
+        const uint local_rank = simd_prefix_exclusive_sum(uint(first));
+        const uint cnt = simd_sum(uint(first));
+        if (lane == 0u) smem.small_u.counts[sg] = cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint rank = local_rank;
+        for (uint i = 0u; i < sg; ++i) rank += smem.small_u.counts[i];
+        if (first) {
+            device uint* entry = table + rank * uint(TABLE_STRIDE);
+            entry[1] = expert;
+            uint hits = 0u;
+            for (uint i = tid; i < routes; ++i) {
+                if (smem.small_u.ids[i] == expert) entry[2u + hits++] = i;
+            }
+            entry[0] = hits;
+        }
+        uint total = 0u;
+        for (uint i = 0u; i < 8u; ++i) total += smem.small_u.counts[i];
+        if (tid >= total && tid < routes) table[tid * uint(TABLE_STRIDE)] = 0u;
+        return;
+    }
+    if (route_mode == 2 && tg == 0) {
+        if constexpr (EXPERTS <= 4096) {
+            constexpr uint T = 256u;
+            const uint routes = uint(rows * TOPK);
+            const uint experts = uint(EXPERTS);
+            const uint max_active = min(routes, experts);
+            for (uint e = tid; e < experts; e += T) {
+                atomic_store_explicit(&tg_hist[e], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r = tid; r < routes; r += T) {
+                const uint e = sidx[r];
+                if (e < experts) atomic_fetch_add_explicit(&tg_hist[e], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint running_hits = 0u;
+            uint running_active = 0u;
+            for (uint base = 0u; base < experts; base += T) {
+                const uint e = base + tid;
+                const uint c = (e < experts) ? atomic_load_explicit(&tg_hist[e], memory_order_relaxed) : 0u;
+                const uint act = (c > 0u) ? 1u : 0u;
+                const uint hit_local = simd_prefix_exclusive_sum(c);
+                const uint act_local = simd_prefix_exclusive_sum(act);
+                const uint hit_sg_sum = simd_sum(c);
+                const uint act_sg_sum = simd_sum(act);
+                if (lane == 0u) {
+                    smem.compact_u.sg_hits[sg] = hit_sg_sum;
+                    smem.compact_u.sg_acts[sg] = act_sg_sum;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint sg_hit_prefix = 0u, sg_act_prefix = 0u, chunk_hits = 0u, chunk_acts = 0u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    if (i < sg) {
+                        sg_hit_prefix += smem.compact_u.sg_hits[i];
+                        sg_act_prefix += smem.compact_u.sg_acts[i];
+                    }
+                    chunk_hits += smem.compact_u.sg_hits[i];
+                    chunk_acts += smem.compact_u.sg_acts[i];
+                }
+                if (e < experts && c > 0u) {
+                    const uint hit_off = running_hits + sg_hit_prefix + hit_local;
+                    const uint act_rank = running_active + sg_act_prefix + act_local;
+                    atomic_store_explicit(&tg_hist[e], hit_off, memory_order_relaxed);
+                    table[act_rank * 3u + 0u] = c;
+                    table[act_rank * 3u + 1u] = e;
+                    table[act_rank * 3u + 2u] = hit_off;
+                }
+                running_hits += chunk_hits;
+                running_active += chunk_acts;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (uint slot = running_active + tid; slot < max_active; slot += T) {
+                table[slot * 3u] = 0u;
+            }
+            for (uint r = tid; r < routes; r += T) {
+                const uint e = sidx[r];
+                if (e < experts) {
+                    const uint pos = atomic_fetch_add_explicit(&tg_hist[e], 1u, memory_order_relaxed);
+                    route_hits[pos] = r;
+                }
+            }
+        }
+        return;
+    }
+
+    if (tg < n_union_tgs + n_gu_tgs) {
+        fold_rotate_bf16_256<H, ROT_GU>(
+            x, sidx, gu_isign, !SHARED_GU_ISIGN, gu_rows,
+            tg - n_union_tgs, tid, lane, sg, xh_gu, xs_gu, smem.rot);
+        return;
+    }
+
+    const int sh_local_tg = tg - (n_union_tgs + n_gu_tgs);
+#if SAME_SH13_ISIGN_M
+    fold_rotate_bf16_256<H, ROT_SH13>(
+        x, sidx, sh1_isign, false, rows,
+        sh_local_tg, tid, lane, sg, xh_sh1, xs_sh1, smem.rot);
+#else
+    constexpr int NB_SH = H / ROT_SH13;
+    const int blocks_per_pass = rows * NB_SH;
+    if constexpr (ROT_SH13 <= 256) {
+        const int blk = sh_local_tg * 8 + int(sg);
+        if (blk >= 2 * blocks_per_pass) return;
+        const bool second = (blk >= blocks_per_pass);
+        const int rem = second ? (blk - blocks_per_pass) : blk;
+        const int m = rem / NB_SH;
+        const int b = rem % NB_SH;
+        fold_rotate_bf16_256<H, ROT_SH13>(
+            x + size_t(m) * H, sidx, second ? sh3_isign : sh1_isign, false, 1,
+            b / 8, (tid & 31u) + uint((b % 8) * 32), lane, uint(b % 8),
+            (second ? xh_sh3 : xh_sh1) + size_t(m) * H,
+            (second ? xs_sh3 : xs_sh1) + size_t(m) * NB_SH, smem.rot);
+    } else {
+        const int half_id = int(tid >> 7);
+        const int sub_tid = int(tid & 127u);
+        const int blk = sh_local_tg * 2 + half_id;
+        const bool active = (blk < 2 * blocks_per_pass);
+        const bool second = (blk >= blocks_per_pass);
+        const int rem = second ? (blk - blocks_per_pass) : blk;
+        constexpr int VPL = ROT_SH13 / 128;
+        constexpr int Q = ROT_SH13 / 4;
+        int m = 0, b = 0, first = 0;
+        const int base = sub_tid * VPL;
+        float u[VPL];
+        #pragma unroll
+        for (int r = 0; r < VPL; ++r) u[r] = 0.0f;
+        if (active) {
+            m = rem / NB_SH;
+            b = rem % NB_SH;
+            first = b * ROT_SH13;
+            const device bfloat* in = x + size_t(m) * H + first;
+            const device uint* mask = second ? sh3_isign : sh1_isign;
+            const uint s_word = mask[(first + base) >> 5];
+            const uint bit0 = uint((first + base) & 31);
+            #pragma unroll
+            for (int r = 0; r < VPL; r += 4) {
+                const vec<bfloat, 4> g4 = *(const device vec<bfloat, 4>*)(in + base + r);
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float val = float(g4[c]);
+                    u[r + c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(r + c))) & 1u) << 31));
+                }
+            }
+            device float* sums = (second ? xs_sh3 : xs_sh1) + size_t(m) * (H / XG_SH13) + first / XG_SH13;
+            if constexpr (ROT_SH13 == 512) {
+                if (sub_tid == 0) sums[0] = 512.0f * u[0];
+            } else {
+                if (sub_tid < 2) {
+                    const float x0 = with_sign(float(in[0]), mask, first);
+                    const float x1 = with_sign(float(in[512]), mask, first + 512);
+                    sums[sub_tid] = 512.0f * (sub_tid == 0 ? (x0 + x1) : (x0 - x1));
+                }
+            }
+            #pragma unroll
+            for (int h = 1; h < VPL; h <<= 1) {
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    if ((r & h) == 0) {
+                        const float a = u[r], b2 = u[r + h];
+                        u[r] = a + b2;
+                        u[r + h] = a - b2;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint dl = 1u; dl < 32u; dl <<= 1) {
+                const bool up = (lane & dl) != 0u;
+                #pragma unroll
+                for (int r = 0; r < VPL; ++r) {
+                    const float peer = simd_shuffle_xor(u[r], dl);
+                    u[r] = up ? (peer - u[r]) : (u[r] + peer);
+                }
+            }
+        }
+        threadgroup float* half_tmp = smem.rot + half_id * ROT_SH13;
+        #pragma unroll
+        for (int r = 0; r < VPL; r += 4) {
+            *(threadgroup float4*)(half_tmp + base + r) = float4(u[r], u[r + 1], u[r + 2], u[r + 3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            device half* out = (second ? xh_sh3 : xh_sh1) + size_t(m) * H + first;
+            for (int i = sub_tid; i < Q; i += 128) {
+                const float o0 = half_tmp[i];
+                const float o1 = half_tmp[i + Q];
+                const float o2 = half_tmp[i + 2 * Q];
+                const float o3 = half_tmp[i + 3 * Q];
+                const float t0 = o0 + o1, t1 = o0 - o1;
+                const float t2 = o2 + o3, t3 = o2 - o3;
+                out[i]         = half((t0 + t2) / 64.0f);
+                out[i + Q]     = half((t1 + t3) / 64.0f);
+                out[i + 2 * Q] = half((t0 - t2) / 64.0f);
+                out[i + 3 * Q] = half((t1 - t3) / 64.0f);
+            }
+        }
+    }
+#endif
+}
+
+[[kernel]] void trellis_fold_wave3_mid(
+    const device float* gu_partial [[buffer(0)]],
+    const device float* gu_rs [[buffer(1)]],
+    const device uint* gu_osign [[buffer(2)]],
+    const device uint* dn_isign [[buffer(3)]],
+    const device uint* flat_ids [[buffer(4)]],
+    const device float* partial_sh13 [[buffer(5)]],
+    const device float* sh1_rs [[buffer(6)]],
+    const device uint* sh1_osign [[buffer(7)]],
+    const device float* sh3_rs [[buffer(8)]],
+    const device uint* sh3_osign [[buffer(9)]],
+    const device uint* sh2_isign [[buffer(10)]],
+    constant int& rows [[buffer(11)]],
+    constant float& limit [[buffer(12)]],
+    device half* xh_dn [[buffer(13)]],
+    device float* xs_dn [[buffer(14)]],
+    device half* xh_sh2 [[buffer(15)]],
+    device float* xs_sh2 [[buffer(16)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp reassociate(off) contract(off)
+    static_assert(ROT_DN == 128 || ROT_DN == 256 || ROT_DN == 512);
+    static_assert(ROT_SH2 == 128 || ROT_SH2 == 256 || ROT_SH2 == 512);
+    constexpr float gu_rs_scale = as_type<float>(uint(RS_GU_BITS));
+    constexpr float sh13_norm = as_type<float>(uint(NORM_SH13_BITS));
+    constexpr int NB_DN = IR / ROT_DN;
+    constexpr int NB_SH2 = IS / ROT_SH2;
+    constexpr int PER_TG_DN = 512 / ROT_DN;
+    constexpr int PER_TG_SH2 = 512 / ROT_SH2;
+
+    alignas(16) threadgroup float gate_smem[512];
+    alignas(16) threadgroup float rot_tmp[512];
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int proj_half = sg >> 2;
+    const int half_sg = sg & 3;
+    const int half_tid = half_sg * 32 + int(lane);
+    const int tg = int(threadgroup_position_in_grid.x);
+
+    const int total_routes = rows * TOPK;
+    const int dn_blocks = total_routes * NB_DN;
+    const int n_routed_tgs = (dn_blocks + PER_TG_DN - 1) / PER_TG_DN;
+    const int sh_blocks = rows * NB_SH2;
+    const int n_shared_tgs = (sh_blocks + PER_TG_SH2 - 1) / PER_TG_SH2;
+    const bool do_routed = (PARTS_GU == 1) ? (tg >= n_shared_tgs) : (tg < n_routed_tgs);
+    const int routed_local_tg = (PARTS_GU == 1) ? (tg - n_shared_tgs) : tg;
+
+    if (do_routed) {
+        constexpr int SGS_PER_BLK = ROT_DN / 128;
+        const int sub_blk_id = half_sg / SGS_PER_BLK;
+        const int sub_sg = half_sg % SGS_PER_BLK;
+        const int sub_tid = sub_sg * 32 + int(lane);
+        const int blk = routed_local_tg * PER_TG_DN + sub_blk_id;
+        const bool active = (blk < dn_blocks);
+
+        float zp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint hit = 0u;
+        uint expert = 0u;
+        int b = 0, first = 0, col_g = 0;
+        if (active) {
+            hit = uint(blk / NB_DN);
+            b = blk % NB_DN;
+            first = b * ROT_DN;
+            expert = flat_ids[hit];
+            const int base = sub_tid * 4;
+            col_g = first + base;
+            const int col_proj = (proj_half == 0) ? col_g : (IR + col_g);
+
+            if constexpr (PARTS_GU == 1) {
+                (void)gu_rs;
+                (void)gu_osign;
+                const float4 p4 = *(const device float4*)(gu_partial + size_t(hit) * size_t(N_GU) + col_proj);
+                zp[0] = p4.x; zp[1] = p4.y; zp[2] = p4.z; zp[3] = p4.w;
+            } else {
+                const device float* pg = gu_partial + size_t(hit) * size_t(GU_SLOTS) * size_t(N_GU) + col_proj;
+                float4 acc_p = float4(0.0f);
+                for (int s = 0; s < GU_SLOTS; ++s) {
+                    acc_p = acc_p + *(const device float4*)(pg + size_t(s) * N_GU);
+                }
+                const device float* e_rs = gu_rs + size_t(expert) * N_GU;
+                const device uint* e_osign = gu_osign + size_t(expert) * (N_GU / 32);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    zp[q] = acc_p[q] * (e_rs[col_proj + q] * gu_rs_scale);
+                }
+                fwht128_simd(zp, lane);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    zp[q] = with_sign(zp[q], e_osign, col_proj + q);
+                }
+            }
+            if (proj_half == 0) {
+                *(threadgroup float4*)(gate_smem + half_tid * 4) = float4(zp[0], zp[1], zp[2], zp[3]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (proj_half == 1 && active) {
+            const float4 g4 = *(const threadgroup float4*)(gate_smem + half_tid * 4);
+            const device uint* d_mask = dn_isign + size_t(expert) * (IR / 32);
+            const uint s_word = d_mask[col_g >> 5];
+            const uint bit0 = uint(col_g & 31);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float val = trellis_swiglu(g4[c], zp[c], limit);
+                u[c] = as_type<float>(as_type<uint>(val) ^ (((s_word >> (bit0 + uint(c))) & 1u) << 31));
+            }
+            if (sub_tid == 0) {
+                xs_dn[size_t(hit) * NB_DN + b] = float(ROT_DN) * u[0];
+            }
+            #pragma unroll
+            for (int h = 1; h < 4; h <<= 1) {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if ((r & h) == 0) {
+                        const float a2 = u[r], b2 = u[r + h];
+                        u[r] = a2 + b2;
+                        u[r + h] = a2 - b2;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint dl = 1u; dl < 32u; dl <<= 1) {
+                const bool up = (lane & dl) != 0u;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float peer = simd_shuffle_xor(u[r], dl);
+                    u[r] = up ? (peer - u[r]) : (u[r] + peer);
+                }
+            }
+        }
+
+        if constexpr (ROT_DN == 128) {
+            if (proj_half == 1 && active) {
+                device half* out = xh_dn + size_t(hit) * IR + first + int(lane) * 4;
+                *(device half4*)out = half4(
+                    half(u[0] / 64.0f), half(u[1] / 64.0f),
+                    half(u[2] / 64.0f), half(u[3] / 64.0f));
+            }
+        } else if constexpr (ROT_DN == 256) {
+            threadgroup float* half_tmp = rot_tmp + sub_blk_id * 256;
+            if (proj_half == 1) {
+                *(threadgroup float4*)(half_tmp + sub_tid * 4) = float4(u[0], u[1], u[2], u[3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                device half* out = xh_dn + size_t(hit) * IR + first;
+                const int j = proj_half * 64 + sub_tid;
+                const float o0 = half_tmp[j], o1 = half_tmp[j + 128];
+                out[j]       = half((o0 + o1) / 64.0f);
+                out[j + 128] = half((o0 - o1) / 64.0f);
+            }
+        } else {
+            if (proj_half == 1) {
+                *(threadgroup float4*)(rot_tmp + half_tid * 4) = float4(u[0], u[1], u[2], u[3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (proj_half == 1 && active) {
+                device half* out = xh_dn + size_t(hit) * IR + first;
+                const float o0 = rot_tmp[half_tid], o1 = rot_tmp[half_tid + 128];
+                const float o2 = rot_tmp[half_tid + 256], o3 = rot_tmp[half_tid + 384];
+                const float t0 = o0 + o1, t1 = o0 - o1;
+                const float t2 = o2 + o3, t3 = o2 - o3;
+                out[half_tid]       = half((t0 + t2) / 64.0f);
+                out[half_tid + 128] = half((t1 + t3) / 64.0f);
+                out[half_tid + 256] = half((t0 - t2) / 64.0f);
+                out[half_tid + 384] = half((t1 - t3) / 64.0f);
+            }
+        }
+        return;
+    }
+
+    constexpr int SGS_PER_SH = ROT_SH2 / 128;
+    const int local_tg = (PARTS_GU == 1) ? tg : (tg - n_routed_tgs);
+    const int sub_blk_id = half_sg / SGS_PER_SH;
+    const int sub_sg = half_sg % SGS_PER_SH;
+    const int sub_tid = sub_sg * 32 + int(lane);
+    const int blk = local_tg * PER_TG_SH2 + sub_blk_id;
+    const bool active = (blk < sh_blocks);
+
+    float vp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int m = 0, b = 0, first = 0, n_col = 0;
+    if (active) {
+        m = blk / NB_SH2;
+        b = blk % NB_SH2;
+        first = b * ROT_SH2;
+        n_col = first + sub_tid * 4;
+        const size_t pass_off = (proj_half == 0) ? 0u : size_t(S_SH13);
+        const device float* sh_rs = (proj_half == 0) ? sh1_rs : sh3_rs;
+        const device uint* sh_osign = (proj_half == 0) ? sh1_osign : sh3_osign;
+        float4 acc_sh = float4(0.0f);
+        for (int g = 0; g < S_SH13; ++g) {
+            acc_sh = acc_sh + *(const device float4*)(partial_sh13 + ((pass_off + size_t(g)) * rows + m) * IS + n_col);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vp[i] = acc_sh[i] * (sh_rs[n_col + i] * sh13_norm);
+        }
+        fwht128_simd(vp, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            vp[i] = with_sign(vp[i], sh_osign, n_col + i);
+        }
+        if (proj_half == 0) {
+            *(threadgroup float4*)(gate_smem + half_tid * 4) = float4(vp[0], vp[1], vp[2], vp[3]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (proj_half == 1 && active) {
+        const float4 g4 = *(const threadgroup float4*)(gate_smem + half_tid * 4);
+        const uint s_word = sh2_isign[n_col >> 5];
+        const uint bit0 = uint(n_col & 31);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float act_val = float(trellis_swiglu_bf16_elem(g4[i], vp[i], limit));
+            u[i] = as_type<float>(as_type<uint>(act_val) ^ (((s_word >> (bit0 + uint(i))) & 1u) << 31));
+        }
+        if (sub_tid == 0) {
+            xs_sh2[size_t(m) * NB_SH2 + b] = float(ROT_SH2) * u[0];
+        }
+        #pragma unroll
+        for (int h = 1; h < 4; h <<= 1) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if ((r & h) == 0) {
+                    const float a2 = u[r], b2 = u[r + h];
+                    u[r] = a2 + b2;
+                    u[r + h] = a2 - b2;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint dl = 1u; dl < 32u; dl <<= 1) {
+            const bool up = (lane & dl) != 0u;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float peer = simd_shuffle_xor(u[r], dl);
+                u[r] = up ? (peer - u[r]) : (u[r] + peer);
+            }
+        }
+    }
+
+    if constexpr (ROT_SH2 == 128) {
+        if (proj_half == 1 && active) {
+            device half* out = xh_sh2 + size_t(m) * IS + first + int(lane) * 4;
+            *(device half4*)out = half4(
+                half(u[0] / 64.0f), half(u[1] / 64.0f),
+                half(u[2] / 64.0f), half(u[3] / 64.0f));
+        }
+    } else if constexpr (ROT_SH2 == 256) {
+        threadgroup float* half_tmp = rot_tmp + sub_blk_id * 256;
+        if (proj_half == 1) {
+            *(threadgroup float4*)(half_tmp + sub_tid * 4) = float4(u[0], u[1], u[2], u[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            device half* out = xh_sh2 + size_t(m) * IS + first;
+            const int j = proj_half * 64 + sub_tid;
+            const float o0 = half_tmp[j], o1 = half_tmp[j + 128];
+            out[j]       = half((o0 + o1) / 64.0f);
+            out[j + 128] = half((o0 - o1) / 64.0f);
+        }
+    } else {
+        if (proj_half == 1) {
+            *(threadgroup float4*)(rot_tmp + half_tid * 4) = float4(u[0], u[1], u[2], u[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (proj_half == 1 && active) {
+            device half* out = xh_sh2 + size_t(m) * IS + first;
+            const float o0 = rot_tmp[half_tid], o1 = rot_tmp[half_tid + 128];
+            const float o2 = rot_tmp[half_tid + 256], o3 = rot_tmp[half_tid + 384];
+            const float t0 = o0 + o1, t1 = o0 - o1;
+            const float t2 = o2 + o3, t3 = o2 - o3;
+            out[half_tid]       = half((t0 + t2) / 64.0f);
+            out[half_tid + 128] = half((t1 + t3) / 64.0f);
+            out[half_tid + 256] = half((t0 - t2) / 64.0f);
+            out[half_tid + 384] = half((t1 - t3) / 64.0f);
+        }
+    }
+}
+)metal";
+
+            const std::string ep_dn_t = (s.parts_dn == 1) ? "const device bfloat*" : "const device float*";
+            src += "[[kernel]] void trellis_fold_wave5_epilogue(\n    " + ep_dn_t + " dn_partial [[buffer(0)]],\n";
+            src += R"metal(
+    const device float* dn_rs [[buffer(1)]],
+    const device uint* dn_osign [[buffer(2)]],
+    const device uint* flat_ids [[buffer(3)]],
+    const device float* route_w [[buffer(4)]],
+    const device float* partial_sh2 [[buffer(5)]],
+    const device float* sh2_rs [[buffer(6)]],
+    const device uint* sh2_osign [[buffer(7)]],
+    constant int& rows [[buffer(8)]],
+)metal";
+            int idx5 = 9;
+            if (s.hc_enabled) {
+                src += "    const device bfloat* residual [[buffer(" + std::to_string(idx5++) + ")]],\n";
+                src += "    const device float* post [[buffer(" + std::to_string(idx5++) + ")]],\n";
+                src += "    const device float* comb [[buffer(" + std::to_string(idx5++) + ")]],\n";
+            }
+            src += "    device bfloat* out [[buffer(" + std::to_string(idx5++) + ")]],\n";
+            src += R"metal(
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp reassociate(off) contract(off)
+    constexpr float dn_rs_scale = as_type<float>(uint(RS_DN_BITS));
+    constexpr float sh2_norm = as_type<float>(uint(NORM_SH2_BITS));
+
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int col = int(threadgroup_position_in_grid.x) * 128;
+    const uint t = threadgroup_position_in_grid.y;
+    const int rb = 4 * int(lane);
+    const uint d = uint(col + tid);
+
+#if PARTS_DN_M == 1
+    (void)dn_rs_scale;
+    (void)dn_rs;
+    (void)dn_osign;
+    (void)flat_ids;
+    (void)route_w;
+    alignas(16) threadgroup float sh_row[128];
+    float sh_acc = 0.0f;
+    for (int g = 0; g < S_SH2; ++g) {
+        sh_acc = sh_acc + partial_sh2[(size_t(g) * uint(rows) + t) * size_t(H) + d];
+    }
+    sh_row[tid] = sh_acc;
+    float sum = 0.0f;
+    for (int k = 0; k < TOPK; ++k) {
+        sum = sum + float(dn_partial[size_t(t * uint(TOPK) + uint(k)) * size_t(H) + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float v[4];
+        trellis_exact_fwht128_row(sh_row, sh2_rs, sh2_norm, sh2_osign, col, lane, v);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            sh_row[rb + q] = float(as_type<bfloat>(ushort(f2bf(v[q]))));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = sum + sh_row[tid];
+#if !HC_ENABLED_M
+    out[size_t(t) * H + d] = bfloat(sum);
+#else
+    const float x = float(bfloat(sum));
+    const device bfloat* r = residual + size_t(t) * 4u * size_t(H) + d;
+    device bfloat* dest = out + size_t(t) * 4u * size_t(H) + d;
+    const float r0 = float(r[0]);
+    const float r1 = float(r[H]);
+    const float r2 = float(r[2 * H]);
+    const float r3 = float(r[3 * H]);
+    for (uint k = 0u; k < 4u; ++k) {
+        const size_t c = size_t(t) * 16u + k;
+        float acc = 0.0f;
+        acc += comb[c] * r0;
+        acc += comb[c + 4u] * r1;
+        acc += comb[c + 8u] * r2;
+        acc += comb[c + 12u] * r3;
+        dest[k * size_t(H)] = bfloat(post[size_t(t) * 4u + k] * x + acc);
+    }
+#endif
+#else
+    (void)tid;
+    (void)d;
+    const int col_n = col + rb;
+    constexpr bool SPLIT_SH2 = (TOPK <= 6 && S_SH2 > 1);
+    constexpr int S_SH2_LO = SPLIT_SH2 ? ((S_SH2 + 1) / 2) : S_SH2;
+    constexpr int S_SH2_HI = SPLIT_SH2 ? (S_SH2 - S_SH2_LO) : 1;
+    alignas(16) threadgroup float terms[TOPK + 1][128];
+    alignas(16) threadgroup float sh2_hi[S_SH2_HI][128];
+#if HC_ENABLED_M
+    alignas(16) threadgroup float r_smem[4][128];
+#endif
+
+    float4 acc_sh7 = float4(0.0f);
+    if constexpr (SPLIT_SH2) {
+        if (sg < TOPK) {
+            const uint hit = t * uint(TOPK) + uint(sg);
+            const uint expert = flat_ids[hit];
+            const device float* p = dn_partial + size_t(hit) * size_t(DN_SLOTS) * size_t(H) + col_n;
+            float4 acc = float4(0.0f);
+            for (int s = 0; s < DN_SLOTS; ++s) {
+                acc = acc + *(const device float4*)(p + size_t(s) * H);
+            }
+            const device float* e_rs = dn_rs + size_t(expert) * H;
+            const device uint* e_osign = dn_osign + size_t(expert) * (H / 32);
+            float zz[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                zz[q] = acc[q] * (e_rs[col_n + q] * dn_rs_scale);
+            }
+            fwht128_simd(zz, lane);
+            const float rw = route_w[hit];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float sv = with_sign(zz[q], e_osign, col_n + q);
+                terms[sg][rb + q] = float(as_type<bfloat>(ushort(f2bf(sv * rw))));
+            }
+        } else if (sg == 6) {
+            for (int g = S_SH2_LO; g < S_SH2; ++g) {
+                *(threadgroup float4*)(&sh2_hi[g - S_SH2_LO][rb]) =
+                    *(const device float4*)(partial_sh2 + (size_t(g) * uint(rows) + t) * size_t(H) + col_n);
+            }
+        } else if (sg == 7) {
+            for (int g = 0; g < S_SH2_LO; ++g) {
+                acc_sh7 = acc_sh7 + *(const device float4*)(partial_sh2 + (size_t(g) * uint(rows) + t) * size_t(H) + col_n);
+            }
+        }
+    } else {
+        if (sg < 7) {
+            for (int k = sg; k < TOPK; k += 7) {
+                const uint hit = t * uint(TOPK) + uint(k);
+                const uint expert = flat_ids[hit];
+                const device float* p = dn_partial + size_t(hit) * size_t(DN_SLOTS) * size_t(H) + col_n;
+                float4 acc = float4(0.0f);
+                for (int s = 0; s < DN_SLOTS; ++s) {
+                    acc = acc + *(const device float4*)(p + size_t(s) * H);
+                }
+                const device float* e_rs = dn_rs + size_t(expert) * H;
+                const device uint* e_osign = dn_osign + size_t(expert) * (H / 32);
+                float zz[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    zz[q] = acc[q] * (e_rs[col_n + q] * dn_rs_scale);
+                }
+                fwht128_simd(zz, lane);
+                const float rw = route_w[hit];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float sv = with_sign(zz[q], e_osign, col_n + q);
+                    terms[k][rb + q] = float(as_type<bfloat>(ushort(f2bf(sv * rw))));
+                }
+            }
+        } else {
+            for (int g = 0; g < S_SH2; ++g) {
+                acc_sh7 = acc_sh7 + *(const device float4*)(partial_sh2 + (size_t(g) * uint(rows) + t) * size_t(H) + col_n);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 routed_sum4 = float4(0.0f);
+    if (sg == 7) {
+        if constexpr (SPLIT_SH2) {
+            for (int g = 0; g < S_SH2 - S_SH2_LO; ++g) {
+                acc_sh7 = acc_sh7 + *(const threadgroup float4*)(&sh2_hi[g][rb]);
+            }
+        }
+        float v[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            v[q] = acc_sh7[q] * (sh2_rs[col_n + q] * sh2_norm);
+        }
+        fwht128_simd(v, lane);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float sv = with_sign(v[q], sh2_osign, col_n + q);
+            terms[TOPK][rb + q] = float(as_type<bfloat>(ushort(f2bf(sv))));
+        }
+    } else if (sg < 4) {
+        for (int k = 0; k < TOPK; ++k) {
+            routed_sum4 = routed_sum4 + *(const threadgroup float4*)(&terms[k][rb]);
+        }
+#if HC_ENABLED_M
+        const auto r4 = *(const device packed_bfloat4*)(residual + (size_t(t) * 4u + uint(sg)) * size_t(H) + col_n);
+        *(threadgroup float4*)(&r_smem[sg][rb]) = float4(r4);
+#endif
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if !HC_ENABLED_M
+    if (sg == 0) {
+        const float4 sum4 = routed_sum4 + *(const threadgroup float4*)(&terms[TOPK][rb]);
+        *(device packed_bfloat4*)(out + size_t(t) * size_t(H) + col_n) = packed_bfloat4(bfloat4(sum4));
+    }
+#else
+    if (sg < 4) {
+        const uint k = uint(sg);
+        const float4 sum4 = routed_sum4 + *(const threadgroup float4*)(&terms[TOPK][rb]);
+        const float4 x4 = float4(bfloat4(sum4));
+        const float4 r0 = *(const threadgroup float4*)(&r_smem[0][rb]);
+        const float4 r1 = *(const threadgroup float4*)(&r_smem[1][rb]);
+        const float4 r2 = *(const threadgroup float4*)(&r_smem[2][rb]);
+        const float4 r3 = *(const threadgroup float4*)(&r_smem[3][rb]);
+        const size_t c = size_t(t) * 16u + k;
+        float4 acc = float4(0.0f);
+        acc = acc + comb[c] * r0;
+        acc = acc + comb[c + 4u] * r1;
+        acc = acc + comb[c + 8u] * r2;
+        acc = acc + comb[c + 12u] * r3;
+        *(device packed_bfloat4*)(out + (size_t(t) * 4u + k) * size_t(H) + col_n) =
+            packed_bfloat4(bfloat4(post[size_t(t) * 4u + k] * x4 + acc));
+    }
+#endif
+#endif
+}
+)metal";
+            return src;
+        });
+    }
+
+    // Concurrent shared T6 projections depend only on shared dimensions and rotations, so one
+    // cached library serves all routed Trellis code combinations across the trunk.
+    static MTL::Library* build_t6_library(mx::metal::Device& device, const FoldedSpec& s) {
+        const int xg_sh13 = trellis::rotation_group(s.rot_sh13);
+        const int xg_sh2 = trellis::rotation_group(s.rot_sh2);
+        const std::string name =
+            "vf_trellis_fold_t6_h" + std::to_string(s.hidden) +
+            "_is" + std::to_string(s.inter_shared) +
+            "_xg" + std::to_string(xg_sh13) + "_" + std::to_string(xg_sh2) +
+            (s.same_sh13_isign ? "_ssh1" : "_ssh0");
+
+        return device.get_library(name, [&] {
+            const auto t6_p = trellis::parameters(TrellisCode::T6);
+            std::string src =
+                "#include <metal_stdlib>\n"
+                "#include <metal_tensor>\n"
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                "using namespace metal;\n";
+            src += trellis::codes_header;
+            src += trellis::nax_rows_header;
+            src += "constexpr constant int H = " + std::to_string(s.hidden) + ";\n";
+            src += "constexpr constant int IS = " + std::to_string(s.inter_shared) + ";\n";
+            src += "constexpr constant int XG_SH13 = " + std::to_string(xg_sh13) + ";\n";
+            src += "constexpr constant int XG_SH2 = " + std::to_string(xg_sh2) + ";\n";
+            src += "constexpr constant int CENTRE_T6_BITS = " + std::to_string(std::bit_cast<int>(t6_p.centre)) + ";\n";
+            src += fold_t6_body_metal;
+
+            src += R"metal(
+[[kernel]] void trellis_fold_wave2_t6(
+    const device uint* sh1_w [[buffer(0)]],
+    const device uint* sh3_w [[buffer(1)]],
+    const device half* xh_sh1 [[buffer(2)]],
+    const device float* xs_sh1 [[buffer(3)]],
+)metal";
+            int idx2 = 4;
+            if (!s.same_sh13_isign) {
+                src += "    const device half* xh_sh3 [[buffer(" + std::to_string(idx2++) + ")]],\n";
+                src += "    const device float* xs_sh3 [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            }
+            src += "    constant int& rows [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    device float* partial_sh13 [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += R"metal(
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint4 stage[4 * 128];
+    const device half* xh_b = )metal" + std::string(s.same_sh13_isign ? "xh_sh1" : "xh_sh3") + R"metal(;
+    const device float* xs_b = )metal" + std::string(s.same_sh13_isign ? "xs_sh1" : "xs_sh3") + R"metal(;
+    fold_t6_partial_body<IS, H, XG_SH13, 2>(
+        sh1_w, sh3_w, xh_sh1, xs_sh1, xh_b, xs_b, rows, int(threadgroup_position_in_grid.x),
+        thread_index_in_simdgroup, simdgroup_index_in_threadgroup, partial_sh13, stage);
+}
+
+[[kernel]] void trellis_fold_wave4_t6(
+    const device uint* sh2_w [[buffer(0)]],
+    const device half* xh_sh2 [[buffer(1)]],
+    const device float* xs_sh2 [[buffer(2)]],
+    constant int& rows [[buffer(3)]],
+    device float* partial_sh2 [[buffer(4)]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint4 stage[4 * 128];
+    fold_t6_partial_body<H, IS, XG_SH2, 1>(
+        sh2_w, sh2_w, xh_sh2, xs_sh2, xh_sh2, xs_sh2, rows, int(threadgroup_position_in_grid.x),
+        thread_index_in_simdgroup, simdgroup_index_in_threadgroup, partial_sh2, stage);
+}
+)metal";
+            return src;
+        });
+    }
+
+    // Concurrent routed gate/up and down projections compile per individual projection code
+    // rather than per (gu_code, dn_code) pair.
+    static MTL::Library* build_routed_part_library(mx::metal::Device& device,
+                                                   bool is_dn,
+                                                   int n_dim,
+                                                   int k_dim,
+                                                   int topk,
+                                                   TrellisCode code,
+                                                   int rot,
+                                                   int parts,
+                                                   bool grouped,
+                                                   bool shared_x) {
+        const std::string name =
+            std::string("vf_trellis_fold_routed_") + (is_dn ? "dn" : "gu") +
+            "_n" + std::to_string(n_dim) +
+            "_k" + std::to_string(k_dim) +
+            "_tk" + std::to_string(topk) +
+            "_c" + std::to_string(static_cast<int>(code)) +
+            "_r" + std::to_string(rot) +
+            "_p" + std::to_string(parts) +
+            (grouped ? "_g1" : "_g0") +
+            (shared_x ? "_sx1" : "_sx0");
+
+        return device.get_library(name, [&] {
+            const auto p = trellis::parameters(code);
+            const int xg = trellis::rotation_group(rot);
+            std::string src =
+                "#include <metal_stdlib>\n"
+                "#include <metal_tensor>\n"
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                "using namespace metal;\n";
+            src += trellis::signs_header;
+            src += trellis::codes_header;
+            src += trellis::nax_rows_header;
+            src += decode_union_words;
+            src += fold_fwht128_helper_metal;
+            src += "constexpr constant int N_P = " + std::to_string(n_dim) + ";\n";
+            src += "constexpr constant int K_P = " + std::to_string(k_dim) + ";\n";
+            src += "constexpr constant int XG_P = " + std::to_string(xg) + ";\n";
+            src += "constexpr constant int TOPK = " + std::to_string(topk) + ";\n";
+            src += "constexpr constant int TABLE_STRIDE = " + std::to_string(dsv41::moe_fused::kMaxTableStride) + ";\n";
+            src += "constexpr constant int W_P = " + std::to_string(static_cast<int>(code)) + ";\n";
+            src += "constexpr constant int STEP_P = " + std::to_string(p.step) + ";\n";
+            src += "constexpr constant int FINE_P = " + std::to_string(p.fine) + ";\n";
+            src += "constexpr constant int PARTS_P = " + std::to_string(parts) + ";\n";
+            src += "constexpr constant int CENTRE_P_BITS = " + std::to_string(std::bit_cast<int>(p.centre)) + ";\n";
+            src += "constexpr constant int RS_P_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(rot))) + ";\n";
+            src += "constexpr constant bool GROUPED_P = " + std::string(grouped ? "true" : "false") + ";\n";
+            src += "constexpr constant bool SHARED_X_P = " + std::string(shared_x ? "true" : "false") + ";\n";
+            src += fold_routed_body_metal;
+
+            if (!is_dn) {
+                src += R"metal(
+[[kernel]] void trellis_fold_wave2_t3(
+    const device uint* gu_w [[buffer(0)]],
+    const device half* xh_gu [[buffer(1)]],
+    const device float* xs_gu [[buffer(2)]],
+    const device float* gu_rs [[buffer(3)]],
+    const device uint* gu_osign [[buffer(4)]],
+    const device uint* table [[buffer(5)]],
+    const device uint* route_hits [[buffer(6)]],
+    constant int& route_mode [[buffer(7)]],
+    device float* gu_partial [[buffer(8)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    alignas(16) threadgroup FoldedUnionSmem smem;
+    fold_t3_union_partial_body<N_P, K_P, XG_P, W_P, STEP_P, FINE_P, PARTS_P,
+                               CENTRE_P_BITS, RS_P_BITS, GROUPED_P, SHARED_X_P, false>(
+        gu_w, xh_gu, xs_gu, gu_rs, gu_osign, nullptr, table, route_hits, route_mode,
+        int(threadgroup_position_in_grid.x), threadgroup_position_in_grid.z,
+        int(threadgroup_position_in_grid.y), int(thread_position_in_threadgroup.x),
+        thread_index_in_simdgroup, int(simdgroup_index_in_threadgroup), gu_partial, smem);
+}
+)metal";
+            } else {
+                const std::string dn_out_t = (parts == 1) ? "device bfloat*" : "device float*";
+                src +=
+                    "[[kernel]] void trellis_fold_wave4_t3(\n"
+                    "    const device uint* dn_w [[buffer(0)]],\n"
+                    "    const device half* xh_dn [[buffer(1)]],\n"
+                    "    const device float* xs_dn [[buffer(2)]],\n"
+                    "    const device float* dn_rs [[buffer(3)]],\n"
+                    "    const device uint* dn_osign [[buffer(4)]],\n"
+                    "    const device float* route_w [[buffer(5)]],\n"
+                    "    const device uint* table [[buffer(6)]],\n"
+                    "    const device uint* route_hits [[buffer(7)]],\n"
+                    "    constant int& route_mode [[buffer(8)]],\n"
+                    "    " + dn_out_t + " dn_partial [[buffer(9)]],\n" + R"metal(
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    alignas(16) threadgroup FoldedUnionSmem smem;
+    fold_t3_union_partial_body<N_P, K_P, XG_P, W_P, STEP_P, FINE_P, PARTS_P,
+                               CENTRE_P_BITS, RS_P_BITS, GROUPED_P, false, true>(
+        dn_w, xh_dn, xs_dn, dn_rs, dn_osign, route_w, table, route_hits, route_mode,
+        int(threadgroup_position_in_grid.x), threadgroup_position_in_grid.z,
+        int(threadgroup_position_in_grid.y), int(thread_position_in_threadgroup.x),
+        thread_index_in_simdgroup, int(simdgroup_index_in_threadgroup), dn_partial, smem);
+}
+)metal";
+            }
+            return src;
+        });
+    }
+
+    static MTL::Library* build_unified_library(mx::metal::Device& device, const FoldedSpec& s) {
+        const std::string name =
+            "vf_trellis_fold_unified_h" + std::to_string(s.hidden) +
+            "_ir" + std::to_string(s.inter_routed) +
+            "_is" + std::to_string(s.inter_shared) +
+            "_k" + std::to_string(s.topk) +
+            "_c" + std::to_string(static_cast<int>(s.gu_code)) + "_" + std::to_string(static_cast<int>(s.dn_code)) +
+            "_r" + std::to_string(s.rot_gu) + "_" + std::to_string(s.rot_dn) +
+            "_" + std::to_string(s.rot_sh13) + "_" + std::to_string(s.rot_sh2) +
+            "_p" + std::to_string(s.parts_gu) + "_" + std::to_string(s.parts_dn) +
+            (s.grouped_gu ? "_gg1" : "_gg0") +
+            (s.grouped_dn ? "_gd1" : "_gd0") +
+            (s.shared_gu_isign ? "_sgu1" : "_sgu0") +
+            (s.same_sh13_isign ? "_ssh1" : "_ssh0");
+
+        return device.get_library(name, [&] {
+            const auto gu_p = trellis::parameters(s.gu_code);
+            const auto dn_p = trellis::parameters(s.dn_code);
+            const auto t6_p = trellis::parameters(TrellisCode::T6);
+            const int xg_gu = trellis::rotation_group(s.rot_gu);
+            const int xg_dn = trellis::rotation_group(s.rot_dn);
+            const int xg_sh13 = trellis::rotation_group(s.rot_sh13);
+            const int xg_sh2 = trellis::rotation_group(s.rot_sh2);
+
+            std::string src =
+                "#include <metal_stdlib>\n"
+                "#include <metal_tensor>\n"
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                "using namespace metal;\n";
+            src += trellis::signs_header;
+            src += trellis::codes_header;
+            src += trellis::nax_rows_header;
+            src += decode_union_words;
+            src += fold_fwht128_helper_metal;
+
+            src += "constexpr constant int H = " + std::to_string(s.hidden) + ";\n";
+            src += "constexpr constant int IR = " + std::to_string(s.inter_routed) + ";\n";
+            src += "constexpr constant int N_GU = " + std::to_string(2 * s.inter_routed) + ";\n";
+            src += "constexpr constant int IS = " + std::to_string(s.inter_shared) + ";\n";
+            src += "constexpr constant int TOPK = " + std::to_string(s.topk) + ";\n";
+            src += "constexpr constant int TABLE_STRIDE = " + std::to_string(dsv41::moe_fused::kMaxTableStride) + ";\n";
+            src += "constexpr constant bool GROUPED_GU = " + std::string(s.grouped_gu ? "true" : "false") + ";\n";
+            src += "constexpr constant bool GROUPED_DN = " + std::string(s.grouped_dn ? "true" : "false") + ";\n";
+            src += "constexpr constant bool SHARED_GU_ISIGN = " + std::string(s.shared_gu_isign ? "true" : "false") + ";\n";
+
+            src += "constexpr constant int W_GU = " + std::to_string(static_cast<int>(s.gu_code)) + ";\n";
+            src += "constexpr constant int STEP_GU = " + std::to_string(gu_p.step) + ";\n";
+            src += "constexpr constant int FINE_GU = " + std::to_string(gu_p.fine) + ";\n";
+            src += "constexpr constant int XG_GU = " + std::to_string(xg_gu) + ";\n";
+            src += "constexpr constant int PARTS_GU = " + std::to_string(s.parts_gu) + ";\n";
+            src += "constexpr constant int CENTRE_GU_BITS = " + std::to_string(std::bit_cast<int>(gu_p.centre)) + ";\n";
+            src += "constexpr constant int RS_GU_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(s.rot_gu))) + ";\n";
+
+            src += "constexpr constant int W_DN = " + std::to_string(static_cast<int>(s.dn_code)) + ";\n";
+            src += "constexpr constant int STEP_DN = " + std::to_string(dn_p.step) + ";\n";
+            src += "constexpr constant int FINE_DN = " + std::to_string(dn_p.fine) + ";\n";
+            src += "constexpr constant int XG_DN = " + std::to_string(xg_dn) + ";\n";
+            src += "constexpr constant int PARTS_DN = " + std::to_string(s.parts_dn) + ";\n";
+            src += "constexpr constant int CENTRE_DN_BITS = " + std::to_string(std::bit_cast<int>(dn_p.centre)) + ";\n";
+            src += "constexpr constant int RS_DN_BITS = " + std::to_string(std::bit_cast<int>(trellis::rscale_normalizer(s.rot_dn))) + ";\n";
+
+            src += "constexpr constant int XG_SH13 = " + std::to_string(xg_sh13) + ";\n";
+            src += "constexpr constant int XG_SH2 = " + std::to_string(xg_sh2) + ";\n";
+            src += "constexpr constant int CENTRE_T6_BITS = " + std::to_string(std::bit_cast<int>(t6_p.centre)) + ";\n";
+            src += fold_t6_body_metal;
+            src += fold_routed_body_metal;
+
+            src += R"metal(
+[[kernel]] void trellis_fold_wave2_unified(
+    const device uint* sh1_w [[buffer(0)]],
+    const device uint* sh3_w [[buffer(1)]],
+    const device half* xh_sh1 [[buffer(2)]],
+    const device float* xs_sh1 [[buffer(3)]],
+)metal";
+            int idx2 = 4;
+            if (!s.same_sh13_isign) {
+                src += "    const device half* xh_sh3 [[buffer(" + std::to_string(idx2++) + ")]],\n";
+                src += "    const device float* xs_sh3 [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            }
+            src += "    const device uint* gu_w [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    const device half* xh_gu [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    const device float* xs_gu [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    const device float* gu_rs [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    const device uint* gu_osign [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    const device uint* table [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    const device uint* route_hits [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    constant int& rows [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    constant int& u_cap [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    constant int& route_mode [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    device float* partial_sh13 [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += "    device float* gu_partial [[buffer(" + std::to_string(idx2++) + ")]],\n";
+            src += R"metal(
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    union alignas(16) SharedWave2Smem {
+        uint4 t6_stage[4 * 128];
+        FoldedUnionSmem t3;
+    };
+    threadgroup SharedWave2Smem smem;
+    constexpr int NX = N_GU / 128;
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int t3_tgs = NX * u_cap * PARTS_GU;
+    if (tg < t3_tgs) {
+        const uint u = uint(tg / (NX * PARTS_GU));
+        const int rem_u = tg - int(u) * (NX * PARTS_GU);
+        const int part = rem_u / NX;
+        const int tg_x = rem_u % NX;
+        fold_t3_union_partial_body<N_GU, H, XG_GU, W_GU, STEP_GU, FINE_GU, PARTS_GU,
+                                   CENTRE_GU_BITS, RS_GU_BITS, GROUPED_GU, SHARED_GU_ISIGN, false>(
+            gu_w, xh_gu, xs_gu, gu_rs, gu_osign, nullptr, table, route_hits, route_mode, tg_x, u, part,
+            int(thread_position_in_threadgroup.x), thread_index_in_simdgroup,
+            int(simdgroup_index_in_threadgroup), gu_partial, smem.t3);
+    } else {
+        const device half* xh_b = )metal" + std::string(s.same_sh13_isign ? "xh_sh1" : "xh_sh3") + R"metal(;
+        const device float* xs_b = )metal" + std::string(s.same_sh13_isign ? "xs_sh1" : "xs_sh3") + R"metal(;
+        fold_t6_partial_body<IS, H, XG_SH13, 2>(
+            sh1_w, sh3_w, xh_sh1, xs_sh1, xh_b, xs_b, rows, tg - t3_tgs,
+            thread_index_in_simdgroup, simdgroup_index_in_threadgroup, partial_sh13, smem.t6_stage);
+    }
+}
+)metal";
+
+            const std::string dn_out_t = (s.parts_dn == 1) ? "device bfloat*" : "device float*";
+            src +=
+                "[[kernel]] void trellis_fold_wave4_unified(\n"
+                "    const device uint* sh2_w [[buffer(0)]],\n"
+                "    const device half* xh_sh2 [[buffer(1)]],\n"
+                "    const device float* xs_sh2 [[buffer(2)]],\n"
+                "    const device uint* dn_w [[buffer(3)]],\n"
+                "    const device half* xh_dn [[buffer(4)]],\n"
+                "    const device float* xs_dn [[buffer(5)]],\n"
+                "    const device float* dn_rs [[buffer(6)]],\n"
+                "    const device uint* dn_osign [[buffer(7)]],\n"
+                "    const device float* route_w [[buffer(8)]],\n"
+                "    const device uint* table [[buffer(9)]],\n"
+                "    const device uint* route_hits [[buffer(10)]],\n"
+                "    constant int& rows [[buffer(11)]],\n"
+                "    constant int& u_cap [[buffer(12)]],\n"
+                "    constant int& route_mode [[buffer(13)]],\n"
+                "    device float* partial_sh2 [[buffer(14)]],\n"
+                "    " + dn_out_t + " dn_partial [[buffer(15)]],\n" + R"metal(
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    union alignas(16) SharedWave4Smem {
+        uint4 t6_stage[4 * 128];
+        FoldedUnionSmem t3;
+    };
+    threadgroup SharedWave4Smem smem;
+    constexpr int NX = H / 128;
+    const int tg = int(threadgroup_position_in_grid.x);
+    const int t3_tgs = NX * u_cap * PARTS_DN;
+    if (tg < t3_tgs) {
+        const uint u = uint(tg / (NX * PARTS_DN));
+        const int rem_u = tg - int(u) * (NX * PARTS_DN);
+        const int part = rem_u / NX;
+        const int tg_x = rem_u % NX;
+        fold_t3_union_partial_body<H, IR, XG_DN, W_DN, STEP_DN, FINE_DN, PARTS_DN,
+                                   CENTRE_DN_BITS, RS_DN_BITS, GROUPED_DN, false, true>(
+            dn_w, xh_dn, xs_dn, dn_rs, dn_osign, route_w, table, route_hits, route_mode, tg_x, u, part,
+            int(thread_position_in_threadgroup.x), thread_index_in_simdgroup,
+            int(simdgroup_index_in_threadgroup), dn_partial, smem.t3);
+    } else {
+        fold_t6_partial_body<H, IS, XG_SH2, 1>(
+            sh2_w, sh2_w, xh_sh2, xs_sh2, xh_sh2, xs_sh2, rows, tg - t3_tgs,
+            thread_index_in_simdgroup, simdgroup_index_in_threadgroup, partial_sh2, smem.t6_stage);
+    }
+}
+)metal";
+            return src;
+        });
+    }
+
+    FoldedSpec spec_;
+    int rows_;
+    int route_mode_;
+    float swiglu_limit_;
+};
+
+inline bool valid_rot_up(int rot) {
+    return rot == 128 || rot == 256 || rot == 512 || rot == 1024;
+}
+
+inline bool valid_rot_down(int rot) {
+    return rot == 128 || rot == 256 || rot == 512;
+}
+
+inline bool can_fold_shared_t6(const TrellisExpertBank& bank,
+                               const TrellisLinearEntry& sh_w1,
+                               const TrellisLinearEntry& sh_w3,
+                               const TrellisLinearEntry& sh_w2,
+                               int rows,
+                               int topk,
+                               int gpu_cores = vf::device_gpu_cores()) {
+    if (!fold_moe_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        !mx::metal::is_nax_available() ||
+        rows < 1 || rows > fold_max_rows(gpu_cores) ||
+        topk < 1 || topk > 16 ||
+        bank.num_experts < 1 ||
+        bank.hidden <= 0 || bank.inter <= 0 ||
+        !trellis::prefill_tile_aligned(bank.gu) ||
+        !trellis::prefill_tile_aligned(bank.dn) ||
+        !valid_rot_up(bank.rot_gu) ||
+        !valid_rot_down(bank.rot_dn) ||
+        bank.hidden % bank.rot_gu != 0 ||
+        bank.inter % bank.rot_dn != 0 ||
+        bank.gu.n != 2 * bank.inter || bank.gu.k != bank.hidden ||
+        bank.dn.n != bank.hidden || bank.dn.k != bank.inter) {
+        return false;
+    }
+    if (sh_w1.code != TrellisCode::T6 || sh_w3.code != TrellisCode::T6 || sh_w2.code != TrellisCode::T6 ||
+        sh_w1.grouped_words || sh_w3.grouped_words || sh_w2.grouped_words ||
+        sh_w1.k != bank.hidden || sh_w3.k != bank.hidden ||
+        sh_w1.n != sh_w3.n || sh_w1.n <= 0 || sh_w1.n % 128 != 0 ||
+        sh_w2.k != sh_w1.n || sh_w2.n != bank.hidden ||
+        sh_w1.rot_in != sh_w3.rot_in ||
+        !valid_rot_up(sh_w1.rot_in) ||
+        !valid_rot_down(sh_w2.rot_in) ||
+        bank.hidden % sh_w1.rot_in != 0 ||
+        sh_w2.k % sh_w2.rot_in != 0) {
+        return false;
+    }
+    return true;
+}
+
+struct FoldedSplitPlan {
+    int parts_gu;
+    int parts_dn;
+    bool unified_wave24;
+
+    bool operator==(const FoldedSplitPlan&) const = default;
+};
+
+inline FoldedSplitPlan folded_split_plan(const TrellisExpertBank& bank,
+                                         int rows,
+                                         int gpu_cores = vf::device_gpu_cores()) {
+    const bool use_high_split = (gpu_cores > 32) || (rows <= 8);
+    return {
+        use_high_split ? decode_union_parts(bank.gu, rows) : 1,
+        use_high_split ? decode_union_parts(bank.dn, rows) : 1,
+        !use_high_split,
+    };
+}
+
+inline std::optional<Array> try_forward_folded_t6(const TrellisExpertBank& bank,
+                                                  const TrellisLinearEntry& sh_w1,
+                                                  const TrellisLinearEntry& sh_w3,
+                                                  const TrellisLinearEntry& sh_w2,
+                                                  const Array& x,
+                                                  const Array& ids,
+                                                  const Array& weights,
+                                                  float swiglu_limit,
+                                                  const FoldedHcInput* hc = nullptr,
+                                                  int gpu_cores = vf::device_gpu_cores()) {
+    if (x.ndim() != 2 || ids.ndim() != 2 || weights.ndim() != 2 ||
+        x.dtype() != mx::bfloat16 || ids.dtype() != mx::uint32 || weights.dtype() != mx::float32) {
+        return std::nullopt;
+    }
+    const int rows = x.shape(0);
+    const int topk = ids.shape(1);
+    if (x.shape(1) != bank.hidden || ids.shape(0) != rows ||
+        weights.shape(0) != rows || weights.shape(1) != topk ||
+        !can_fold_shared_t6(bank, sh_w1, sh_w3, sh_w2, rows, topk, gpu_cores)) {
+        return std::nullopt;
+    }
+    const bool hc_enabled = hc != nullptr && hc->residual != nullptr && hc->post != nullptr && hc->comb != nullptr;
+    if (hc != nullptr && !hc_enabled) {
+        return std::nullopt;
+    }
+    if (hc_enabled) {
+        if (hc->residual->dtype() != mx::bfloat16 ||
+            hc->post->dtype() != mx::float32 ||
+            hc->comb->dtype() != mx::float32 ||
+            hc->residual->shape() != mx::Shape{rows, 4, bank.hidden} ||
+            hc->post->shape() != mx::Shape{rows, 4} ||
+            hc->comb->shape() != mx::Shape{rows, 4, 4}) {
+            return std::nullopt;
+        }
+    }
+
+    const int total_routes = rows * topk;
+    const bool single_row = (rows == 1);
+    const bool use_compact = decode_union_compact(rows, total_routes, bank.num_experts);
+    const int route_mode = single_row ? 0 : (use_compact ? 2 : 1);
+    const bool same_sh13 = trellis::same_input_signs(sh_w1, sh_w3);
+    const auto split = folded_split_plan(bank, rows, gpu_cores);
+
+    const FoldedSpec spec{
+        bank.hidden,
+        bank.inter,
+        sh_w1.n,
+        bank.num_experts,
+        topk,
+        bank.gu.code,
+        bank.dn.code,
+        bank.rot_gu,
+        bank.rot_dn,
+        sh_w1.rot_in,
+        sh_w2.rot_in,
+        split.parts_gu,
+        split.parts_dn,
+        bank.gu.grouped_words,
+        bank.dn.grouped_words,
+        bank.shared_gu_isign,
+        same_sh13,
+        hc_enabled,
+        split.unified_wave24,
+    };
+
+    std::vector<Array> inputs = {
+        mx::contiguous(x),
+        mx::contiguous(mx::reshape(ids, {-1})),
+        mx::contiguous(mx::reshape(weights, {-1})),
+        bank.gu.words, bank.gu.rscale, bank.gu.isign, bank.gu.osign,
+        bank.dn.words, bank.dn.rscale, bank.dn.isign, bank.dn.osign,
+        sh_w1.words, sh_w1.rscale, sh_w1.isign, sh_w1.osign,
+        sh_w3.words, sh_w3.rscale, sh_w3.isign, sh_w3.osign,
+        sh_w2.words, sh_w2.rscale, sh_w2.isign, sh_w2.osign,
+    };
+    if (hc_enabled) {
+        inputs.push_back(mx::contiguous(*hc->residual));
+        inputs.push_back(mx::contiguous(*hc->post));
+        inputs.push_back(mx::contiguous(*hc->comb));
+    }
+
+    ++folded_calls;
+    const mx::Shape out_shape = hc_enabled ? mx::Shape{rows, 4, bank.hidden} : mx::Shape{rows, bank.hidden};
+    return Array(out_shape, mx::bfloat16,
+                 std::make_shared<TrellisFoldedMoEPrimitive>(
+                     mx::to_stream(mx::Device::gpu), spec, rows, route_mode, swiglu_limit),
+                 std::move(inputs));
 }
 
 } // namespace vf::trellis_moe

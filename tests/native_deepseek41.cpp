@@ -10183,6 +10183,230 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     std::puts("[trellis e2e] M={1,4,64,2048} prefill, W=1..32 decode, verify, rollback, DB42/DA42 resume 0-ULP passed");
 }
 
+void test_trellis_folded_t6_shared_model_zero_ulp() {
+    struct FoldEnvScope {
+        std::optional<std::string> saved;
+        FoldEnvScope() {
+            if (const char* prev = std::getenv("VESPERFORGE_DSV41_FOLD_MOE")) {
+                saved = prev;
+            }
+        }
+        ~FoldEnvScope() {
+            if (saved) {
+                setenv("VESPERFORGE_DSV41_FOLD_MOE", saved->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+            }
+        }
+    } env_guard;
+
+    auto cfg = Config::mini_4();
+    cfg.hidden_size = 512;
+    cfg.q_lora_rank = 256;
+    cfg.num_heads = 4;
+    cfg.head_dim = 128;
+    cfg.rope_head_dim = 64;
+    cfg.o_lora_rank = 128;
+    cfg.o_groups = 1;
+    cfg.moe_inter_dim = 256;
+    cfg.moe_experts = 32;
+    cfg.moe_topk = 4;
+    cfg.shared_experts = 1;
+    cfg.vocab_size = 128;
+    cfg.window_size = 16;
+    cfg.swa_ring_size = 32;
+    cfg.engram_layers.clear();
+
+    auto model = build_mini_model(cfg, 8481u);
+    uint32_t rng_state = 8482u;
+    auto rng = [&]() -> uint32_t {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 17;
+        rng_state ^= rng_state << 5;
+        return rng_state;
+    };
+    std::vector<std::string> trellis_keys;
+    std::vector<uint32_t> trellis_widths;
+    auto add_trellis_rot = [&](const std::string& key, vf::TrellisCode code,
+                               int n, int k, int rot, int experts, bool shared) {
+        const int width = static_cast<int>(code);
+        const size_t e = static_cast<size_t>(std::max(1, experts));
+        std::vector<uint32_t> words(e * static_cast<size_t>(n / 16) * static_cast<size_t>(k / 16) * width);
+        for (auto& w : words) w = rng();
+        std::vector<float> rscale(e * static_cast<size_t>(n));
+        for (auto& s : rscale) s = 0.015f + 0.005f * static_cast<float>(rng() % 7);
+        std::vector<uint32_t> isign(static_cast<size_t>(shared ? 1 : std::max(1, experts)) * static_cast<size_t>(k / 32));
+        for (auto& s : isign) s = rng();
+        std::vector<uint32_t> osign(e * static_cast<size_t>(n / 32));
+        for (auto& s : osign) s = rng();
+        const int word_cols = (k * width) / 256;
+        model.weights.tensors.erase(key + ".weight");
+        const auto is_shape = (experts && !shared)
+            ? mx::Shape{experts, k / rot, rot / 32}
+            : mx::Shape{k / rot, rot / 32};
+        insert_tensor(model.weights, key + ".tq_words",
+                      Array(words.data(), experts ? mx::Shape{experts, n, word_cols}
+                                                  : mx::Shape{n, word_cols}, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_rscale",
+                      Array(rscale.data(), experts ? mx::Shape{experts, n} : mx::Shape{n}, mx::float32));
+        insert_tensor(model.weights, key + ".tq_isign", Array(isign.data(), is_shape, mx::uint32));
+        insert_tensor(model.weights, key + ".tq_osign",
+                      Array(osign.data(), experts ? mx::Shape{experts, n / 128, 4}
+                                                  : mx::Shape{n / 128, 4}, mx::uint32));
+        trellis_keys.push_back(key);
+        trellis_widths.push_back(static_cast<uint32_t>(width));
+    };
+
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const auto lp = model.layer_key(l);
+        const auto sp = lp + ".ffn.shared_experts";
+        add_trellis_rot(sp + ".w1", vf::TrellisCode::T6, cfg.moe_inter_dim, cfg.hidden_size, 512, 0, true);
+        add_trellis_rot(sp + ".w3", vf::TrellisCode::T6, cfg.moe_inter_dim, cfg.hidden_size, 512, 0, true);
+        if ((l % 2) == 0) {
+            model.weights.tensors.at(sp + ".w3.tq_isign") = model.weights.get(sp + ".w1.tq_isign");
+        }
+        add_trellis_rot(sp + ".w2", vf::TrellisCode::T6, cfg.hidden_size, cfg.moe_inter_dim, 128, 0, true);
+        const auto ep = lp + ".ffn.experts";
+        model.weights.tensors.erase(ep + ".w1.weight");
+        model.weights.tensors.erase(ep + ".w3.weight");
+        model.weights.tensors.erase(ep + ".w2.weight");
+        add_trellis_rot(ep + ".gate_up_proj", vf::TrellisCode::T3, cfg.moe_inter_dim * 2, cfg.hidden_size,
+                        256, cfg.moe_experts, (l % 2) == 0);
+        add_trellis_rot(ep + ".down_proj", vf::TrellisCode::T3, cfg.hidden_size, cfg.moe_inter_dim,
+                        128, cfg.moe_experts, false);
+    }
+    std::vector<const char*> key_ptrs;
+    key_ptrs.reserve(trellis_keys.size());
+    for (const auto& k : trellis_keys) key_ptrs.push_back(k.c_str());
+    model.weights.register_trellis_codes(key_ptrs, trellis_widths);
+    model.weights.finalize_trellis();
+
+    const bool has_nax = mx::metal::is_nax_available();
+    const int max_fold_rows = vf::trellis_moe::fold_max_rows();
+    const size_t expected_saved = has_nax
+        ? (max_fold_rows < vf::trellis_moe::union_split_max_rows ? 14u : 18u)
+        : 0u;
+    setenv("VESPERFORGE_DSV41_FOLD_MOE", "0", 1);
+    const auto stats_off = prewarm_decode(model);
+    unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t active_before = mx::get_active_memory();
+    const uint64_t saved_folded = vf::trellis_moe::folded_calls;
+    vf::trellis_moe::folded_calls = 41u;
+    const auto stats = prewarm_decode(model);
+    require_true(stats.dispatches + expected_saved == stats_off.dispatches,
+                 "folded Trellis model prewarm_decode dispatch reduction mismatch");
+    require_true(vf::trellis_moe::folded_calls == 41u, "prewarm_decode must restore trellis_moe::folded_calls");
+    require_true(mx::get_active_memory() <= active_before, "folded prewarm_decode must free temporaries");
+    vf::trellis_moe::folded_calls = saved_folded;
+    const SnapshotIdentity id_fold{8483u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    const std::vector<int32_t> base_prompt{2, 5, 9, 14, 19, 23, 27, 31};
+
+    auto run_prefill_mode = [&](const char* mode_val, int prompt_len, uint64_t expected_inc) {
+        if (mode_val != nullptr) setenv("VESPERFORGE_DSV41_FOLD_MOE", mode_val, 1);
+        else unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+        std::vector<int32_t> toks(static_cast<size_t>(prompt_len));
+        for (int i = 0; i < prompt_len; ++i) toks[static_cast<size_t>(i)] = (i * 11 + 3) % cfg.vocab_size;
+        Session s(cfg, 64);
+        std::vector<Session*> sv{&s};
+        std::vector<Array> out;
+        const uint64_t before = vf::trellis_moe::folded_calls;
+        forward_prefill_cohort(model, sv, {{toks, {}, true, false, true}}, nullptr,
+                               vf::precision::exact, false, out);
+        mx::eval(out[0]);
+        require_true(vf::trellis_moe::folded_calls - before == expected_inc,
+                     "prefill folded_calls increment mismatch for len=" + std::to_string(prompt_len));
+        return out[0];
+    };
+
+    for (const int m : {8, 12, 16, 17}) {
+        const Array ref_logits = run_prefill_mode("0", m, 0u);
+        const uint64_t want = (has_nax && m <= max_fold_rows)
+            ? static_cast<uint64_t>(cfg.num_layers) : 0u;
+        const Array def_logits = run_prefill_mode(nullptr, m, want);
+        require_true(compare_exact_f32(ref_logits, def_logits, "folded model prefill m=" + std::to_string(m)).equal,
+                     "default folded model prefill diverged from stock");
+    }
+
+    Session base(cfg, 64);
+    {
+        unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+        std::vector<Session*> vb{&base};
+        std::vector<Array> unused;
+        forward_prefill_cohort(model, vb, {{base_prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, unused);
+    }
+    const auto base_blocks = export_blocks(base, id_fold);
+    const auto base_anchor = export_anchor(base, id_fold);
+
+    auto run_decode_width = [&](const char* mode_val, int w, uint64_t expected_inc) {
+        if (mode_val != nullptr) setenv("VESPERFORGE_DSV41_FOLD_MOE", mode_val, 1);
+        else unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+        std::vector<Session> lanes;
+        lanes.reserve(static_cast<size_t>(w));
+        std::vector<Session*> ptrs;
+        ptrs.reserve(static_cast<size_t>(w));
+        std::vector<int32_t> toks(static_cast<size_t>(w));
+        for (int i = 0; i < w; ++i) {
+            lanes.emplace_back(cfg, 64);
+            import_snapshot(lanes.back(), base_blocks, base_anchor, id_fold);
+            ptrs.push_back(&lanes.back());
+            toks[static_cast<size_t>(i)] = (17 + i * 5) % cfg.vocab_size;
+        }
+        Array logits(0.0f);
+        const uint64_t before = vf::trellis_moe::folded_calls;
+        forward_decode_batch(model, ptrs, toks, nullptr, nullptr, vf::precision::exact, logits);
+        mx::eval(logits);
+        require_true(vf::trellis_moe::folded_calls - before == expected_inc,
+                     "decode folded_calls increment mismatch for W=" + std::to_string(w));
+        return logits;
+    };
+
+    const Array serial_one = run_decode_width("0", 1, 0u);
+    for (const int w : {1, 4, 9, 12, 13, 16, 17}) {
+        const Array stock_out = run_decode_width("0", w, 0u);
+        const uint64_t want = (has_nax && w <= max_fold_rows)
+            ? static_cast<uint64_t>(cfg.num_layers) : 0u;
+        const Array def_out = run_decode_width(nullptr, w, want);
+        require_true(compare_exact_f32(stock_out, def_out, "folded decode W=" + std::to_string(w)).equal,
+                     "default folded batched decode diverged from stock");
+        if (w == 1) {
+            require_true(compare_exact_f32(serial_one, def_out, "folded decode W=1").equal,
+                         "folded W=1 diverged");
+        }
+    }
+
+    for (const int vlen : {1, 6, 12, 16}) {
+        std::vector<int32_t> vtoks(static_cast<size_t>(vlen));
+        for (int i = 0; i < vlen; ++i) vtoks[static_cast<size_t>(i)] = (31 + i * 7) % cfg.vocab_size;
+        auto run_verify_mode = [&](const char* mode_val, uint64_t expected_inc) {
+            if (mode_val != nullptr) setenv("VESPERFORGE_DSV41_FOLD_MOE", mode_val, 1);
+            else unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+            Session s(cfg, 64);
+            import_snapshot(s, base_blocks, base_anchor, id_fold);
+            Array logits(0.0f);
+            const uint64_t before = vf::trellis_moe::folded_calls;
+            auto res = forward_verify_step(model, s, vtoks, nullptr, nullptr,
+                                           vf::precision::exact, vlen, {}, &logits, true);
+            mx::eval(logits);
+            require_true(vf::trellis_moe::folded_calls - before == expected_inc,
+                         "verify folded_calls increment mismatch for R=" + std::to_string(vlen));
+            return std::tuple{std::move(logits), res.emitted, export_anchor(s, id_fold)};
+        };
+        const auto [stock_lg, stock_em, stock_anc] = run_verify_mode("0", 0u);
+        const uint64_t want = (has_nax && vlen <= max_fold_rows)
+            ? static_cast<uint64_t>(cfg.num_layers) : 0u;
+        const auto [def_lg, def_em, def_anc] = run_verify_mode(nullptr, want);
+        require_true(stock_em == def_em && stock_anc == def_anc,
+                     "folded verify emitted tokens or session state diverged");
+        require_true(compare_exact_f32(stock_lg, def_lg, "folded verify R=" + std::to_string(vlen)).equal,
+                     "folded verify logits diverged from stock");
+    }
+
+    std::puts("[trellis folded e2e] prewarm, M={8,12,16,17} prefill, W={1,4,9,12,13,16,17} decode, R={1,6,12,16} verify 0-ULP passed");
+}
+
 void test_sliced_cone_replay(bool benchmark = false) {
     constexpr const char* control = "VESPERFORGE_DSV41_FULL_CONE_REPLAY";
     const char* original = std::getenv(control);
@@ -10504,6 +10728,7 @@ int main(int argc, char** argv) {
             test_snapshot_rejects_v1_payloads();
             test_dspark_batch_k_policy();
             test_trellis_full_model_end_to_end_zero_ulp();
+            test_trellis_folded_t6_shared_model_zero_ulp();
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -10564,6 +10789,7 @@ int main(int argc, char** argv) {
         test_snapshot_rejects_v1_payloads();
         test_dspark_batch_k_policy();
         test_trellis_full_model_end_to_end_zero_ulp();
+        test_trellis_folded_t6_shared_model_zero_ulp();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);

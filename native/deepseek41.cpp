@@ -2534,6 +2534,7 @@ struct RestorePrewarmCalls {
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
     uint64_t saved_trellis_moe_exact_prefill;
+    uint64_t saved_trellis_moe_folded;
     uint64_t saved_trellis_rows;
     uint64_t saved_trellis_paired_swiglu;
     uint64_t saved_trellis_exact_prefill;
@@ -2545,6 +2546,7 @@ struct RestorePrewarmCalls {
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
           saved_trellis_moe_exact_prefill(trellis_moe::exact_prefill_calls),
+          saved_trellis_moe_folded(trellis_moe::folded_calls),
           saved_trellis_rows(trellis::nax_rows_calls),
           saved_trellis_paired_swiglu(trellis::nax_paired_swiglu_calls),
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
@@ -2556,6 +2558,7 @@ struct RestorePrewarmCalls {
         moe_fused::calls = saved_moe_fused;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
+        trellis_moe::folded_calls = saved_trellis_moe_folded;
         trellis::nax_rows_calls = saved_trellis_rows;
         trellis::nax_paired_swiglu_calls = saved_trellis_paired_swiglu;
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
@@ -3193,94 +3196,199 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             }
         }
 
-        // Compile each Trellis geometry once. NAX GPUs run nax_rows (buckets
-        // 1, 3, 6, 16) and dense_prefill_nax, skipping scalar dense_decode.
-        // Non-NAX GPUs compile scalar dense_decode and dense_prefill_exact.
-        // Routed MoE compiles NAX decode_union for single-row (rows=1),
-        // non-compact (rows=2) and compact (rows=9) modes on NAX GPUs, or
-        // scalar trellis_moe_decode (rows=1) without NAX, plus routed prefill.
-        std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_shapes;
-        constexpr std::string_view suffix = ".tq_words";
+        // Compile each Trellis geometry once. Trunk layers that qualify for
+        // TrellisFoldedMoEPrimitive warm the modular folded pipeline (runtime route_mode
+        // covers 1 to 12 rows above 32 GPU cores in one dispatch, and 1 plus 9 rows cover
+        // concurrent and unified waves up to 16 rows on smaller GPUs) and skip the narrow
+        // decode_union and shared-expert row buckets that folded decode replaces.
         const bool has_nax = mx::metal::is_nax_available();
+        const bool use_folded_hc = cfg.hc_mult == dsv41_prefill_seg::hc_post_streams;
+        const bool partial_fold_rows = trellis_moe::fold_max_rows() < trellis_moe::union_split_max_rows;
+        std::vector<uint8_t> folded_layers(static_cast<size_t>(std::max(0, cfg.num_layers)), 0);
+        std::unordered_set<std::string> folded_shared_keys;
+        if (has_nax && cfg.shared_experts > 0 && cfg.moe_topk > 0 &&
+            use_folded_hc && trellis_moe::fold_moe_enabled()) {
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                const std::string base = model.layer_key(layer);
+                const auto* bank = weights.trellis_experts(base + ".ffn.experts");
+                const std::string sp = base + ".ffn.shared_experts";
+                const auto* tr1 = weights.trellis_linear(sp + ".w1");
+                const auto* tr3 = weights.trellis_linear(sp + ".w3");
+                const auto* tr2 = weights.trellis_linear(sp + ".w2");
+                if (bank && tr1 && tr3 && tr2 &&
+                    trellis_moe::can_fold_shared_t6(*bank, *tr1, *tr3, *tr2, 1, cfg.moe_topk)) {
+                    folded_layers[static_cast<size_t>(layer)] = 1;
+                    folded_shared_keys.insert(sp + ".w1");
+                    folded_shared_keys.insert(sp + ".w3");
+                    folded_shared_keys.insert(sp + ".w2");
+                }
+            }
+        }
+
+        std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_decode_shapes;
+        std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_decode_tail_shapes;
+        std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_prefill_shapes;
+        constexpr std::string_view suffix = ".tq_words";
         for (const auto& [name, tensor] : weights.tensors) {
             if (tensor.ndim() != 2 || !name.ends_with(suffix)) continue;
-            const auto* proj = weights.trellis_linear(name.substr(0, name.size() - suffix.size()));
-            if (proj && trellis_dense_shapes.emplace(proj->code, proj->k, proj->n, proj->rot_in).second) {
-                const bool tile_aligned = trellis::prefill_tile_aligned(*proj);
-                if (has_nax && trellis::nax_rows_supported(*proj)) {
-                    for (const int rows : {1, 3, 6, 16}) {
-                        roots.push_back(trellis::nax_rows(*proj, zeros_for(rows, proj->k)));
-                    }
-                } else {
-                    for (const int rows : {1, 2, 3, 4, 5, 6}) {
-                        roots.push_back(trellis::dense_decode(*proj, zeros_for(rows, proj->k)));
-                    }
-                }
-                if (tile_aligned) {
-                    if (has_nax) {
-                        for (const int rows : {17, 33}) {
-                            const auto& x = zeros_for(rows, proj->k);
-                            const auto rotated = trellis::rotate(*proj, x);
-                            roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows));
-                            if (rows == 33) {
-                                roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows, true));
-                            }
+            const std::string proj_key(name.substr(0, name.size() - suffix.size()));
+            const auto* proj = weights.trellis_linear(proj_key);
+            if (!proj) continue;
+            const auto shape_key = std::tuple{proj->code, proj->k, proj->n, proj->rot_in};
+            if (!folded_shared_keys.contains(proj_key)) {
+                if (trellis_dense_decode_shapes.insert(shape_key).second) {
+                    if (has_nax && trellis::nax_rows_supported(*proj)) {
+                        for (const int rows : {1, 3, 6, 16}) {
+                            roots.push_back(trellis::nax_rows(*proj, zeros_for(rows, proj->k)));
                         }
                     } else {
-                        roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
+                        for (const int rows : {1, 2, 3, 4, 5, 6}) {
+                            roots.push_back(trellis::dense_decode(*proj, zeros_for(rows, proj->k)));
+                        }
                     }
+                }
+            } else if (partial_fold_rows && has_nax && trellis::nax_rows_supported(*proj) &&
+                       !trellis_dense_decode_shapes.contains(shape_key) &&
+                       trellis_dense_decode_tail_shapes.insert(shape_key).second) {
+                roots.push_back(trellis::nax_rows(*proj, zeros_for(16, proj->k)));
+            }
+            if (trellis::prefill_tile_aligned(*proj) &&
+                trellis_dense_prefill_shapes.insert(shape_key).second) {
+                if (has_nax) {
+                    for (const int rows : {17, 33}) {
+                        const auto& x = zeros_for(rows, proj->k);
+                        const auto rotated = trellis::rotate(*proj, x);
+                        roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows));
+                        if (rows == 33) {
+                            roots.push_back(trellis::dense_prefill_nax(*proj, rotated, rows, true));
+                        }
+                    }
+                } else {
+                    roots.push_back(trellis::dense_prefill_exact(*proj, zeros_for(25, proj->k)));
                 }
             }
         }
         if (has_nax && cfg.shared_experts > 0) {
             std::set<std::tuple<TrellisCode, int, int, int, bool>> trellis_paired_shapes;
-            auto warm_paired_shared = [&](const std::string& base) {
+            std::set<std::tuple<TrellisCode, int, int, int, bool>> trellis_paired_tail_shapes;
+            auto warm_paired_shared = [&](const std::string& base, bool tail_only) {
                 const std::string sp = base + ".ffn.shared_experts";
                 const auto* tr1 = weights.trellis_linear(sp + ".w1");
                 const auto* tr3 = weights.trellis_linear(sp + ".w3");
-                if (tr1 && tr3 &&
-                    trellis_paired_shapes.emplace(tr1->code, tr1->k, tr1->n, tr1->rot_in,
-                                                  trellis::same_input_signs(*tr1, *tr3)).second) {
-                    for (const int rows : {1, 3, 6, 16}) {
-                        if (auto out = trellis::project_paired_swiglu(
-                                *tr1, *tr3, zeros_for(rows, tr1->k), cfg.swiglu_limit)) {
-                            roots.push_back(std::move(*out));
+                if (!tr1 || !tr3) return;
+                const auto key = std::tuple{tr1->code, tr1->k, tr1->n, tr1->rot_in,
+                                            trellis::same_input_signs(*tr1, *tr3)};
+                if (!tail_only) {
+                    if (trellis_paired_shapes.insert(key).second) {
+                        for (const int rows : {1, 3, 6, 16}) {
+                            if (auto out = trellis::project_paired_swiglu(
+                                    *tr1, *tr3, zeros_for(rows, tr1->k), cfg.swiglu_limit)) {
+                                roots.push_back(std::move(*out));
+                            }
                         }
+                    }
+                } else if (!trellis_paired_shapes.contains(key) &&
+                           trellis_paired_tail_shapes.insert(key).second) {
+                    if (auto out = trellis::project_paired_swiglu(
+                            *tr1, *tr3, zeros_for(16, tr1->k), cfg.swiglu_limit)) {
+                        roots.push_back(std::move(*out));
                     }
                 }
             };
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
-                warm_paired_shared(model.layer_key(layer));
+                if (!folded_layers[static_cast<size_t>(layer)]) {
+                    warm_paired_shared(model.layer_key(layer), false);
+                } else if (partial_fold_rows) {
+                    warm_paired_shared(model.layer_key(layer), true);
+                }
             }
             if (cfg.has_dspark()) {
                 for (int s = 0; s < cfg.dspark_num_stages; ++s) {
-                    warm_paired_shared(model.key("mtp." + std::to_string(s)));
+                    warm_paired_shared(model.key("mtp." + std::to_string(s)), false);
                 }
             }
         }
-        std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_shapes;
+        std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_narrow_shapes;
+        std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_tail_shapes;
+        std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_wide_shapes;
         for (int layer = 0; layer < cfg.num_layers; ++layer) {
             const auto* bank = weights.trellis_experts(model.layer_key(layer) + ".ffn.experts");
-            if (bank && trellis_moe_shapes.emplace(bank->gu.code, bank->dn.code, bank->hidden, bank->inter,
-                                                   bank->rot_gu, bank->rot_dn, bank->shared_gu_isign).second) {
-                if (has_nax) {
-                    // One row, the split route table, the split compact table and the one-part
-                    // compact table above the split limit.
-                    for (const int rows : {1, 2, 9, trellis_moe::union_split_max_rows + 1}) {
+            if (!bank) continue;
+            const auto bank_shape = std::tuple{
+                bank->gu.code, bank->dn.code, bank->hidden, bank->inter,
+                bank->rot_gu, bank->rot_dn, bank->shared_gu_isign};
+            if (!folded_layers[static_cast<size_t>(layer)]) {
+                if (trellis_moe_narrow_shapes.insert(bank_shape).second) {
+                    if (has_nax) {
+                        for (const int rows : {1, 2, 9}) {
+                            roots.push_back(trellis_moe::trellis_moe_decode_union(
+                                *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
+                                sw_for(rows, cfg.moe_topk), cfg.swiglu_limit));
+                        }
+                    } else {
                         roots.push_back(trellis_moe::trellis_moe_decode_union(
-                            *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
-                            sw_for(rows, cfg.moe_topk), cfg.swiglu_limit));
+                            *bank, zeros_for(1, bank->hidden), idx_for(1, cfg.moe_topk),
+                            sw_for(1, cfg.moe_topk), cfg.swiglu_limit));
                     }
-                } else {
+                }
+            } else if (partial_fold_rows && has_nax &&
+                       !trellis_moe_narrow_shapes.contains(bank_shape) &&
+                       trellis_moe_tail_shapes.insert(bank_shape).second) {
+                roots.push_back(trellis_moe::trellis_moe_decode_union(
+                    *bank, zeros_for(9, bank->hidden), idx_for(9, cfg.moe_topk),
+                    sw_for(9, cfg.moe_topk), cfg.swiglu_limit));
+            }
+            if (trellis_moe_wide_shapes.insert(bank_shape).second) {
+                if (has_nax) {
+                    const int wide_rows = trellis_moe::union_split_max_rows + 1;
                     roots.push_back(trellis_moe::trellis_moe_decode_union(
-                        *bank, zeros_for(1, bank->hidden), idx_for(1, cfg.moe_topk),
-                        sw_for(1, cfg.moe_topk), cfg.swiglu_limit));
+                        *bank, zeros_for(wide_rows, bank->hidden), idx_for(wide_rows, cfg.moe_topk),
+                        sw_for(wide_rows, cfg.moe_topk), cfg.swiglu_limit));
                 }
                 if (trellis::prefill_tile_aligned(bank->gu) &&
                     trellis::prefill_tile_aligned(bank->dn)) {
                     roots.push_back(trellis_moe::forward_routed(
                         *bank, zeros_for(33, bank->hidden), idx_for(33, cfg.moe_topk),
                         sw_for(33, cfg.moe_topk), cfg.swiglu_limit));
+                }
+            }
+        }
+        if (!folded_shared_keys.empty()) {
+            using FoldedShapeKey = std::tuple<TrellisCode, TrellisCode, int, int, int, int, int,
+                                              int, int, int, int, bool, bool, bool, bool>;
+            std::set<FoldedShapeKey> trellis_folded_shapes;
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                if (!folded_layers[static_cast<size_t>(layer)]) continue;
+                const std::string base = model.layer_key(layer);
+                const auto* bank = weights.trellis_experts(base + ".ffn.experts");
+                const std::string sp = base + ".ffn.shared_experts";
+                const auto* tr1 = weights.trellis_linear(sp + ".w1");
+                const auto* tr3 = weights.trellis_linear(sp + ".w3");
+                const auto* tr2 = weights.trellis_linear(sp + ".w2");
+                const bool same_sh13 = trellis::same_input_signs(*tr1, *tr3);
+                if (!trellis_folded_shapes.emplace(
+                        bank->gu.code, bank->dn.code, bank->hidden, bank->inter, tr1->n,
+                        bank->num_experts, cfg.moe_topk, bank->rot_gu, bank->rot_dn,
+                        tr1->rot_in, tr2->rot_in, bank->gu.grouped_words, bank->dn.grouped_words,
+                        bank->shared_gu_isign, same_sh13).second) {
+                    continue;
+                }
+                auto warm_rows = [&](int rows) {
+                    Array residual = mx::reshape(packed_bf16_zeros(rows * 4, bank->hidden),
+                                                 {rows, 4, bank->hidden});
+                    Array post_vec = mx::contiguous(mx::zeros({rows, 4}, mx::float32));
+                    Array comb = mx::contiguous(mx::zeros({rows, 4, 4}, mx::float32));
+                    const trellis_moe::FoldedHcInput hc_in{&residual, &post_vec, &comb};
+                    if (auto out = trellis_moe::try_forward_folded_t6(
+                            *bank, *tr1, *tr3, *tr2, zeros_for(rows, bank->hidden),
+                            idx_for(rows, cfg.moe_topk), sw_for(rows, cfg.moe_topk),
+                            cfg.swiglu_limit, &hc_in)) {
+                        roots.push_back(std::move(*out));
+                    }
+                };
+                warm_rows(1);
+                if (!partial_fold_rows) {
+                    warm_rows(9);
                 }
             }
         }

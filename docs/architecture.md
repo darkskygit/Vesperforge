@@ -268,7 +268,18 @@ more than 32 rows remain and one 32-row tile for the rest. At `<= 256` routes ev
 expert takes 32-row tiles. For at most 16 rows, with or without the compact route table,
 `decode_union` can split K in whole rotation segments so each expert spans about 128
 threadgroups (`PARTS > 1`). Only then a separate finish kernel adds the segment partials
-in segment order before the output transform, which keeps the reduction order. GPUs without NAX run scalar `dense_decode` /
+in segment order before the output transform, which keeps the reduction order. When a
+layer pairs a tile-aligned Trellis routed bank with ungrouped `T6` shared experts
+(`N % 128 == 0`) at `topk <= 16` on NAX GPUs, up to 12 rows above 32 GPU cores and up to
+16 rows at or below 32 GPU cores, with up rotations in `{128, 256, 512, 1024}` (matching
+on `w1` and `w3`) and down rotations in `{128, 256, 512}`, `TrellisFoldedMoEPrimitive`
+folds the three shared projections, the routed projections, the routed and shared sum,
+and optional four-stream `hc_post` into one five-wave Metal pipeline at `0 ULP`. Waves 2
+and 4 overlap concurrent multi-part routed (`decode_union_parts`, four gate and up parts
+and three down parts on the `5120` by `2304` DeepSeek-V4.1 geometry) and shared
+projections on GPUs above 32 cores and up to eight rows on smaller GPUs, while nine to
+sixteen rows on smaller GPUs use single-part unified projections. Set
+`VESPERFORGE_DSV41_FOLD_MOE=0` to select the separate routed and shared decode path. GPUs without NAX run scalar `dense_decode` /
 `dense_prefill_exact` and `trellis_moe_decode` / `trellis_moe_prefill_exact` with
 bit-identical reduction order.
 The explicit

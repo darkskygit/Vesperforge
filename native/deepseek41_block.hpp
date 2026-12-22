@@ -1520,6 +1520,29 @@ inline Array moe_forward_routed(const Array& x,
     std::optional<Array> down_inverse;
     if (te) {
         if (tap) throw std::invalid_argument("Hessian taps do not support trellis expert banks");
+        if (cfg.shared_experts > 0 &&
+            n >= 1 && n <= trellis_moe::fold_max_rows() &&
+            trellis_moe::fold_moe_enabled() &&
+            mx::default_device() == mx::Device::gpu &&
+            mx::metal::is_nax_available()) {
+            const std::string sp = ffn_prefix + ".shared_experts";
+            const auto* tr1 = weights.trellis_linear(sp + ".w1");
+            const auto* tr3 = weights.trellis_linear(sp + ".w3");
+            const auto* tr2 = weights.trellis_linear(sp + ".w2");
+            if (tr1 != nullptr && tr3 != nullptr && tr2 != nullptr) {
+                const trellis_moe::FoldedHcInput folded_hc{
+                    hc != nullptr ? &hc->residual : nullptr,
+                    hc != nullptr ? &hc->post : nullptr,
+                    hc != nullptr ? &hc->comb : nullptr,
+                };
+                if (auto folded = trellis_moe::try_forward_folded_t6(
+                        *te, *tr1, *tr3, *tr2, x, sel.indices, sel.weights, cfg.swiglu_limit,
+                        hc != nullptr ? &folded_hc : nullptr)) {
+                    profile_eval(ProfilePhase::moe_w2, *folded);
+                    return std::move(*folded);
+                }
+            }
+        }
         down = trellis_moe::forward_routed(*te, x, sel.indices, sel.weights, cfg.swiglu_limit);
         profile_eval(ProfilePhase::moe_w2, down);
     } else if (!exact_lanes && eff_min_lane >= 64) {

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -1347,6 +1348,299 @@ void check_decode_union_parts() {
     std::cout << "PASS decode_union K split up to 16 rows with or without the compact table\n";
 }
 
+void check_folded_t6_shared() {
+    struct FoldEnvScope {
+        std::optional<std::string> saved;
+        FoldEnvScope() {
+            if (const char* prev = std::getenv("VESPERFORGE_DSV41_FOLD_MOE")) {
+                saved = prev;
+            }
+        }
+        ~FoldEnvScope() {
+            if (saved) {
+                setenv("VESPERFORGE_DSV41_FOLD_MOE", saved->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+            }
+        }
+    } env_guard;
+
+    namespace ds = vf::dsv41;
+    const bool has_nax = mx::metal::is_nax_available();
+    require(gpu::fold_max_rows(64) == 12 && gpu::fold_max_rows(33) == 12,
+            "high-core folded row ceiling must be 12");
+    require(gpu::fold_max_rows(32) == 16 && gpu::fold_max_rows(20) == 16,
+            "low-core folded row ceiling must be 16");
+    std::mt19937 rng(4801);
+
+    auto run_geometry = [&](int hidden, int inter_routed, int inter_shared,
+                            int rot_gu, int rot_dn, int rot_sh13, int rot_sh2,
+                            int k_experts, int k_topk,
+                            bool shared_gu, bool same_sh13,
+                            std::initializer_list<int> row_cases,
+                            bool check_poison,
+                            int expected_gu_parts = 0,
+                            int expected_dn_parts = 0,
+                            bool check_alt_core_tier = false,
+                            TrellisCode gu_code = TrellisCode::T3,
+                            TrellisCode dn_code = TrellisCode::T3) {
+        {
+            vf::Weights weights;
+            add_projection(weights, "ffn.experts.gate_up_proj", gu_code,
+                           2 * inter_routed, hidden, rot_gu, k_experts, shared_gu, rng);
+            add_projection(weights, "ffn.experts.down_proj", dn_code,
+                           hidden, inter_routed, rot_dn, k_experts, false, rng);
+            add_projection(weights, "ffn.shared_experts.w1", TrellisCode::T6,
+                           inter_shared, hidden, rot_sh13, 0, true, rng);
+            add_projection(weights, "ffn.shared_experts.w3", TrellisCode::T6,
+                           inter_shared, hidden, rot_sh13, 0, true, rng);
+            if (same_sh13) {
+                weights.tensors.insert_or_assign("ffn.shared_experts.w3.tq_isign",
+                                                 weights.get("ffn.shared_experts.w1.tq_isign"));
+            }
+            add_projection(weights, "ffn.shared_experts.w2", TrellisCode::T6,
+                           hidden, inter_shared, rot_sh2, 0, true, rng);
+            weights.finalize_trellis();
+
+            ds::Config cfg = ds::Config::mini_4();
+            cfg.hidden_size = hidden;
+            cfg.moe_inter_dim = inter_routed;
+            cfg.moe_experts = k_experts;
+            cfg.moe_topk = k_topk;
+            cfg.shared_experts = 1;
+            cfg.swiglu_limit = limit;
+
+            const auto& bank = *weights.trellis_experts("ffn.experts");
+            const auto& sh1 = *weights.trellis_linear("ffn.shared_experts.w1");
+            const auto& sh3 = *weights.trellis_linear("ffn.shared_experts.w3");
+            const auto& sh2 = *weights.trellis_linear("ffn.shared_experts.w2");
+
+            if (expected_gu_parts > 0) {
+                require(gpu::decode_union_parts(bank.gu, 1) == expected_gu_parts &&
+                            gpu::decode_union_parts(bank.dn, 1) == expected_dn_parts,
+                        "unexpected decode_union_parts for h=" + std::to_string(hidden) +
+                            " ir=" + std::to_string(inter_routed));
+            }
+
+            const int dev_fold_max = gpu::fold_max_rows();
+            for (const int m : row_cases) {
+                if (expected_gu_parts > 0 && m <= gpu::union_split_max_rows) {
+                    const gpu::FoldedSplitPlan high_plan{expected_gu_parts, expected_dn_parts, false};
+                    const gpu::FoldedSplitPlan low_plan =
+                        (m <= 8) ? high_plan : gpu::FoldedSplitPlan{1, 1, true};
+                    const gpu::FoldedSplitPlan dev_plan =
+                        (vf::device_gpu_cores() > 32) ? high_plan : low_plan;
+                    if (m <= gpu::fold_max_rows(64)) {
+                        require(gpu::folded_split_plan(bank, m, 64) == high_plan,
+                                "64-core folded split plan mismatch at m=" + std::to_string(m));
+                    }
+                    require(gpu::folded_split_plan(bank, m, 20) == low_plan,
+                            "20-core folded split plan mismatch at m=" + std::to_string(m));
+                    if (m <= dev_fold_max) {
+                        require(gpu::folded_split_plan(bank, m) == dev_plan,
+                                "device folded split plan mismatch at m=" + std::to_string(m));
+                    }
+                }
+
+                const int total_routes = m * k_topk;
+                std::vector<Bf> xs(size_t(m) * hidden);
+                for (auto& v : xs) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+                std::vector<uint32_t> ids(total_routes);
+                std::vector<float> ws(total_routes);
+                for (int r = 0; r < m; ++r) {
+                    for (int s = 0; s < k_topk; ++s) {
+                        const int slot = r * k_topk + s;
+                        // Concentrate more than 16 hits onto expert 0 on wider batches to cover multi-tile loops,
+                        // while spreading remaining slots across the full expert bank.
+                        ids[slot] = (m >= 9 && s < 2) ? 0u : uint32_t((r * 67 + s * 73 + 1) % k_experts);
+                        ws[slot] = float(211 + rng() % 601) / 1024.0f;
+                    }
+                }
+                std::vector<Bf> res_vals(size_t(m) * 4 * hidden);
+                for (auto& v : res_vals) v = Bf(float(int(rng() % 2047) - 1023) / 2048.0f);
+                std::vector<float> post_vals(size_t(m) * 4);
+                for (auto& v : post_vals) v = float(int(rng() % 1023) - 511) / 1024.0f;
+                std::vector<float> comb_vals(size_t(m) * 16);
+                for (auto& v : comb_vals) v = float(int(rng() % 1023) - 511) / 1024.0f;
+
+                const Array x(xs.data(), {m, hidden}, mx::bfloat16);
+                const Array ix(ids.data(), {m, k_topk}, mx::uint32);
+                const Array rw(ws.data(), {m, k_topk}, mx::float32);
+                const Array residual(res_vals.data(), {m, 4, hidden}, mx::bfloat16);
+                const Array post(post_vals.data(), {m, 4}, mx::float32);
+                const Array comb(comb_vals.data(), {m, 4, 4}, mx::float32);
+                const ds::GateSelection sel{ix, rw};
+                const ds::HcPostInput hc_in{residual, post, comb};
+
+                // Explicit scalar-decode reference independent of folded and union NAX paths.
+                const auto ref_down = mx::reshape(gpu::trellis_moe_decode(bank, x, ix, rw, limit),
+                                                  {m, k_topk, hidden});
+                const auto ref_g = vf::trellis::dense_decode(sh1, x);
+                const auto ref_u = vf::trellis::dense_decode(sh3, x);
+                const auto ref_sh_act = ds::swiglu_clamped_bf16(ref_g, ref_u, limit, mx::bfloat16);
+                const auto ref_sh_out = vf::trellis::dense_decode(sh2, ref_sh_act);
+                const auto ref_plain = mx::contiguous(ds::moe_sum_routed_shared(ref_down, ref_sh_out));
+                const auto ref_hc = mx::contiguous(ds::hc_post(ref_plain, residual, post, comb));
+                mx::eval({ref_plain, ref_hc});
+
+                auto poison_scratch_pool = [&]() {
+                    const int s_gu = hidden / vf::trellis::rotation_group(rot_gu);
+                    const int s_dn = inter_routed / vf::trellis::rotation_group(rot_dn);
+                    const int s_sh13 = hidden / vf::trellis::rotation_group(rot_sh13);
+                    const int s_sh2 = inter_shared / vf::trellis::rotation_group(rot_sh2);
+                    mx::synchronize();
+                    mx::clear_cache();
+                    const Array nan_val(std::numeric_limits<float>::quiet_NaN());
+                    const auto p1 = mx::contiguous(mx::full({total_routes * s_gu, 2 * inter_routed}, nan_val, mx::float32));
+                    const auto p2 = mx::contiguous(mx::full({2 * s_sh13, m, inter_shared}, nan_val, mx::float32));
+                    const auto p3 = mx::contiguous(mx::full({total_routes * s_dn, hidden}, nan_val, mx::float32));
+                    const auto p4 = mx::contiguous(mx::full({s_sh2, m, hidden}, nan_val, mx::float32));
+                    const auto p5 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::bfloat16));
+                    const auto p6 = mx::contiguous(mx::full({total_routes, hidden}, nan_val, mx::float16));
+                    mx::eval({p1, p2, p3, p4, p5, p6});
+                    mx::synchronize();
+                };
+
+                for (const bool with_hc : {false, true}) {
+                    const ds::HcPostInput* hc_ptr = with_hc ? &hc_in : nullptr;
+                    const Array& expected = with_hc ? ref_hc : ref_plain;
+                    const std::string tag =
+                        "h=" + std::to_string(hidden) +
+                        " ir=" + std::to_string(inter_routed) +
+                        " is=" + std::to_string(inter_shared) +
+                        " gu=" + std::to_string(int(gu_code)) +
+                        " dn=" + std::to_string(int(dn_code)) +
+                        " m=" + std::to_string(m) +
+                        " sgu=" + std::to_string(shared_gu) +
+                        " ssh=" + std::to_string(same_sh13) +
+                        " hc=" + std::to_string(with_hc);
+
+                    setenv("VESPERFORGE_DSV41_FOLD_MOE", "0", 1);
+                    const uint64_t before_off = gpu::folded_calls;
+                    const auto got_off = mx::contiguous(
+                        ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, false, hc_ptr));
+                    mx::eval(got_off);
+                    require(gpu::folded_calls == before_off, "disabled fold mode incremented folded_calls: " + tag);
+                    equal_bits(got_off.data<Bf>(), expected.data<Bf>(), expected.size(), "fold=0 " + tag);
+
+                    unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+                    if (check_poison && m <= dev_fold_max) {
+                        poison_scratch_pool();
+                    }
+                    const uint64_t before_def = gpu::folded_calls;
+                    const auto got_def = mx::contiguous(
+                        ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, false, hc_ptr));
+                    mx::eval(got_def);
+                    const uint64_t want_inc = (has_nax && m <= dev_fold_max) ? 1u : 0u;
+                    require(gpu::folded_calls - before_def == want_inc,
+                            "default fold mode dispatch count mismatch: " + tag);
+                    equal_bits(got_def.data<Bf>(), expected.data<Bf>(), expected.size(), "fold=1 " + tag);
+
+                    if (check_alt_core_tier && has_nax) {
+                        for (const int tier_cores : {64, 20}) {
+                            const bool want_tier = (m <= gpu::fold_max_rows(tier_cores));
+                            require(gpu::can_fold_shared_t6(bank, sh1, sh3, sh2, m, k_topk, tier_cores) == want_tier,
+                                    "can_fold_shared_t6 mismatch for cores=" + std::to_string(tier_cores) + ": " + tag);
+                        }
+                        const int alt_cores = (vf::device_gpu_cores() > 32) ? 20 : 64;
+                        const bool want_alt = (m <= gpu::fold_max_rows(alt_cores));
+                        if (want_alt && check_poison) {
+                            poison_scratch_pool();
+                        }
+                        const gpu::FoldedHcInput folded_hc{
+                            with_hc ? &residual : nullptr,
+                            with_hc ? &post : nullptr,
+                            with_hc ? &comb : nullptr,
+                        };
+                        const uint64_t before_alt = gpu::folded_calls;
+                        const auto got_alt = gpu::try_forward_folded_t6(
+                            bank, sh1, sh3, sh2, x, ix, rw, limit,
+                            with_hc ? &folded_hc : nullptr, alt_cores);
+                        require(got_alt.has_value() == want_alt,
+                                "alternate core tier folded eligibility mismatch: " + tag);
+                        require(gpu::folded_calls - before_alt == (want_alt ? 1u : 0u),
+                                "alternate core tier folded_calls mismatch: " + tag);
+                        if (want_alt) {
+                            const auto got_alt_c = mx::contiguous(*got_alt);
+                            mx::eval(got_alt_c);
+                            equal_bits(got_alt_c.data<Bf>(), expected.data<Bf>(), expected.size(), "fold_alt " + tag);
+                        }
+                    }
+                }
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    };
+
+    for (const bool shared_gu : {true, false}) {
+        for (const bool same_sh13 : {true, false}) {
+            run_geometry(512, 256, 256, 256, 128, 512, 128, 16, 4, shared_gu, same_sh13,
+                         {1, 2, 5, 8, 9, 12, 13, 16, 17}, shared_gu && same_sh13);
+        }
+    }
+
+    // Cover topk above 6 for the general Wave 5 multi-expert reduction loop.
+    run_geometry(512, 256, 256, 256, 128, 512, 128, 16, 8, true, true,
+                 {1, 4, 12}, false);
+
+    // Cover ROT_SH2=512 and distinct w1 and w3 input signs across single-segment and split-segment sh2 reductions.
+    run_geometry(1024, 512, 512, 1024, 256, 1024, 512, 32, 6, false, false,
+                 {1, 8, 9, 12, 16}, true);
+    run_geometry(1024, 512, 1024, 256, 512, 256, 512, 16, 4, true, false,
+                 {1, 9}, false);
+
+    // Cover mixed routed TrellisCode pairs sharing modular core, T6, and per-projection routed libraries across route modes.
+    for (const auto [gu_code, dn_code] : std::initializer_list<std::pair<TrellisCode, TrellisCode>>{
+             {TrellisCode::T2, TrellisCode::T2},
+             {TrellisCode::T2, TrellisCode::T2p5},
+             {TrellisCode::T2p5, TrellisCode::T3},
+             {TrellisCode::T3, TrellisCode::T2},
+         }) {
+        run_geometry(1024, 512, 512, 1024, 256, 1024, 256, 384, 6, true, true,
+                     {1, 6, 12}, false, 0, 0, false, gu_code, dn_code);
+    }
+
+    // Asymmetric 5-by-3 split stress geometry with an odd 3-segment down projection.
+    run_geometry(5120, 1536, 2304, 512, 512, 1024, 256, 32, 6, true, true,
+                 {1, 4, 8, 9, 12, 16, 17}, true, 5, 3, false);
+
+    // DeepSeek-V4.1 40-layer geometry with 4-by-3 concurrent splits, 9-segment ROT_DN=256 reduction,
+    // 384-expert compact route table, high-core R<=12 and low-core R<=16 caps, and NaN-poisoned scratch reuse.
+    run_geometry(5120, 2304, 2304, 1024, 256, 1024, 256, 384, 6, true, true,
+                 {1, 8, 9, 12, 13, 16, 17}, true, 4, 3, true);
+
+    // Non-T6 shared experts must stay on the separate path without incrementing folded_calls.
+    {
+        unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
+        vf::Weights weights;
+        add_projection(weights, "ffn.experts.gate_up_proj", TrellisCode::T3, 512, 256, 128, 8, true, rng);
+        add_projection(weights, "ffn.experts.down_proj", TrellisCode::T3, 256, 256, 128, 8, false, rng);
+        add_projection(weights, "ffn.shared_experts.w1", TrellisCode::T3, 256, 256, 128, 0, true, rng);
+        add_projection(weights, "ffn.shared_experts.w3", TrellisCode::T3, 256, 256, 128, 0, true, rng);
+        add_projection(weights, "ffn.shared_experts.w2", TrellisCode::T3, 256, 256, 128, 0, true, rng);
+        weights.finalize_trellis();
+        ds::Config cfg = ds::Config::mini_4();
+        cfg.hidden_size = 256;
+        cfg.moe_inter_dim = 256;
+        cfg.moe_experts = 8;
+        cfg.moe_topk = 2;
+        cfg.shared_experts = 1;
+        cfg.swiglu_limit = limit;
+        std::vector<Bf> xs(2 * 256, Bf(0.25f));
+        const uint32_t ids[4] = {0, 1, 2, 3};
+        const float ws[4] = {0.6f, 0.4f, 0.5f, 0.5f};
+        const Array x(xs.data(), {2, 256}, mx::bfloat16);
+        const ds::GateSelection sel{Array(ids, {2, 2}, mx::uint32), Array(ws, {2, 2}, mx::float32)};
+        const uint64_t before = gpu::folded_calls;
+        const auto got = ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, 2);
+        mx::eval(got);
+        require(gpu::folded_calls == before, "non-T6 shared experts must not use folded_calls");
+    }
+
+    std::cout << "PASS folded T3 routed and T6 shared MoE 0-ULP (R=1..17, fold=0|1, topk=4|6|8, hc_post, 5120x2304 4x3/1x1, ROT_SH2=512, NaN pool)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         bool run_bench = false;
@@ -1379,6 +1673,7 @@ int main(int argc, char** argv) {
         check_prefill_nax_poisoned_pool();
         check_prefill_nax_buckets();
         check_prefill_model();
+        check_folded_t6_shared();
         if (run_bench) {
             bench_decode_union();
             bench_prefill_exact_m2048();
