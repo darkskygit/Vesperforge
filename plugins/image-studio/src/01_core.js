@@ -17,10 +17,12 @@ function same(a, b) {
 }
 function dict(value) { return Object.assign(Object.create(null), value) }
 function utf8Size(value) {
-  let size = 0
-  for (const char of value) {
-    const cp = char.codePointAt(0)
-    size += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4
+  let size = value.length
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
+    if (c < 0x80) continue
+    size += c < 0x800 ? 1 : 2
+    if (c >= 0xd800 && c <= 0xdbff && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) i++
   }
   return size
 }

@@ -15,8 +15,10 @@ if (typeof host === "undefined" && typeof require === "function") {
   }
 }
 
+const mockDocBytes = new WeakMap()
 const fixture = {
   collections: {},
+  sortedKeys: {},
   records: [],
   media: [],
   frames: [],
@@ -64,6 +66,7 @@ function test(name, action) {
 }
 function reset() {
   fixture.collections = Object.fromEntries(COLLECTIONS.map(collection => [collection, {}]))
+  fixture.sortedKeys = {}
   fixture.records = []
   fixture.media = []
   fixture.frames = []
@@ -110,6 +113,7 @@ function reset() {
 }
 function put(collection, key, value, rev = 1) {
   fixture.collections[collection][key] = { value: clone(value), rev }
+  delete fixture.sortedKeys[collection]
 }
 function liveData() {
   return Object.fromEntries(COLLECTIONS.map(collection => [collection,
@@ -124,19 +128,40 @@ function summaryOf({ ordinal, result, provenance }, display) {
 }
 function mock(method, params) {
   if (method === "docs.list") {
-    const entries = Object.entries(fixture.collections[params.collection]).filter(([, doc]) => doc.value !== null)
-    if (!fixture.pagedDocs || !params.max_bytes) return Object.fromEntries(entries)
-    entries.sort(([a], [b]) => byText(a, b))
-    const start = params.after_key ? entries.findIndex(([k]) => byText(k, params.after_key) > 0) : 0
-    if (start < 0) return { items: [], next_key: null }
+    const col = fixture.collections[params.collection]
+    if (!fixture.pagedDocs || !params.max_bytes) {
+      return Object.fromEntries(Object.entries(col).filter(([, doc]) => doc.value !== null))
+    }
+    let keys = fixture.sortedKeys[params.collection]
+    if (!keys) {
+      keys = Object.keys(col).sort(byText)
+      fixture.sortedKeys[params.collection] = keys
+    }
+    let start = 0
+    if (params.after_key) {
+      let lo = 0, hi = keys.length
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (byText(keys[mid], params.after_key) > 0) hi = mid
+        else lo = mid + 1
+      }
+      start = lo
+    }
     const items = []
-    let bytes = 0, i = start
-    for (; i < entries.length; i++) {
-      const [key, doc] = entries[i], size = utf8Size(JSON.stringify(doc)) + key.length + 32
-      if (items.length && bytes + size > params.max_bytes) break
+    let bytes = 0, i = start, hasMore = false
+    for (; i < keys.length; i++) {
+      const key = keys[i], doc = col[key]
+      if (!doc || doc.value == null) continue
+      let cached = mockDocBytes.get(doc)
+      if (!cached || cached[0] !== doc.rev) {
+        cached = [doc.rev, utf8Size(JSON.stringify(doc))]
+        mockDocBytes.set(doc, cached)
+      }
+      const size = cached[1] + key.length + 32
+      if (items.length && bytes + size > params.max_bytes) { hasMore = true; break }
       items.push({ key, rev: doc.rev, value: doc.value }); bytes += size
     }
-    return { items, next_key: i < entries.length ? items[items.length - 1].key : null }
+    return { items, next_key: hasMore ? items[items.length - 1].key : null }
   }
   if (method === "docs.batch") {
     fixture.countBatches++
@@ -157,6 +182,7 @@ function mock(method, params) {
       const rev = (fixture.collections[op.collection][op.key]?.rev ?? 0) + 1
       const doc = { rev, value: op.op === "put" ? clone(op.value) : null }
       fixture.collections[op.collection][op.key] = doc
+      delete fixture.sortedKeys[op.collection]
       return doc
     })
   }

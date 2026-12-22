@@ -44,3 +44,6 @@ cc = { version = "1", features = ["parallel"] }
 
 [profile.dev.package.sha2]
 opt-level = 2
+
+[profile.dev.package.rquickjs-sys]
+opt-level = 2

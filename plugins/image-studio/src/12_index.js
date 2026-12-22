@@ -1,6 +1,6 @@
 const STUDIO_INDEX_PAGE_BYTES = 128 * 1024
 const STUDIO_INDEX = {
-  epoch: "", assetRev: 0, built: false, collections: {}, entries: {}, tokens: new Map(), bySubject: new Map(),
+  epoch: "", assetRev: 0, built: false, collections: {}, entries: {}, tokens: new Map(), bySubject: new Map(), queryMemo: null,
 }
 
 function newIndexEpoch() { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` }
@@ -15,6 +15,7 @@ function invalidateStudioIndex() {
   STUDIO_INDEX.entries = {}
   STUDIO_INDEX.tokens.clear()
   STUDIO_INDEX.bySubject.clear()
+  STUDIO_INDEX.queryMemo = null
 }
 
 function indexTokenize(parts) {
@@ -36,7 +37,7 @@ function indexEntryOf(collection, id, doc) {
     : collection === "subjects" ? (v.series ?? "") : (v.model ?? "")
   const fields = [id, name, v.file, v.series, v.model, ...(v.aliases ?? []), v.positive, preview]
   return {
-    id, key: `${collection}:${id}`, collection, name, kind, model: v.model ?? null,
+    id, key: `${collection}:${id}`, collection, name, name_lower: String(name).toLowerCase(), kind, model: v.model ?? null,
     subject_ids: v.subject_ids ?? [], preview,
     search_text: fields.filter(Boolean).join("\n").toLowerCase(),
     tokens: indexTokenize(fields),
@@ -122,7 +123,7 @@ function updateIndexFromMutation(mutation, batchResult) {
       if (edit.collection !== "workbench") indexInsert(indexEntryOf(edit.collection, edit.key, doc))
     }
   }
-  if (assetTouched) STUDIO_INDEX.assetRev++
+  if (assetTouched) { STUDIO_INDEX.assetRev++; STUDIO_INDEX.queryMemo = null }
 }
 
 function indexedIdsForQuery(col, q) {
@@ -160,14 +161,14 @@ function decodeQueryCursor(raw, expectedRev, expectedCondHash) {
   return p.a
 }
 
-function compareTuple(a, b, desc = false) {
-  if (a[0] !== b[0]) {
-    const cmp = typeof a[0] === "number" && typeof b[0] === "number"
-      ? a[0] - b[0]
-      : byText(String(a[0]), String(b[0]))
+function compareKeyId(aKey, aId, bKey, bId, desc = false) {
+  if (aKey !== bKey) {
+    const cmp = typeof aKey === "number" && typeof bKey === "number"
+      ? aKey - bKey
+      : byText(String(aKey), String(bKey))
     return desc ? -cmp : cmp
   }
-  return byText(String(a[1]), String(b[1]))
+  return byText(String(aId), String(bId))
 }
 
 function queryMatchesText(entry, q, data) {
@@ -208,6 +209,7 @@ function queryScopeCandidates(data, catalog, args, q) {
         id: e.candidate_id, label: e.item.label, group: e.is_included ? "shared" : "exclusive",
         origin_slot_id: e.origin_slot_id, item_id: e.item.id, is_included: e.is_included,
         preview: clipText(e.item.positive ?? "", 120), uses: 0,
+        key0: needUses ? 0 : e.item.label.toLowerCase(),
         search_text: `${e.candidate_id}\n${e.item.label}\n${e.item.positive ?? ""}`.toLowerCase(),
       })
     }
@@ -225,6 +227,7 @@ function queryScopeCandidates(data, catalog, args, q) {
         id: f.key, file: f.file, label: f.label, group: f.on_disk ? "on_disk" : "missing",
         preview: f.groups || f.file, uses: f.references, on_disk: f.on_disk,
         registered: f.registered, missing: f.missing, model: f.model, subject_ids: f.subject_ids ?? [],
+        key0: needUses ? f.references : f.label.toLowerCase(),
         search_text: [f.key, f.label, f.file, f.model, f.trigger_words, ...(f.aliases ?? [])]
           .filter(Boolean).join("\n").toLowerCase(),
       })
@@ -248,10 +251,11 @@ function queryScopeCandidates(data, catalog, args, q) {
     if (filter.subject && !(e.subject_ids ?? []).includes(filter.subject)) continue
     if (filter.needs_info && e.name && e.preview) continue
     const group = args.group === "subject" ? (e.subject_ids?.[0] ?? "shared") : (col === "blocks" ? e.kind : col)
+    const uses = needUses ? countAssetUses(data, col, e.id) : 0
     rows.push({
       id: e.id, label: e.name, kind: e.kind, group, preview: e.preview,
       subject_ids: e.subject_ids, model: e.model, search_text: e.search_text,
-      uses: needUses ? countAssetUses(data, col, e.id) : 0,
+      key0: needUses ? uses : e.name_lower, uses,
     })
   }
   return rows
@@ -269,19 +273,37 @@ function queryCollectionOrPicker(data, catalog, args) {
     args.op, args.category ?? null, args.kind ?? null, args.scope ?? null, args.model ?? null,
     args.slot_id ?? null, q, args.filter ?? null, sort, args.group ?? null, [...selectedIds].sort(),
   ])
-  const all = queryScopeCandidates(data, catalog, args, q).filter(row => queryMatchesText(row, q, data))
-  const groupCounts = dict()
-  for (const row of all) groupCounts[row.group] = (groupCounts[row.group] ?? 0) + 1
-  const tupleOf = row => [sort === "uses" ? (row.uses ?? 0) : row.label.toLowerCase(), row.id]
-  all.sort((a, b) => compareTuple(tupleOf(a), tupleOf(b), desc))
-  const strip = ({ search_text: _s, ...item }) => item
-  const pinnedSelected = !args.cursor && selectedIds.length ? all.filter(r => selectedSet.has(r.id)).map(strip) : []
   const afterTuple = args.cursor ? decodeQueryCursor(args.cursor, rev, condHash) : null
-  const startIdx = afterTuple ? all.findIndex(r => compareTuple(tupleOf(r), afterTuple, desc) > 0) : 0
+  // Cache sorted rows only for cursor continuation of the same rev and condHash.
+  const memo = STUDIO_INDEX.queryMemo
+  let all, groupCounts
+  if (afterTuple !== null && memo && memo.rev === rev && memo.condHash === condHash) {
+    all = memo.all
+    groupCounts = memo.groupCounts
+  } else {
+    all = queryScopeCandidates(data, catalog, args, q).filter(row => queryMatchesText(row, q, data))
+    groupCounts = dict()
+    for (const row of all) groupCounts[row.group] = (groupCounts[row.group] ?? 0) + 1
+    all.sort((a, b) => compareKeyId(a.key0, a.id, b.key0, b.id, desc))
+    STUDIO_INDEX.queryMemo = { rev, condHash, all, groupCounts }
+  }
+  const strip = ({ search_text: _s, key0: _k, ...item }) => item
+  const pinnedSelected = !args.cursor && selectedIds.length ? all.filter(r => selectedSet.has(r.id)).map(strip) : []
+  let startIdx = 0
+  if (afterTuple) {
+    let lo = 0, hi = all.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      const row = all[mid]
+      if (compareKeyId(row.key0, row.id, afterTuple[0], afterTuple[1], desc) > 0) hi = mid
+      else lo = mid + 1
+    }
+    startIdx = lo < all.length ? lo : -1
+  }
   const slice = startIdx < 0 ? [] : all.slice(startIdx, startIdx + limit)
   const hasMore = startIdx >= 0 && startIdx + slice.length < all.length
   const nextCursor = hasMore && slice.length
-    ? JSON.stringify({ r: rev, c: condHash, a: tupleOf(slice[slice.length - 1]) })
+    ? JSON.stringify({ r: rev, c: condHash, a: [slice[slice.length - 1].key0, slice[slice.length - 1].id] })
     : null
   return {
     rev, total: all.length, group_counts: groupCounts, pinned_selected: pinnedSelected,
