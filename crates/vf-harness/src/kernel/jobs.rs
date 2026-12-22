@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
-use vf_harness_proto::events::{ActivePluginTask, ContentPart, Envelope, PluginViewPatch, RunProgressStage, ServerEvent};
+use vf_harness_proto::events::{ActivePluginTask, ContentPart, Envelope, PluginTaskOrigin, PluginViewPatch, RunProgressStage, ServerEvent};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::jobs::{BackendProgress, JobStatus, JobView, JobWakeMeta};
 use vf_harness_proto::tree::{NodeKind, SessionAddr};
@@ -1786,15 +1786,15 @@ mod tests {
             call_node_id: 7, session_uid: "s".into(), branch_id: "main".into(), tool_name: "studio.generate".into(),
             status: "done".into(), created_ms: 9, summary: json!({}),
             attachments: vec![vf_harness_proto::tree::ReceiptAttachment {
-                call_node_id: Some(7), blob_hash: "ab".repeat(32), mime: "image/png".into(), pinned: false,
+                call_node_id: Some(7), task_id: None, blob_hash: "ab".repeat(32), mime: "image/png".into(), pinned: false,
                 width: Some(832), height: Some(1216), meta: None,
             }],
         };
         running.hand_off(|patch| patch.media_receipts.push(receipt.clone()));
         let landed = next_patch(&mut sub).await;
         let left: Vec<_> = landed.active_tasks.expect("the task leaves in the receipt patch")
-            .iter().map(|task| task.call_node_id).collect();
-        assert_eq!(left, vec![8]);
+            .iter().map(|task| task.origin.clone()).collect();
+        assert_eq!(left, vec![PluginTaskOrigin::ChatNode { session_uid: "s".into(), call_node_id: 8 }]);
         assert_eq!(landed.media_receipts, vec![receipt]);
 
         drop(other);
@@ -1877,17 +1877,24 @@ struct BackendTask {
     started: i64,
 }
 
-struct ActiveTaskProgress {
-    plugin: String,
-    workspace: Option<PathBuf>,
-    task: ActivePluginTask,
+/// A call node of a chat or the `plugin_task` row of a global task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TaskKey {
+    Chat(i64),
+    Global(i64),
+}
+
+pub(super) struct ActiveTaskProgress {
+    pub plugin: String,
+    pub workspace: Option<PathBuf>,
+    pub task: ActivePluginTask,
 }
 
 #[derive(Default)]
-pub(super) struct ActiveTasks(Mutex<BTreeMap<i64, ActiveTaskProgress>>);
+pub(super) struct ActiveTasks(pub(super) Mutex<BTreeMap<TaskKey, ActiveTaskProgress>>);
 
 impl ActiveTasks {
-    fn snapshot(tasks: &BTreeMap<i64, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) -> Vec<ActivePluginTask> {
+    fn snapshot(tasks: &BTreeMap<TaskKey, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) -> Vec<ActivePluginTask> {
         tasks.values().filter(|entry| entry.workspace.as_deref() == root && entry.plugin == plugin)
             .map(|entry| entry.task.clone()).collect()
     }
@@ -1898,31 +1905,33 @@ impl ActiveTasks {
 }
 
 pub(super) struct ActiveTaskGuard<'a> {
-    kernel: &'a SessionKernel,
-    call: i64,
+    pub kernel: &'a SessionKernel,
+    pub key: TaskKey,
 }
 
 impl ActiveTaskGuard<'_> {
     /// Clears the task in the same view patch that `update` fills, so a view never sees neither.
     pub(super) fn hand_off(self, update: impl FnOnce(&mut PluginViewPatch)) {
         let mut tasks = lock(&self.kernel.inner.active_tasks.0);
-        let Some(entry) = tasks.remove(&self.call) else { return };
+        let Some(entry) = tasks.remove(&self.key) else { return };
         let root = entry.workspace.as_deref();
         self.kernel.patch_view(root, &entry.plugin, |patch| {
             patch.active_tasks = Some(ActiveTasks::snapshot(&tasks, root, &entry.plugin));
             update(patch);
         });
     }
+}
 
-    fn publish(&self, tasks: &BTreeMap<i64, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) {
-        self.kernel.patch_view(root, plugin, |patch| {
+impl SessionKernel {
+    pub(super) fn publish_tasks(&self, tasks: &BTreeMap<TaskKey, ActiveTaskProgress>, root: Option<&Path>, plugin: &str) {
+        self.patch_view(root, plugin, |patch| {
             patch.active_tasks = Some(ActiveTasks::snapshot(tasks, root, plugin));
         });
     }
 
-    fn stage(&self, index: usize, stage: &str, progress: Option<&BackendProgress>) {
-        let mut tasks = lock(&self.kernel.inner.active_tasks.0);
-        let entry = tasks.get_mut(&self.call).expect("active task is registered");
+    fn stage_task(&self, key: TaskKey, index: usize, stage: &str, progress: Option<&BackendProgress>) {
+        let mut tasks = lock(&self.inner.active_tasks.0);
+        let Some(entry) = tasks.get_mut(&key) else { return };
         let mut task = entry.task.clone();
         task.stage = Some(stage.into());
         task.item_index = Some((index + 1) as u32);
@@ -1931,8 +1940,8 @@ impl ActiveTaskGuard<'_> {
         task.queue_position = progress.and_then(|p| p.queue_position).and_then(|n| u32::try_from(n).ok());
         if task != entry.task {
             entry.task = task;
-            let entry = &tasks[&self.call];
-            self.publish(&tasks, entry.workspace.as_deref(), &entry.plugin);
+            let entry = &tasks[&key];
+            self.publish_tasks(&tasks, entry.workspace.as_deref(), &entry.plugin);
         }
     }
 }
@@ -1940,8 +1949,8 @@ impl ActiveTaskGuard<'_> {
 impl Drop for ActiveTaskGuard<'_> {
     fn drop(&mut self) {
         let mut tasks = lock(&self.kernel.inner.active_tasks.0);
-        if let Some(entry) = tasks.remove(&self.call) {
-            self.publish(&tasks, entry.workspace.as_deref(), &entry.plugin);
+        if let Some(entry) = tasks.remove(&self.key) {
+            self.kernel.publish_tasks(&tasks, entry.workspace.as_deref(), &entry.plugin);
         }
     }
 }
@@ -1999,7 +2008,7 @@ const MAX_IMAGE_SEED: u64 = (1 << 53) - 1;
 
 const IMAGE_RETRY_LIMIT: u32 = 12;
 const IMAGE_UNREACHABLE: &str = "image service unreachable";
-const IMAGE_CANCELLED: &str = "image task cancelled";
+pub(super) const IMAGE_CANCELLED: &str = "image task cancelled";
 
 fn image_receipt(result: &Value, asset: &str, hash: &str) -> String {
     let mut parts = Vec::new();
@@ -2029,6 +2038,58 @@ fn image_receipt(result: &Value, asset: &str, hash: &str) -> String {
     format!("Image generated. {}", parts.join(", "))
 }
 
+/// What a view shows of an item before its image lands.
+pub(super) fn pending_item(item: &VfImageItem) -> Value {
+    let size = |key: &str| item.provenance[key].as_u64().or_else(|| item.request["size"][key].as_u64());
+    json!({"pending": true, "width": size("width"), "height": size("height"),
+        "meta": {"provenance": item.display.clone().unwrap_or_else(|| json!({}))}})
+}
+
+/// Where the state of one image is stored.
+#[derive(Clone, Copy)]
+pub(super) enum ImageSource<'a> {
+    Chat { call: i64, run: i64, epoch: i64, addr: &'a SessionAddr, job: &'a str },
+    Global { task: i64, slot: &'a str },
+}
+
+impl ImageSource<'_> {
+    fn key(self) -> TaskKey {
+        match self { Self::Chat { call, .. } => TaskKey::Chat(call), Self::Global { task, .. } => TaskKey::Global(task) }
+    }
+
+    /// The cancel flag, or `None` when the task was removed.
+    fn cancelled(self, conn: &Connection) -> rusqlite::Result<Option<bool>> {
+        match self {
+            Self::Chat { call, .. } => conn.query_row(
+                "SELECT cancel FROM backend_task WHERE call_node_id=?1", [call], |row| row.get(0)),
+            Self::Global { task, slot } => conn.query_row(
+                "SELECT cancel FROM plugin_task_slot WHERE task=?1 AND slot_id=?2", params![task, slot], |row| row.get(0)),
+        }.optional()
+    }
+
+    fn save_job(self, conn: &Connection, job: &str) -> rusqlite::Result<usize> {
+        match self {
+            Self::Chat { call, .. } => conn.execute("UPDATE backend_task SET job_id=?2 WHERE call_node_id=?1", params![call, job]),
+            Self::Global { task, slot } =>
+                conn.execute("UPDATE plugin_task_slot SET job_id=?3 WHERE task=?1 AND slot_id=?2", params![task, slot, job]),
+        }
+    }
+}
+
+/// One image of a task on the image service.
+pub(super) struct ImageJob<'a> {
+    pub source: ImageSource<'a>,
+    pub plugin: &'a str, pub workspace: Option<&'a Path>,
+    pub index: usize, pub count: usize, pub job_id: Option<String>,
+}
+
+pub(super) fn poll_interval() -> tokio::time::Interval {
+    let poll = Duration::from_millis(250);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
 fn valid_job_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
@@ -2052,6 +2113,9 @@ impl SessionKernel {
                 WHERE b.content_hash=?1 AND r.plugin_id=?2 AND b.audience!='model_only'
                 AND (?3 IS NULL OR s.workspace_root=?3)
             ) OR EXISTS (
+                SELECT 1 FROM plugin_task_blob b JOIN plugin_task t ON t.seq=b.task
+                WHERE b.content_hash=?1 AND t.plugin_id=?2 AND ?3 IS NULL
+            ) OR EXISTS (
                 SELECT 1 FROM blob_pin WHERE content_hash=?1 AND plugin_id=?2 AND ?3 IS NULL
             )",
             params![hash.as_bytes().as_slice(), plugin, root.map(|root| root.to_string_lossy())],
@@ -2074,34 +2138,27 @@ impl SessionKernel {
         Ok(())
     }
 
-    pub(super) async fn run_backend_task(
-        &self, addr: &SessionAddr, start: &RunStart, call: i64, plugin: &str, tool: &str,
-        spec: BackendTaskSpec, global: bool, cancel: watch::Receiver<bool>,
-    ) -> Result<BackendOutcome<'_>, KernelError> {
-        let _tracked = self.inner.backend_work.token();
-        let requested = match &spec {
-            BackendTaskSpec::VfImage { items, .. } => items.len(),
-        };
-        let Some(backend) = self.inner.model.image_backend() else {
-            return Ok(BackendOutcome::error("local image service is unavailable", requested));
-        };
+    /// Checks an image task before any image work and gives each item its retry key and seed.
+    /// `scope` is the workspace, or null for a global plugin.
+    pub(super) fn prepare_image_items(plugin: &str, scope: &Option<PathBuf>, spec: BackendTaskSpec)
+        -> Result<(Vec<VfImageItem>, Option<String>), &'static str>
+    {
         let BackendTaskSpec::VfImage { items, .. } = &spec;
         for item in items {
             if let Some(display) = &item.display {
                 if !display.is_object() {
-                    return Ok(BackendOutcome::error("image display metadata must be a JSON object", requested));
+                    return Err("image display metadata must be a JSON object");
                 }
                 if display.to_string().len() > vf_harness_proto::jobs::MAX_IMAGE_DISPLAY_BYTES {
-                    return Ok(BackendOutcome::error("image display metadata exceeds 1 KiB", requested));
+                    return Err("image display metadata exceeds 1 KiB");
                 }
             }
         }
         if !spec.valid() {
-            return Ok(BackendOutcome::error("invalid image task", requested));
+            return Err("invalid image task");
         }
         let BackendTaskSpec::VfImage { idempotency_key, mut items, summary_header, .. } = spec;
-        let workspace = (!global).then(|| start.workspace.clone());
-        let scope = serde_json::to_value(&workspace).map_err(|error| KernelError::Invalid(error.to_string()))?;
+        let scope = serde_json::to_value(scope).map_err(|_| "the workspace path is not valid UTF-8")?;
         let count = items.len();
         for (index, item) in items.iter_mut().enumerate() {
             let mut identity = json!([plugin, scope, idempotency_key]);
@@ -2117,13 +2174,31 @@ impl SessionKernel {
                 item.request["seed"] = json!(u64::from_be_bytes(seed[..8].try_into().expect("seed bytes")) & MAX_IMAGE_SEED);
             }
             if item.provenance.to_string().len() > MAX_IMAGE_PROVENANCE_BYTES {
-                return Ok(BackendOutcome::error("image provenance exceeds 256 KiB", count));
+                return Err("image provenance exceeds 256 KiB");
             }
         }
-        let batch_bytes = serde_json::to_string(&items).map_err(|error| KernelError::Invalid(error.to_string()))?.len();
-        if batch_bytes > MAX_IMAGE_BATCH_BYTES {
-            return Ok(BackendOutcome::error("image batch exceeds 4 MiB", count));
+        if json!(items).to_string().len() > MAX_IMAGE_BATCH_BYTES {
+            return Err("image batch exceeds 4 MiB");
         }
+        Ok((items, summary_header))
+    }
+
+    pub(super) async fn run_backend_task(
+        &self, addr: &SessionAddr, start: &RunStart, call: i64, plugin: &str, tool: &str,
+        spec: BackendTaskSpec, global: bool, cancel: watch::Receiver<bool>,
+    ) -> Result<BackendOutcome<'_>, KernelError> {
+        let _tracked = self.inner.backend_work.token();
+        let requested = match &spec {
+            BackendTaskSpec::VfImage { items, .. } => items.len(),
+        };
+        let Some(backend) = self.inner.model.image_backend() else {
+            return Ok(BackendOutcome::error("local image service is unavailable", requested));
+        };
+        let workspace = (!global).then(|| start.workspace.clone());
+        let (items, summary_header) = match Self::prepare_image_items(plugin, &workspace, spec) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(BackendOutcome::error(error, requested)),
+        };
         let task = BackendTask {
             call, run: start.run_id, epoch: start.epoch, addr: addr.clone(),
             tool: tool.into(), endpoint: backend.endpoint().to_owned(), plugin: plugin.into(), workspace,
@@ -2144,8 +2219,7 @@ impl SessionKernel {
 
     fn track_backend_task(&self, task: &BackendTask) -> ActiveTaskGuard<'_> {
         let progress = ActivePluginTask {
-            call_node_id: task.call,
-            session_uid: task.addr.session.clone(),
+            origin: PluginTaskOrigin::ChatNode { session_uid: task.addr.session.clone(), call_node_id: task.call },
             started_ms: task.started,
             stage: Some("queued".into()),
             completed: None,
@@ -2155,33 +2229,30 @@ impl SessionKernel {
             item_count: Some(task.batch.items.len() as u32),
             queue_position: None,
             items: task.batch.items.iter().enumerate().map(|(slot, item)| {
-                let size = |key: &str| item.provenance[key].as_u64().or_else(|| item.request["size"][key].as_u64());
-                json!({
-                    "call_node_id": task.call, "slot": slot, "pending": true,
-                    "width": size("width"), "height": size("height"),
-                    "meta": {"provenance": item.display.clone().unwrap_or_else(|| json!({}))},
-                })
+                let mut shown = pending_item(item);
+                shown["call_node_id"] = json!(task.call);
+                shown["slot"] = json!(slot);
+                shown
             }).collect(),
         };
-        let guard = ActiveTaskGuard { kernel: self, call: task.call };
+        let guard = ActiveTaskGuard { kernel: self, key: TaskKey::Chat(task.call) };
         let mut tasks = lock(&self.inner.active_tasks.0);
-        tasks.insert(task.call, ActiveTaskProgress { plugin: task.plugin.clone(), workspace: task.workspace.clone(), task: progress });
-        guard.publish(&tasks, task.workspace.as_deref(), &task.plugin);
+        tasks.insert(guard.key, ActiveTaskProgress { plugin: task.plugin.clone(), workspace: task.workspace.clone(), task: progress });
+        self.publish_tasks(&tasks, task.workspace.as_deref(), &task.plugin);
         guard
+    }
+
+    /// Ends after the time a shutdown leaves to a request in flight.
+    pub(super) async fn shutdown_drain(&self) {
+        self.inner.shutdown_token.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 
     async fn drive_backend_task(
         &self, backend: &dyn ImageBackend, mut task: BackendTask, mut cancel: watch::Receiver<bool>,
     ) -> Result<BackendOutcome<'_>, KernelError> {
-        let shutdown = &self.inner.shutdown_token;
-        let drain = async {
-            shutdown.cancelled().await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        };
-        tokio::pin!(drain);
-        let poll = Duration::from_millis(250);
-        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut drain = std::pin::pin!(self.shutdown_drain());
+        let mut interval = poll_interval();
         let mut view = JobView {
             job_id: format!("image-{}", task.call), branch_id: task.addr.branch.clone(), call_node_id: task.call,
             command: task.tool.clone(), status: JobStatus::Running, started_ms: task.started, ended_ms: None,
@@ -2196,11 +2267,13 @@ impl SessionKernel {
         let mut result = Ok(());
         for index in task.batch.outputs.len()..task.batch.items.len() {
             let item = task.batch.items[index].clone();
-            active.stage(index, "queued", None);
-            match self.drive_image_item(backend, &mut task, &view, &active, index, item, &mut cancel, drain.as_mut(), &mut interval).await? {
+            let job = ImageJob {
+                source: ImageSource::Chat { call: task.call, run: task.run, epoch: task.epoch, addr: &task.addr, job: &view.job_id },
+                plugin: &task.plugin, workspace: task.workspace.as_deref(), index, count: task.batch.items.len(), job_id: task.job_id.take(),
+            };
+            match self.drive_image_item(backend, job, item, task.batch.summary_header.is_none(), &mut cancel, drain.as_mut(), &mut interval).await? {
                 Ok(output) => {
                     task.batch.outputs.push(output);
-                    task.job_id = None;
                     let payload = serde_json::to_string(&task.batch).map_err(|error| KernelError::Invalid(error.to_string()))?;
                     self.write(|tx| {
                         tx.execute("UPDATE backend_task SET request_json=?2,job_id=NULL WHERE call_node_id=?1",
@@ -2246,39 +2319,46 @@ impl SessionKernel {
         Ok(BackendOutcome { output, attachments, active, task })
     }
 
-    async fn drive_image_item(
-        &self, backend: &dyn ImageBackend, task: &mut BackendTask, view: &JobView, active: &ActiveTaskGuard<'_>, index: usize,
-        item: VfImageItem, cancel: &mut watch::Receiver<bool>, mut drain: std::pin::Pin<&mut impl Future<Output = ()>>,
+    /// Runs one image to its end. A single `bare` image has no header, so its text describes it in full.
+    pub(super) async fn drive_image_item(
+        &self, backend: &dyn ImageBackend, mut task: ImageJob<'_>, item: VfImageItem, bare: bool, cancel: &mut watch::Receiver<bool>, mut drain: std::pin::Pin<&mut impl Future<Output = ()>>,
         interval: &mut tokio::time::Interval,
     ) -> Result<Result<(String, ToolAttachment), String>, KernelError> {
         let shutdown = &self.inner.shutdown_token;
         let drain_error = || KernelError::Rejected {
             code: "shutting_down",
-            message: "the image task cancellation will resume on startup",
+            message: "the image task will resume on startup",
         };
-        let count = task.batch.items.len();
+        let ImageJob { source, index, count, .. } = task;
+        self.stage_task(source.key(), index, "queued", None);
         let mut request = item.request.clone();
-        if let Err(error) = self.fill_image_input(&task.plugin, task.workspace.as_deref(), item.input_blob.as_deref(), &mut request) {
-            return Ok(Err(error.to_string()));
-        }
+        let mut input = item.input_blob.as_deref();
         let mut retries = 0;
         let mut asset_retries = 0;
         let mut harvest_after_cancel = false;
+        // A global task frees the queue only when its remote job ended.
+        let global = matches!(source, ImageSource::Global { .. });
+        // An empty job ID marks a request that was sent and has no answer yet.
+        let mut sent = task.job_id.take_if(|id| id.is_empty()).is_some();
         loop {
-            let stopping = self.with_db(|conn| Ok(conn.query_row(
-                "SELECT cancel FROM backend_task WHERE call_node_id=?1", [task.call], |row| row.get::<_, bool>(0),
-            ).optional()?))?;
+            if global { self.sync_listed_tasks(task.plugin)?; }
+            let stopping = self.with_db(|conn| Ok(source.cancelled(conn)?))?;
             let Some(mut stopping) = stopping else { break Ok(Err("image task was removed".into())); };
-            if !stopping && (*cancel.borrow() || shutdown.is_cancelled()) {
-                self.write(|tx| {
-                    tx.execute("UPDATE backend_task SET cancel=1 WHERE call_node_id=?1", [task.call])?;
-                    Ok(())
-                })?;
-                stopping = true;
+            if let ImageSource::Chat { call, .. } = source {
+                if !stopping && (*cancel.borrow() || shutdown.is_cancelled()) {
+                    self.write(|tx| {
+                        tx.execute("UPDATE backend_task SET cancel=1 WHERE call_node_id=?1", [call])?;
+                        Ok(())
+                    })?;
+                    stopping = true;
+                }
+            } else if shutdown.is_cancelled() {
+                // A global task stays queued, and the next start resumes its remote job.
+                return Err(drain_error());
             }
-            if stopping { active.stage(index, "stopping", None); }
-            if stopping && !harvest_after_cancel {
-                let Some(id) = task.job_id.as_deref() else { break Ok(Err(IMAGE_CANCELLED.into())); };
+            if stopping { self.stage_task(source.key(), index, "stopping", None); }
+            if stopping && !sent && task.job_id.is_none() { break Ok(Err(IMAGE_CANCELLED.into())); }
+            if stopping && !harvest_after_cancel && let Some(id) = task.job_id.as_deref() {
                 let cancelled = tokio::select! {
                     biased;
                     _ = &mut drain => return Err(drain_error()),
@@ -2287,12 +2367,24 @@ impl SessionKernel {
                 match cancelled {
                     Ok(job) if job.id == id && job.status == "completed" => harvest_after_cancel = true,
                     Err(BackendError::Retry) if shutdown.is_cancelled() => return Err(drain_error()),
+                    Ok(job) if global && (job.id != id || job.status != "cancelled") => harvest_after_cancel = true,
+                    Err(_) if global => harvest_after_cancel = true,
                     _ => break Ok(Err(IMAGE_CANCELLED.into())),
                 }
             }
             let action = match task.job_id.as_deref() {
                 Some(id) => ImageAction::Check(id),
-                None => ImageAction::Submit(&request),
+                None => {
+                    if let Some(hash) = input.take() && let Err(error) = self.fill_image_input(task.plugin, task.workspace, Some(hash), &mut request) {
+                        break Ok(Err(error.to_string()));
+                    }
+                    if global && !sent {
+                        self.write(|tx| Ok(source.save_job(tx, "")?))?;
+                        sent = true;
+                    }
+                    // The retry key of the request finds the job of an earlier request that got no answer.
+                    ImageAction::Submit(&request)
+                }
             };
             let job = tokio::select! {
                 biased;
@@ -2309,7 +2401,7 @@ impl SessionKernel {
                     }
                     if task.job_id.is_none() {
                         self.write(|tx| {
-                            tx.execute("UPDATE backend_task SET job_id=?2 WHERE call_node_id=?1", params![task.call, job.id])?;
+                            source.save_job(tx, &job.id)?;
                             Ok(())
                         })?;
                         task.job_id = Some(job.id);
@@ -2333,13 +2425,13 @@ impl SessionKernel {
                                 Ok(image) => {
                                     let result = job.result.unwrap_or(Value::Null);
                                     let hash = self.blobs().put(&image.bytes, &image.mime)?;
-                                    let ordinal = self.inner.plugin_store.next_image_ordinal(&task.plugin)?;
+                                    let ordinal = self.inner.plugin_store.next_image_ordinal(task.plugin)?;
                                     let mut receipt = format!("#{ordinal}");
                                     if let Some(seed) = result["seed"].as_u64().or_else(|| request["seed"].as_u64()) {
                                         receipt.push_str(&format!(" seed {seed}"));
                                     }
                                     if let Some(label) = &item.label { receipt.push_str(&format!(" · {label}")); }
-                                    if count == 1 && task.batch.summary_header.is_none() {
+                                    if bare && count == 1 {
                                         receipt = format!("{}\n{receipt}", image_receipt(&result, asset, &hash));
                                     }
                                     let summary = item.display.as_ref()
@@ -2356,13 +2448,14 @@ impl SessionKernel {
                             }
                         }
                         "queued" | "running" => {
-                            if stopping { break Ok(Err(IMAGE_CANCELLED.into())); }
-                            if let Some(progress) = job.progress {
-                                active.stage(index, &progress.stage, Some(&progress));
-                                self.emit_volatile(&task.addr, Some(task.run), super::driver::progress_event(
-                                    &task.addr, task.run, task.epoch, Progress {
+                            if stopping && !global { break Ok(Err(IMAGE_CANCELLED.into())); }
+                            harvest_after_cancel = false;
+                            if let Some(progress) = &job.progress && !stopping { self.stage_task(source.key(), index, &progress.stage, Some(progress)); }
+                            if let Some(progress) = job.progress && let ImageSource::Chat { run, epoch, addr, job, .. } = source {
+                                self.emit_volatile(addr, Some(run), super::driver::progress_event(
+                                    addr, run, epoch, Progress {
                                         stage: RunProgressStage::WaitingJob {
-                                            job_id: view.job_id.clone(), pattern: None,
+                                            job_id: job.to_owned(), pattern: None,
                                             backend_stage: Some(if count == 1 { progress.stage } else {
                                                 format!("{}/{count} · {}", index + 1, progress.stage)
                                             }), queue_position: progress.queue_position,
@@ -2385,7 +2478,8 @@ impl SessionKernel {
                 Err(BackendError::Failed(error)) => break Ok(Err(error)),
                 Err(BackendError::Retry) => {
                     retries += 1;
-                    if retries == IMAGE_RETRY_LIMIT { break Ok(Err(IMAGE_UNREACHABLE.into())); }
+                    harvest_after_cancel &= !global;
+                    if retries >= IMAGE_RETRY_LIMIT { break Ok(Err(IMAGE_UNREACHABLE.into())); }
                 }
             }
             tokio::select! {
@@ -2433,7 +2527,7 @@ impl SessionKernel {
                 }
             }, &runtime);
         }
-        Ok(())
+        self.recover_plugin_tasks_of(owner, backend.endpoint())
     }
 
     async fn finish_recovered_task(&self, task: BackendTask) -> Result<(), KernelError> {

@@ -43,10 +43,18 @@ pub enum RunProgressStage {
     },
 }
 
+/// Where a plugin task came from. A chat task keeps the fields its clients already read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PluginTaskOrigin {
+    ChatNode { session_uid: String, call_node_id: i64 },
+    GlobalTask { task_id: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivePluginTask {
-    pub call_node_id: i64,
-    pub session_uid: String,
+    #[serde(flatten)]
+    pub origin: PluginTaskOrigin,
     pub started_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -82,6 +90,8 @@ pub struct PluginViewPatch {
     pub receipt_appended: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_receipts: Vec<crate::tree::PluginReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_receipts: Vec<crate::tree::PluginTaskReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tasks: Option<Vec<ActivePluginTask>>,
 }

@@ -583,6 +583,41 @@ CREATE TABLE IF NOT EXISTS branch_review_finding (
     status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'steered', 'dismissed')),
     UNIQUE (review_id, seq)
 ) STRICT;
+
+-- One image task that a page of a global plugin submitted without a session. `seq` is the queue
+-- order and `task_id` the public handle. `owner` is the process that runs it.
+CREATE TABLE IF NOT EXISTS plugin_task (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE,
+    plugin_id TEXT NOT NULL, op_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+    owner TEXT NOT NULL, endpoint TEXT NOT NULL, created_ms INTEGER NOT NULL,
+    finished_ms INTEGER CHECK ((finished_ms IS NULL) = (status IN ('queued', 'running'))),
+    tool_name TEXT NOT NULL, summary_json TEXT NOT NULL DEFAULT '{}', args_json TEXT NOT NULL,
+    UNIQUE (plugin_id, op_id)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_task_running ON plugin_task(plugin_id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_plugin_task_open ON plugin_task(plugin_id, seq) WHERE finished_ms IS NULL;
+CREATE INDEX IF NOT EXISTS idx_plugin_task_finished ON plugin_task(plugin_id, finished_ms DESC, task_id DESC)
+    WHERE finished_ms IS NOT NULL;
+-- One image of a task. `preview_json` is what a view shows before the image lands. An empty `job_id`
+-- marks a request that was sent and has no answer yet.
+CREATE TABLE IF NOT EXISTS plugin_task_slot (
+    task INTEGER NOT NULL REFERENCES plugin_task(seq) ON DELETE CASCADE, slot_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed', 'cancelled')),
+    cancel INTEGER NOT NULL DEFAULT 0 CHECK (cancel IN (0, 1)), job_id TEXT, error TEXT,
+    preview_json TEXT NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (task, slot_id)
+) STRICT;
+-- The image of a finished slot, written once. Lists read `summary_json` and never the full `meta_json`.
+CREATE TABLE IF NOT EXISTS plugin_task_blob (
+    task INTEGER NOT NULL, slot_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    recipe_hash BLOB NOT NULL, content_hash BLOB NOT NULL, mime TEXT NOT NULL, byte_len INTEGER NOT NULL,
+    summary_json TEXT NOT NULL, meta_json TEXT NOT NULL, PRIMARY KEY (task, slot_id),
+    FOREIGN KEY (task, slot_id) REFERENCES plugin_task_slot(task, slot_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_plugin_task_blob_content ON plugin_task_blob(content_hash);
+CREATE INDEX IF NOT EXISTS idx_plugin_task_blob_ordinal ON plugin_task_blob(ordinal);
+CREATE TRIGGER IF NOT EXISTS plugin_task_blob_kept BEFORE UPDATE ON plugin_task_blob
+BEGIN SELECT RAISE(ABORT, 'a finished image is immutable'); END;
 "#;
 
 fn database_path(path: &Path) -> Result<PathBuf, KernelError> {

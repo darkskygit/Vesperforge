@@ -409,7 +409,7 @@ async fn tool_images_obey_audience_budget_and_model_modalities() {
                 .all(|node| node.blobs.len() == 3)
         );
         let query = ReceiptQuery {
-            before_ms: None,
+            before_ms: None, before_task_id: None, include_global: false,
             before_node_id: None,
             tool_name: None,
             status: Some("done".into()),

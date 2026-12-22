@@ -453,7 +453,7 @@ async fn wait_for(events: &mut EventStream, condition: impl Fn(&ServerEvent) -> 
 
 fn query() -> ReceiptQuery {
     ReceiptQuery {
-        before_ms: None,
+        before_ms: None, before_task_id: None, include_global: false,
         before_node_id: None,
         tool_name: Some("generate_image".into()),
         status: None,

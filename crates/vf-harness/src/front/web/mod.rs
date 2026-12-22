@@ -38,7 +38,7 @@ use vf_harness_proto::workspace::{
 use self::session::{AuthSource, COOKIE_NAME, Sessions};
 use crate::kernel::model::{ContextProbeQuery, Delta};
 use crate::kernel::sessions::{SessionQuery, SessionUpdate};
-use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel};
+use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel, plugin_tasks};
 
 /// Largest accepted upload.
 const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
@@ -449,6 +449,8 @@ fn router_with_assets(
         .route("/v1/plugins/{plugin}/view-state", get(global_plugin_view_state))
         .route("/v1/plugins/{plugin}/receipts", get(global_plugin_receipts))
         .route("/v1/plugins/{plugin}/ui-call", post(global_plugin_ui_call))
+        .route("/v1/plugins/{plugin}/tasks", post(submit_plugin_task))
+        .route("/v1/plugins/{plugin}/tasks/{task_id}/cancel", post(cancel_plugin_task))
         .route("/v1/plugins/{plugin}/reload", post(reload_global_plugin))
         .route("/v1/sessions/{session}/plugins/{plugin}/view-state", get(plugin_view_state))
         .route("/v1/sessions/{session}/plugins/{plugin}/receipts", get(plugin_view_receipts))
@@ -545,7 +547,7 @@ fn error_status(err: &KernelError) -> StatusCode {
         KernelError::Rejected { code, .. } => match *code {
             "surface_forbidden" => StatusCode::FORBIDDEN,
             "layout_unknown" | "layout_ineligible" => StatusCode::BAD_REQUEST,
-            "rate_limit" => StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit" | "queue_full" => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::CONFLICT,
         },
         KernelError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
@@ -810,6 +812,14 @@ async fn global_plugin_ui_call(State(state): State<AppState>, Path(plugin): Path
     Json(call): Json<crate::kernel::plugin_views::UiCall>,
 ) -> Response {
     plugin_ui_response(state.kernel.global_plugin_ui_call(plugin, call).await)
+}
+
+async fn submit_plugin_task(State(state): State<AppState>, Path(plugin): Path<String>, Json(call): Json<plugin_tasks::SubmitTask>) -> Response {
+    plugin_ui_response(state.kernel.submit_plugin_task(&plugin, call).await)
+}
+
+async fn cancel_plugin_task(State(state): State<AppState>, Path((plugin, task)): Path<(String, String)>, Json(target): Json<plugin_tasks::CancelTask>) -> Response {
+    plugin_ui_response(state.kernel.cancel_plugin_task(&plugin, &task, target.slot_id.as_deref()))
 }
 
 async fn plugin_view_state(State(state): State<AppState>, Path((session, plugin)): Path<(String, String)>) -> Response {

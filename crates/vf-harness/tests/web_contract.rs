@@ -411,6 +411,8 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/plugins/p/ui-call",
         Always
     ),
+    ("mod", "POST", "/v1/plugins/{plugin}/tasks", "submit_plugin_task", "/v1/plugins/p/tasks", Always),
+    ("mod", "POST", "/v1/plugins/{plugin}/tasks/{task_id}/cancel", "cancel_plugin_task", "/v1/plugins/p/tasks/t/cancel", Always),
     (
         "mod",
         "POST",

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vf_harness_proto::events::PluginViewPatch;
 use vf_harness_proto::ext::{DocScope, PluginToolClass, PluginDocument, Record, RecordQuery, RpcError};
-use vf_harness_proto::tree::{PluginReceipt, ReceiptQuery, SessionAddr};
+use vf_harness_proto::tree::{ReceiptQuery, SessionAddr};
 
 use crate::ext::actuate::extract_actuate_domains;
 use crate::ext::reload::{PluginDoc, referenced_doc_collections};
@@ -17,7 +17,7 @@ use crate::ext::services::{Caller, NetHttpResponse, ServiceHealth, ServiceHostCa
 use crate::ext::{BoxFuture, ToolCtx};
 use crate::sandbox::RunPolicy;
 
-use super::plugin_receipts::{Detail, Page, ReceiptSelector};
+use super::plugin_receipts::{Detail, Page, Receipt, ReceiptSelector};
 use super::plugin_store::RecordQuota;
 use super::{Inner, KernelError, SessionKernel, actions, db, lock, tree};
 
@@ -50,16 +50,19 @@ struct AttachmentSelector {
     /// Limits the match to attachments of this session.
     #[serde(default)]
     session_uid: Option<String>,
+    /// Also matches the images of global tasks. A worker sets it only for a person on a global page.
+    #[serde(default)]
+    include_global: bool,
 }
 
 impl AttachmentSelector {
-    fn parse(self) -> Result<(Option<String>, ReceiptSelector), RpcError> {
-        let selector = match (self.ordinal, self.blob_hash) {
-            (Some(ordinal), None) => ReceiptSelector::Ordinal(ordinal),
-            (None, Some(hash)) => ReceiptSelector::BlobHash(super::blob::parse_hash(&hash).map_err(invalid_params)?),
+    fn parse(self) -> Result<ReceiptSelector, RpcError> {
+        let image = match (self.ordinal, self.blob_hash) {
+            (Some(ordinal), None) => i64::try_from(ordinal).map_or(rusqlite::types::Value::Null, Into::into),
+            (None, Some(hash)) => super::blob::parse_hash(&hash).map_err(invalid_params)?.as_bytes().to_vec().into(),
             _ => return Err(invalid_params("provide exactly one of ordinal or blob_hash")),
         };
-        Ok((self.session_uid, selector))
+        Ok(ReceiptSelector { session: self.session_uid, include_global: self.include_global, image })
     }
 }
 
@@ -202,8 +205,7 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                 }
                 "receipts.lookup" => {
                     let query: AttachmentSelector = serde_json::from_value(params).map_err(invalid_params)?;
-                    let (session, selector) = query.parse()?;
-                    let found = kernel.lookup_plugin_receipt(&key.plugin_id, root, session.as_deref(), selector).map_err(rpc)?;
+                    let found = kernel.lookup_plugin_receipt(&key.plugin_id, root, &query.parse()?).map_err(rpc)?;
                     Ok(match found {
                         Some((receipt, attachment)) => json!({
                             "found": true, "receipt": receipt, "meta": attachment.meta, "attachment": attachment,
@@ -319,6 +321,7 @@ impl SessionKernel {
                         || !patch.user_docs.is_empty()
                         || !patch.records.is_empty()
                         || !patch.media_receipts.is_empty()
+                        || !patch.task_receipts.is_empty()
                         || patch.active_tasks.is_some()
                         || !patch.receipt_appended.is_empty();
                     if !has_any {
@@ -358,7 +361,7 @@ impl SessionKernel {
         self.scoped_plugin_view(Some(&root), Some(session), id, doc).await
     }
 
-    async fn global_view_plugin(&self, id: &str) -> Result<PluginDoc, KernelError> {
+    pub(super) async fn global_view_plugin(&self, id: &str) -> Result<PluginDoc, KernelError> {
         self.ensure_global_plugins().await?;
         self.inner.registry.global_plugin_doc(id)
             .ok_or_else(|| KernelError::NotFound(format!("global plugin {id} is unavailable")))
@@ -409,8 +412,8 @@ impl SessionKernel {
             records.insert(stream, store.records(&recent_records(stream))?);
         }
         let mut query = ReceiptQuery {
-            limit: 64, before_ms: None, before_node_id: None, status: None, tool_name: None,
-            pinned_only: false, with_attachments: false, session_uid: None,
+            limit: 64, before_ms: None, before_node_id: None, before_task_id: None, status: None, tool_name: None,
+            pinned_only: false, with_attachments: false, session_uid: None, include_global: true,
         };
         let receipts = self.session_plugin_receipts(id, &query, session)?;
         query.with_attachments = true;
@@ -434,14 +437,15 @@ impl SessionKernel {
     }
 
     pub async fn global_plugin_receipts(&self, id: &str, mut query: ReceiptQuery, session: Option<&str>)
-        -> Result<Vec<PluginReceipt>, KernelError>
+        -> Result<Vec<Receipt>, KernelError>
     {
         self.global_view_plugin(id).await?;
         query.limit = query.limit.clamp(1, 64);
+        query.include_global = true;
         self.session_plugin_receipts(id, &query, session)
     }
 
-    pub async fn plugin_view_receipts(&self, session: &str, id: &str, mut query: ReceiptQuery) -> Result<Vec<PluginReceipt>, KernelError> {
+    pub async fn plugin_view_receipts(&self, session: &str, id: &str, mut query: ReceiptQuery) -> Result<Vec<Receipt>, KernelError> {
         self.view_plugin(session, id).await?;
         query.limit = query.limit.clamp(1, 64);
         self.session_plugin_receipts(id, &query, Some(session))

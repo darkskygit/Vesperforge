@@ -448,7 +448,7 @@ async fn shutdown_commits_a_completed_image_from_an_active_run() {
         .plugin_receipts(
             "image",
             &ReceiptQuery {
-                before_ms: None,
+                before_ms: None, before_task_id: None, include_global: false,
                 before_node_id: None,
                 tool_name: Some(IMAGE_TOOL.into()),
                 status: None,

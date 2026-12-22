@@ -109,6 +109,14 @@ struct Scripted {
     second_model: std::sync::atomic::AtomicBool,
     // One image model, 257 adapter files and square pixel sizes, as a real library has.
     real_scale: bool,
+    // A process that has no image service, and how many cancel requests fail. An even count gets no
+    // answer and an odd one the answer of another job.
+    offline: bool,
+    lost_cancels: AtomicUsize,
+    // How many requests of any kind get no answer. The service still accepts such a submit.
+    lost_replies: AtomicUsize,
+    // How many jobs were submitted when each cancel request came.
+    cancels: Mutex<Vec<usize>>,
 }
 
 const REAL_SCALE_MODEL: &str = "anima-turbo";
@@ -193,6 +201,10 @@ impl ImageBackend for &Scripted {
 
     fn job<'a>(&'a self, action: ImageAction<'a>) -> BoxFuture<'a, Result<BackendJob, BackendError>> {
         Box::pin(async move {
+            if self.lost_replies.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok() {
+                if let ImageAction::Submit(request) = action { self.submitted.lock().unwrap().push(request.clone()); }
+                return Err(BackendError::Retry);
+            }
             let value = match action {
                 ImageAction::Submit(request) => {
                     let mut requests = self.submitted.lock().unwrap();
@@ -201,7 +213,11 @@ impl ImageBackend for &Scripted {
                     json!({"id":id,"status":"queued"})
                 },
                 ImageAction::Check(id) => {
-                    if let Some(progress) = self.stages.lock().unwrap().pop_front() {
+                    // A null stage finishes the job of this check, and a text fails it.
+                    let stage = self.stages.lock().unwrap().pop_front().unwrap_or_default();
+                    if let Some(error) = stage.as_str() {
+                        json!({"id":id,"status":"failed","error":error})
+                    } else if let Some(progress) = Some(stage).filter(|stage| !stage.is_null()) {
                         json!({"id":id,"status":"running","progress":progress})
                     } else {
                         let request = self.submitted.lock().unwrap().last().cloned().unwrap_or_default();
@@ -221,7 +237,12 @@ impl ImageBackend for &Scripted {
                                     "steps":request["steps"],"cfg":if self.real_scale { request["cfg"].as_f64().map_or(Value::Null, |cfg| json!(cfg)) } else { request["cfg"].clone() },"sampler":request["sampler"]}}})
                     }
                 }
-                ImageAction::Cancel(_) => json!({"id":"fixture","status":"cancelled"}),
+                ImageAction::Cancel(id) => {
+                    self.cancels.lock().unwrap().push(self.submitted.lock().unwrap().len());
+                    let failed = self.lost_cancels.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
+                    if failed.is_ok_and(|left| left % 2 == 0) { return Err(BackendError::Retry); }
+                    json!({"id":if failed.is_ok() { "other" } else { id },"status":"cancelled"})
+                }
             };
             Ok(serde_json::from_value(value).unwrap())
         })
@@ -239,7 +260,7 @@ impl ImageBackend for &Scripted {
 impl Model for Scripted {
     fn family(&self) -> &str { "fixture" }
 
-    fn image_backend(&self) -> Option<Box<dyn ImageBackend + '_>> { Some(Box::new(self)) }
+    fn image_backend(&self) -> Option<Box<dyn ImageBackend + '_>> { (!self.offline).then(|| Box::new(self) as _) }
 
     fn complete<'a>(&'a self, req: ModelRequest, _: &'a (dyn Fn(Delta) + Send + Sync))
         -> BoxFuture<'a, Result<ModelTurn, ModelError>>
@@ -3509,4 +3530,436 @@ sections = [{ kind = "section", title = "Main" }]
     kernel.shutdown().await;
     drop(clock);
     let _ = clock_guard.await;
+}
+
+/// A kernel whose only global plugin is the bridge, with 200 KB of provenance per image.
+struct Global { kernel: SessionKernel, app: axum::Router, model: Arc<Scripted>, data: PathBuf, _clock: std::sync::mpsc::Sender<()> }
+
+impl Global {
+    /// The plugin home is process-wide, so each test runs again in its own process.
+    fn home(test: &str) -> Option<PathBuf> {
+        const CHILD: &str = "VF_TEST_GLOBAL_TASK_HOME";
+        if let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let item = "provenance: {cell, call: serial, words: \"n\".repeat(200000)}, display: {title: args.key + cell}";
+            let worker = BRIDGE_WORKER.replace("provenance: {cell}", item).replace("\"fixture\"", "args.key").replace("const items", "serial++\nconst items");
+            let plugin = home.join("plugins/bridge");
+            std::fs::create_dir_all(&plugin).unwrap();
+            for (name, text) in [("plugin.toml", BRIDGE_MANIFEST), ("worker.js", &worker)] { std::fs::write(plugin.join(name), text).unwrap(); }
+            return Some(home);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path()).status().unwrap();
+        assert!(status.success());
+        None
+    }
+
+    fn start(data: PathBuf, model: Arc<Scripted>) -> Self {
+        let (clock, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        let kernel = SessionKernel::start_with_permission_mode(KernelConfig {
+            data_dir: data.clone(), model: model.clone(), streams: None, log_poll: None,
+            registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+        }, Some(PermissionMode::FullAccess)).unwrap();
+        Self { app: vf_harness::front::web::router(kernel.clone()), kernel, model, data, _clock: clock }
+    }
+
+    /// Stops this process and starts another that finds its open tasks under a dead owner.
+    async fn restart(self) -> Self {
+        self.kernel.shutdown().await;
+        self.sql().execute("UPDATE plugin_task SET owner='former-host' WHERE finished_ms IS NULL", []).unwrap();
+        Self::start(self.data.clone(), self.model.clone())
+    }
+
+    async fn open(&self) -> SessionAddr {
+        let project = self.data.with_extension("project");
+        std::fs::create_dir_all(&project).unwrap();
+        self.kernel.open(project, HostInjection::default()).await.unwrap()
+    }
+
+    async fn submit(&self, op: &str, count: u32) -> (StatusCode, Value) {
+        let call = json!({"op_id":op,"tool":"bridge.generate","args":{"key":op,"count":count}});
+        host_request(&self.app, "POST", "/v1/plugins/bridge/tasks", call).await
+    }
+
+    async fn cancel(&self, task: &Value, target: Value) -> (StatusCode, Value) {
+        host_request(&self.app, "POST", &format!("/v1/plugins/bridge/tasks/{}/cancel", task["task_id"].as_str().unwrap()), target).await
+    }
+
+    /// Lets `done` images finish and holds the one after them.
+    fn hold_after(&self, done: usize) {
+        let mut stages = vec![Value::Null; done];
+        stages.resize(done + 100, json!({"stage":"denoising","step":1,"total_steps":3}));
+        *self.model.stages.lock().unwrap() = stages.into();
+    }
+
+    async fn state(&self) -> Value { host_request(&self.app, "GET", "/v1/plugins/bridge/view-state", Value::Null).await.1 }
+
+    /// Moves the clock by polls until the first task runs image `index`, or no task is left without one.
+    async fn view(&self, index: Option<u32>) -> Value {
+        for _ in 0..80 {
+            let view = self.state().await;
+            let task = &view["active_tasks"][0];
+            if index.map_or(task.is_null(), |index| task["item_index"] == index && task["stage"] == "denoising") { return view; }
+            tokio::time::advance(Duration::from_millis(250)).await;
+        }
+        panic!("the task did not reach {index:?}");
+    }
+
+    /// Moves the clock by polls until the table lists only `tasks`.
+    async fn lists(&self, tasks: Value) {
+        for _ in 0..80 {
+            if each(&self.state().await["active_tasks"], "/task_id") == each(&tasks, "/task_id") { return; }
+            tokio::time::advance(Duration::from_millis(250)).await;
+        }
+        panic!("the table did not become {tasks}");
+    }
+
+    /// Ends every task and gives each a fixed time in queue order.
+    async fn finish(&self) -> Value {
+        self.model.stages.lock().unwrap().clear();
+        self.view(None).await;
+        self.sql().execute("UPDATE plugin_task SET finished_ms=seq", []).unwrap();
+        self.state().await["recent_media_receipts"].take()
+    }
+
+    fn prompts(&self) -> Vec<Value> { each(&json!(*self.model.submitted.lock().unwrap()), "/prompt") }
+
+    fn sql(&self) -> rusqlite::Connection { rusqlite::Connection::open(self.data.join("harness.sqlite")).unwrap() }
+}
+
+fn each(rows: &Value, field: &str) -> Vec<Value> {
+    rows.as_array().unwrap().iter().map(|row| row.pointer(field).cloned().unwrap_or_default()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_tasks_queue_in_order_without_writing_to_any_chat() {
+    let Some(home) = Global::home("global_tasks_queue_in_order_without_writing_to_any_chat") else { return };
+    for chat in ["none", "solo", "team"] {
+        let host = Global::start(home.join(chat), Arc::default());
+        if chat != "none" { host.open().await; }
+        if chat == "team" {
+            let team = host.kernel.dispatch(KernelCommand::CreateTeam {
+                op: OpId("team".into()), workspace: host.data.with_extension("project").display().to_string(),
+                preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite, brief: "Hello".into(), selection: None,
+                session_uid: None, attachments: Vec::new(),
+            }).await.unwrap().result.unwrap();
+            let lead = SessionAddr { session: team["lead"].as_str().unwrap().into(), branch: "main".into() };
+            next_done(&mut host.kernel.subscribe(&lead, Cursor::After(0)).unwrap()).await;
+        }
+        let sql = host.sql();
+        let chat_rows = || ["session", "node", "run", "change_log"].map(|table|
+            sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap());
+        let before = chat_rows();
+        assert_eq!(before[0] == 0, chat == "none");
+
+        host.hold_after(0);
+        assert_eq!(host.submit("empty", 0).await.0, StatusCode::BAD_REQUEST);
+        let (first, retry) = tokio::join!(host.submit("op-0", 1), host.submit("op-0", 1));
+        let mut tasks = each(&json!([first.1, retry.1]), "/task_id");
+        assert_eq!(tasks.pop().unwrap(), tasks[0]);
+        for index in 1..9 { tasks.push(host.submit(&format!("op-{index}"), 1).await.1["task_id"].take()); }
+        let (status, full) = host.submit("op-9", 1).await;
+        assert_eq!((status, &full["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("queue_full")));
+        let (status, replay) = host.submit("op-3", 1).await;
+        assert_eq!((status, &replay["task_id"]), (StatusCode::OK, &tasks[3]));
+        assert_eq!(host.submit("op-3", 2).await.0, StatusCode::CONFLICT);
+
+        let view = host.view(Some(1)).await;
+        assert_eq!(each(&view["active_tasks"], "/task_id"), tasks);
+        assert_eq!(each(&view["active_tasks"], "/call_node_id"), vec![Value::Null; 9]);
+        assert_eq!(host.prompts(), ["op-0"]);
+        assert_eq!(host.cancel(&json!({"task_id":tasks[1]}), json!({})).await.1["status"], "cancelled");
+        let ran = ["op-0", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8"];
+        assert_eq!(each(&host.finish().await, "/summary/args/key"), ran.into_iter().rev().collect::<Vec<_>>());
+        assert_eq!(host.prompts(), ran);
+        // Ten earlier requests reached the tool. The retries and the one that found the queue full did not.
+        host.submit("last", 1).await;
+        host.finish().await;
+        let last = bridge_rpc(&host.app, "receipts.lookup", json!({"ordinal":9,"include_global":true})).await;
+        assert_eq!(last["meta"]["provenance"]["call"], 111);
+        assert_eq!(chat_rows(), before, "{chat}");
+        host.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_and_restarted_global_task_keeps_its_finished_images() {
+    let Some(home) = Global::home("a_cancelled_and_restarted_global_task_keeps_its_finished_images") else { return };
+    let host = Global::start(home.join("state"), Arc::default());
+    let addr = host.open().await;
+    host.hold_after(1);
+    let task = host.submit("batch", 4).await.1;
+    host.submit("second", 1).await;
+    let items = host.view(Some(2)).await["active_tasks"][0]["items"].take();
+    assert_eq!(each(&items, "/status"), ["done", "running", "queued", "queued"]);
+    assert_eq!(each(&items, "/meta/provenance/title"), ["batch0", "batch1", "batch2", "batch3"]);
+    assert_eq!(host.cancel(&task, json!({"slot_id":"slot-09"})).await.0, StatusCode::NOT_FOUND);
+    host.model.lost_cancels.store(2, Ordering::Relaxed);
+    for slot in ["slot-00", "slot-01"] { assert_eq!(host.cancel(&task, json!({"slot_id":slot})).await.1["slots"][0]["status"], "done"); }
+    host.view(Some(3)).await;
+    assert_eq!(*host.model.cancels.lock().unwrap(), [2, 2, 2], "the next image waits for the remote job to end");
+    host.kernel.shutdown().await;
+    let sql = host.sql();
+    assert_eq!(sql.execute("UPDATE plugin_task SET owner='former-host' WHERE finished_ms IS NULL", []).unwrap(), 2);
+    // The second task had a job on another image service.
+    sql.execute_batch("UPDATE plugin_task SET endpoint='former-service' WHERE op_id='second';
+        UPDATE plugin_task_slot SET job_id='former-job' WHERE task=2;").unwrap();
+    let host = Global::start(host.data.clone(), host.model.clone());
+    let mut events = host.kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let rows = host.finish().await;
+    assert_eq!(host.prompts(), ["batch", "batch", "batch", "batch", "second"], "every image is submitted once");
+    assert_eq!(each(&rows, "/summary/args/key"), ["second", "batch"]);
+    let receipt = &rows[1];
+    assert_eq!((&receipt["task_id"], &receipt["status"]), (&task["task_id"], &json!("done")));
+    assert_eq!(receipt["summary"]["task"], json!({"total":4,"done":3,"cancelled":true}));
+    assert_eq!(each(&receipt["summary"]["slots"], "/status"), ["done", "cancelled", "done", "done"]);
+    // The images share their pixels and keep their own metadata. Lists carry only the summary.
+    let pixels = &receipt["attachments"][0]["blob_hash"];
+    assert_eq!(each(&receipt["attachments"], "/blob_hash"), vec![pixels.clone(); 3]);
+    assert_eq!(each(&receipt["attachments"], "/meta/provenance"), [0, 2, 3].map(|cell| json!({"title":format!("batch{cell}")})));
+    for (ordinal, cell) in [(1, 0), (2, 2), (3, 3)] {
+        let found = bridge_rpc(&host.app, "receipts.lookup", json!({"ordinal":ordinal,"include_global":true})).await;
+        assert_eq!(found["meta"]["provenance"]["cell"], cell);
+        assert_eq!(found["meta"]["provenance"]["words"].as_str().unwrap().len(), 200_000);
+    }
+    assert!(sql.execute("UPDATE plugin_task_blob SET meta_json='{}'", []).is_err());
+
+    // The table loses a task only in the patch that carries its receipt.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev else { continue };
+        let Some(active) = patch.active_tasks else { continue };
+        assert_eq!(active.is_empty(), patch.task_receipts.iter().any(|receipt| receipt.summary["args"]["key"] == "second"));
+        if active.is_empty() { break; }
+    }
+    // A pin changes every receipt with the same pixels.
+    bridge_rpc(&host.app, "blobs.pin", json!({"blob_hash":pixels,"pinned":true})).await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev else { panic!("no pin patch") };
+    let pinned: Vec<_> = patch.task_receipts.iter().map(|receipt| receipt.attachments.iter().filter(|image| image.pinned).count()).collect();
+    assert_eq!(pinned, [3, 1]);
+    host.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_global_task_records_how_each_image_ended() {
+    let Some(home) = Global::home("a_global_task_records_how_each_image_ended") else { return };
+    let host = Global::start(home.join("state"), Arc::default());
+    // The second image fails and the third is cancelled.
+    host.hold_after(1);
+    host.model.stages.lock().unwrap().insert(1, json!("out_of_memory"));
+    let task = host.submit("mixed", 3).await.1;
+    host.view(Some(3)).await;
+    host.cancel(&task, json!({"slot_id":"slot-02"})).await;
+    let mixed = host.finish().await[0].take();
+    assert_eq!(mixed["status"], "failed");
+    assert_eq!(each(&mixed["summary"]["slots"], "/status"), ["done", "failed", "cancelled"]);
+    assert_eq!(mixed["summary"]["task"], json!({"total":3,"done":1,"cancelled":true,"error":"Image generation failed (out_of_memory)."}));
+    // The cancel request gets the answer of another job and the image was already finished.
+    host.hold_after(0);
+    let task = host.submit("late", 2).await.1;
+    host.view(Some(1)).await;
+    host.model.lost_cancels.store(1, Ordering::Relaxed);
+    host.model.stages.lock().unwrap().clear();
+    host.cancel(&task, json!({})).await;
+    let late = host.finish().await[0].take();
+    assert_eq!((&late["status"], each(&late["summary"]["slots"], "/status")), (&json!("done"), vec![json!("done"), json!("cancelled")]));
+    // The service answers neither the cancel nor the check of twelve polls, then comes back.
+    host.hold_after(1);
+    let task = host.submit("away", 2).await.1;
+    host.submit("next", 1).await;
+    host.view(Some(2)).await;
+    host.model.lost_replies.store(24, Ordering::Relaxed);
+    host.cancel(&task, json!({})).await;
+    let rows = host.finish().await;
+    assert_eq!((&rows[0]["summary"]["args"]["key"], &rows[0]["status"]), (&json!("next"), &json!("done")));
+    assert_eq!(each(&rows[1]["summary"]["slots"], "/status"), ["done", "failed"]);
+    assert_eq!(rows[1]["summary"]["task"]["error"], "image service unreachable");
+    assert_eq!(host.prompts().iter().filter(|key| **key == "next").count(), 1, "each lost poll sends the cancel again");
+    host.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_settles_a_submit_that_got_no_answer() {
+    let Some(home) = Global::home("a_cancel_settles_a_submit_that_got_no_answer") else { return };
+    for restart in [false, true] {
+        let mut host = Global::start(home.join(restart.to_string()), Arc::default());
+        host.model.lost_replies.store(1, Ordering::Relaxed);
+        let task = host.submit("lost", 2).await.1;
+        while host.prompts().is_empty() { tokio::task::yield_now().await; }
+        assert_eq!(host.cancel(&task, json!({"slot_id":"slot-00"})).await.1["slots"][0]["status"], "running");
+        if restart { host = host.restart().await; }
+        let rows = host.finish().await;
+        assert_eq!(each(&rows[0]["summary"]["slots"], "/status"), ["cancelled", "done"]);
+        let keys = each(&json!(*host.model.submitted.lock().unwrap()), "/idempotency_key");
+        assert_eq!((keys.len(), keys[0] == keys[1], keys[1] == keys[2]), (3, true, false));
+        assert_eq!(*host.model.cancels.lock().unwrap(), [2], "the next image waits for the job of the lost submit");
+        host.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_job_ends_without_its_deleted_input() {
+    let Some(home) = Global::home("a_restarted_job_ends_without_its_deleted_input") else { return };
+    for (cancel, ended) in [(false, "done"), (true, "cancelled")] {
+        let host = Global::start(home.join(ended), Arc::default());
+        host.submit("source", 1).await;
+        let input = host.finish().await[0]["attachments"][0]["blob_hash"].take();
+        host.hold_after(0);
+        let call = json!({"op_id":"edit","tool":"bridge.generate","args":{"key":"edit","count":1,"input_blob":input}});
+        let task = host_request(&host.app, "POST", "/v1/plugins/bridge/tasks", call).await.1;
+        host.view(Some(1)).await;
+        let selector = json!({"selectors":[{"blob_hash":input,"include_global":true}]});
+        assert_eq!(bridge_rpc(&host.app, "receipts.delete_attachments", selector).await, json!({"deleted":1}));
+        if cancel { host.cancel(&task, json!({})).await; }
+        let host = host.restart().await;
+        host.finish().await;
+        let edit = host.state().await["recent_receipts"][0].take();
+        assert_eq!((&edit["task_id"], &edit["status"]), (&task["task_id"], &json!(ended)));
+        assert_eq!(host.model.submitted.lock().unwrap().len(), 2, "the restart submits nothing");
+        host.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn processes_share_one_queue_and_continue_the_tasks_of_a_dead_one() {
+    let Some(home) = Global::home("processes_share_one_queue_and_continue_the_tasks_of_a_dead_one") else { return };
+    let a = Global::start(home.join("state"), Arc::default());
+    let b = Global::start(home.join("state"), a.model.clone());
+    let mut events = a.kernel.subscribe(&a.open().await, Cursor::Live).unwrap();
+    a.hold_after(0);
+    let one = a.submit("one", 1).await.1;
+    let two = b.submit("two", 1).await.1;
+    let three = a.submit("three", 1).await.1;
+    let four = a.submit("four", 1).await.1;
+    // A retry from another process never lists the task there, and that process can still cancel it.
+    assert_eq!(b.submit("four", 1).await.1["task_id"], four["task_id"]);
+    assert_eq!(each(&b.state().await["active_tasks"], "/task_id"), [two["task_id"].clone()]);
+    assert_eq!(b.cancel(&four, json!({})).await.1["status"], "cancelled");
+    // The cancelled task leaves the other process while the first one still runs.
+    let left = json!([one, three]);
+    a.lists(left.clone()).await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev else { continue };
+        if patch.active_tasks.is_some_and(|tasks| each(&json!(tasks), "/task_id") == each(&left, "/task_id")) { break; }
+    }
+    assert_eq!(a.prompts(), ["one"]);
+    a.model.stages.lock().unwrap().clear();
+    b.view(None).await;
+    a.finish().await;
+    assert_eq!(a.prompts(), ["one", "two", "three"]);
+
+    a.hold_after(0);
+    a.submit("five", 1).await;
+    let six = b.submit("six", 1).await.1;
+    let seven = b.submit("seven", 1).await.1;
+    a.view(Some(1)).await;
+    a.cancel(&seven, json!({})).await;
+    b.lists(json!([six])).await;
+    a.kernel.shutdown().await;
+    let owner = a.data.join(format!("locks/proc-{}.lock", a.kernel.owner()));
+    drop(a);
+    let offline = Global::start(b.data.clone(), Arc::new(Scripted { offline: true, ..Default::default() }));
+    assert!(owner.exists(), "a process without an image service leaves the tasks to others");
+    assert_eq!(each(&b.finish().await, "/summary/args/key"), ["six", "five", "three", "two", "one"]);
+    assert_eq!(b.prompts(), ["one", "two", "three", "five", "six"]);
+    assert!(!owner.exists());
+    offline.kernel.shutdown().await;
+    b.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn processes_call_the_tool_once_for_a_place_in_the_queue() {
+    let Some(home) = Global::home("processes_call_the_tool_once_for_a_place_in_the_queue") else { return };
+    let a = Global::start(home.join("state"), Arc::default());
+    let b = Global::start(home.join("state"), a.model.clone());
+    a.hold_after(0);
+    let (first, second) = tokio::join!(a.submit("same", 1), b.submit("same", 1));
+    assert_eq!(first.1["task_id"], second.1["task_id"]);
+    for index in 0..7 { a.submit(&format!("fill-{index}"), 1).await; }
+    let (first, second) = tokio::join!(a.submit("left", 1), b.submit("right", 1));
+    assert_eq!([first.0, second.0].iter().filter(|status| **status == StatusCode::TOO_MANY_REQUESTS).count(), 1);
+    a.model.stages.lock().unwrap().clear();
+    b.view(None).await;
+    a.finish().await;
+    // Each worker counts its calls from 100. Nine tasks made nine calls before these two.
+    a.submit("count-a", 1).await;
+    b.submit("count-b", 1).await;
+    b.view(None).await;
+    let calls: i64 = a.sql().query_row("SELECT sum(json_extract(b.meta_json,'$.provenance.call')) FROM plugin_task_blob b
+        JOIN plugin_task t ON t.seq=b.task WHERE t.op_id LIKE 'count-%'", [], |row| row.get(0)).unwrap();
+    assert_eq!(calls, 211);
+    a.kernel.shutdown().await;
+    b.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_merges_chat_and_global_images_and_chats_never_reach_global_ones() {
+    let Some(home) = Global::home("history_merges_chat_and_global_images_and_chats_never_reach_global_ones") else { return };
+    let host = Global::start(home.join("state"), Arc::new(Scripted { distinct_images: true, ..Default::default() }));
+    let rpc = |method, params| bridge_rpc(&host.app, method, params);
+    let addr = host.open().await;
+    host.kernel.dispatch(KernelCommand::RunPluginTool {
+        addr: addr.clone(), op: OpId("chat".into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
+        args: json!({"key":"chat","count":1}), summary: "Generate".into(),
+    }).await.unwrap();
+    next_done(&mut host.kernel.subscribe(&addr, Cursor::After(0)).unwrap()).await;
+    host.submit("first", 3).await;
+    host.submit("second", 1).await;
+    host.finish().await;
+    let sql = host.sql();
+    // Every row has the same time, so only the kind and the ID order them.
+    sql.execute_batch("UPDATE plugin_task SET finished_ms=5, task_id=iif(seq=1,'task-1','task-10'); UPDATE plugin_receipt_index SET created_ms=5;").unwrap();
+    let (mut rows, mut cursor) = (Vec::new(), json!({}));
+    loop {
+        (cursor["limit"], cursor["include_global"]) = (json!(1), json!(true));
+        let mut page = rpc("receipts.list", cursor).await;
+        let Some(row) = page["receipts"].as_array_mut().unwrap().pop() else { break };
+        assert!(!rows.contains(&row), "the cursor moves forward");
+        cursor = page.get("next").cloned().unwrap_or_else(|| json!({"before_ms":5,"before_node_id":row["call_node_id"]}));
+        rows.push(row);
+    }
+    let rows = json!(rows);
+    assert_eq!(each(&rows, "/summary/args/key"), ["chat", "second", "first"]);
+    for node in [json!(0), Value::Null] {
+        let mut cursor = json!({"before_ms":5,"before_node_id":node,"before_task_id":"task-10","include_global":true});
+        assert_eq!(each(&rpc("receipts.list", cursor.clone()).await["receipts"], "/summary/args/key"), ["first"]);
+        (cursor["before_task_id"], cursor["after_slot"]) = (json!("task-1"), json!("slot-00"));
+        let resumed = rpc("receipts.list", cursor).await;
+        assert_eq!(each(&resumed["receipts"][0]["attachments"], "/meta/ordinal"), [3, 4]);
+    }
+
+    // Neither a session nor a call without `include_global` reaches a global image.
+    let [late, gone] = [&rows[1]["attachments"][0]["blob_hash"], &rows[2]["attachments"][1]["blob_hash"]];
+    for scope in [json!({}), json!({"session_uid":addr.session,"include_global":true})] {
+        assert_eq!(each(&rpc("receipts.list", scope.clone()).await["receipts"], "/summary/args/key"), ["chat"]);
+        for (field, value) in [("ordinal", &json!(3)), ("blob_hash", gone)] {
+            let mut selector = scope.clone();
+            selector[field] = value.clone();
+            assert_eq!(rpc("receipts.lookup", selector.clone()).await["found"], false);
+            assert_eq!(rpc("receipts.delete_attachments", json!({"selectors":[selector]})).await["code"], -32000);
+        }
+    }
+    let path = format!("/v1/plugins/bridge/receipts?session_uid={}", addr.session);
+    assert_eq!(each(&host_request(&host.app, "GET", &path, Value::Null).await.1, "/summary/args/key"), ["chat"]);
+    sql.execute("UPDATE plugin_task SET finished_ms=6", []).unwrap();
+    let query = serde_json::from_value(json!({"limit":1,"include_global":true})).unwrap();
+    assert_eq!(host.kernel.plugin_receipts("bridge", &query).unwrap()[0].summary["args"]["key"], "chat");
+
+    let stored = |hash: &Value| {
+        sql.execute("UPDATE upload_pin SET expires_ms=0", []).unwrap();
+        host.kernel.blobs().collect_garbage().unwrap();
+        host.kernel.blobs().get(hash.as_str().unwrap()).unwrap().map(|(_, mime)| mime)
+    };
+    assert_eq!(stored(gone).as_deref(), Some("image/gif"));
+    let remove = |hash: &Value| rpc("receipts.delete_attachments", json!({"selectors":[{"blob_hash":hash,"include_global":true}]}));
+    assert_eq!(rpc("blobs.pin", json!({"blob_hash":late,"pinned":true})).await["pinned"], true);
+    let kept = rpc("receipts.list", json!({"pinned_only":true,"include_global":true})).await;
+    assert_eq!(each(&kept["receipts"], "/attachments/0/blob_hash"), [late.clone()]);
+    assert_eq!(remove(late).await["message"], "kept images cannot be deleted; unkeep them first");
+    assert_eq!(remove(gone).await, json!({"deleted":1}));
+    assert_eq!((stored(gone), stored(late).as_deref()), (None, Some("image/gif")));
+    host.kernel.shutdown().await;
 }

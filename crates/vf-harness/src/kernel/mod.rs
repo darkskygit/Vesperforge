@@ -19,6 +19,7 @@ mod hooks;
 pub mod jobs;
 pub mod plugin_docs;
 mod plugin_receipts;
+pub mod plugin_tasks;
 pub mod plugin_store;
 pub mod plugin_views;
 mod plugin_state;
@@ -420,6 +421,8 @@ struct Inner {
     bus: ShardedBus,
     plugin_views: plugin_views::PendingViews,
     active_tasks: jobs::ActiveTasks,
+    /// Plugins whose global task queue this process runs now.
+    task_lanes: Mutex<std::collections::HashSet<String>>,
     builtin_plugins: AtomicBool,
     global_plugins: tokio::sync::Mutex<Option<BTreeMap<String, actions::GlobalPlugin>>>,
     live_drafts: RwLock<HashMap<i64, Arc<Mutex<driver::LiveDraft>>>>,
@@ -974,6 +977,7 @@ impl SessionKernel {
                 bus: ShardedBus::default(),
                 plugin_views: plugin_views::PendingViews::default(),
                 active_tasks: jobs::ActiveTasks::default(),
+                task_lanes: Mutex::default(),
                 builtin_plugins: AtomicBool::new(false),
                 global_plugins: tokio::sync::Mutex::default(),
                 live_drafts: RwLock::default(),
@@ -4508,7 +4512,8 @@ impl SessionKernel {
                  UNION SELECT owner FROM host_action_pending WHERE state = 'pending' AND owner != ?1
                  UNION SELECT owner FROM branch_review WHERE status = 'running' AND owner != ?1
                  UNION SELECT owner FROM background_job WHERE status = 'running' AND owner NOT IN (?1, '')
-                 UNION SELECT owner FROM backend_task WHERE owner != ?1"
+                 UNION SELECT owner FROM backend_task WHERE owner != ?1
+                 UNION SELECT owner FROM plugin_task WHERE finished_ms IS NULL AND owner != ?1"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([self.owner()], |row| row.get(0))?;
@@ -4537,7 +4542,11 @@ impl SessionKernel {
         let (count, sessions) = self.recover_owner(owner)?;
         self.recover_lost_jobs_of(owner)?;
         self.recover_backend_tasks_of(owner)?;
-        dead.retire()?;
+        // A process without an image service leaves the global tasks, and the lock file that names their owner.
+        if !self.with_db(|conn| Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM plugin_task WHERE owner=?1 AND finished_ms IS NULL)", [owner], |row| row.get(0))?))? {
+            dead.retire()?;
+        }
         drop(gate);
         for session in sessions {
             self.wake_team(session);

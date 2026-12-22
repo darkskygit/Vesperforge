@@ -1,14 +1,13 @@
-//! Plugin history derived from committed tool results and their attachment links.
+//! Plugin history derived from committed tool results, finished global tasks and their attachment links.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use assetpack::Hash32;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use vf_harness_proto::tree::{PluginReceipt, ReceiptAttachment, ReceiptQuery, ToolAttachment};
+use vf_harness_proto::tree::{PluginReceipt, PluginTaskReceipt, ReceiptAttachment, ReceiptQuery, ToolAttachment};
 
-use super::jobs::ActiveTaskGuard;
+use super::jobs::{ActiveTaskGuard, TaskKey};
 use super::{KernelError, SessionKernel, db};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -132,7 +131,33 @@ impl<'a> Page<'a> {
 pub(super) struct NextReceipts {
     before_ms: i64,
     before_node_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_task_id: Option<String>,
     after_slot: Option<String>,
+}
+
+/// A row of the merged history. The fields tell the two kinds apart.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+pub enum Receipt {
+    Chat(PluginReceipt),
+    Task(PluginTaskReceipt),
+}
+
+impl Receipt {
+    fn attachments(&mut self) -> &mut Vec<ReceiptAttachment> {
+        match self { Self::Chat(receipt) => &mut receipt.attachments, Self::Task(receipt) => &mut receipt.attachments }
+    }
+
+    /// Where a page continues: after this row, or inside it after `sent`, its last slot on this page.
+    fn next(&self, inside: bool, sent: Option<String>) -> NextReceipts {
+        match self {
+            Self::Chat(chat) => NextReceipts {
+                before_ms: chat.created_ms, before_node_id: chat.call_node_id + i64::from(inside), before_task_id: None, after_slot: sent },
+            Self::Task(task) => NextReceipts {
+                before_ms: task.created_ms, before_node_id: 0, before_task_id: Some(task.task_id.clone()), after_slot: inside.then(|| sent.unwrap_or_default()) },
+        }
+    }
 }
 
 /// Bytes of `value` in a JSON list, with the comma after it.
@@ -140,7 +165,7 @@ fn encoded_len(value: &impl serde::Serialize) -> Result<usize, KernelError> {
     Ok(serde_json::to_string(value).map_err(|error| KernelError::Invalid(error.to_string()))?.len() + 1)
 }
 
-fn json(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Value>> {
+pub(super) fn json(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Value>> {
     row.get::<_, Option<String>>(column)?
         .map(|serialized| {
             serde_json::from_str(&serialized)
@@ -149,14 +174,16 @@ fn json(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Value
         .transpose()
 }
 
-pub(super) enum ReceiptSelector {
-    Ordinal(u64),
-    BlobHash(Hash32),
+/// Names one image by its ordinal or content hash. Global tasks count only with `include_global`.
+pub(super) struct ReceiptSelector {
+    pub session: Option<String>,
+    pub include_global: bool,
+    pub image: rusqlite::types::Value,
 }
 
 const MEDIA_RECEIPT: ReceiptQuery = ReceiptQuery {
-    before_ms: None, before_node_id: None, tool_name: None, status: None,
-    pinned_only: false, with_attachments: true, limit: 1, session_uid: None,
+    before_ms: None, before_node_id: None, before_task_id: None, tool_name: None, status: None,
+    pinned_only: false, with_attachments: true, limit: 1, session_uid: None, include_global: false,
 };
 
 // Joins the metadata of slot `b` as `s`. Only a slot of an older build, which has no row of its own,
@@ -185,38 +212,51 @@ fn receipt_attachments(conn: &Connection) -> rusqlite::Result<rusqlite::CachedSt
     )
 }
 
-fn read_attachment(row: &rusqlite::Row<'_>, call: i64, detail: Detail) -> rusqlite::Result<ReceiptAttachment> {
+/// `receipt_attachments` for a chat and the same columns and parameters for a global task.
+fn attachments_of(conn: &Connection, key: TaskKey) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+    if let TaskKey::Chat(_) = key { return receipt_attachments(conn); }
+    conn.prepare_cached(
+        "SELECT lower(hex(b.content_hash)), b.mime, p.plugin_id IS NOT NULL,
+            CASE WHEN ?5 THEN b.meta_json ELSE b.summary_json END, NULL, sz.width, sz.height, b.slot_id, t.task_id
+         FROM plugin_task_blob b JOIN plugin_task t ON t.seq=b.task
+         LEFT JOIN blob_pin p ON p.content_hash=b.content_hash AND p.plugin_id=?1
+         LEFT JOIN blob_image_size sz ON sz.content_hash=b.content_hash
+         WHERE b.task=?2 AND (?3 IS NULL OR b.slot_id=?3)
+         AND (NOT ?4 OR p.plugin_id IS NOT NULL) AND (?6 IS NULL OR b.slot_id>?6)
+         ORDER BY b.slot_id",
+    )
+}
+
+fn read_attachment(row: &rusqlite::Row<'_>, key: TaskKey, detail: Detail) -> rusqlite::Result<ReceiptAttachment> {
     let meta = match json(row, 3)? {
         Some(meta) => (!meta.is_null()).then_some(meta),
         // An older build kept the full metadata in the result node or by content hash.
         None if detail == Detail::Summary => json(row, 4)?.as_ref().map(outline),
         None => json(row, 4)?,
     };
+    let (call_node_id, task_id) = match key { TaskKey::Chat(call) => (Some(call), None), TaskKey::Global(_) => (None, Some(row.get(8)?)) };
     Ok(ReceiptAttachment {
-        call_node_id: Some(call), blob_hash: row.get(0)?, mime: row.get(1)?, pinned: row.get(2)?,
+        call_node_id, task_id, blob_hash: row.get(0)?, mime: row.get(1)?, pinned: row.get(2)?,
         meta, width: row.get(5)?, height: row.get(6)?,
     })
 }
 
 struct MatchedAttachment {
-    call: i64,
+    key: TaskKey,
+    created_ms: i64,
+    /// The result node of a chat or the row of a global task.
     node: i64,
     slot: String,
     pinned: bool,
 }
 
-fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, session: Option<&str>, selector: ReceiptSelector)
+/// The newest match. A chat row comes first in its millisecond.
+fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, selector: &ReceiptSelector)
     -> Result<Option<MatchedAttachment>, KernelError>
 {
-    let selector = match selector {
-        ReceiptSelector::Ordinal(ordinal) => {
-            let Ok(ordinal) = i64::try_from(ordinal) else { return Ok(None) };
-            rusqlite::types::Value::Integer(ordinal)
-        }
-        ReceiptSelector::BlobHash(hash) => rusqlite::types::Value::Blob(hash.as_bytes().to_vec()),
-    };
-    Ok(conn.prepare_cached(
-        concat!("SELECT r.call_node_id, b.node_id, b.slot, p.plugin_id IS NOT NULL
+    let ReceiptSelector { session, include_global, image } = selector;
+    let chat = conn.prepare_cached(
+        concat!("SELECT r.call_node_id, b.node_id, b.slot, p.plugin_id IS NOT NULL, r.created_ms
          FROM plugin_receipt_index r JOIN session s ON s.id=r.session_id
          JOIN node_blob b ON b.node_id=json_extract(r.summary_json,'$.result_node_id')
          JOIN node n ON n.id=b.node_id
@@ -228,41 +268,55 @@ fn resolve_attachment(conn: &Connection, plugin: &str, workspace: Option<&str>, 
             json_extract(COALESCE(json_extract(n.meta_json,'$.attachment_meta.' || json_quote(b.slot)),
                 m.meta_json),'$.ordinal')=?3)
          ORDER BY r.created_ms DESC,r.call_node_id DESC,b.slot LIMIT 1"),
-    )?.query_row(params![plugin, workspace, selector, session], |row| Ok(MatchedAttachment {
-        call: row.get(0)?, node: row.get(1)?, slot: row.get(2)?, pinned: row.get(3)?,
-    })).optional()?)
+    )?.query_row(params![plugin, workspace, image, session], |row| Ok(MatchedAttachment {
+        key: TaskKey::Chat(row.get(0)?), node: row.get(1)?, slot: row.get(2)?, pinned: row.get(3)?, created_ms: row.get(4)?,
+    })).optional()?;
+    // A session or a workspace never reaches the images of a global task.
+    if !include_global || session.is_some() || workspace.is_some() { return Ok(chat); }
+    let task = conn.prepare_cached(
+        "SELECT t.seq, b.slot_id, p.plugin_id IS NOT NULL, t.finished_ms
+         FROM plugin_task_blob b JOIN plugin_task t ON t.seq=b.task
+         LEFT JOIN blob_pin p ON p.content_hash=b.content_hash AND p.plugin_id=t.plugin_id
+         WHERE t.plugin_id=?1 AND t.finished_ms IS NOT NULL AND (b.content_hash=?2 OR b.ordinal=?2)
+         ORDER BY t.finished_ms DESC, t.task_id DESC, b.slot_id LIMIT 1",
+    )?.query_row(params![plugin, image], |row| Ok(MatchedAttachment {
+        key: TaskKey::Global(row.get(0)?), node: row.get(0)?, slot: row.get(1)?, pinned: row.get(2)?, created_ms: row.get(3)?,
+    })).optional()?;
+    Ok(chat.into_iter().chain(task).reduce(|chat, task| if task.created_ms > chat.created_ms { task } else { chat }))
 }
 
 impl SessionKernel {
-    /// The first page of receipts with full metadata. The host binds `plugin` to the caller's registered identity.
+    /// The chat receipts of the first page with full metadata. The host binds `plugin` to the caller's registered identity.
     pub fn plugin_receipts(&self, plugin: &str, query: &ReceiptQuery) -> Result<Vec<PluginReceipt>, KernelError> {
-        Ok(self.read_plugin_receipts(plugin, query, None, None, None, Page::new(Detail::Full, None))?.0)
+        let query = &ReceiptQuery { include_global: false, ..query.clone() };
+        let page = self.read_plugin_receipts(plugin, query, None, None, None, Page::new(Detail::Full, None))?.0;
+        Ok(page.into_iter().filter_map(|receipt| if let Receipt::Chat(chat) = receipt { Some(chat) } else { None }).collect())
     }
 
-    pub(super) fn session_plugin_receipts(&self, plugin: &str, query: &ReceiptQuery, session: Option<&str>) -> Result<Vec<PluginReceipt>, KernelError> {
+    pub(super) fn session_plugin_receipts(&self, plugin: &str, query: &ReceiptQuery, session: Option<&str>) -> Result<Vec<Receipt>, KernelError> {
         Ok(self.read_plugin_receipts(plugin, query, session, None, None, Page::SUMMARY)?.0)
     }
 
     pub(super) fn workspace_plugin_receipts(&self, plugin: &str, query: &ReceiptQuery, root: Option<&Path>, page: Page<'_>)
-        -> Result<(Vec<PluginReceipt>, Option<NextReceipts>), KernelError>
+        -> Result<(Vec<Receipt>, Option<NextReceipts>), KernelError>
     {
         self.read_plugin_receipts(plugin, query, None, root, None, page)
     }
 
-    fn read_plugin_receipts(&self, plugin: &str, query: &ReceiptQuery, session: Option<&str>, root: Option<&Path>, call: Option<i64>, page: Page<'_>)
-        -> Result<(Vec<PluginReceipt>, Option<NextReceipts>), KernelError>
+    fn read_plugin_receipts(&self, plugin: &str, query: &ReceiptQuery, session: Option<&str>, root: Option<&Path>, only: Option<TaskKey>, page: Page<'_>)
+        -> Result<(Vec<Receipt>, Option<NextReceipts>), KernelError>
     {
         super::plugin_docs::validate_name(plugin)?;
         let workspace = root.map(Path::to_string_lossy);
         self.with_db(|conn| {
             let tx = conn.transaction()?;
-            Self::query_plugin_receipts(&tx, plugin, query, session, workspace.as_deref(), call, page)
+            Self::query_plugin_receipts(&tx, plugin, query, session, workspace.as_deref(), only, page)
         })
     }
 
     fn query_plugin_receipts(tx: &Connection, plugin: &str, query: &ReceiptQuery, session: Option<&str>,
-        workspace: Option<&str>, call: Option<i64>, Page { detail, bytes, after_slot }: Page<'_>,
-    ) -> Result<(Vec<PluginReceipt>, Option<NextReceipts>), KernelError> {
+        workspace: Option<&str>, only: Option<TaskKey>, Page { detail, bytes, after_slot }: Page<'_>,
+    ) -> Result<(Vec<Receipt>, Option<NextReceipts>), KernelError> {
         let session = match (session, query.session_uid.as_deref()) {
             (Some(route), Some(asked)) if route != asked => return Ok((Vec::new(), None)),
             (route, asked) => route.or(asked),
@@ -279,123 +333,171 @@ impl SessionKernel {
                 WHERE b.node_id=json_extract(r.summary_json,'$.result_node_id') AND b.audience!='model_only'
              ))
              AND (?8 IS NULL OR s.uid=?8) AND (?10 IS NULL OR r.call_node_id=?10)
-             AND (?11 IS NULL OR s.workspace_root=?11)
+             AND (?11 IS NULL OR s.workspace_root=?11) AND ?12
              AND (NOT ?9 OR EXISTS (SELECT 1 FROM node_blob b
                 WHERE b.node_id=json_extract(r.summary_json,'$.result_node_id') AND b.audience!='model_only'))
              ORDER BY r.created_ms DESC,r.call_node_id DESC LIMIT ?7",
         )?;
-        let mut bindings = receipt_attachments(tx)?;
-        let mut rows = select.query(params![
-            plugin, query.before_ms.unwrap_or(i64::MAX), query.before_node_id.unwrap_or(i64::MAX),
-            query.tool_name, query.status, query.pinned_only, query.limit.min(100), session, query.with_attachments, call, workspace
-        ])?;
-        let mut receipts = Vec::new();
-        let mut size = 0;
-        while let Some(row) = rows.next()? {
-            let call: i64 = row.get(0)?;
-            let created_ms = row.get(5)?;
+        let args = |row: &rusqlite::Row<'_>, column| json(row, column).map(Option::unwrap_or_default)
+            .map(|args| if detail == Detail::Summary { outline(&args) } else { args });
+        let before_ms = query.before_ms.unwrap_or(i64::MAX);
+        // Tasks follow the chat rows of their millisecond, so a task cursor leaves those rows out.
+        let before_node_id = query.before_node_id.unwrap_or(if query.before_task_id.is_some() { 0 } else { i64::MAX });
+        let limit = query.limit.min(100);
+        let call = only.and_then(|key| if let TaskKey::Chat(call) = key { Some(call) } else { None });
+        let task = only.and_then(|key| if let TaskKey::Global(task) = key { Some(task) } else { None });
+        let mut chats = select.query_map(params![
+            plugin, before_ms, before_node_id, query.tool_name, query.status, query.pinned_only,
+            limit, session, query.with_attachments, call, workspace, task.is_none(),
+        ], |row| {
             let mut summary = json(row, 6)?.unwrap_or_default();
-            let args = json(row, 7)?.unwrap_or_default();
-            summary["args"] = if detail == Detail::Summary { outline(&args) } else { args };
+            summary["args"] = args(row, 7)?;
             summary["session_title"] = json!(row.get::<_, Option<String>>(8)?);
             summary["session_archived"] = json!(row.get::<_, bool>(9)?);
-            let mut last_slot = after_slot.filter(|_| query.before_node_id == call.checked_add(1)).map(str::to_owned);
-            let mut receipt = PluginReceipt {
+            let call = row.get(0)?;
+            let created_ms: i64 = row.get(5)?;
+            Ok((created_ms, TaskKey::Chat(call), summary["result_node_id"].as_i64(), Receipt::Chat(PluginReceipt {
                 call_node_id: call, session_uid: row.get(1)?, branch_id: row.get(2)?,
                 tool_name: row.get(3)?, status: row.get(4)?, created_ms, summary, attachments: Vec::new(),
+            })))
+        })?.peekable();
+        // A session or a workspace never sees a task.
+        let shown = task.is_some() || query.include_global && session.is_none() && workspace.is_none();
+        // The page includes the task it continues in, or without a task every one of the millisecond.
+        let before_task = match &query.before_task_id {
+            Some(id) => id.clone() + if after_slot.is_some() { "\x01" } else { "" },
+            None => char::MAX.into(),
+        };
+        let mut select = tx.prepare_cached(
+            "SELECT t.seq, t.task_id, t.tool_name, t.status, t.finished_ms, t.summary_json, t.args_json
+             FROM plugin_task t
+             WHERE ?1 AND t.plugin_id=?2 AND t.finished_ms IS NOT NULL AND (t.finished_ms,t.task_id)<(?3,?4)
+             AND (?5 IS NULL OR t.tool_name=?5) AND (?6 IS NULL OR t.status=?6) AND (?10 IS NULL OR t.seq=?10)
+             AND (NOT (?7 OR ?8) OR EXISTS (SELECT 1 FROM plugin_task_blob b
+                LEFT JOIN blob_pin p ON p.content_hash=b.content_hash AND p.plugin_id=t.plugin_id
+                WHERE b.task=t.seq AND (NOT ?7 OR p.plugin_id IS NOT NULL)))
+             ORDER BY t.finished_ms DESC, t.task_id DESC LIMIT ?9",
+        )?;
+        let mut tasks = select.query_map(params![
+            shown, plugin, before_ms, before_task, query.tool_name, query.status, query.pinned_only, query.with_attachments, limit, task,
+        ], |row| {
+            let mut summary = json(row, 5)?.unwrap_or_default();
+            summary["args"] = args(row, 6)?;
+            let (seq, created_ms) = (row.get(0)?, row.get::<_, i64>(4)?);
+            Ok((created_ms, TaskKey::Global(seq), Some(seq), Receipt::Task(PluginTaskReceipt {
+                task_id: row.get(1)?, tool_name: row.get(2)?, status: row.get(3)?, created_ms, summary, attachments: Vec::new(),
+            })))
+        })?.peekable();
+        let mut receipts: Vec<Receipt> = Vec::new();
+        let mut size = 0;
+        while receipts.len() < limit as usize {
+            let task_first = match (chats.peek(), tasks.peek()) {
+                (Some(Ok((chat, ..))), Some(Ok((task, ..)))) => task > chat,
+                (chat, _) => chat.is_none(),
             };
+            let Some(row) = (if task_first { tasks.next() } else { chats.next() }) else { return Ok((receipts, None)) };
+            let (_, key, node, mut receipt) = row?;
+            let start = receipt.next(true, None);
+            let mut last_slot = after_slot.filter(|_| before_node_id == start.before_node_id
+                && query.before_task_id == start.before_task_id).map(str::to_owned);
+            let mut bindings = attachments_of(tx, key)?;
             size += encoded_len(&receipt)?;
-            let mut slots = bindings.query(params![
-                plugin, receipt.summary["result_node_id"].as_i64(), None::<&str>, query.pinned_only, detail == Detail::Full, last_slot,
-            ])?;
+            let mut slots = bindings.query(params![plugin, node, None::<&str>, query.pinned_only, detail == Detail::Full, last_slot])?;
             // The first attachment always fits, so each page moves forward.
             let mut full = size > bytes && !receipts.is_empty();
             while !full && let Some(slot) = slots.next()? {
-                let attachment = read_attachment(slot, call, detail)?;
+                let attachment = read_attachment(slot, key, detail)?;
                 size += encoded_len(&attachment)?;
-                full = size > bytes && !(receipts.is_empty() && receipt.attachments.is_empty());
+                full = size > bytes && !(receipts.is_empty() && receipt.attachments().is_empty());
                 if full { break; }
-                receipt.attachments.push(attachment);
+                receipt.attachments().push(attachment);
                 last_slot = Some(slot.get(7)?);
             }
-            let next = full.then(|| NextReceipts { before_ms: created_ms, before_node_id: call + 1, after_slot: last_slot });
-            if next.is_none() || !receipt.attachments.is_empty() { receipts.push(receipt); }
+            let next = full.then(|| receipt.next(true, last_slot));
+            if next.is_none() || !receipt.attachments().is_empty() { receipts.push(receipt); }
             if next.is_some() { return Ok((receipts, next)); }
         }
-        Ok((receipts, None))
+        // A task row has no node ID to continue from, so its page always says where the next one starts.
+        let next = receipts.last().filter(|last| matches!(last, Receipt::Task(_))).map(|last| last.next(false, None));
+        Ok((receipts, next))
     }
 
     /// Returns the receipt with summaries and the matching attachment with its full metadata.
-    /// A `session` limits the lookup to that session's receipts.
-    pub(super) fn lookup_plugin_receipt(&self, plugin: &str, root: Option<&Path>, session: Option<&str>, selector: ReceiptSelector)
-        -> Result<Option<(PluginReceipt, ReceiptAttachment)>, KernelError>
+    /// A session in `selector` limits the lookup to that session's receipts.
+    pub(super) fn lookup_plugin_receipt(&self, plugin: &str, root: Option<&Path>, selector: &ReceiptSelector)
+        -> Result<Option<(Receipt, ReceiptAttachment)>, KernelError>
     {
         let workspace = root.map(Path::to_string_lossy);
         self.with_db(|conn| {
             let tx = conn.transaction()?;
-            let Some(matched) = resolve_attachment(&tx, plugin, workspace.as_deref(), session, selector)? else { return Ok(None) };
-            let MatchedAttachment { call, node, slot, .. } = matched;
-            let receipt = Self::query_plugin_receipts(&tx, plugin, &MEDIA_RECEIPT, None, workspace.as_deref(), Some(call), Page::SUMMARY)?
+            let Some(MatchedAttachment { key, node, slot, .. }) = resolve_attachment(&tx, plugin, workspace.as_deref(), selector)? else { return Ok(None) };
+            let receipt = Self::query_plugin_receipts(&tx, plugin, &MEDIA_RECEIPT, None, workspace.as_deref(), Some(key), Page::SUMMARY)?
                 .0.pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let attachment = receipt_attachments(&tx)?
-                .query_row(params![plugin, node, slot, false, true, None::<&str>], |row| read_attachment(row, call, Detail::Full))?;
+            let attachment = attachments_of(&tx, key)?
+                .query_row(params![plugin, node, slot, false, true, None::<&str>], |row| read_attachment(row, key, Detail::Full))?;
             Ok(Some((receipt, attachment)))
         })
     }
 
-    pub(super) fn delete_receipt_attachments(&self, plugin: &str, root: Option<&Path>, selectors: Vec<(Option<String>, ReceiptSelector)>)
+    pub(super) fn delete_receipt_attachments(&self, plugin: &str, root: Option<&Path>, selectors: Vec<ReceiptSelector>)
         -> Result<usize, KernelError>
     {
         if !(1..=64).contains(&selectors.len()) {
             return Err(KernelError::Invalid("expected one to 64 attachment selectors".into()));
         }
         let workspace = root.map(Path::to_string_lossy);
-        let (deleted, calls) = self.write(|tx| {
+        let (deleted, keys) = self.write(|tx| {
             let mut slots = BTreeSet::new();
-            let mut calls = BTreeSet::new();
-            for (session, selector) in selectors {
-                let target = resolve_attachment(tx, plugin, workspace.as_deref(), session.as_deref(), selector)?
+            let mut keys = BTreeSet::new();
+            for selector in selectors {
+                let target = resolve_attachment(tx, plugin, workspace.as_deref(), &selector)?
                     .ok_or_else(|| KernelError::NotFound("plugin receipt attachment".into()))?;
                 if target.pinned {
                     return Err(KernelError::Invalid("kept images cannot be deleted; unkeep them first".into()));
                 }
-                slots.insert((target.node, target.slot));
-                calls.insert(target.call);
+                slots.insert((target.key, target.node, target.slot));
+                keys.insert(target.key);
             }
             let mut deleted = 0;
-            for (node, slot) in slots {
-                deleted += tx.execute("DELETE FROM node_blob WHERE node_id=?1 AND slot=?2", params![node, slot])?;
+            for (key, node, slot) in slots {
+                deleted += tx.execute(match key {
+                    TaskKey::Chat(_) => "DELETE FROM node_blob WHERE node_id=?1 AND slot=?2",
+                    TaskKey::Global(_) => "DELETE FROM plugin_task_blob WHERE task=?1 AND slot_id=?2",
+                }, params![node, slot])?;
             }
-            Ok((deleted, calls))
+            Ok((deleted, keys))
         })?;
-        self.patch_media_receipts(root, plugin, calls, None);
+        self.patch_media_receipts(root, plugin, keys, None);
         Ok(deleted)
     }
 
     /// Publishes the receipt of `call`. A task `active` still lists leaves the view in the same patch.
     pub(super) fn patch_media_receipt(&self, plugin: &str, call: i64, active: Option<ActiveTaskGuard<'_>>) {
         if self.inner.registry.is_global_plugin_id(plugin) {
-            self.patch_media_receipts(None, plugin, [call], active);
+            self.patch_media_receipts(None, plugin, [TaskKey::Chat(call)], active);
         }
     }
 
-    fn patch_media_receipts(
-        &self, root: Option<&Path>, plugin: &str, calls: impl IntoIterator<Item = i64>, active: Option<ActiveTaskGuard<'_>>,
+    pub(super) fn patch_media_receipts(
+        &self, root: Option<&Path>, plugin: &str, keys: impl IntoIterator<Item = TaskKey>, active: Option<ActiveTaskGuard<'_>>,
     ) {
         if !self.inner.bus.has_plugin_subscribers(root) { return; }
         let query = ReceiptQuery { with_attachments: false, ..MEDIA_RECEIPT };
-        let refreshed: Vec<_> = calls.into_iter()
-            .filter_map(|call| self.read_plugin_receipts(plugin, &query, None, root, Some(call), Page::SUMMARY).ok())
+        let refreshed: Vec<_> = keys.into_iter()
+            .filter_map(|key| self.read_plugin_receipts(plugin, &query, None, root, Some(key), Page::SUMMARY).ok())
             .flat_map(|(receipts, _)| receipts).collect();
         if refreshed.is_empty() { return; }
         let update = |patch: &mut vf_harness_proto::events::PluginViewPatch| {
             for receipt in refreshed {
-                if let Some(previous) = patch.media_receipts.iter_mut()
-                    .find(|previous| previous.call_node_id == receipt.call_node_id)
-                {
-                    *previous = receipt;
-                } else {
-                    patch.media_receipts.push(receipt);
+                match receipt {
+                    Receipt::Chat(receipt) => {
+                        patch.media_receipts.retain(|previous| previous.call_node_id != receipt.call_node_id);
+                        patch.media_receipts.push(receipt);
+                    }
+                    Receipt::Task(receipt) => {
+                        patch.task_receipts.retain(|previous| previous.task_id != receipt.task_id);
+                        patch.task_receipts.push(receipt);
+                    }
                 }
             }
         };
@@ -410,15 +512,15 @@ impl SessionKernel {
             return Ok(());
         }
         let hash = super::blob::parse_hash(hash)?;
-        let call = self.with_db(|conn| Ok(conn.query_row(
-            "SELECT r.call_node_id FROM plugin_receipt_index r
-             WHERE r.plugin_id=?1 AND EXISTS (SELECT 1 FROM node_blob b WHERE
-                b.node_id=json_extract(r.summary_json,'$.result_node_id') AND b.content_hash=?2
-                AND b.audience!='model_only')
-             ORDER BY r.created_ms DESC,r.call_node_id DESC LIMIT 1",
-            params![plugin, hash.as_bytes().as_slice()], |row| row.get::<_, i64>(0),
-        ).optional()?))?;
-        if let Some(call) = call { self.patch_media_receipt(plugin, call, None); }
+        // A pin belongs to the content, so every receipt with the same pixels changes.
+        let keys = self.with_db(|conn| Ok(conn.prepare_cached(
+            "SELECT 0, r.call_node_id FROM plugin_receipt_index r JOIN node_blob b ON b.node_id=json_extract(r.summary_json,'$.result_node_id')
+             WHERE r.plugin_id=?1 AND b.content_hash=?2 AND b.audience!='model_only'
+             UNION SELECT 1, t.seq FROM plugin_task t JOIN plugin_task_blob b ON b.task=t.seq
+             WHERE t.plugin_id=?1 AND b.content_hash=?2 AND t.finished_ms IS NOT NULL",
+        )?.query_map(params![plugin, hash.as_bytes().as_slice()], |row| Ok(if row.get(0)? { TaskKey::Global(row.get(1)?) } else { TaskKey::Chat(row.get(1)?) }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?))?;
+        self.patch_media_receipts(None, plugin, keys, None);
         Ok(())
     }
 }

@@ -724,6 +724,9 @@ pub struct ToolAttachment {
 pub struct ReceiptQuery {
     pub before_ms: Option<i64>,
     pub before_node_id: Option<i64>,
+    /// Continues after this global task, whose rows follow the chat rows of the same millisecond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_task_id: Option<String>,
     pub tool_name: Option<String>,
     pub status: Option<String>,
     #[serde(default)]
@@ -735,6 +738,9 @@ pub struct ReceiptQuery {
     /// Limits the page to receipts of this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_uid: Option<String>,
+    /// Adds the finished global tasks when no session limits the list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_global: bool,
 }
 
 fn default_receipt_limit() -> u32 { 64 }
@@ -751,10 +757,19 @@ pub struct PluginReceipt {
     pub attachments: Vec<ReceiptAttachment>,
 }
 
+/// Receipt of a finished global task, which belongs to no session. `created_ms` is when it finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTaskReceipt {
+    pub task_id: String, pub tool_name: String, pub status: String,
+    pub created_ms: i64, pub summary: Value, pub attachments: Vec<ReceiptAttachment>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptAttachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub blob_hash: String,
     pub mime: String,
     pub pinned: bool,

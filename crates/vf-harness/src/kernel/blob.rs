@@ -192,6 +192,7 @@ pub(super) fn mime(conn: &Connection, content_hash: &Hash32, recipe_hash: &Hash3
     let mime: Option<String> = conn.query_row(
         "SELECT mime FROM node_blob WHERE content_hash = ?1
          UNION ALL SELECT mime FROM message_blob WHERE content_hash = ?1
+         UNION ALL SELECT mime FROM plugin_task_blob WHERE content_hash = ?1
          UNION ALL SELECT mime FROM upload_pin WHERE recipe_hash = ?2
          UNION ALL SELECT mime FROM blob_pin WHERE content_hash = ?1 LIMIT 1",
         params![content_hash.as_bytes().as_slice(), recipe_hash.as_bytes().as_slice()],
@@ -205,15 +206,20 @@ fn read_recipe(store: &RusqliteStore<'_>, hash: Hash32) -> Result<Vec<u8>, Kerne
         .read_file(hash).map_err(blob_err)
 }
 
-/// Writes the metadata of one bound slot. The same content in another slot keeps its own row.
-pub(super) fn save_meta(conn: &Connection, node: i64, slot: &str, meta: &Value, summary: Option<&Value>) -> Result<(), KernelError> {
+/// The stored summary and full metadata of one attachment.
+pub(super) fn encode_meta(meta: &Value, summary: Option<&Value>) -> Result<(String, String), KernelError> {
     let body = meta.to_string();
     if body.len() > META_LIMIT {
         return Err(KernelError::Invalid("blob metadata exceeds 1 MiB".into()));
     }
-    let summary = super::plugin_receipts::outline(summary.unwrap_or(meta));
+    Ok((super::plugin_receipts::outline(summary.unwrap_or(meta)).to_string(), body))
+}
+
+/// Writes the metadata of one bound slot. The same content in another slot keeps its own row.
+pub(super) fn save_meta(conn: &Connection, node: i64, slot: &str, meta: &Value, summary: Option<&Value>) -> Result<(), KernelError> {
+    let (summary, body) = encode_meta(meta, summary)?;
     conn.execute("INSERT INTO node_blob_meta(node_id,slot,summary_json,meta_json) VALUES (?1,?2,?3,?4)",
-        params![node, slot, summary.to_string(), body])?;
+        params![node, slot, summary, body])?;
     Ok(())
 }
 
@@ -269,6 +275,7 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
             let mut stmt = tx.prepare(
                 "SELECT recipe_hash FROM node_blob
                  UNION SELECT recipe_hash FROM message_blob
+                 UNION SELECT recipe_hash FROM plugin_task_blob
                  UNION SELECT before_recipe FROM exec WHERE before_recipe IS NOT NULL
                  UNION SELECT after_recipe FROM exec WHERE after_recipe IS NOT NULL
                  UNION SELECT receipt_recipe FROM exec WHERE receipt_recipe IS NOT NULL
