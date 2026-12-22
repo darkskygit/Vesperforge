@@ -20,6 +20,8 @@ struct HcPostPreNormRms {
 
 namespace detail {
 
+inline constexpr int hc_decode_rows = 16;
+
 inline constexpr char hc_mhc_rsq_header[] = R"metal(
 inline void accum_sq4(thread float& acc, bfloat4 v) {
     #pragma clang fp reassociate(off) contract(off)
@@ -82,8 +84,8 @@ inline Array hc_rms_rsqrt_gpu(const Array& x_bf, int n, int k_dim, float norm_ep
 }
 
 // Multi-TG tiled mHC projection for all N >= 1 matching MLX stock M=1 GEMV at 0 ULP.
-// Decode (1 <= N <= 8) launches 24 parallel TGs (BM=N, BN=1, COL_GROUPS=1) so hc_fn is read once.
-// Prefill (N > 8) uses 4 col-groups of 256 threads per TG (BM=4, BN=6, col_tgs=1) so the large
+// Decode (1 <= N <= 16) launches 24 parallel TGs (BM=N, BN=1, COL_GROUPS=1) so hc_fn is read once.
+// Prefill (N > 16) uses 4 col-groups of 256 threads per TG (BM=4, BN=6, col_tgs=1) so the large
 // activation tensor x is read once from DRAM across all 24 output columns without register spill.
 inline Array hc_proj_tiled_gpu(const Array& x_bf, const Array& fn_f32, int n, int k_dim) {
     static const auto kernel = vf::metal_kernel(
@@ -184,7 +186,7 @@ inline Array hc_proj_tiled_gpu(const Array& x_bf, const Array& fn_f32, int n, in
         }
         )metal");
 
-    const bool decode_bucket = (n <= 8);
+    const bool decode_bucket = n <= hc_decode_rows;
     const int col_groups = decode_bucket ? 1 : 4;
     const int bm = decode_bucket ? n : 4;
     const int bn = decode_bucket ? 1 : 6;
@@ -593,7 +595,7 @@ inline HcPostPreNormRms hc_post_pre_norm_rms_gpu(const Array& x_bf,
     return {res[0], res[1], res[2]};
 }
 
-// Prefill (N > 8) single-dispatch fused layer-entry kernel:
+// Prefill (N > 16) single-dispatch fused layer-entry kernel:
 // fuses hc_pre_norm + exact register RMS + 4x6 tiled projection + Sinkhorn so h stays hot in L1/L2.
 inline std::vector<Array> hc_pre_mixes_prefill_gpu(const Array& h_bf,
                                                    const Array& fn_f32,
@@ -873,7 +875,7 @@ inline std::vector<Array> hc_pre_mixes_prefill_gpu(const Array& h_bf,
                   std::nullopt, false, {});
 }
 
-// Prefill (N > 8) single-dispatch fused attention-to-FFN boundary kernel:
+// Prefill (N > 16) single-dispatch fused attention-to-FFN boundary kernel:
 // fuses hc_post (writes h_mid) + hc_pre_norm + exact register RMS + L1/L2-hot 4x6 projection + Sinkhorn.
 inline std::vector<Array> hc_post_pre_mixes_prefill_gpu(const Array& x_bf,
                                                         const Array& residual_bf,

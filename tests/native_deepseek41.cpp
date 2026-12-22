@@ -438,7 +438,7 @@ void test_hc_mixes_zero_ulp() {
     const auto pre_in_all = synth_array({64, hc}, mx::float32, 1120u, 0.5f);
     const auto nw_bf16 = synth_array({dim}, mx::bfloat16, 1121u, 1.0f);
     const auto nw_f32 = synth_array({dim}, mx::float32, 1122u, 1.0f);
-    for (int rows : {0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64}) {
+    for (int rows : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32, 64}) {
         const auto x = mx::slice(h, {0, 0, 0}, {rows, hc, dim});
         const auto pre_r = mx::slice(pre_in_all, {0, 0}, {rows, hc});
         const auto exp_mix = hc_mixes_stock(x, fn, sc, bs, cfg);
@@ -449,7 +449,7 @@ void test_hc_mixes_zero_ulp() {
                                (use_bf16_w ? " BF16w" : " FP32w");
             const auto combined = hc_mixes_and_pre_norm(x, fn, sc, bs, pre_in, nw, cfg, true);
             if (rows >= 1) {
-                const size_t expected_siblings = (rows <= 8) ? 1u : 3u;
+                const size_t expected_siblings = (rows <= 16) ? 1u : 3u;
                 require_true(combined.x_norm.has_primitive() &&
                                  std::string_view(combined.x_norm.primitive().name()) == "CustomKernel" &&
                                  combined.x_norm.siblings().size() == expected_siblings,
@@ -9314,9 +9314,9 @@ void test_decode_kernel_prewarm() {
     const size_t expected_moe_dispatches =
         moe_fused::enabled() ? (moe_fused::batch_enabled() ? (3u * 2u + 2u + 2u * 3u) : 3u) : 0u;
     const size_t expected_hc_dispatches = 2u * 2u;
-    // Eight mHC projection row counts, two mHC norm kernels with two row counts and two weight types,
+    // Sixteen decode projection tiles and one prefill tile, two mHC norms at two widths and two weight types,
     // four gate tails, two query RoPE paths, and two SWA widths per norm type.
-    const size_t expected_fused_dispatches = 8u + 2u * 2u * 2u + 4u + 2u + 2u * 2u;
+    const size_t expected_fused_dispatches = 17u + 2u * 2u * 2u + 4u + 2u + 2u * 2u;
     const auto& geom = model.config;
     const size_t expected_cone_dispatches =
         indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;

@@ -3113,8 +3113,10 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             const int dim = cfg.hidden_size;
             const int k = streams * dim;
             const Array fn = mx::zeros({24, k}, mx::float32);
-            const Array residual = mx::contiguous(mx::zeros({8, streams, dim}, mx::bfloat16));
-            for (int rows = 1; rows <= 8; ++rows) {
+            // Decode specializes BM per row count. All larger projections share one tile.
+            constexpr int first_prefill = detail::hc_decode_rows + 1;
+            const Array residual = mx::contiguous(mx::zeros({first_prefill, streams, dim}, mx::bfloat16));
+            for (int rows = 1; rows <= first_prefill; ++rows) {
                 roots.push_back(detail::hc_proj_tiled_gpu(
                     mx::slice(residual, {0, 0, 0}, {rows, streams, dim}), fn, rows, k));
             }

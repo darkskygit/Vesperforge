@@ -530,7 +530,7 @@ inline HcMixAndPreNorm hc_mixes_and_pre_norm(const Array& h,
     auto w_c = mx::contiguous(norm_weight);
     auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
 
-    if (n > 8) {
+    if (n > detail::hc_decode_rows) {
         auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
         auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
         auto res = detail::hc_pre_mixes_prefill_gpu(
@@ -627,7 +627,7 @@ inline HcPostMixAndPreNorm hc_post_mixes_and_pre_norm(const Array& attn_out,
     auto w_c = mx::contiguous(norm_weight);
     auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
 
-    if (n > 8) {
+    if (n > detail::hc_decode_rows) {
         auto sc_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
         auto bs_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
         auto res = detail::hc_post_pre_mixes_prefill_gpu(

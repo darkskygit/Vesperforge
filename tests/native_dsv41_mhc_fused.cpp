@@ -135,7 +135,7 @@ void test_all_shapes_zero_ulp() {
     const auto nw_bf16 = rand_bf16({dim}, 104, 1.0f);
     const auto nw_f32 = rand_f32({dim}, 105, 1.0f);
 
-    const std::vector<int> shapes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 63, 64, 1024, 2048};
+    const std::vector<int> shapes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 63, 64, 1024, 2048};
     for (int n : shapes) {
         const std::string tag = "N=" + std::to_string(n);
         const auto h = rand_bf16({n, hc, dim}, static_cast<uint32_t>(200 + n), 0.7f);
@@ -163,7 +163,7 @@ void test_all_shapes_zero_ulp() {
         // 3. Attention-to-FFN boundary hc_post_mixes_and_pre_norm vs stock + dispatch check
         auto post_fused = ds::hc_post_mixes_and_pre_norm(
             attn_out, h, attn_post, attn_comb, hc_fn, hc_scale, hc_base, pre_in, nw_bf16, cfg, true);
-        const size_t expected_post_siblings = (n <= 8) ? 2u : 4u;
+        const size_t expected_post_siblings = (n <= 16) ? 2u : 4u;
         require_true(post_fused.h_mid.has_primitive() &&
                          std::string_view(post_fused.h_mid.primitive().name()) == "CustomKernel" &&
                          post_fused.h_mid.siblings().size() == expected_post_siblings,
@@ -177,7 +177,7 @@ void test_all_shapes_zero_ulp() {
         require_bits_equal(post_fused.mix.post, ref_ffn_mix.post, tag + " hc_post_mixes_and_pre_norm post");
         require_bits_equal(post_fused.mix.comb, ref_ffn_mix.comb, tag + " hc_post_mixes_and_pre_norm comb");
 
-        if (n == 6 || n == 10 || n == 64) {
+        if (n == 6 || n == 10 || n == 16 || n == 17 || n == 64) {
             auto pre_bf16 = mx::astype(pre_in, mx::bfloat16);
             mx::eval(pre_bf16);
             auto entry_f32 = ds::hc_mixes_and_pre_norm(h, hc_fn, hc_scale, hc_base, pre_bf16, nw_f32, cfg, true);
@@ -209,7 +209,7 @@ void test_near_zero_rows_and_edge_cases() {
     const auto nw = rand_bf16({dim}, 804, 1.0f);
 
     // Near-zero and exact-zero rows exercising production norm_eps = 1e-20f.
-    for (int n : {2, 10}) {
+    for (int n : {2, 10, 16, 17}) {
         auto h_zero = mx::zeros({n, hc, dim}, mx::bfloat16);
         auto h_tiny = mx::full({n, hc, dim}, 1e-12f, mx::bfloat16);
         auto h_mix = mx::concatenate({mx::slice(h_zero, {0, 0, 0}, {1, hc, dim}),
