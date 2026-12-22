@@ -1581,6 +1581,187 @@ void test_ref_parity_splitk_and_nan_pool() {
     }
 }
 
+Array rms_norm_reference(const Array& x, const std::optional<Array>& weight, float eps,
+                         mx::Dtype out_dtype) {
+    Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    Array var = mx::mean(mx::square(xf), -1, true);
+    Array normed = mx::multiply(xf, mx::rsqrt(mx::add(var, Array(eps, mx::float32))));
+    if (weight.has_value()) {
+        Array wf = weight->dtype() == mx::float32 ? *weight : mx::astype(*weight, mx::float32);
+        normed = mx::multiply(normed, wf);
+    }
+    return normed.dtype() == out_dtype ? normed : mx::astype(normed, out_dtype);
+}
+
+void test_hca_q_rms_norm_bits_and_guards() {
+    check(mx::default_device() == mx::Device::gpu, "HCA Q RMSNorm test requires Metal GPU");
+    constexpr float eps = 1e-6f;
+    std::mt19937 rng(8701u);
+
+    // Production 3D shapes, lazy 3D reshape, and single-row [1, 512] 2D shape.
+    {
+        const Array x1 = mx::astype(
+            mx::random::normal({1, 512}, mx::float32, 0.f, 2.f, mx::random::key(0x87010000u)),
+            mx::bfloat16);
+        mx::eval(x1);
+        const uint64_t before = hca_q_rms_norm_dispatches;
+        const Array got = rms_norm_hca_q_512(x1, eps);
+        const Array ref = rms_norm_reference(x1, std::nullopt, eps, mx::bfloat16);
+        check(hca_q_rms_norm_dispatches == before + 1, "HCA Q RMSNorm dispatches on [1, 512]");
+        check(bits_equal(got, ref), "HCA Q RMSNorm matches stock bitwise on [1, 512]");
+    }
+    {
+        // Lazy 3D reshape from a matmul mirrors the production q_up -> q_heads path.
+        const Array a = rand_bf16({4, 64}, rng, 0.5f);
+        const Array b = rand_bf16({64, 4 * 512}, rng, 0.5f);
+        mx::eval(a, b);
+        const Array q_heads_lazy = mx::reshape(mx::matmul(a, b), {4, 4, 512});
+        const uint64_t before = hca_q_rms_norm_dispatches;
+        const Array got = rms_norm_hca_q_512(q_heads_lazy, eps);
+        const Array ref = rms_norm_reference(q_heads_lazy, std::nullopt, eps, mx::bfloat16);
+        check(hca_q_rms_norm_dispatches == before + 1, "HCA Q RMSNorm dispatches on lazy 3D reshape");
+        check(bits_equal(got, ref), "HCA Q RMSNorm matches stock bitwise on lazy 3D reshape");
+    }
+    for (int rows : {1, 4, 17, 64, 512, 1024}) {
+        const int heads = (rows >= 512) ? 64 : 4;
+        const Array x = mx::astype(
+            mx::random::normal({rows, heads, 512}, mx::float32, 0.f, 2.f,
+                               mx::random::key(0x87010000u + static_cast<uint32_t>(rows))),
+            mx::bfloat16);
+        mx::eval(x);
+        const uint64_t before = hca_q_rms_norm_dispatches;
+        const Array got = rms_norm_hca_q_512(x, eps);
+        const Array ref = rms_norm_reference(x, std::nullopt, eps, mx::bfloat16);
+        check(hca_q_rms_norm_dispatches == before + 1,
+              "HCA Q RMSNorm dispatches fused kernel at M=" + std::to_string(rows));
+        check(bits_equal(got, ref),
+              "HCA Q RMSNorm matches stock bitwise at M=" + std::to_string(rows));
+    }
+
+    // Offset view, finite values, signed zero and qNaN propagation.
+    {
+        std::vector<float> buf(6u * 516u, 0.5f);
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = std::sin(static_cast<float>(i) * 0.13f) * 3.0f;
+        }
+        // Row 1 (sliced row 0): signed zero at col 0 (sliced col 0).
+        buf[1u * 516u + 2u] = -0.0f;
+        // Row 2 (sliced row 1): qNaN at col 5 (sliced col 3).
+        buf[2u * 516u + 5u] = std::numeric_limits<float>::quiet_NaN();
+        const Array padded = mx::astype(Array(buf.data(), {6, 516}, mx::float32), mx::bfloat16);
+        const Array sliced = mx::slice(padded, {1, 2}, {5, 514});
+        mx::eval(padded, sliced);
+        const uint64_t before = hca_q_rms_norm_dispatches;
+        const Array got = rms_norm_hca_q_512(sliced, eps);
+        const Array ref = rms_norm_reference(sliced, std::nullopt, eps, mx::bfloat16);
+        mx::eval(got, ref);
+        mx::synchronize();
+        check(hca_q_rms_norm_dispatches == before + 1, "offset view dispatches fused HCA Q RMSNorm");
+        check(bits_equal(got, ref), "offset view, -0.0f and qNaN match stock bitwise");
+        const auto* raw = got.data<uint16_t>();
+        check(raw[0] == 0x8000u, "HCA Q RMSNorm preserves -0.0f sign bit");
+        check((raw[512] & 0x7fffu) > 0x7f80u, "HCA Q RMSNorm propagates qNaN across the row");
+    }
+
+    // Ineligible shapes, 1D inputs, transposed views, dtypes, weighted calls and empty inputs must not dispatch.
+    {
+        const uint64_t before = hca_q_rms_norm_dispatches;
+        const Array w512 = rand_bf16({512}, rng, 0.5f);
+        const Array x1d = rand_bf16({512}, rng, 0.5f);
+        const Array x512 = rand_bf16({4, 512}, rng, 0.5f);
+        const Array x256 = rand_bf16({4, 256}, rng, 0.5f);
+        const Array xf32 = rand_f32({4, 512}, rng, 0.5f);
+        const Array empty = mx::zeros({0, 64, 512}, mx::bfloat16);
+        const Array t_src = rand_bf16({512, 4}, rng, 0.5f);
+        mx::eval(w512, x1d, x512, x256, xf32, empty, t_src);
+        const Array t_eval = mx::transpose(t_src);
+        mx::eval(t_eval);
+        const Array t_lazy = mx::transpose(mx::add(t_src, mx::zeros({512, 4}, mx::bfloat16)));
+
+        check(bits_equal(rms_norm_hca_q_512(x1d, eps),
+                         rms_norm_reference(x1d, std::nullopt, eps, mx::bfloat16)),
+              "1D [512] HCA Q RMSNorm falls back to stock bits");
+        check(bits_equal(rms_norm(x1d, std::nullopt, eps, mx::bfloat16),
+                         rms_norm_reference(x1d, std::nullopt, eps, mx::bfloat16)),
+              "1D [512] generic rms_norm retains stock bits");
+        check(bits_equal(rms_norm_hca_q_512(t_eval, eps),
+                         rms_norm_reference(t_eval, std::nullopt, eps, mx::bfloat16)),
+              "evaluated transpose([512, 4]) falls back to stock bits");
+        check(bits_equal(rms_norm(t_eval, std::nullopt, eps, mx::bfloat16),
+                         rms_norm_reference(t_eval, std::nullopt, eps, mx::bfloat16)),
+              "evaluated transpose([512, 4]) generic rms_norm retains stock bits");
+        check(bits_equal(rms_norm(t_lazy, std::nullopt, eps, mx::bfloat16),
+                         rms_norm_reference(t_lazy, std::nullopt, eps, mx::bfloat16)),
+              "lazy transpose([512, 4]) generic rms_norm retains stock bits");
+        check(bits_equal(rms_norm(x512, w512, eps, mx::bfloat16),
+                         rms_norm_reference(x512, w512, eps, mx::bfloat16)),
+              "weighted RMSNorm retains stock bits");
+        check(bits_equal(rms_norm_hca_q_512(x256, eps),
+                         rms_norm_reference(x256, std::nullopt, eps, mx::bfloat16)),
+              "head_dim=256 HCA Q RMSNorm retains stock bits");
+        check(bits_equal(rms_norm_hca_q_512(xf32, eps),
+                         rms_norm_reference(xf32, std::nullopt, eps, mx::bfloat16)),
+              "FP32 input HCA Q RMSNorm retains stock bits");
+        check(bits_equal(rms_norm(x512, std::nullopt, eps, mx::float32),
+                         rms_norm_reference(x512, std::nullopt, eps, mx::float32)),
+              "FP32 output RMSNorm retains stock bits");
+        const Array empty_out = rms_norm_hca_q_512(empty, eps);
+        mx::eval(empty_out);
+        check(empty_out.shape() == mx::Shape{0, 64, 512}, "empty HCA Q RMSNorm retains shape");
+        check(hca_q_rms_norm_dispatches == before,
+              "ineligible shapes, 1D, transposed views, dtypes, weights and empty inputs never dispatch");
+    }
+
+    // Poisoned qNaN output buffer address reuse and single-CB deterministic peak reduction.
+    {
+        constexpr int rows = 64;
+        const Array x = mx::astype(
+            mx::random::normal({rows, 64, 512}, mx::float32, 0.f, 2.f, mx::random::key(0x87019999u)),
+            mx::bfloat16);
+        mx::eval(x);
+        mx::synchronize();
+
+        const Array ref = rms_norm_reference(x, std::nullopt, eps, mx::bfloat16);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+
+        uintptr_t poisoned = 0;
+        {
+            const std::vector<uint16_t> qnan_bits(static_cast<size_t>(rows) * 64u * 512u, 0x7fc1u);
+            const Array bits_arr(qnan_bits.data(), {rows, 64, 512}, mx::uint16);
+            const Array buf = mx::view(bits_arr, mx::bfloat16);
+            mx::eval(buf);
+            mx::synchronize();
+            check(buf.data<uint16_t>()[0] == 0x7fc1u, "poison buffer holds real BF16 qNaN bits");
+            poisoned = reinterpret_cast<uintptr_t>(buf.data<uint16_t>());
+        }
+        const Array got = rms_norm_hca_q_512(x, eps);
+        mx::eval(got);
+        mx::synchronize();
+        check(reinterpret_cast<uintptr_t>(got.data<uint16_t>()) == poisoned,
+              "HCA Q RMSNorm reuses the qNaN poisoned output allocation");
+        check(bits_equal(got, ref), "HCA Q RMSNorm overwrites the entire poisoned output");
+
+        const auto net_peak = [&](bool fused) {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            const Array out = fused ? rms_norm_hca_q_512(x, eps)
+                                    : rms_norm_reference(x, std::nullopt, eps, mx::bfloat16);
+            mx::eval(out);
+            mx::synchronize();
+            return mx::get_peak_memory() - active;
+        };
+        const size_t ref_peak = net_peak(false);
+        const size_t fused_peak = net_peak(true);
+        std::cout << "HCA Q RMSNorm net MLX peak: " << ref_peak << " -> " << fused_peak << " bytes\n";
+        check(ref_peak >= fused_peak + 20u * 1024u * 1024u,
+              "fused HCA Q RMSNorm removes FP32 intermediates in single CB");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1598,6 +1779,7 @@ int main() {
     test_batch_w4_independence_and_parity();
     test_multi_page_16_plus_boundary();
     test_ref_parity_splitk_and_nan_pool();
+    test_hca_q_rms_norm_bits_and_guards();
 
     mx::synchronize();
 

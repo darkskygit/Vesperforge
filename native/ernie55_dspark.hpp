@@ -552,7 +552,7 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         Array qr = rms_norm(q_down, sa.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
         Array q_up = ernie55_linear(qr, sa.linear_q_up_proj, opts.exact_lanes, mx::bfloat16);
         Array q_heads = mx::reshape(q_up, {gamma, cfg.num_attention_heads, cfg.head_dim});
-        Array q_norm = rms_norm(q_heads, std::nullopt, cfg.rms_norm_eps, mx::bfloat16);
+        Array q_norm = rms_norm_hca_q_512(q_heads, cfg.rms_norm_eps);
         Array q_rot = apply_partial_rope_range(
             q_norm, plain_freqs, block_start_pos, 1,
             cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false);

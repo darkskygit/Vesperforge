@@ -248,6 +248,81 @@ inline Array mhc_bf16_square_f32(const Array& x) {
                   {256, 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
+inline thread_local uint64_t mhc_bf16_rinv_dispatches = 0;
+
+// Fuse BF16 square, MLX row_reduce_simple mean (1024 threads, 4 reads, 4 blocks)
+// and inverse norm for width 16384 into one Metal pass without FP32 temporaries.
+inline Array mhc_bf16_rinv_16384_kernel(const Array& x, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_bf16_rinv_16384", {"x", "eps_arr"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.x);
+        const size_t lid = size_t(thread_position_in_threadgroup.x);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const device bfloat16_t* xr = x + row * 16384u + lid * 4u;
+        float total = 0.0f;
+        for (uint b = 0; b < 4u; ++b) {
+            const ushort4 w = ushort4(
+                *reinterpret_cast<device const packed_ushort4*>(xr + size_t(b) * 4096u));
+            const float4 vf = as_type<float4>(uint4(w) << 16);
+            total += vf.x * vf.x;
+            total += vf.y * vf.y;
+            total += vf.z * vf.z;
+            total += vf.w * vf.w;
+        }
+        total = simd_sum(total);
+        threadgroup float shared_vals[32];
+        if (lane == 0) {
+            shared_vals[sg] = total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float sum = simd_sum(shared_vals[lane]);
+            if (lane == 0) {
+                const float mean_sq = sum * (1.0f / 16384.0f);
+                const float denom = metal::precise::sqrt(mean_sq) + eps_arr[0];
+                out[row] = 1.0f / denom;
+            }
+        }
+        )metal", "", true);
+    const int n = x.shape(0);
+    return kernel({x, mx::reshape(Array(eps, mx::float32), {1})},
+                  {{n}}, {mx::float32},
+                  {n * 1024, 1, 1}, {1024, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline bool mhc_bf16_rinv_launches() {
+    static const bool launched = vf::launches("ERNIE 5.5 mHC norm inverse", [] {
+        auto probe = mhc_bf16_rinv_16384_kernel(mx::zeros({1, 16384}, mx::bfloat16), 1e-6f);
+        mx::eval(probe);
+    });
+    return launched;
+}
+
+inline Array mhc_bf16_rinv(const Array& v, float eps) {
+    if (mx::default_device() == mx::Device::gpu &&
+        v.dtype() == mx::bfloat16 &&
+        v.ndim() == 2 &&
+        v.shape(0) > 0 &&
+        v.shape(0) <= INT32_MAX / 1024 &&
+        v.shape(1) == 16384 &&
+        mhc_bf16_rinv_launches()) {
+        Array out = mhc_bf16_rinv_16384_kernel(v, eps);
+        ++mhc_bf16_rinv_dispatches;
+        return out;
+    }
+    Array squares = (v.dtype() == mx::bfloat16 && mx::default_device() == mx::Device::gpu &&
+                     v.size() >= 8 && static_cast<uint64_t>(v.size()) <= UINT32_MAX)
+        ? mhc_bf16_square_f32(v)
+        : mx::square(v.dtype() == mx::float32 ? v : mx::astype(v, mx::float32));
+    Array mean_sq = mx::mean(squares, -1, true);
+    Array denom = mx::add(mx::sqrt(mean_sq), Array(eps, mx::float32));
+    return mx::reshape(mx::divide(Array(1.0f, mx::float32), denom), {v.shape(0)});
+}
+
 // Each threadgroup owns one row. Eight SIMD groups cover its 24 projections.
 inline MhcMixes mhc_compute_mixes_prefill(const Array& x, const MhcWeights& w,
                                           const Ernie55Config& cfg) {
@@ -347,10 +422,12 @@ inline MhcMixes mhc_compute_mixes(const Array& x,
 
     const bool decode_bf16 = bf16_fused && (exact_lanes || n <= 8);
     Array v = mx::reshape(decode_bf16 ? x : mx::astype(x, mx::float32), {n, k_dim});
-    Array squares = decode_bf16 ? mhc_bf16_square_f32(v) : mx::square(v);
-    Array mean_sq = mx::mean(squares, -1, true);
-    Array denom = mx::add(mx::sqrt(mean_sq), Array(cfg.hc_eps, mx::float32));
-    Array r_inv = mx::reshape(mx::divide(Array(1.0f, mx::float32), denom), {n});
+    Array r_inv = decode_bf16
+        ? mhc_bf16_rinv(v, cfg.hc_eps)
+        : mx::reshape(mx::divide(Array(1.0f, mx::float32),
+                                 mx::add(mx::sqrt(mx::mean(mx::square(v), -1, true)),
+                                         Array(cfg.hc_eps, mx::float32))),
+                      {n});
 
     Array proj = w.mapping_proj_t
         ? mhc_project(v, *w.mapping_proj_t, exact_lanes || decode_bf16, true)

@@ -1074,6 +1074,127 @@ void test_latent_moe_weighted_sum_poison_and_peak() {
     check(reference >= fused + 10 * 1024 * 1024, "fused weighted sum removes the expert FP32 intermediate");
 }
 
+Array mhc_bf16_rinv_reference(const Array& v, float eps) {
+    Array vf = v.dtype() == mx::float32 ? v : mx::astype(v, mx::float32);
+    Array mean_sq = mx::mean(mx::square(vf), -1, true);
+    Array denom = mx::add(mx::sqrt(mean_sq), Array(eps, mx::float32));
+    return mx::reshape(mx::divide(Array(1.0f, mx::float32), denom), {v.shape(0)});
+}
+
+void test_mhc_bf16_rinv_bits_and_guards() {
+    check(mx::default_device() == mx::Device::gpu, "mHC r_inv test requires Metal GPU");
+    constexpr float eps = 1e-6f;
+
+    // One-time launch probe must succeed on Metal GPU without polluting the dispatch counter.
+    {
+        const uint64_t before = mhc_bf16_rinv_dispatches;
+        check(mhc_bf16_rinv_launches(), "mHC r_inv 1024-thread launch probe must pass on GPU");
+        check(mhc_bf16_rinv_dispatches == before, "launch probe must not increment dispatch counter");
+    }
+
+    for (int rows : {1, 4, 17, 64, 512, 1024}) {
+        const Array v = mx::astype(
+            mx::random::normal({rows, 16384}, mx::float32, 0.f, 2.f,
+                               mx::random::key(0x87020000u + static_cast<uint32_t>(rows))),
+            mx::bfloat16);
+        mx::eval(v);
+        const uint64_t before = mhc_bf16_rinv_dispatches;
+        const Array got = mhc_bf16_rinv(v, eps);
+        const Array ref = mhc_bf16_rinv_reference(v, eps);
+        check(mhc_bf16_rinv_dispatches == before + 1,
+              "mHC r_inv dispatches fused kernel");
+        check(bits_equal(got, ref),
+              "mHC r_inv matches stock FP32 graph bitwise");
+    }
+
+    // Offset view, finite values, signed zero and qNaN propagation.
+    {
+        constexpr int stride = 16388;
+        std::vector<float> buf(5u * stride, 0.5f);
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = std::cos(static_cast<float>(i) * 0.07f) * 2.5f;
+        }
+        // Sliced row 0: all -0.0f.
+        for (int c = 0; c < 16384; ++c) buf[1u * stride + 2u + c] = -0.0f;
+        // Sliced row 1: qNaN in element 7.
+        buf[2u * stride + 9u] = std::numeric_limits<float>::quiet_NaN();
+        const Array padded = mx::astype(Array(buf.data(), {5, stride}, mx::float32), mx::bfloat16);
+        const Array sliced = mx::slice(padded, {1, 2}, {4, 16386});
+        mx::eval(padded, sliced);
+        const uint64_t before = mhc_bf16_rinv_dispatches;
+        const Array got = mhc_bf16_rinv(sliced, eps);
+        const Array ref = mhc_bf16_rinv_reference(sliced, eps);
+        mx::eval(got, ref);
+        mx::synchronize();
+        check(mhc_bf16_rinv_dispatches == before + 1, "offset view dispatches fused mHC r_inv");
+        check(bits_equal(got, ref), "mHC r_inv offset view, -0.0f and qNaN match stock bitwise");
+        check(std::isnan(got.data<float>()[1]), "mHC r_inv propagates qNaN");
+    }
+
+    // Ineligible shapes, dtypes and empty inputs must not dispatch.
+    {
+        const uint64_t before = mhc_bf16_rinv_dispatches;
+        const Array v256 = make_bf16({4, 256}, 8721u);
+        const Array vf32 = make_f32({4, 16384}, 8722u);
+        const Array empty = mx::zeros({0, 16384}, mx::bfloat16);
+        mx::eval(v256, vf32, empty);
+        check(bits_equal(mhc_bf16_rinv(v256, eps), mhc_bf16_rinv_reference(v256, eps)),
+              "width=256 mHC r_inv retains stock bits");
+        check(bits_equal(mhc_bf16_rinv(vf32, eps), mhc_bf16_rinv_reference(vf32, eps)),
+              "FP32 mHC r_inv retains stock bits");
+        const Array empty_out = mhc_bf16_rinv(empty, eps);
+        mx::eval(empty_out);
+        check(empty_out.shape() == mx::Shape{0}, "empty mHC r_inv retains stock shape");
+        check(mhc_bf16_rinv_dispatches == before,
+              "ineligible shapes, dtypes and empty inputs never dispatch mHC r_inv");
+    }
+
+    // Poisoned qNaN output buffer address reuse and single-CB deterministic peak reduction.
+    {
+        constexpr int rows = 256;
+        const Array v = mx::astype(
+            mx::random::normal({rows, 16384}, mx::float32, 0.f, 2.f, mx::random::key(0x87029999u)),
+            mx::bfloat16);
+        mx::eval(v);
+        mx::synchronize();
+
+        const Array ref = mhc_bf16_rinv_reference(v, eps);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+
+        uintptr_t poisoned = 0;
+        {
+            const std::vector<float> qnan(rows, std::numeric_limits<float>::quiet_NaN());
+            const Array buf(qnan.data(), {rows}, mx::float32);
+            poisoned = reinterpret_cast<uintptr_t>(buf.data<float>());
+        }
+        const Array got = mhc_bf16_rinv(v, eps);
+        mx::eval(got);
+        mx::synchronize();
+        check(reinterpret_cast<uintptr_t>(got.data<float>()) == poisoned,
+              "mHC r_inv reuses the qNaN poisoned output allocation");
+        check(bits_equal(got, ref), "mHC r_inv overwrites the entire poisoned output");
+
+        const auto net_peak = [&](bool fused) {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            const Array out = fused ? mhc_bf16_rinv(v, eps) : mhc_bf16_rinv_reference(v, eps);
+            mx::eval(out);
+            mx::synchronize();
+            return mx::get_peak_memory() - active;
+        };
+        const size_t ref_peak = net_peak(false);
+        const size_t fused_peak = net_peak(true);
+        std::cout << "mHC r_inv net MLX peak: " << ref_peak << " -> " << fused_peak << " bytes\n";
+        check(ref_peak >= fused_peak + 14u * 1024u * 1024u,
+              "fused mHC r_inv removes FP32 square intermediate in single CB");
+    }
+    std::cout << "PASS mHC r_inv FP32 bit parity, dispatch guards, poison and peak\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1088,6 +1209,7 @@ int main() {
     test_fused_spine_and_moe_zero_ulp();
     test_latent_moe_weighted_sum_bits();
     test_latent_moe_weighted_sum_poison_and_peak();
+    test_mhc_bf16_rinv_bits_and_guards();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

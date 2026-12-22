@@ -801,6 +801,62 @@ inline Array rms_norm(const Array& x, const std::optional<Array>& weight, float 
     return normed.dtype() == out_dtype ? normed : mx::astype(normed, out_dtype);
 }
 
+inline thread_local uint64_t hca_q_rms_norm_dispatches = 0;
+
+// Fuse unweighted BF16 HCA Q RMSNorm for last dimension 512 into one Metal pass.
+// Matches MLX row_reduce_simple (32 threads, 4 reads, 4 blocks) and precise rsqrt
+// so the output matches the FP32 stock graph bitwise without FP32 temporaries.
+inline Array rms_norm_hca_q_512(const Array& x, float eps) {
+    if (mx::default_device() == mx::Device::gpu &&
+        x.dtype() == mx::bfloat16 &&
+        x.ndim() >= 2 &&
+        x.shape(-1) == 512 &&
+        x.size() > 0 &&
+        x.size() / 512 <= static_cast<size_t>(INT32_MAX / 32) &&
+        (x.has_primitive() || x.strides().back() == 1)) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_hca_q_rms_norm_512", {"x", "eps_arr"}, {"out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const size_t row = size_t(threadgroup_position_in_grid.x);
+            const size_t lid = size_t(thread_position_in_threadgroup.x);
+            const size_t base = row * 512u + lid * 4u;
+            float4 cached[4];
+            float total = 0.0f;
+            for (uint b = 0; b < 4u; ++b) {
+                const size_t off = base + size_t(b) * 128u;
+                const float4 v = float4(float(x[off]), float(x[off + 1u]),
+                                        float(x[off + 2u]), float(x[off + 3u]));
+                cached[b] = v;
+                total += v.x * v.x;
+                total += v.y * v.y;
+                total += v.z * v.z;
+                total += v.w * v.w;
+            }
+            total = simd_sum(total);
+            const float inv = metal::precise::rsqrt(total * (1.0f / 512.0f) + eps_arr[0]);
+            for (uint b = 0; b < 4u; ++b) {
+                const size_t off = base + size_t(b) * 128u;
+                const float4 y = cached[b] * inv;
+                const ushort4 ow(
+                    as_type<ushort>(static_cast<bfloat16_t>(y.x)),
+                    as_type<ushort>(static_cast<bfloat16_t>(y.y)),
+                    as_type<ushort>(static_cast<bfloat16_t>(y.z)),
+                    as_type<ushort>(static_cast<bfloat16_t>(y.w)));
+                *reinterpret_cast<device packed_ushort4*>(out + off) = ow;
+            }
+            )metal", "", true);
+        const int rows = static_cast<int>(x.size() / 512);
+        auto output = kernel({x, mx::reshape(Array(eps, mx::float32), {1})},
+                             {x.shape()}, {mx::bfloat16},
+                             {rows * 32, 1, 1}, {32, 1, 1},
+                             {}, std::nullopt, false, {});
+        ++hca_q_rms_norm_dispatches;
+        return output[0];
+    }
+    return rms_norm(x, std::nullopt, eps, mx::bfloat16);
+}
+
 inline Array layer_norm(const Array& x, const Array& weight, const Array& bias, float eps,
                         mx::Dtype out_dtype) {
     Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
@@ -1653,7 +1709,7 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
     Array qr = rms_norm(q_down, w.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array q_up = ernie55_linear(qr, w.linear_q_up_proj, exact_lanes, mx::bfloat16);
     Array q_heads = mx::reshape(q_up, {rows, cfg.num_attention_heads, cfg.head_dim});
-    Array q_norm = rms_norm(q_heads, std::nullopt, cfg.rms_norm_eps, mx::bfloat16);
+    Array q_norm = rms_norm_hca_q_512(q_heads, cfg.rms_norm_eps);
 
     const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
         cfg.qk_rope_head_dim, cfg.compress_rope_theta,
