@@ -556,11 +556,14 @@ void test_latent_moe_mxfp4() {
         previous_sort ? std::optional<std::string>(previous_sort) : std::nullopt;
     for (int m : {4, 8}) {
         auto x = make_bf16({m, cfg.hidden_size}, static_cast<uint32_t>(420 + m), 0.5f);
+        const auto before = latent_moe_weighted_sum_dispatches;
         setenv("VESPERFORGE_ERNIE55_SORT_ROUTES", "0", 1);
         const auto unsorted = latent_moe_forward(x, w, cfg, true);
+        check(latent_moe_weighted_sum_dispatches == before + 1, "unsorted MoE dispatches the weighted sum");
         setenv("VESPERFORGE_ERNIE55_SORT_ROUTES", "1", 1);
         check(bits_equal(latent_moe_forward(x, w, cfg, true), unsorted),
               "exact sorted routes match unsorted routes at 0 ULP");
+        check(latent_moe_weighted_sum_dispatches == before + 2, "sorted MoE dispatches the weighted sum");
         check(bits_equal(latent_moe_forward(x, packed, cfg, true), unsorted),
               "packed latent and shared projections match separate projections at 0 ULP");
     }
@@ -936,6 +939,141 @@ void test_fused_spine_and_moe_zero_ulp() {
     std::cout << "PASS fused spine and MoE 0-ULP parity\n";
 }
 
+Array latent_weighted_sum_reference(Array experts, const Array& weights, const mx::Shape& shape,
+                                    const std::optional<Array>& order) {
+    if (order) experts = mx::take(experts, mx::argsort(*order), 0);
+    return mx::sum(mx::multiply(mx::astype(mx::reshape(experts, shape), mx::float32),
+                                mx::expand_dims(weights, -1)), 1);
+}
+
+void test_latent_moe_weighted_sum_bits() {
+    check(mx::is_available(mx::Device::gpu) && mx::default_device() == mx::Device::gpu,
+          "latent weighted sum parity requires Metal");
+
+    for (int rows : {1, 4, 17, 64, 512, 1024}) {
+        constexpr int width = 2048;
+        const mx::Shape shape{rows, 10, width};
+        const auto experts = make_bf16({rows * 10, width}, 200u + rows, 8.0f);
+        const auto weights = make_f32({rows, 10}, 300u + rows, 1.0f);
+        std::optional<Array> order;
+        if (rows > 1) {
+            std::vector<uint32_t> indices(static_cast<size_t>(rows) * 10);
+            std::iota(indices.begin(), indices.end(), 0u);
+            std::mt19937 rng(400u + rows);
+            std::shuffle(indices.begin(), indices.end(), rng);
+            order = Array(indices.data(), {rows * 10}, mx::uint32);
+        }
+        const auto before = latent_moe_weighted_sum_dispatches;
+        auto result = latent_moe_weighted_sum(experts, weights, shape, order);
+        check(bits_equal(result, latent_weighted_sum_reference(experts, weights, shape, order)),
+              "latent weighted sum FP32 bits match stock");
+        check(latent_moe_weighted_sum_dispatches == before + 1,
+              "latent weighted sum dispatches once");
+    }
+
+    // Offset both rows and columns. Include the smallest eligible width, a
+    // partial quad, and a full quad followed by a partial quad.
+    for (int width : {2, 3, 7}) {
+        constexpr int rows = 4, stride = 12;
+        std::vector<float> values((rows * 10 + 2) * stride, 0.25f);
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        for (int r = 0; r < rows * 10; ++r) values[(r + 1) * stride + 1] = -0.0f;
+        values[stride + 2] = nan;
+        if (width == 7) {
+            // Sequential summation would lose the 1 in the middle of this lane.
+            for (int k = 0; k < 10; ++k) values[(k + 1) * stride + 3] = 0.0f;
+            values[stride + 3] = 1.0e20f;
+            values[2 * stride + 3] = 1.0f;
+            values[9 * stride + 3] = -1.0e20f;
+        }
+        const auto padded = mx::astype(Array(values.data(), {rows * 10 + 2, stride}), mx::bfloat16);
+        const auto experts = mx::slice(padded, {1, 1}, {rows * 10 + 1, width + 1});
+        const auto weights = mx::slice(mx::ones({rows + 2, 12}), {1, 1}, {rows + 1, 11});
+        const mx::Shape shape{rows, 10, width};
+        const auto before = latent_moe_weighted_sum_dispatches;
+        auto result = latent_moe_weighted_sum(experts, weights, shape, std::nullopt);
+        check(bits_equal(result, latent_weighted_sum_reference(experts, weights, shape, std::nullopt)),
+              "latent weighted sum offset view, signed zero, qNaN and tail match stock");
+        check(std::isnan(result.data<float>()[1]), "latent weighted sum propagates qNaN");
+        if (width == 7) check(result.data<float>()[2] == 1.0f, "latent weighted sum preserves eight partials");
+        check(latent_moe_weighted_sum_dispatches == before + 1, "offset view dispatches fused kernel");
+    }
+
+    const auto before = latent_moe_weighted_sum_dispatches;
+    auto one = latent_moe_weighted_sum(mx::astype(Array({-0.0f, 1.0f}, {1, 2}), mx::bfloat16),
+                                       mx::ones({1, 1}), {1, 1, 2}, std::nullopt);
+    mx::eval(one);
+    check(std::bit_cast<uint32_t>(one.data<float>()[0]) == 0x80000000u,
+          "K=1 stock path preserves negative zero");
+    for (const auto& [rows, k, width, dtype] : {std::tuple{3, 10, 1, mx::bfloat16},
+                                               {3, 8, 4, mx::bfloat16},
+                                               {3, 10, 4, mx::float32}}) {
+        const auto x = make_bf16({rows * k, width}, 881u, 0.7f);
+        const auto experts = mx::astype(x, dtype);
+        const auto weights = mx::ones({rows, k});
+        const mx::Shape shape{rows, k, width};
+        check(bits_equal(latent_moe_weighted_sum(experts, weights, shape, std::nullopt),
+                         latent_weighted_sum_reference(experts, weights, shape, std::nullopt)),
+              "latent weighted sum fallback retains stock bits");
+    }
+    auto empty = latent_moe_weighted_sum(mx::zeros({0, 8}, mx::bfloat16), mx::zeros({0, 10}),
+                                         {0, 10, 8}, std::nullopt);
+    mx::eval(empty);
+    check(empty.shape() == mx::Shape{0, 8}, "empty weighted sum retains stock shape");
+    check(latent_moe_weighted_sum_dispatches == before, "ineligible shapes and dtypes never dispatch");
+    std::cout << "PASS latent weighted sum FP32 bit parity and dispatch guards\n";
+}
+
+void test_latent_moe_weighted_sum_poison_and_peak() {
+    constexpr int rows = 128, width = 2048;
+    const mx::Shape shape{rows, 10, width};
+    const Array experts = make_bf16({rows * 10, width}, 921u);
+    const Array weights = make_f32({rows, 10}, 922u);
+    const Array order = mx::argsort(make_f32({rows * 10}, 923u));
+    mx::eval(experts, weights, order);
+    mx::synchronize();
+
+    {
+        auto reference = latent_weighted_sum_reference(experts, weights, shape, std::nullopt);
+        mx::eval(reference);
+        mx::synchronize();
+        mx::clear_cache();
+        uintptr_t poisoned;
+        {
+            std::vector<float> nan(static_cast<size_t>(rows) * width,
+                                   std::numeric_limits<float>::quiet_NaN());
+            const Array buffer(nan.data(), {rows, width}, mx::float32);
+            poisoned = reinterpret_cast<uintptr_t>(buffer.data<float>());
+        }
+        const auto result = latent_moe_weighted_sum(experts, weights, shape, std::nullopt);
+        mx::eval(result);
+        mx::synchronize();
+        check(reinterpret_cast<uintptr_t>(result.data<float>()) == poisoned,
+              "latent weighted sum reuses the qNaN poisoned output allocation");
+        check(bits_equal(result, reference), "latent weighted sum overwrites the entire poisoned output");
+    }
+
+    // Evaluated inputs and a small graph keep each arm within a single Metal command buffer.
+    const auto net_peak = [&](bool fused) {
+        mx::synchronize();
+        mx::clear_cache();
+        const auto active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const auto result = fused ? latent_moe_weighted_sum(experts, weights, shape, order)
+                                  : latent_weighted_sum_reference(experts, weights, shape, order);
+        mx::eval(result);
+        mx::synchronize();
+        return mx::get_peak_memory() - active;
+    };
+    check(bits_equal(latent_moe_weighted_sum(experts, weights, shape, order),
+                     latent_weighted_sum_reference(experts, weights, shape, order)),
+          "latent weighted sum sorted peak fixture also matches stock bits");
+    const auto reference = net_peak(false);
+    const auto fused = net_peak(true);
+    std::cout << "latent weighted sum net MLX peak: " << reference << " -> " << fused << " bytes\n";
+    check(reference >= fused + 10 * 1024 * 1024, "fused weighted sum removes the expert FP32 intermediate");
+}
+
 }  // namespace
 
 int main() {
@@ -948,6 +1086,8 @@ int main() {
     test_latent_moe_mxfp4();
     test_grouped_wo_a_and_tail_fp8();
     test_fused_spine_and_moe_zero_ulp();
+    test_latent_moe_weighted_sum_bits();
+    test_latent_moe_weighted_sum_poison_and_peak();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

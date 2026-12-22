@@ -967,6 +967,82 @@ inline bool ernie55_sort_routes_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+inline thread_local uint64_t latent_moe_weighted_sum_dispatches = 0;
+
+// Apply the inverse route permutation while reading the sorted expert output.
+// The MLX Metal column sum for K=10 reduces eight partials. Preserve that order
+// so the cast, weight multiply and reduction match the FP32 reference bitwise.
+inline Array latent_moe_weighted_sum(Array e_flat_out, const Array& weights,
+                                     const mx::Shape& shape, const std::optional<Array>& order) {
+    const int rows = shape[0], experts = shape[1], width = shape[2];
+    if (mx::default_device() == mx::Device::gpu &&
+        rows > 0 && rows <= INT32_MAX / 10 && experts == 10 && width >= 2 &&
+        e_flat_out.dtype() == mx::bfloat16 && e_flat_out.ndim() == 2 &&
+        e_flat_out.shape(0) == rows * experts && e_flat_out.shape(1) == width &&
+        weights.dtype() == mx::float32 && weights.ndim() == 2 &&
+        weights.shape(0) == rows && weights.shape(1) == experts &&
+        (!order || (order->ndim() == 1 && order->shape(0) == rows * experts &&
+                    order->dtype() == mx::uint32))) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_ernie55_latent_moe_weighted_sum", {"expert_out", "weights", "inverse"}, {"out"},
+            R"metal(
+            #pragma clang fp reassociate(off) contract(off)
+            const size_t width = size_t(expert_out_shape[1]);
+            const size_t row = size_t(thread_position_in_grid.y);
+            const size_t col = size_t(thread_position_in_grid.x) * 4;
+            if (col >= width) return;
+
+            const size_t first_route = row * 10;
+            float4 acc = 0.0f;
+            for (uint lane = 0; lane < 8; ++lane) {
+                float4 part = 0.0f;
+                for (uint k = lane; k < 10; k += 8) {
+                    const size_t route = first_route + k;
+                    const size_t slot = SORTED ? size_t(inverse[route]) : route;
+                    const size_t start = slot * width + col;
+                    float4 values = 0.0f;
+                    if (FULL_QUADS || col + 3 < width) {
+                        values = float4(float(expert_out[start]), float(expert_out[start + 1]),
+                                        float(expert_out[start + 2]), float(expert_out[start + 3]));
+                    } else {
+                        for (uint j = 0; col + j < width; ++j) {
+                            values[j] = float(expert_out[start + j]);
+                        }
+                    }
+                    const float4 prod = values * weights[route];
+                    part = prod + part;
+                }
+                acc = lane == 0 ? part : part + acc;
+            }
+
+            const size_t start = row * width + col;
+            if (FULL_QUADS || col + 3 < width) {
+                out[start] = acc.x;
+                out[start + 1] = acc.y;
+                out[start + 2] = acc.z;
+                out[start + 3] = acc.w;
+            } else {
+                for (uint j = 0; col + j < width; ++j) out[start + j] = acc[j];
+            }
+            )metal", "", true);
+        const int quads = (width - 1) / 4 + 1;
+        // No inverse index is read in the unsorted instantiation.
+        const Array inverse = order ? mx::argsort(*order) : weights;
+        auto output = kernel({e_flat_out, weights, inverse}, {{rows, width}}, {mx::float32},
+                             {quads, rows, 1}, {std::min(128, quads), 1, 1},
+                             {{"SORTED", order.has_value()}, {"FULL_QUADS", width % 4 == 0}},
+                             std::nullopt, false, {});
+        ++latent_moe_weighted_sum_dispatches;
+        return output[0];
+    }
+
+    if (order) {
+        e_flat_out = mx::take(e_flat_out, mx::argsort(*order), 0);
+    }
+    Array e_out = mx::reshape(e_flat_out, shape);
+    return mx::sum(mx::multiply(mx::astype(e_out, mx::float32), mx::expand_dims(weights, -1)), 1);
+}
+
 // Full ERNIE 5.5 Latent MoE forward pass:
 //   z = W_fc1 x
 //   E_i(z) = w2_i(SiTU_GLU(w1_i(z), w3_i(z)))
@@ -1024,14 +1100,8 @@ inline Array latent_moe_forward(const Array& x,
         route_e, true, w.w2_bank.group_size, w.w2_bank.bits, "mxfp4",
         std::nullopt, sorted_matrix && sort_routes);
 
-    Array e_flat_out = mx::squeeze(e_routes, 1);
-    if (order) {
-        e_flat_out = mx::take(e_flat_out, mx::argsort(*order), 0);
-    }
-    Array e_out = mx::reshape(e_flat_out, {m, top_k, cfg.moe_latent_size});
-
-    Array routed_latent = mx::sum(
-        mx::multiply(mx::astype(e_out, mx::float32), mx::expand_dims(route.weights, -1)), 1);
+    Array routed_latent = latent_moe_weighted_sum(
+        mx::squeeze(e_routes, 1), route.weights, {m, top_k, cfg.moe_latent_size}, order);
     Array routed_latent_t = mx::astype(routed_latent, x.dtype());
     if (cfg.latent_moe_use_norm) {
         routed_latent_t = mx::fast::rms_norm(routed_latent_t, w.latent_norm, cfg.rms_norm_eps);
