@@ -36,6 +36,92 @@ inline float accumulate_quad(float acc, float4 a, float4 b) {
 }
 )metal";
 
+inline constexpr char kWideQuadHelperHeader[] = R"metal(
+inline float4 read_quad_packed(const device bfloat16_t* p) {
+    return float4(*(const device packed_bfloat4*)p);
+}
+inline float4 read_quad_packed(const device float* p) {
+    return float4(*(const device packed_float4*)p);
+}
+inline float accumulate_quad(float acc, float4 a, float4 b) {
+    return acc + dot(a, b);
+}
+)metal";
+
+inline thread_local uint64_t dense_linear_wide_calls = 0;
+
+// Wide row-exact BF16/FP32 projection for 9 to 16 rows with two output rows per SIMD group.
+inline Array dense_linear_exact_wide_metal(const Array& xc, const Array& wc,
+                                           mx::Dtype out_dtype) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_dense_linear_exact_wide", {"x", "w", "dims"}, {"y"},
+        R"metal(
+        const int n_out = dims[0];
+        const int k_in = dims[1];
+        const int lid = int(thread_index_in_simdgroup);
+        const int sg_id = int(simdgroup_index_in_threadgroup);
+        const int row_base = (int(threadgroup_position_in_grid.y) * SG + sg_id) * RPS;
+        if (row_base >= n_out) return;
+
+        float acc[RPS][W_LANES];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            #pragma unroll
+            for (int m = 0; m < W_LANES; ++m) {
+                acc[r][m] = 0.0f;
+            }
+        }
+
+        for (int k = lid * 4; k < k_in; k += 128) {
+            float4 wq[RPS];
+            #pragma unroll
+            for (int r = 0; r < RPS; ++r) {
+                const int row = row_base + r;
+                wq[r] = (row < n_out) ? read_quad_packed(w + size_t(row) * k_in + k) : float4(0.0f);
+            }
+            #pragma unroll
+            for (int m = 0; m < W_LANES; ++m) {
+                const float4 xv = read_quad_packed(x + size_t(m) * k_in + k);
+                #pragma unroll
+                for (int r = 0; r < RPS; ++r) {
+                    acc[r][m] = accumulate_quad(acc[r][m], xv, wq[r]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            const int row = row_base + r;
+            if (row < n_out) {
+                #pragma unroll
+                for (int m = 0; m < W_LANES; ++m) {
+                    const float total = simd_sum(acc[r][m]);
+                    if (lid == 0) {
+                        y[size_t(m) * n_out + row] = static_cast<OUT_T>(total);
+                    }
+                }
+            }
+        }
+        )metal",
+        kWideQuadHelperHeader, true);
+
+    const int m_rows = xc.shape(0);
+    const int k_in = xc.shape(1);
+    const int n_out = wc.shape(0);
+    constexpr int sg = 4;
+    constexpr int rps = 2;
+    const int rows_per_tg = sg * rps;
+    const int num_tgs_y = (n_out + rows_per_tg - 1) / rows_per_tg;
+    const int32_t dims_buf[] = {n_out, k_in};
+    Array dims(dims_buf, {2}, mx::int32);
+    ++dense_linear_wide_calls;
+    return kernel({xc, wc, dims}, {{m_rows, n_out}}, {out_dtype},
+                  {32, num_tgs_y * sg, 1}, {32, sg, 1},
+                  {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", out_dtype},
+                   {"SG", sg}, {"W_LANES", m_rows}, {"RPS", rps}},
+                  std::nullopt, false, {})[0];
+}
+
 // Row-exact dense linear projection: x [M, K] @ w^T [K, N] -> [M, N].
 // Every row uses the same K-reduction order so W=1, W=4, and verify match at 0 ULP.
 inline Array dense_linear_exact_metal(const Array& x, const Array& w,
@@ -91,7 +177,30 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
     if (m_rows == 0) {
         return mx::zeros({0, n_out}, out_dtype);
     }
+    const bool vector = (xc.dtype() == mx::bfloat16 || xc.dtype() == mx::float32) &&
+                        (wc.dtype() == mx::bfloat16 || wc.dtype() == mx::float32) &&
+                        (k_in % 4) == 0;
     if (m_rows > 8) {
+        if (vector) {
+            if (m_rows <= 16) {
+                return dense_linear_exact_wide_metal(xc, wc, out_dtype);
+            }
+            if (m_rows <= 32) {
+                const int first = (m_rows + 1) / 2;
+                return mx::concatenate(
+                    {dense_linear_exact_metal(mx::slice(xc, {0, 0}, {first, k_in}), wc, out_dtype),
+                     dense_linear_exact_metal(mx::slice(xc, {first, 0}, {m_rows, k_in}), wc, out_dtype)},
+                    0);
+            }
+            std::vector<Array> parts;
+            parts.reserve(static_cast<size_t>((m_rows + 15) / 16));
+            for (int off = 0; off < m_rows; off += 16) {
+                const int chunk = std::min(16, m_rows - off);
+                parts.push_back(dense_linear_exact_metal(
+                    mx::slice(xc, {off, 0}, {off + chunk, k_in}), wc, out_dtype));
+            }
+            return mx::concatenate(std::move(parts), 0);
+        }
         std::vector<Array> parts;
         parts.reserve(static_cast<size_t>((m_rows + 7) / 8));
         for (int off = 0; off < m_rows; off += 8) {
@@ -103,9 +212,6 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
     }
     constexpr int sg = 4;
     const int lanes = m_rows;
-    const bool vector = (xc.dtype() == mx::bfloat16 || xc.dtype() == mx::float32) &&
-                        (wc.dtype() == mx::bfloat16 || wc.dtype() == mx::float32) &&
-                        (k_in % 4) == 0;
     const int32_t dims_buf[] = {n_out, k_in};
     Array dims(dims_buf, {2}, mx::int32);
     return kernel({xc, wc, dims}, {{m_rows, n_out}}, {out_dtype},

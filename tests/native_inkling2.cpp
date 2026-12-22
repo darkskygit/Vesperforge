@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1691,30 +1692,209 @@ void test_mtp_verify_batch_mixed_widths_and_parity() {
     std::cout << "PASS: mtp_verify_batch_mixed_widths_and_parity\n";
 }
 
-// 17. dense_linear_exact_metal & linear_project 9..32 rows must match m_rows=1 at 0 ULP.
+// 17. dense_linear_exact_metal dispatch, 0-ULP parity across K/dtype/offset views, and qNaN pool reuse.
 void test_dense_linear_exact_9_to_32_zero_ulp() {
-    const int k_in = 64;
-    const int n_out = 96;
-    Array w = mx::astype(mx::random::normal({n_out, k_in}, mx::float32, 0.0f, 0.25f, mx::random::key(1701)),
-                         mx::bfloat16);
-    mx::eval(w);
-    for (int m_rows : {9, 12, 16, 24, 32}) {
-        Array x = mx::astype(
-            mx::random::normal({m_rows, k_in}, mx::float32, 0.0f, 0.25f, mx::random::key(1710 + m_rows)),
+    // True odd N=97 locks the RPS=2 r=1 tail guard across ragged and production K reduction chains.
+    constexpr int odd_n = 97;
+    const struct Case {
+        int m_rows;
+        uint64_t expected_wide_calls;
+    } cases[] = {
+        {4, 0},
+        {7, 0},
+        {8, 0},
+        {9, 1},
+        {16, 1},
+        {17, 1},
+        {28, 2},
+        {32, 2},
+        {36, 2},
+    };
+    for (int k_in : {128, 644, 2304}) {
+        Array w = mx::astype(
+            mx::random::normal({odd_n, k_in}, mx::float32, 0.0f, 0.25f, mx::random::key(1701 + k_in)),
             mx::bfloat16);
-        mx::eval(x);
-        for (mx::Dtype out_dt : {mx::bfloat16, mx::float32}) {
-            Array batched = linear_project(x, w, true, out_dt);
+        mx::eval(w);
+        for (const auto& c : cases) {
+            Array x = mx::astype(
+                mx::random::normal({c.m_rows, k_in}, mx::float32, 0.0f, 0.25f,
+                                   mx::random::key(1710 + k_in + c.m_rows)),
+                mx::bfloat16);
+            mx::eval(x);
+            for (mx::Dtype out_dt : {mx::bfloat16, mx::float32}) {
+                const uint64_t before = dense_linear_wide_calls;
+                Array batched = c.m_rows <= 32
+                    ? linear_project(x, w, true, out_dt)
+                    : dense_linear_exact_metal(x, w, out_dt);
+                const uint64_t delta = dense_linear_wide_calls - before;
+                check(delta == c.expected_wide_calls,
+                      "dense_linear_wide_calls mismatch for k_in=" + std::to_string(k_in) +
+                          " m_rows=" + std::to_string(c.m_rows) +
+                          ": expected " + std::to_string(c.expected_wide_calls) +
+                          ", got " + std::to_string(delta));
+                std::vector<Array> rows;
+                rows.reserve(static_cast<size_t>(c.m_rows));
+                for (int r = 0; r < c.m_rows; ++r) {
+                    rows.push_back(dense_linear_exact_metal(mx::slice(x, {r, 0}, {r + 1, k_in}), w, out_dt));
+                }
+                Array serial = mx::concatenate(std::move(rows), 0);
+                check(bits_equal(batched, serial),
+                      "dense_linear_exact_metal k_in=" + std::to_string(k_in) +
+                          " m_rows=" + std::to_string(c.m_rows) + " must match m_rows=1 at 0 ULP");
+            }
+        }
+    }
+
+    // Non-vector K=130 (K % 4 != 0) must stay on the scalar fallback with zero wide calls.
+    {
+        constexpr int k_scalar = 130;
+        Array w_scalar = mx::astype(
+            mx::random::normal({odd_n, k_scalar}, mx::float32, 0.0f, 0.25f, mx::random::key(1730)),
+            mx::bfloat16);
+        mx::eval(w_scalar);
+        for (int m_rows : {16, 28}) {
+            Array x_scalar = mx::astype(
+                mx::random::normal({m_rows, k_scalar}, mx::float32, 0.0f, 0.25f, mx::random::key(1731 + m_rows)),
+                mx::bfloat16);
+            mx::eval(x_scalar);
+            const uint64_t before = dense_linear_wide_calls;
+            Array batched = dense_linear_exact_metal(x_scalar, w_scalar, mx::float32);
+            check(dense_linear_wide_calls - before == 0,
+                  "non-vector K=130 must not dispatch to wide kernel");
             std::vector<Array> rows;
             rows.reserve(static_cast<size_t>(m_rows));
             for (int r = 0; r < m_rows; ++r) {
-                rows.push_back(linear_project(mx::slice(x, {r, 0}, {r + 1, k_in}), w, true, out_dt));
+                rows.push_back(dense_linear_exact_metal(
+                    mx::slice(x_scalar, {r, 0}, {r + 1, k_scalar}), w_scalar, mx::float32));
             }
             Array serial = mx::concatenate(std::move(rows), 0);
             check(bits_equal(batched, serial),
-                  "linear_project exact_lanes m_rows=" + std::to_string(m_rows) +
-                      " must match m_rows=1 at 0 ULP");
+                  "non-vector K=130 m_rows=" + std::to_string(m_rows) + " must match m_rows=1 at 0 ULP");
         }
+    }
+
+    // FP32 and mixed BF16/FP32 input and weight dtypes at ragged K=644 and odd N=97.
+    {
+        constexpr int k_mix = 644;
+        const std::pair<mx::Dtype, mx::Dtype> dtype_pairs[] = {
+            {mx::float32, mx::float32},
+            {mx::bfloat16, mx::float32},
+            {mx::float32, mx::bfloat16},
+        };
+        for (const auto& [x_dt, w_dt] : dtype_pairs) {
+            Array x_mix = mx::astype(
+                mx::random::normal({16, k_mix}, mx::float32, 0.0f, 0.25f, mx::random::key(1740)),
+                x_dt);
+            Array w_mix = mx::astype(
+                mx::random::normal({odd_n, k_mix}, mx::float32, 0.0f, 0.25f, mx::random::key(1741)),
+                w_dt);
+            mx::eval(x_mix, w_mix);
+            for (mx::Dtype out_dt : {mx::bfloat16, mx::float32}) {
+                const uint64_t before = dense_linear_wide_calls;
+                Array batched = dense_linear_exact_metal(x_mix, w_mix, out_dt);
+                check(dense_linear_wide_calls - before == 1,
+                      "mixed dtype R=16 must hit wide kernel once");
+                std::vector<Array> rows;
+                rows.reserve(16);
+                for (int r = 0; r < 16; ++r) {
+                    rows.push_back(dense_linear_exact_metal(
+                        mx::slice(x_mix, {r, 0}, {r + 1, k_mix}), w_mix, out_dt));
+                }
+                Array serial = mx::concatenate(std::move(rows), 0);
+                check(bits_equal(batched, serial),
+                      "mixed dtype R=16 must match m_rows=1 at 0 ULP");
+            }
+        }
+    }
+
+    // Element-offset 1..3 row-contiguous views (eager and lazy) for both x and w.
+    {
+        constexpr int m_off = 12;
+        constexpr int k_off = 132;
+        for (mx::Dtype dt : {mx::bfloat16, mx::float32}) {
+            Array x_pool = mx::astype(
+                mx::random::normal({m_off * k_off + 3}, mx::float32, 0.0f, 0.25f, mx::random::key(1745)),
+                dt);
+            Array w_pool = mx::astype(
+                mx::random::normal({odd_n * k_off + 3}, mx::float32, 0.0f, 0.25f, mx::random::key(1746)),
+                dt);
+            mx::eval(x_pool, w_pool);
+            for (int off : {1, 2, 3}) {
+                for (bool eager : {true, false}) {
+                    Array x_view = mx::reshape(
+                        mx::slice(x_pool, {off}, {off + m_off * k_off}), {m_off, k_off});
+                    Array w_view = mx::reshape(
+                        mx::slice(w_pool, {off}, {off + odd_n * k_off}), {odd_n, k_off});
+                    if (eager) {
+                        mx::eval(x_view, w_view);
+                    }
+                    check(x_view.flags().row_contiguous && w_view.flags().row_contiguous,
+                          "element-offset slice view must stay row-contiguous");
+                    const uint64_t before = dense_linear_wide_calls;
+                    Array batched = dense_linear_exact_metal(x_view, w_view, mx::float32);
+                    check(dense_linear_wide_calls - before == 1,
+                          "element-offset view R=12 must hit wide kernel once");
+                    std::vector<Array> rows;
+                    rows.reserve(m_off);
+                    for (int r = 0; r < m_off; ++r) {
+                        rows.push_back(dense_linear_exact_metal(
+                            mx::slice(x_view, {r, 0}, {r + 1, k_off}), w_view, mx::float32));
+                    }
+                    Array serial = mx::concatenate(std::move(rows), 0);
+                    check(bits_equal(batched, serial),
+                          "element-offset view off=" + std::to_string(off) + " must match m_rows=1 at 0 ULP");
+                }
+            }
+        }
+    }
+
+    // Tail vocabulary N=200058 (N % 8 == 2) with verified qNaN buffer pool reuse.
+    constexpr int tail_vocab = 200058;
+    constexpr int k_vocab = 128;
+    Array w_vocab = mx::astype(
+        mx::random::normal({tail_vocab, k_vocab}, mx::float32, 0.0f, 0.1f, mx::random::key(1750)),
+        mx::bfloat16);
+    Array x16 = mx::astype(
+        mx::random::normal({16, k_vocab}, mx::float32, 0.0f, 0.25f, mx::random::key(1751)),
+        mx::bfloat16);
+    mx::eval(w_vocab, x16);
+    mx::synchronize();
+
+    for (mx::Dtype out_dt : {mx::bfloat16, mx::float32}) {
+        std::vector<uintptr_t> poisoned_addrs;
+        {
+            std::vector<Array> poison;
+            poison.reserve(4);
+            for (int i = 0; i < 4; ++i) {
+                Array buf = mx::full({16, tail_vocab}, std::numeric_limits<float>::quiet_NaN(), out_dt);
+                mx::eval(buf);
+                poisoned_addrs.push_back(reinterpret_cast<uintptr_t>(buf.data<void>()));
+                poison.push_back(std::move(buf));
+            }
+            mx::synchronize();
+        }
+        const uint64_t before = dense_linear_wide_calls;
+        Array out = dense_linear_exact_metal(x16, w_vocab, out_dt);
+        mx::eval(out);
+        mx::synchronize();
+        check(dense_linear_wide_calls - before == 1,
+              "tail_vocab R=16 must hit wide kernel once");
+        const uintptr_t out_addr = reinterpret_cast<uintptr_t>(out.data<void>());
+        const bool reused = std::find(poisoned_addrs.begin(), poisoned_addrs.end(), out_addr) !=
+                            poisoned_addrs.end();
+        check(reused, "tail_vocab qNaN test must reuse a poisoned allocator buffer");
+        Array finite = mx::all(mx::isfinite(out));
+        mx::eval(finite);
+        check(finite.item<bool>(), "tail_vocab wide output must remain finite on recycled qNaN buffer");
+
+        std::vector<Array> serial_rows;
+        serial_rows.reserve(16);
+        for (int r = 0; r < 16; ++r) {
+            serial_rows.push_back(dense_linear_exact_metal(mx::slice(x16, {r, 0}, {r + 1, k_vocab}), w_vocab, out_dt));
+        }
+        Array serial = mx::concatenate(std::move(serial_rows), 0);
+        check(bits_equal(out, serial),
+              "tail_vocab N=200058 R=16 wide output must match m_rows=1 at 0 ULP");
     }
     std::cout << "PASS: dense_linear_exact_9_to_32_zero_ulp\n";
 }
