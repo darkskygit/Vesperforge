@@ -48,20 +48,19 @@ inline Array kda_layer_decode_batch(const Array& x, const KdaLayerWeights& weigh
         Array bl = mx::slice(b_raw, {lane, 0}, {lane + 1, num_heads});
 
         if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-            KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            KdaFusedResult fus = vf_bailing_kda_fused_metal(
                 ql, kl, vl, fl, bl,
                 st.conv_q, st.conv_k, st.conv_v,
                 weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-                weights.a_log, weights.dt_bias,
-                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, true);
-            auto [o_f32, next_rec] = vf_bailing_kda_recurrence_metal(
-                pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, st.recurrent, true, true);
-            st.conv_q = pre.next_cq;
-            st.conv_k = pre.next_ck;
-            st.conv_v = pre.next_cv;
-            st.recurrent = next_rec;
+                weights.a_log, weights.dt_bias, st.recurrent,
+                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
+                true, true, true);
+            st.conv_q = fus.next_cq;
+            st.conv_k = fus.next_ck;
+            st.conv_v = fus.next_cv;
+            st.recurrent = fus.state_out;
             gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
-                o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+                fus.o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
             continue;
         }
 
@@ -187,21 +186,20 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
         Array bl = single ? b_raw : mx::slice(b_raw, {s0, 0}, {s1, num_heads});
 
         if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-            KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            KdaFusedResult fus = vf_bailing_kda_fused_metal(
                 ql, kl, vl, fl, bl,
                 st.conv_q, st.conv_k, st.conv_v,
                 weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-                weights.a_log, weights.dt_bias,
-                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, true);
-            auto [o_f32, next_rec] = vf_bailing_kda_recurrence_metal(
-                pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, st.recurrent, true, true);
-            st.conv_q = pre.next_cq;
-            st.conv_k = pre.next_ck;
-            st.conv_v = pre.next_cv;
-            st.recurrent = next_rec;
+                weights.a_log, weights.dt_bias, st.recurrent,
+                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
+                true, true, true);
+            st.conv_q = fus.next_cq;
+            st.conv_k = fus.next_ck;
+            st.conv_v = fus.next_cv;
+            st.recurrent = fus.state_out;
             st.collect_roots(pending);
             gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
-                o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+                fus.o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
             continue;
         }
 
@@ -274,18 +272,15 @@ inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weigh
         rec.f_raw = std::move(fl);
         rec.b_raw = std::move(bl);
         if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
-            KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            KdaFusedResult fus = vf_bailing_kda_fused_metal(
                 rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw,
                 st.conv_q, st.conv_k, st.conv_v,
                 weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
-                weights.a_log, weights.dt_bias,
-                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, false);
-            auto [o_f32, unused_rec] = vf_bailing_kda_recurrence_metal(
-                pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta,
-                st.recurrent, false, true);
-            (void)unused_rec;
+                weights.a_log, weights.dt_bias, st.recurrent,
+                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound,
+                false, false, true);
             gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
-                o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+                fus.o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
         } else {
             auto [q_conv, unused_cq] = kda_causal_conv1d_silu(rec.q_raw, st.conv_q, weights.q_conv1d, k_conv);
             auto [k_conv_out, unused_ck] = kda_causal_conv1d_silu(rec.k_raw, st.conv_k, weights.k_conv1d, k_conv);

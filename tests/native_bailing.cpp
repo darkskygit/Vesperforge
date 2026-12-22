@@ -12,6 +12,7 @@
 #include "bailing_snapshot.hpp"
 
 #include <mlx/config.h>
+#include <mlx/memory.h>
 
 #include <algorithm>
 #include <bit>
@@ -2161,6 +2162,395 @@ void test_moe_weighted_sum_fused_parity() {
     std::cout << "PASS test_moe_weighted_sum_fused_parity\n";
 }
 
+void test_kda_fused_prework_recurrence_parity() {
+    check(mx::default_device() == mx::Device::gpu,
+          "test_kda_fused_prework_recurrence_parity requires GPU");
+    check(kda_fused_env_enabled(),
+          "VESPERFORGE_BAILING_KDA_FUSED must be enabled for fused KDA parity test");
+
+    constexpr int D = 128;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
+    constexpr float eps = 1e-6f;
+    constexpr float lb = -5.0f;
+    std::mt19937 rng(20261223);
+
+    struct KdaCaseInputs {
+        Array q_raw, k_raw, v_raw, f_raw, b_raw;
+        Array conv_q, conv_k, conv_v;
+        Array w_q, w_k, w_v;
+        Array a_log, dt_bias, state_in;
+        KdaCaseInputs()
+            : q_raw(0.0f), k_raw(0.0f), v_raw(0.0f), f_raw(0.0f), b_raw(0.0f),
+              conv_q(0.0f), conv_k(0.0f), conv_v(0.0f),
+              w_q(0.0f), w_k(0.0f), w_v(0.0f),
+              a_log(0.0f), dt_bias(0.0f), state_in(0.0f) {}
+    };
+
+    auto make_case = [&](int T, int H) -> KdaCaseInputs {
+        const int P = H * D;
+        KdaCaseInputs in;
+        in.q_raw = rand_bf16({T, P}, rng, 0.5f);
+        in.k_raw = rand_bf16({T, P}, rng, 0.5f);
+        in.v_raw = rand_bf16({T, P}, rng, 0.5f);
+        in.f_raw = rand_bf16({T, P}, rng, 1.0f);
+        in.b_raw = rand_bf16({T, H}, rng, 1.0f);
+        in.conv_q = rand_bf16({3, P}, rng, 0.5f);
+        in.conv_k = rand_bf16({3, P}, rng, 0.5f);
+        in.conv_v = rand_bf16({3, P}, rng, 0.5f);
+        in.w_q = rand_bf16({P, 4}, rng, 0.5f);
+        in.w_k = rand_bf16({P, 4}, rng, 0.5f);
+        in.w_v = rand_bf16({P, 4}, rng, 0.5f);
+        in.a_log = rand_f32({H}, rng, 1.0f);
+        in.dt_bias = rand_f32({P}, rng, 1.0f);
+        in.state_in = rand_f32({H, D, D}, rng, 0.2f);
+        mx::eval({in.q_raw, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+                  in.conv_q, in.conv_k, in.conv_v, in.w_q, in.w_k, in.w_v,
+                  in.a_log, in.dt_bias, in.state_in});
+        return in;
+    };
+
+    auto check_against_stock = [&](const KdaCaseInputs& in, int H,
+                                   bool write_conv, bool write_s, bool write_y,
+                                   bool expect_qkd_vfuse, bool expect_stock_fused,
+                                   const std::string& label, bool require_finite = true) {
+        const uint64_t qkd_before = kda_qkd_vfuse_dispatch_count();
+        const uint64_t stock_before = kda_stock_fused_dispatch_count();
+        KdaFusedResult fus = vf_bailing_kda_fused_metal(
+            in.q_raw, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+            in.conv_q, in.conv_k, in.conv_v,
+            in.w_q, in.w_k, in.w_v, in.a_log, in.dt_bias, in.state_in,
+            H, D, q_scale, eps, lb, write_conv, write_s, write_y);
+        check(kda_qkd_vfuse_dispatch_count() == qkd_before + (expect_qkd_vfuse ? 1u : 0u),
+              label + " qkd_vfuse dispatch count mismatch");
+        check(kda_stock_fused_dispatch_count() == stock_before + (expect_stock_fused ? 1u : 0u),
+              label + " stock_fused dispatch count mismatch");
+
+        KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            in.q_raw, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+            in.conv_q, in.conv_k, in.conv_v,
+            in.w_q, in.w_k, in.w_v, in.a_log, in.dt_bias,
+            H, D, q_scale, eps, lb, write_conv);
+        auto [y_ref, s_ref] = vf_bailing_kda_recurrence_metal(
+            pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, in.state_in, write_s, write_y);
+
+        if (write_y) {
+            if (require_finite) {
+                check(mx::all(mx::isfinite(fus.o_f32)).item<bool>(), label + " o_f32 must be finite");
+            }
+            check(bits_equal(fus.o_f32, y_ref), label + " o_f32 0-ULP mismatch");
+        }
+        if (write_s) {
+            if (require_finite) {
+                check(mx::all(mx::isfinite(fus.state_out)).item<bool>(), label + " state_out must be finite");
+            }
+            check(bits_equal(fus.state_out, s_ref), label + " state_out 0-ULP mismatch");
+        }
+        if (write_conv) {
+            check(bits_equal(fus.next_cq, pre.next_cq), label + " next_cq 0-ULP mismatch");
+            check(bits_equal(fus.next_ck, pre.next_ck), label + " next_ck 0-ULP mismatch");
+            check(bits_equal(fus.next_cv, pre.next_cv), label + " next_cv 0-ULP mismatch");
+        }
+    };
+
+    // 1. T=0 empty guard and fail-closed shape/dtype validation.
+    {
+        auto in0 = make_case(0, 32);
+        const uint64_t qkd_before = kda_qkd_vfuse_dispatch_count();
+        const uint64_t stock_before = kda_stock_fused_dispatch_count();
+        KdaFusedResult r0 = vf_bailing_kda_fused_metal(
+            in0.q_raw, in0.k_raw, in0.v_raw, in0.f_raw, in0.b_raw,
+            in0.conv_q, in0.conv_k, in0.conv_v,
+            in0.w_q, in0.w_k, in0.w_v, in0.a_log, in0.dt_bias, in0.state_in,
+            32, D, q_scale, eps, lb, true, true, true);
+        check(kda_qkd_vfuse_dispatch_count() == qkd_before, "T=0 must not dispatch qkd_vfuse");
+        check(kda_stock_fused_dispatch_count() == stock_before, "T=0 must not dispatch stock_fused");
+        check(r0.o_f32.shape(0) == 0 && r0.o_f32.shape(1) == 32 && r0.o_f32.shape(2) == D,
+              "T=0 o_f32 shape mismatch");
+        check(bits_equal(r0.state_out, in0.state_in), "T=0 must preserve state_in");
+        check(bits_equal(r0.next_cq, in0.conv_q), "T=0 must preserve conv_q");
+        check(bits_equal(r0.next_ck, in0.conv_k), "T=0 must preserve conv_k");
+        check(bits_equal(r0.next_cv, in0.conv_v), "T=0 must preserve conv_v");
+
+        auto bad_shape = make_case(4, 32);
+        bool threw_shape = false;
+        try {
+            (void)vf_bailing_kda_fused_metal(
+                bad_shape.q_raw, bad_shape.k_raw, bad_shape.v_raw, bad_shape.f_raw,
+                mx::zeros({4, 16}, mx::bfloat16),
+                bad_shape.conv_q, bad_shape.conv_k, bad_shape.conv_v,
+                bad_shape.w_q, bad_shape.w_k, bad_shape.w_v,
+                bad_shape.a_log, bad_shape.dt_bias, bad_shape.state_in,
+                32, D, q_scale, eps, lb, true, true, true);
+        } catch (const std::invalid_argument&) {
+            threw_shape = true;
+        }
+        check(threw_shape, "invalid b_raw shape must throw std::invalid_argument");
+
+        bool threw_dtype = false;
+        try {
+            (void)vf_bailing_kda_fused_metal(
+                mx::zeros({4, 32 * D}, mx::int32),
+                bad_shape.k_raw, bad_shape.v_raw, bad_shape.f_raw, bad_shape.b_raw,
+                bad_shape.conv_q, bad_shape.conv_k, bad_shape.conv_v,
+                bad_shape.w_q, bad_shape.w_k, bad_shape.w_v,
+                bad_shape.a_log, bad_shape.dt_bias, bad_shape.state_in,
+                32, D, q_scale, eps, lb, true, true, true);
+        } catch (const std::invalid_argument&) {
+            threw_dtype = true;
+        }
+        check(threw_dtype, "non-floating q_raw dtype must throw std::invalid_argument");
+    }
+
+    // 2. Full parity across T in {1, 4, 63, 64, 77, 129} (H=32) plus H=64 (CB=128) at T=64.
+    check(kda_qkd_vfuse_probe_once(32), "QKD+percore_v runtime probe must pass for CB=32");
+    check(kda_qkd_vfuse_probe_once(128), "QKD+percore_v runtime probe must pass for CB=128");
+    for (int T : {1, 4, 63, 64, 77, 129}) {
+        auto in = make_case(T, 32);
+        const bool is_prefill = (T >= 64);
+        check_against_stock(in, 32, true, true, true, is_prefill, !is_prefill,
+                            "H=32 T=" + std::to_string(T));
+    }
+    {
+        auto in64 = make_case(64, 64);
+        check_against_stock(in64, 64, true, true, true, true, false, "H=64 T=64 CB=128");
+    }
+
+    // 2b. Chunked 64 + 13 prefill (percore_v then stock_fused) matches one-shot 77 at 0 ULP.
+    {
+        constexpr int H = 32;
+        constexpr int P = H * D;
+        auto in77 = make_case(77, H);
+        KdaFusedResult oneshot = vf_bailing_kda_fused_metal(
+            in77.q_raw, in77.k_raw, in77.v_raw, in77.f_raw, in77.b_raw,
+            in77.conv_q, in77.conv_k, in77.conv_v,
+            in77.w_q, in77.w_k, in77.w_v, in77.a_log, in77.dt_bias, in77.state_in,
+            H, D, q_scale, eps, lb, true, true, true);
+
+        const uint64_t qkd_before = kda_qkd_vfuse_dispatch_count();
+        const uint64_t stock_before = kda_stock_fused_dispatch_count();
+        KdaFusedResult chunk0 = vf_bailing_kda_fused_metal(
+            mx::slice(in77.q_raw, {0, 0}, {64, P}),
+            mx::slice(in77.k_raw, {0, 0}, {64, P}),
+            mx::slice(in77.v_raw, {0, 0}, {64, P}),
+            mx::slice(in77.f_raw, {0, 0}, {64, P}),
+            mx::slice(in77.b_raw, {0, 0}, {64, H}),
+            in77.conv_q, in77.conv_k, in77.conv_v,
+            in77.w_q, in77.w_k, in77.w_v, in77.a_log, in77.dt_bias, in77.state_in,
+            H, D, q_scale, eps, lb, true, true, true);
+        KdaFusedResult chunk1 = vf_bailing_kda_fused_metal(
+            mx::slice(in77.q_raw, {64, 0}, {77, P}),
+            mx::slice(in77.k_raw, {64, 0}, {77, P}),
+            mx::slice(in77.v_raw, {64, 0}, {77, P}),
+            mx::slice(in77.f_raw, {64, 0}, {77, P}),
+            mx::slice(in77.b_raw, {64, 0}, {77, H}),
+            chunk0.next_cq, chunk0.next_ck, chunk0.next_cv,
+            in77.w_q, in77.w_k, in77.w_v, in77.a_log, in77.dt_bias, chunk0.state_out,
+            H, D, q_scale, eps, lb, true, true, true);
+        check(kda_qkd_vfuse_dispatch_count() == qkd_before + 1u,
+              "chunk0 T=64 must dispatch qkd_vfuse");
+        check(kda_stock_fused_dispatch_count() == stock_before + 1u,
+              "chunk1 T=13 must dispatch stock_fused");
+        Array chunked_y = mx::concatenate({chunk0.o_f32, chunk1.o_f32}, 0);
+        check(bits_equal(chunked_y, oneshot.o_f32), "64+13 vs 77 o_f32 0-ULP mismatch");
+        check(bits_equal(chunk1.state_out, oneshot.state_out), "64+13 vs 77 state_out 0-ULP mismatch");
+        check(bits_equal(chunk1.next_cq, oneshot.next_cq), "64+13 vs 77 next_cq 0-ULP mismatch");
+        check(bits_equal(chunk1.next_ck, oneshot.next_ck), "64+13 vs 77 next_ck 0-ULP mismatch");
+        check(bits_equal(chunk1.next_cv, oneshot.next_cv), "64+13 vs 77 next_cv 0-ULP mismatch");
+    }
+
+    // 3. Verify (write_state=0, write_conv=0) and replay (write_y=0) for stock-fused and percore-v paths.
+    {
+        auto in4 = make_case(4, 32);
+        check_against_stock(in4, 32, false, false, true, false, true, "T=4 verify");
+        check_against_stock(in4, 32, true, true, false, false, true, "T=4 replay");
+
+        auto in77 = make_case(77, 32);
+        check_against_stock(in77, 32, false, false, true, true, false, "T=77 verify");
+        check_against_stock(in77, 32, true, true, false, true, false, "T=77 replay");
+    }
+
+    // 4. Offset slice views (row and column offsets) for stock-fused (T=4) and percore-v (T=77) paths.
+    for (int T : {4, 77}) {
+        constexpr int H = 32;
+        constexpr int P = H * D;
+        const bool is_prefill = (T >= 64);
+        auto base = make_case(T + 9, H);
+        Array big_q = rand_bf16({T + 9, P + 19}, rng, 0.5f);
+        Array big_k = rand_bf16({T + 9, P + 19}, rng, 0.5f);
+        Array big_v = rand_bf16({T + 9, P + 19}, rng, 0.5f);
+        Array big_f = rand_bf16({T + 9, P + 19}, rng, 1.0f);
+        Array big_b = rand_bf16({T + 9, H + 7}, rng, 1.0f);
+        mx::eval({big_q, big_k, big_v, big_f, big_b});
+
+        KdaCaseInputs sliced = base;
+        sliced.q_raw = mx::slice(big_q, {5, 7}, {5 + T, 7 + P});
+        sliced.k_raw = mx::slice(big_k, {5, 7}, {5 + T, 7 + P});
+        sliced.v_raw = mx::slice(big_v, {5, 7}, {5 + T, 7 + P});
+        sliced.f_raw = mx::slice(big_f, {5, 7}, {5 + T, 7 + P});
+        sliced.b_raw = mx::slice(big_b, {5, 3}, {5 + T, 3 + H});
+        check_against_stock(sliced, H, true, true, true, is_prefill, !is_prefill,
+                            "offset slice T=" + std::to_string(T));
+    }
+
+    // 5. Special values: finite zeros, -0.0f, and qNaN propagation parity.
+    for (int T : {4, 64}) {
+        constexpr int H = 4;
+        constexpr int P = H * D;
+        const bool is_prefill = (T >= 64);
+        auto in = make_case(T, H);
+        std::vector<float> z_buf(static_cast<size_t>(T) * static_cast<size_t>(P), -0.0f);
+        in.q_raw = mx::astype(Array(z_buf.data(), {T, P}, mx::float32), mx::bfloat16);
+        in.v_raw = mx::astype(Array(z_buf.data(), {T, P}, mx::float32), mx::bfloat16);
+        mx::eval({in.q_raw, in.v_raw});
+        check_against_stock(in, H, true, true, true, is_prefill, !is_prefill,
+                            "signed-zero T=" + std::to_string(T), true);
+
+        std::vector<float> nan_buf(static_cast<size_t>(T) * static_cast<size_t>(P), 0.25f);
+        nan_buf[0] = std::numeric_limits<float>::quiet_NaN();
+        nan_buf[static_cast<size_t>(P) + 17] = std::numeric_limits<float>::quiet_NaN();
+        in.v_raw = mx::astype(Array(nan_buf.data(), {T, P}, mx::float32), mx::bfloat16);
+        mx::eval(in.v_raw);
+        check_against_stock(in, H, true, true, true, is_prefill, !is_prefill,
+                            "qNaN T=" + std::to_string(T), false);
+    }
+
+    // 6. Recycled qNaN buffer pool reuse with uintptr_t address hit verification.
+    for (int T : {4, 64}) {
+        constexpr int H = 32;
+        const bool is_prefill = (T >= 64);
+        auto in = make_case(T, H);
+        KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            in.q_raw, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+            in.conv_q, in.conv_k, in.conv_v,
+            in.w_q, in.w_k, in.w_v, in.a_log, in.dt_bias,
+            H, D, q_scale, eps, lb, true);
+        auto [y_ref, s_ref] = vf_bailing_kda_recurrence_metal(
+            pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, in.state_in, true, true);
+        mx::eval({y_ref, s_ref, pre.next_cq, pre.next_ck, pre.next_cv});
+        mx::synchronize();
+
+        std::set<uintptr_t> poisoned;
+        mx::clear_cache();
+        {
+            const std::vector<float> nan_host(
+                static_cast<size_t>(T) * static_cast<size_t>(H) * static_cast<size_t>(D),
+                std::numeric_limits<float>::quiet_NaN());
+            std::vector<Array> junk;
+            junk.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                junk.push_back(Array(nan_host.data(), {T, H, D}, mx::float32));
+            }
+            mx::eval(junk);
+            mx::synchronize();
+            for (const auto& arr : junk) {
+                poisoned.insert(reinterpret_cast<uintptr_t>(arr.data<void>()));
+            }
+        }
+
+        const uint64_t qkd_before = kda_qkd_vfuse_dispatch_count();
+        const uint64_t stock_before = kda_stock_fused_dispatch_count();
+        KdaFusedResult fus = vf_bailing_kda_fused_metal(
+            in.q_raw, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+            in.conv_q, in.conv_k, in.conv_v,
+            in.w_q, in.w_k, in.w_v, in.a_log, in.dt_bias, in.state_in,
+            H, D, q_scale, eps, lb, true, true, true);
+        mx::eval({fus.o_f32, fus.state_out, fus.next_cq, fus.next_ck, fus.next_cv});
+        mx::synchronize();
+        check(kda_qkd_vfuse_dispatch_count() == qkd_before + (is_prefill ? 1u : 0u),
+              "qNaN pool qkd_vfuse dispatch mismatch T=" + std::to_string(T));
+        check(kda_stock_fused_dispatch_count() == stock_before + (!is_prefill ? 1u : 0u),
+              "qNaN pool stock_fused dispatch mismatch T=" + std::to_string(T));
+        check(poisoned.contains(reinterpret_cast<uintptr_t>(fus.o_f32.data<void>())),
+              "qNaN pool test o_f32 did not reuse a freed poisoned buffer T=" + std::to_string(T));
+        check(mx::all(mx::isfinite(fus.o_f32)).item<bool>(),
+              "qNaN pool test o_f32 must be finite T=" + std::to_string(T));
+        check(bits_equal(fus.o_f32, y_ref),
+              "qNaN pool test o_f32 0-ULP mismatch T=" + std::to_string(T));
+        check(bits_equal(fus.state_out, s_ref),
+              "qNaN pool test state_out 0-ULP mismatch T=" + std::to_string(T));
+    }
+
+    // 7. Deterministic single-CB MLX peak memory reduction assertion (T=64, H=32, 2 layers in 1 CB).
+    {
+        constexpr int T = 64;
+        constexpr int H = 32;
+        constexpr int layers = 2;
+        auto in = make_case(T, H);
+        Array g_raw = rand_bf16({T, H * D}, rng, 1.0f);
+        Array o_norm = rand_bf16({D}, rng, 1.0f);
+        mx::eval({g_raw, o_norm});
+        mx::synchronize();
+
+        auto run_stock_cb = [&]() {
+            std::vector<Array> roots;
+            roots.reserve(layers * 4 + 1);
+            Array cur_q = in.q_raw;
+            for (int l = 0; l < layers; ++l) {
+                KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+                    cur_q, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+                    in.conv_q, in.conv_k, in.conv_v,
+                    in.w_q, in.w_k, in.w_v, in.a_log, in.dt_bias,
+                    H, D, q_scale, eps, lb, true);
+                auto [o_f32, next_rec] = vf_bailing_kda_recurrence_metal(
+                    pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, in.state_in, true, true);
+                cur_q = vf_bailing_kda_output_gate_metal(o_f32, g_raw, o_norm, H, D, eps);
+                roots.push_back(next_rec);
+                roots.push_back(pre.next_cq);
+                roots.push_back(pre.next_ck);
+                roots.push_back(pre.next_cv);
+            }
+            roots.push_back(cur_q);
+            mx::eval(roots);
+        };
+
+        auto run_fused_cb = [&]() {
+            std::vector<Array> roots;
+            roots.reserve(layers * 4 + 1);
+            Array cur_q = in.q_raw;
+            for (int l = 0; l < layers; ++l) {
+                KdaFusedResult fus = vf_bailing_kda_fused_metal(
+                    cur_q, in.k_raw, in.v_raw, in.f_raw, in.b_raw,
+                    in.conv_q, in.conv_k, in.conv_v,
+                    in.w_q, in.w_k, in.w_v, in.a_log, in.dt_bias, in.state_in,
+                    H, D, q_scale, eps, lb, true, true, true);
+                cur_q = vf_bailing_kda_output_gate_metal(fus.o_f32, g_raw, o_norm, H, D, eps);
+                roots.push_back(fus.state_out);
+                roots.push_back(fus.next_cq);
+                roots.push_back(fus.next_ck);
+                roots.push_back(fus.next_cv);
+            }
+            roots.push_back(cur_q);
+            mx::eval(roots);
+        };
+
+        // Warmup once so shader compilation does not affect peak readings.
+        run_stock_cb();
+        mx::synchronize();
+        run_fused_cb();
+        mx::synchronize();
+
+        auto measure_delta = [](auto&& fn) -> size_t {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            fn();
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            return peak > active ? (peak - active) : 0;
+        };
+
+        const size_t stock_delta = measure_delta(run_stock_cb);
+        const size_t fused_delta = measure_delta(run_fused_cb);
+        // Each layer drops 1 MiB of FP32 v_out at T=64 (2 MiB total across 2 layers).
+        check(stock_delta > fused_delta && (stock_delta - fused_delta) >= 1536u * 1024u,
+              "single-CB peak reduction below expected floor: stock=" +
+                  std::to_string(stock_delta) + " fused=" + std::to_string(fused_delta));
+    }
+
+    std::cout << "PASS test_kda_fused_prework_recurrence_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2188,6 +2578,7 @@ int main() {
     test_want_readout_parity();
     test_kda_percore_prefill_parity();
     test_moe_weighted_sum_fused_parity();
+    test_kda_fused_prework_recurrence_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }
