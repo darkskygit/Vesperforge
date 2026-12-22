@@ -201,7 +201,7 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
         fn copy_batch(
             &mut self,
             lanes: &[(usize, u32, usize)],
-        ) -> Result<Vec<CopyStep>, TextError> {
+        ) -> Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
             if lanes.len() >= 2 {
                 self.copy_batch_calls.fetch_add(1, Ordering::Relaxed);
             }
@@ -353,7 +353,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> { self.inner.mtp_draft_batch(lanes) }
         fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> { self.inner.mtp_verify(lanes) }
         fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError> { self.inner.copy_step(slot, token, max_rows) }
-        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> { self.inner.copy_batch(lanes) }
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> { self.inner.copy_batch(lanes) }
         fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> { self.inner.restart_snapshot_prefill(slot) }
         fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> { self.inner.capture(slot, ragged) }
         fn evict(&mut self) -> u64 { self.inner.evict() }

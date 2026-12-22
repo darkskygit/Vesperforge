@@ -2026,7 +2026,7 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
         fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
             self.inner.copy_step(slot, token, max_rows)
         }
-        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<CopyStep>, TextError> {
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
             if lanes.len() >= 2 {
                 self.copy_batch_calls.fetch_add(1, Ordering::Relaxed);
             }

@@ -34,7 +34,7 @@ inline int resolve_dspark_batch_k(const char* override_k, size_t width, bool tre
         return end != override_k && *end == '\0' && value >= 0 ? static_cast<int>(std::min(value, 5L)) : 0;
     }
     constexpr uint64_t gib = 1ULL << 30;
-    return width >= 3 && width <= 4 && trellis && gpu_cores > 32 &&
+    return width >= 2 && width <= 4 && trellis && gpu_cores > 32 &&
            physical_bytes >= 192 * gib && working_set_bytes >= 160 * gib ? 3 : 0;
 }
 

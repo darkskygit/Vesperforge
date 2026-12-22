@@ -205,14 +205,14 @@ draft ceiling.
 Greedy decode with two to 32 lanes verifies copy or neural DSpark drafts in
 one trunk pass. It can verify up to 128 rows total, including one current
 token per lane, at 0 ULP against single-row target decode in `exact` and
-`auto`. Cohorts of two to four lanes share up to sixteen rows for copy drafts
-on the exact decode plan and when batched neural DSpark is enabled (see the
-batched DSpark defaults below). A lane first checks a
-six-token suffix against its existing
-history ring. On the default copy-only path, matched lanes receive one draft
-each in rotating order before any lane receives another, a lane can request
-more drafts after it keeps all its drafts on the previous tick, and drafts fit
-within the KV slab capacity of the next plain decode. Sparse attention on
+`auto`. Exact Trellis cohorts of two to four lanes share up to 16 verify rows.
+Each lane first checks a six-token suffix against its history. The scheduler
+gives matched lanes one draft each in rotating order before lending unused
+rows to longer proposals. Each lane can use rows left after the other anchors within its
+output budget, context, SWA slack and the KV slab capacity of the next plain
+decode. A lane can grow its copy window after a hit. When neural drafting
+finds a prefix in history, the lane can continue it with copy tokens.
+Sparse attention on
 compression layers packs up to 16 rows and 26 distinct KV buffers per QK
 first-pass dispatch, and fuses up to 8 QK chunks per wide PV second-pass
 dispatch. QK pads the final 64-slot block with negative infinity scores and
@@ -224,13 +224,9 @@ see the full set of rows. The verifier commits or rolls back
 the target and DSpark state as a cohort. A miss across the whole
 cohort uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that
 path on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a
-prefix of 3 to 16 tokens. `VESPERFORGE_DSV41_BATCH_ROW_BUDGET=6..16` sets the
-copy-only budget of two to four lanes when the decode plan is exact, as it is by
-default in `exact` and `auto`. The default is 16 rows, and a lane drafts up to
-four tokens. Set 6 to compare with the narrow budget, where a lane drafts up to
-three tokens in a cohort of two and up to two in a cohort of three or four. Between
-them a lane drafts up to `ceil(rows / lanes)` tokens within those limits. An
-explicit candidate such as `Plan::C_DS41_VERIFY_NAX` always uses 6 rows.
+prefix of 3 to 16 tokens. Affine copy batches use their fixed per-lane draft
+caps by default. An explicit decode candidate such as
+`Plan::C_DS41_VERIFY_NAX` keeps the narrow copy policy.
 The `auto` plan can combine those chunks in a shared-weight prefill cohort.
 For sorted routed prefill with at least 64 rows per lane, qualified NAX
 kernels use counting route sort (`glm_prefill_moe::route_maps_weighted`) and
@@ -409,7 +405,7 @@ cutoff `0.15` on the cumulative confidence product of the drafts so far)
 after checking the `0 ms` n-gram copy cache (`0 ULP` verification, controlled by
 `VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,
 `VESPERFORGE_DSV41_DSPARK_CONF`, `VESPERFORGE_DSV41_COPY_EXT_MAX`, and
-`VESPERFORGE_DSV41_DSPARK_BATCH_K`). For cohorts of three or four lanes,
+`VESPERFORGE_DSV41_DSPARK_BATCH_K`). For cohorts of two to four lanes,
 Trellis checkpoints default to three drafts per lane when Metal reports more
 than 32 GPU cores, at least `192 GiB` of physical memory and a recommended
 Metal working set of at least `160 GiB`. The loader still checks live wired capacity and
@@ -443,10 +439,8 @@ through 32 rows. Wider prefill uses `matmul`, sorted expert gathers, linear-time
 light-cone pruning, and intermediate chunk unembed skipping. The optional three
 layer DSpark head uses Split-K non-causal BF16 attention with a fixed
 16,384-token Pre-RoPE L1 sliding-window ring, a zero-sync rank 256 Markov RNN,
-and a 2-pass monotonic fused argmax readout. Batched DSpark proposes and verifies `W=2..4`
-active streams together within the 16-row exact unsorted MoE ceiling (up to 8,
-5, or 4 rows per lane at `W=2`, `3`, or `4`) so multi-stream decoding keeps
-0-ULP parity with `W=1`. Prefill disables this head for prompts of 262,144
+and a 2-pass monotonic fused argmax readout. Batched DSpark proposes for `W=2..4` active streams together. The target
+verifies the retained neural and history drafts in one exact decode cohort. Prefill disables this head for prompts of 262,144
 tokens or more. Decode keeps the prefill decision as the sequence grows. Memory
 savepoints retain ring handles, and speculative rejection truncates KV and
 rebuilds convolution state from the accepted prefix. Disk prompt snapshots

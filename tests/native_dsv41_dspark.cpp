@@ -1349,9 +1349,67 @@ void test_batched_dspark_cohort_verify_and_rollback() {
         std::puts("[DSpark] 32-lane zero-draft exception and retry keep logits and rings at 0 ULP");
     }
 
-    // Part B: End-to-end W=2, 4, 8, 16 and 32 batched DSpark propose + verify loop (including mixed
+    for (const auto& widths : {std::vector{13, 3}, std::vector{12, 3, 1}, std::vector{11, 3, 1, 1}}) {
+        const size_t width = widths.size();
+        std::vector<Session> batch;
+        batch.reserve(width);
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<std::vector<uint32_t>> expected(width);
+        std::vector<std::vector<Array>> expected_logits(width);
+        std::vector<VerifyCohortLane> lanes(width);
+        for (size_t i = 0; i < width; ++i) {
+            Session serial(cfg);
+            auto& actual = batch.emplace_back(cfg);
+            std::vector<Array> serial_seed, batch_seed;
+            const std::vector<PrefillSegment> prefill{{
+                .tokens = prompts[i], .flush_cone = true, .emit_logits = true,
+            }};
+            std::vector<Session*> serial_lane{&serial}, batch_lane{&actual};
+            forward_prefill_cohort(model, serial_lane, prefill, nullptr, vf::precision::exact, false, serial_seed);
+            forward_prefill_cohort(model, batch_lane, prefill, nullptr, vf::precision::exact, false, batch_seed);
+            auto readout = vf::verify_readout(serial_seed[0]);
+            mx::eval(readout);
+            uint32_t next = readout.data<uint32_t>()[1];
+            for (int row = 0; row <= widths[i]; ++row) {
+                if (row < widths[i]) inputs[i].push_back(static_cast<int32_t>(next));
+                Array logits(0.0f);
+                forward_decode_batch(model, serial_lane, {static_cast<int32_t>(next)}, nullptr, nullptr,
+                                     vf::precision::exact, logits, true);
+                readout = vf::verify_readout(logits);
+                mx::eval(readout);
+                next = readout.data<uint32_t>()[1];
+                expected[i].push_back(next);
+                expected_logits[i].push_back(logits);
+            }
+            if (i == 1) inputs[i][2] = (inputs[i][2] + 1) % cfg.vocab_size;
+            lanes[i] = {&actual, inputs[i], {}, widths[i], {}};
+        }
+        Array logits(0.0f);
+        const auto steps = forward_verify_cohort(model, lanes, nullptr, vf::precision::exact, &logits, true);
+        int offset = 0;
+        for (size_t i = 0; i < width; ++i) {
+            const auto& step = steps[i];
+            const uint32_t count = i == 1 ? 2 : static_cast<uint32_t>(widths[i]);
+            require(step.count == count && step.accepted == count - 1, "expanded verify acceptance");
+            require(batch[i].cursor == static_cast<int>(prompts[i].size() + count), "expanded verify cursor");
+            for (uint32_t j = 0; j < count; ++j) {
+                const int row = offset + static_cast<int>(j);
+                require(step.emitted[j] == expected[i][j], "expanded verify token");
+                assert_exact_f32(mx::slice(logits, {row, 0}, {row + 1, cfg.vocab_size}),
+                                 expected_logits[i][j], "expanded verify retained logits");
+            }
+            Array after(0.0f);
+            std::vector<Session*> batch_lane{&batch[i]};
+            forward_decode_batch(model, batch_lane, {static_cast<int32_t>(step.emitted[count - 1])},
+                                 nullptr, nullptr, vf::precision::exact, after, true);
+            assert_exact_f32(after, expected_logits[i][count], "expanded verify rollback logits");
+            offset += widths[i];
+        }
+    }
+
+    // Part B: End-to-end W=2, 3, 4, 8, 16 and 32 batched DSpark propose + verify loop (including mixed
     // copy-style draft on lane 0 and neural DSpark on lanes 1..W-1) matches serial decode 100%.
-    for (size_t width : {2u, 4u, 8u, 16u, 32u}) {
+    for (size_t width : {2u, 3u, 4u, 8u, 16u, 32u}) {
         std::vector<Session> refs, batch;
         refs.reserve(width);
         batch.reserve(width);

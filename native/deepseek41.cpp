@@ -2178,7 +2178,8 @@ std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
             throw std::invalid_argument("invalid DeepSeek cohort verify session");
         }
         const int ring_slack = lane.session->config.swa_ring_size - lane.session->config.window_size;
-        if (lane.tokens.empty() || lane.tokens.size() > MAX_VERIFY_ROWS_PER_LANE || lane.max_emit <= 0 ||
+        if (lane.tokens.empty() || lane.tokens.size() > (lanes.size() <= MAX_PREFILL_LANES
+                ? MAX_VERIFY_ROWS_PER_LANE : MAX_WIDE_VERIFY_ROWS_PER_LANE) || lane.max_emit <= 0 ||
             static_cast<int>(lane.tokens.size()) > ring_slack ||
             (!lane.is_image.empty() && lane.is_image.size() != lane.tokens.size()) ||
             lane.tokens.size() > static_cast<size_t>(MAX_COHORT_VERIFY_ROWS - total_rows)) {

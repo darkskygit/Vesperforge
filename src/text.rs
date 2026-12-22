@@ -4196,20 +4196,26 @@ impl TextModel {
                 "invalid DeepSeek or Inkling 2 copy batch width".into(),
             ));
         }
-        let max_rows = match self.kind {
-            ModelKind::Inkling2 => match lanes.len() {
+        let mut plans = [Plan::EXACT; MAX_DEEPSEEK_DECODE_LANES];
+        for (plan, (session, _, _)) in plans.iter_mut().zip(lanes.iter()) {
+            *plan = session.plan;
+        }
+        let plan = resolve_decode_batch_plan(&plans[..width], |i| lanes[i].0.guard_nax_width)?;
+        let plan = if self.kind == ModelKind::Inkling2 { plan.for_decode() } else { plan };
+        if self.kind == ModelKind::Inkling2 && !plan.without(Plan::C_VERIFY_NAX_SDPA).is_exact() {
+            return Err(TextError::other(
+                "Inkling 2 DSpark batch accepts only the exact plan or C_VERIFY_NAX_SDPA".into(),
+            ));
+        }
+        let max_rows = if self.kind == ModelKind::Inkling2 {
+            match width {
                 2 => 8,
                 3 => 5,
                 _ => 4,
-            },
-            _ => match lanes.len() {
-                2 => 6,
-                3 => 5,
-                // A budget of 13 rows or more lets one of four lanes verify four drafts.
-                4 if crate::load_policy::deepseek41_copy_batch_rows() >= 13 => 5,
-                4 => 4,
-                _ => 6,
-            },
+            }
+        } else {
+            // SAFETY: The model is live and this call only reads its routing policy.
+            unsafe { vf_dsv41_copy_batch_max_rows(self.native.as_ptr(), width, plan.bits()) as usize }
         };
         let mut inputs = [NativeDeepSeekCopyBatchLane::default(); MAX_DEEPSEEK_DECODE_LANES];
         let mut caps = [0usize; MAX_DEEPSEEK_DECODE_LANES];
@@ -4231,7 +4237,14 @@ impl TextModel {
                 .next_position
                 .checked_add(cap as i32)
                 .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
-            let projected = session.consumed + cap;
+            // Lanes that borrow rows restrict speculative suffixes to the KV
+            // capacity needed by the anchor.
+            let growth_rows = if self.kind == ModelKind::DeepSeek41 && max_rows == DEEPSEEK_COPY_ROWS {
+                cap.min(1)
+            } else {
+                cap
+            };
+            let projected = session.consumed + growth_rows;
             max_projected = max_projected.max(projected);
             growth += session.projected_kv_growth(session.consumed, projected);
             *input = NativeDeepSeekCopyBatchLane {
@@ -4239,17 +4252,6 @@ impl TextModel {
                 token: *token,
                 max_emit: cap as i32,
             };
-        }
-        let mut plans = [Plan::EXACT; MAX_DEEPSEEK_DECODE_LANES];
-        for (plan, (session, _, _)) in plans.iter_mut().zip(lanes.iter()) {
-            *plan = session.plan;
-        }
-        let plan = resolve_decode_batch_plan(&plans[..width], |i| lanes[i].0.guard_nax_width)?;
-        let plan = if self.kind == ModelKind::Inkling2 { plan.for_decode() } else { plan };
-        if self.kind == ModelKind::Inkling2 && !plan.without(Plan::C_VERIFY_NAX_SDPA).is_exact() {
-            return Err(TextError::other(
-                "Inkling 2 DSpark batch accepts only the exact plan or C_VERIFY_NAX_SDPA".into(),
-            ));
         }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
 
@@ -8688,7 +8690,7 @@ pub(crate) struct NativeDeepSeekCopyBatchLane {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct DeepSeekCopyBatchStep {
-    emitted: [u32; 8],
+    emitted: [u32; DEEPSEEK_COPY_ROWS],
     count: u32,
     drafted: u32,
     accepted: u32,
@@ -8704,7 +8706,7 @@ impl DeepSeekCopyBatchStep {
         1 + self.drafted as usize
     }
 
-    pub fn into_copy_step(self) -> CopyStep {
+    pub fn into_copy_step(self) -> DeepSeekCopyStep {
         CopyStep { tokens: self.emitted, count: self.count as usize }
     }
 }
@@ -9336,6 +9338,7 @@ unsafe extern "C" {
     fn vf_dsv41_finish_generation_profile(session: *mut c_void);
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
+    fn vf_dsv41_copy_batch_max_rows(model: *const c_void, count: usize, plan: u32) -> i32;
     fn vf_dsv41_copy_batch_step(
         lanes: *const NativeDeepSeekCopyBatchLane,
         count: usize,
@@ -9617,13 +9620,13 @@ mod tests {
         assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, token), 8);
         assert_eq!(offset_of!(NativeDeepSeekCopyBatchLane, max_emit), 12);
 
-        assert_eq!(size_of::<DeepSeekCopyBatchStep>(), 48);
+        assert_eq!(size_of::<DeepSeekCopyBatchStep>(), 80);
         assert_eq!(align_of::<DeepSeekCopyBatchStep>(), 4);
         assert_eq!(offset_of!(DeepSeekCopyBatchStep, emitted), 0);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, count), 32);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, drafted), 36);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, accepted), 40);
-        assert_eq!(offset_of!(DeepSeekCopyBatchStep, nonfinite), 44);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, count), 64);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, drafted), 68);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, accepted), 72);
+        assert_eq!(offset_of!(DeepSeekCopyBatchStep, nonfinite), 76);
     }
 
     #[test]
@@ -10176,6 +10179,72 @@ mod tests {
                     .zip(&serial.logits)
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
+        }
+    }
+
+    #[test]
+    fn deepseek_copy_batch_borrows_rows_for_spliced_dspark_drafts() {
+        const CHILD: &str = "VESPERFORGE_TEST_DSV41_EXPANDED_BATCH";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "text::tests::deepseek_copy_batch_borrows_rows_for_spliced_dspark_drafts", "--nocapture"])
+                .env(CHILD, "1")
+                .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
+                .env("VESPERFORGE_DSV41_DSPARK_CONF", "0")
+                .env("VESPERFORGE_DSV41_DSPARK", "1")
+                .env("VESPERFORGE_DSV41_COPY_BATCH", "1")
+                .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
+                .env("VESPERFORGE_DSV41_COPY_NGRAM", "3")
+                .env("VESPERFORGE_DSV41_COPY_EXT_MAX", "15")
+                .env_remove("VESPERFORGE_DSV41_COPY_DRAFT_K")
+                .env_remove("VESPERFORGE_MTP")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        fixture.add_dspark_with_constant_draft(70);
+        let anchor = 24;
+        // The four-token match misses the unanchored six-token lookup. Three
+        // neural drafts confirm the splice and leave eleven later history rows.
+        let splice_prompt: Vec<u32> = [20, 21, 22, 23, anchor, 70, 70, 70, 70]
+            .into_iter().chain(80..91).chain(100..117).chain([21, 22, 23]).collect();
+        let copy_prompt: Vec<u32> = (13..=anchor).chain(80..94).chain(100..103).chain(13..anchor).collect();
+        let model = TextModel::load_deepseek41_for_test(&fixture.0, 4, None, Some(true)).unwrap();
+        for (prompt, active, pure_copy) in [(&splice_prompt, 2, false), (&splice_prompt, 1, false), (&copy_prompt, 1, true)] {
+            let make_lane = || {
+                let mut lane = model.session(128).unwrap();
+                lane.set_precision_mode(PrecisionMode::Exact);
+                lane.prefill(prompt).unwrap();
+                lane
+            };
+            for width in 2..=4 {
+                let mut actual: Vec<_> = (0..width).map(|_| make_lane()).collect();
+                let mut reference: Vec<_> = (0..width).map(|_| make_lane()).collect();
+                let mut lanes: Vec<_> = actual.iter_mut().enumerate()
+                    .map(|(i, session)| (session, anchor, if i < active { 16 } else { 1 }))
+                    .collect();
+                let steps = model.decode_copy_batch(&mut lanes).unwrap();
+                let rows = if pure_copy { width + 8 } else { 16 };
+                assert_eq!(steps.iter().map(DeepSeekCopyBatchStep::verify_rows).sum::<usize>(), rows);
+                assert!(steps[..active].iter().all(|step| step.drafted >= 6));
+                assert!(steps[active..].iter().all(|step| step.drafted == 0));
+                for ((session, step), serial) in actual.iter_mut().zip(&steps).zip(&mut reference) {
+                    let mut token = anchor;
+                    for &emitted in step.committed() {
+                        token = serial.decode(token).unwrap().token_id;
+                        assert_eq!(token, emitted);
+                    }
+                    assert_eq!(session.consumed(), serial.consumed());
+                    let got = session.decode(token).unwrap();
+                    let expected = serial.decode(token).unwrap();
+                    assert_eq!(got.token_id, expected.token_id);
+                    assert!(got.logits.iter().map(|v| v.to_bits()).eq(expected.logits.iter().map(|v| v.to_bits())));
+                }
+            }
         }
     }
 

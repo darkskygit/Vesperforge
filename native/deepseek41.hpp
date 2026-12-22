@@ -34,7 +34,8 @@ decltype(auto) profile_decode_readout(const Session& session, Read&& read) {
 inline constexpr size_t MAX_PREFILL_LANES = 4;
 inline constexpr size_t MAX_DECODE_LANES = 32;
 inline constexpr int MAX_COHORT_VERIFY_ROWS = 128;
-inline constexpr int MAX_VERIFY_ROWS_PER_LANE = 6;
+inline constexpr int MAX_VERIFY_ROWS_PER_LANE = MAX_SINGLE_VERIFY_ROWS;
+inline constexpr int MAX_WIDE_VERIFY_ROWS_PER_LANE = 6;
 
 // Layer and expert pair masked for non-BOS tokens when a checkpoint matches the
 // BOS sink gate-bias fingerprint. Table adapted from Apache-2.0 upstream analysis.
@@ -250,12 +251,10 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      bool maintain_dspark = true,
                                      const sampling::Params* sample = nullptr);
 
-// Copy-only verify cohorts of two to four lanes share COPY_BATCH_ROWS rows on the
-// exact decode plan. A smaller requested budget, down to MIN_COPY_BATCH_ROWS, is the
-// A/B control. A lane drafts up to ceil(rows / lanes) tokens, at least its limit at
-// MIN_COPY_BATCH_ROWS and at most four. An explicit candidate such as
-// Plan::C_DS41_VERIFY_NAX keeps MIN_COPY_BATCH_ROWS because its narrow projections
-// depend on the row count.
+// Exact cohorts of two to four lanes share sixteen rows, including anchors.
+// Exact Trellis cohorts can lend unused rows to longer copy and DSpark drafts.
+// The narrow copy policy keeps its per-lane cap and gives explicit decode
+// candidates six rows.
 inline constexpr int MIN_COPY_BATCH_ROWS = 6;
 inline constexpr int COPY_BATCH_ROWS = 16;
 
@@ -264,23 +263,29 @@ struct CopyBatchBudget {
     int lane_drafts;
 };
 
-constexpr CopyBatchBudget copy_batch_budget(int lanes, int requested_rows, vf::precision::Plan target_plan) {
-    const int min_drafts = lanes == 2 ? 3 : 2;
-    const int rows = target_plan == vf::precision::exact
-        ? std::clamp(requested_rows, MIN_COPY_BATCH_ROWS, COPY_BATCH_ROWS) : MIN_COPY_BATCH_ROWS;
-    if (rows == MIN_COPY_BATCH_ROWS) return {rows, min_drafts};
-    return {rows, std::clamp((rows + lanes - 1) / lanes, min_drafts, 4)};
+constexpr CopyBatchBudget copy_batch_budget(int lanes, bool narrow, vf::precision::Plan target_plan) {
+    if (narrow || target_plan != vf::precision::exact) {
+        return {MIN_COPY_BATCH_ROWS, lanes == 2 ? 3 : 2};
+    }
+    return {COPY_BATCH_ROWS, 4};
 }
 
-// Accept only decimal digits, as `deepseek41_copy_batch_rows` in src/load_policy.rs does.
-// Any other value or a value outside 6..16 keeps the default.
-constexpr int parse_copy_batch_rows(std::string_view value) {
-    int rows = 0;
-    for (const char digit : value) {
-        if (digit < '0' || digit > '9') return COPY_BATCH_ROWS;
-        rows = std::min(rows * 10 + (digit - '0'), COPY_BATCH_ROWS + 1);
+// Give ready lanes one draft apiece before lending spare rows to longer
+// proposals. The caller reserves one anchor per lane before this pass.
+inline void distribute_copy_batch_drafts(std::span<const int> caps, std::span<int> grants,
+                                         int remaining, size_t first, int rounds) {
+    for (int round = 0; round < rounds && remaining > 0; ++round) {
+        bool granted = false;
+        for (size_t j = 0; j < caps.size() && remaining > 0; ++j) {
+            const size_t i = (first + j) % caps.size();
+            if (caps[i] > round) {
+                ++grants[i];
+                --remaining;
+                granted = true;
+            }
+        }
+        if (!granted) break;
     }
-    return rows < MIN_COPY_BATCH_ROWS || rows > COPY_BATCH_ROWS ? COPY_BATCH_ROWS : rows;
 }
 
 class CopyDraftWindow {
@@ -504,7 +509,7 @@ struct VerifyCohortLane {
 };
 
 struct CopyBatchStep {
-    std::array<uint32_t, MAX_COPY_BATCH_EMIT> emitted{};
+    std::array<uint32_t, MAX_VERIFY_ROWS_PER_LANE> emitted{};
     uint32_t count = 0;
     uint32_t drafted = 0;
     uint32_t accepted = 0;

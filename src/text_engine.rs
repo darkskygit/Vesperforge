@@ -39,7 +39,7 @@ use crate::{
     scheduler::{Rotation, decode_width, MAX_PREFILL_LANES},
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan, shared_prefix_boundary},
     text::{
-        CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
+        CohortOrder, CohortPrefill, CopyStep, DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
         SavepointId, StreamingWeights, TextError, TextModel, TextSession,
     },
     vision::{DecodedImageInput, ImageEmbedding, VisionEncoder},
@@ -326,7 +326,7 @@ pub trait Device {
     /// Run one lossless single-lane n-gram copy-draft step for a lane reporting `copy_ready`.
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError>;
     /// Run one batched copy or DSpark step across multiple greedy lanes.
-    fn copy_batch(&mut self, _lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
+    fn copy_batch(&mut self, _lanes: &[(usize, u32, usize)]) -> Result<Vec<DeepSeekCopyStep>, TextError> {
         Err(TextError::other("this device does not support batched copy steps".into()))
     }
     /// Discard partial prefill state after a cold read failed.
@@ -995,7 +995,7 @@ impl TextEngine {
                 let slots: Vec<usize> = inputs.iter().map(|&(slot, _, _)| slot).collect();
                 match self.device.copy_batch(&inputs) {
                     Ok(steps) => {
-                        let outcomes: Vec<Result<CopyStep, TextError>> = steps.into_iter().map(Ok).collect();
+                        let outcomes: Vec<Result<DeepSeekCopyStep, TextError>> = steps.into_iter().map(Ok).collect();
                         for (slot, outcome) in lanes_with(&slots, outcomes) {
                             match outcome {
                                 Ok(step) if step.count > 0 => self.commit(slot, step.committed(), events),
@@ -1764,7 +1764,7 @@ impl Device for ModelDevice<'_> {
         self.lane_mut(slot).session.copy_step(token, max_rows)
     }
 
-    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
+    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<DeepSeekCopyStep>, TextError> {
         let model = self.model;
         let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _)| slot).collect();
         let mut group = self.group(&slots);
@@ -2206,7 +2206,7 @@ mod tests {
             }
             Ok(CopyStep { tokens, count })
         }
-        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<DeepSeekCopyStep>, TextError> {
             self.calls.borrow_mut().push(Call::CopyBatch(lanes.iter().map(|&(s, _, m)| (s, m)).collect()));
             self.clock += Duration::from_millis(10);
             if self.nonfinite_copy {
@@ -2216,11 +2216,11 @@ mod tests {
                 return Err(TextError::other("copy batch failed".into()));
             }
             if self.zero_copy_batch {
-                return Ok(lanes.iter().map(|_| CopyStep { tokens: [0; 8], count: 0 }).collect());
+                return Ok(lanes.iter().map(|_| CopyStep { tokens: [0; 16], count: 0 }).collect());
             }
             Ok(lanes.iter().map(|&(slot, _, max_rows)| {
                 let count = 2usize.min(max_rows);
-                let mut tokens = [0; 8];
+                let mut tokens = [0; 16];
                 for item in &mut tokens[..count] {
                     *item = self.token(slot);
                 }

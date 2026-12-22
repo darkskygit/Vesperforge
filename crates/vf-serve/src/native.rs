@@ -2932,7 +2932,7 @@ impl Device for OwnedDevice {
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.with_dependent_mut(|_, device| device.copy_step(slot, token, max_rows))
     }
-    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<CopyStep>, TextError> {
+    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
         self.with_dependent_mut(|_, device| device.copy_batch(lanes))
     }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
@@ -3085,7 +3085,7 @@ impl Device for ArbiterDevice {
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.inner_mut().copy_step(slot, token, max_rows)
     }
-    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<CopyStep>, TextError> {
+    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
         self.inner_mut().copy_batch(lanes)
     }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {

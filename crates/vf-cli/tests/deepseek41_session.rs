@@ -185,7 +185,6 @@ fn profile_preserves_stock_cone_and_woa8_outputs() {
             .env("VESPERFORGE_DSV41_COPY_DRAFT_K", "3")
             .env("VESPERFORGE_DSV41_COPY_BATCH", "1")
             .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
-            .env_remove("VESPERFORGE_DSV41_BATCH_ROW_BUDGET")
             .env_remove("VESPERFORGE_DSV41_PROFILE");
         if profile {
             command.env("VESPERFORGE_DSV41_PROFILE", "1");
@@ -1273,32 +1272,27 @@ fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
 
 #[test]
 fn copy_batch_shares_row_budget_and_matches_single_stream() {
-    let Some(case) = std::env::var_os("VF_TEST_COPY_BATCH_BUDGET") else {
-        for budget in [None, Some("6")] {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--exact", "copy_batch_shares_row_budget_and_matches_single_stream"])
-                .env("VF_TEST_COPY_BATCH_BUDGET", budget.unwrap_or("default"))
-                .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
-                .env_remove("VESPERFORGE_DSV41_BATCH_ROW_BUDGET")
-                .env_remove("VESPERFORGE_DSV41_COPY_BATCH")
-                .env_remove("VESPERFORGE_DSV41_COPY_DRAFT_K")
-                .env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K");
-            if let Some(rows) = budget {
-                command.env("VESPERFORGE_DSV41_BATCH_ROW_BUDGET", rows);
-            }
-            let output = command.output().unwrap();
-            assert!(
-                output.status.success(),
-                "budget {budget:?}: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+    const CHILD: &str = "VF_TEST_COPY_BATCH_BUDGET";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "copy_batch_shares_row_budget_and_matches_single_stream"])
+            .env(CHILD, "1")
+            .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
+            .env_remove("VESPERFORGE_DSV41_COPY_BATCH")
+            .env_remove("VESPERFORGE_DSV41_COPY_DRAFT_K")
+            .env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
-    };
-    // The first step verifies one draft per matched lane. The second step fills the budget.
-    let expected_rows = if case == "6" { [6, 6] } else { [7, 16] };
+    }
+    // The first step verifies one draft per matched lane. The second fills the sixteen-row budget.
+    let expected_rows = [7, 16];
     let (fixture, _) = Fixture::new();
     let model = TextModel::load_batch(&fixture.0).unwrap();
     for mode in [PrecisionMode::Exact, PrecisionMode::Auto] {

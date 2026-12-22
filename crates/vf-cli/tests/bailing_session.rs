@@ -706,7 +706,7 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
         fn copy_batch(
             &mut self,
             lanes: &[(usize, u32, usize)],
-        ) -> Result<Vec<CopyStep>, TextError> {
+        ) -> Result<Vec<vesperforge::text::DeepSeekCopyStep>, TextError> {
             self.inner.copy_batch(lanes)
         }
         fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
@@ -936,7 +936,7 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
         fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> { self.inner.mtp_verify(lanes) }
         fn batch_copy(&self) -> bool { self.inner.batch_copy() }
         fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<vesperforge::text::CopyStep, vesperforge::text::TextError> { self.inner.copy_step(slot, token, max_rows) }
-        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<vesperforge::text::CopyStep>, vesperforge::text::TextError> { self.inner.copy_batch(lanes) }
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<vesperforge::text::DeepSeekCopyStep>, vesperforge::text::TextError> { self.inner.copy_batch(lanes) }
         fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), vesperforge::text::TextError> { self.inner.restart_snapshot_prefill(slot) }
         fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, vesperforge::text::TextError> { self.inner.capture(slot, ragged) }
         fn evict(&mut self) -> u64 { self.inner.evict() }

@@ -4456,6 +4456,19 @@ void test_copy_history_chain_and_splice() {
                      "the stock control must not extend from an older anchored match");
     }
 
+    {
+        CopyHistory history(3);
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS> tokens{};
+        std::iota(tokens.begin(), tokens.end(), 32u);
+        history.append(tokens);
+        std::array<uint32_t, MAX_SINGLE_VERIFY_ROWS - 1> drafts{33, 34, 35, 36, 99};
+        const DsparkCopyExtConfig config{15, 4, 5, false, 15};
+        const auto splice = splice_and_extend(history, tokens.front(), drafts, 5, 5, config, never_stop);
+        require_true(splice.kept == 4 && splice.copied == 11 &&
+                     std::equal(drafts.begin(), drafts.end(), tokens.begin() + 1),
+                     "DSpark splice must fill the borrowed sixteen-row lane");
+    }
+
     // 4. DSpark splice: backward and forward keys, partial neural prefixes and negative controls.
     struct SpliceCase {
         const char* name;
@@ -4575,45 +4588,22 @@ void test_copy_history_chain_and_splice() {
 }
 
 void test_copy_batch_budget_bounds() {
-    struct Case {
-        int lanes;
-        int requested;
-        vf::precision::Plan plan;
-        CopyBatchBudget expected;
-    };
-    constexpr auto exact = vf::precision::exact;
-    constexpr std::array cases{
-        Case{2, COPY_BATCH_ROWS, exact, {16, 4}},
-        Case{3, COPY_BATCH_ROWS, exact, {16, 4}},
-        Case{4, COPY_BATCH_ROWS, exact, {16, 4}},
-        Case{2, 6, exact, {6, 3}},
-        Case{3, 6, exact, {6, 2}},
-        Case{4, 6, exact, {6, 2}},
-        Case{4, 0, exact, {6, 2}},
-        Case{4, 7, exact, {7, 2}},
-        Case{4, 12, exact, {12, 3}},
-        Case{4, 13, exact, {13, 4}},
-        Case{4, 64, exact, {16, 4}},
-        Case{3, 12, exact, {12, 4}},
-        Case{2, 7, exact, {7, 4}},
-        Case{2, 16, vf::precision::c_ds41_verify_nax, {6, 3}},
-        Case{4, 16, vf::precision::c_ds41_verify_nax, {6, 2}},
-        Case{4, 16, vf::precision::c_ds41_sparse_decode_nax, {6, 2}},
-    };
-    for (const auto& c : cases) {
-        const auto got = copy_batch_budget(c.lanes, c.requested, c.plan);
-        require_true(got.rows == c.expected.rows && got.lane_drafts == c.expected.lane_drafts &&
-                         got.lane_drafts < MAX_VERIFY_ROWS_PER_LANE,
-                     "copy batch budget for " + std::to_string(c.lanes) + " lanes and " +
-                         std::to_string(c.requested) + " rows");
-    }
-    const std::array<std::pair<std::string_view, int>, 14> values{{
-        {"", 16}, {"5", 16}, {"6", 6}, {"7", 7}, {"08", 8}, {"12", 12}, {"16", 16}, {"17", 16},
-        {" 8", 16}, {"8 ", 16}, {"+8", 16}, {"-8", 16}, {"8x", 16}, {"99999999999999999999", 16},
-    }};
-    for (const auto& [value, expected] : values) {
-        require_true(parse_copy_batch_rows(value) == expected,
-                     "copy batch rows from '" + std::string(value) + "'");
+    for (const size_t width : {2, 3, 4}) {
+        const auto exact = copy_batch_budget(width, false, vf::precision::exact);
+        require_true(exact.rows == COPY_BATCH_ROWS && exact.lane_drafts == 4,
+                     "exact copy budget must stay at sixteen rows");
+        const auto candidate = copy_batch_budget(width, false, vf::precision::c_ds41_verify_nax);
+        const auto narrow = copy_batch_budget(width, true, vf::precision::exact);
+        require_true(candidate.rows == 6 && candidate.lane_drafts == (width == 2 ? 3 : 2) &&
+                     candidate.rows == narrow.rows && candidate.lane_drafts == narrow.lane_drafts,
+                     "candidate copy budget must keep the narrow policy");
+
+        const std::array<int, 4> caps{15, 2, 0, 0};
+        std::array<int, 4> grants{};
+        const int remaining = COPY_BATCH_ROWS - static_cast<int>(width);
+        distribute_copy_batch_drafts({caps.data(), width}, {grants.data(), width}, remaining, width - 1, 15);
+        require_true(grants == std::array<int, 4>{remaining - 2, 2, 0, 0},
+                     "copy drafts must borrow unused rows up to the shared budget");
     }
 }
 
@@ -9828,7 +9818,10 @@ void test_dspark_batch_k_policy() {
         int expected;
     };
     for (const auto& c : std::to_array<Case>({
-             {2, true, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {1, true, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {2, true, 64, 256 * gib, 184 * gib, nullptr, 3},
+             {2, false, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {2, true, 20, 64 * gib, 48 * gib, nullptr, 0},
              {3, true, 64, 256 * gib, 184 * gib, nullptr, 3},
              {4, true, 64, 256 * gib, 184 * gib, nullptr, 3},
              {4, true, 33, 192 * gib, 160 * gib, nullptr, 3},
@@ -10087,13 +10080,13 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
                      "Trellis verify continuation logits must match serial at 0-ULP");
     }
 
-    // Prefill live drafter rings before comparing all sixteen target rows.
-    {
+    // Compare the target logits for neural drafts and the borrowed history tail.
+    for (const auto& [width, rows] : {std::pair{2, 16}, std::pair{3, 16}, std::pair{4, 16}}) {
         constexpr uint64_t gib = 1ULL << 30;
-        const int k = resolve_dspark_batch_k(nullptr, 4, model.weights.has_trellis_weights(),
+        const int k = resolve_dspark_batch_k(nullptr, width, model.weights.has_trellis_weights(),
                                              64, 256 * gib, 184 * gib);
         require_true(k == 3, "Trellis fixture must enable three drafts per lane");
-        std::array<DsparkProposeLane, 4> draft_lanes{};
+        std::vector<DsparkProposeLane> draft_lanes(width);
         std::vector<Session> cohort;
         cohort.reserve(draft_lanes.size());
         for (size_t i = 0; i < draft_lanes.size(); ++i) {
@@ -10103,15 +10096,21 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
             draft_lanes[i] = {&session, static_cast<uint32_t>(31 + i), k};
         }
         const auto proposals = forward_dspark_propose_batch(model, draft_lanes, 0.0f, true);
-        std::array<std::vector<int32_t>, 4> inputs;
-        std::array<VerifyCohortLane, 4> lanes{};
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<VerifyCohortLane> lanes(width);
+        int extra = rows - width * (k + 1);
         std::vector<Array> serial;
         for (size_t i = 0; i < inputs.size(); ++i) {
             const auto& drafts = proposals[i].draft_tokens;
             require_true(drafts.size() == static_cast<size_t>(k), "expected three DSpark drafts per lane");
             inputs[i].push_back(static_cast<int32_t>(draft_lanes[i].anchor_token));
             inputs[i].insert(inputs[i].end(), drafts.begin(), drafts.end());
-            lanes[i] = {&cohort[i], inputs[i], {}, k + 1, {}};
+            const int borrowed = std::min(extra, MAX_VERIFY_ROWS_PER_LANE - (k + 1));
+            for (int j = 0; j < borrowed; ++j) {
+                inputs[i].push_back((j * 7 + 11) % cfg.vocab_size);
+            }
+            extra -= borrowed;
+            lanes[i] = {&cohort[i], inputs[i], {}, static_cast<int>(inputs[i].size()), {}};
 
             Session oracle(cfg, 64);
             prefill_base(oracle);
@@ -10125,9 +10124,11 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
         }
         Array logits(0.0f);
         (void)forward_verify_cohort(model, lanes, nullptr, vf::precision::exact, &logits, true);
-        require_true(compare_exact_f32(mx::concatenate(serial, 0), logits, "Trellis W=4 K=3 DSpark").equal,
-                     "all sixteen DSpark verify rows must match single-lane logits at 0 ULP");
-        std::puts("[trellis e2e] W=4 K=3 DSpark verify matches single-lane logits at 0 ULP");
+        require_true(extra == 0 && logits.shape(0) == rows &&
+                     compare_exact_f32(mx::concatenate(serial, 0), logits, "Trellis DSpark cohort").equal,
+                     "every DSpark verify row must match single-lane logits at 0 ULP");
+        std::printf("[trellis e2e] W=%d R=%d DSpark verify matches single-lane logits at 0 ULP\n",
+                    width, rows);
     }
 
     // 4. SessionTransaction rollback 0-ULP parity.
