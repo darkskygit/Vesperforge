@@ -181,7 +181,7 @@ function saveItem(mutation, args) {
   const displayPath = target?.path ?? `${slot.label} / ${value.label}`
   return { path: displayPath, lines: [`${previous ? "~" : "+"} ${displayPath}`] }
 }
-function saveRecipe(mutation, args) {
+function saveRecipe(mutation, args, catalog = null) {
   const input = args.recipe ?? {}
   const row = findOrCreate(mutation.data, args.path ?? input.id, "recipes", input.name)
   const current = row.doc?.value
@@ -190,6 +190,7 @@ function saveRecipe(mutation, args) {
     suffix_positive: "", params: {}, suppress_slots: [], subject_ids: [],
   }, input, ["name", "model", "suffix_positive", "subject_ids"])
   recipe.name = text(recipe.name, "Recipe name")
+  if (owns(input, "model")) recipe.model = resolveModelId(catalog, input.model)
   if (owns(input, "subject_ids")) recipe.subject_ids = normalizeSubjectIds(input.subject_ids)
   if (owns(input, "suppress_slots")) {
     if (!Array.isArray(input.suppress_slots)) fail("suppress_slots must be a list")

@@ -3091,6 +3091,7 @@ async function main() {
     await click("team:handoff_now", viewedMember.session);
     const memberHandoff = await until("worker handoff checkpoint committed", async () =>
       (await api(memberPath)).nodes.find(node => node.kind === "compaction"));
+    await until("worker compact command settles", async () => await memberCommand("compact") !== null);
     check(await memberCommand("compact") === 200, `worker compact returns 200 (got ${await memberCommand("compact")})`);
     check(memberHandoff.meta.after > 0, "the worker handoff records its new size");
     const memberAfter = (await api(teamPath)).members.find(m => m.session === viewedMember.session);

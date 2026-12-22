@@ -189,7 +189,11 @@ impl VfWebApp {
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     let text = if reply.is_empty() {
-                        nodes.first().map(|n| n.body.clone()).unwrap_or_default()
+                        let labels = self.team_member_labels();
+                        nodes
+                            .first()
+                            .map(|first| turn_detail::display_prompt(&first.body, Some(first), labels.as_ref()).into_owned())
+                            .unwrap_or_default()
                     } else {
                         reply
                     };

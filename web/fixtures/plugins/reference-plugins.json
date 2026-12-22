@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "a2b1f09b208e762065d40abc3a9acf7864cbffd48cfbf59a092086e46dbb8ec2",
+      "content_hash": "2e43dfa51c4eb8c6e3d98701d6ebc3a90d32dcfe571940de073d72ab26632860",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -44421,10 +44421,10 @@
       "recent_records": {
         "changes": [
           {
-            "entity_id": "4102444800000-168-1073741824",
+            "entity_id": "4102444800000-171-1073741824",
             "id": 7,
             "payload": {
-              "batch_id": "4102444800000-168-1073741824",
+              "batch_id": "4102444800000-171-1073741824",
               "caller": "ui",
               "diff_lines": [
                 "+ Pinned Portrait"
@@ -44447,10 +44447,10 @@
             "ts_ms": 4102444800000
           },
           {
-            "entity_id": "4102444800000-144-1073741824",
+            "entity_id": "4102444800000-146-1073741824",
             "id": 6,
             "payload": {
-              "batch_id": "4102444800000-144-1073741824",
+              "batch_id": "4102444800000-146-1073741824",
               "caller": "ui",
               "diff_lines": [
                 "+ Fixed Steps"
@@ -44473,10 +44473,10 @@
             "ts_ms": 4102444800000
           },
           {
-            "entity_id": "4102444800000-119-1073741824",
+            "entity_id": "4102444800000-120-1073741824",
             "id": 5,
             "payload": {
-              "batch_id": "4102444800000-119-1073741824",
+              "batch_id": "4102444800000-120-1073741824",
               "caller": "ui",
               "diff_lines": [
                 "+ Winter Portraits"

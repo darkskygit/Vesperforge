@@ -8515,6 +8515,30 @@ fn kernel_turn_detail_fixture_uses_the_live_response_path() {
 }
 
 #[test]
+fn copying_a_turn_without_a_reply_copies_the_prompt_as_shown() {
+    let envelope = "Message #3 from Scout (s-scout):\nPlease check the logs";
+    for (node, expected) in [
+        (json!({"id": 1, "session_uid": "s", "kind": "user", "body": "plain prompt", "created_ms": 0}), "plain prompt"),
+        (json!({"id": 1, "session_uid": "s", "kind": "inject", "body": envelope, "created_ms": 0,
+            "meta": {"message": 3, "from": "s-scout"}}), "From Scout\nPlease check the logs"),
+    ] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_path_snapshot(serde_json::from_value(json!({
+            "addr": {"session": "s", "branch": "main"}, "head": 1, "rev": 1, "nodes": [node],
+        })).unwrap());
+        let mut intents = Vec::new();
+        app.handle_hit_action("turn:details", "1", &mut intents);
+        assert_eq!(app.turn_detail_target().map(|(id, _)| id), Some(1));
+        intents.clear();
+        app.handle_hit_action("detail:copy", "1", &mut intents);
+        let [ClientIntent::CopyText { text }] = intents.as_slice() else { panic!("copy intent: {intents:?}") };
+        let first = &app.state.nodes[&1];
+        assert_eq!(text, &crate::bridge::turn_detail::display_prompt(&first.body, Some(first), None));
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
 fn a_steer_receipt_opens_the_enclosing_turn() {
     let mut app = rich_app(false);
     app.state.nodes.get_mut(&6).unwrap().meta = Some(json!({"steered": true}));

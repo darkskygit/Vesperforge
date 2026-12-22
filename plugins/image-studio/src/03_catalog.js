@@ -204,6 +204,19 @@ function adapterRow(file, rowKind, fields) {
 }
 
 function modelLabel(model) { return model?.display_name ?? model?.name ?? model?.id }
+// A recipe stores a model id. A display name resolves to its id. A blank value clears the model.
+// Without a catalog the id is kept as given.
+function resolveModelId(catalog, value) {
+  if (value == null || String(value).trim() === "") return null
+  const trimmed = String(value).trim()
+  const list = catalog ? models(catalog) : []
+  if (!list.length || list.some(model => model.id === trimmed)) return trimmed
+  const key = trimmed.toLowerCase()
+  const hits = list.filter(model => [modelLabel(model), model.display_name, model.name, model.id]
+    .some(name => typeof name === "string" && name.toLowerCase() === key))
+  if (hits.length === 1) return hits[0].id
+  fail(`${hits.length ? "Ambiguous" : "Unknown"} model "${trimmed}". Available: ${list.map(model => model.id).join(", ")}`)
+}
 function cfgText(value) { return Number.isInteger(value) ? value.toFixed(1) : String(value) }
 // Pixels for each aspect preset, as the image backend rounds them.
 function sizePresets(caps, params) {

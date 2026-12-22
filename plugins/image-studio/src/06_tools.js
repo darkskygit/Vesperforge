@@ -342,7 +342,11 @@ function* saveTool(data, args, caller) {
   const mutation = new Mutation(data)
   let change
   switch (args.target) {
-    case "recipe": change = saveRecipe(mutation, args); break
+    case "recipe": {
+      const model = owns(args.recipe ?? {}, "model") ? args.recipe.model : null
+      change = saveRecipe(mutation, args, model != null && String(model).trim() !== "" ? yield* imageCatalog(true) : null)
+      break
+    }
     case "block": change = saveBlock(mutation, args); break
     case "item": change = saveItem(mutation, args); break
     case "slot": {

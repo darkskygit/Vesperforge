@@ -3771,5 +3771,44 @@ test("studio.save rejects unknown fields with the allowed list and reads back a 
   eq(ok("read", { section: "blocks", path: "Sky" }).content.split("\n"), ["Sky (sky)", "  Text: dusk sky", "  Slot · Scene: Café"])
   bad("save", { target: "block", path: "Sky", block: { positive: "blue" } }, /Parts with sequence cannot set positive, negative or slots/)
 })
+test("studio.save stores the model id a recipe names by id or display name and rejects unknown models", () => {
+  reset()
+  fixture.catalog.models[0].display_name = "Anima Turbo"
+  fixture.catalog.models[1].name = "Fixed Eight"
+  const catalogCalls = () => fixture.calls.filter(frame => frame.method === "vf.image.catalog").length
+  for (const [model, expected] of [
+    ["image-a", "image-a"], ["Anima Turbo", "image-a"], ["  anima TURBO ", "image-a"], ["fixed eight", "image-b"],
+    ["IMAGE-B", "image-b"], [null, null], ["", null], ["   ", null],
+  ]) {
+    ok("save", { target: "recipe", path: "picked", recipe: { name: "Picked", model } })
+    eq(fixture.collections.recipes.picked.value.model, expected)
+  }
+  for (const [model, pattern] of [
+    ["Anima", /Unknown model "Anima"\. Available: image-a, image-b/],
+    ["upscale-a", /Unknown model "upscale-a"\. Available: image-a, image-b/],
+  ]) {
+    const before = fixture.countBatches
+    bad("save", { target: "recipe", path: "picked", recipe: { model } }, pattern)
+    eq(fixture.countBatches, before)
+  }
+  fixture.catalog.models[1].display_name = "Anima Turbo"
+  bad("save", { target: "recipe", path: "picked", recipe: { model: "anima turbo" } }, /Ambiguous model "anima turbo"\. Available: image-a, image-b/)
+  // Only a named model costs a catalog read during the save.
+  const catalogReads = recipe => {
+    const before = catalogCalls()
+    ok("save", { target: "recipe", path: "picked", recipe })
+    return catalogCalls() - before
+  }
+  const base = catalogReads({ suffix_positive: "late" })
+  eq([catalogReads({ model: null }), catalogReads({ model: "" }), catalogReads({ model: "image-a" })], [base, base, base + 1])
+  // Without a catalog the model id is stored as given.
+  fixture.catalogError = true
+  ok("save", { target: "recipe", path: "picked", recipe: { model: " Offline Model " } })
+  eq(fixture.collections.recipes.picked.value.model, "Offline Model")
+  fixture.catalogError = false
+  fixture.catalog.models = fixture.catalog.models.filter(model => model.kind === "upscale")
+  ok("save", { target: "recipe", path: "picked", recipe: { model: "image-z" } })
+  eq(fixture.collections.recipes.picked.value.model, "image-z")
+})
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))
