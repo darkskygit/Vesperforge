@@ -917,11 +917,70 @@ pub(in crate::kernel) fn workspace_diff(
     root: &Path,
     base: Option<&str>,
 ) -> Result<GitDiffView, KernelError> {
+    diff_workspace(root, base, None)
+}
+
+/// Like `workspace_diff`, but requires the recorded Git worktree, admin dir and base commit.
+pub(in crate::kernel) fn worktree_diff(record: &Record) -> Result<GitDiffView, KernelError> {
+    let base = record
+        .base
+        .as_deref()
+        .ok_or_else(|| KernelError::Invalid("the worktree has no base".into()))?;
+    diff_workspace(&record.root, Some(base), Some(record))
+}
+
+fn diff_workspace(
+    root: &Path,
+    base: Option<&str>,
+    strict: Option<&Record>,
+) -> Result<GitDiffView, KernelError> {
     let root = root.canonicalize()?;
-    if repo_of(&root).is_none() {
-        return Ok(GitDiffView::default());
-    }
-    let (rev, base) = base_of(&root, base)?;
+    let (rev, base) = if let Some(record) = strict {
+        let out = run(
+            git(&root).args(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir"]),
+            "rev-parse",
+            None,
+        )?;
+        let text = String::from_utf8_lossy(&out);
+        let mut lines = text.lines();
+        let expected_top = record
+            .worktree
+            .as_deref()
+            .unwrap_or(&record.root)
+            .canonicalize()?;
+        let actual_top = PathBuf::from(
+            lines
+                .next()
+                .ok_or_else(|| failed("rev-parse", b"missing worktree top"))?,
+        )
+        .canonicalize()?;
+        let actual_git = PathBuf::from(
+            lines
+                .next()
+                .ok_or_else(|| failed("rev-parse", b"missing git dir"))?,
+        )
+        .canonicalize()?;
+        let admin_matches = match record.admin.as_deref() {
+            Some(admin) => actual_git == admin.canonicalize()?,
+            None => true,
+        };
+        if actual_top != expected_top || !admin_matches {
+            return Err(failed("rev-parse", b"worktree git identity mismatch"));
+        }
+        let target = base.expect("worktree_diff requires base");
+        let sha = run(
+            git(&root).args(["rev-parse", "--verify", &format!("{target}^{{commit}}")]),
+            "rev-parse",
+            None,
+        )?;
+        let sha = String::from_utf8_lossy(&sha).trim().to_owned();
+        (sha.clone(), Some(sha))
+    } else {
+        if repo_of(&root).is_none() {
+            return Ok(GitDiffView::default());
+        }
+        base_of(&root, base)?
+    };
     let counts = numstat(&root, &rev)?;
     let mut view = GitDiffView {
         git: true,

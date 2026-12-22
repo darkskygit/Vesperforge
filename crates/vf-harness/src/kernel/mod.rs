@@ -447,6 +447,8 @@ struct Inner {
     wake_gate: Mutex<()>,
     reap_gate: Mutex<()>,
     team_pulses: team::activity::Pulses,
+    #[cfg(test)]
+    pub(crate) on_snapshot_before_copy_read: Mutex<Option<Box<dyn FnMut(i64, &str) -> bool + Send>>>,
     jobs: jobs::JobManager,
     log_poll: Duration,
     log_poll_explicit: bool,
@@ -990,6 +992,8 @@ impl SessionKernel {
                 wake_gate: Mutex::new(()),
                 reap_gate: Mutex::new(()),
                 team_pulses: team::activity::Pulses::default(),
+                #[cfg(test)]
+                on_snapshot_before_copy_read: Mutex::new(None),
                 jobs: jobs::JobManager::default(),
                 log_poll: cfg
                     .log_poll

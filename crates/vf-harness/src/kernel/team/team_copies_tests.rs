@@ -494,3 +494,453 @@ async fn plain_copy_with_a_binary_change_never_applies_part_of_its_patch() {
     assert!(result.applied, "{result:?}");
     assert_eq!(std::fs::read_to_string(shared.join("notes.txt")).unwrap(), "one\n2\n");
 }
+
+#[tokio::test]
+async fn retire_apply_first_fails_when_plain_copy_base_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\n").unwrap();
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        let member_id = crate::kernel::tree::session(tx, &member.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead_id])?;
+        tx.execute("INSERT INTO node (session_id, kind, body, created_ms) VALUES (?1, 'tool_call', '', 0)", [lead_id])?;
+        let call = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+            params![member_id, lead_id, call],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    std::fs::write(root.join("notes.txt"), "unapplied edit\n").unwrap();
+    std::fs::remove_dir_all(root.parent().unwrap().join("base")).unwrap();
+    let err = kernel.retire_team_member(1, &member.session, true).await.unwrap_err();
+    assert!(matches!(err, crate::kernel::KernelError::Io(_)), "expected io error, got {err:?}");
+    let status: String = conn
+        .query_row(
+            "SELECT m.status FROM member m JOIN session s ON s.id = m.session_id WHERE s.uid = ?1",
+            [&member.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "active");
+    assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "unapplied edit\n");
+}
+
+#[tokio::test]
+async fn retired_and_archived_snapshots_skip_dirty_disk_and_avoid_false_conflict() {
+    use vf_harness_proto::team::TeamPatchState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let active = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let retired = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let active_root = kernel.prepare_copy(&active.session, &shared).await.unwrap();
+    let retired_root = kernel.prepare_copy(&retired.session, &shared).await.unwrap();
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        for (addr, root) in [(&lead, None), (&active, Some(&active_root)), (&retired, Some(&retired_root))] {
+            let id = crate::kernel::tree::session(tx, &addr.session)?.id;
+            if let Some(root) = root {
+                tx.execute(
+                    "UPDATE session SET workspace_root = ?2 WHERE id = ?1",
+                    params![id, root.to_string_lossy()],
+                )?;
+            }
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [id])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Both edit notes.txt and commit retirement for `retired` while leaving its dirty copy on disk.
+    std::fs::write(active_root.join("notes.txt"), "active edit\n").unwrap();
+    std::fs::write(retired_root.join("notes.txt"), "retired edit\n").unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let id = crate::kernel::tree::session(tx, &retired.session)?.id;
+        tx.execute("UPDATE member SET status = 'exited' WHERE session_id = ?1", [id])?;
+        Ok(())
+    })
+    .unwrap();
+    let snap = kernel.team_snapshot(1).unwrap();
+    let m_ret = snap.members.iter().find(|m| m.session == retired.session).unwrap();
+    let m_act = snap.members.iter().find(|m| m.session == active.session).unwrap();
+    assert!(!m_ret.has_copy);
+    assert_eq!(m_ret.patch_state, TeamPatchState::Clean);
+    assert_eq!(m_act.patch_state, TeamPatchState::Pending);
+    assert!(!snap.changes.iter().any(|c| c.session.as_deref() == Some(retired.session.as_str())));
+
+    db::write_tx(&mut conn, |tx| {
+        let id = crate::kernel::tree::session(tx, &retired.session)?.id;
+        tx.execute(
+            "INSERT INTO team_member_profile (session_id, applied_sha256, applied_paths) VALUES (?1, 'abc', '[]')",
+            [id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let snap = kernel.team_snapshot(1).unwrap();
+    let m_ret = snap.members.iter().find(|m| m.session == retired.session).unwrap();
+    assert_eq!(m_ret.patch_state, TeamPatchState::Applied);
+
+    // Archiving the team must also skip disk reads for still-active members.
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        tx.execute("UPDATE session SET archived = 1 WHERE id = ?1", [lead_id])?;
+        Ok(())
+    })
+    .unwrap();
+    let snap = kernel.team_snapshot(1).unwrap();
+    assert!(snap.archived);
+    let m_act = snap.members.iter().find(|m| m.session == active.session).unwrap();
+    assert!(!m_act.has_copy);
+    assert_eq!(m_act.patch_state, TeamPatchState::Clean);
+    assert!(snap.changes.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_retire_during_snapshot_retries_on_error_and_torn_read() {
+    use vf_harness_proto::team::TeamPatchState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("a.txt"), "a\n").unwrap();
+
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member_git = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member_plain = kernel.open(plain.clone(), HostInjection::default()).await.unwrap();
+    let git_root = kernel.prepare_copy(&member_git.session, &shared).await.unwrap();
+    let plain_root = kernel.prepare_copy(&member_plain.session, &plain).await.unwrap();
+    let db_path = dir.path().join("data/harness.sqlite");
+    let mut conn = db::open(&db_path).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        for (addr, root) in [(&lead, None), (&member_git, Some(&git_root))] {
+            let id = crate::kernel::tree::session(tx, &addr.session)?.id;
+            if let Some(root) = root {
+                tx.execute(
+                    "UPDATE session SET workspace_root = ?2 WHERE id = ?1",
+                    params![id, root.to_string_lossy()],
+                )?;
+            }
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [id])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // (a) Concurrent retirement breaks `.git` mid-snapshot so worktree_diff returns Err -> retry succeeds.
+    {
+        let db_path = db_path.clone();
+        let uid = member_git.session.clone();
+        let git_root = git_root.clone();
+        *kernel.inner.on_snapshot_before_copy_read.lock().unwrap() = Some(Box::new(move |_team, target| {
+            if target != uid {
+                return false;
+            }
+            let mut conn = db::open(&db_path).unwrap();
+            db::write_tx(&mut conn, |tx| {
+                let id = crate::kernel::tree::session(tx, &uid)?.id;
+                tx.execute("UPDATE member SET status = 'exited' WHERE session_id = ?1", [id])?;
+                Ok(())
+            })
+            .unwrap();
+            std::fs::remove_file(git_root.join(".git")).unwrap();
+            true
+        }));
+    }
+    let snap = kernel.team_snapshot(1).unwrap();
+    let m = snap.members.iter().find(|m| m.session == member_git.session).unwrap();
+    assert_eq!(m.status, "exited");
+    assert!(!m.has_copy);
+    assert_eq!(m.patch_state, TeamPatchState::Clean);
+
+    // (b) Concurrent retirement yields a torn empty Ok diff while applied = Some -> retry returns Applied.
+    db::write_tx(&mut conn, |tx| {
+        let id = crate::kernel::tree::session(tx, &member_plain.session)?.id;
+        tx.execute(
+            "UPDATE session SET workspace_root = ?2 WHERE id = ?1",
+            params![id, plain_root.to_string_lossy()],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [id])?;
+        tx.execute(
+            "INSERT INTO team_member_profile (session_id, applied_sha256, applied_paths) VALUES (?1, 'abc', '[]')",
+            [id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    {
+        let db_path = db_path.clone();
+        let uid = member_plain.session.clone();
+        let plain_root = plain_root.clone();
+        *kernel.inner.on_snapshot_before_copy_read.lock().unwrap() = Some(Box::new(move |_team, target| {
+            if target != uid {
+                return false;
+            }
+            let mut conn = db::open(&db_path).unwrap();
+            db::write_tx(&mut conn, |tx| {
+                let id = crate::kernel::tree::session(tx, &uid)?.id;
+                tx.execute("UPDATE member SET status = 'exited' WHERE session_id = ?1", [id])?;
+                Ok(())
+            })
+            .unwrap();
+            std::fs::remove_file(plain_root.parent().unwrap().join("base/a.txt")).unwrap();
+            std::fs::remove_file(plain_root.join("a.txt")).unwrap();
+            true
+        }));
+    }
+    let snap = kernel.team_snapshot(1).unwrap();
+    let m = snap.members.iter().find(|m| m.session == member_plain.session).unwrap();
+    assert_eq!(m.status, "exited");
+    assert!(!m.has_copy);
+    assert_eq!(m.patch_state, TeamPatchState::Applied);
+}
+
+#[tokio::test]
+async fn active_worktree_rejects_corrupt_dot_git_head_and_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead_id])?;
+        Ok(())
+    })
+    .unwrap();
+
+    for case in ["dot_git", "head", "index"] {
+        let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+        let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+        let admin = kernel.copy_record(&member.session).unwrap().unwrap().admin.unwrap();
+        match case {
+            "dot_git" => std::fs::write(root.join(".git"), b"not a gitdir\n").unwrap(),
+            "head" => std::fs::write(admin.join("HEAD"), b"corrupt head\n").unwrap(),
+            "index" => std::fs::write(admin.join("index"), b"DIRC\x00\x00\x00\x02bad").unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(kernel.member_copy_diff(&member.session), Err(crate::kernel::KernelError::Io(_))),
+            "{case}: member_copy_diff must fail with io error"
+        );
+        db::write_tx(&mut conn, |tx| {
+            let id = crate::kernel::tree::session(tx, &member.session)?.id;
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [id])?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            matches!(kernel.team_snapshot(1), Err(crate::kernel::KernelError::Io(_))),
+            "{case}: team_snapshot must fail with io error"
+        );
+        db::write_tx(&mut conn, |tx| {
+            let id = crate::kernel::tree::session(tx, &member.session)?.id;
+            tx.execute("UPDATE member SET status = 'exited' WHERE session_id = ?1", [id])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn archive_and_restore_aba_during_snapshot_retries_with_new_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+    let db_path = dir.path().join("data/harness.sqlite");
+    let mut conn = db::open(&db_path).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        let member_id = crate::kernel::tree::session(tx, &member.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        tx.execute(
+            "UPDATE session SET workspace_root = ?2 WHERE id = ?1",
+            params![member_id, root.to_string_lossy()],
+        )?;
+        for id in [lead_id, member_id] {
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [id])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Simulate archive removing the copy and restore recreating it while incrementing lead meta_rev.
+    let copy_dir = root.parent().unwrap().to_path_buf();
+    let saved = copy_dir.with_file_name("saved-copy");
+    let lead_uid = lead.session.clone();
+    let member_uid = member.session.clone();
+    let mut phase = 0;
+    *kernel.inner.on_snapshot_before_copy_read.lock().unwrap() = Some(Box::new(move |_team, target| {
+        if target != member_uid {
+            return false;
+        }
+        if phase == 0 {
+            let mut conn = db::open(&db_path).unwrap();
+            db::write_tx(&mut conn, |tx| {
+                let lead_id = crate::kernel::tree::session(tx, &lead_uid)?.id;
+                tx.execute(
+                    "UPDATE session SET archived = 0, meta_rev = meta_rev + 1 WHERE id = ?1",
+                    [lead_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            std::fs::rename(&copy_dir, &saved).unwrap();
+            phase = 1;
+            return false;
+        }
+        std::fs::rename(&saved, &copy_dir).unwrap();
+        true
+    }));
+    let snap = kernel.team_snapshot(1).unwrap();
+    let m = snap.members.iter().find(|m| m.session == member.session).unwrap();
+    assert!(!snap.archived);
+    assert_eq!(m.status, "active");
+    assert!(m.has_copy);
+}
+
+#[tokio::test]
+async fn active_worktree_inside_parent_git_repo_rejects_deleted_dot_git() {
+    let outer = tempfile::tempdir().unwrap();
+    git(outer.path(), &["init", "--quiet"]);
+    let shared = outer.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    // Give the outer repository the same base commit object so only identity checks reject it.
+    git(outer.path(), &["fetch", "--quiet", shared.to_str().unwrap(), "HEAD"]);
+    git(outer.path(), &["reset", "--hard", "--quiet", "FETCH_HEAD"]);
+
+    let (_open, gate) = watch::channel(false);
+    let data = outer.path().join("data");
+    let kernel = builtin::start_kernel(
+        data.clone(),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+    let mut conn = db::open(&data.join("harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead_id = crate::kernel::tree::session(tx, &lead.session)?.id;
+        let member_id = crate::kernel::tree::session(tx, &member.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        for id in [lead_id, member_id] {
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [id])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Deleting `.git` inside an outer repo with the same base SHA must still fail identity check.
+    std::fs::remove_file(root.join(".git")).unwrap();
+    assert!(
+        matches!(kernel.member_copy_diff(&member.session), Err(crate::kernel::KernelError::Io(_))),
+        "member_copy_diff must reject parent repository fallback"
+    );
+    assert!(
+        matches!(kernel.team_snapshot(1), Err(crate::kernel::KernelError::Io(_))),
+        "team_snapshot must reject parent repository fallback"
+    );
+}

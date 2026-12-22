@@ -50,7 +50,10 @@ impl SessionKernel {
         &self,
         member: &str,
     ) -> Result<Option<Record>, KernelError> {
-        workspace_git::record(&self.copy_of(member)?)
+        let Some(dir) = self.existing_copy_dir(member)? else {
+            return Ok(None);
+        };
+        workspace_git::record(&dir)
     }
 
     /// Copies the shared workspace for the member session `member` before it starts and returns
@@ -75,18 +78,33 @@ impl SessionKernel {
         Ok(made?.root)
     }
 
+    /// Returns the copy directory of `member` if it exists, or `None` when absent or blocked by a non-directory.
+    fn existing_copy_dir(&self, member: &str) -> Result<Option<PathBuf>, KernelError> {
+        let dir = self.copy_of(member)?;
+        match fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => Ok(Some(dir)),
+            Ok(_) => Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// The changes in the copy of `member` against its base, as a Git style unified diff with
     /// `a/` and `b/` prefixes that `git apply` takes in the shared root. A worktree copy encodes
     /// binary files. A plain copy names a binary change, or one over `TEXT_LIMIT` on either side,
     /// without encoding it, so copy that file from the member root. Files of equal length are
     /// compared in chunks. `.git` directories stay out.
     pub fn export_patch(&self, member: &str) -> Result<Vec<u8>, KernelError> {
-        let dir = self.copy_of(member)?;
-        if !dir.is_dir() {
-            return Err(KernelError::NotFound(format!(
-                "member {member} has no copy"
-            )));
-        }
+        let dir = self.existing_copy_dir(member)?.ok_or_else(|| {
+            KernelError::NotFound(format!("member {member} has no copy"))
+        })?;
         isolation_patch(&dir)
     }
 
@@ -283,16 +301,13 @@ impl SessionKernel {
         &self,
         member: &str,
     ) -> Result<Option<GitDiffView>, KernelError> {
-        let Ok(dir) = self.copy_of(member) else {
+        let Some(dir) = self.existing_copy_dir(member)? else {
             return Ok(None);
         };
-        if !dir.is_dir() {
-            return Ok(None);
-        }
         if let Some(record) = workspace_git::record(&dir)?
             && record.kind == IsolationKind::Worktree
         {
-            return workspace_git::workspace_diff(&record.root, record.base.as_deref()).map(Some);
+            return workspace_git::worktree_diff(&record).map(Some);
         }
         workspace_git::copy_diff(&dir.join("base"), &dir.join("root")).map(Some)
     }

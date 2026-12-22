@@ -87,6 +87,7 @@ struct MemberContextInput {
 
 struct SnapshotData {
     snapshot: TeamSnapshot,
+    lead_meta_rev: i64,
     workspace: PathBuf,
     member_contexts: Vec<MemberContextInput>,
     db_changes: BTreeMap<String, Vec<(String, String)>>,
@@ -231,15 +232,16 @@ fn member_last_turn_gen(
 
 fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     let lead = lead_of(conn, team)?;
-    let (last_seq, receive_external, lead_title, preset, archived, workspace): (
+    let (last_seq, receive_external, lead_title, preset, archived, lead_meta_rev, workspace): (
         i64,
         bool,
         String,
         String,
         bool,
+        i64,
         String,
     ) = conn.query_row(
-        "SELECT t.seq, t.receive_external, s.title, t.preset, s.archived, s.workspace_root
+        "SELECT t.seq, t.receive_external, s.title, t.preset, s.archived, s.meta_rev, s.workspace_root
          FROM team t JOIN session s ON s.id = t.lead_session_id
          WHERE t.id = ?1",
         [team],
@@ -251,6 +253,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         },
     )?;
@@ -582,6 +585,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             changes: Vec::new(),
             external_leads,
         },
+        lead_meta_rev,
         workspace: PathBuf::from(workspace),
         member_contexts,
         db_changes,
@@ -868,91 +872,184 @@ pub(in crate::kernel) fn is_team_event(event: &ServerEvent) -> bool {
 }
 
 impl SessionKernel {
+    fn team_members_changed(
+        &self,
+        team: i64,
+        lead_meta_rev: i64,
+        checked: &[String],
+    ) -> Result<bool, KernelError> {
+        self.with_db(|conn| {
+            let lead: Option<(bool, i64)> = conn
+                .query_row(
+                    "SELECT s.archived, s.meta_rev FROM team t JOIN session s ON s.id = t.lead_session_id WHERE t.id = ?1",
+                    [team],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if lead != Some((false, lead_meta_rev)) {
+                return Ok(true);
+            }
+            for uid in checked {
+                let status: Option<String> = conn
+                    .query_row(
+                        "SELECT m.status FROM member m JOIN session s ON s.id = m.session_id
+                         WHERE m.team_id = ?1 AND s.uid = ?2",
+                        params![team, uid],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if status.as_deref() != Some("active") {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// The read-only view of team `team`. It reads one transaction, so its parts and `last_seq`
     /// agree.
     pub fn team_snapshot(&self, team: i64) -> Result<TeamSnapshot, KernelError> {
         self.reap_peers()?;
-        let SnapshotData {
-            mut snapshot,
-            workspace,
-            member_contexts,
-            mut db_changes,
-        } = self.with_db(|conn| {
-            let tx = conn.transaction()?;
-            snapshot(&tx, team)
-        })?;
-        snapshot.allow_full_preset = self.allows_full_team(&workspace);
-        let pulses: HashMap<_, _> = self
-            .inner
-            .team_pulses
-            .team(team)
-            .into_iter()
-            .map(|pulse| (pulse.session_uid, pulse.activity))
-            .collect();
-        let waiting: HashSet<_> = snapshot.wait_for.iter().map(|wait| wait.member.as_str()).collect();
-        let mut claimed = HashMap::<String, usize>::new();
-        let mut copy_paths = Vec::with_capacity(snapshot.members.len());
-        for (member, ctx) in snapshot.members.iter_mut().zip(member_contexts.iter()) {
-            let (used, window, effective, ratio) =
-                self.member_context_summary(&ctx.nodes, ctx.used);
-            member.context_used = used;
-            member.context_window = window;
-            member.context_effective = effective;
-            member.context_ratio = ratio;
-            member.model = self
-                .model_selection(&ctx.nodes)
-                .ok()
-                .flatten()
-                .map(|selection| selection.model);
-            member.activity = pulses.get(&member.session).cloned().flatten().filter(|activity| {
-                !snapshot.archived && member.status == "active" && (member.run.is_some()
-                    || (activity.kind == vf_harness_proto::team::TeamActivityKind::Waiting
-                        && waiting.contains(member.session.as_str())))
-            });
-            member.has_copy = self.copy_record(&member.session).ok().flatten().is_some();
-            let (state, stats, rows) =
-                match self.copy_summary(&member.session, ctx.applied.as_deref()) {
-                    Err(KernelError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                        (TeamPatchState::Clean, Default::default(), Vec::new())
+        let mut remaining_retries = None;
+        loop {
+            let SnapshotData {
+                mut snapshot,
+                lead_meta_rev,
+                workspace,
+                member_contexts,
+                mut db_changes,
+            } = self.with_db(|conn| {
+                let tx = conn.transaction()?;
+                snapshot(&tx, team)
+            })?;
+            let active_count = snapshot
+                .members
+                .iter()
+                .filter(|m| !snapshot.archived && m.status == "active")
+                .count();
+            let retries = *remaining_retries.get_or_insert(active_count + 2);
+            snapshot.allow_full_preset = self.allows_full_team(&workspace);
+            let pulses: HashMap<_, _> = self
+                .inner
+                .team_pulses
+                .team(team)
+                .into_iter()
+                .map(|pulse| (pulse.session_uid, pulse.activity))
+                .collect();
+            let waiting: HashSet<_> = snapshot.wait_for.iter().map(|wait| wait.member.as_str()).collect();
+            let mut claimed = HashMap::<String, usize>::new();
+            let mut copy_paths = Vec::with_capacity(snapshot.members.len());
+            let mut checked_active = Vec::with_capacity(active_count);
+            let mut retry = false;
+            for (member, ctx) in snapshot.members.iter_mut().zip(member_contexts.iter()) {
+                let (used, window, effective, ratio) =
+                    self.member_context_summary(&ctx.nodes, ctx.used);
+                member.context_used = used;
+                member.context_window = window;
+                member.context_effective = effective;
+                member.context_ratio = ratio;
+                member.model = self
+                    .model_selection(&ctx.nodes)
+                    .ok()
+                    .flatten()
+                    .map(|selection| selection.model);
+                member.activity = pulses.get(&member.session).cloned().flatten().filter(|activity| {
+                    !snapshot.archived && member.status == "active" && (member.run.is_some()
+                        || (activity.kind == vf_harness_proto::team::TeamActivityKind::Waiting
+                            && waiting.contains(member.session.as_str())))
+                });
+                let (state, stats, rows) = if snapshot.archived || member.status != "active" {
+                    member.has_copy = false;
+                    let state = if ctx.applied.is_some() {
+                        TeamPatchState::Applied
+                    } else {
+                        TeamPatchState::Clean
+                    };
+                    (state, TeamDiffStats::default(), Vec::new())
+                } else {
+                    #[cfg(test)]
+                    {
+                        let mut slot = self.inner.on_snapshot_before_copy_read.lock().unwrap();
+                        if slot.as_mut().is_some_and(|hook| hook(team, &member.session)) {
+                            slot.take();
+                        }
                     }
-                    result => result?,
+                    checked_active.push(member.session.clone());
+                    let read = (|| -> Result<_, KernelError> {
+                        let has_copy = self.copy_record(&member.session)?.is_some();
+                        let summary = self.copy_summary(&member.session, ctx.applied.as_deref())?;
+                        Ok((has_copy, summary))
+                    })();
+                    match read {
+                        Ok((has_copy, summary)) => {
+                            member.has_copy = has_copy;
+                            summary
+                        }
+                        Err(err) => {
+                            if self.team_members_changed(team, lead_meta_rev, &checked_active)? {
+                                if retries == 0 {
+                                    return Err(KernelError::Busy(
+                                        "team state changed while reading snapshot".into(),
+                                    ));
+                                }
+                                retry = true;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    }
                 };
-            member.patch_state = state;
-            let changes: Vec<_> = if member.has_copy || !rows.is_empty()
-                || self.was_member_copy(&member.session, std::path::Path::new(&ctx.workspace))
-            {
-                member.diff_stats = stats;
-                rows.into_iter().map(|(path, kind)| (path, kind.to_owned())).collect()
-            } else {
-                let changes = db_changes.remove(&member.session).unwrap_or_default();
-                member.diff_stats.files = changes.len() as u64;
-                changes
-            };
-            let mut paths: HashSet<String> = changes.iter().map(|(path, _)| path.clone()).collect();
-            paths.extend(ctx.applied_paths.iter().cloned());
-            for path in &paths {
-                *claimed.entry(path.clone()).or_default() += 1;
+                member.patch_state = state;
+                let changes: Vec<_> = if member.has_copy || !rows.is_empty()
+                    || self.was_member_copy(&member.session, std::path::Path::new(&ctx.workspace))
+                {
+                    member.diff_stats = stats;
+                    rows.into_iter().map(|(path, kind)| (path, kind.to_owned())).collect()
+                } else {
+                    let changes = db_changes.remove(&member.session).unwrap_or_default();
+                    member.diff_stats.files = changes.len() as u64;
+                    changes
+                };
+                let mut paths: HashSet<String> = changes.iter().map(|(path, _)| path.clone()).collect();
+                paths.extend(ctx.applied_paths.iter().cloned());
+                for path in &paths {
+                    *claimed.entry(path.clone()).or_default() += 1;
+                }
+                copy_paths.push(paths);
+                snapshot
+                    .changes
+                    .extend(changes.into_iter().map(|(path, kind)| TeamChangeRow {
+                        path,
+                        kind,
+                        member: Some(if member.lead { "lead".to_owned() } else { member.name.clone() }),
+                        session: Some(member.session.clone()),
+                    }));
             }
-            copy_paths.push(paths);
-            snapshot
-                .changes
-                .extend(changes.into_iter().map(|(path, kind)| TeamChangeRow {
-                    path,
-                    kind,
-                    member: Some(if member.lead { "lead".to_owned() } else { member.name.clone() }),
-                    session: Some(member.session.clone()),
-                }));
-        }
-        for (member, paths) in snapshot.members.iter_mut().zip(copy_paths) {
-            if member.patch_state == TeamPatchState::Pending
-                && paths
-                    .iter()
-                    .any(|path| claimed.get(path).copied().unwrap_or(0) > 1)
+            if retry
+                || (!checked_active.is_empty()
+                    && self.team_members_changed(team, lead_meta_rev, &checked_active)?)
             {
-                member.patch_state = TeamPatchState::Conflict;
+                if retries == 0 {
+                    return Err(KernelError::Busy(
+                        "team state changed while reading snapshot".into(),
+                    ));
+                }
+                if let Some(left) = remaining_retries.as_mut() {
+                    *left -= 1;
+                }
+                continue;
             }
+            for (member, paths) in snapshot.members.iter_mut().zip(copy_paths) {
+                if member.patch_state == TeamPatchState::Pending
+                    && paths
+                        .iter()
+                        .any(|path| claimed.get(path).copied().unwrap_or(0) > 1)
+                {
+                    member.patch_state = TeamPatchState::Conflict;
+                }
+            }
+            return Ok(snapshot);
         }
-        Ok(snapshot)
     }
 
     /// The events of team `team` after team sequence number `after`, then each new one. The
