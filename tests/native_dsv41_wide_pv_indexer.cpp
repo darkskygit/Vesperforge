@@ -148,25 +148,25 @@ void test_split_pv_all_heads() {
     const Array sink = synth_array({kHeads}, mx::float32, 7301u, 0.6f);
     const Array inv_freqs = synth_array({32}, mx::float32, 7302u, 0.01f);
     int checked = 0;
-    // Unset picks the shape by GPU core count, 0 forces 16-head and 1 all-head threadgroups.
+    // The all-head switch only controls the shared-V kernel below four rows.
     for (const char* shape : {static_cast<const char*>(nullptr), "0", "1"}) {
         const ScopedEnv env("VESPERFORGE_DSV41_SPLIT_PV_ALL_HEADS", shape);
         const std::string shape_name = shape ? shape : "auto";
-        for (int lanes_n : {1, 2, 3, 5, 7, 8, 16, 24}) {
-            const bool all_heads = sparse_split_pv_all_heads(lanes_n, kHeads, kDim, true);
-            if (shape || lanes_n >= 8) {
-                const bool want = lanes_n < 8 && shape && std::string_view(shape) == "1";
-                require_true(all_heads == want, "shape=" + shape_name + " lanes=" + std::to_string(lanes_n) +
-                                                    " selected the wrong PV threadgroup shape");
+        for (int lanes_n : {1, 2, 3, 4, 5, 7, 8, 16, 24}) {
+            const auto pv = sparse_split_pv_layout(lanes_n, kHeads, kDim, true);
+            const auto label = "shape=" + shape_name + " lanes=" + std::to_string(lanes_n);
+            require_true(pv.simd == (lanes_n >= 4), label + " selected the wrong PV kernel");
+            if (lanes_n < 4 && shape) {
+                require_true(pv.heads_per_thread == (shape_name == "1" ? 8 : 2), label + " wrong head count");
             }
-            require_true(!sparse_split_pv_all_heads(lanes_n, kHeads, kDim, false),
-                         "the 8-head PV path never selects all-head threadgroups");
+            const auto stock = sparse_split_pv_layout(lanes_n, kHeads, kDim, false);
+            require_true(!stock.simd && stock.heads_per_thread == 1, label + " expected 8-head control");
         }
         if (!shape && device_gpu_cores() >= 10) {
-            require_true(!sparse_split_pv_all_heads(1, kHeads, kDim, true),
+            require_true(sparse_split_pv_layout(1, kHeads, kDim, true).heads_per_thread == 2,
                          "one lane must use the 16-head threadgroups on a GPU with at least 10 cores");
         }
-        for (int lanes_n : {1, 2, 3, 5, 8, 16, 23, 24}) {
+        for (int lanes_n : {1, 2, 3, 4, 5, 8, 16, 23, 24}) {
             for (int top : {512, 77}) {
                 constexpr int pool_rows = 4096;
                 std::vector<SplitLaneData> data;
@@ -199,7 +199,7 @@ void test_split_pv_all_heads() {
                     const auto wide = sparse_attn_split_pv_chunks(chunks, sink, kHeads, kDim, true, freqs, rope_dim);
                     const std::string label = "shape=" + shape_name + " lanes=" + std::to_string(lanes_n) +
                                               " top=" + std::to_string(top) + (rope ? " rope" : "");
-                    require_equal_bits(stock, wide, label + " all heads vs 8 heads");
+                    require_equal_bits(stock, wide, label + " wide vs 8 heads");
                     require_finite_bf16(wide, label);
                     ++checked;
                 }
@@ -305,7 +305,7 @@ std::pair<double, double> abba(const char* env, const char* a, const char* b, in
 void bench_split_pv() {
     constexpr int pool_rows = 4096, top = 512, layers = 40;
     const Array sink = synth_array({kHeads}, mx::float32, 6301u, 0.6f);
-    for (int lanes_n : {1, 2, 3, 5, 7, 8}) {
+    for (int lanes_n : {1, 2, 3}) {
         std::vector<SplitLaneData> data;
         std::vector<SparseAttnLane> lanes;
         for (int i = 0; i < lanes_n; ++i) {

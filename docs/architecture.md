@@ -215,8 +215,12 @@ more drafts after it keeps all its drafts on the previous tick, and drafts fit
 within the KV slab capacity of the next plain decode. Sparse attention on
 compression layers packs up to 16 rows and 26 distinct KV buffers per QK
 first-pass dispatch, and fuses up to 8 QK chunks per wide PV second-pass
-dispatch. The remaining
-operators see the full set of rows. The verifier commits or rolls back
+dispatch. QK pads the final 64-slot block with negative infinity scores and
+negative zero values. For 64 heads of 512 channels and at least four rows,
+each of four independent SIMD groups reads V directly for four heads and
+128 channels. Each group keeps the single-row kernel's 64-slot softmax
+updates, ordered FP32 denominator and BF16 weights. The remaining operators
+see the full set of rows. The verifier commits or rolls back
 the target and DSpark state as a cohort. A miss across the whole
 cohort uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that
 path on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a

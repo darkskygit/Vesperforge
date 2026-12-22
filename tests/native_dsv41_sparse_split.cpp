@@ -307,12 +307,10 @@ void test_qk_reduce_scatter_matches_simd_sum() {
 void test_wide_pv_full_selection() {
     const Geometry g = kProduction;
     const Array sink = synth_array({g.num_heads}, mx::float32, 4651u, 0.4f);
-    static_assert(sparse_split_pv_slice(23, kProduction.head_dim, true) == 256);
-    static_assert(sparse_split_pv_slice(24, kProduction.head_dim, true) == 512);
     for (int width : {13, 14, 16, 32}) {
-        const int slice = width == 32 ? 512 : 256;
-        require_true(sparse_split_pv_slice(width, g.head_dim, true) == slice,
-                     "unexpected PV slice for W=" + std::to_string(width));
+        const auto layout = sparse_split_pv_layout(width, g.num_heads, g.head_dim, true);
+        require_true(layout.simd && layout.slice == 128 && layout.heads_per_thread == 4,
+                     "unexpected SIMD PV layout for W=" + std::to_string(width));
         const int pool_rows = 1024;
         std::vector<LaneData> data;
         std::vector<SparseAttnLane> lanes;
@@ -555,7 +553,7 @@ void test_ragged_lanes() {
 
 // Verify fused inverse RoPE and zero-copy batched Q/TopK (including SWA-only !any_has_global
 // and short topk_k < 64) match the reference split + separate inverse RoPE at 0 ULP across
-// all QK_TILE (8/16/32/64) and H_PER_T (1/2/4) regimes.
+// all QK tile widths and both shared and SIMD PV kernels.
 void test_fused_inv_rope_and_zero_copy() {
     for (const Geometry& g : {kProduction, kMini}) {
         const int rope_dim = (g.head_dim >= 512) ? 64 : 16;

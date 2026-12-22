@@ -18,6 +18,8 @@
 #include "text_readout.hpp"
 #include "weights_fixture.hpp"
 
+#include <mlx/fast_primitives.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -3941,6 +3943,79 @@ void test_mqa8_decode_batch() {
 
 void test_split_attn_decode_batch() {
     require_decode_switch_exact("VESPERFORGE_DSV41_SPLIT_ATTN", "VESPERFORGE_DSV41_MQA8_DECODE", "split attention");
+}
+
+void test_sparse_split_ragged_tails() {
+    const auto cfg = Config::production_40();
+    const int h = cfg.num_heads, d = cfg.head_dim, ring = cfg.swa_ring_size;
+    const int sg = cfg.swa_main_group_size, gg = cfg.global_kv_group_size;
+    const Array sink = synth_array({h}, mx::float32, 9101u, 1.0f);
+    const Array inv = synth_array({cfg.rope_head_dim / 2}, mx::float32, 9102u, 0.1f);
+    // The first row spans ten blocks. Other lanes exercise both sides of the
+    // 8, 32 and 64 slot boundaries, an expired prefix and an empty window.
+    struct Case { int window, live, top; };
+    constexpr Case cases[] = {{128, 128, 512}, {7, 5, 0}, {1, 1, 8}, {31, 31, 1}, {17, 9, 16},
+                              {63, 0, 0}, {64, 64, 1}, {128, 47, 65}, {9, 0, 54}, {0, 0, 127}};
+    for (int rows : {6, 10, 17}) {
+        std::vector<SparseAttnLane> lanes;
+        std::vector<Array> expected;
+        for (int r = 0; r < rows; ++r) {
+            const auto [window, live, top] = cases[r % std::size(cases)];
+            const int pos = 131072 + 17 * r, first = pos + 1 - live;
+            const bool use_ring = r % 2 == 0;
+            const uint32_t seed = 9110u + 3u * r;
+            const auto q = synth_array({1, h, d}, mx::bfloat16, seed, 0.7f);
+            auto swa = quant::pack_fp8_ue8m0_gpu(synth_array({ring, d}, mx::bfloat16, seed + 1, 0.9f), sg);
+            auto pool = quant::pack_fp4_e4m3_gpu(synth_array({513, d}, mx::bfloat16, seed + 2, 0.8f), gg);
+            mx::eval(q, swa, pool);
+            mx::synchronize();
+            // Poison expired SWA rows and the unused last row of the global pool.
+            const int base = pos + 1 - window;
+            const int stride = cfg.packed_swa_bytes_per_row();
+            for (int i = 0; i < window - live; ++i) {
+                const int row = use_ring ? (base + i) % ring : i;
+                std::memset(swa.data<uint8_t>() + row * stride, 0x7f, stride);
+            }
+            const int global_stride = cfg.packed_global_kv_bytes_per_row();
+            std::memset(pool.data<uint8_t>() + 512 * global_stride, 0x7f, global_stride);
+            std::vector<int32_t> ids(std::max(1, top), -1);
+            for (int i = 0; i < top; ++i) {
+                if (i % 11 != 3 && r != 8) ids[i] = (i * 37 + r) % 512;
+            }
+            const Array indices(ids.begin(), {1, static_cast<int>(ids.size())}, mx::int32);
+            lanes.push_back({q, swa, pool, indices, inv, pos, window, ring, first, base, use_ring, top > 0});
+            auto ref = sparse_attn_gpu(q, swa, pool, indices, sink, pos, window, ring, first, base,
+                                       use_ring, top > 0, sg, gg);
+            expected.push_back(rope::apply_partial_traditional_gpu(ref, inv, pos, 1, cfg.rope_head_dim, true));
+        }
+        const auto stock = mx::concatenate(expected, 0);
+        mx::eval(stock);
+        mx::synchronize();
+        const auto chunks = sparse_attn_split_qk_chunks(lanes, sg, gg);
+        require_true(chunks.size() == (rows == 17 ? 2u : 1u), "ragged split chunk count");
+        {
+            std::vector<Array> poison;
+            for (const auto& chunk : chunks) {
+                for (const auto* buffer : {&chunk.scores, &chunk.kv}) {
+                    poison.push_back(mx::full(buffer->shape(), std::numeric_limits<float>::quiet_NaN(),
+                                              buffer->dtype()));
+                }
+            }
+            mx::eval(poison);
+            mx::synchronize();
+        }
+        const auto out = sparse_attn_split_pv_chunks(chunks, sink, h, d, true, &inv, cfg.rope_head_dim);
+        const auto label = "ragged split tails rows=" + std::to_string(rows);
+        require_true(out.has_primitive() && std::string_view(out.primitive().name()) == "CustomKernel",
+                     label + " expected a Metal kernel");
+        const auto& kernel = static_cast<const mx::fast::CustomKernel&>(out.primitive());
+        const auto name = std::get<0>(kernel.state());
+        const auto expected_pv = rows == 17 ? "vf_dsv41_sparse_simd_wide_pv_" : "vf_dsv41_sparse_simd_pv";
+        require_true(name.find(expected_pv) != std::string::npos, label + " unexpected PV kernel " + name);
+        require_true(compare_exact_bf16(out, stock, label).equal, label + " vs single-row attention");
+        require_true(mx::all(mx::isfinite(out)).item<bool>(), label + " read poisoned storage");
+    }
+    std::printf("  [Sparse split] ragged tails and poisoned KV passed at 0 ULP\n");
 }
 
 void test_woa8_prefill_fusion(const Model& model) {
@@ -10455,6 +10530,7 @@ int main(int argc, char** argv) {
         test_single_row_mqa8(false);
         test_mqa8_decode_batch();
         test_split_attn_decode_batch();
+        test_sparse_split_ragged_tails();
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
         test_copy_history_chain_and_splice();
