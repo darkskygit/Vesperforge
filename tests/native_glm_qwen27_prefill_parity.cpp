@@ -335,6 +335,109 @@ void test_qwen_swiglu() {
     }
 }
 
+void test_qwen_mlp() {
+    const std::string name = "mlp";
+    Weights w;
+    add_q4_linear(w, name + ".gate_proj", qwen::intermediate_size, qwen::hidden_size, 14001);
+    add_q4_linear(w, name + ".up_proj", qwen::intermediate_size, qwen::hidden_size, 14002);
+    add_q4_linear(w, name + ".down_proj", qwen::hidden_size, qwen::intermediate_size, 14003);
+    const auto kernel_mlp = [&](const Array& x) {
+        return w.linear(qwen::swiglu_exact(w.linear(x, name + ".gate_proj"),
+                                           w.linear(x, name + ".up_proj")),
+                        name + ".down_proj");
+    };
+
+    for (int rows : {1, 64, 127, 128, 1024, 2048, 2049, 2500, 3073, 4096}) {
+        const auto label = " rows=" + std::to_string(rows);
+        auto x = bf16_normal({rows, qwen::hidden_size}, 14100 + rows, 0.5f);
+        mx::eval(x);
+        setenv("VESPERFORGE_QWEN_SWIGLU_KERNEL", "0", 1);
+        auto stock = qwen::mlp(w, name, x);
+        mx::eval(stock);
+        setenv("VESPERFORGE_QWEN_SWIGLU_KERNEL", "1", 1);
+        auto kernel = kernel_mlp(x);
+        mx::eval(kernel);
+        check(mx::all(mx::isfinite(stock)).item<bool>(), "qwen35::mlp finite reference" + label);
+
+        // Fill the buffer cache with NaN buffers of the output size, then require one of them back.
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<const void*> poisoned;
+        {
+            std::vector<Array> poison;
+            for (int i = 0; i < 12; ++i) {
+                poison.push_back(mx::full(stock.shape(), std::numeric_limits<float>::quiet_NaN(),
+                                          mx::bfloat16));
+            }
+            mx::eval(poison);
+            mx::synchronize();
+            for (const auto& array : poison) {
+                poisoned.push_back(array.buffer().ptr());
+            }
+        }
+        const auto calls = qwen::swiglu_kernel_calls;
+        auto got = qwen::mlp(w, name, x);
+        check(qwen::swiglu_kernel_calls == calls + (rows < 128 ? 1 : 0),
+              "qwen35::mlp keeps the custom kernel below 128 rows" + label);
+        const bool halves = std::string(got.primitive().name()) == "Concatenate";
+        check(halves == (rows > 2048), "qwen35::mlp splits above 2,048 rows" + label);
+        if (halves) {
+            check(got.inputs().size() == 2 && got.inputs()[0].shape(0) >= 1024 &&
+                      got.inputs()[0].shape(0) % 64 == 0 && got.inputs()[1].shape(0) >= 1024,
+                  "qwen35::mlp halves keep 1,024 rows" + label);
+        }
+        mx::eval(got);
+        check(std::find(poisoned.begin(), poisoned.end(), got.buffer().ptr()) != poisoned.end(),
+              "qwen35::mlp output reuses a poisoned buffer" + label);
+        check(diff_bits(got, stock) == 0, "qwen35::mlp 0-ULP against stock" + label);
+        check(diff_bits(got, kernel) == 0, "qwen35::mlp 0-ULP against the custom kernel" + label);
+    }
+
+    constexpr int rows = 4096;
+    auto x = bf16_normal({rows, qwen::hidden_size}, 14500, 0.5f);
+    auto wide = bf16_normal({rows, qwen::intermediate_size}, 14501, 4.0f);
+    mx::eval(x, wide);
+    const auto peak = [](const auto& build) {
+        mx::synchronize();
+        mx::clear_cache();
+        const auto active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        {
+            auto out = build();
+            mx::eval(out);
+            mx::synchronize();
+        }
+        return mx::get_peak_memory() - active;
+    };
+    const auto lazy_swiglu = [&](auto swiglu) {
+        return [&, swiglu] { return swiglu(mx::negative(wide), mx::abs(wide)); };
+    };
+    // Both inputs are live when SwiGLU allocates, so donation saves exactly one buffer.
+    const auto kernel_swiglu = peak(lazy_swiglu(
+        [](const Array& gate, const Array& up) { return qwen::swiglu_exact(gate, up); }));
+    const auto in_place = peak(lazy_swiglu(
+        [](const Array& gate, const Array& up) { return qwen::swiglu_in_place(gate, up); }));
+    check(kernel_swiglu >= in_place + wide.nbytes(),
+          "qwen35::swiglu_in_place saves one gate buffer");
+    auto gate = mx::negative(wide);
+    auto up = mx::abs(wide);
+    mx::eval(gate, up);
+    check(diff_bits(qwen::swiglu_in_place(gate, up), qwen::swiglu_stock(gate, up)) == 0,
+          "qwen35::swiglu_in_place 0-ULP against stock at sigma 4");
+    // Reusing the gate buffer takes one layer from three [rows, 17408] buffers to two. The
+    // halves only keep that bound here: two wide buffers, one output and its joined copy when
+    // no command buffer has completed. They lower the peak of multi-layer prefill, which this
+    // single layer does not measure. The graph checks above cover the split itself.
+    const auto whole = peak([&] { return kernel_mlp(x); });
+    const auto halves = peak([&] { return qwen::mlp(w, name, x); });
+    check(whole >= 3 * wide.nbytes(), "custom kernel MLP holds three wide buffers");
+    check(halves <= 2 * wide.nbytes() + 2 * x.nbytes() + (1 << 20),
+          "qwen35::mlp in-place reuse holds two wide buffers in one split layer");
+    std::printf("PEAK qwen_mlp rows=%d swiglu_kernel=%zu swiglu_in_place=%zu whole=%zu halves=%zu\n",
+                rows, kernel_swiglu, in_place, whole, halves);
+    unsetenv("VESPERFORGE_QWEN_SWIGLU_KERNEL");
+}
+
 void test_qwen_gdn_norm_silu_gate() {
     constexpr int hv = vf::gdn::value_heads;
     constexpr int d = vf::gdn::dim;
@@ -738,6 +841,7 @@ int main() {
         test_glm_mtp_observe_sequence();
         test_glm_clamped_swiglu();
         test_qwen_swiglu();
+        test_qwen_mlp();
         test_qwen_gdn_norm_silu_gate();
         test_qwen_full_gate();
         test_qwen_prefill_blocks();

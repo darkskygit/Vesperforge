@@ -532,6 +532,45 @@ inline Array swiglu_exact(const Array& gate, const Array& up) {
     return swiglu_stock(gate, up);
 }
 
+// MLX fuses the stock graph into one launch that writes into the gate buffer. The custom
+// kernel never donates an input, so it holds a third [rows, 17408] buffer.
+inline Array swiglu_in_place(const Array& gate, const Array& up) {
+    static const auto fused = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{swiglu_stock(inputs[0], inputs[1])};
+    }, true);
+    return fused({gate, up})[0];
+}
+
+inline constexpr int prefill_mlp_rows = 128;
+inline constexpr int whole_mlp_rows = 2048;
+
+// Prefill reuses the gate buffer and runs more than 2,048 rows in two halves. The halves
+// lower the peak of multi-layer prefill, where layers are submitted while earlier ones run.
+// They do not lower the peak of one layer below the whole in-place graph. Both halves keep at
+// least 1,024 rows because a short tail takes another projection kernel and rounds differently.
+// Decode and verification keep the custom kernel.
+// VESPERFORGE_QWEN_SWIGLU_KERNEL=0 selects the whole stock graph.
+inline Array mlp(const Weights& weights, const std::string& name, const Array& x,
+                 bool exact_lanes = false) {
+    const int rows = x.shape(0);
+    const bool prefill = rows >= prefill_mlp_rows && x.dtype() == mx::bfloat16 &&
+        mx::default_device() == mx::Device::gpu &&
+        env_flag("VESPERFORGE_QWEN_SWIGLU_KERNEL", true);
+    const auto run = [&](const Array& part) {
+        auto gate = weights.linear(part, name + ".gate_proj", exact_lanes);
+        auto up = weights.linear(part, name + ".up_proj", exact_lanes);
+        const bool in_place = prefill && gate.dtype() == mx::bfloat16 && up.dtype() == mx::bfloat16;
+        return weights.linear(in_place ? swiglu_in_place(gate, up) : swiglu_exact(gate, up),
+                              name + ".down_proj", exact_lanes);
+    };
+    if (!prefill || rows <= whole_mlp_rows) {
+        return run(x);
+    }
+    const int middle = (rows / 2) & ~63;
+    return mx::concatenate({run(mx::slice(x, {0, 0}, {middle, x.shape(1)})),
+                            run(mx::slice(x, {middle, 0}, {rows, x.shape(1)}))}, 0);
+}
+
 inline Array gdn_norm_silu_gate_stock(const Array& y, const Array& z_rows, const Array& norm_w,
                                       float eps, mx::StreamOrDevice stream = {}) {
     const int rows = z_rows.shape(0);
@@ -859,10 +898,7 @@ inline Array block_with_attention(const Weights& weights, const std::string& pre
     auto input = norm(weights, x, prefix + ".input_layernorm.weight");
     auto h = x + attend(input);
     auto feed = norm(weights, h, prefix + ".post_attention_layernorm.weight");
-    const auto mlp = prefix + ".mlp";
-    auto gate = weights.linear(feed, mlp + ".gate_proj", exact_lanes);
-    auto up = weights.linear(feed, mlp + ".up_proj", exact_lanes);
-    return h + weights.linear(swiglu_exact(gate, up), mlp + ".down_proj", exact_lanes);
+    return h + mlp(weights, prefix + ".mlp", feed, exact_lanes);
 }
 
 inline Array block(const Weights& weights, const std::string& prefix, bool linear,
