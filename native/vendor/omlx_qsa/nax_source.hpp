@@ -13,12 +13,17 @@ inline constexpr auto nax_source = R"metal(
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
     // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the 12 heads of
-    // the query (rows 12..15 idle); columns of S are keys.
+    // the query (rows 12..15 idle); columns of S are keys. With GQA <= 8 the
+    // rows fm + 8 are never real heads, so only row 0 of each lane is active.
     constexpr int D = 256;
+    constexpr short ACTIVE_I = GQA > 8 ? 2 : 1;
     constexpr int TDH = 8;      // 16-wide head-dim fragments per half
     constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
     constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
-    threadgroup float xchg[2][8 * 32];
+    // Partial scores of both halves: two float4 per lane per round. One round
+    // carries the active row of both fragments when GQA <= 8, else one
+    // fragment per round.
+    threadgroup float4 xchg[2][2 * 32];
 
     const int tq = int(threadgroup_position_in_grid.x);
     const int kvh = int(threadgroup_position_in_grid.y);
@@ -37,7 +42,7 @@ inline constexpr auto nax_source = R"metal(
     const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
     const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
     const int nsteps = (U + SB - 1) / SB;
-    const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
+    const bool r1_ok = ACTIVE_I == 2 && fm + 8 < GQA;  // row fm + 8 is a real head
     const int h0 = kvh * GQA + fm;
     const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
 
@@ -64,14 +69,33 @@ inline constexpr auto nax_source = R"metal(
     mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
     // Cooperative tensors: element 8 c + i is element i of the c-th 16x16
     // fragment along K (left) / along (K, N) (right) / along N (destination).
-    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    // Q over this half of D stays in registers for every step: qa<jj> holds
+    // head dims 32 jj .. 32 jj + 31.
+    auto qa0 = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto qa1 = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto qa2 = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto qa3 = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto kb_ct = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using qa_t = metal::remove_addrspace_t<decltype(qa0)>;
     using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
     auto pa_ct = pv_op.template get_left_input_cooperative_tensor<PT, bfloat, float>();
     auto vb_ct = pv_op.template get_right_input_cooperative_tensor<PT, bfloat, float>();
     using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
     using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto load_q = [&](thread qa_t& dst, short jj) {
+      const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
+      const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
+      UNROLL for (short j = 0; j < 4; ++j) {
+        dst[j] = qa[j];
+        dst[4 + j] = qb[j];
+        dst[8 + j] = qa[4 + j];
+        dst[12 + j] = qb[4 + j];
+      }
+    };
+    load_q(qa0, 0);
+    load_q(qa1, 1);
+    load_q(qa2, 2);
+    load_q(qa3, 3);
     // O over this half of D: of<j> holds dim fragments (2 j, 2 j + 1).
     auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
     auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
@@ -131,17 +155,11 @@ inline constexpr auto nax_source = R"metal(
         s_ct[i] = 0.0f;
       }
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
-        const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
-        const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
         const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
         const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
         const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
         const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
         UNROLL for (short j = 0; j < 4; ++j) {
-          qa_ct[j] = qa[j];
-          qa_ct[4 + j] = qb[j];
-          qa_ct[8 + j] = qa[4 + j];
-          qa_ct[12 + j] = qb[4 + j];
           kb_ct[j] = a0[j];
           kb_ct[4 + j] = a1[j];
           kb_ct[8 + j] = a2[j];
@@ -151,7 +169,15 @@ inline constexpr auto nax_source = R"metal(
           kb_ct[24 + j] = a2[4 + j];
           kb_ct[28 + j] = a3[4 + j];
         }
-        qk_op.run(qa_ct, kb_ct, s_ct);
+        if (jj == 0) {
+          qk_op.run(qa0, kb_ct, s_ct);
+        } else if (jj == 1) {
+          qk_op.run(qa1, kb_ct, s_ct);
+        } else if (jj == 2) {
+          qk_op.run(qa2, kb_ct, s_ct);
+        } else {
+          qk_op.run(qa3, kb_ct, s_ct);
+        }
       }
       vec<float, 8> s[2];
       UNROLL for (short i = 0; i < 8; ++i) {
@@ -159,16 +185,23 @@ inline constexpr auto nax_source = R"metal(
         s[1][i] = s_ct[8 + i];
       }
 
-      // Add the other half's partial scores, one 16-key fragment at a time.
-      UNROLL for (short f = 0; f < 2; ++f) {
-        threadgroup float* mine = xchg[dh];
-        const threadgroup float* peer = xchg[1 - dh];
-        UNROLL for (short i = 0; i < 8; ++i) {
-          mine[lane * 8 + i] = s[f][i];
+      // Add the other half's partial scores of the active rows.
+      UNROLL for (short r = 0; r < ACTIVE_I; ++r) {
+        threadgroup float4* mine = xchg[dh] + lane * 2;
+        const threadgroup float4* peer = xchg[1 - dh] + lane * 2;
+        UNROLL for (short c = 0; c < 2; ++c) {
+          const short f = ACTIVE_I == 1 ? c : r;
+          const short i = ACTIVE_I == 1 ? 0 : c;
+          mine[c] = float4(s[f][4 * i], s[f][4 * i + 1], s[f][4 * i + 2], s[f][4 * i + 3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        UNROLL for (short i = 0; i < 8; ++i) {
-          s[f][i] += peer[lane * 8 + i];
+        UNROLL for (short c = 0; c < 2; ++c) {
+          const short f = ACTIVE_I == 1 ? c : r;
+          const short i = ACTIVE_I == 1 ? 0 : c;
+          const float4 o = peer[c];
+          UNROLL for (short j = 0; j < 4; ++j) {
+            s[f][4 * i + j] += o[j];
+          }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
@@ -179,12 +212,14 @@ inline constexpr auto nax_source = R"metal(
         UNROLL for (short j = 0; j < 4; ++j) {
           const bool ok = j < nvis[f];
           s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
-          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
+          // An idle row gets P = 0. Rows of P V are independent, so the
+          // stored rows do not change.
+          s[f][4 + j] = ACTIVE_I == 1 ? 0.0f : (ok ? s[f][4 + j] * scale2 : -INFINITY);
         }
       }
       // Online softmax per row (rows fm and fm + 8 of the fragments).
-      float factor[2];
-      UNROLL for (short i = 0; i < 2; ++i) {
+      float factor[2] = {1.0f, 1.0f};
+      UNROLL for (short i = 0; i < ACTIVE_I; ++i) {
         float m = -INFINITY;
         UNROLL for (short f = 0; f < 2; ++f) {
           m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3])));
@@ -271,7 +306,7 @@ inline constexpr auto nax_source = R"metal(
       }
     }
 
-    UNROLL for (short i = 0; i < 2; ++i) {
+    UNROLL for (short i = 0; i < ACTIVE_I; ++i) {
       if (i == 1 && !r1_ok) {
         continue;
       }
