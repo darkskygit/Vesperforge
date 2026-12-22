@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vf::sampling { struct Params; }
@@ -248,6 +249,39 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      Array* out_logits = nullptr,
                                      bool maintain_dspark = true,
                                      const sampling::Params* sample = nullptr);
+
+// Copy-only verify cohorts of two to four lanes share COPY_BATCH_ROWS rows on the
+// exact decode plan. A smaller requested budget, down to MIN_COPY_BATCH_ROWS, is the
+// A/B control. A lane drafts up to ceil(rows / lanes) tokens, at least its limit at
+// MIN_COPY_BATCH_ROWS and at most four. An explicit candidate such as
+// Plan::C_DS41_VERIFY_NAX keeps MIN_COPY_BATCH_ROWS because its narrow projections
+// depend on the row count.
+inline constexpr int MIN_COPY_BATCH_ROWS = 6;
+inline constexpr int COPY_BATCH_ROWS = 16;
+
+struct CopyBatchBudget {
+    int rows;
+    int lane_drafts;
+};
+
+constexpr CopyBatchBudget copy_batch_budget(int lanes, int requested_rows, vf::precision::Plan target_plan) {
+    const int min_drafts = lanes == 2 ? 3 : 2;
+    const int rows = target_plan == vf::precision::exact
+        ? std::clamp(requested_rows, MIN_COPY_BATCH_ROWS, COPY_BATCH_ROWS) : MIN_COPY_BATCH_ROWS;
+    if (rows == MIN_COPY_BATCH_ROWS) return {rows, min_drafts};
+    return {rows, std::clamp((rows + lanes - 1) / lanes, min_drafts, 4)};
+}
+
+// Accept only decimal digits, as `deepseek41_copy_batch_rows` in src/load_policy.rs does.
+// Any other value or a value outside 6..16 keeps the default.
+constexpr int parse_copy_batch_rows(std::string_view value) {
+    int rows = 0;
+    for (const char digit : value) {
+        if (digit < '0' || digit > '9') return COPY_BATCH_ROWS;
+        rows = std::min(rows * 10 + (digit - '0'), COPY_BATCH_ROWS + 1);
+    }
+    return rows < MIN_COPY_BATCH_ROWS || rows > COPY_BATCH_ROWS ? COPY_BATCH_ROWS : rows;
+}
 
 class CopyDraftWindow {
 public:

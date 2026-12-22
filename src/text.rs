@@ -4203,6 +4203,8 @@ impl TextModel {
             _ => match lanes.len() {
                 2 => 6,
                 3 => 5,
+                // A budget of 13 rows or more lets one of four lanes verify four drafts.
+                4 if crate::load_policy::deepseek41_copy_batch_rows() >= 13 => 5,
                 4 => 4,
                 _ => 6,
             },
@@ -10136,7 +10138,7 @@ mod tests {
         let mut actual: Vec<_> = (0..4).map(|_| make_lane()).collect();
         let mut serial: Vec<_> = (0..4).map(|_| make_lane()).collect();
 
-        for (anchor, expected_drafts) in [(47, 2), (99, 0)] {
+        for (anchor, expected_drafts) in [(47, 3), (99, 0)] {
             let mut lanes: Vec<_> = actual
                 .iter_mut()
                 .enumerate()

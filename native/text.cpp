@@ -373,6 +373,14 @@ std::optional<int> deepseek_copy_draft_k() {
     return static_cast<int>(std::min<long>(val, 4));
 }
 
+// VESPERFORGE_DSV41_BATCH_ROW_BUDGET=6..16 sets the shared rows of a copy-only verify
+// cohort of two to four lanes on the exact decode plan (dsv41::copy_batch_budget).
+// The default is 16. Set 6 to select the narrow control.
+int deepseek_copy_batch_rows() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_BATCH_ROW_BUDGET");
+    return env ? dsv41::parse_copy_batch_rows(env) : dsv41::COPY_BATCH_ROWS;
+}
+
 // N-gram length for DeepSeek unanchored copy matching (default 3, bounded to CopyHistory).
 int deepseek_copy_ngram() {
     const char* env = std::getenv("VESPERFORGE_DSV41_COPY_NGRAM");
@@ -8628,13 +8636,17 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         const bool wide = count > vf::dsv41::MAX_PREFILL_LANES;
         const int dspark_per_lane_row_cap = wide ? MAX_VERIFY_ROWS_PER_LANE
             : std::min(MAX_VERIFY_ROWS_PER_LANE, 16 / static_cast<int>(count));
-        const int row_budget = wide ? MAX_COHORT_VERIFY_ROWS : (dspark_enabled ? 16 : 6);
+        const auto copy_budget = vf::dsv41::copy_batch_budget(
+            static_cast<int>(count),
+            wide || dspark_enabled ? vf::dsv41::MIN_COPY_BATCH_ROWS : vf::deepseek_copy_batch_rows(),
+            effective_plan);
+        const int row_budget = wide ? MAX_COHORT_VERIFY_ROWS : (dspark_enabled ? 16 : copy_budget.rows);
 
         std::array<int, MAX_DECODE_LANES> proposed{};
         std::array<bool, MAX_DECODE_LANES> lane_dspark_available{};
         std::array<bool, MAX_DECODE_LANES> used_dspark{};
         int extra_budget = row_budget - static_cast<int>(count);
-        const int copy_limit_per_lane = count == 2 ? 3 : 2;
+        const int copy_limit_per_lane = copy_budget.lane_drafts;
         const int distribution_rounds = dspark_enabled ? dspark_per_lane_row_cap - 1 : copy_limit_per_lane;
         static thread_local std::array<size_t, MAX_DECODE_LANES + 1> cursors{};
         const size_t first = cursors[count];

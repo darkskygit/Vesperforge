@@ -4499,6 +4499,49 @@ void test_copy_history_chain_and_splice() {
     std::puts("[CopyHistory chain] collision recovery, chain depth, anchored fallback and DSpark splice PASS");
 }
 
+void test_copy_batch_budget_bounds() {
+    struct Case {
+        int lanes;
+        int requested;
+        vf::precision::Plan plan;
+        CopyBatchBudget expected;
+    };
+    constexpr auto exact = vf::precision::exact;
+    constexpr std::array cases{
+        Case{2, COPY_BATCH_ROWS, exact, {16, 4}},
+        Case{3, COPY_BATCH_ROWS, exact, {16, 4}},
+        Case{4, COPY_BATCH_ROWS, exact, {16, 4}},
+        Case{2, 6, exact, {6, 3}},
+        Case{3, 6, exact, {6, 2}},
+        Case{4, 6, exact, {6, 2}},
+        Case{4, 0, exact, {6, 2}},
+        Case{4, 7, exact, {7, 2}},
+        Case{4, 12, exact, {12, 3}},
+        Case{4, 13, exact, {13, 4}},
+        Case{4, 64, exact, {16, 4}},
+        Case{3, 12, exact, {12, 4}},
+        Case{2, 7, exact, {7, 4}},
+        Case{2, 16, vf::precision::c_ds41_verify_nax, {6, 3}},
+        Case{4, 16, vf::precision::c_ds41_verify_nax, {6, 2}},
+        Case{4, 16, vf::precision::c_ds41_sparse_decode_nax, {6, 2}},
+    };
+    for (const auto& c : cases) {
+        const auto got = copy_batch_budget(c.lanes, c.requested, c.plan);
+        require_true(got.rows == c.expected.rows && got.lane_drafts == c.expected.lane_drafts &&
+                         got.lane_drafts < MAX_VERIFY_ROWS_PER_LANE,
+                     "copy batch budget for " + std::to_string(c.lanes) + " lanes and " +
+                         std::to_string(c.requested) + " rows");
+    }
+    const std::array<std::pair<std::string_view, int>, 14> values{{
+        {"", 16}, {"5", 16}, {"6", 6}, {"7", 7}, {"08", 8}, {"12", 12}, {"16", 16}, {"17", 16},
+        {" 8", 16}, {"8 ", 16}, {"+8", 16}, {"-8", 16}, {"8x", 16}, {"99999999999999999999", 16},
+    }};
+    for (const auto& [value, expected] : values) {
+        require_true(parse_copy_batch_rows(value) == expected,
+                     "copy batch rows from '" + std::string(value) + "'");
+    }
+}
+
 void test_dspark_copy_priority() {
     const std::array<uint32_t, 12> prefix{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     const auto never_stop = [](uint32_t) { return false; };
@@ -10266,6 +10309,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--copy-verify") {
             test_copy_history_unanchored();
             test_copy_history_chain_and_splice();
+            test_copy_batch_budget_bounds();
             test_dspark_copy_priority();
             test_speculative_verify_zero_ulp();
             test_sampled_copy_residual_distribution();
@@ -10327,6 +10371,7 @@ int main(int argc, char** argv) {
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
         test_copy_history_chain_and_splice();
+        test_copy_batch_budget_bounds();
         test_dspark_copy_priority();
         test_decode_engram_prefetch_order_and_zero_ulp();
         test_prefill_cone_width_transition_and_engram_async_eval();

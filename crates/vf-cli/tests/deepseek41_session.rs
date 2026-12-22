@@ -50,7 +50,7 @@ fn checkpoint_streaming_batch_and_snapshot_share_one_model() {
         let steps = model.decode_copy_batch(&mut batch).unwrap();
         assert_eq!(
             cohort.iter().map(|lane| lane.deepseek_copy_stats().draft_tokens).sum::<u64>(),
-            2
+            4
         );
         let batch_spec: Vec<_> = steps.iter().map(|step| step.committed()).collect();
         let trace = json!({
@@ -185,6 +185,7 @@ fn profile_preserves_stock_cone_and_woa8_outputs() {
             .env("VESPERFORGE_DSV41_COPY_DRAFT_K", "3")
             .env("VESPERFORGE_DSV41_COPY_BATCH", "1")
             .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
+            .env_remove("VESPERFORGE_DSV41_BATCH_ROW_BUDGET")
             .env_remove("VESPERFORGE_DSV41_PROFILE");
         if profile {
             command.env("VESPERFORGE_DSV41_PROFILE", "1");
@@ -231,8 +232,8 @@ fn profile_preserves_stock_cone_and_woa8_outputs() {
                 .find(|row| row["phase"] == "generation" && row["max_width"] == 4)
                 .unwrap();
             assert_eq!(batch["steps"], 2);
-            assert_eq!(batch["total_verify_rows"], 10);
-            assert_eq!(batch["draft_tokens"], 2);
+            assert_eq!(batch["total_verify_rows"], 12);
+            assert_eq!(batch["draft_tokens"], 4);
             assert_eq!(batch["dspark_loaded"], false);
             assert!(batch["avg_unique_experts_per_layer"].as_f64().unwrap() >= 2.0);
             assert!(batch["avg_ms_per_step"]["lm_head_ms"].as_f64().unwrap() > 0.0);
@@ -1262,6 +1263,100 @@ fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
             assert_eq!(token, expected, "lane {i} follow-up token mismatch");
         }
         assert_eq!(session.consumed(), reference.consumed());
+    }
+}
+
+#[test]
+fn copy_batch_shares_row_budget_and_matches_single_stream() {
+    let Some(case) = std::env::var_os("VF_TEST_COPY_BATCH_BUDGET") else {
+        for budget in [None, Some("6")] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "copy_batch_shares_row_budget_and_matches_single_stream"])
+                .env("VF_TEST_COPY_BATCH_BUDGET", budget.unwrap_or("default"))
+                .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
+                .env_remove("VESPERFORGE_DSV41_BATCH_ROW_BUDGET")
+                .env_remove("VESPERFORGE_DSV41_COPY_BATCH")
+                .env_remove("VESPERFORGE_DSV41_COPY_DRAFT_K")
+                .env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K");
+            if let Some(rows) = budget {
+                command.env("VESPERFORGE_DSV41_BATCH_ROW_BUDGET", rows);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "budget {budget:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    // The first step verifies one draft per matched lane. The second step fills the budget.
+    let expected_rows = if case == "6" { [6, 6] } else { [7, 16] };
+    let (fixture, _) = Fixture::new();
+    let model = TextModel::load_batch(&fixture.0).unwrap();
+    for mode in [PrecisionMode::Exact, PrecisionMode::Auto] {
+        let open = |prompt: &[u32]| {
+            let mut lane = model.session(1024).unwrap();
+            lane.set_precision_mode(mode);
+            let seed = lane.prefill(prompt).unwrap().token_id;
+            (lane, seed)
+        };
+        // Replay part of a generated history. Keep the replays whose next two greedy
+        // tokens repeat it, so the first draft is accepted and the second step starts
+        // from a longer match.
+        let (mut source, mut token) = open(&(10..34).collect::<Vec<u32>>());
+        let mut history = vec![token];
+        for _ in 0..80 {
+            token = source.decode_greedy(token).unwrap();
+            history.push(token);
+        }
+        let replays: Vec<(Vec<u32>, u32)> = (0..64)
+            .filter_map(|start| {
+                let prompt = [&history[..], &history[start..start + 8]].concat();
+                let anchor = history[start + 8];
+                let (mut lane, _) = open(&prompt);
+                let next = lane.decode_greedy(anchor).unwrap();
+                (next == history[start + 9] && lane.decode_greedy(next).unwrap() == history[start + 10])
+                    .then_some((prompt, anchor))
+            })
+            .take(3)
+            .collect();
+        assert_eq!(replays.len(), 3, "{mode:?}: too few replays continue the history");
+
+        // The last lane can emit one token, so the other three share the draft rows.
+        let prompts: Vec<_> = replays.iter().chain([&replays[0]]).collect();
+        let mut batch: Vec<_> = prompts.iter().map(|(prompt, _)| open(prompt).0).collect();
+        let mut serial: Vec<_> = prompts.iter().map(|(prompt, _)| open(prompt).0).collect();
+        let mut anchors: Vec<_> = prompts.iter().map(|(_, anchor)| *anchor).collect();
+        for (tick, total) in expected_rows.into_iter().enumerate() {
+            let mut lanes: Vec<_> = batch
+                .iter_mut()
+                .zip(&anchors)
+                .zip([16usize, 16, 16, 1])
+                .map(|((lane, &anchor), max_emit)| (lane, anchor, max_emit))
+                .collect();
+            let steps = model.decode_copy_batch(&mut lanes).unwrap();
+            let rows: Vec<_> = steps.iter().map(|step| step.verify_rows()).collect();
+            assert_eq!(rows.iter().sum::<usize>(), total, "{mode:?} tick {tick}: {rows:?}");
+            assert_eq!(rows[3], 1, "{mode:?} tick {tick}: {rows:?}");
+            if total == 16 {
+                assert_eq!(rows, [5, 5, 5, 1], "{mode:?} tick {tick}");
+            }
+            for ((step, reference), anchor) in steps.iter().zip(&mut serial).zip(&mut anchors) {
+                for &token in step.committed() {
+                    assert_eq!(token, reference.decode_greedy(*anchor).unwrap(), "{mode:?} tick {tick}");
+                    *anchor = token;
+                }
+            }
+        }
+        for ((lane, reference), anchor) in batch.iter_mut().zip(&mut serial).zip(anchors) {
+            assert_eq!(lane.consumed(), reference.consumed());
+            let got = lane.decode(anchor).unwrap().logits;
+            let expected = reference.decode(anchor).unwrap().logits;
+            assert!(got.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())), "{mode:?}");
+        }
     }
 }
 

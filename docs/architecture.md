@@ -205,8 +205,8 @@ draft ceiling.
 Greedy decode with two to 32 lanes verifies copy or neural DSpark drafts in
 one trunk pass. It can verify up to 128 rows total, including one current
 token per lane, at 0 ULP against single-row target decode in `exact` and
-`auto`. Cohorts of two to four lanes keep a six-row copy budget and use
-up to sixteen rows when batched neural DSpark is enabled
+`auto`. Cohorts of two to four lanes share up to sixteen rows, for copy drafts
+on the exact decode plan and when batched neural DSpark is enabled
 (`VESPERFORGE_DSV41_DSPARK_BATCH_K=1..5`, default `0`). A lane first checks a
 six-token suffix against its existing
 history ring. On the default copy-only path, matched lanes receive one draft
@@ -220,7 +220,13 @@ operators see the full set of rows. The verifier commits or rolls back
 the target and DSpark state as a cohort. A miss across the whole
 cohort uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that
 path on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a
-prefix of 3 to 16 tokens.
+prefix of 3 to 16 tokens. `VESPERFORGE_DSV41_BATCH_ROW_BUDGET=6..16` sets the
+copy-only budget of two to four lanes when the decode plan is exact, as it is by
+default in `exact` and `auto`. The default is 16 rows, and a lane drafts up to
+four tokens. Set 6 to compare with the narrow budget, where a lane drafts up to
+three tokens in a cohort of two and up to two in a cohort of three or four. Between
+them a lane drafts up to `ceil(rows / lanes)` tokens within those limits. An
+explicit candidate such as `Plan::C_DS41_VERIFY_NAX` always uses 6 rows.
 The `auto` plan can combine those chunks in a shared-weight prefill cohort.
 For sorted routed prefill with at least 64 rows per lane, qualified NAX
 kernels use counting route sort (`glm_prefill_moe::route_maps_weighted`) and

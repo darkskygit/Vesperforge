@@ -958,6 +958,21 @@ pub fn deepseek41_dspark_batch_k() -> usize {
         .unwrap_or(0)
 }
 
+/// Shared verify rows of a copy-only DeepSeek batch of two to four lanes.
+/// The default is 16. Set `VESPERFORGE_DSV41_BATCH_ROW_BUDGET` to `6..=16` to narrow it for an A/B run.
+pub(crate) fn deepseek41_copy_batch_rows() -> usize {
+    std::env::var("VESPERFORGE_DSV41_BATCH_ROW_BUDGET")
+        .map_or(16, |value| parse_deepseek41_copy_batch_rows(&value))
+}
+
+/// Matches `vf::dsv41::parse_copy_batch_rows`, which accepts only decimal digits.
+fn parse_deepseek41_copy_batch_rows(value: &str) -> usize {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 16;
+    }
+    value.parse().ok().filter(|rows| (6..=16).contains(rows)).unwrap_or(16)
+}
+
 /// Admit DeepSeek DSpark weights only when `working_set - (trunk + mtp + 2 GiB) >= reserve`,
 /// preventing swap on tight hosts by degrading to `include_mtp = false` before mapping `mtp.*`.
 pub fn deepseek41_dspark_admitted(trunk_bytes: u64, mtp_bytes: u64, working_set: u64) -> bool {
@@ -2432,6 +2447,16 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+    }
+
+    #[test]
+    fn deepseek41_copy_batch_rows_accept_only_digits_in_range() {
+        for (value, expected) in [
+            ("", 16), ("5", 16), ("6", 6), ("7", 7), ("08", 8), ("12", 12), ("16", 16), ("17", 16),
+            (" 8", 16), ("8 ", 16), ("+8", 16), ("-8", 16), ("8x", 16), ("99999999999999999999", 16),
+        ] {
+            assert_eq!(parse_deepseek41_copy_batch_rows(value), expected, "{value:?}");
         }
     }
 
