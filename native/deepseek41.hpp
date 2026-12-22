@@ -168,6 +168,9 @@ struct PrefillSegment {
     // When true, returns logits for every token in the segment (forces full 0..L-1 path).
     bool full_logits = false;
     bool emit_logits = true;
+    // Let a new cone replay the deferred work of other sessions when every cone lane is taken.
+    // A step runs its whole trunk instead when no segment allows it.
+    bool replay_others = true;
 };
 
 // One layer of a one-lane text prefill without DS_CONE: the rows of `h` and `pre_mix`

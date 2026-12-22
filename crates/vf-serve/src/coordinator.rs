@@ -2802,6 +2802,9 @@ mod tests {
         }
 
         impl Device for DroppingDevice {
+            fn defers_prefill(&self) -> bool {
+                false
+            }
             fn unload(&mut self) -> std::result::Result<(), String> {
                 if std::mem::take(&mut self.fail_first_unload) {
                     return Err("Metal unload fence failed".into());

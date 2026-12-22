@@ -7961,6 +7961,62 @@ void test_bos_sink_guard_fingerprint_and_routing() {
 
 }  // namespace
 
+void test_short_prefill_keeps_four_deferred_lanes_at_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.engram_layers.clear();
+    const auto model = build_mini_model(cfg, 9041u);
+    for (const bool replay_others : {false, true}) {
+        const std::string tag = replay_others ? "replaying short prefill" : "keeping short prefill";
+        std::vector<Session> actual, reference;
+        for (size_t lane = 0; lane <= MAX_PREFILL_LANES; ++lane) {
+            actual.emplace_back(cfg);
+            reference.emplace_back(cfg);
+        }
+        const auto prefill = [&](size_t first, size_t count, int cursor, int rows, bool finish) {
+            std::vector<PrefillSegment> segments;
+            std::vector<Session*> lanes, serial;
+            for (size_t i = first; i < first + count; ++i) {
+                std::vector<int32_t> tokens(rows);
+                for (int t = 0; t < rows; ++t) {
+                    tokens[t] = static_cast<int32_t>((i * 7 + (cursor + t) * 13) % cfg.vocab_size);
+                }
+                segments.push_back({.tokens = std::move(tokens), .flush_cone = finish, .emit_logits = finish,
+                                    .replay_others = count > 1 || replay_others});
+                lanes.push_back(&actual[i]);
+                serial.push_back(&reference[i]);
+            }
+            std::vector<Array> got, expected;
+            forward_prefill_cohort(model, lanes, segments, nullptr, vf::precision::exact, true, got);
+            forward_prefill_cohort(model, serial, segments, nullptr, vf::precision::exact, false, expected);
+            for (size_t i = 0; finish && i < got.size(); ++i) {
+                require_true(compare_exact_f32(expected[i], got[i], tag).equal, tag + " changed final logits");
+            }
+        };
+        const auto deferred = [&] {
+            return std::count_if(actual.begin(), actual.begin() + MAX_PREFILL_LANES, cone_midpoint_resident);
+        };
+        const auto kept = static_cast<std::ptrdiff_t>(MAX_PREFILL_LANES);
+        prefill(0, MAX_PREFILL_LANES, 0, 32, false);
+        require_true(deferred() == kept, tag + " needs four deferred lanes");
+        // The short prompt spans two chunks, so only its last one asks for a flush.
+        prefill(MAX_PREFILL_LANES, 1, 0, 32, false);
+        require_true(deferred() == (replay_others ? 0 : kept), tag + " held the wrong deferred lanes");
+        require_true(cone_midpoint_resident(actual.back()) == replay_others, tag + " deferred the wrong work");
+        prefill(MAX_PREFILL_LANES, 1, 32, 17, true);
+        require_true(deferred() == (replay_others ? 0 : kept), tag + " lost deferred lanes at its last chunk");
+        prefill(0, MAX_PREFILL_LANES, 32, 32, false);
+        prefill(0, MAX_PREFILL_LANES, 64, 25, true);
+        for (size_t i = 0; i < actual.size(); ++i) {
+            std::vector<Session*> lane{&actual[i]}, serial{&reference[i]};
+            Array got(0.0f), expected(0.0f);
+            forward_decode_batch(model, lane, {29}, nullptr, nullptr, vf::precision::exact, got);
+            forward_decode_batch(model, serial, {29}, nullptr, nullptr, vf::precision::exact, expected);
+            require_true(compare_exact_f32(expected, got, tag).equal, tag + " changed decode logits");
+        }
+    }
+    std::puts("[Cone] a short prefill keeps four deferred lanes at 0 ULP");
+}
+
 void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
     constexpr char override_name[] = "VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS";
     std::printf("[prefill-chunk] Checking %s, 2048/4096 0-ULP, cone wrap, and W=4 ragged cohorts...\n",
@@ -10907,6 +10963,7 @@ int main(int argc, char** argv) {
         test_speculative_verify_zero_ulp();
         test_single_stream_dspark_verify_zero_ulp();
         test_independent_wide_prefill_groups_resume_at_zero_ulp();
+        test_short_prefill_keeps_four_deferred_lanes_at_zero_ulp();
         test_wide_decode_and_verify_zero_ulp();
         test_single_row_cohort_rollback_zero_ulp();
         test_single_row_cohort_kv_append_zero_ulp();

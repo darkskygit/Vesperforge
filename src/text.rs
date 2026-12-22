@@ -37,6 +37,7 @@ use crate::{
     precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     sampling::{FLAG_MASK, FLAG_SEEN, SampleParams},
+    scheduler::MAX_PREFILL_LANES,
     vision::ImageEmbedding,
 };
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
@@ -186,7 +187,7 @@ const DEEPSEEK_PREFILL_CHUNK_MIN: usize = 1024;
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
 /// from different prefill arithmetic or chunk geometry.
 /// DeepSeek snapshot identity version covering prefill arithmetic, chunk geometry, and DB42/DA42 format.
-const DEEPSEEK_PREFILL_VERSION: u8 = 5;
+const DEEPSEEK_PREFILL_VERSION: u8 = 6;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
 
@@ -247,28 +248,6 @@ impl PrefillChunks {
             Self::Full(width) => start + width,
         }
         .min(len)
-    }
-
-    fn remaining_chunks(self, cursor: usize, len: usize) -> usize {
-        if cursor >= len {
-            return 0;
-        }
-        match self {
-            Self::Full(width) => (len - cursor).div_ceil(width.max(1)),
-            Self::Bounded(_) => {
-                let mut at = cursor;
-                let mut count = 0;
-                while at < len {
-                    let next = self.end(at, len);
-                    if next <= at {
-                        break;
-                    }
-                    at = next;
-                    count += 1;
-                }
-                count
-            }
-        }
     }
 }
 
@@ -770,6 +749,12 @@ pub struct OwnedVisionSpan {
     pub embedding: Arc<ImageEmbedding>,
 }
 
+/// Rows per lane for prefill steps of one to four lanes on a model loaded for `streams`. No step
+/// goes below the snapshot grid of the load.
+fn deepseek_step_rows(rows_for: impl Fn(usize) -> usize, streams: usize) -> [usize; MAX_PREFILL_LANES] {
+    std::array::from_fn(|lane| rows_for(lane + 1).max(rows_for(streams)))
+}
+
 struct DeepSeekEngram {
     hasher: DeepSeek41EngramHasher,
     rows: RowTableReader,
@@ -778,7 +763,10 @@ struct DeepSeekEngram {
     decode_prefetch: AtomicBool,
     decode_prefetched_first: AtomicBool,
     row_counts: [u64; 2],
+    /// Snapshot grid of the configured stream count.
     prefill_rows: usize,
+    /// Rows each lane of a prefill step takes, indexed by the step's lane count minus one.
+    step_rows: [usize; MAX_PREFILL_LANES],
 }
 
 struct DeepSeekEngramDecode<'a> {
@@ -852,9 +840,9 @@ impl DeepSeekEngram {
             },
         )
         .map_err(|err| file_error(path, err))?;
-        let prefill_rows = manifest.config.geometry()
-            .map_err(|err| file_error(path, err))?
-            .prefill_rows_for_streams(streams);
+        let geometry = manifest.config.geometry().map_err(|err| file_error(path, err))?;
+        let prefill_rows = geometry.prefill_rows_for_streams(streams);
+        let step_rows = deepseek_step_rows(|lanes| geometry.prefill_rows_for_streams(lanes), streams);
         Ok(Self {
             hasher,
             rows,
@@ -864,7 +852,14 @@ impl DeepSeekEngram {
             decode_prefetched_first: AtomicBool::default(),
             row_counts: manifest.config.engram_num_embeddings,
             prefill_rows,
+            step_rows,
         })
+    }
+
+    /// Rows that one lane takes in a prefill step of `lanes` lanes. The step divides its row
+    /// budget among the lanes it runs, so a lone lane gets the chunk of a one-stream load.
+    fn rows_per_lane(&self, lanes: usize) -> usize {
+        self.step_rows[lanes.clamp(1, MAX_PREFILL_LANES) - 1]
     }
 }
 
@@ -1078,7 +1073,7 @@ impl DeepSeekLayerHost {
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), false, image_token_id as i32,
-                               bos_token_id as i32, engram.prefill_rows as i32, &mut native, err, cap)
+                               bos_token_id as i32, engram.rows_per_lane(1) as i32, &mut native, err, cap)
         })?;
         let host = Self {
             native: NonNull::new(native).expect("successful DeepSeek model creation"),
@@ -1244,6 +1239,8 @@ pub struct TextModel {
     source: Option<Arc<PinnedSource>>,
     effective_weight_fingerprint: [u8; 32],
     has_bos_sink_guard: bool,
+    /// Prefill leaves the upper DeepSeek layers of the last chunks for a later replay.
+    defers_prefill: bool,
     _allocator_lease: Option<crate::governor::WiredLease<'static>>,
 }
 
@@ -1559,12 +1556,17 @@ impl TextModel {
         if sessions.iter().any(|s| s.has_media_prefill()) {
             return Err(TextError::other("cohort prefill does not accept sessions with vision spans".into()));
         }
-        if sessions.len() > crate::scheduler::MAX_PREFILL_LANES || sessions.iter().any(|s| {
+        if sessions.len() > MAX_PREFILL_LANES || sessions.iter().any(|s| {
             !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
         }) {
             return Err(TextError::other("cohort prefill needs up to four pending sessions with one plan".into()));
         }
         Ok(())
+    }
+
+    /// Whether prefill defers work that a change of the cohort's lanes forces it to replay.
+    pub fn defers_prefill(&self) -> bool {
+        self.defers_prefill
     }
 
     fn prefill_cohort_lanes(
@@ -1577,8 +1579,8 @@ impl TextModel {
             ModelKind::DeepSeek41 => {
                 let chunk = self.deepseek_engram.as_ref()
                     .ok_or_else(|| TextError::other("DeepSeek Engram is unavailable".into()))?
-                    .prefill_rows;
-                (1, 4096.max(chunk.saturating_mul(sessions.len().min(4))), chunk)
+                    .rows_per_lane(sessions.len());
+                (1, 4096.max(chunk.saturating_mul(sessions.len())), chunk)
             }
             ModelKind::Inkling2 => (1, 4096, inkling2_prefill_chunk()),
             ModelKind::Ernie55 => (1, 1024, 1024),
@@ -1616,7 +1618,7 @@ impl TextModel {
         let mut layout = if order == CohortOrder::Fair {
             fair_cohort_layout(self.kind, &pending, rounds, rows, max_segment, self.is_flash_next())
         } else if self.kind == ModelKind::DeepSeek41 {
-            deepseek_cohort_layout(&pending)
+            deepseek_cohort_layout(&pending, max_segment)
         } else if matches!(
             self.kind(),
             ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55
@@ -1658,7 +1660,12 @@ impl TextModel {
                 tokens: p.tokens[range.start..].as_ptr(),
                 positions: p.positions[range.start..].as_ptr().cast(),
                 rows: range.len() as u32,
-                flags: u32::from(range.end == p.tokens.len()),
+                flags: u32::from(range.end == p.tokens.len())
+                    | if self.kind == ModelKind::DeepSeek41 && p.remaining() <= crate::text_engine::PREFILL_SHORT_TOKENS {
+                        COHORT_KEEP_CONES
+                    } else {
+                        0
+                    },
             }
         }).collect();
         let mut seeds = vec![0; segments.len()];
@@ -1684,7 +1691,7 @@ impl TextModel {
                         let p = pending[*lane];
                         DeepSeekLookahead {
                             tokens: p.tokens[range.end..].as_ptr(),
-                            rows: p.deepseek_chunk(range.end).len(),
+                            rows: p.deepseek_chunk(range.end, max_segment).len(),
                         }
                     }).collect();
                     vf_dsv41_cohort_prefill_p(segments.as_ptr(), lookahead.as_ptr(), segments.len(),
@@ -2360,6 +2367,7 @@ impl TextModel {
                 &BTreeMap::new(),
             ),
             has_bos_sink_guard: false,
+            defers_prefill: false,
         };
         if flash_next {
             if matches!(mode, LoadMode::Batch(_)) {
@@ -2727,7 +2735,7 @@ impl TextModel {
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
-                               image_token_id as i32, bos_token_id as i32, engram.prefill_rows as i32,
+                               image_token_id as i32, bos_token_id as i32, engram.rows_per_lane(1) as i32,
                                &mut native, err, cap)
         })?;
         if let Some(dspark) = &dspark_cfg {
@@ -2781,6 +2789,7 @@ impl TextModel {
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: cone,
         };
         let mut shards = BTreeMap::<PathBuf, Vec<(String, String)>>::new();
         for (key, tensor) in manifest.tensors() {
@@ -3082,6 +3091,7 @@ impl TextModel {
                 &BTreeMap::new(),
             ),
             has_bos_sink_guard: false,
+            defers_prefill: false,
         };
         let sort_prefill = crate::glm53::sort_prefill(width);
         let own_conv_tail = crate::glm53::own_conv_tail(width);
@@ -4815,8 +4825,9 @@ impl TextModel {
         )
     }
 
-    /// The prefill chunk grid of every session of this model. It depends on the model and the
-    /// host only, never on how many sessions run, so snapshot keys stay stable under load.
+    /// The snapshot grid of every session of this model. It is fixed at load and never depends
+    /// on how many sessions run, so snapshot keys stay stable under load. DeepSeek steps with
+    /// fewer lanes than the configured streams can run wider chunks that still stop on this grid.
     fn prefill_schedule(&self) -> PrefillChunks {
         if self.is_flash_next() {
             match env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK") {
@@ -5229,8 +5240,25 @@ impl TextPrefill {
         self.tokens.len().saturating_sub(self.cursor)
     }
 
-    fn deepseek_chunk(&self, cursor: usize) -> std::ops::Range<usize> {
-        cursor..self.segment_end(cursor).min(self.schedule.end(cursor, self.tokens.len()))
+    /// The chunk of up to `rows` tokens at `cursor`. `rows` can exceed the snapshot grid.
+    fn deepseek_chunk(&self, cursor: usize, rows: usize) -> std::ops::Range<usize> {
+        let mut end = cursor + rows;
+        if self.stop.is_some() && cursor < 4096 {
+            // Stop at the early anchors that prompts with a shared prefix restore.
+            end = end.min((cursor + 1).next_multiple_of(2048));
+        }
+        let end = end.max(self.schedule.end(cursor, self.tokens.len()));
+        cursor..end.min(self.segment_end(cursor))
+    }
+
+    /// Chunks of up to `rows` tokens left until the end of the prompt.
+    fn deepseek_chunks_left(&self, rows: usize) -> usize {
+        let (mut cursor, mut chunks) = (self.cursor, 0);
+        while cursor < self.tokens.len() {
+            cursor = self.deepseek_chunk(cursor, rows).end;
+            chunks += 1;
+        }
+        chunks
     }
 
     /// Where a cohort segment that starts at `cursor` must end at the latest.
@@ -5323,7 +5351,7 @@ fn fair_cohort_layout(
     full_segments: bool,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
     if kind == ModelKind::DeepSeek41 {
-        return pending.iter().enumerate().map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor))).collect();
+        return pending.iter().enumerate().map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor, max_segment))).collect();
     }
     fair_cohort_tail_layout(pending, rows, max_segment, full_segments).unwrap_or_else(|| {
         rotation_layout_with_order(pending, rounds, rows, max_segment, full_segments, CohortOrder::Fair)
@@ -5526,19 +5554,15 @@ fn longest_remaining_layout(
 
 /// Bounded whole-chunk right-alignment for DeepSeek-V4.1 cohort prefill.
 ///
-/// Advances only the lanes with the maximum remaining canonical chunk count
+/// Advances only the lanes with the maximum count of chunks of up to `rows` tokens
 /// (measured to `tokens.len()`, never `stop`, so snapshot holds do not hide the
 /// final tail) while the prompt spread stays within `max(4096, min_rem / 2)`.
-/// Every lane keeps its canonical chunk (`SNAPSHOT_BLOCK`-aligned) grid, nearby
+/// Every chunk starts on the snapshot grid (`SNAPSHOT_BLOCK`-aligned), nearby
 /// prompts finish on the same final cohort step with zero stagger, and bimodal
 /// mixes fall back to advancing every lane so short requests do not starve behind
 /// long prompts.
-fn deepseek_cohort_layout(pending: &[&TextPrefill]) -> Vec<(usize, std::ops::Range<usize>)> {
-    if pending.len() >= 2
-        && pending
-            .iter()
-            .all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= DEEPSEEK_PREFILL_CHUNK_MIN))
-    {
+fn deepseek_cohort_layout(pending: &[&TextPrefill], rows: usize) -> Vec<(usize, std::ops::Range<usize>)> {
+    if pending.len() >= 2 && rows >= DEEPSEEK_PREFILL_CHUNK_MIN {
         let mut min_rem = usize::MAX;
         let mut max_rem = 0usize;
         for p in pending {
@@ -5548,22 +5572,19 @@ fn deepseek_cohort_layout(pending: &[&TextPrefill]) -> Vec<(usize, std::ops::Ran
         }
         let align_window = 4096usize.max(min_rem / 2);
         if max_rem > min_rem && max_rem - min_rem <= align_window {
-            let chunks: Vec<usize> = pending
-                .iter()
-                .map(|p| p.schedule.remaining_chunks(p.cursor, p.tokens.len()))
-                .collect();
+            let chunks: Vec<usize> = pending.iter().map(|p| p.deepseek_chunks_left(rows)).collect();
             let max_chunks = chunks.iter().copied().max().unwrap_or(0);
             if chunks.iter().any(|&c| c < max_chunks) {
                 return pending
                     .iter()
                     .enumerate()
                     .filter(|&(lane, _)| chunks[lane] == max_chunks)
-                    .map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor)))
+                    .map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor, rows)))
                     .collect();
             }
         }
     }
-    pending.iter().enumerate().map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor))).collect()
+    pending.iter().enumerate().map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor, rows))).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6302,10 +6323,17 @@ impl TextSession<'_> {
     }
 
     pub fn next_prefill_chunk(&self) -> Option<(usize, bool)> {
-        self.pending_prefill.as_ref().map(|p| {
-            let end = p.schedule.end(p.cursor, p.tokens.len());
-            (end - p.cursor, end == p.tokens.len())
-        })
+        let p = self.pending_prefill.as_ref()?;
+        let end = self.lone_chunk_end(p);
+        Some((end - p.cursor, end == p.tokens.len()))
+    }
+
+    /// Where the next chunk of `p` ends when this session prefills alone.
+    fn lone_chunk_end(&self, p: &TextPrefill) -> usize {
+        match &self.model.deepseek_engram {
+            Some(engram) if !p.multimodal => p.deepseek_chunk(p.cursor, engram.rows_per_lane(1)).end,
+            _ => p.schedule.end(p.cursor, p.tokens.len()),
+        }
     }
 
     fn projected_kv_growth(&self, current: usize, projected: usize) -> u64 {
@@ -6348,7 +6376,7 @@ impl TextSession<'_> {
 
     fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
         let needs_margin = margin.is_some() && self.pending_prefill.as_ref().is_some_and(|p| {
-            p.deepseek_chunk(p.cursor).end == p.tokens.len()
+            self.lone_chunk_end(p) == p.tokens.len()
         });
         if self.model.kind == ModelKind::DeepSeek41 && !needs_margin && !self.has_media_prefill() {
             if self.pending_prefill.is_none() {
@@ -6359,7 +6387,7 @@ impl TextSession<'_> {
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
         let multimodal = p.multimodal;
-        let end = p.schedule.end(p.cursor, p.tokens.len());
+        let end = self.lone_chunk_end(&p);
         if let Err(err) = self.probe_kv_growth(p.cursor, end) {
             self.pending_prefill = Some(p);
             return Err(err);
@@ -6465,9 +6493,8 @@ impl TextSession<'_> {
             self.start_text_prefill(token_ids.to_vec())?;
             loop {
                 crate::signal::check().map_err(|_| TextError::interrupted())?;
-                let more_than_one = self.pending_prefill.as_ref().is_some_and(|p| {
-                    p.cursor + p.deepseek_chunk(p.cursor).len() < p.tokens.len()
-                });
+                let more_than_one = self.pending_prefill.as_ref()
+                    .is_some_and(|p| self.lone_chunk_end(p) < p.tokens.len());
                 if !more_than_one {
                     break;
                 }
@@ -8649,6 +8676,9 @@ fn top_two_margin(scores: &[f32]) -> f32 {
     first - second
 }
 
+/// Matches `vf_cohort_keep_cones`: do not replay the deferred work of other sessions for this lane.
+const COHORT_KEEP_CONES: u32 = 2;
+
 #[repr(C)]
 struct NativeCohortSegment {
     session: *mut c_void,
@@ -9363,7 +9393,7 @@ fn verify_unchanged(source: &PinnedSource) -> Result<(), TextError> {
 
 #[cfg(test)]
 #[path = "../tests/support/deepseek41.rs"]
-mod deepseek41_fixture;
+pub(crate) mod deepseek41_fixture;
 
 #[cfg(test)]
 pub(crate) static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -10801,7 +10831,7 @@ mod tests {
                 }
 
                 let offline = if kind == ModelKind::DeepSeek41 {
-                    deepseek_cohort_layout(&pending)
+                    deepseek_cohort_layout(&pending, segment)
                 } else {
                     assert!(flash_cohort_tail_layout(&pending, segment).is_none());
                     longest_remaining_layout(&pending, rounds, rows, segment, full_segments)
@@ -10825,7 +10855,7 @@ mod tests {
         // Nearby unequal DeepSeek prompts can align offline but all advance in serving.
         let prompts = [16 * 1024, 17 * 1024].map(|len| pending_prompt(len, 1024));
         let pending = prompts.each_ref();
-        assert_eq!(deepseek_cohort_layout(&pending), [(1, 0..1024)]);
+        assert_eq!(deepseek_cohort_layout(&pending, 1024), [(1, 0..1024)]);
         assert_eq!(
             fair_cohort_layout(ModelKind::DeepSeek41, &pending, 1, 4096, 1024, false),
             [(0, 0..1024), (1, 0..1024)],
@@ -11093,6 +11123,137 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_steps_size_chunks_by_the_lanes_they_run() {
+        let production = |lanes: usize| match lanes { 1 => 4096, 2 => 2048, _ => 1024 };
+        for (streams, expected) in [
+            (1, [4096; 4]),
+            (2, [4096, 2048, 2048, 2048]),
+            (3, [4096, 2048, 1024, 1024]),
+            (4, [4096, 2048, 1024, 1024]),
+            (32, [4096, 2048, 1024, 1024]),
+        ] {
+            let widths = deepseek_step_rows(production, streams);
+            assert_eq!(widths, expected, "streams {streams}");
+            for lanes in 1..=streams.min(MAX_PREFILL_LANES) {
+                let rows = widths[lanes - 1];
+                let prompts: Vec<_> = (0..lanes).map(|_| pending_prompt(200_000, production(streams))).collect();
+                let pending: Vec<_> = prompts.iter().collect();
+                let expected: Vec<_> = (0..lanes).map(|lane| (lane, 0..rows)).collect();
+                assert_eq!(fair_cohort_layout(ModelKind::DeepSeek41, &pending, 1, 4096, rows, false), expected);
+                assert_eq!(deepseek_cohort_layout(&pending, rows), expected);
+                assert!(rows * lanes <= 4096, "streams {streams} lanes {lanes}");
+            }
+        }
+        // A fixed chunk override applies to every step.
+        assert_eq!(deepseek_step_rows(|_| 2048, 4), [2048; 4]);
+    }
+
+    #[test]
+    fn deepseek_wide_chunks_keep_the_snapshot_grid_and_early_anchors() {
+        let ends = |mut prompt: TextPrefill, rows| {
+            let mut ends = Vec::new();
+            while prompt.cursor < prompt.tokens.len() {
+                prompt.cursor = prompt.deepseek_chunk(prompt.cursor, rows).end;
+                ends.push(prompt.cursor);
+            }
+            ends
+        };
+        for (len, cursor, grid, held, rows, expected) in [
+            // Without snapshots a lone lane takes the chunks of a one-stream load.
+            (10_000, 0, 1024, false, 4096, vec![4096, 8192, 10_000]),
+            (10_000, 0, 4096, true, 4096, vec![4096, 8192, 10_000]),
+            // Snapshots add the early anchors and the snapshot point of the narrow grid.
+            (10_000, 0, 1024, true, 4096, vec![2048, 4096, 8192, 9216, 10_000]),
+            (10_000, 1024, 1024, true, 4096, vec![2048, 4096, 8192, 9216, 10_000]),
+            (6000, 0, 1024, true, 1024, vec![1024, 2048, 3072, 4096, 5120, 6000]),
+            // A lane that ran narrow chunks widens from where it stands.
+            (20_000, 5120, 1024, true, 4096, vec![9216, 13_312, 17_408, 19_456, 20_000]),
+        ] {
+            let stop = held.then(|| (len - 1) / grid * grid);
+            let prompt = TextPrefill { cursor, stop, ..pending_prompt(len, grid) };
+            assert_eq!(prompt.deepseek_chunks_left(rows), expected.len());
+            assert_eq!(ends(prompt, rows), expected, "{len} from {cursor} on {grid}");
+        }
+    }
+
+    #[test]
+    fn deepseek_chunk_width_changes_keep_every_token_and_logit() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let mut model = TextModel::load_deepseek41_for_test(&fixture.0, 4, None, Some(false)).unwrap();
+        let narrow = model.deepseek_engram.as_ref().unwrap().step_rows;
+        assert_eq!(narrow, [256; 4]);
+        let prompts: Vec<Vec<u32>> = [1900, 700, 900, 600].into_iter().enumerate()
+            .map(|(lane, len)| (0..len).map(|i| 9 + (i * 7 + lane as u32 * 13) % 101).collect())
+            .collect();
+        fn open(model: &TextModel, plan: Plan) -> TextSession<'_> {
+            let mut session = model.session(2048).unwrap();
+            session.set_plan(plan).unwrap();
+            session
+        }
+        let finish = |session: &mut TextSession<'_>, seed| {
+            let mut trace = Vec::new();
+            let mut token = seed;
+            for _ in 0..4 {
+                let output = session.decode(token).unwrap();
+                trace.push((token, output.logits.iter().map(|value| value.to_bits()).collect::<Vec<_>>()));
+                token = output.token_id;
+            }
+            trace
+        };
+        let lone = |model: &TextModel, plan, prompt: &[u32]| {
+            let mut session = open(model, plan);
+            session.start_text_prefill(prompt.to_vec()).unwrap();
+            let mut chunks = Vec::new();
+            let seed = loop {
+                let before = session.prefill_remaining();
+                let seed = session.prefill_step_greedy().unwrap();
+                chunks.push(before - session.prefill_remaining());
+                if let Some(seed) = seed {
+                    break seed;
+                }
+            };
+            (chunks, finish(&mut session, seed))
+        };
+        for plan in [Plan::EXACT, Plan::C_DS41_PREFILL] {
+            model.deepseek_engram.as_mut().unwrap().step_rows = narrow;
+            let expected: Vec<_> = prompts.iter().map(|prompt| lone(&model, plan, prompt)).collect();
+            assert_eq!(expected[0].0, [256, 256, 256, 256, 256, 256, 256, 108]);
+
+            model.deepseek_engram.as_mut().unwrap().step_rows = [1024, 512, 256, 256];
+            for (prompt, (_, trace)) in prompts.iter().zip(&expected) {
+                let (chunks, wide) = lone(&model, plan, prompt);
+                assert_eq!(chunks[0], prompt.len().min(1024));
+                assert!(wide == *trace, "{plan:?}: a lone lane of {} tokens", prompt.len());
+            }
+
+            // The first lane starts alone, the others join it, and each leaves when it finishes.
+            let mut sessions: Vec<_> = prompts.iter().map(|_| open(&model, plan)).collect();
+            for (session, prompt) in sessions.iter_mut().zip(&prompts) {
+                session.start_text_prefill(prompt.clone()).unwrap();
+            }
+            let mut seeds = [None; 4];
+            let mut widths = Vec::new();
+            assert_eq!(sessions[0].prefill_step_greedy().unwrap(), None);
+            assert_eq!(sessions[0].prefill_remaining(), 1900 - 1024);
+            while seeds.iter().any(Option::is_none) {
+                let live: Vec<usize> = (0..4).filter(|&lane| seeds[lane].is_none()).collect();
+                let mut group: Vec<_> = sessions.iter_mut().enumerate()
+                    .filter(|(lane, _)| live.contains(lane)).map(|(_, session)| session).collect();
+                let outcomes = model.prefill_cohort_with_order(&mut group, CohortOrder::Fair).unwrap();
+                widths.push((live.len(), outcomes.iter().flat_map(|lane| lane.chunks.clone()).max().unwrap()));
+                for (lane, outcome) in live.into_iter().zip(outcomes) {
+                    seeds[lane] = outcome.seed;
+                }
+            }
+            assert_eq!(widths, [(4, 256), (4, 256), (4, 256), (2, 132)]);
+            for (lane, session) in sessions.iter_mut().enumerate() {
+                let trace = finish(session, seeds[lane].unwrap());
+                assert!(trace == expected[lane].1, "{plan:?}: lane {lane} after width changes");
+            }
+        }
+    }
+
+    #[test]
     fn deepseek_cohort_right_aligns_nearby_prompts_and_protects_bimodal_and_snapshot_stops() {
         // Real 200K natural prompt lengths: 196, 197, 195, 195 canonical 1024-token chunks.
         let lens = [199_752usize, 200_879, 198_822, 199_484];
@@ -11106,7 +11267,7 @@ mod tests {
         let mut steps = Vec::new();
         while prompts.iter().any(|p| p.cursor < p.tokens.len()) {
             let pending: Vec<_> = prompts.iter().collect();
-            let layout = deepseek_cohort_layout(&pending);
+            let layout = deepseek_cohort_layout(&pending, 1024);
             for &(lane, ref range) in &layout {
                 // Every chunk starts on the canonical 1024-token (and SNAPSHOT_BLOCK) grid.
                 assert_eq!(range.start % 1024, 0);
@@ -11141,7 +11302,7 @@ mod tests {
         let mut wide_steps = Vec::new();
         while wide.iter().any(|p| p.cursor < p.tokens.len()) {
             let pending: Vec<_> = wide.iter().collect();
-            let layout = deepseek_cohort_layout(&pending);
+            let layout = deepseek_cohort_layout(&pending, chunk);
             for &(lane, ref range) in &layout {
                 assert_eq!(range.start % chunk, 0);
                 wide[lane].cursor = range.end;
@@ -11175,7 +11336,7 @@ mod tests {
                 stop: None, vision_spans: Vec::new(), multimodal: false },
         ];
         let pending: Vec<_> = bimodal.iter().collect();
-        let first = deepseek_cohort_layout(&pending);
+        let first = deepseek_cohort_layout(&pending, chunk);
         assert_eq!(first, vec![(0, 0..512), (1, 0..chunk)]);
 
         // Small synthetic fixtures (`width < DEEPSEEK_PREFILL_CHUNK_MIN`) keep advancing every lane
@@ -11192,7 +11353,7 @@ mod tests {
             .collect();
         let pending_syn: Vec<_> = synthetic.iter().collect();
         assert_eq!(
-            deepseek_cohort_layout(&pending_syn),
+            deepseek_cohort_layout(&pending_syn, SNAPSHOT_BLOCK),
             vec![(0, 0..256), (1, 0..256), (2, 0..255), (3, 0..254)]
         );
     }
@@ -11943,6 +12104,7 @@ mod tests {
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
         };
 
         if at_load {
@@ -12484,6 +12646,7 @@ mod tests {
                     layouts,
                 ),
                 has_bos_sink_guard: false,
+                defers_prefill: false,
             }
         };
 
@@ -13038,6 +13201,7 @@ mod tests {
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
         });
         let make_session = |consumed: usize, next_position: i32| {
             ManuallyDrop::new(TextSession {
@@ -14116,6 +14280,7 @@ mod tests {
                 source: None,
                 effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
             }
         };
 
@@ -14382,6 +14547,7 @@ mod tests {
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
         };
         // Each tensor of a converted cache by name, so the comparison ignores file order.
         let tensors = |path: &Path| -> BTreeMap<String, (serde_json::Value, Vec<u8>)> {
@@ -14582,6 +14748,7 @@ mod tests {
                 source: None,
                 effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
             }
         };
 
@@ -14742,6 +14909,7 @@ mod tests {
                 source: None,
                 effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
             }
         };
 
@@ -15375,6 +15543,7 @@ mod tests {
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
         };
 
         // 3. Build two distinct 128x128 RGB images (16 merged visual tokens each).
@@ -16174,6 +16343,77 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_exact_snapshot_restores_across_step_widths_with_the_same_logits() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let mut model = TextModel::load_deepseek41_for_test(&fixture.0, 4, None, Some(false)).unwrap();
+        let tokens: Vec<u32> = (0..1700).map(|i| 9 + (i * 7) % 101).collect();
+        let narrow = [256; 4];
+        let wide = [1024, 512, 256, 256];
+        fn open(model: &TextModel) -> TextSession<'_> {
+            let mut session = model.session(2048).unwrap();
+            session.set_precision_mode(PrecisionMode::Exact);
+            session
+        }
+        // Prefill to the first token, then decode eight steps. Return the last chunk widths and every logit.
+        let finish = |session: &mut TextSession<'_>| {
+            let mut chunks = Vec::new();
+            let mut seed = loop {
+                let before = session.prefill_remaining();
+                let seed = session.prefill_step_greedy().unwrap();
+                chunks.push(before - session.prefill_remaining());
+                if let Some(seed) = seed {
+                    break seed;
+                }
+            };
+            let mut trace = Vec::new();
+            for _ in 0..8 {
+                let output = session.decode(seed).unwrap();
+                trace.push((seed, output.logits.iter().map(|value| value.to_bits()).collect::<Vec<_>>()));
+                seed = output.token_id;
+            }
+            (chunks, trace)
+        };
+        for (captured, restored, expected_chunks) in [
+            (narrow, wide, vec![1024, 164]),
+            (wide, narrow, vec![256, 256, 164]),
+        ] {
+            let widest = captured[0];
+            let end = if widest == 256 { 512 } else { 1024 };
+            model.deepseek_engram.as_mut().unwrap().step_rows = captured;
+            let mut from_zero = open(&model);
+            from_zero.start_text_prefill(tokens.clone()).unwrap();
+            let (_, expected) = finish(&mut from_zero);
+            drop(from_zero);
+
+            let mut prefix = open(&model);
+            prefix.start_text_prefill(tokens.clone()).unwrap();
+            for _ in 0..end / widest {
+                assert_eq!(prefix.prefill_step_greedy().unwrap(), None);
+            }
+            assert_eq!(prefix.prefill_remaining(), tokens.len() - end);
+            let ends: Vec<u64> = (1..=end as u64 / 256).map(|block| block * 256).collect();
+            let mut blocks = Vec::new();
+            let mut anchor = Vec::new();
+            prefix.export_snapshot(end, &ends, true, |record| {
+                match record {
+                    SnapshotRecord::Block { bytes, .. } => blocks.push(bytes.to_vec()),
+                    SnapshotRecord::Anchor { bytes, .. } => anchor.extend_from_slice(bytes),
+                }
+                true
+            }).unwrap();
+            drop(prefix);
+
+            model.deepseek_engram.as_mut().unwrap().step_rows = restored;
+            let mut session = open(&model);
+            let block_refs: Vec<_> = blocks.iter().map(Vec::as_slice).collect();
+            session.start_text_prefill_restored(tokens.clone(), end, &block_refs, &anchor).unwrap();
+            let (chunks, actual) = finish(&mut session);
+            assert_eq!(chunks, expected_chunks, "captured at {widest}");
+            assert!(actual == expected, "captured at {widest}: restored logits differ from a prefill from zero");
+        }
+    }
+
+    #[test]
     fn deepseek41_prefill_chunk_sizes_have_distinct_cache_domains() {
         let weights = [0x43_u8; 32];
         let layout_1024 = TextLayout {
@@ -16569,10 +16809,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deepseek41_multimodal_chunked_prefill_matches_oneshot_zero_ulp() {
+    /// A small DeepSeek-V4.1 checkpoint with a vision tower and one encoded image of eight rows.
+    struct DeepSeekVisionFixture {
+        fixture: super::deepseek41_fixture::Fixture,
+        image_token_id: u32,
+        vision: crate::vision::VisionEncoder,
+        img_input: crate::vision::DecodedImageInput,
+        img_emb: Arc<ImageEmbedding>,
+    }
+
+    fn deepseek41_vision_fixture() -> DeepSeekVisionFixture {
         use std::io::Write;
-        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
         use crate::vision::{DecodedImageInput, VisionEncoder, VisionSpec};
 
         let (fixture, _) = super::deepseek41_fixture::Fixture::new();
@@ -16676,8 +16923,6 @@ mod tests {
         let vis_spec = VisionSpec::load(root).unwrap();
         assert_eq!(vis_spec.flavor(), crate::vision::VisionFlavor::DeepSeek41);
         let vision = VisionEncoder::from_spec(&vis_spec).unwrap();
-        let model = TextModel::load_deepseek41(root, 1, None).unwrap();
-        assert!(!model.uses_mrope());
 
         // 84x84 RGB image -> 6x6 patches, 3x3 downsample -> 2x2 grid -> 2*(2+1)+2 = 8 rows.
         let (img_w, img_h) = (84usize, 84usize);
@@ -16705,6 +16950,99 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(img_emb.rows(), 8);
+        DeepSeekVisionFixture { fixture, image_token_id, vision, img_input, img_emb }
+    }
+
+    #[test]
+    fn deepseek41_text_before_an_image_keeps_four_deferred_lanes() {
+        let DeepSeekVisionFixture { fixture, image_token_id, img_emb, .. } = deepseek41_vision_fixture();
+        let model = TextModel::load_deepseek41(&fixture.0, 4, None).unwrap();
+        assert!(model.defers_prefill());
+        fn open(model: &TextModel) -> TextSession<'_> {
+            let mut session = model.session(2048).unwrap();
+            // Exact mode runs one lane per call. The exact plan alone keeps the four lanes together.
+            session.set_scheduled_plan(Plan::EXACT).unwrap();
+            session
+        }
+        let prompt = |lane: u32, len: u32| -> Vec<u32> { (0..len).map(|t| 9 + (t * 7 + lane * 31) % 190).collect() };
+        let long: Vec<Vec<u32>> = (0..4).map(|lane| prompt(lane, 1200)).collect();
+        // The first image starts in the fifth 256-token chunk.
+        let mut media = prompt(4, 1536);
+        media[1100..1108].fill(image_token_id);
+        let start_media = |session: &mut TextSession<'_>| {
+            session.start_multimodal_prefill(media.clone(), vec![OwnedVisionSpan {
+                embedding: Arc::clone(&img_emb),
+                offset: 1100,
+                first_row: 0,
+                rows: 8,
+                grid_thw: img_emb.grid_thw(),
+            }]).unwrap();
+        };
+        let finish = |session: &mut TextSession<'_>, mut token: u32| {
+            let mut trace = Vec::new();
+            for _ in 0..4 {
+                let output = session.decode(token).unwrap();
+                trace.push((token, output.logits.iter().map(|value| value.to_bits()).collect::<Vec<_>>()));
+                token = output.token_id;
+            }
+            trace
+        };
+        let run_alone = |session: &mut TextSession<'_>| {
+            let seed = loop {
+                if let Some(seed) = session.prefill_step_greedy().unwrap() {
+                    break seed;
+                }
+            };
+            finish(session, seed)
+        };
+        let expected: Vec<_> = long.iter().map(|tokens| {
+            let mut session = open(&model);
+            session.start_text_prefill(tokens.clone()).unwrap();
+            run_alone(&mut session)
+        }).collect();
+        let expected_media = {
+            let mut session = open(&model);
+            start_media(&mut session);
+            run_alone(&mut session)
+        };
+
+        let mut lanes: Vec<_> = long.iter().map(|tokens| {
+            let mut session = open(&model);
+            session.start_text_prefill(tokens.clone()).unwrap();
+            session
+        }).collect();
+        let step = |lanes: &mut Vec<TextSession<'_>>| -> Vec<Option<u32>> {
+            let mut group: Vec<_> = lanes.iter_mut().collect();
+            model.prefill_cohort_with_order(&mut group, CohortOrder::Fair).unwrap()
+                .into_iter().map(|outcome| outcome.seed).collect()
+        };
+        assert_eq!(step(&mut lanes), [None; 4]);
+        let cohort = lanes[0].prefill_cohort_id().expect("four deferred lanes");
+        assert!(lanes.iter().all(|lane| lane.prefill_cohort_id() == Some(cohort)));
+        let mut session = open(&model);
+        start_media(&mut session);
+        // A cohort that lost its deferred work gets a new id on its next step.
+        for chunk in 0..3 {
+            assert_eq!(session.prefill_step_greedy().unwrap(), None);
+            assert_eq!(step(&mut lanes), [None; 4]);
+            assert!(lanes.iter().all(|lane| lane.prefill_cohort_id() == Some(cohort)), "text chunk {chunk}");
+            assert_eq!(session.prefill_cohort_id(), None, "text chunk {chunk}");
+        }
+        // The last text chunk, then the image and the rest of the prompt.
+        assert!(run_alone(&mut session) == expected_media);
+        let seeds = step(&mut lanes);
+        for (lane, (session, seed)) in lanes.iter_mut().zip(seeds).enumerate() {
+            assert!(finish(session, seed.expect("the last chunk")) == expected[lane], "lane {lane}");
+        }
+    }
+
+    #[test]
+    fn deepseek41_multimodal_chunked_prefill_matches_oneshot_zero_ulp() {
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
+
+        let DeepSeekVisionFixture { fixture, image_token_id, vision, img_input, img_emb } = deepseek41_vision_fixture();
+        let model = TextModel::load_deepseek41(&fixture.0, 1, None).unwrap();
+        assert!(!model.uses_mrope());
 
         // 26-token prompt: 10 prefix text + 8 image_token_id (10..18) + 8 trailing text.
         let mut prompt: Vec<u32> = (1..=26u32).map(|t| (t * 7) % 200 + 10).collect();

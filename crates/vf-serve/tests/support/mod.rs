@@ -313,6 +313,9 @@ impl Mock {
 }
 
 impl Device for Mock {
+    fn defers_prefill(&self) -> bool {
+        false
+    }
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
         if matches!(self.holds.front(), Some(Hold::Open)) {
             self.holds.pop_front();

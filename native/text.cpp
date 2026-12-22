@@ -1488,7 +1488,9 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
         const bool emit = seed != nullptr;
         const bool flush = emit || session.active_turn || session.active_step;
         dsv41::forward_prefill_cohort(*state.model.deepseek, sessions,
-            {{.tokens = tokens, .is_image = std::move(image_mask), .flush_cone = flush, .emit_logits = emit}},
+            {{.tokens = tokens, .is_image = std::move(image_mask), .flush_cone = flush, .emit_logits = emit,
+              // The text before the first image of a prompt runs here.
+              .replay_others = false}},
                                      &engram, plan, state.model.deepseek_cone, result);
         scores = std::move(result.front());
     }
@@ -2745,7 +2747,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         for (const auto& segment : segments) {
             auto* state = static_cast<Session*>(segment.session);
             if (!state || &state->model != &model || !segment.tokens || !segment.rows ||
-                segment.rows > 8192 || (segment.flags & ~vf_cohort_emit_seed) ||
+                segment.rows > 8192 || (segment.flags & ~(vf_cohort_emit_seed | vf_cohort_keep_cones)) ||
                 ((segment.flags & vf_cohort_emit_seed) && seeds.empty()) ||
                 std::find(sessions.begin(), sessions.end(), &*state->deepseek) != sessions.end()) {
                 throw std::invalid_argument("invalid DeepSeek prefill segment");
@@ -2759,7 +2761,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             sessions.push_back(&session);
             const bool emit = (segment.flags & vf_cohort_emit_seed) != 0;
             const bool flush = emit || session.active_turn || session.active_step;
-            inputs.push_back({.tokens = {tokens.begin(), tokens.end()}, .flush_cone = flush, .emit_logits = emit});
+            inputs.push_back({.tokens = {tokens.begin(), tokens.end()}, .flush_cone = flush, .emit_logits = emit,
+                              .replay_others = (segment.flags & vf_cohort_keep_cones) == 0});
             inputs.back().is_image = deepseek_image_mask(model, inputs.back().tokens);
             auto lane = deepseek_lane(session, inputs.back().tokens);
             if (!lookahead.empty()) {

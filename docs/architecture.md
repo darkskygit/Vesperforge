@@ -132,10 +132,11 @@ precision plan also enables matrix routing in the drafter. The target
 verifies every proposed token with the exact decode path.
 
 DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
-take up to four lanes and size their chunk width once at load time from the
-configured concurrency: 4,096-token chunks for one stream, 2,048-token
-chunks for two, and 1,024-token chunks for three to 32 streams (up to
-4,096 rows per cohort).
+take up to four lanes and size their chunks by the lanes in the step:
+4,096-token chunks for one lane, 2,048-token chunks for two, and 1,024-token
+chunks for three or four (up to 4,096 rows per step). The configured
+concurrency sets the snapshot grid with the same widths. Wider chunks still
+stop at the snapshot point and at the early anchors of a lane that keeps snapshots.
 When a 40-layer, 384-expert DeepSeek-V4.1 checkpoint with `bos_token_id == 0`
 matches the known `ffn.gate.bias` BF16 SHA-256 fingerprint, `--precision auto`
 and `--precision fast` guard non-BOS text tokens against the 22 known BOS sink
@@ -146,7 +147,9 @@ and uses a separate snapshot identity.
 and allows up to 16,384 rows per cohort. The device budget counts
 each decode lane's KV state and at most four lanes of deferred Cone state.
 If another cohort needs that space, prefill replays earlier deferred chunks
-to release their midpoint buffers. The MLX buffer cache limit drops from
+to release their midpoint buffers. A lane with at most 2,048 prompt tokens
+left never forces that replay. When four lanes already hold deferred chunks,
+its step runs the full trunk and defers nothing. The MLX buffer cache limit drops from
 `1.5 GiB` during prefill to `1.0 GiB` during decode.
 The wide single-lane interface and CLI start with a four-token copy draft
 limit. Accepting the full limit advances it to eight and then fifteen drafts.

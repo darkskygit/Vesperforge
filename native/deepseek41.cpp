@@ -1592,7 +1592,13 @@ void forward_prefill_cohort(const Model& model,
     const bool any_flush_cone = std::any_of(segments.begin(), segments.end(), [](const PrefillSegment& segment) {
         return segment.flush_cone;
     });
-    const bool cone_enabled = cone_eligible && (cohort != nullptr || !any_flush_cone);
+    size_t pinned = 0;
+    for (const auto& entry : model.prefill_cones) {
+        if (const auto live = entry.lock(); live && !live->chunks.empty()) pinned += live->lanes.size();
+    }
+    const bool may_start = pinned + width <= MAX_PREFILL_LANES ||
+        std::any_of(segments.begin(), segments.end(), [](const auto& segment) { return segment.replay_others; });
+    const bool cone_enabled = cone_eligible && (cohort != nullptr || (!any_flush_cone && may_start));
     if (std::is_sorted(caller_by_lane.begin(), caller_by_lane.end())) caller_by_lane.clear();
 
     std::optional<ProfileScope> profile;
@@ -1717,12 +1723,6 @@ void forward_prefill_cohort(const Model& model,
         if (!cohort) {
             // Reclaim deferred midpoint buffers before reserving rows for a new cohort.
             // Replayed lanes adopt their materialized state on their next call.
-            size_t pinned = 0;
-            for (const auto& entry : model.prefill_cones) {
-                if (const auto live = entry.lock(); live && !live->chunks.empty()) {
-                    pinned += live->lanes.size();
-                }
-            }
             for (auto& entry : model.prefill_cones) {
                 if (pinned + sessions.size() <= MAX_PREFILL_LANES) break;
                 if (const auto live = entry.lock(); live && !live->chunks.empty()) {

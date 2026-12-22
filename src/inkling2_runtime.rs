@@ -395,6 +395,7 @@ impl TextModel {
             source: Some(source),
             effective_weight_fingerprint,
             has_bos_sink_guard: false,
+            defers_prefill: false,
         };
         load_weights(native, &manifest, budget.with_mtp)
             .await
@@ -732,6 +733,7 @@ impl TextModel {
             source: None,
             effective_weight_fingerprint: [0u8; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
         }
     }
 }

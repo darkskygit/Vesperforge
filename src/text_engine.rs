@@ -15,7 +15,8 @@
 //!   one row each through the sampling readout.
 //! - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged cohort.
 //!   An `exact` lane, a sampled or constrained lane and a lone lane run their own chunks on
-//!   the model's grid, so their state matches a prefill from zero.
+//!   the model's grid, so their state matches a prefill from zero. On a device that defers
+//!   cohort work, short and long lanes of a mixed queue take separate steps.
 //!
 //! The device state of a lane that ends while others decode waits on this thread, so its
 //! release stalls no stream. It is freed before any admission, prefill or capture, before a
@@ -292,6 +293,8 @@ pub trait Device {
     fn facts(&self, slot: usize) -> Facts;
     /// Maximum width of a decode call on the loaded model.
     fn decode_width(&self) -> usize { MAX_BATCH }
+    /// Whether a prefill cohort defers work that a change of its lanes forces the device to replay.
+    fn defers_prefill(&self) -> bool;
     /// Whether the device can verify multiple draft pairs in one trunk pass.
     fn batch_mtp(&self) -> bool { true }
     /// Whether the device can run batched copy or DSpark steps across multiple lanes.
@@ -414,6 +417,8 @@ struct Lane {
     stalled: bool,
     /// A multi-lane cohort shaped some chunk of this lane's state.
     ragged: bool,
+    /// The lane prefills in the long class.
+    long: bool,
 }
 
 impl Lane {
@@ -428,6 +433,7 @@ pub struct TextEngine {
     generation: u32,
     rotation: Rotation,
     decode_cursors: BTreeMap<Plan, usize>,
+    /// Past the last slot that led a step. It orders short prompts of equal length.
     prefill_cursor: usize,
     short_prefill_cursor: usize,
     short_skip_streak: u32,
@@ -491,6 +497,7 @@ impl TextEngine {
             draft: None,
             stalled: false,
             ragged: opened.ragged,
+            long: false,
         });
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
@@ -791,40 +798,49 @@ impl TextEngine {
         let mut short_slots = Vec::new();
         let mut long = Vec::new();
         for &slot in ready {
-            let remaining = self.device.facts(slot).prefill_remaining;
-            if (1..=PREFILL_SHORT_TOKENS).contains(&remaining) {
-                short.push((remaining, slot < self.prefill_cursor, slot));
-                short_slots.push(slot);
-            } else {
+            let facts = self.device.facts(slot);
+            let is_short = (1..=PREFILL_SHORT_TOKENS).contains(&facts.prefill_remaining);
+            let lane = self.slot(slot);
+            // A long lane keeps its class while it holds a cohort. Leaving the cohort near the
+            // end of the prompt would make the device replay the deferred work of every lane.
+            lane.long = !is_short || (lane.long && facts.prefill_cohort.is_some());
+            if lane.long {
                 long.push(slot);
+            } else {
+                short.push((facts.prefill_remaining, slot < self.prefill_cursor, slot));
+                short_slots.push(slot);
             }
         }
         let mixed = !short.is_empty() && !long.is_empty();
         let forced_long = mixed && self.short_prefill_streak >= PREFILL_SHORT_BURST_LIMIT;
         let forced_short = mixed && !forced_long && self.short_skip_streak >= PREFILL_SHORT_BURST_LIMIT;
-        let candidates: Vec<_> = if !mixed {
-            self.short_prefill_streak = 0;
-            self.short_skip_streak = 0;
-            rotated(ready, self.prefill_cursor).collect()
-        } else if forced_long {
-            self.short_prefill_streak = 0;
-            rotated(&long, self.long_prefill_cursor)
-                .chain(rotated(&short_slots, self.short_prefill_cursor))
-                .collect()
-        } else if forced_short {
-            self.short_skip_streak = 0;
-            rotated(&short_slots, self.short_prefill_cursor)
-                .chain(rotated(&long, self.long_prefill_cursor))
-                .collect()
+        let long_turn = short.is_empty() || forced_long;
+        let mut candidates: Vec<_> = if long_turn {
+            rotated(&long, self.long_prefill_cursor).collect()
+        } else if forced_short || !mixed {
+            rotated(&short_slots, self.short_prefill_cursor).collect()
         } else {
             // Sort by remaining work. For equal prompts, put slots before the cursor last.
             short.sort_unstable();
-            short.into_iter().map(|(_, _, slot)| slot)
-                .chain(rotated(&long, self.long_prefill_cursor))
-                .collect()
+            short.into_iter().map(|(_, _, slot)| slot).collect()
         };
+        if forced_long {
+            self.short_prefill_streak = 0;
+        } else if forced_short {
+            self.short_skip_streak = 0;
+        }
+        // Short lanes that join or leave a cohort of long lanes make the device replay it. Run
+        // each class in its own steps there, so the long lanes keep one cohort.
+        let split = mixed && self.device.defers_prefill();
+        if mixed && !split {
+            if long_turn {
+                candidates.extend(rotated(&short_slots, self.short_prefill_cursor));
+            } else {
+                candidates.extend(rotated(&long, self.long_prefill_cursor));
+            }
+        }
         let wide_prefill = ready.len() > MAX_BATCH && self.device.decode_width() > MAX_BATCH;
-        let lead = if wide_prefill && !mixed {
+        let lead = if wide_prefill && (!mixed || (split && long_turn)) {
             candidates.iter().copied().find(|&slot| {
                 self.device.facts(slot).prefill_cohort.is_some()
             }).unwrap_or(candidates[0])
@@ -851,12 +867,7 @@ impl TextEngine {
             vec![lead]
         };
         if !forced_long {
-            let advance = if wide_prefill && !mixed && group.len() > 1 {
-                group[group.len() - 1]
-            } else {
-                lead
-            };
-            self.prefill_cursor = advance + 1;
+            self.prefill_cursor = lead + 1;
         }
         let mut advanced_short = Vec::new();
         let mut advanced_long = Vec::new();
@@ -902,13 +913,19 @@ impl TextEngine {
         }
         if advance_rotation(&short_slots, &mut self.short_prefill_cursor, &advanced_short) {
             self.short_skip_streak = 0;
-        } else if mixed && !forced_long && !forced_short {
+        } else if !short_slots.is_empty() && !forced_long && !forced_short {
             self.short_skip_streak += 1;
         }
         if advance_rotation(&long, &mut self.long_prefill_cursor, &advanced_long) {
             self.short_prefill_streak = 0;
-        } else if mixed && !forced_long {
+        } else if !long.is_empty() && !forced_long {
             self.short_prefill_streak += 1;
+        }
+        // Lanes that change class together keep their rotation. The other class has no lane to wait.
+        if long.is_empty() {
+            self.long_prefill_cursor = self.short_prefill_cursor;
+        } else if short_slots.is_empty() {
+            self.short_prefill_cursor = self.long_prefill_cursor;
         }
     }
 
@@ -1091,7 +1108,12 @@ fn rotated(slots: &[usize], cursor: usize) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// Advance `cursor` past every contiguous slot from its rotation head that ran in this step.
+/// When all of them ran, only the head moves on, so each lane leads a step in turn.
 fn advance_rotation(slots: &[usize], cursor: &mut usize, advanced: &[usize]) -> bool {
+    if !slots.is_empty() && slots.iter().all(|slot| advanced.contains(slot)) {
+        *cursor = rotated(slots, *cursor).next().expect("a slot") + 1;
+        return true;
+    }
     let mut head_advanced = false;
     for slot in rotated(slots, *cursor) {
         if !advanced.contains(&slot) {
@@ -1474,6 +1496,10 @@ fn settle_mtp_step<S: StepSession + ?Sized>(
 impl Device for ModelDevice<'_> {
     fn decode_width(&self) -> usize {
         decode_width(self.model.kind())
+    }
+
+    fn defers_prefill(&self) -> bool {
+        self.model.defers_prefill()
     }
 
     fn allows_mtp(&self, plan: Plan) -> bool {
@@ -1931,6 +1957,8 @@ mod tests {
         snapshot_every: Option<usize>,
         /// The id of every cohort the device starts, in order.
         started_cohorts: Rc<RefCell<Vec<u64>>>,
+        /// The id of every cohort whose deferred work the device ran before a lane finished.
+        replayed_cohorts: Rc<RefCell<Vec<u64>>>,
     }
 
     impl Fake {
@@ -1965,6 +1993,23 @@ mod tests {
             }
         }
 
+        /// The lanes whose upper layers the device still has to run, with their cohort.
+        fn deferred(&self) -> Vec<(u64, usize)> {
+            let drained = &self.cohorts.as_ref().unwrap().drained;
+            self.lanes.iter().enumerate()
+                .filter_map(|(slot, lane)| Some((lane.as_ref()?.cohort?, slot)))
+                .filter(|(id, _)| !drained.contains(id))
+                .collect()
+        }
+
+        /// Replay the lane's cohort before any of its lanes finished.
+        fn replay(&mut self, slot: usize) {
+            if let Some(&(id, _)) = self.deferred().iter().find(|&&(_, lane)| lane == slot) {
+                self.replayed_cohorts.borrow_mut().push(id);
+            }
+            self.flush(slot);
+        }
+
         /// Run one shared chunk of `slots` as the device does.
         fn cohort_chunk(&mut self, slots: &[usize]) -> Vec<Option<u32>> {
             let Some(cohorts) = &self.cohorts else {
@@ -1983,15 +2028,25 @@ mod tests {
                 && width.is_none_or(|width| width == slots.len());
             if !keep {
                 for &slot in slots {
-                    self.flush(slot);
+                    self.replay(slot);
                 }
             }
+            let short = slots.iter().all(|&slot| {
+                let lane = self.lanes[slot].as_ref().unwrap();
+                lane.prompt - lane.cursor <= PREFILL_SHORT_TOKENS
+            });
             let seeds: Vec<Option<u32>> = slots.iter().map(|&slot| self.chunk(slot)).collect();
             if seeds.iter().any(Option::is_some) {
                 for &slot in slots {
                     self.flush(slot);
                 }
-            } else if keep && first.is_none() {
+            } else if keep && first.is_none() && (!short || self.deferred().len() + slots.len() <= MAX_BATCH) {
+                // A new cohort replays the oldest ones until its lanes fit.
+                while let Some(&(_, oldest)) = self.deferred().iter().min_by_key(|(id, _)| id)
+                    && self.deferred().len() + slots.len() > MAX_BATCH
+                {
+                    self.replay(oldest);
+                }
                 let cohorts = self.cohorts.as_mut().unwrap();
                 cohorts.next += 1;
                 let id = cohorts.next;
@@ -2014,6 +2069,10 @@ mod tests {
     impl Device for Fake {
         fn decode_width(&self) -> usize {
             decode_width(if self.wide_decode { ModelKind::DeepSeek41 } else { ModelKind::Qwen27 })
+        }
+
+        fn defers_prefill(&self) -> bool {
+            self.cohorts.is_some()
         }
 
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
@@ -2095,9 +2154,8 @@ mod tests {
         fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
             self.calls.borrow_mut().push(Call::Prefill(slot));
             self.clock += Duration::from_millis(50);
-            self.flush(slot);
             self.check_snapshot(slot, SnapshotFaultAt::Prefill)?;
-            Ok(self.chunk(slot))
+            Ok(self.cohort_chunk(&[slot])[0])
         }
         fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
             self.calls.borrow_mut().push(Call::Cohort(slots.to_vec()));
@@ -2480,6 +2538,193 @@ mod tests {
                 }
             }
             assert!(remaining < 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn short_lanes_leave_the_deferred_cohort_of_long_lanes_whole() {
+        // One, two and four short lanes beside one to four long lanes, on both decode widths.
+        for (longs, shorts, wide_decode) in [(3, 1, false), (2, 2, false), (2, 4, true), (3, 3, true), (4, 2, true)] {
+            let device = Fake {
+                chunk_rows: Some(1024), cohorts: Some(Cohorts::default()), wide_decode, ..Fake::default()
+            };
+            let (started, replayed) = (device.started_cohorts.clone(), device.replayed_cohorts.clone());
+            let (mut engine, calls) = engine_with(device);
+            let long: Vec<_> = (0..longs)
+                .map(|_| engine.admit(spec(16 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0)
+                .collect();
+            engine.tick();
+            assert_eq!(started.borrow().len(), 1);
+            let group = |call: &Call| match call {
+                Call::Cohort(slots) => slots.iter().copied().collect(),
+                Call::Prefill(slot) => BTreeSet::from([*slot]),
+                call => panic!("{call:?}"),
+            };
+            // Two chunks per short prompt, so the first one could defer work.
+            let admit = |engine: &mut TextEngine| {
+                engine.admit(spec(2048, 1, PrecisionMode::Auto, true, false)).unwrap().0
+            };
+            let mut flood: Vec<_> = (0..shorts).map(|_| admit(&mut engine)).collect();
+            let mut events = Vec::new();
+            let mut long_steps = 0;
+            for _ in 0..24 {
+                calls.borrow_mut().clear();
+                let tick = engine.tick();
+                let slots: BTreeSet<usize> = group(&calls.borrow()[0]);
+                if slots.contains(&0) {
+                    assert_eq!(slots, (0..longs).collect());
+                    long_steps += 1;
+                } else {
+                    assert!(slots.iter().all(|&slot| slot >= longs), "{slots:?}");
+                }
+                for lane in &mut flood {
+                    if !tokens_of(&tick, *lane).is_empty() {
+                        engine.release(*lane);
+                        *lane = admit(&mut engine);
+                    }
+                }
+                events.extend(tick);
+            }
+            assert_eq!(long_steps, 24 / (PREFILL_SHORT_BURST_LIMIT + 1));
+            for lane in flood {
+                engine.release(lane);
+            }
+            events.extend(run(&mut engine));
+            let replayed = replayed.borrow();
+            assert!(!replayed.contains(&1), "{longs} long and {shorts} short lanes: {replayed:?}");
+            for lane in long {
+                assert_eq!(tokens_of(&events, lane), [lane.slot * 1000 + 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_lane_stays_in_its_cohort_through_its_last_short_rows() {
+        let device = Fake { chunk_rows: Some(1024), cohorts: Some(Cohorts::default()), ..Fake::default() };
+        let (started, replayed) = (device.started_cohorts.clone(), device.replayed_cohorts.clone());
+        let (mut engine, calls) = engine_with(device);
+        for prompt in [6 * 1024, 16 * 1024] {
+            engine.admit(spec(prompt, 1, PrecisionMode::Auto, true, false)).unwrap();
+        }
+        for _ in 0..6 {
+            engine.tick();
+        }
+        assert!(calls.borrow().iter().all(|call| matches!(call, Call::Cohort(slots) if slots.len() == 2)));
+        run(&mut engine);
+        // The second lane starts its own cohort only after the first lane finished.
+        assert_eq!(*started.borrow(), [1, 2]);
+        assert!(replayed.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_short_prompt_beside_four_deferred_lanes_replays_none_of_them() {
+        // The four long lanes sit out, so only the short lane is ready.
+        let device = Fake {
+            chunk_rows: Some(1024), cohorts: Some(Cohorts::default()), wide_decode: true, ..Fake::default()
+        };
+        let (started, replayed) = (device.started_cohorts.clone(), device.replayed_cohorts.clone());
+        let (mut engine, _) = engine_with(device);
+        for mode in [PrecisionMode::Exact, PrecisionMode::Exact, PrecisionMode::Auto, PrecisionMode::Auto] {
+            engine.admit(spec(16 * 1024, 1, mode, true, false)).unwrap();
+        }
+        for _ in 0..3 {
+            engine.tick();
+        }
+        assert_eq!(*started.borrow(), [1, 2, 3]);
+        let short = engine.admit(spec(2048, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            engine.prefill_step(&[short.slot as usize], &mut events);
+        }
+        assert_eq!(tokens_of(&events, short).len(), 1);
+        assert_eq!(*started.borrow(), [1, 2, 3]);
+        assert!(replayed.borrow().is_empty());
+        // A long prompt still gets a cone, and pays with the oldest one.
+        let long = engine.admit(spec(16 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+        engine.prefill_step(&[long.slot as usize], &mut events);
+        assert_eq!(*started.borrow(), [1, 2, 3, 4]);
+        assert_eq!(*replayed.borrow(), [1]);
+    }
+
+    #[test]
+    fn a_wide_queue_resumes_the_deferred_long_cohort_after_short_steps() {
+        let device = Fake {
+            chunk_rows: Some(1024), cohorts: Some(Cohorts::default()), wide_decode: true, ..Fake::default()
+        };
+        let (started, replayed) = (device.started_cohorts.clone(), device.replayed_cohorts.clone());
+        let (mut engine, calls) = engine_with(device);
+        let long: Vec<_> = (0..6)
+            .map(|_| engine.admit(spec(8 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0)
+            .collect();
+        engine.tick();
+        let mut events = Vec::new();
+        for _ in 0..12 {
+            let short = engine.admit(spec(1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+            while engine.tokens(short) == Some(1024) {
+                events.extend(engine.tick());
+            }
+            engine.release(short);
+        }
+        events.extend(run(&mut engine));
+        // Four lanes finish as one cohort before the other two start theirs.
+        assert_eq!(*started.borrow(), [1, 2], "{:?}", calls.borrow());
+        assert!(replayed.borrow().is_empty());
+        for lane in long {
+            assert_eq!(tokens_of(&events, lane).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_long_head_advances_when_short_lanes_come_and_go_between_its_turns() {
+        for defers in [false, true] {
+            let (mut engine, _) = engine_with(Fake {
+                chunk_rows: Some(1024), cohorts: defers.then(Cohorts::default), ..Fake::default()
+            });
+            // Exact lanes prefill alone. The short lane sits between the two long ones.
+            for prompt in [64 * 1024, 128, 64 * 1024] {
+                engine.admit(spec(prompt, 1, PrecisionMode::Exact, true, false)).unwrap();
+            }
+            for _ in 0..12 {
+                // One mixed step for the short lane, then one step with long lanes only.
+                let started = engine.tick().into_iter().find_map(|event| match event {
+                    Event::Started { lane, .. } => Some(lane),
+                    _ => None,
+                }).expect("the short lane runs first");
+                engine.release(started);
+                engine.tick();
+                engine.admit(spec(128, 1, PrecisionMode::Exact, true, false)).unwrap();
+            }
+            for slot in [0, 2] {
+                assert_eq!(engine.device.facts(slot).prefill_remaining, 58 * 1024, "slot {slot}, defers {defers}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_head_advances_when_long_lanes_come_and_go_between_its_turns() {
+        for defers in [false, true] {
+            let (mut engine, _) = engine_with(Fake {
+                chunk_rows: Some(100), cohorts: defers.then(Cohorts::default), ..Fake::default()
+            });
+            let head = engine.admit(spec(2000, 1, PrecisionMode::Exact, true, false)).unwrap().0;
+            let mut events = Vec::new();
+            for _ in 0..40 {
+                let admit = |engine: &mut TextEngine, prompt| {
+                    engine.admit(spec(prompt, 1, PrecisionMode::Exact, true, false)).unwrap().0
+                };
+                // One mixed step runs the smallest short lane, then the long lane is cancelled.
+                let lanes = [admit(&mut engine, 100), admit(&mut engine, 100), admit(&mut engine, 64 * 1024)];
+                events.extend(engine.tick());
+                engine.release(lanes[2]);
+                events.extend(engine.tick());
+                for lane in &lanes[..2] {
+                    engine.release(*lane);
+                }
+                if !tokens_of(&events, head).is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(tokens_of(&events, head).len(), 1, "defers {defers}");
         }
     }
 

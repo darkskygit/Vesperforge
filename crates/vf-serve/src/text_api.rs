@@ -2464,6 +2464,9 @@ mod tests {
     struct SingleShotDevice;
 
     impl Device for SingleShotDevice {
+        fn defers_prefill(&self) -> bool {
+            false
+        }
         fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
             Ok(Opened::default())
         }

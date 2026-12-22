@@ -627,6 +627,9 @@ fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
     }
 
     impl Device for CountingDevice {
+        fn defers_prefill(&self) -> bool {
+            self.inner.defers_prefill()
+        }
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
             self.inner.open(slot, open)
         }
@@ -918,6 +921,7 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
         }
     }
     impl Device for OwnedModelDevice {
+        fn defers_prefill(&self) -> bool { self.inner.defers_prefill() }
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<vesperforge::text_engine::Opened, vesperforge::text::TextError> { self.inner.open(slot, open) }
         fn close(&mut self, slot: usize) { self.inner.close(slot); }
         fn retire(&mut self, slot: usize) -> bool { self.inner.retire(slot) }

@@ -390,6 +390,8 @@ pub struct NativeText {
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
     deepseek41_prefill_streams: usize,
     deepseek41_shared_cone_bytes: u64,
+    /// Peak memory of prefill steps above the lane peaks, charged once for the model.
+    deepseek41_step_surplus_bytes: u64,
     deepseek41_dspark: bool,
     inkling2_mtp: Option<bool>,
     inkling2_plain_lane_memory: Option<(u64, u64)>,
@@ -1082,6 +1084,8 @@ impl NativeText {
         } else {
             0
         };
+        let deepseek41_step_surplus_bytes = deepseek41_lane_memory
+            .map_or(0, |memory| memory.wide_step_surplus_bytes());
         let startup_memory = if let Some(budget) = inkling2_budget {
             Memory { wired: budget.resident_bytes, peak: budget.peak_bytes }
         } else if let Some(manifest) = &bailing {
@@ -1118,6 +1122,7 @@ impl NativeText {
             deepseek41_lane_memory,
             deepseek41_prefill_streams: streams,
             deepseek41_shared_cone_bytes,
+            deepseek41_step_surplus_bytes,
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
             inkling2_mtp: inkling2_budget.map(|budget| budget.with_mtp),
             inkling2_plain_lane_memory,
@@ -1159,7 +1164,8 @@ impl NativeText {
             .unwrap_or(Memory {
                 wired: self.checkpoint_bytes.saturating_add(self.deepseek41_shared_cone_bytes),
                 peak: self.checkpoint_bytes.saturating_add(self.host_cache_bytes)
-                    .saturating_add(self.deepseek41_shared_cone_bytes),
+                    .saturating_add(self.deepseek41_shared_cone_bytes)
+                    .saturating_add(self.deepseek41_step_surplus_bytes),
             })
     }
 
@@ -1175,13 +1181,17 @@ impl NativeText {
                     .saturating_add(self.deepseek41_shared_cone_bytes);
                 Memory {
                     wired: bytes,
-                    peak: bytes.saturating_add(self.host_cache_bytes),
+                    peak: bytes.saturating_add(self.host_cache_bytes)
+                        .saturating_add(self.deepseek41_step_surplus_bytes),
                 }
             })
     }
 
     pub fn startup_preflight_memory(&self) -> Memory {
-        self.startup_memory
+        Memory {
+            peak: self.startup_memory.peak.saturating_add(self.deepseek41_step_surplus_bytes),
+            ..self.startup_memory
+        }
     }
 
     pub fn streamable_table_bytes(&self) -> u64 {
@@ -1566,7 +1576,8 @@ impl NativeText {
             guard.1 = Some(LoadedMeta {
                 resident: Memory {
                     wired: resident,
-                    peak: resident.saturating_add(host_cache),
+                    peak: resident.saturating_add(host_cache)
+                        .saturating_add(self.deepseek41_step_surplus_bytes),
                 },
                 layout: model.layout(),
                 width: streams,
@@ -1582,6 +1593,7 @@ impl NativeText {
             loaded: Arc::clone(&self.loaded),
             generation,
             extra_resident_bytes: vision_weight_bytes.saturating_add(self.deepseek41_shared_cone_bytes),
+            extra_peak_bytes: self.deepseek41_step_surplus_bytes,
         }))
     }
 }
@@ -2880,6 +2892,10 @@ impl Device for OwnedDevice {
         self.with_dependent(|_, device| device.batch_mtp())
     }
 
+    fn defers_prefill(&self) -> bool {
+        self.with_dependent(|_, device| device.defers_prefill())
+    }
+
     fn batch_copy(&self) -> bool {
         self.with_dependent(|_, device| device.batch_copy())
     }
@@ -2979,6 +2995,7 @@ struct ArbiterDevice {
     loaded: Arc<RwLock<(u64, Option<LoadedMeta>)>>,
     generation: u64,
     extra_resident_bytes: u64,
+    extra_peak_bytes: u64,
 }
 
 impl ArbiterDevice {
@@ -3055,6 +3072,9 @@ impl Device for ArbiterDevice {
     fn batch_mtp(&self) -> bool {
         self.inner().batch_mtp()
     }
+    fn defers_prefill(&self) -> bool {
+        self.inner().defers_prefill()
+    }
     fn batch_copy(&self) -> bool {
         self.inner().batch_copy()
     }
@@ -3095,7 +3115,9 @@ impl Device for ArbiterDevice {
         self.inner_mut().capture(slot, ragged)
     }
     fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        // The coordinator rebuilds the resident peak from this limit.
         self.inner().host_cache_memory()
+            .map(|(limit, allocated)| (limit.saturating_add(self.extra_peak_bytes), allocated))
     }
     fn resident_weight_bytes(&self) -> Option<u64> {
         self.inner().resident_weight_bytes()
@@ -6200,6 +6222,9 @@ mod gguf_tests {
 
     struct CalibrationDummyDevice(Option<u64>);
     impl vesperforge::text_engine::Device for CalibrationDummyDevice {
+        fn defers_prefill(&self) -> bool {
+            false
+        }
         fn open(
             &mut self,
             _: usize,
@@ -7758,6 +7783,36 @@ mod cache_probe_tests {
         assert_eq!(probe.status, crate::backend::CacheStatus::Estimated);
         let fault = native.prepare(request(&native, ctx)).err().expect("a changed shard");
         assert_eq!(fault.code, "device_unavailable");
+    }
+
+    /// The step surplus raises each resident peak by one fixed amount, before and after the load,
+    /// and never the wired bytes. The coordinator keeps it when it refreshes the host cache.
+    #[test]
+    fn deepseek_step_surplus_is_charged_once_to_every_resident_peak() {
+        const SURPLUS: u64 = 3 << 20;
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let plain = load(&fixture.0, PrecisionMode::Exact);
+        assert_eq!(plain.deepseek41_step_surplus_bytes, 0);
+        let mut native = load(&fixture.0, PrecisionMode::Exact);
+        native.deepseek41_step_surplus_bytes = SURPLUS;
+        let memory = |native: &NativeText| {
+            [native.resident_memory(), native.minimum_resident_memory(), native.startup_preflight_memory()]
+        };
+        let check = |with: &NativeText, without: &NativeText| {
+            for (with, without) in memory(with).into_iter().zip(memory(without)) {
+                assert_eq!((with.wired, with.peak), (without.wired, without.peak + SURPLUS));
+            }
+        };
+        check(&native, &plain);
+        let plain_device = plain.start_device(None, Some(8 << 20), 4).unwrap();
+        let (plain_limit, _) = plain_device.host_cache_memory().unwrap();
+        let native = Arc::new(native);
+        let device = native.start_device(None, Some(8 << 20), 4).unwrap();
+        let (limit, _) = device.host_cache_memory().unwrap();
+        assert_eq!(limit, plain_limit + SURPLUS);
+        check(&native, &plain);
+        let resident = native.resident_memory();
+        assert_eq!(resident.peak, resident.wired + limit);
     }
 
     /// Probes have their own limit: they neither wait for real preparations nor take one, and

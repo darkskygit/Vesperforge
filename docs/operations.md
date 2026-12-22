@@ -268,17 +268,23 @@ The DeepSeek-V4.1-Flash wired estimate covers the adopted checkpoint
 tensors, each lane's SWA rings, and about 890 bytes per leased token for
 global buffers. Decoder-cone replay reserves rolling midpoint rings for up
 to four prefilling lanes, even when more lanes decode. On the production
-checkpoint, the default chunk width is 4,096 tokens for one stream
-(277,161,664 bytes, or 264.32 MiB, per ring), 2,048 tokens for two streams
-(193,242,816 bytes, or 184.29 MiB, per ring), and 1,024 tokens for three to
-32 streams (151,283,392 bytes, or 144.28 MiB, per ring). Set
+checkpoint, every ring holds the 4,096-token chunk of a lone lane, so the
+estimate reserves 277,161,664 bytes (264.32 MiB) per ring on every stream
+count. A 2,048-token override takes 193,242,816 bytes (184.29 MiB) per ring and
+a 1,024-token override takes 151,283,392 bytes (144.28 MiB). Set
 `VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS=1024|2048|4096` to override the chunk
 width.
 Set `VESPERFORGE_DSV41_CONE=0` to disable decoder-cone replay.
 
 The host peak includes the old slab that can coexist with its replacement
 during lease growth and the cold Engram read and lookahead buffers for each
-lane. The model shares one host Clock cache across lanes. Its budget comes from
+lane. Each lane reserves the forward workspace and cold read rows of the chunk
+for the configured stream count. A step with fewer lanes uses wider chunks, so
+the model also reserves the difference once: 3,072 rows (1.73 GiB) for three to
+32 streams, 2,048 rows (1.15 GiB) for two streams and none for one stream or
+with a chunk override. The reservation is part of the resident peak and never of
+the wired estimate. It stays in place when four lanes prefill and do not need it.
+The model shares one host Clock cache across lanes. Its budget comes from
 `VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` (`1024 MiB` by default, scaling down to
 `256 MiB` when less than `16 GiB` of the Metal recommended working set remains
 above resident weights), capped at twice the Engram table size on disk.

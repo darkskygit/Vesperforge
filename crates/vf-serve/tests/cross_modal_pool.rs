@@ -392,6 +392,9 @@ impl Drop for MockArbiterTextDevice {
 }
 
 impl vesperforge::text_engine::Device for MockArbiterTextDevice {
+    fn defers_prefill(&self) -> bool {
+        self.inner.defers_prefill()
+    }
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, vesperforge::text::TextError> {
         self.inner.open(slot, open)
     }

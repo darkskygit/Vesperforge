@@ -546,6 +546,9 @@ impl DsDevice {
 }
 
 impl Device for DsDevice {
+    fn defers_prefill(&self) -> bool {
+        false
+    }
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
         let tokens = self.script_for_prompt(&open.prompt);
         if slot >= self.lanes.len() {
@@ -1295,7 +1298,8 @@ fn four_deepseek_cones_require_their_wired_memory() {
     for streams in [1, 2, 3, 4, 16, 32] {
         let stock = production_deepseek_lane_budget(false, streams).memory(8192).unwrap();
         let cone = production_deepseek_lane_budget(true, streams).memory(8192).unwrap();
-        let expected_cone_delta = match deepseek41_prefill_chunk_for_streams(streams) {
+        // A lone lane can take the widest chunk at every stream count.
+        let expected_cone_delta = match deepseek41_prefill_chunk_for_streams(1) {
             1024 => 151_283_392,
             4096 => 277_161_664,
             _ => 193_242_816,
@@ -1329,6 +1333,133 @@ fn four_deepseek_cones_require_their_wired_memory() {
     );
     caps.policy_cap_bytes = 4 * cone.peak;
     assert!(admit(&caps, cone).is_ok());
+}
+
+/// A 64 GiB and a 256 GiB host admit the lanes that fit beside one step surplus. One byte less
+/// of room rejects the last lane, for every count of active lanes.
+#[test]
+fn deepseek_hosts_admit_active_lanes_beside_one_step_surplus() {
+    use vf_serve::governor::AdmissionDeny;
+
+    let budget = production_deepseek_lane_budget(true, 4);
+    let surplus = budget.deepseek41.unwrap().wide_step_surplus_bytes();
+    let lane = budget.memory(8192).unwrap();
+    for host_gib in [64u64, 256] {
+        let caps = DualGateBudget::for_host_memory(host_gib << 30);
+        for active in 1..=4u64 {
+            let lanes = Memory { wired: active * lane.wired, peak: active * lane.peak };
+            let model = caps.policy_cap_bytes - lanes.peak - surplus;
+            let admit = |model: u64| {
+                caps.check_admission(
+                    lanes.wired, model + surplus + lanes.peak, surplus + lanes.peak, u64::MAX,
+                )
+            };
+            assert!(admit(model).is_ok(), "{host_gib} GiB, {active} lanes");
+            assert_eq!(
+                admit(model + 1),
+                Err(AdmissionDeny::PolicyPeakExceeded {
+                    projected: caps.policy_cap_bytes + 1,
+                    cap: caps.policy_cap_bytes,
+                }),
+                "{host_gib} GiB, {active} lanes",
+            );
+        }
+    }
+}
+
+/// The served device reports deferred prefill, so short prompts step apart from the long lanes
+/// and leave their cohort whole. Every lane keeps the tokens of a lone run.
+#[test]
+fn served_short_prompts_leave_the_long_cohort_whole() {
+    use vesperforge::text_engine::{Event, LaneId, PREFILL_SHORT_TOKENS, TextEngine};
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let path = fixture.0.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["text_config"]["max_position_embeddings"] = json!(8192);
+    std::fs::write(&path, config.to_string()).unwrap();
+    let native = NativeText::load_with_limits(TextModelConfig {
+        id: "deepseek-served-short".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: Some(1),
+        lane_bytes_per_token: Some(1),
+        lane_reserve_tokens: 32,
+        precision: PrecisionMode::Auto,
+        convert_target: None,
+        quant_cache_dir: Some(fixture.0.join("cache")),
+    }, None, None, 4)
+    .unwrap();
+    let device = native.start_device(None, Some(8 << 20), 4).unwrap();
+    assert_eq!(device.defers_prefill(), vesperforge::load_policy::deepseek41_cone_enabled());
+    let spy = CohortSpy::new(device, &[]);
+    let cohorts = spy.cohorts.clone();
+    let steps = spy.steps.clone();
+    let mut engine = TextEngine::new(Box::new(spy));
+    let spec = |lane: u32, len: u32| LaneSpec {
+        open: SessionOpen {
+            prompt: (0..len).map(|t| 9 + (t * 7 + lane * 31) % 190).collect(),
+            context: None,
+            stop_ids: Vec::new(),
+            mode: PrecisionMode::Auto,
+            plan: Plan::EXACT,
+            mtp: false,
+            snapshots: None,
+            media: Vec::new(),
+        },
+        readout: Readout { spec: SamplingSpec::default(), mask: None },
+        limit: 4,
+    };
+    fn collect_tokens(events: Vec<Event>, tokens: &mut HashMap<LaneId, Vec<u32>>) {
+        for event in events {
+            match event {
+                Event::Started { lane, token } => tokens.entry(lane).or_default().push(token),
+                Event::Tokens { lane, tokens: more } => tokens.entry(lane).or_default().extend(more),
+                Event::Failed { error, .. } => panic!("lane failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+    let lens = [4200u32, 4200, 300, 900];
+    let expected: Vec<Vec<u32>> = lens.iter().enumerate().map(|(lane, &len)| {
+        let mut tokens = HashMap::new();
+        let (id, _) = engine.admit(spec(lane as u32, len)).unwrap();
+        while engine.has_work() {
+            collect_tokens(engine.tick(), &mut tokens);
+        }
+        engine.release(id);
+        tokens.remove(&id).unwrap()
+    }).collect();
+
+    let mut tokens = HashMap::new();
+    let mut ids = Vec::new();
+    for lane in 0..2 {
+        ids.push(engine.admit(spec(lane, lens[lane as usize])).unwrap().0);
+    }
+    collect_tokens(engine.tick(), &mut tokens);
+    let long = cohorts.lock().unwrap()[&0].expect("a long prefill cohort");
+    steps.lock().unwrap().clear();
+    for lane in 2..4 {
+        ids.push(engine.admit(spec(lane, lens[lane as usize])).unwrap().0);
+    }
+    while ids[2..].iter().any(|id| !tokens.contains_key(id)) {
+        collect_tokens(engine.tick(), &mut tokens);
+        assert!(ids[..2].iter().all(|id| !tokens.contains_key(id)), "the short prompts finish first");
+        assert_eq!(cohorts.lock().unwrap()[&0], Some(long));
+        assert_eq!(cohorts.lock().unwrap()[&1], Some(long));
+    }
+    while engine.has_work() {
+        collect_tokens(engine.tick(), &mut tokens);
+    }
+    let steps = steps.lock().unwrap();
+    assert!(steps.iter().any(|slots| slots.iter().all(|&slot| slot < 2)));
+    assert!(steps.iter().any(|slots| slots.iter().all(|&slot| slot >= 2)));
+    assert!(steps.iter().all(|slots| slots.iter().all(|&slot| slot < 2) || slots.iter().all(|&slot| slot >= 2)),
+        "a step mixed short and long lanes: {steps:?}");
+    for (lane, id) in ids.iter().enumerate() {
+        assert_eq!(tokens[id], expected[lane], "lane {lane}");
+    }
+    assert!(lens[0] as usize > PREFILL_SHORT_TOKENS);
 }
 
 #[test]
@@ -1519,13 +1650,15 @@ impl Gate {
 struct CohortSpy {
     inner: Box<dyn Device>,
     cohorts: Arc<Mutex<std::collections::BTreeMap<usize, Option<u64>>>>,
+    /// Slots of each prefill step.
+    steps: Arc<Mutex<Vec<Vec<usize>>>>,
     holds: std::collections::VecDeque<Hold>,
     gate: Arc<Gate>,
 }
 
 impl CohortSpy {
     fn new(inner: Box<dyn Device>, holds: &[Hold]) -> Self {
-        Self { inner, cohorts: Arc::default(), holds: holds.iter().copied().collect(), gate: Arc::default() }
+        Self { inner, cohorts: Arc::default(), steps: Arc::default(), holds: holds.iter().copied().collect(), gate: Arc::default() }
     }
 
     fn hold(&mut self, hold: Hold) {
@@ -1545,6 +1678,9 @@ impl CohortSpy {
 }
 
 impl Device for CohortSpy {
+    fn defers_prefill(&self) -> bool {
+        self.inner.defers_prefill()
+    }
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
         self.hold(Hold::Open);
         let opened = self.inner.open(slot, open)?;
@@ -1564,12 +1700,14 @@ impl Device for CohortSpy {
         self.inner.facts(slot)
     }
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
+        self.steps.lock().unwrap().push(vec![slot]);
         let outcome = self.inner.prefill(slot, readout);
         self.refresh();
         outcome
     }
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
         self.hold(Hold::BeforeCohort(slots.len()));
+        self.steps.lock().unwrap().push(slots.to_vec());
         let outcomes = self.inner.prefill_cohort(slots);
         self.refresh();
         self.hold(Hold::AfterCohort(slots.len()));
@@ -1969,6 +2107,9 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
     }
 
     impl Device for CountingDevice {
+        fn defers_prefill(&self) -> bool {
+            self.inner.defers_prefill()
+        }
         fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
             self.inner.open(slot, open)
         }

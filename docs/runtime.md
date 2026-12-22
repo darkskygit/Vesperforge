@@ -41,7 +41,14 @@ prefill queue, short prompts (`<= 2048` remaining tokens, `PREFILL_SHORT_TOKENS`
 run ahead of long prompts for at most `3` consecutive short-priority steps
 (`PREFILL_SHORT_BURST_LIMIT`) before a long prompt gets a turn, and ragged
 cohorts pack under `CohortOrder::Fair` so short tails finish without waiting on
-a long lead while long prompts still advance in fair rotation. There is no hold
+a long lead while long prompts still advance in fair rotation. On
+DeepSeek-V4.1-Flash, short and long prompts of a mixed queue take separate
+steps, because a lane that joins or leaves a cohort with deferred decoder-cone
+work makes the device replay that work. A long prompt keeps its class while it
+holds a cohort, so it finishes in that cohort even after its last `2048` tokens
+begin. Both classes keep their turn counts and rotation when the queue changes
+between mixed and single class, so the lane at the head of each class advances
+even if the other class comes and goes. There is no hold
 that keeps ready lanes waiting for a sibling in `vesperforge serve`.
 
 In offline CLI `--streams` batch mode (`crates/vf-cli/src/batch.rs`), prefill keeps

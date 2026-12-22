@@ -663,7 +663,10 @@ pub struct DeepSeek41LaneMemory {
     pub per_token: u64,
     cone_bytes: u64,
     slab_row_bytes: u64,
+    /// Rows this lane adds to a step that runs every configured lane.
     prefill_rows: u64,
+    /// Rows of a step that runs one lane, the widest chunk the model accepts.
+    chunk_rows: u64,
     forward_row_bytes: u64,
     cold_read_row_bytes: u64,
     copy_history_host_bytes: u64,
@@ -709,6 +712,21 @@ impl DeepSeek41LaneMemory {
     /// ring persists across these chunks and is included separately in base.
     pub fn forward_workspace_peak_bytes(self, lease_tokens: u64) -> u64 {
         self.prefill_rows.min(lease_tokens).saturating_mul(self.forward_row_bytes)
+    }
+
+    /// Forward workspace and cold read memory that one model needs above its lane peaks.
+    /// A step that runs fewer lanes than configured gives each lane more rows, so its total
+    /// can exceed the sum of the lane peaks by up to this amount. Steps share one workspace.
+    /// Charge it once per model.
+    pub fn wide_step_surplus_bytes(self) -> u64 {
+        (self.chunk_rows - self.prefill_rows)
+            .saturating_mul(self.forward_row_bytes + self.cold_read_row_bytes)
+    }
+
+    /// Forward workspace of the widest step that a model with `streams` lanes runs.
+    fn step_workspace_bytes(self, streams: usize) -> u64 {
+        let lanes = streams.clamp(1, crate::scheduler::MAX_PREFILL_LANES) as u64;
+        self.prefill_rows.saturating_mul(lanes).max(self.chunk_rows).saturating_mul(self.forward_row_bytes)
     }
 }
 
@@ -791,8 +809,10 @@ fn deepseek41_lane_memory_with_chunk(
     let pending_bytes = ratio2_owners * kv_heads * head * 2 * 4;
     let slab_row_bytes = u64::from(geometry.slab_row_bytes);
     let prefill_rows = prefill_chunk.unwrap_or_else(|| geometry.prefill_rows_for_streams(streams) as u64);
+    // Each session sizes its midpoint ring for the widest chunk, whatever the stream count.
+    let chunk_rows = prefill_chunk.unwrap_or_else(|| geometry.prefill_rows_for_streams(1) as u64).max(prefill_rows);
     let cone_bytes = if cone {
-        (u64::from(geometry.cone_tail_rows) + prefill_rows) * hc * (hidden * 2 + 4)
+        (u64::from(geometry.cone_tail_rows) + chunk_rows) * hc * (hidden * 2 + 4)
     } else {
         0
     };
@@ -814,6 +834,7 @@ fn deepseek41_lane_memory_with_chunk(
         per_token: ratio1_owners * slab_row_bytes + ratio2_owners * slab_row_bytes / 2,
         slab_row_bytes,
         prefill_rows,
+        chunk_rows,
         forward_row_bytes,
         cold_read_row_bytes,
         copy_history_host_bytes: if copy_history { DEEPSEEK41_COPY_HISTORY_HOST_BYTES } else { 0 },
@@ -879,10 +900,7 @@ fn deepseek41_resident_engram_scales_needed(
     recommended: u64,
     low_watermark_bytes: u64,
 ) -> u64 {
-    let prefill_lanes = streams.max(1).min(crate::scheduler::MAX_PREFILL_LANES) as u64;
-    let forward_workspace = lane
-        .forward_workspace_peak_bytes(u64::MAX)
-        .saturating_mul(prefill_lanes);
+    let forward_workspace = lane.step_workspace_bytes(streams);
     let reserve = scaled_host_reserve(recommended).max(low_watermark_bytes);
     wired_floor
         .saturating_add(DEEPSEEK41_PREFILL_CACHE_BYTES)
@@ -1038,7 +1056,11 @@ pub fn select_deepseek41_dspark_with_vision(
             let resident = manifest
                 .device_projection_bytes(false, false, 0)
                 .saturating_add(vision_bytes);
-            resident.saturating_add(deepseek41_engram_cache_bytes(manifest)) <= cap
+            let lane = deepseek41_lane_memory_for_manifest(manifest, deepseek41_cone_enabled(), streams);
+            resident
+                .saturating_add(deepseek41_engram_cache_bytes(manifest))
+                .saturating_add(lane.wide_step_surplus_bytes())
+                <= cap
         })
         && metal_cap_bytes.is_none_or(|cap| {
             deepseek41_wired_floor_with_vision(manifest, vision_bytes, streams) < cap
@@ -2534,6 +2556,67 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_wide_step_surplus_covers_every_active_lane_count_once() {
+        if std::env::var_os("VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS").is_some() {
+            return;
+        }
+        let config = deepseek41_test_config(40);
+        // Forward workspace and FP8 Engram bytes for one row.
+        let row = 579_584 + 24 * 264 * 4;
+        for (streams, surplus_rows) in [(1, 0), (2, 2048), (3, 3072), (4, 3072), (16, 3072), (32, 3072)] {
+            let memory = deepseek41_lane_memory(&config, true, streams);
+            let surplus = memory.wide_step_surplus_bytes();
+            assert_eq!(surplus, surplus_rows * row, "streams {streams}");
+            assert_eq!(memory.prefill_cone_bytes(1), 277_161_664, "streams {streams}");
+            let lane = memory.forward_workspace_peak_bytes(u64::MAX) + memory.cold_read_peak_bytes(u64::MAX);
+            let chunk = |lanes: usize| {
+                let rows = crate::deepseek41_loader::deepseek41_prefill_chunk_for_streams;
+                rows(lanes).max(rows(streams)) as u64
+            };
+            for active in 1..=streams.min(crate::scheduler::MAX_PREFILL_LANES) {
+                let step = active as u64 * chunk(active) * row;
+                let charged = active as u64 * lane + surplus;
+                assert!(step <= charged, "streams {streams} active {active}: {step} above {charged}");
+                assert_eq!(step == charged, active == 1, "streams {streams} active {active}");
+            }
+            assert_eq!(memory.step_workspace_bytes(streams), 4096 * 579_584, "streams {streams}");
+        }
+    }
+
+    /// The peak cap covers the weights, the host cache and the step surplus. One byte less drops
+    /// the draft weights, and the trunk then fits below the same cap.
+    #[test]
+    fn deepseek41_peak_cap_counts_the_step_surplus_before_it_keeps_dspark() {
+        if std::env::var_os("VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS").is_some() {
+            return;
+        }
+        let (fixture, _) = crate::text::deepseek41_fixture::Fixture::new();
+        fixture.add_dspark(false);
+        let inspect = || {
+            let mut manifest = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+            // The small checkpoint runs one chunk width. Take the widths of the 40-layer geometry.
+            manifest.config.num_hidden_layers = 40;
+            manifest
+        };
+        let row = 579_584 + 24 * 264 * 4;
+        for (streams, surplus_rows) in [(1, 0), (2, 2048), (3, 3072), (4, 3072), (32, 3072)] {
+            for vision in [0, 1 << 20] {
+                let peak = |manifest: &DeepSeek41Manifest| {
+                    manifest.device_projection_bytes(false, false, 0)
+                        + vision + deepseek41_engram_cache_bytes(manifest) + surplus_rows * row
+                };
+                let needed = peak(&inspect());
+                for (cap, keeps) in [(needed, true), (needed - 1, false)] {
+                    let mut selected = inspect();
+                    select_deepseek41_dspark_with_vision(&mut selected, vision, None, streams, Some(cap), None);
+                    assert_eq!(selected.has_dspark_weights(), keeps, "streams {streams} vision {vision} cap {cap}");
+                    assert!(peak(&selected) <= cap, "streams {streams} vision {vision} cap {cap}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn deepseek41_prefill_policy_selects_chunk_and_memory_budget() {
         const ROWS: &str = "VESPERFORGE_DSV41_PREFILL_CHUNK_ROWS";
         const EXPECTED: &str = "VF_TEST_DSV41_EXPECTED_PREFILL_ROWS";
@@ -2554,15 +2637,18 @@ mod tests {
                 let actual = deepseek41_lane_memory(&config, true, streams);
                 assert_eq!(actual.prefill_rows, rows);
                 assert_eq!(actual.forward_workspace_peak_bytes(8192), rows * 579_584);
-                assert_eq!(deepseek41_lane_memory(&mini, true, streams).prefill_rows, 256);
+                assert_eq!(actual.chunk_rows, if expected == 0 { 4096 } else { expected });
+                let narrow = deepseek41_lane_memory(&mini, true, streams);
+                assert_eq!((narrow.prefill_rows, narrow.wide_step_surplus_bytes()), (256, 0));
                 if expected == 0 && streams >= 3 {
                     let baseline = deepseek41_lane_memory_with_chunk(
                         &config, true, true, streams, Some(2048), EngramFormat::Fp8,
                     );
                     let cohort = streams.min(crate::scheduler::MAX_PREFILL_LANES) as u64;
+                    // Every midpoint ring holds a 4096-row chunk, whatever the stream count.
                     assert_eq!(
-                        baseline.batch_base_bytes(streams) - actual.batch_base_bytes(streams),
-                        cohort * 41_959_424,
+                        actual.batch_base_bytes(streams) - baseline.batch_base_bytes(streams),
+                        cohort * (277_161_664 - 193_242_816),
                     );
                     assert_eq!(
                         baseline.forward_workspace_peak_bytes(8192) - actual.forward_workspace_peak_bytes(8192),

@@ -128,6 +128,9 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
     }
 
     impl Device for CountingDevice {
+        fn defers_prefill(&self) -> bool {
+            self.inner.defers_prefill()
+        }
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
             self.inner.open(slot, open)
         }
@@ -335,6 +338,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         }
     }
     impl Device for OwnedDevice {
+        fn defers_prefill(&self) -> bool { self.inner.defers_prefill() }
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> { self.inner.open(slot, open) }
         fn close(&mut self, slot: usize) { self.inner.close(slot); }
         fn retire(&mut self, slot: usize) -> bool { self.inner.retire(slot) }

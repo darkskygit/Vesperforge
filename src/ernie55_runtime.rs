@@ -232,6 +232,7 @@ impl TextModel {
             source: None,
             effective_weight_fingerprint: [0; 32],
             has_bos_sink_guard: false,
+            defers_prefill: false,
             policy_cap_bytes: None,
         };
         load_weights(native, &manifest, with_dspark)
