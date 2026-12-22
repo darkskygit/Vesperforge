@@ -887,23 +887,46 @@ struct Inkling2Vision final : VfVision {
             return mx::reshape(mx::stack({-odd, even}, -1), {1, kHeads, n, kHeadDim});
         }
 
+        static mx::array apply_rope(const mx::array& x, const mx::array& cosine, const mx::array& sine) {
+            const auto rotated = rotate_pairs(x);
+            if (mx::default_device() != mx::Device::gpu) {
+                return mx::astype(mx::astype(x, mx::float32) * cosine +
+                                      mx::astype(rotated, mx::float32) * sine,
+                                  x.dtype());
+            }
+            static const auto compiled = mx::compile([](const std::vector<mx::array>& input) {
+                const auto& x = input[0];
+                return std::vector{mx::astype(mx::astype(x, mx::float32) * input[2] +
+                                                 mx::astype(input[1], mx::float32) * input[3],
+                                             x.dtype())};
+            }, true);
+            return compiled({x, rotated, cosine, sine})[0];
+        }
+
+        static mx::array layer_scale_residual(
+            const mx::array& residual, const mx::array& gamma, const mx::array& projection) {
+            if (mx::default_device() != mx::Device::gpu) {
+                return residual + gamma * projection;
+            }
+            static const auto compiled = mx::compile([](const std::vector<mx::array>& input) {
+                return std::vector{input[0] + input[1] * input[2]};
+            }, true);
+            return compiled({residual, gamma, projection})[0];
+        }
+
         mx::array operator()(const mx::array& x, const mx::array& cosine, const mx::array& sine) const {
             const int n = x.shape(0);
             const auto n1 = ln_1(x);
             auto q = mx::transpose(mx::reshape(q_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
             auto k = mx::transpose(mx::reshape(k_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
             auto v = mx::transpose(mx::reshape(v_proj(n1), {1, n, kHeads, kHeadDim}), {0, 2, 1, 3});
-            q = mx::astype(mx::astype(q, mx::float32) * cosine +
-                               mx::astype(rotate_pairs(q), mx::float32) * sine,
-                           q.dtype());
-            k = mx::astype(mx::astype(k, mx::float32) * cosine +
-                               mx::astype(rotate_pairs(k), mx::float32) * sine,
-                           k.dtype());
+            q = apply_rope(q, cosine, sine);
+            k = apply_rope(k, cosine, sine);
             auto attn = mx::fast::scaled_dot_product_attention(
                 q, k, v, 1.0f / std::sqrt(static_cast<float>(kHeadDim)));
             attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {n, kHidden});
             const auto residual = x + ls_1_gamma * out_proj(attn);
-            return residual + ls_2_gamma * c_proj(gelu({c_fc(ln_2(residual))})[0]);
+            return layer_scale_residual(residual, ls_2_gamma, c_proj(gelu({c_fc(ln_2(residual))})[0]));
         }
 
         uint64_t nbytes() const {

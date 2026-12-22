@@ -10,18 +10,21 @@
 //        against two independent grid_t=1 encodings
 //
 // c++ -std=c++20 -O2 -Inative -Itests -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" native/vision.cpp tests/native_vision.cpp \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_vision.cpp \
 //   -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //   -framework Foundation -framework Metal -framework CoreFoundation \
 //   -framework CoreGraphics -framework ImageIO -o target/native_vision
 
-#include "vision.h"
+#include "vision.cpp"
+
+#include <mlx/primitives.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
 #include <mlx/mlx.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +33,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -868,8 +872,185 @@ void test_checkerboard_rgba_decode() {
     std::printf("{\"case\":\"checkerboard_rgba\",\"pass\":true}\n");
 }
 
+mx::array stock_inkling_rope(const mx::array& x, const mx::array& cosine, const mx::array& sine) {
+    return mx::astype(mx::astype(x, mx::float32) * cosine +
+                          mx::astype(Inkling2Vision::Block::rotate_pairs(x), mx::float32) * sine,
+                      x.dtype());
+}
+
+void require_inkling_compile_device(const mx::array& output, mx::Device device) {
+    bool compiled = false;
+    std::vector<mx::array> stack{output};
+    while (!stack.empty()) {
+        auto node = std::move(stack.back());
+        stack.pop_back();
+        if (!node.has_primitive()) {
+            continue;
+        }
+        if (std::string_view(node.primitive().name()).starts_with("Compiled")) {
+            require(node.primitive().stream().device == device, "Inkling compiled primitive uses the wrong device");
+            compiled = true;
+        }
+        stack.insert(stack.end(), node.inputs().begin(), node.inputs().end());
+    }
+    require(compiled == (device == mx::Device::gpu), "Inkling fusion must compile only on the GPU");
+}
+
+std::vector<const void*> poison_inkling_pool(const mx::Shape& shape) {
+    mx::synchronize();
+    mx::clear_cache();
+    size_t count = 1;
+    for (int extent : shape) {
+        count *= static_cast<size_t>(extent);
+    }
+    constexpr uint16_t qnan = 0x7fc5;
+    std::vector<mx::array> buffers;
+    std::vector<const void*> addresses;
+    for (int i = 0; i < 12; ++i) {
+        mx::array bits(mx::allocator::malloc(count * sizeof(uint16_t)), shape, mx::uint16);
+        std::fill_n(bits.data<uint16_t>(), count, qnan);
+        auto poisoned = mx::view(bits, mx::bfloat16);
+        auto raw = mx::view(poisoned, mx::uint16);
+        mx::eval(raw);
+        require(raw.data<uint16_t>()[0] == qnan && raw.data<uint16_t>()[count - 1] == qnan,
+                "Inkling pool requires BF16 qNaN bits");
+        addresses.push_back(raw.data<uint16_t>());
+        buffers.push_back(std::move(raw));
+    }
+    mx::synchronize();
+    return addresses;
+}
+
+template <typename Fused, typename Stock>
+void check_inkling_elementwise(const mx::array& input, Fused fused, Stock stock) {
+    auto bits = mx::view(input, mx::uint16);
+    mx::eval(bits);
+    mx::synchronize();
+    std::vector<uint16_t> before(bits.data<uint16_t>(), bits.data<uint16_t>() + bits.size());
+    auto snapshot = mx::view(mx::array(before.data(), input.shape(), mx::uint16), mx::bfloat16);
+    mx::eval(snapshot);
+    const mx::array expected = stock(snapshot);
+    auto sibling_ref = mx::negative(snapshot);
+    mx::eval(expected, sibling_ref);
+    mx::synchronize();
+
+    for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+        mx::set_default_device(device);
+        auto addresses = device == mx::Device::gpu ? poison_inkling_pool(input.shape())
+                                                   : std::vector<const void*>{};
+        mx::array result = fused(input);
+        auto sibling = mx::negative(input);
+        require_inkling_compile_device(result, device);
+        mx::eval(result, sibling);
+        mx::synchronize();
+        require(result.flags().row_contiguous && sibling.flags().row_contiguous,
+                "Inkling shared consumers must produce contiguous results");
+        require(std::memcmp(input.data<uint16_t>(), before.data(), input.nbytes()) == 0,
+                "Inkling fusion must preserve shared input bits");
+        require(std::memcmp(result.data<uint16_t>(), expected.data<uint16_t>(), result.nbytes()) == 0 &&
+                    std::memcmp(sibling.data<uint16_t>(), sibling_ref.data<uint16_t>(), sibling.nbytes()) == 0,
+                "Inkling shared consumers must match stock bitwise");
+        require(result.data<uint16_t>()[0] == 0x8000, "Inkling fusion must preserve output negative zero");
+        if (device == mx::Device::gpu) {
+            require(std::find(addresses.begin(), addresses.end(), result.data<uint16_t>()) != addresses.end(),
+                    "Inkling fused output must reuse a poisoned pool address");
+        }
+    }
+}
+
+void test_inkling_fusion_dispatch() {
+    require(mx::default_device() == mx::Device::gpu, "Inkling fusion tests require a GPU");
+    constexpr int count = 65536;
+    std::vector<uint16_t> bits(count);
+    for (int i = 0; i < count; ++i) {
+        bits[i] = i % 3 == 0 ? 0xbe80 : 0x3e00;
+    }
+    bits[0] = 0x8000;
+    bits[1] = 0;
+    const mx::Shape q_shape{1, 16, 64, 64};
+    const std::vector<float> ones(count, 1.0f);
+    auto input = mx::view(mx::array(bits.data(), q_shape, mx::uint16), mx::bfloat16);
+    auto cosine = mx::array(ones.data(), {1, 1, 64, 64}, mx::float32);
+    auto sine = mx::array(ones.data(), {1, 1, 64, 64}, mx::float32);
+    mx::eval(input, cosine, sine);
+    check_inkling_elementwise(input,
+        [&](const mx::array& x) { return Inkling2Vision::Block::apply_rope(x, cosine, sine); },
+        [&](const mx::array& x) { return stock_inkling_rope(x, cosine, sine); });
+
+    auto residual = mx::reshape(input, {64, 1024});
+    auto gamma = mx::astype(mx::array(ones.data(), {1024}, mx::float32), mx::bfloat16);
+    auto projection = mx::copy(residual);
+    mx::eval(residual, gamma, projection);
+    check_inkling_elementwise(residual,
+        [&](const mx::array& x) { return Inkling2Vision::Block::layer_scale_residual(x, gamma, projection); },
+        [&](const mx::array& x) { return x + gamma * projection; });
+    std::puts("Inkling fusion GPU/CPU/GPU routing, signed zero, shared inputs and qNaN pool reuse passed");
+}
+
+mx::array stock_inkling_block(const Inkling2Vision::Block& block, const mx::array& x,
+                             const mx::array& cosine, const mx::array& sine) {
+    const int seq = x.shape(0);
+    const auto normalized = block.ln_1(x);
+    const auto project = [&](const Linear& linear) {
+        return mx::transpose(mx::reshape(linear(normalized), {1, seq, 16, 64}), {0, 2, 1, 3});
+    };
+    const auto q = stock_inkling_rope(project(block.q_proj), cosine, sine);
+    const auto k = stock_inkling_rope(project(block.k_proj), cosine, sine);
+    const auto v = project(block.v_proj);
+    auto attn = mx::fast::scaled_dot_product_attention(q, k, v, 1.0f / std::sqrt(64.0f));
+    attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, 1024});
+    const auto residual = x + block.ls_1_gamma * block.out_proj(attn);
+    return residual + block.ls_2_gamma * block.c_proj(gelu({block.c_fc(block.ln_2(residual))})[0]);
+}
+
+void test_inkling_block_peak(const Weights& weights, int layers, float eps) {
+    constexpr int seq = 4096;
+    constexpr size_t mib = 1024 * 1024;
+    std::vector<Inkling2Vision::Block> blocks;
+    for (int i = 0; i < layers; ++i) {
+        blocks.emplace_back(weights, "model.visual.backbone.layers." + std::to_string(i), eps);
+    }
+    const auto input = synth_bf16({seq, 1024}, 1.0f, 9187);
+    const auto phase = synth_bf16({1, 1, seq, 64}, 1.0f, 376);
+    const auto cosine = mx::cos(mx::astype(phase, mx::float32));
+    const auto sine = mx::sin(mx::astype(phase, mx::float32));
+    mx::eval(cosine, sine);
+
+    auto run = [&](bool fused) {
+        auto x = input;
+        for (const auto& block : blocks) {
+            x = fused ? block(x, cosine, sine) : stock_inkling_block(block, x, cosine, sine);
+        }
+        mx::eval(x);
+        mx::synchronize();
+        return x;
+    };
+    (void)run(false);
+    (void)run(true);
+
+    auto measure = [&](bool fused) {
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        auto out = run(fused);
+        const size_t peak = mx::get_peak_memory();
+        require(peak >= active, "Inkling MLX peak fell below active bytes");
+        return std::pair{std::move(out), peak - active};
+    };
+    const auto [stock, stock_peak] = measure(false);
+    const auto [fused, fused_peak] = measure(true);
+    auto finite = mx::all(mx::isfinite(mx::astype(fused, mx::float32)));
+    mx::eval(finite);
+    require(finite.item<bool>() && stock.shape() == fused.shape() &&
+                std::memcmp(stock.data<uint16_t>(), fused.data<uint16_t>(), stock.nbytes()) == 0,
+            "Inkling full blocks must be finite and match stock bitwise");
+    std::printf("Inkling full blocks stock peak=%zu fused peak=%zu bytes\n", stock_peak, fused_peak);
+    require(stock_peak >= fused_peak + 64 * mib, "Inkling full blocks must save at least 64 MiB");
+}
+
 void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
-    constexpr int layers = 2;
+    constexpr int layers = 4;
     constexpr int hidden = 1024;
     constexpr int inter = 4096;
     constexpr int heads = 16;
@@ -932,6 +1113,8 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
     for (const auto& [k, v] : weights) {
         expected_bytes += static_cast<uint64_t>(v.nbytes());
     }
+
+    test_inkling_block_peak(weights, layers, ln_eps);
 
     const std::string shard_path = (work / "inkling2_vis.safetensors").string();
     mx::save_safetensors(shard_path, weights, {{"format", "mlx"}});
@@ -1293,7 +1476,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        require(mx::is_available(mx::Device::gpu), "native vision tests require a GPU");
         mx::set_default_device(mx::Device::gpu);
+        test_inkling_fusion_dispatch();
         test_memory_decode_and_exif();
         test_checkerboard_rgba_decode();
         test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));
