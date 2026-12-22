@@ -385,7 +385,7 @@ void test_bf16_head_parity() {
     const array w(std::move(weights), {n, k}, mx::bfloat16);
     auto wt = mx::transpose(w);
 
-    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
+    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
         auto x = make_distinct_lanes_bf16(width, k, 7100u + static_cast<uint64_t>(width));
         mx::eval(x);
 
@@ -399,6 +399,25 @@ void test_bf16_head_parity() {
         auto ref_bf16 = mx::concatenate(std::move(ref_lanes), 0);
         auto ref_f32 = mx::astype(ref_bf16, mx::float32);
 
+        const bool expect_wide_head = width >= 10 && width <= 16;
+        std::set<uintptr_t> poison_addresses;
+        if (expect_wide_head) {
+            mx::eval(ref_bf16, ref_f32);
+            mx::synchronize();
+            mx::clear_cache();
+            // Seed the pool with buffers exactly the size of the next output.
+            std::vector<array> poison;
+            const size_t elements = size_t(width) * n;
+            for (int i = 0; i < 2; ++i) {
+                auto buffer = mx::allocator::malloc(elements * sizeof(uint16_t));
+                auto* data = static_cast<uint16_t*>(buffer.buffer().raw_ptr());
+                std::fill_n(data, elements, uint16_t{0x7fc0});
+                poison_addresses.insert(reinterpret_cast<uintptr_t>(data));
+                poison.emplace_back(std::move(buffer), mx::Shape{width, n}, mx::bfloat16);
+            }
+        }
+
+        const auto wide_before = vf::dsv41::bf16_gemv::wide_head_calls;
         const auto before = vf::dsv41::bf16_gemv::calls;
         auto out = vf::dsv41::bf16_gemv::project(x, w);
         if (!out) {
@@ -406,6 +425,17 @@ void test_bf16_head_parity() {
         }
         if (vf::dsv41::bf16_gemv::calls != before + 1) {
             throw std::runtime_error("bf16_gemv::calls did not increment");
+        }
+        if (vf::dsv41::bf16_gemv::wide_head_calls != wide_before + expect_wide_head) {
+            throw std::runtime_error("unexpected BF16 head route at width " + std::to_string(width));
+        }
+        if (expect_wide_head) {
+            mx::eval(*out);
+            const auto address = reinterpret_cast<uintptr_t>(out->data<uint16_t>());
+            if (!poison_addresses.contains(address)) {
+                throw std::runtime_error("BF16 head output did not reuse a qNaN buffer at width " +
+                                         std::to_string(width));
+            }
         }
         require_zero_diff(compare_bf16(ref_bf16, *out), "head_bf16_w" + std::to_string(width));
         require_zero_diff(compare_f32(ref_f32, mx::astype(*out, mx::float32)),
@@ -422,7 +452,7 @@ void test_bf16_head_parity() {
         auto w_tail = make_rand_bf16({tail_n, tail_k}, 7201);
         mx::eval(w_tail);
         auto wt_tail = mx::transpose(w_tail);
-        for (int width : {3, 17, 31}) {
+        for (int width : {3, 10, 16, 17, 31}) {
             auto x_pad = make_distinct_lanes_bf16(width, tail_k + 16, 7202u + static_cast<uint64_t>(width));
             auto x_slice = mx::slice(x_pad, {0, 4}, {width, tail_k + 4});
             mx::eval(x_pad);
@@ -432,9 +462,13 @@ void test_bf16_head_parity() {
                 refs.push_back(mx::matmul(mx::slice(x_slice, {l, 0}, {l + 1, tail_k}), wt_tail));
             }
             auto ref = mx::concatenate(std::move(refs), 0);
+            const auto wide_before = vf::dsv41::bf16_gemv::wide_head_calls;
             auto out = vf::dsv41::bf16_gemv::project(x_slice, w_tail);
             if (!out) {
                 throw std::runtime_error("bf16_gemv::project declined tail shape");
+            }
+            if (vf::dsv41::bf16_gemv::wide_head_calls != wide_before) {
+                throw std::runtime_error("BF16 tail shape selected the wide head route");
             }
             require_zero_diff(compare_bf16(ref, *out), "bf16_tail_sliced_w" + std::to_string(width));
         }
@@ -467,7 +501,7 @@ void test_bf16_head_parity() {
         }
     }
     mx::clear_cache();
-    std::printf("PASS [bf16_head_parity]: W=2..128 x 129280 logits 0-ULP + tail + env toggle\n");
+    std::printf("PASS [bf16_head_parity]: W=2..128 x 129280 logits 0-ULP + route + qNaN reuse + tail + env toggle\n");
 }
 
 void test_bf16_woa_grouped_parity() {

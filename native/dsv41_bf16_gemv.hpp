@@ -23,6 +23,7 @@ namespace mx = mlx::core;
 using Array = mx::array;
 
 inline thread_local uint64_t calls = 0;
+inline thread_local uint64_t wide_head_calls = 0;
 inline thread_local uint64_t woa8_calls = 0;
 
 // Set VESPERFORGE_DSV41_BF16_GEMV=0 to fall back to stock MLX matmul.
@@ -70,6 +71,13 @@ inline bool supports_grouped_wgn(const Array& x_wgn, const Array& w) {
         return w.shape(0) == groups && w.shape(1) >= 1024 && w.shape(2) == k;
     }
     return false;
+}
+
+inline constexpr int wide_head_min_lanes = 10;
+
+inline bool wide_head_weight(const Array& w) {
+    return w.dtype() == mx::bfloat16 && w.flags().row_contiguous &&
+           w.shape() == mx::Shape{129280, 5120};
 }
 
 inline std::optional<Array> project(const Array& x, const Array& w) {
@@ -260,11 +268,14 @@ inline std::optional<Array> project(const Array& x, const Array& w) {
             false,
             {})[0];
     }
-    constexpr int sg = 2;
-    const int rps = (lanes <= 6) ? 2 : 1;
+    // Reuse each input chunk across two vocabulary rows while preserving each dot product.
+    const bool wide_head = lanes >= wide_head_min_lanes && wide_head_weight(w);
+    const int sg = wide_head ? 4 : 2;
+    const int rps = (wide_head || lanes <= 6) ? 2 : 1;
     const int rows_per_tg = sg * rps;
     const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
     ++calls;
+    wide_head_calls += wide_head;
     return kernel(
         {x_contig, w},
         {{lanes, n}},
