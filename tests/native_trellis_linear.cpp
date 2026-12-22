@@ -13,6 +13,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <set>
 
 namespace {
 namespace ref = vf::trellis_reference;
@@ -215,14 +216,14 @@ void test_projection(TrellisCode code, Shape shape, std::span<const int> decode_
 
 void test_rotate_register_fwht() {
     std::mt19937 rng(4242);
-    for (const int rot : {128, 256, 512, 1024, 2048}) {
+    for (const int rot : {128, 256, 512, 1024, 2048, 4096}) {
         const int k = std::max(rot * 2, 1024);
         const int xg = gpu::rotation_group(rot);
         const int groups = k / xg;
         auto weights = make_weights(TrellisCode::T3, 128, k, rot, rng);
         const auto& tr = *weights.trellis_linear("proj");
         mx::eval({tr.isign, tr.signs_concat});
-        for (const int rows : {1, 5, 13, 33}) {
+        for (const int rows : {1, 4, 5, 6, 8, 10, 12, 13, 16, 33}) {
             std::vector<Bf> bx(size_t(rows) * k);
             for (auto& value : bx) value = Bf(float(int(rng() % 2047) - 1023) / 16384.0f);
             const Array x(bx.data(), {rows, k}, mx::bfloat16);
@@ -258,7 +259,8 @@ void test_rotate_register_fwht() {
         }
     }
     auto& dev = mx::metal::device(mx::Device::gpu);
-    for (const int rot : {128, 256, 512, 1024}) {
+    for (const int rot : {128, 256, 512, 1024, 4096}) {
+        const int k_sram = std::max(rot * 2, 2048);
         const std::string lib_name = "vf_test_rotate_sram_r" + std::to_string(rot);
         auto* lib = dev.get_library(lib_name, [&] {
             std::string src =
@@ -266,7 +268,7 @@ void test_rotate_register_fwht() {
                 "using namespace metal;\n" +
                 std::string(gpu::signs_header) +
                 "using X = bfloat;\n"
-                "constexpr constant int K = 2048;\n"
+                "constexpr constant int K = " + std::to_string(k_sram) + ";\n"
                 "constexpr constant int ROT = " + std::to_string(rot) + ";\n"
                 "kernel void check_rot_sram(\n"
                 "    const device X* x [[buffer(0)]],\n"
@@ -289,18 +291,21 @@ void test_rotate_register_fwht() {
         } else if (rot == 512) {
             require(tg_bytes <= 2048u, "rotate ROT=512 must use <= 2048 B TG SRAM, got " +
                     std::to_string(tg_bytes));
-        } else {
+        } else if (rot == 1024) {
             require(tg_bytes <= 4096u, "rotate ROT=1024 must use <= 4096 B TG SRAM, got " +
+                    std::to_string(tg_bytes));
+        } else {
+            require(tg_bytes <= 16384u, "rotate ROT=4096 must use <= 16384 B TG SRAM, got " +
                     std::to_string(tg_bytes));
         }
     }
-    std::cout << "Register FWHT rotate 0-ULP (ROT=128..2048) and TG SRAM bounds passed\n";
+    std::cout << "Register FWHT rotate 0-ULP (ROT=128..4096) and TG SRAM bounds passed\n";
 }
 
 void test_poisoned_padding() {
     static const auto poison = vf::metal_kernel(
         "trellis_poison_test", {}, {"out"}, "out[thread_position_in_grid.x] = as_type<half>(ushort(0x7fc0));");
-    for (const auto& [k, rot] : {std::pair{1280, 256}, std::pair{5120, 1024}}) {
+    for (const auto& [k, rot] : {std::pair{1280, 256}, std::pair{5120, 1024}, std::pair{8192, 4096}}) {
         constexpr int rows = 5, n = 128;
         std::mt19937 rng(129);
         auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
@@ -1172,6 +1177,8 @@ void test_nax_rows(std::span<const TrellisCode> codes) {
 }
 
 void test_t6_dense_split_k() {
+    static const auto poison_u32 = vf::metal_kernel(
+        "trellis_t6_poison_u32", {}, {"out"}, "out[thread_position_in_grid.x] = 0x7FFF7FFFu;");
     std::mt19937 rng(9813);
     for (const Shape shape : {Shape{1280, 5120, 1024}, {512, 5120, 1024}, {32768, 1280, 256},
                               {5120, 8192, 4096}, {5120, 2304, 256}}) {
@@ -1185,15 +1192,50 @@ void test_t6_dense_split_k() {
             std::vector<Bf> values(size_t(rows) * k);
             for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 64.0f);
             const Array x(values.data(), {rows, k}, mx::bfloat16);
-            const auto actual = gpu::project_linear(tr, x);
             const auto expected = gpu::dense_decode(tr, x);
-            mx::eval(actual, expected);
+            mx::eval(x, expected, tr.words, tr.rscale, tr.signs_concat);
+            mx::synchronize();
+            const bool wide_rotation = n == 5120 && k == 8192 && rot == 4096;
+            std::set<const void*> poison_buffers;
+            if (wide_rotation) {
+                // Leave only poisoned buffers for xh, xsum, partial and y in the cache.
+                mx::clear_cache();
+                const int segs = k / gpu::rotation_group(rot);
+                std::vector<Array> poison;
+                for (const int words : {rows * k / 2, rows * segs, segs * rows * n, rows * n / 2}) {
+                    poison.push_back(poison_u32({}, {{words}}, {mx::uint32}, {words, 1, 1}, {256, 1, 1},
+                                                {}, std::nullopt, false, mx::Device::gpu)[0]);
+                }
+                mx::eval(poison);
+                mx::synchronize();
+                for (const auto& p : poison) poison_buffers.insert(p.data<uint32_t>());
+            }
+            const auto actual = wide_rotation ? gpu::nax_t6_rows(tr, x, 1024) : gpu::project_linear(tr, x);
+            if (wide_rotation) {
+                const Array partial = actual.inputs()[0];
+                const Array xh = partial.inputs()[2], xsum = partial.inputs()[3];
+                mx::eval(actual);
+                mx::synchronize();
+                const std::set<const void*> used{xh.data<void>(), xsum.data<void>(), partial.data<void>(),
+                                                 actual.data<void>()};
+                require(used == poison_buffers,
+                        "T6 dense must reuse all four poisoned buffers at rows=" + std::to_string(rows));
+            }
+            const auto routed = gpu::project_linear(tr, x);
+            mx::eval(actual, routed);
+            for (size_t i = 0; i < actual.size(); ++i) {
+                require(std::isfinite(float(actual.data<Bf>()[i])),
+                        "T6 dense qNaN-poisoned output must be finite");
+            }
             equal_bits({actual.data<Bf>(), actual.size()}, {expected.data<Bf>(), expected.size()},
                        "T6 dense N=" + std::to_string(n) + " K=" + std::to_string(k) +
                            " rows=" + std::to_string(rows));
+            equal_bits({routed.data<Bf>(), routed.size()}, {expected.data<Bf>(), expected.size()},
+                       "T6 routed N=" + std::to_string(n) + " K=" + std::to_string(k) +
+                           " rows=" + std::to_string(rows));
         }
     }
-    std::cout << "T6 dense split-K 0-ULP parity passed\n";
+    std::cout << "T6 dense split-K 0-ULP and qNaN pool poisoning parity passed\n";
 }
 
 void test_t6_paired_swiglu_split_k() {

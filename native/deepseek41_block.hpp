@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -994,13 +996,84 @@ inline GateSelection moe_route(const Array& logits,
     return {std::move(out[0]), std::move(out[1])};
 }
 
-// Each SIMD group loads one expert's weights for four rows. Keep the FP32
-// MLX GEMV order within each row: four chained FMAs per lane per 128 inputs,
-// then shuffle-down offsets 16, 8, 4, 2 and 1.
+// Router gate dispatches on this thread, indexed by weight type (0 = FP32, 1 = BF16).
+inline thread_local std::array<uint64_t, 2> moe_gate_four_row_calls{};
+inline thread_local std::array<uint64_t, 2> moe_gate_single_pass_calls{};
+
+// Each SIMD group loads one expert's weights for four rows, or for all rows in
+// one pass when an odd or two-row tail above four rows would re-read the gate
+// matrix. Keep the FP32 MLX GEMV order within each row: four chained FMAs per
+// lane per 128 inputs, then shuffle-down offsets 16, 8, 4, 2 and 1.
 inline Array moe_gate_four_row_logits(const Array& x, const Array& w) {
     constexpr int simd_width = 32;
     constexpr int experts_per_group = 4;
     constexpr int rows_per_group = 4;
+    const int rows = x.shape(0);
+    const int experts = w.shape(0);
+    if (rows > rows_per_group && (rows % rows_per_group) != 0 && rows <= 16 &&
+        (experts % 2) == 0 && (x.shape(1) % 4) == 0) {
+        constexpr int single_pass_experts_per_group = 2;
+        static const auto single_pass_kernel = vf::metal_kernel(
+            "vf_dsv41_moe_gate_single_pass", {"x", "w", "rows"}, {"logits"},
+            R"metal(
+            #pragma clang fp reassociate(off)
+            const uint lane = thread_index_in_simdgroup;
+            const uint expert = threadgroup_position_in_grid.x * 2u + simdgroup_index_in_threadgroup;
+            const size_t matrix_base = size_t(expert) * (K / 4);
+            const auto input = (const device packed_bfloat4*)x;
+            const uint active = uint(rows);
+            float acc[ROWS_CAP] = {};
+            if (active == uint(ROWS_CAP)) {
+                for (uint j = lane; j < K / 4; j += 32u) {
+                    const float4 weight = W_BF16
+                        ? float4(((const device packed_bfloat4*)w)[matrix_base + j])
+                        : float4(((const device packed_float4*)w)[matrix_base + j]);
+                    #pragma unroll
+                    for (uint r = 0; r < uint(ROWS_CAP); ++r) {
+                        const float4 v = float4(input[size_t(r) * (K / 4) + j]);
+                        for (uint k = 0; k < 4u; ++k) {
+                            acc[r] = metal::fma(v[k], weight[k], acc[r]);
+                        }
+                    }
+                }
+            } else {
+                for (uint j = lane; j < K / 4; j += 32u) {
+                    const float4 weight = W_BF16
+                        ? float4(((const device packed_bfloat4*)w)[matrix_base + j])
+                        : float4(((const device packed_float4*)w)[matrix_base + j]);
+                    #pragma unroll
+                    for (uint r = 0; r < uint(ROWS_CAP); ++r) {
+                        if (r < active) {
+                            const float4 v = float4(input[size_t(r) * (K / 4) + j]);
+                            for (uint k = 0; k < 4u; ++k) {
+                                acc[r] = metal::fma(v[k], weight[k], acc[r]);
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint r = 0; r < uint(ROWS_CAP); ++r) {
+                for (ushort delta = 16; delta != 0; delta >>= 1) {
+                    acc[r] += simd_shuffle_down(acc[r], delta);
+                }
+            }
+            if (lane == 0u) {
+                for (uint r = 0; r < active; ++r) {
+                    logits[size_t(r) * E + expert] = acc[r];
+                }
+            }
+            )metal");
+        ++moe_gate_single_pass_calls[w.dtype() == mx::bfloat16];
+        const int rows_cap = rows <= 6 ? 6 : (rows == 7 ? 7 : (rows <= 10 ? 10 : 15));
+        return single_pass_kernel(
+            {x, w, Array(rows)}, {{rows, experts}}, {mx::float32},
+            {simd_width * experts, 1, 1},
+            {simd_width * single_pass_experts_per_group, 1, 1},
+            {{"K", x.shape(1)}, {"E", experts}, {"ROWS_CAP", rows_cap},
+             {"W_BF16", w.dtype() == mx::bfloat16}},
+            std::nullopt, false, {})[0];
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_gate_four_row", {"x", "w"}, {"logits"},
         R"metal(
@@ -1039,14 +1112,38 @@ inline Array moe_gate_four_row_logits(const Array& x, const Array& w) {
             }
         }
         )metal");
-    const int rows = x.shape(0);
-    const int experts = w.shape(0);
+    ++moe_gate_four_row_calls[w.dtype() == mx::bfloat16];
     return kernel({x, w}, {{rows, experts}}, {mx::float32},
                   {simd_width * experts, (rows + rows_per_group - 1) / rows_per_group, 1},
                   {simd_width * experts_per_group, 1, 1},
                   {{"K", x.shape(1)}, {"E", experts}, {"TAIL", rows % rows_per_group},
                    {"W_BF16", w.dtype() == mx::bfloat16}},
                   std::nullopt, false, {})[0];
+}
+
+// Weight types each router gate kernel can receive. A resident gate reaches both kernels
+// with its own type. A quantized gate reaches only the four-row kernel, as FP32, from 16 rows.
+struct MoeGateKernelDtypes {
+    std::set<mx::Dtype> four_row;
+    std::set<mx::Dtype> single_pass;
+};
+
+inline MoeGateKernelDtypes moe_gate_kernel_dtypes(const Weights& weights,
+                                                  std::span<const std::string> gate_prefixes) {
+    MoeGateKernelDtypes dtypes;
+    for (const auto& prefix : gate_prefixes) {
+        if (!weights.has(prefix + ".weight")) continue;
+        if (weights.has(prefix + ".scales")) {
+            dtypes.four_row.insert(mx::float32);
+            continue;
+        }
+        const auto dtype = weights.get(prefix + ".weight").dtype();
+        if (dtype == mx::bfloat16 || dtype == mx::float32) {
+            dtypes.four_row.insert(dtype);
+            dtypes.single_pass.insert(dtype);
+        }
+    }
+    return dtypes;
 }
 
 inline Array moe_gate_cohort_logits(const Array& x,

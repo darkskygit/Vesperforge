@@ -2542,6 +2542,8 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
     uint64_t saved_trellis_nax_prefill_preunpack;
+    decltype(moe_gate_four_row_calls) saved_gate_four_row;
+    decltype(moe_gate_single_pass_calls) saved_gate_single_pass;
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_row_exact(row_exact_qmv::calls),
@@ -2554,7 +2556,9 @@ struct RestorePrewarmCalls {
           saved_trellis_paired_swiglu(trellis::nax_paired_swiglu_calls),
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
           saved_trellis_nax_prefill(trellis::nax_prefill_calls),
-          saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls) {}
+          saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls),
+          saved_gate_four_row(moe_gate_four_row_calls),
+          saved_gate_single_pass(moe_gate_single_pass_calls) {}
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         row_exact_qmv::calls = saved_row_exact;
@@ -2568,6 +2572,8 @@ struct RestorePrewarmCalls {
         trellis::exact_prefill_calls = saved_trellis_exact_prefill;
         trellis::nax_prefill_calls = saved_trellis_nax_prefill;
         trellis::nax_prefill_preunpack_calls = saved_trellis_nax_prefill_preunpack;
+        moe_gate_four_row_calls = saved_gate_four_row;
+        moe_gate_single_pass_calls = saved_gate_single_pass;
     }
 };
 
@@ -3155,10 +3161,22 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             }
         }
         if (cfg.moe_experts == 384 && cfg.hidden_size == 5120) {
-            const Array gate = mx::zeros({cfg.moe_experts, cfg.hidden_size}, mx::float32);
-            for (const int rows : {1, 2, 3, 4}) {
-                roots.push_back(moe_gate_four_row_logits(zeros_for(rows, cfg.hidden_size), gate));
+            std::vector<std::string> gate_prefixes;
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                gate_prefixes.push_back(model.layer_key(layer) + ".ffn.gate");
             }
+            const auto gate_dtypes = moe_gate_kernel_dtypes(weights, gate_prefixes);
+            const auto warm_gate = [&](const std::set<mx::Dtype>& dtypes, std::initializer_list<int> widths) {
+                for (const auto dtype : dtypes) {
+                    const Array gate = mx::zeros({cfg.moe_experts, cfg.hidden_size}, dtype);
+                    for (const int rows : widths) {
+                        roots.push_back(moe_gate_four_row_logits(zeros_for(rows, cfg.hidden_size), gate));
+                    }
+                }
+            };
+            // The four-row kernel compiles once per row remainder and the single-pass kernel once per row cap.
+            warm_gate(gate_dtypes.four_row, {1, 2, 3, 4});
+            warm_gate(gate_dtypes.single_pass, {6, 7, 10, 15});
         }
 
         const auto packed_bf16_zeros = [](int rows, int cols) {

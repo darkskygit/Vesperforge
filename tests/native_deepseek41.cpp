@@ -34,6 +34,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -7260,30 +7261,78 @@ void test_moe_route_zero_ulp() {
         }
     }
 
-    // A resident FP32 gate uses the four-row kernel for short exact cohorts and a single row.
+    // Resident FP32 and BF16 gates use the four-row kernel on 1..4, 8, 12 and 16 rows
+    // and the single-pass 192-TG kernel on non-multiple-of-4 widths 5..15, matching stock
+    // MLX at 0 ULP across R=1..16 even with qNaN-poisoned recycled buffers.
     {
+        static const auto poison_gate_f32 = vf::metal_kernel(
+            "dsv41_gate_poison_f32", {}, {"out"},
+            "out[thread_position_in_grid.x] = as_type<float>(0x7FC00000u);");
         const Config cfg = Config::production_40();
-        Weights w;
-        insert_tensor(w, "gate.weight", synth_array({cfg.moe_experts, cfg.hidden_size}, mx::float32, 1711u, 0.05f));
-        insert_tensor(w, "gate.bias", synth_array({cfg.moe_experts}, mx::float32, 1712u, 0.05f));
-        for (const auto& lengths : {std::vector<int>{1}, std::vector<int>{6}, std::vector<int>{2, 2, 1, 1}}) {
-            const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
-            const bool exact = rows != 1;
-            const auto x = synth_array({rows, cfg.hidden_size}, mx::bfloat16, 1713u, 0.5f);
-            mx::eval(x);
-            const auto label = "FP32 router rows=" + std::to_string(rows) + " lanes=" + std::to_string(lengths.size());
-            const auto logits = moe_gate_cohort_logits(x, lengths, w, "gate", exact);
-            require_true(logits.has_primitive() && std::string_view(logits.primitive().name()) == "CustomKernel",
-                         label + " must use the four-row gate");
-            const auto ref_logits = linear_f32_quant_aware(x, w, "gate", true);
-            require_true(mx::array_equal(mx::view(logits, mx::uint32),
-                                         mx::view(ref_logits, mx::uint32)).item<bool>(),
-                         label + " gate logits must match stock MLX bit for bit");
-            const std::vector<const std::vector<uint8_t>*> masks(lengths.size(), nullptr);
-            require_same_route(moe_gate_cohort(x, lengths, masks, w, "gate", cfg, exact),
-                               stock_gate_cohort(x, lengths, masks, w, "gate", cfg, exact), label);
+        for (const auto gate_dtype : {mx::float32, mx::bfloat16}) {
+            Weights w;
+            insert_tensor(w, "gate.weight",
+                          synth_array({cfg.moe_experts, cfg.hidden_size}, gate_dtype, 1711u, 0.05f));
+            insert_tensor(w, "gate.bias",
+                          synth_array({cfg.moe_experts}, mx::float32, 1712u, 0.05f));
+            std::vector<std::vector<int>> test_cohorts;
+            for (int r = 1; r <= 17; ++r) {
+                test_cohorts.push_back({r});
+            }
+            test_cohorts.push_back({2, 2, 1, 1});
+            test_cohorts.push_back({3, 3, 2, 2});
+            for (const auto& lengths : test_cohorts) {
+                const int rows = std::accumulate(lengths.begin(), lengths.end(), 0);
+                const bool exact = rows != 1;
+                const auto x = synth_array({rows, cfg.hidden_size}, mx::bfloat16,
+                                           1713u + static_cast<uint32_t>(rows * 17 + lengths.size()), 0.5f);
+                const auto ref_logits = linear_f32_quant_aware(x, w, "gate", true);
+                const std::vector<const std::vector<uint8_t>*> masks(lengths.size(), nullptr);
+                const auto ref_route = stock_gate_cohort(x, lengths, masks, w, "gate", cfg, exact);
+                mx::eval(x, ref_logits, ref_route.indices, ref_route.weights);
+                mx::synchronize();
+                // Leave only the poisoned buffers in the cache, so the logits must reuse one.
+                mx::clear_cache();
+                const void* poison_ptr = nullptr;
+                {
+                    auto p_logits = poison_gate_f32({}, {{rows, cfg.moe_experts}}, {mx::float32},
+                                                    {rows * cfg.moe_experts, 1, 1}, {128, 1, 1},
+                                                    {}, std::nullopt, false, mx::Device::gpu)[0];
+                    auto p_weights = poison_gate_f32({}, {{rows, cfg.moe_topk}}, {mx::float32},
+                                                     {rows * cfg.moe_topk, 1, 1}, {32, 1, 1},
+                                                     {}, std::nullopt, false, mx::Device::gpu)[0];
+                    mx::eval(p_logits, p_weights);
+                    mx::synchronize();
+                    poison_ptr = p_logits.data<float>();
+                }
+
+                const std::string dt_name = gate_dtype == mx::bfloat16 ? "BF16" : "FP32";
+                const auto label = dt_name + " router rows=" + std::to_string(rows) +
+                                   " lanes=" + std::to_string(lengths.size());
+                const bool single_pass = rows > 4 && rows < 16 && rows % 4 != 0;
+                const size_t dtype_index = gate_dtype == mx::bfloat16;
+                auto four_row_calls = moe_gate_four_row_calls;
+                auto single_pass_calls = moe_gate_single_pass_calls;
+                ++(single_pass ? single_pass_calls : four_row_calls)[dtype_index];
+                const auto logits = moe_gate_cohort_logits(x, lengths, w, "gate", exact);
+                require_true(moe_gate_four_row_calls == four_row_calls &&
+                             moe_gate_single_pass_calls == single_pass_calls,
+                             label + " must use the " + (single_pass ? "single-pass" : "four-row") + " gate kernel");
+                mx::eval(logits);
+                mx::synchronize();
+                require_true(logits.data<float>() == poison_ptr, label + " must reuse the poisoned buffer");
+                for (size_t i = 0; i < logits.size(); ++i) {
+                    require_true(std::isfinite(logits.data<float>()[i]),
+                                 label + " qNaN-poisoned gate logits must be finite");
+                }
+                require_true(mx::array_equal(mx::view(logits, mx::uint32),
+                                             mx::view(ref_logits, mx::uint32)).item<bool>(),
+                             label + " gate logits must match stock MLX bit for bit");
+                require_same_route(moe_gate_cohort(x, lengths, masks, w, "gate", cfg, exact),
+                                   ref_route, label);
+            }
         }
-        std::puts("[router] FP32 four-row gate and routing are bit exact for short cohorts");
+        std::puts("[router] FP32/BF16 four-row and single-pass gate R=1..17 + qNaN pool 0-ULP bit exact");
     }
 
     // 2. Edge logits fed straight to the router: exact ties, both sides of the softplus
@@ -9423,8 +9472,8 @@ void test_decode_kernel_prewarm() {
         moe_fused::enabled() ? (moe_fused::batch_enabled() ? (3u * 2u + 2u + 2u * 3u) : 3u) : 0u;
     const size_t expected_hc_dispatches = 2u * 2u;
     // Sixteen decode projection tiles and one prefill tile, two mHC norms at two widths and two weight types,
-    // four gate tails, two query RoPE paths, and two SWA widths per norm type.
-    const size_t expected_fused_dispatches = 17u + 2u * 2u * 2u + 4u + 2u + 2u * 2u;
+    // two query RoPE paths, and two SWA widths per norm type. This model has no router gates.
+    const size_t expected_fused_dispatches = 17u + 2u * 2u * 2u + 2u + 2u * 2u;
     const auto& geom = model.config;
     const size_t expected_cone_dispatches =
         indexer_nax_route(mx::bfloat16, geom.index_n_heads, geom.index_head_dim, geom.index_k_group_size) ? 2u : 0u;
@@ -9531,6 +9580,97 @@ void test_decode_kernel_prewarm() {
                                         "prewarm moe_sum_routed_shared_hc_post R=" + std::to_string(rows))
                          .equal,
                      "post-prewarm moe_sum_routed_shared_hc_post 0 ULP");
+    }
+    // A resident gate warms four row remainders and four row caps with its own type.
+    // A quantized gate warms only the FP32 four-row kernel that its 16-row and wider steps use.
+    {
+        const auto bf16_gate = synth_array({384, 5120}, mx::bfloat16, 9540u, 0.05f);
+        const auto fp32_gate = synth_array({384, 5120}, mx::float32, 9541u, 0.05f);
+        const auto quant_gate = make_quant(384, 5120, 8, 64, 9542u);
+        enum Gate { bf16, fp32, quantized };
+        struct Case {
+            const char* name;
+            std::array<Gate, 2> gates;
+            std::set<mx::Dtype> four_row;
+            std::set<mx::Dtype> single_pass;
+        };
+        const auto gate_config = Config::production_40();
+        const auto gate_model = [&](const std::optional<std::array<Gate, 2>>& gates) {
+            Weights w;
+            w.defaults = Quant{64, 8};
+            for (int layer = 0; gates && layer < gate_config.num_layers; ++layer) {
+                const auto key = "language_model.layers." + std::to_string(layer) + ".ffn.gate";
+                const Gate gate = (*gates)[static_cast<size_t>(layer % 2)];
+                if (gate == quantized) {
+                    w.tensors.insert_or_assign(key + ".weight", quant_gate[0]);
+                    w.tensors.insert_or_assign(key + ".scales", quant_gate[1]);
+                    w.tensors.insert_or_assign(key + ".biases", quant_gate[2]);
+                    w.overrides.insert_or_assign(key, Quant{64, 8});
+                } else {
+                    w.tensors.insert_or_assign(key + ".weight", gate == bf16 ? bf16_gate : fp32_gate);
+                }
+            }
+            return Model(gate_config, std::move(w), "language_model");
+        };
+        const std::vector<std::string> prefixes{"language_model.layers.0.ffn.gate", "language_model.layers.1.ffn.gate"};
+        const size_t without_gates = prewarm_decode(gate_model(std::nullopt)).dispatches;
+        for (const auto& c : std::to_array<Case>({
+                 {"BF16", {bf16, bf16}, {mx::bfloat16}, {mx::bfloat16}},
+                 {"quantized", {quantized, quantized}, {mx::float32}, {}},
+                 {"BF16 and quantized", {bf16, quantized}, {mx::bfloat16, mx::float32}, {mx::bfloat16}},
+                 {"BF16 and FP32", {bf16, fp32}, {mx::bfloat16, mx::float32}, {mx::bfloat16, mx::float32}},
+             })) {
+            const std::string label = std::string(c.name) + " gate prewarm";
+            const auto gate_case = gate_model(c.gates);
+            const auto dtypes = moe_gate_kernel_dtypes(gate_case.weights, prefixes);
+            require_true(dtypes.four_row == c.four_row && dtypes.single_pass == c.single_pass,
+                         label + " kernel weight types");
+            const auto four_row_calls = moe_gate_four_row_calls;
+            const auto single_pass_calls = moe_gate_single_pass_calls;
+            // A quantized gate also warms three affine row widths.
+            const auto gate_stats = prewarm_decode(gate_case);
+            const size_t gate_dispatches = gate_stats.dispatches - 3u * gate_stats.affine_shapes - without_gates;
+            require_true(gate_dispatches == 4u * (c.four_row.size() + c.single_pass.size()),
+                         label + " must dispatch each reachable kernel variant once, got " +
+                             std::to_string(gate_dispatches));
+            require_true(moe_gate_four_row_calls == four_row_calls && moe_gate_single_pass_calls == single_pass_calls,
+                         label + " must restore the gate counters");
+            for (const auto& prefix : prefixes) {
+                const auto& w = gate_case.weights;
+                for (const int rows : {6, 16, 17, 18, 19}) {
+                    const auto x = synth_array({rows, 5120}, mx::bfloat16, 9543u + static_cast<uint32_t>(rows), 0.5f);
+                    mx::eval(x);
+                    const auto four = moe_gate_four_row_calls;
+                    const auto single = moe_gate_single_pass_calls;
+                    const auto got = moe_gate_cohort_logits(x, std::vector<int>(static_cast<size_t>(rows), 1), w,
+                                                            prefix, true);
+                    for (const auto dtype : {mx::float32, mx::bfloat16}) {
+                        const size_t i = dtype == mx::bfloat16;
+                        require_true((moe_gate_four_row_calls[i] == four[i] || dtypes.four_row.contains(dtype)) &&
+                                     (moe_gate_single_pass_calls[i] == single[i] || dtypes.single_pass.contains(dtype)),
+                                     label + " must cover the kernel of " + std::to_string(rows) + " rows");
+                    }
+                    require_true(rows < 16 || moe_gate_four_row_calls != four, label + " wide step must use four rows");
+                    const auto ref = linear_f32_quant_aware(x, w, prefix, true);
+                    require_true(mx::array_equal(mx::view(got, mx::uint32), mx::view(ref, mx::uint32)).item<bool>(),
+                                 label + " logits must match MLX at " + std::to_string(rows) + " rows");
+                }
+            }
+        }
+    }
+    {
+        auto gate_w = synth_array({384, 5120}, mx::float32, 9550u, 0.05f);
+        mx::eval(gate_w);
+        for (const int rows : {1, 4, 6, 8, 10, 15, 16}) {
+            auto x = synth_array({rows, 5120}, mx::bfloat16, 9560u + static_cast<uint32_t>(rows), 0.5f);
+            mx::eval(x);
+            auto got_gate = moe_gate_four_row_logits(x, gate_w);
+            auto ref_gate = linear_f32_rows(mx::astype(x, mx::float32), mx::transpose(gate_w), true);
+            mx::eval(got_gate, ref_gate);
+            require_true(mx::array_equal(mx::view(got_gate, mx::uint32),
+                                         mx::view(ref_gate, mx::uint32)).item<bool>(),
+                         "post-prewarm moe_gate_four_row_logits 0 ULP at R=" + std::to_string(rows));
+        }
     }
 
     // Non-GPU device must bypass prewarm_decode with zero work.
