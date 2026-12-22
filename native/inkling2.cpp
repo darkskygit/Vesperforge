@@ -59,20 +59,24 @@ Array block_attn_res(const std::vector<Array>& blocks,
 
 namespace {
 
-Array message_controller_mix_with_rms(const Array& x_f,
-                                      const Array& x_rms,
+Array message_controller_mix_with_inv(const Array& x_f,
+                                      const Array& x_inv,
                                       const Array& message,
                                       const MessageControllerWeights& w,
                                       float eps,
                                       bool exact_lanes) {
     Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
-    Array u = mx::concatenate({x_rms, unweighted_rms_norm_f32(m_f, eps)}, -1);
-    Array z = linear_project(mx::astype(u, mx::bfloat16), w.down_weight, exact_lanes, mx::bfloat16);
+    Array m_inv = unweighted_rms_inv_f32(m_f, eps);
+    const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    Array u_bf16 = on_gpu
+        ? mc_scale_concat_bf16_metal(x_f, x_inv, m_f, m_inv)
+        : mx::astype(mx::concatenate({x_f * x_inv, m_f * m_inv}, -1), mx::bfloat16);
+    Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
     Array raw_gates = w.forget_gain
         ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
         : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
                            linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
-    if (mx::default_device() == mx::Device::gpu) {
+    if (on_gpu) {
         return message_controller_gate_mix_metal(raw_gates, x_f, m_f);
     }
     Array gates = mx::tanh(raw_gates);
@@ -90,8 +94,8 @@ Array message_controller_mix(const Array& x,
                              float eps,
                              bool exact_lanes) {
     Array x_f = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    Array x_rms = unweighted_rms_norm_f32(x_f, eps);
-    return message_controller_mix_with_rms(x_f, x_rms, message, w, eps, exact_lanes);
+    Array x_inv = unweighted_rms_inv_f32(x_f, eps);
+    return message_controller_mix_with_inv(x_f, x_inv, message, w, eps, exact_lanes);
 }
 
 namespace {
@@ -208,13 +212,13 @@ inline void run_logical_visit(const Inkling2Model& model,
                              cfg.rms_norm_eps);
         if (messages.has_value()) {
             Array a_f = a_in.dtype() == mx::float32 ? a_in : mx::astype(a_in, mx::float32);
-            Array a_rms = unweighted_rms_norm_f32(a_f, cfg.rms_norm_eps);
-            Array q_in = message_controller_mix_with_rms(
-                a_f, a_rms, messages->m_q, lw.controllers->attn, cfg.rms_norm_eps, exact_lanes);
-            Array k_in = message_controller_mix_with_rms(
-                a_f, a_rms, messages->m_k, lw.controllers->k, cfg.rms_norm_eps, exact_lanes);
-            Array v_in = message_controller_mix_with_rms(
-                a_f, a_rms, messages->m_v, lw.controllers->v, cfg.rms_norm_eps, exact_lanes);
+            Array a_inv = unweighted_rms_inv_f32(a_f, cfg.rms_norm_eps);
+            Array q_in = message_controller_mix_with_inv(
+                a_f, a_inv, messages->m_q, lw.controllers->attn, cfg.rms_norm_eps, exact_lanes);
+            Array k_in = message_controller_mix_with_inv(
+                a_f, a_inv, messages->m_k, lw.controllers->k, cfg.rms_norm_eps, exact_lanes);
+            Array v_in = message_controller_mix_with_inv(
+                a_f, a_inv, messages->m_v, lw.controllers->v, cfg.rms_norm_eps, exact_lanes);
             h_q = rms_norm_v2(q_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_k = rms_norm_v2(k_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_v = rms_norm_v2(v_in, *lw.attn_norm, cfg.rms_norm_eps);

@@ -367,6 +367,69 @@ inline SconvBatch static_sconv_batch_add_residual(
     return {out[0], out[1]};
 }
 
+inline thread_local uint64_t mc_scale_concat_bf16_calls = 0;
+
+// Fused scale + concat + BF16 cast for MessageController input preparation.
+// Uses stock inverse RMS scalars and matches
+// `mx::astype(mx::concatenate({x_f * x_inv, m_f * m_inv}, -1), mx::bfloat16)`
+// at 0 ULP on finite values, -0.0f, and qNaN inputs.
+inline Array mc_scale_concat_bf16_metal(
+    const Array& x_f, const Array& x_inv, const Array& m_f, const Array& m_inv) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mc_scale_concat_bf16", {"x", "x_inv", "m", "m_inv", "dims"}, {"out"}, R"metal(
+        #pragma clang fp contract(off)
+        const uint col = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint d = dims[0];
+        const uint rows = dims[1];
+        if (row >= rows) return;
+        if constexpr (VECTOR) {
+            const uint d4 = d >> 2u;
+            if (col >= d4 * 2u) return;
+            const bool is_m = col >= d4;
+            const uint src_col4 = is_m ? (col - d4) : col;
+            const size_t src_off = size_t(row) * size_t(d) + size_t(src_col4) * 4u;
+            const device float* src_ptr = (is_m ? m : x) + src_off;
+            const float inv = (is_m ? m_inv : x_inv)[size_t(row)];
+            const float4 v = float4(*(const device packed_float4*)src_ptr) * inv;
+            const size_t dst_idx4 = size_t(row) * (size_t(d4) * 2u) + size_t(col);
+            ((device bfloat4*)out)[dst_idx4] =
+                bfloat4(bfloat16_t(v.x), bfloat16_t(v.y), bfloat16_t(v.z), bfloat16_t(v.w));
+        } else {
+            if (col >= d * 2u) return;
+            const bool is_m = col >= d;
+            const uint src_col = is_m ? (col - d) : col;
+            const size_t src_idx = size_t(row) * size_t(d) + size_t(src_col);
+            const size_t dst_idx = size_t(row) * (size_t(d) * 2u) + size_t(col);
+            const float v = (is_m ? m[src_idx] : x[src_idx]) *
+                            (is_m ? m_inv[size_t(row)] : x_inv[size_t(row)]);
+            out[dst_idx] = bfloat16_t(v);
+        }
+        )metal", "", true);
+    const Array xf = x_f.dtype() == mx::float32 ? x_f : mx::astype(x_f, mx::float32);
+    const Array mf = m_f.dtype() == mx::float32 ? m_f : mx::astype(m_f, mx::float32);
+    if (xf.ndim() != 2 || mf.shape() != xf.shape() || x_inv.dtype() != mx::float32 ||
+        m_inv.dtype() != mx::float32 || x_inv.size() != static_cast<size_t>(xf.shape(0)) ||
+        m_inv.size() != static_cast<size_t>(xf.shape(0))) {
+        throw std::invalid_argument("mc_scale_concat_bf16_metal: invalid input shape or dtype");
+    }
+    const int rows = xf.shape(0);
+    const int d = xf.shape(1);
+    if (rows == 0 || d == 0) {
+        return mx::zeros({rows, d * 2}, mx::bfloat16);
+    }
+    const bool vec = (d % 4) == 0;
+    const int grid_x = vec ? (d / 2) : (d * 2);
+    const int tg_x = std::min(grid_x, 256);
+    const int32_t dims_data[] = {d, rows};
+    ++mc_scale_concat_bf16_calls;
+    return kernel(
+        {xf, x_inv, mf, m_inv, Array(dims_data, {2}, mx::int32)},
+        {{rows, d * 2}}, {mx::bfloat16},
+        {grid_x, rows, 1}, {tg_x, 1, 1},
+        {{"VECTOR", vec}}, std::nullopt, false, {})[0];
+}
+
 // Fused post-projection gating for MessageController (0-ULP identical to
 // mx::tanh(raw_gates), split into forget/gain, and (1 - forget) * x + gain * m).
 inline Array message_controller_gate_mix_metal(

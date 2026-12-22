@@ -244,11 +244,17 @@ inline Array rms_norm(const Array& x, const Array& weight, float eps) {
     return mx::astype(xf * inv * wf, mx::bfloat16);
 }
 
+// Inverse RMS scale in FP32 (`[rows, 1]`) matching `unweighted_rms_norm_f32`.
+inline Array unweighted_rms_inv_f32(const Array& x, float eps) {
+    Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    Array var = mx::mean(xf * xf, -1, true);
+    return mx::rsqrt(var + Array(eps, mx::float32));
+}
+
 // Unweighted RMSNorm in FP32 (used by BlockAttnRes, MessageController, and value norm).
 inline Array unweighted_rms_norm_f32(const Array& x, float eps) {
     Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    Array var = mx::mean(xf * xf, -1, true);
-    return xf * mx::rsqrt(var + Array(eps, mx::float32));
+    return xf * unweighted_rms_inv_f32(xf, eps);
 }
 
 // Update [3, C] BF16 causal conv history given previous state [3, C] and x [T, C].

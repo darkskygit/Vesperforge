@@ -19,11 +19,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -2347,6 +2349,279 @@ void test_nax_candidate_plan_without_nax_is_exact() {
     std::cout << "PASS: nax_candidate_plan_without_nax_is_exact\n";
 }
 
+void test_message_controller_scale_concat_bf16_zero_ulp() {
+    check(mx::default_device() == mx::Device::gpu, "test requires Metal GPU default device");
+    const float eps = 1e-6f;
+    std::mt19937 rng(20261223u);
+
+    auto memcmp_equal = [](const Array& a, const Array& b, const std::string& label) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        check(ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes(),
+              label + " shape/dtype/nbytes mismatch");
+        if (ac.nbytes() == 0) {
+            return;
+        }
+        const void* pa = ac.data<void>();
+        const void* pb = bc.data<void>();
+        check(std::memcmp(pa, pb, ac.nbytes()) == 0, label + " memcmp != 0");
+    };
+
+    auto stock_prep = [&](const Array& x, const Array& m) {
+        Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        Array mf = m.dtype() == mx::float32 ? m : mx::astype(m, mx::float32);
+        return mx::astype(
+            mx::concatenate({unweighted_rms_norm_f32(xf, eps), unweighted_rms_norm_f32(mf, eps)}, -1),
+            mx::bfloat16);
+    };
+
+    // 1. Dispatch count + shape sweep M in {1, 4, 17, 65, 257} at production D=2304,
+    //    plus non-multiple-of-4 scalar D=130 and empty M=0 guard.
+    for (int d : {2304, 130}) {
+        const std::vector<int> rows_list = (d == 2304) ? std::vector<int>{1, 4, 17, 65, 257}
+                                                       : std::vector<int>{1, 17};
+        for (int rows : rows_list) {
+            Array x = rand_f32({rows, d}, rng, 1.5f);
+            Array m = rand_f32({rows, d}, rng, 1.5f);
+            mx::eval({x, m});
+            const uint64_t before = mc_scale_concat_bf16_calls;
+            Array got = mc_scale_concat_bf16_metal(
+                x, unweighted_rms_inv_f32(x, eps), m, unweighted_rms_inv_f32(m, eps));
+            const uint64_t after = mc_scale_concat_bf16_calls;
+            check(after == before + 1, "mc_scale_concat_bf16_metal must increment dispatch counter");
+            Array ref = stock_prep(x, m);
+            memcmp_equal(got, ref, "mc_scale_concat M=" + std::to_string(rows) + " D=" + std::to_string(d));
+        }
+    }
+    {
+        const uint64_t before0 = mc_scale_concat_bf16_calls;
+        Array x0 = mx::zeros({0, 2304}, mx::float32);
+        Array m0 = mx::zeros({0, 2304}, mx::float32);
+        Array i0 = mx::zeros({0, 1}, mx::float32);
+        Array got0 = mc_scale_concat_bf16_metal(x0, i0, m0, i0);
+        mx::eval(got0);
+        check(got0.shape(0) == 0 && got0.shape(1) == 4608 && got0.dtype() == mx::bfloat16,
+              "mc_scale_concat empty M=0 guard failed");
+        check(mc_scale_concat_bf16_calls == before0,
+              "mc_scale_concat empty M=0 must not increment dispatch counter");
+
+        Array xd0 = mx::zeros({5, 0}, mx::float32);
+        Array md0 = mx::zeros({5, 0}, mx::float32);
+        Array id0 = mx::ones({5, 1}, mx::float32);
+        Array got_d0 = mc_scale_concat_bf16_metal(xd0, id0, md0, id0);
+        mx::eval(got_d0);
+        check(got_d0.shape(0) == 5 && got_d0.shape(1) == 0 && got_d0.dtype() == mx::bfloat16,
+              "mc_scale_concat empty D=0 guard failed");
+        check(mc_scale_concat_bf16_calls == before0,
+              "mc_scale_concat empty D=0 must not increment dispatch counter");
+    }
+
+    // 2. Row- and column-offset sliced views (non-contiguous & unaligned element offsets).
+    for (int d : {2304, 130}) {
+        const int rows = 17;
+        Array big_x = rand_f32({rows + 7, d + 9}, rng, 1.25f);
+        Array big_m = rand_f32({rows + 9, d + 11}, rng, 1.25f);
+        mx::eval({big_x, big_m});
+        // Row-offset (contiguous with non-zero byte offset) and col-offset (strided).
+        Array xv_row = mx::slice(big_x, {3, 0}, {3 + rows, d + 9});
+        Array xv_rc = mx::slice(big_x, {3, 1}, {3 + rows, 1 + d});
+        Array mv_rc = mx::slice(big_m, {2, 3}, {2 + rows, 3 + d});
+        // Element-offset contiguous 1D->2D view (offset +1 float, not 16-byte aligned).
+        Array flat_x = mx::reshape(big_x, {-1});
+        Array flat_m = mx::reshape(big_m, {-1});
+        Array xv_off = mx::reshape(mx::slice(flat_x, {1}, {1 + rows * d}), {rows, d});
+        Array mv_off = mx::reshape(mx::slice(flat_m, {3}, {3 + rows * d}), {rows, d});
+
+        for (const auto& [name, xs, ms] : std::vector<std::tuple<std::string, Array, Array>>{
+                 {"row_col_offset", xv_rc, mv_rc},
+                 {"elem_offset_unaligned", xv_off, mv_off},
+                 {"row_offset_wide", mx::slice(xv_row, {0, 0}, {rows, d}), mv_rc},
+             }) {
+            const uint64_t before = mc_scale_concat_bf16_calls;
+            Array got = mc_scale_concat_bf16_metal(
+                xs, unweighted_rms_inv_f32(xs, eps), ms, unweighted_rms_inv_f32(ms, eps));
+            check(mc_scale_concat_bf16_calls == before + 1, name + " dispatch counter");
+            memcmp_equal(got, stock_prep(xs, ms), "mc_scale_concat " + name + " D=" + std::to_string(d));
+        }
+    }
+
+    // 3. Finite values, -0.0f, and qNaN inputs with varied BF16-visible payloads (both direct scale and full RMS).
+    for (int d : {2304, 130}) {
+        const int rows = 5;
+        std::vector<float> x_buf(static_cast<size_t>(rows * d), 0.0f);
+        std::vector<float> m_buf(static_cast<size_t>(rows * d), 0.0f);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        for (size_t i = 0; i < x_buf.size(); ++i) {
+            x_buf[i] = dist(rng);
+            m_buf[i] = dist(rng);
+        }
+        const float neg_zero = -0.0f;
+        // Varied BF16-visible qNaN payloads (bits[21:16] differ -> 0x7fc1, 0x7fe2, 0xffd5).
+        const float qnan_a = std::bit_cast<float>(uint32_t{0x7fc11234u});
+        const float qnan_b = std::bit_cast<float>(uint32_t{0x7fe25678u});
+        const float neg_qnan = std::bit_cast<float>(uint32_t{0xffd5abcdu});
+        // Row 0: pure -0.0f; Row 1: finite with embedded -0.0f; Row 2/3: qNaN inputs.
+        for (int c = 0; c < d; ++c) {
+            x_buf[static_cast<size_t>(0 * d + c)] = neg_zero;
+            m_buf[static_cast<size_t>(0 * d + c)] = neg_zero;
+        }
+        x_buf[static_cast<size_t>(1 * d + 0)] = neg_zero;
+        x_buf[static_cast<size_t>(1 * d + 3)] = neg_zero;
+        m_buf[static_cast<size_t>(1 * d + d - 1)] = neg_zero;
+        x_buf[static_cast<size_t>(2 * d + 0)] = qnan_a;
+        x_buf[static_cast<size_t>(2 * d + 1)] = qnan_b;
+        x_buf[static_cast<size_t>(2 * d + 2)] = neg_qnan;
+        m_buf[static_cast<size_t>(2 * d + 0)] = qnan_b;
+        m_buf[static_cast<size_t>(2 * d + d - 1)] = qnan_a;
+        x_buf[static_cast<size_t>(3 * d + d - 1)] = qnan_b;
+        m_buf[static_cast<size_t>(3 * d + 1)] = neg_qnan;
+
+        Array x(x_buf.data(), {rows, d}, mx::float32);
+        Array m(m_buf.data(), {rows, d}, mx::float32);
+        std::vector<float> inv_x_buf = {1.0f, 0.75f, 1.25f, -0.5f, 0.5f};
+        std::vector<float> inv_m_buf = {0.5f, 1.5f, 0.875f, 1.0f, -0.25f};
+        Array xi(inv_x_buf.data(), {rows, 1}, mx::float32);
+        Array mi(inv_m_buf.data(), {rows, 1}, mx::float32);
+        mx::eval({x, m, xi, mi});
+
+        // Direct scale+concat+cast (matches stock fmul + bf16 cast on finite, -0.0f, and qNaNs).
+        Array got_direct = mc_scale_concat_bf16_metal(x, xi, m, mi);
+        Array ref_direct = mx::astype(mx::concatenate({x * xi, m * mi}, -1), mx::bfloat16);
+        memcmp_equal(got_direct, ref_direct, "mc_scale_concat special direct D=" + std::to_string(d));
+
+        // Full RMS inverse path (including NaN-row propagation and -0.0f preservation).
+        Array got_rms = mc_scale_concat_bf16_metal(
+            x, unweighted_rms_inv_f32(x, eps), m, unweighted_rms_inv_f32(m, eps));
+        Array ref_rms = stock_prep(x, m);
+        memcmp_equal(got_rms, ref_rms, "mc_scale_concat special rms D=" + std::to_string(d));
+    }
+
+    // 4. Poisoned qNaN buffer pool reuse with explicit address-hit verification.
+    {
+        const int rows = 65;
+        const int d = 2304;
+        Array x = rand_f32({rows, d}, rng, 1.0f);
+        Array m = rand_f32({rows, d}, rng, 1.0f);
+        Array xi = unweighted_rms_inv_f32(x, eps);
+        Array mi = unweighted_rms_inv_f32(m, eps);
+        mx::eval({x, m, xi, mi});
+        mx::synchronize();
+
+        std::vector<uintptr_t> poisoned_addrs;
+        {
+            std::vector<Array> poison;
+            poison.reserve(4);
+            for (int i = 0; i < 4; ++i) {
+                Array buf = mx::full({rows, d * 2}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+                mx::eval(buf);
+                poisoned_addrs.push_back(reinterpret_cast<uintptr_t>(buf.data<void>()));
+                poison.push_back(std::move(buf));
+            }
+            mx::synchronize();
+        }
+        const uint64_t before = mc_scale_concat_bf16_calls;
+        Array got = mc_scale_concat_bf16_metal(x, xi, m, mi);
+        mx::eval(got);
+        mx::synchronize();
+        check(mc_scale_concat_bf16_calls == before + 1,
+              "poisoned pool reuse must hit mc_scale_concat_bf16_metal once");
+        const uintptr_t got_addr = reinterpret_cast<uintptr_t>(got.data<void>());
+        const bool reused = std::find(poisoned_addrs.begin(), poisoned_addrs.end(), got_addr) !=
+                            poisoned_addrs.end();
+        check(reused,
+              "mc_scale_concat_bf16_metal output must reuse poisoned buffer pool address");
+        memcmp_equal(got, stock_prep(x, m), "mc_scale_concat poisoned pool reuse");
+    }
+
+    // 5. End-to-end message_controller_mix dispatch count + 0-ULP parity vs stock GPU reference
+    //    (both FP32 and BF16 inputs).
+    {
+        const int rows = 17;
+        const int d = 256;
+        const int rank = 32;
+        MessageControllerWeights w;
+        w.down_weight = rand_bf16({rank, 2 * d}, rng, 0.25f);
+        w.forget_weight = rand_bf16({d, rank}, rng, 0.25f);
+        w.gain_weight = rand_bf16({d, rank}, rng, 0.25f);
+        w.forget_gain = mx::concatenate({w.forget_weight, w.gain_weight}, 0);
+        Array x_f32 = rand_f32({rows, d}, rng, 1.0f);
+        Array m_f32 = rand_f32({rows, d}, rng, 1.0f);
+        Array x_bf16 = mx::astype(x_f32, mx::bfloat16);
+        Array m_bf16 = mx::astype(m_f32, mx::bfloat16);
+        mx::eval({w.down_weight, w.forget_weight, w.gain_weight, *w.forget_gain,
+                  x_f32, m_f32, x_bf16, m_bf16});
+
+        for (const auto& [label, x, m] : std::vector<std::tuple<std::string, Array, Array>>{
+                 {"f32", x_f32, m_f32},
+                 {"bf16", x_bf16, m_bf16},
+             }) {
+            const uint64_t before = mc_scale_concat_bf16_calls;
+            Array got = message_controller_mix(x, m, w, eps, /*exact_lanes=*/true);
+            check(mc_scale_concat_bf16_calls == before + 1,
+                  "message_controller_mix (" + label + ") must dispatch mc_scale_concat_bf16_metal");
+
+            Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+            Array mf = m.dtype() == mx::float32 ? m : mx::astype(m, mx::float32);
+            Array u_ref = stock_prep(xf, mf);
+            Array z_ref = linear_project(u_ref, w.down_weight, true, mx::bfloat16);
+            Array raw_ref = linear_project(z_ref, *w.forget_gain, true, mx::float32);
+            Array ref = message_controller_gate_mix_metal(raw_ref, xf, mf);
+            memcmp_equal(got, ref, "message_controller_mix end-to-end " + label);
+
+            // Also verify direct mc_scale_concat_bf16_metal with BF16/FP32 inputs.
+            const uint64_t before_k = mc_scale_concat_bf16_calls;
+            Array got_k = mc_scale_concat_bf16_metal(
+                x, unweighted_rms_inv_f32(xf, eps), m, unweighted_rms_inv_f32(mf, eps));
+            check(mc_scale_concat_bf16_calls == before_k + 1,
+                  "mc_scale_concat_bf16_metal (" + label + ") dispatch counter");
+            memcmp_equal(got_k, u_ref, "mc_scale_concat_bf16_metal direct " + label);
+        }
+    }
+
+    // 6. Deterministic single-CB MLX peak-memory reduction assertion (single controller, M=64, D=2304).
+    {
+        const int rows = 64;
+        const int d = 2304;
+        Array a = rand_f32({rows, d}, rng, 0.5f);
+        Array mq = rand_f32({rows, d}, rng, 0.5f);
+        mx::eval({a, mq});
+
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t stock_active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        {
+            Array u = mx::astype(
+                mx::concatenate({unweighted_rms_norm_f32(a, eps), unweighted_rms_norm_f32(mq, eps)}, -1),
+                mx::bfloat16);
+            mx::eval(u);
+            mx::synchronize();
+        }
+        const size_t stock_extra = mx::get_peak_memory() - stock_active;
+
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t fused_active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        {
+            Array u = mc_scale_concat_bf16_metal(
+                a, unweighted_rms_inv_f32(a, eps), mq, unweighted_rms_inv_f32(mq, eps));
+            mx::eval(u);
+            mx::synchronize();
+        }
+        const size_t fused_extra = mx::get_peak_memory() - fused_active;
+
+        const size_t min_drop = 2ull * static_cast<size_t>(rows) * static_cast<size_t>(d) * sizeof(float);
+        check(stock_extra >= fused_extra && (stock_extra - fused_extra) >= min_drop,
+              "single-controller peak MLX extra memory must drop by >= 2*M*D*4 bytes (stock_extra=" +
+                  std::to_string(stock_extra) + ", fused_extra=" + std::to_string(fused_extra) +
+                  ", min_drop=" + std::to_string(min_drop) + ")");
+    }
+
+    std::cout << "PASS: message_controller_scale_concat_bf16_zero_ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2369,6 +2644,7 @@ int main() {
     test_dspark_long_context_cap_and_explicit_disable();
     test_mtp_verify_batch_mixed_widths_and_parity();
     test_dense_linear_exact_9_to_32_zero_ulp();
+    test_message_controller_scale_concat_bf16_zero_ulp();
     test_mtp_propose_batch_zero_ulp();
     test_multimodal_prefill_chunked_zero_ulp();
     test_snapshot_zerocopy_and_want_readout();
