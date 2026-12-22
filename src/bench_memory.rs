@@ -238,11 +238,12 @@ pub fn live_process_memory() -> Option<[u64; 2]> {
 }
 
 /// Fast live host memory headroom and XNU VM pressure level `(reclaimable_bytes, pressure)`.
+/// A successful sample keeps zero reclaimable bytes. Only a failed read returns `None`.
 pub fn live_memory_pressure() -> Option<(u64, u64)> {
     let system = system_vm(host())?;
     let available = available_bytes(&system);
     let pressure = int_sysctl(c"kern.memorystatus_vm_pressure_level")? as u64;
-    (available > 0).then_some((available, pressure))
+    Some((available, pressure))
 }
 
 /// Fast live MLX GPU allocation `(active + cache, recommended_max_working_set_bytes)`.

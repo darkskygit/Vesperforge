@@ -201,11 +201,12 @@ default on hosts with at least 24 GiB (`context_memory_max_bytes`), so
 
 Flash-Next and Qwen4 load only the hot region of paged snapshots at restore.
 Three shared reader threads fetch requested 64 KiB cells during inference.
-By default, restore stays resident when the cold K/V fits within 70% of the
-tighter of reclaimable host memory and live Metal wired headroom after
-subtracting the OS reserve, low-watermark reserve, and in-flight resident
-restores (falling back to paging under elevated VM pressure or when headroom is
-tight, and above 8 GiB when no memory sample is available). Set
+By default, restore stays resident when the cold K/V fits within the tighter of
+two budgets. The host budget is reclaimable host memory minus
+`max(OS reserve, low-watermark reserve)`. The Metal budget is live Metal wired
+headroom minus the low-watermark reserve. Both also subtract resident restores
+in flight. Elevated VM pressure leaves no host budget, so restore pages. With no
+memory sample, restores in flight share an 8 GiB resident cap. Set
 `VESPERFORGE_QSA_PAGED=0` to force resident restore
 or `VESPERFORGE_QSA_PAGED=1` to force paging for snapshots with cold cells.
 Set `VESPERFORGE_QSA_PAGED_SLOTS` to compare initial page counts per QSA layer.

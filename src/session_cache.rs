@@ -342,9 +342,10 @@ impl Drop for ResidentRestoreGuard {
 }
 
 /// Decide whether a QSA snapshot restore of `cold_kv_bytes` must fall back to paged mode.
-/// Returns `false` for direct Resident restore when `cold_kv_bytes` fits within 70% of the
-/// tighter of host available budget (after `host_reserve` and `reserved_inflight`) and MLX
-/// wired headroom (after `metal_reserve` and `reserved_inflight`).
+/// Returns `false` for direct Resident restore when `cold_kv_bytes` fits within the tighter of
+/// host available budget (after `host_reserve` and `reserved_inflight`) and MLX wired headroom
+/// (after `metal_reserve` and `reserved_inflight`). Restore streams one block payload at a time
+/// into buffers sized once from the anchor, so the reserves already hold the only margin.
 pub fn should_use_paged_restore(
     cold_kv_bytes: u64,
     host_available: Option<u64>,
@@ -361,12 +362,19 @@ pub fn should_use_paged_restore(
         (Some(h), Some(m)) => h.min(m),
         (Some(h), None) => h,
         (None, Some(m)) => m,
-        (None, None) => return cold_kv_bytes > DEFAULT_FALLBACK_RESIDENT_CAP_BYTES,
+        (None, None) => {
+            return cold_kv_bytes
+                .checked_add(reserved_inflight)
+                .is_none_or(|total| total > DEFAULT_FALLBACK_RESIDENT_CAP_BYTES);
+        }
     };
-    let safe_limit = (tight_budget / 10)
-        .saturating_mul(7)
-        .saturating_add(((tight_budget % 10) * 7) / 10);
-    cold_kv_bytes > safe_limit
+    cold_kv_bytes > tight_budget
+}
+
+/// Host bytes a resident restore may count on from a `(reclaimable, pressure)` sample.
+/// XNU warning or critical pressure leaves none.
+fn restore_host_available(sample: Option<(u64, u64)>) -> Option<u64> {
+    sample.map(|(available, pressure)| if pressure <= 1 { available } else { 0 })
 }
 
 fn try_reserve_resident_bytes(
@@ -389,7 +397,9 @@ fn try_reserve_resident_bytes(
         ) {
             return false;
         }
-        let next = current.saturating_add(cold_kv_bytes);
+        let Some(next) = current.checked_add(cold_kv_bytes) else {
+            return false;
+        };
         match counter.compare_exchange_weak(
             current,
             next,
@@ -886,8 +896,7 @@ impl CacheScope {
             } else {
                 let cold_kv_bytes =
                     plan.blocks.len() as u64 * cells_per_block as u64 * CELL_BYTES as u64;
-                let host_available = crate::bench_memory::live_memory_pressure()
-                    .map(|(avail, pressure)| if pressure <= 1 { avail } else { 0 });
+                let host_available = restore_host_available(crate::bench_memory::live_memory_pressure());
                 let metal = crate::bench_memory::live_metal_headroom();
                 let rec = metal.map_or(0, |(_, rec)| rec);
                 let watermark = crate::engram_stream::low_watermark_bytes(rec);
@@ -3170,78 +3179,62 @@ mod tests {
 
     #[test]
     fn should_use_paged_restore_respects_host_metal_and_inflight_budgets() {
-        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
 
-        // 64 GiB host: Qwen4 1M (20 GiB) with 30 GiB available and 8 GiB reserve -> 22 GiB * 0.7 = 15.4 GiB -> Paged.
-        assert!(should_use_paged_restore(
-            20 * GIB,
-            Some(30 * GIB),
-            Some(28 * GIB),
-            0,
-            8 * GIB,
-            8 * GIB,
-        ));
+        // (cold, host available, metal headroom, reserved in flight, host reserve, metal reserve, paged)
+        let cases: [(u64, Option<u64>, Option<u64>, u64, u64, u64, bool); 13] = [
+            // 64 GiB host, Qwen4 200K: 3.79 GiB cold, 15.2 GiB available, 18.5 GiB headroom and
+            // 10.4 GiB low watermark leave 4.9 GiB -> Resident.
+            (3_880 * MIB, Some(15_590 * MIB), Some(18_975 * MIB), 0, 10_617 * MIB, 10_617 * MIB, false),
+            // The cold K/V fills the tighter budget exactly -> Resident. One byte more -> Paged.
+            (20 * GIB, Some(30 * GIB), Some(28 * GIB), 0, 8 * GIB, 8 * GIB, false),
+            (20 * GIB + 1, Some(30 * GIB), Some(28 * GIB), 0, 8 * GIB, 8 * GIB, true),
+            // 64 GiB host, Qwen4 1M (20 GiB) with 26 GiB available and 8 GiB reserve -> 18 GiB -> Paged.
+            (20 * GIB, Some(26 * GIB), Some(40 * GIB), 0, 8 * GIB, 8 * GIB, true),
+            // XNU memory pressure warning/critical (mapped to Some(0)) forces Paged.
+            (4 * GIB, Some(0), Some(150 * GIB), 0, 20 * GIB, 20 * GIB, true),
+            // Metal headroom after the watermark reserve is the tighter budget: 40 - 16 < 25 -> Paged.
+            (25 * GIB, Some(80 * GIB), Some(40 * GIB), 0, 16 * GIB, 16 * GIB, true),
+            // In-flight resident restores count against both budgets: 56 - 12 - 30 < 20 -> Paged.
+            (20 * GIB, Some(56 * GIB), Some(60 * GIB), 30 * GIB, 12 * GIB, 12 * GIB, true),
+            // 256 GiB host: Flash-Next 1M (24 GiB) within 150 - 20 GiB -> Resident.
+            (24 * GIB, Some(160 * GIB), Some(150 * GIB), 0, 20 * GIB, 20 * GIB, false),
+            // Both telemetry sources unavailable: conservative 8 GiB fallback shared with
+            // resident restores already in flight.
+            (8 * GIB, None, None, 0, 0, 0, false),
+            (8 * GIB + 1, None, None, 0, 0, 0, true),
+            (4 * GIB, None, None, 4 * GIB, 0, 0, false),
+            (4 * GIB, None, None, 4 * GIB + 1, 0, 0, true),
+            (1, None, None, u64::MAX, 0, 0, true),
+        ];
+        for (index, &(cold, host, metal, inflight, host_reserve, metal_reserve, paged)) in cases.iter().enumerate() {
+            assert_eq!(
+                should_use_paged_restore(cold, host, metal, inflight, host_reserve, metal_reserve),
+                paged,
+                "case {index}"
+            );
+        }
 
-        // XNU memory pressure warning/critical (pressure > 1 mapped to Some(0)) forces Paged even with ample Metal headroom.
-        assert!(should_use_paged_restore(
-            4 * GIB,
-            Some(0),
-            Some(150 * GIB),
-            0,
-            20 * GIB,
-            20 * GIB,
-        ));
+        // A VM sample with no reclaimable bytes under warning pressure keeps the host budget at
+        // zero, so ample Metal headroom cannot admit a resident restore.
+        for sample in [Some((0, 1)), Some((0, 4)), Some((64 * GIB, 2)), Some((64 * GIB, 4))] {
+            let host = restore_host_available(sample);
+            assert_eq!(host, Some(0), "{sample:?}");
+            assert!(should_use_paged_restore(4 * GIB, host, Some(150 * GIB), 0, 20 * GIB, 20 * GIB));
+        }
+        assert_eq!(restore_host_available(Some((32 * GIB, 1))), Some(32 * GIB));
+        assert_eq!(restore_host_available(None), None);
 
-        // 128 GiB host: 20 GiB snapshot with 56 GiB free and 12 GiB reserve -> 44 GiB * 0.7 = 30.8 GiB -> Resident.
-        assert!(!should_use_paged_restore(
-            20 * GIB,
-            Some(56 * GIB),
-            Some(48 * GIB),
-            0,
-            12 * GIB,
-            12 * GIB,
-        ));
-        // Metal headroom after watermark reserve falls below threshold: (40 - 16) * 0.7 = 16.8 GiB < 20 GiB -> Paged.
-        assert!(should_use_paged_restore(
-            20 * GIB,
-            Some(80 * GIB),
-            Some(40 * GIB),
-            0,
-            16 * GIB,
-            16 * GIB,
-        ));
-
-        // 256 GiB M5U host with 160 GiB free, 150 GiB Metal headroom, 20 GiB watermark:
-        // Qwen4 1M (20 GiB) and Flash-Next 1M (24 GiB) both fit within (150 - 20) * 0.7 = 91 GiB -> Resident.
-        assert!(!should_use_paged_restore(
-            20 * GIB,
-            Some(160 * GIB),
-            Some(150 * GIB),
-            0,
-            20 * GIB,
-            20 * GIB,
-        ));
-        assert!(!should_use_paged_restore(
-            24 * GIB,
-            Some(160 * GIB),
-            Some(150 * GIB),
-            0,
-            20 * GIB,
-            20 * GIB,
-        ));
-
-        // Both telemetry sources unavailable: conservative 8 GiB fallback.
-        assert!(!should_use_paged_restore(8 * GIB, None, None, 0, 0, 0));
-        assert!(should_use_paged_restore(8 * GIB + 1, None, None, 0, 0, 0));
+        // Without telemetry, reservations that would overflow fall back to Paged.
+        let full = std::sync::atomic::AtomicU64::new(u64::MAX);
+        assert!(!try_reserve_resident_bytes(&full, 1, Some(u64::MAX), Some(u64::MAX), 0, 0));
+        assert_eq!(full.load(std::sync::atomic::Ordering::Acquire), u64::MAX);
 
         // W=4 concurrent CAS reservation: 80 GiB tight budget (after 20 GiB reserve), 20 GiB per lane.
-        // Lane 0: 20 <= 80 * 0.7 (56) -> Resident (reserved=20)
-        // Lane 1: 20 <= 60 * 0.7 (42) -> Resident (reserved=40)
-        // Lane 2: 20 <= 40 * 0.7 (28) -> Resident (reserved=60)
-        // Lane 3: 20 >  20 * 0.7 (14) -> Paged!
+        // Four lanes fill the budget exactly. A fifth lane falls back to Paged.
         let counter = std::sync::atomic::AtomicU64::new(0);
-        let mut acquired = 0usize;
-        for lane in 0..4 {
+        for lane in 0..5 {
             let ok = try_reserve_resident_bytes(
                 &counter,
                 20 * GIB,
@@ -3250,15 +3243,9 @@ mod tests {
                 20 * GIB,
                 20 * GIB,
             );
-            if lane < 3 {
-                assert!(ok, "lane {lane} should reserve Resident");
-                acquired += 1;
-            } else {
-                assert!(!ok, "lane {lane} must fall back to Paged to prevent oversubscription");
-            }
+            assert_eq!(ok, lane < 4, "lane {lane}");
         }
-        assert_eq!(acquired, 3);
-        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 60 * GIB);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 80 * GIB);
 
         // RAII guard Drop releases reserved bytes cleanly back to zero.
         static TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
