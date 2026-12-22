@@ -340,7 +340,64 @@ void test_q_tail_rope() {
                                                        cfg.rope_head_dim),
                            want, label + " transposed");
     }
-    std::printf("[q tail rope] donated, held, lazy, offset and strided queries 0-ULP\n");
+
+    // Prefill chunk lengths (aligned, unaligned and full 4096) with qNaN pool poisoning.
+    for (const int rows : {1024, 1027, 4096}) {
+        std::vector<int32_t> pos(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) pos[static_cast<size_t>(r)] = 65536 + r;
+        const Array positions(pos.data(), {rows}, mx::int32);
+        const Array base = synth_array({rows, cfg.num_heads, cfg.head_dim}, mx::bfloat16,
+                                       8000u + static_cast<uint32_t>(rows), 3.0f);
+        mx::eval(base, positions);
+        const Array want = rope::apply_partial_traditional_gpu(base, inv, positions, cfg.rope_head_dim, false);
+        mx::eval(want);
+        const std::string label = "prefill rows=" + std::to_string(rows);
+
+        // Poison the Metal buffer pool with BF16 qNaN (0x7FC0) before donating a flat projection.
+        {
+            const Array nan_pool = mx::view(
+                mx::full({rows * cfg.num_heads * cfg.head_dim}, uint16_t(0x7FC0u), mx::uint16),
+                mx::bfloat16);
+            mx::eval(nan_pool);
+            mx::synchronize();
+        }
+        const void* flat_ptr = nullptr;
+        const Array donated = [&] {
+            Array q = mx::multiply(mx::reshape(base, {rows, -1}), one);
+            mx::eval(q);
+            mx::synchronize();
+            flat_ptr = q.buffer().raw_ptr();
+            return rope::apply_q_tail_rope_gpu(q, cfg.num_heads, inv, positions, cfg.rope_head_dim);
+        }();
+        mx::eval(donated);
+        require_true(donated.buffer().raw_ptr() == flat_ptr, label + " donatable projection was copied");
+        const Array any_nan = mx::any(mx::isnan(mx::astype(donated, mx::float32)));
+        mx::eval(any_nan);
+        require_true(!any_nan.item<bool>(), label + " leaked NaN from poisoned pool");
+        require_same_bytes(donated, want, label + " donated");
+
+        if (rows == 1027) {
+            const Array held_in = mx::multiply(mx::reshape(base, {rows, -1}), one);
+            mx::eval(held_in);
+            mx::synchronize();
+            {
+                const Array nan_pool = mx::view(
+                    mx::full({rows * cfg.num_heads * cfg.head_dim}, uint16_t(0x7FC0u), mx::uint16),
+                    mx::bfloat16);
+                mx::eval(nan_pool);
+                mx::synchronize();
+            }
+            const Array copied = rope::apply_q_tail_rope_gpu(held_in, cfg.num_heads, inv, positions, cfg.rope_head_dim);
+            mx::eval(copied);
+            require_true(copied.buffer().raw_ptr() != held_in.buffer().raw_ptr(),
+                         label + " held input aliased output");
+            const Array copy_nan = mx::any(mx::isnan(mx::astype(copied, mx::float32)));
+            mx::eval(copy_nan);
+            require_true(!copy_nan.item<bool>(), label + " copy kernel leaked NaN from poisoned pool");
+            require_same_bytes(copied, want, label + " held copy");
+        }
+    }
+    std::printf("[q tail rope] donated, held, lazy, offset, strided and prefill (1024/1027/4096 + qNaN) queries 0-ULP\n");
 }
 
 void test_fused_owner_kernels() {

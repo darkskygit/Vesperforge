@@ -706,7 +706,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     };
     auto qr_all = rms_norm(project_attn_dense(x_attn, ap + ".wq_a"),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-    auto q_flat = project_attn_dense(qr_all, ap + ".wq_b");
+    std::optional<Array> q_flat = project_attn_dense(qr_all, ap + ".wq_b");
     const auto wkv_raw = project_attn_dense(x_attn, ap + ".wkv");
 
     const int ratio = cfg.compress_ratio(layer);
@@ -746,10 +746,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const SwaKvNorm kv_norm{model.weights.get(ap + ".kv_norm.weight"), cfg.norm_eps};
     const bool fused_kv_norm = batch_single_rows || batch_ragged_swa;
     const auto wkv_all = fused_kv_norm ? wkv_raw : rms_norm(wkv_raw, kv_norm.weight, kv_norm.eps);
-    profile_eval(ProfilePhase::attn_dense, q_flat, wkv_all);
-    // The batched routes rotate the projection itself so that its buffer can be donated.
-    std::optional<Array> q_all;
-    if (!fused_kv_norm) q_all = mx::reshape(q_flat, {total_n, cfg.num_heads, cfg.head_dim});
+    profile_eval(ProfilePhase::attn_dense, *q_flat, wkv_all);
 
     // Without the NAX Indexer, reuse the single-stream dequantized keys across rows.
     const bool batch_ragged_cohort = ragged_split && !skip_owner_compress && batch_ragged_swa &&
@@ -788,31 +785,39 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 
     const Array o_all = [&] {
         if (batch_single_rows) {
-            return attention_single_row_cohort(model, layer, ap, x_attn, q_flat, wkv_all, iq_all, iw_all,
+            Array q_in = std::move(*q_flat);
+            q_flat.reset();
+            return attention_single_row_cohort(model, layer, ap, x_attn, q_in, wkv_all, iq_all, iw_all,
                                                start_positions, *batch_positions, inv_freqs, sessions,
                                                shared_attns, exact_lanes, swa_valid_start,
                                                shard_prefill, sparse_nax);
         }
-        std::optional<Array> q_all_rot;
         std::vector<Array> batched_swa_sources;
         std::optional<Array> local_positions;
-        const Array* pos_ptr = nullptr;
-        if (batch_ragged_swa) {
-            pos_ptr = (batch_positions && batch_positions->shape(0) == total_n)
-                          ? batch_positions
-                          : nullptr;
-            if (pos_ptr == nullptr) {
-                std::vector<int32_t> pos_vals;
-                pos_vals.reserve(static_cast<size_t>(total_n));
-                for (size_t i = 0; i < sessions.size(); ++i) {
-                    for (int r = 0; r < lane_lengths[i]; ++r) {
-                        pos_vals.push_back(start_positions[i] + r);
-                    }
+        const Array* pos_ptr = (batch_positions && batch_positions->shape(0) == total_n)
+                                   ? batch_positions
+                                   : nullptr;
+        if (pos_ptr == nullptr && total_n > 0) {
+            std::vector<int32_t> pos_vals;
+            pos_vals.reserve(static_cast<size_t>(total_n));
+            for (size_t i = 0; i < sessions.size(); ++i) {
+                for (int r = 0; r < lane_lengths[i]; ++r) {
+                    pos_vals.push_back(start_positions[i] + r);
                 }
-                local_positions.emplace(pos_vals.data(), mx::Shape{total_n}, mx::int32);
-                pos_ptr = &*local_positions;
             }
-            q_all_rot = rope::apply_q_tail_rope_gpu(q_flat, cfg.num_heads, inv_freqs, *pos_ptr, cfg.rope_head_dim);
+            local_positions.emplace(pos_vals.data(), mx::Shape{total_n}, mx::int32);
+            pos_ptr = &*local_positions;
+        }
+        // Rotate the unaliased projection in place so prefill and decode skip copying the NOPE channels.
+        const Array q_all_rot = [&] {
+            Array q_in = std::move(*q_flat);
+            q_flat.reset();
+            if (total_n > 0) {
+                return rope::apply_q_tail_rope_gpu(q_in, cfg.num_heads, inv_freqs, *pos_ptr, cfg.rope_head_dim);
+            }
+            return mx::reshape(q_in, {0, cfg.num_heads, cfg.head_dim});
+        }();
+        if (batch_ragged_swa) {
             std::vector<PagedSwaRing*> swa_rings;
             swa_rings.reserve(sessions.size());
             for (Session* session : sessions) {
@@ -824,7 +829,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             if (active_profile) {
                 std::vector<Array> roots;
                 roots.reserve(sessions.size() + 1u);
-                roots.push_back(*q_all_rot);
+                roots.push_back(q_all_rot);
                 roots.insert(roots.end(), batched_swa_sources.begin(), batched_swa_sources.end());
                 profile_eval(ProfilePhase::swa_write, roots);
             }
@@ -882,10 +887,9 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             return sparse_attn_split_gpu(
                 split_lanes, model.weights.get(ap + ".attn_sink"),
                 cfg.swa_main_group_size, cfg.global_kv_group_size,
-                &*q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
+                &q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
                 &inv_freqs, cfg.rope_head_dim, sparse_nax);
         }
-        const Array& q_src = q_all_rot ? *q_all_rot : *q_all;
         std::vector<Array> o_parts;
         o_parts.reserve(sessions.size());
         std::vector<SparseAttnLane> split_lanes;
@@ -896,7 +900,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             if (len <= 0) continue;
             const bool single = (sessions.size() == 1 && offset == 0 && len == total_n);
             auto x_lane = single ? x_attn : mx::slice(x_attn, {offset, 0}, {offset + len, cfg.hidden_size});
-            auto q_lane = single ? q_src : mx::slice(q_src, {offset, 0, 0}, {offset + len, cfg.num_heads, cfg.head_dim});
+            auto q_lane = single ? q_all_rot : mx::slice(q_all_rot, {offset, 0, 0}, {offset + len, cfg.num_heads, cfg.head_dim});
             std::optional<Array> iq_lane;
             std::optional<Array> iw_lane;
             if (iq_all.has_value()) {
@@ -993,8 +997,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             offset += len;
         }
         if (cohort_split) {
-            const Array* batched_q = (q_all_rot && static_cast<int>(split_lanes.size()) == total_n)
-                                         ? &*q_all_rot
+            const Array* batched_q = (static_cast<int>(split_lanes.size()) == total_n)
+                                         ? &q_all_rot
                                          : nullptr;
             return sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
                                          cfg.swa_main_group_size, cfg.global_kv_group_size, batched_q, nullptr,

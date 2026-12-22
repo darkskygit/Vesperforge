@@ -7354,11 +7354,12 @@ inline SparseAttnLane attention_prepare_lane_after_swa(const Array& x_norm,
                           swa_base, can_use_ring, has_global};
 }
 
-// Execute per-lane RoPE, SWA ring write, compressor and indexer, and return the sparse attention
-// inputs. Shared input projections (wq_a, wq_b, wkv, indexer.wq_b, indexer.weights_proj) and output
-// projections (wo_a, wo_b) are hoisted across all cohort lanes in run_layer_cohort.
+// Execute per-lane SWA KV RoPE, SWA ring write, compressor and indexer on pre-rotated queries, and
+// return the sparse attention inputs. Shared input projections (wq_a, wq_b, wkv, indexer.wq_b,
+// indexer.weights_proj), query RoPE and output projections (wo_a, wo_b) are hoisted across all
+// cohort lanes in run_layer_cohort.
 inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
-                                             const Array& q_in,
+                                             const Array& q,
                                              const Array& wkv_in,
                                              const std::optional<Array>& iq_in,
                                              const std::optional<Array>& iw_in,
@@ -7377,9 +7378,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
     const int seqlen = x_norm.shape(0);
     swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
 
-    // Partial traditional RoPE on precomputed Q and SWA KV.
-    auto q = rope::apply_partial_traditional_gpu(q_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
-
+    // Partial traditional RoPE on SWA KV. run_layer_cohort rotates the queries.
     auto& ring = session.swa_rings[static_cast<size_t>(layer)];
     const int swa_stride = cfg.packed_swa_bytes_per_row();
     const bool can_use_ring = (seqlen <= ring.ring_size() - cfg.window_size);
@@ -7414,7 +7413,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
 
     if (active_profile) profile_eval(ProfilePhase::swa_write, q, swa_src, ring.ring_array());
 
-    return attention_prepare_lane_after_swa(x_norm, std::move(q), std::move(swa_src), swa_base, can_use_ring,
+    return attention_prepare_lane_after_swa(x_norm, q, std::move(swa_src), swa_base, can_use_ring,
                                             iq_in, iw_in, start_pos, layer, session, shared, weights, layer_prefix,
                                             inv_freqs, exact_lanes, skip_owner_compress, swa_valid_start,
                                             shard_prefill);
@@ -7440,7 +7439,7 @@ inline Array attention_run_lane(const SparseAttnLane& lane,
 }
 
 inline Array attention_forward_lane(const Array& x_norm,
-                                    const Array& q_in,
+                                    const Array& q,
                                     const Array& wkv_in,
                                     const std::optional<Array>& iq_in,
                                     const std::optional<Array>& iw_in,
@@ -7458,7 +7457,7 @@ inline Array attention_forward_lane(const Array& x_norm,
                                     bool nax_prefill = false,
                                     bool shard_prefill = false,
                                     bool inverse_rope = true) {
-    const auto lane = attention_prepare_lane(x_norm, q_in, wkv_in, iq_in, iw_in, start_pos, layer, session,
+    const auto lane = attention_prepare_lane(x_norm, q, wkv_in, iq_in, iw_in, start_pos, layer, session,
                                              shared, weights, layer_prefix, inv_freqs, exact_lanes, skip_owner_compress,
                                              swa_valid_start, shard_prefill);
     return attention_run_lane(lane, session.config, weights.get(layer_prefix + ".attn.attn_sink"),
@@ -7637,14 +7636,13 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows_after_swa(
 
 // Prepare causal rows with one SWA ring write and shared index-key dequantization.
 inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
-    const Array& x_norm, const Array& q_in, const Array& wkv_in,
+    const Array& x_norm, const Array& q, const Array& wkv_in,
     const std::optional<Array>& iq_in, const std::optional<Array>& iw_in,
     int start_pos, int layer, Session& session, LaneSharedAttn& shared,
     const Weights& weights, const std::string& layer_prefix, const Array& inv_freqs) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
 
-    auto q = rope::apply_partial_traditional_gpu(q_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
     auto wkv = rope::apply_partial_traditional_gpu(wkv_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
     auto swa_packed = quant::pack_fp8_ue8m0_gpu(wkv, cfg.swa_main_group_size);
 
@@ -7688,7 +7686,7 @@ inline Array attention_run_exact_rows(const std::vector<SparseAttnLane>& row_lan
 }
 
 inline Array attention_forward_exact_rows(const Array& x_norm,
-                                          const Array& q_in,
+                                          const Array& q,
                                           const Array& wkv_in,
                                           const std::optional<Array>& iq_in,
                                           const std::optional<Array>& iw_in,
@@ -7702,7 +7700,7 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                           bool single_row_mqa8,
                                           bool split_attn,
                                           SparseDecodeNax sparse_nax = SparseDecodeNax::disabled) {
-    const auto row_lanes = attention_prepare_exact_rows(x_norm, q_in, wkv_in, iq_in, iw_in,
+    const auto row_lanes = attention_prepare_exact_rows(x_norm, q, wkv_in, iq_in, iw_in,
                                                         start_pos, layer, session, shared, weights,
                                                         layer_prefix, inv_freqs);
     return attention_run_exact_rows(row_lanes, start_pos, session.config,
