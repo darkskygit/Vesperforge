@@ -1,0 +1,87 @@
+id = "fixture.panel"
+title = "Contact sheets"
+version = "1"
+run = ["./worker"]
+
+[service]
+autostart = false
+
+[capabilities]
+slots = ["page"]
+
+[capabilities.docs]
+workspace = ["media"]
+
+[[capabilities.tools]]
+name = "media_rows"
+description = "Read the contact sheet."
+parameters = { type = "object", properties = { limit = { type = "integer" } } }
+class = "read"
+
+[[view]]
+id = "comparison"
+title = "Image comparison"
+data = { media = "docs.workspace.media" }
+[view.spec.layout]
+kind = "stage_right_inspector"
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "stage", images_expr = "$doc.media.sheet.value.images", overlay = { width_expr = "$item.width", height_expr = "$item.height", boxes_expr = "$doc.media.sheet.value.boxes" } },
+]
+[[view.spec.sidebar]]
+kind = "section"
+
+[[view.spec.sidebar]]
+kind = "section"
+title = "Single image"
+children = [{ kind = "stage", images_expr = "$doc.media.sheet.value.single" }]
+
+[[view]]
+id = "regions"
+title = "Image regions"
+data = { media = "docs.workspace.media" }
+[view.spec.layout]
+kind = "stage_right_inspector"
+[[view.spec.sections]]
+kind = "section"
+children = [{ kind = "stage", images_expr = "$doc.media.sheet.value.single" }]
+[[view.spec.sidebar]]
+kind = "section"
+
+[[view.spec.sidebar]]
+kind = "section"
+title = "Regions"
+children = [
+  { kind = "aspect_box", width_expr = "2880", height_expr = "1800", boxes_expr = "$doc.media.sheet.value.boxes", on_select = { kind = "set_local", key = "region" } },
+]
+
+[[view]]
+id = "filmstrip"
+title = "Filmstrip"
+data = { media = "docs.workspace.media" }
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "stage", images_expr = "$doc.media.sheet.value.single", selection_list = "strip" },
+  { kind = "list", layout = { kind = "horizontal_strip" }, selection_id = "strip", group_by = "$item.group", query = { tool = "media_rows" } },
+]
+
+[[view]]
+id = "gallery"
+title = "Gallery"
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "list", layout = { kind = "justified_rows" }, group_by = "$item.group", query = { tool = "media_rows" }, selection_bar = [{ kind = "button", label = "Compare", action = { kind = "set_local", key = "compare" } }] },
+]
+
+[[view]]
+id = "samples"
+title = "Image samples"
+data = { media = "docs.workspace.media" }
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "stage", mode = "samples", images_expr = "$doc.media.sheet.value.images", on_select = { kind = "set_local", key = "sample" } },
+]

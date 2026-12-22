@@ -313,11 +313,15 @@ impl Fixture {
     }
 
     async fn with_manifest(model: Scripted, full_team: bool, manifest: &str) -> Self {
+        Self::with_service(model, full_team, manifest, SERVICE).await
+    }
+
+    async fn with_service(model: Scripted, full_team: bool, manifest: &str, service: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(workspace.join(".vf")).unwrap();
         std::fs::write(workspace.join(".vf/plugin.toml"), manifest).unwrap();
-        support::write_executable(&workspace.join(".vf/worker"), SERVICE, 0o700);
+        support::write_executable(&workspace.join(".vf/worker"), service, 0o700);
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
         let trust = TrustStore::json_file(data.join("plugin-trust.json")).unwrap();
@@ -363,6 +367,48 @@ impl Fixture {
 
     fn count(&self, file: &str, sql: &str) -> i64 {
         rusqlite::Connection::open(self.data.join(file)).unwrap().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn media_views_round_trip_through_plugin_registration_and_reads() {
+    let mut rows: Vec<_> = [("a1",2880,1800),("b2",1080,1920),("c3",1600,1600),("d4",3840,1080),("e5",1280,720)]
+        .into_iter().cycle().take(22).enumerate().map(|(index, (hash, width, height))| json!({
+            "id":format!("image-{index}"), "hash":hash.repeat(32), "width":width, "height":height,
+            "label":format!("Study {}", index + 1), "group":if index < 2 {"Contact sheet A"} else {"Contact sheet B"},
+            "starred":index % 4 == 0,
+        })).collect();
+    rows.insert(2, json!({"id":"pending","pending":true,"group":"Contact sheet A","task_id":"job","slot_id":"slot","progress_text":"12/28"}));
+    let response = json!({"content":json!({"items":rows,"total":rows.len()}).to_string()});
+    let service = SERVICE.replace("    esac\ndone", &format!(r#"        *'"name":"media_rows"'*) reply "$id" '{response}' ;;
+    esac
+done"#));
+    let fixture = Fixture::with_service(Scripted::default(), false,
+        include_str!("../../../web/fixtures/plugins/media.toml"), &service).await;
+    let workspace = fixture.kernel.session_workspace(&fixture.addr.session).unwrap();
+    fixture.kernel.plugin_documents(ID, Some(&workspace)).unwrap().put("media", "sheet", None, json!({
+        "single": [rows[0]], "images": [rows[0],rows[4]],
+        "boxes": [
+            {"id":"safe","x":0.10,"y":0.12,"w":0.32,"h":0.48,"label":"Selected region","selected":true},
+            {"id":"overscan","x":0.51,"y":0.34,"w":0.39,"h":0.50,"label":"Outside guide","tone":"warning"}
+        ],
+    })).unwrap();
+    let (status, query) = fixture.ui("media_rows", "read-sheets", json!({"limit":50}), false).await;
+    assert_eq!(status, StatusCode::OK);
+    let decoded: Value = serde_json::from_str(query["content"].as_str().unwrap()).unwrap();
+    assert_eq!(decoded["items"], json!(rows));
+    let (status, view_state) = fixture.request("GET", "view-state", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut plugins = fixture.kernel.snapshot(&fixture.addr).unwrap().plugins;
+    assert_eq!(plugins.len(), 1);
+    let mut plugin = plugins.remove(0);
+    plugin.as_object_mut().unwrap().remove("plugin_path");
+    plugin.as_object_mut().unwrap().remove("manifest_path");
+    assert_eq!(plugin["views"].as_array().unwrap().len(), 5);
+    fixture.kernel.shutdown().await;
+    if let Some(dir) = std::env::var_os("VF_PLUGIN_FIXTURE_DIR") {
+        std::fs::write(PathBuf::from(dir).join("media.json"),
+            serde_json::to_vec(&json!({"plugin":plugin,"view_state":view_state,"query":query})).unwrap()).unwrap();
     }
 }
 

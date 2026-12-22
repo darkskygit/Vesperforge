@@ -988,6 +988,7 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 |---|---|---|
 | `Esc` | Close the image viewer, close the top popover, return from turn details to session details, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
 | `←`, `→` | In the image viewer, show the previous or next image | Yes while the viewer is open |
+| `C` | Switch between cells and Wipe in a two-image plugin stage | Yes when the stage accepts keys |
 | `Esc` `Esc` | Open the tree at the last prompt when the presses are within 400 ms, the draft is empty, no run is active, and no run was stopped by `Esc` in the last second | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn (`↵` queues during a branch summary, and while an approval waits the first `↵` focuses `Deny and steer`). Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
 | `Tab` | Move focus between the composer and a pending Plan or Question card, or drill down into the selected directory with `/` in the Launchpad workspace path editor | No |

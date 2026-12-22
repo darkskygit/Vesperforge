@@ -2,7 +2,7 @@ use super::*;
 impl Draw<'_, '_> {
     pub(super) fn collection(&mut self, node: &ViewNode, rect: Rect, id: &str, metrics: RowMetrics) -> f32 {
         let ViewNode::List { query: Some(query), key, collapsible_groups, selection_bar, expanded_key,
-            expanded_body, group_by, template, templates, empty, .. } = node else { unreachable!() };
+            expanded_body, group_by, template, templates, empty, layout, selection_id, .. } = node else { unreachable!() };
         let cache = self.queries.and_then(|queries| queries.get(id));
         let row = query.row_height.pixels();
         let height = cache.map_or(0.0, |cache| cache.height(row));
@@ -13,10 +13,11 @@ impl Draw<'_, '_> {
         args["limit"] = json!(query.limit);
         if *collapsible_groups { args["collapsed_groups"] = cache.map_or_else(|| json!([]), |cache| json!(cache.collapsed)); }
         let mut plan = QueryPlan {
-            id: id.into(), tool: query.tool.clone(), args, height: row, key: key.clone(),
+            id: id.into(), tool: query.tool.clone(), args, height: row, key: key.clone(), selection_id: selection_id.clone(),
             group_by: group_by.clone().or_else(|| collapsible_groups.then(|| "$item.group".into())),
             doc: Arc::clone(&self.doc), local: self.local.clone(),
             near_end: false, anchor: None, expansion: None, sidebar: self.query_sidebar,
+            media: layout.is_media().then_some((*layout, rect.w.max(1.0))),
             sources: self.page.view.data.values().cloned().collect(),
         };
         let Some(cache) = cache.filter(|cache| cache.total.is_some()) else {
@@ -24,8 +25,9 @@ impl Draw<'_, '_> {
             return if cache.is_some_and(|page| page.failed.is_some()) { self.collection_error(rect, id, false) } else { 0.0 };
         };
         let can_select = cache.can_select(&plan);
-        let selected = if can_select { cache.selected.len() } else { 0 };
-        let batch = (selected > 0).then(|| json!({"keys":cache.selected}));
+        let selected = cache.selected.len();
+        let selectable = !selection_bar.is_empty() || selection_id.is_some();
+        let batch = (selected > 0 && !selection_bar.is_empty()).then(|| json!({"keys":cache.selected}));
         let gutter = if selection_bar.is_empty() { 0.0 } else if self.touch() { 44.0 } else { 30.0 };
         let expanded_rect = Rect { x: rect.x + gutter + 8.0, w: (rect.w - gutter - 8.0).max(0.0), ..rect };
         let controls: Vec<_> = selection_bar.iter().enumerate()
@@ -33,7 +35,10 @@ impl Draw<'_, '_> {
         let batch_height = if batch.is_none() { 0.0 } else { 48.0 };
         let error_height = if cache.failed.is_some() { 44.0 } else { 0.0 };
         let reserve = batch_height + error_height;
-        if !selection_bar.is_empty() { self.frame.batch_lists.insert(id.to_owned()); }
+        if selectable { self.frame.batch_lists.insert(id.to_owned()); }
+        if layout.is_media() {
+            return self.media_collection(node, rect, id, cache, plan, can_select, controls, batch.as_ref(), reserve);
+        }
         let key = expanded_key.as_ref().map(|key| self.text(key, None));
         let expanded = key.as_ref().and_then(|key| cache.indices.get(key)).copied();
         let extra = expanded.map_or(0.0, |i| {
@@ -64,7 +69,7 @@ impl Draw<'_, '_> {
                 plan.anchor.get_or_insert_with(|| (entry.key.clone(), offset(i)));
                 let key = format!("{id}/row/{}", entry.key);
                 if let Some(node) = templates.iter().chain(template.as_deref()).find(|node| self.visible(node, Some(item))) {
-                    let checked = can_select && cache.selected.contains(&entry.key);
+                    let checked = cache.selected.contains(&entry.key);
                     self.collection_row = Some(false);
                     self.scene.push_clip(face);
                     if checked { ui::menu::menu_row(self.scene, self.pal, face, "", true, 0.0); }
@@ -100,7 +105,7 @@ impl Draw<'_, '_> {
         if error_height > 0.0 && full.h >= error_height {
             self.collection_error(Rect { y: full.bottom() - error_height - batch_height.min((full.h - error_height).max(0.0)), ..rect }, id, true);
         }
-        if selected > 0 && full.h >= reserve { self.selection_bar(full, id, selected, controls, batch.as_ref()); }
+        if batch.is_some() && full.h >= reserve { self.selection_bar(full, id, selected, controls, batch.as_ref(), can_select); }
         plan.near_end = limit - bounds.bottom() <= 5.0 * row && rect.y < bounds.bottom();
         if !self.page.invokes_disabled() && !self.page.interaction.edit_composing { self.frame.queries.push(plan); }
         self.frame.collection_viewports.insert(id.to_owned(), (clip, rect.y, row, expanded, extra));
@@ -116,7 +121,7 @@ impl Draw<'_, '_> {
         row.h
     }
 
-    fn selection_bar(&mut self, clip: Rect, id: &str, selected: usize, controls: Vec<(usize, &ViewNode)>, item: Option<&Value>) {
+    fn selection_bar(&mut self, clip: Rect, id: &str, selected: usize, controls: Vec<(usize, &ViewNode)>, item: Option<&Value>, enabled: bool) {
         let widths: Vec<_> = controls.iter().map(|(_, node)| self.control_width(node, item).max(28.0)).collect();
         let label = format!("{selected} selected");
         let label_w = self.measure.measure_width(&label, TypeRole::Meta.metrics().size, false, FontWeight::Regular).ceil();
@@ -130,10 +135,12 @@ impl Draw<'_, '_> {
         ui::row::section_header(self.scene, self.pal, Rect { x, w: label_w, ..face }, &label);
         x += label_w + 8.0;
         ui::button::page_icon_button(self.scene, self.pal, Rect { x, w: clear_w, ..face },
-            ButtonKind::Ghost.style(), Some(IconId::X), ButtonHit::new("view:query_clear", id), "Clear selection");
+            ButtonKind::Ghost.style().disabled(!enabled), Some(IconId::X), ButtonHit::new(if enabled { "view:query_clear" } else { "" }, id), "Clear selection");
         x += clear_w + 8.0;
         for ((i, node), width) in controls.into_iter().zip(widths) {
-            self.control(node, Rect { x, w: width.min((face.right() - x).max(0.0)), ..face }, &format!("{id}/selection/{i}"), item);
+            let placement = if enabled { ControlPlacement::Default } else { ControlPlacement::Inactive };
+            self.control_in(node, Rect { x, w: width.min((face.right() - x).max(0.0)), ..face },
+                &format!("{id}/selection/{i}"), item, placement);
             x += width + 8.0;
         }
         self.scene.pop_clip();
@@ -168,5 +175,197 @@ impl Draw<'_, '_> {
             ui::hit(self.scene, face, "view:query_group", &format!("{id}/group/{}", entry.key));
         }
         ui::row::section_header(self.scene, self.pal, label, &title);
+    }
+}
+
+/// Cache the cell rectangles on page changes and width changes. One band lookup
+/// finds the first cell that can touch the viewport on either scroll axis.
+pub(crate) struct MediaCells {
+    layout: ListLayout,
+    width: f32,
+    extent: f32,
+    band: f32,
+    first: Vec<usize>,
+    faces: Vec<(usize, Rect)>,
+}
+
+fn strip_gap(group_changed: bool) -> f32 { if group_changed { 12.0 } else { 4.0 } }
+
+impl MediaCells {
+    fn build(cache: &QueryPage, layout: ListLayout, width: f32) -> Self {
+        let mut faces = Vec::new();
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut header = None;
+        let band = match layout {
+            ListLayout::HorizontalStrip { height_px } => {
+                let size = f32::from(height_px.max(64));
+                for (index, entry) in cache.entries.iter().enumerate().filter(|(_, entry)| entry.item.is_some()) {
+                    if !faces.is_empty() { x += strip_gap(header != entry.header); }
+                    faces.push((index, Rect::new(x, 0.0, size, size)));
+                    x += size;
+                    header = entry.header;
+                }
+                size
+            }
+            ListLayout::JustifiedRows { target_height_px } => {
+                let target = f32::from(target_height_px.max(44)).min(width);
+                let mut row = Vec::new();
+                let mut ratios = 0.0;
+                let flush = |row: &mut Vec<(usize, f32)>, ratios: &mut f32, y: &mut f32, faces: &mut Vec<_>| {
+                    if row.is_empty() { return; }
+                    let gaps = (row.len() - 1) as f32 * 4.0;
+                    let height = ((width - gaps) / *ratios).min(target);
+                    let mut x = 0.0;
+                    for (index, ratio) in row.drain(..) {
+                        let w = height * ratio;
+                        faces.push((index, Rect::new(x, *y, w, height)));
+                        x += w + 4.0;
+                    }
+                    *y += height + 4.0;
+                    *ratios = 0.0;
+                };
+                for (i, entry) in cache.entries.iter().enumerate() {
+                    if let Some(item) = &entry.item {
+                        let (w, h) = super::stage::dimensions(item);
+                        let ratio = (w / h).clamp(0.25, 4.0);
+                        row.push((i, ratio));
+                        ratios += ratio;
+                        if ratios * target + (row.len() - 1) as f32 * 4.0 >= width {
+                            flush(&mut row, &mut ratios, &mut y, &mut faces);
+                        }
+                    } else {
+                        flush(&mut row, &mut ratios, &mut y, &mut faces);
+                        faces.push((i, Rect::new(0.0, y, width, 32.0)));
+                        y += 32.0;
+                    }
+                }
+                flush(&mut row, &mut ratios, &mut y, &mut faces);
+                target
+            }
+            _ => unreachable!(),
+        };
+        let horizontal = matches!(layout, ListLayout::HorizontalStrip { .. });
+        let extent = if horizontal { x } else { y };
+        let mut index = 0;
+        let mut first = Vec::new();
+        for slot in 0..=(extent / band) as usize {
+            let offset = slot as f32 * band;
+            while faces.get(index).is_some_and(|(_, rect)| if horizontal { rect.right() <= offset } else { rect.bottom() <= offset }) {
+                index += 1;
+            }
+            first.push(index);
+        }
+        Self { layout, width, extent, band, first, faces }
+    }
+
+    pub(crate) fn face(&self, index: usize) -> Option<Rect> {
+        let slot = self.faces.binary_search_by_key(&index, |(index, _)| *index).ok()?;
+        Some(self.faces[slot].1)
+    }
+}
+
+impl QueryPage {
+    pub(crate) fn media_cells(&self, (layout, width): (ListLayout, f32)) -> std::cell::Ref<'_, MediaCells> {
+        if self.media.borrow().as_ref().is_none_or(|cells| cells.layout != layout || cells.width != width) {
+            self.media.replace(Some(MediaCells::build(self, layout, width)));
+        }
+        std::cell::Ref::map(self.media.borrow(), |cells| cells.as_ref().unwrap())
+    }
+}
+
+impl Draw<'_, '_> {
+    fn media_collection(&mut self, node: &ViewNode, rect: Rect, id: &str, cache: &QueryPage, mut plan: QueryPlan,
+        enabled: bool, controls: Vec<(usize, &ViewNode)>, batch: Option<&Value>, reserve: f32) -> f32 {
+        let ViewNode::List { layout, template, templates, collapsible_groups, empty, .. } = node else { unreachable!() };
+        let horizontal = matches!(layout, ListLayout::HorizontalStrip { .. });
+        let selectable = self.frame.batch_lists.contains(id);
+        let cells = cache.media_cells(plan.media.unwrap());
+        let height = if horizontal { cells.band } else { cells.extent };
+        let full = Rect { h: height + reserve, ..rect }.intersect(self.body);
+        let clip = Rect { h: (full.h - reserve).max(0.0), ..full };
+        let max = (cells.extent - rect.w).max(0.0);
+        let scroll = self.page.interaction.strip_offsets.get(id).copied().unwrap_or(0.0).min(max);
+        let top = if horizontal { scroll } else { (clip.y - rect.y).max(0.0) };
+        let end = top + if horizontal { clip.w } else { clip.h };
+        let start = cells.first.get((top / cells.band) as usize).copied().unwrap_or(cells.faces.len());
+        self.scene.push_clip(clip);
+        let sticky = cells.faces[start..].first().and_then(|(i, _)| cache.entries[*i].header)
+            .filter(|&i| !horizontal && cells.face(i).is_some_and(|face| face.y < top));
+        let mut sticky_y = clip.y;
+        for &(index, position) in &cells.faces[start..] {
+            if (if horizontal { position.x } else { position.y }) >= end { break; }
+            let face = Rect { x: rect.x + position.x - if horizontal { scroll } else { 0.0 },
+                y: rect.y + position.y, ..position };
+            if face.intersect(clip).w <= 0.0 || face.intersect(clip).h <= 0.0 { continue; }
+            let entry = &cache.entries[index];
+            if let Some(item) = &entry.item {
+                if !horizontal { plan.anchor.get_or_insert_with(|| (entry.key.clone(), position.y)); }
+                let key = format!("{id}/row/{}", entry.key);
+                let template = templates.iter().chain(template.as_deref()).find(|node| self.visible(node, Some(item)));
+                self.media_cell(face, &key, item, template, selectable, cache.selected.contains(&entry.key), enabled);
+                if cache.focused.as_deref() == Some(&entry.key) { ui::input::row_focus(self.scene, self.pal, face); }
+            } else if face.y >= clip.y {
+                sticky_y = sticky_y.min(face.y - 32.0);
+                self.collection_header(cache, index, face, id, *collapsible_groups);
+            }
+        }
+        if let Some(index) = sticky { self.collection_header(cache, index, Rect { y: sticky_y, ..rect }, id, *collapsible_groups); }
+        self.scene.pop_clip();
+        if cells.faces.is_empty() && let Some(empty) = empty {
+            ui::row::section_header(self.scene, self.pal, rect, &self.text(empty, None));
+        }
+        if full.h >= reserve {
+            if cache.failed.is_some() { self.collection_error(Rect { y: full.bottom() - reserve, ..rect }, id, true); }
+            if batch.is_some() { self.selection_bar(full, id, cache.selected.len(), controls, batch, enabled); }
+        }
+        if horizontal { self.frame.strips.push((id.into(), clip, scroll, max)); }
+        self.frame.collection_viewports.insert(id.into(), (clip, rect.y, 0.0, None, 0.0));
+        plan.near_end = clip.w > 0.0 && clip.h > 0.0 && cells.extent - end <= cells.band;
+        if !self.page.invokes_disabled() && !self.page.interaction.edit_composing { self.frame.queries.push(plan); }
+        if cells.faces.is_empty() && empty.is_some() { (height + reserve).max(rect.h) } else { height + reserve }
+    }
+
+    fn media_cell(&mut self, face: Rect, key: &str, item: &Value, template: Option<&ViewNode>, selectable: bool, selected: bool, enabled: bool) {
+        let hash = |item: &Value| item["hash"].as_str().unwrap_or_default().to_owned();
+        let pending = item["pending"] == true;
+        let image = if let Some(ViewNode::Item { image, action, .. }) = template {
+            if enabled && !pending && let Some(action) = action { self.bind(key, action, Some(item), Value::Null, None); }
+            image.as_ref().map_or_else(|| hash(item), |src| self.text(src, Some(item)))
+        } else { hash(item) };
+        ui::row::tile_card(self.scene, self.pal, face, &image, true, selected);
+        let parent = format!("view:media_cell:{key}");
+        ui::hit_styled(self.scene, face, "view:media_cell", key, HitHoverStyle::None);
+        if pending {
+            let progress = item["progress_text"].as_str().unwrap_or("Queued");
+            let tm = TypeRole::Meta.metrics();
+            let w = self.measure.measure_width(progress, tm.size, false, FontWeight::Regular);
+            let label = face.centered(w.min((face.w - 8.0).max(0.0)), face.h);
+            let label = if item["task_id"].is_string() && face.h <= 88.0 {
+                Rect { y: face.bottom() - 24.0, h: 20.0, ..label }
+            } else { label };
+            ui::row::section_header(self.scene, self.pal, label, progress);
+        }
+        if !pending && item["starred"] == true {
+            ui::row::tile_badge(self.scene, face, IconId::Star);
+        }
+        let target = if pending { Rect::new(face.right() - 44.0, face.y, 44.0, 44.0) }
+            else { Rect::new(face.x, face.bottom() - 44.0, 44.0, 44.0) };
+        let slot = json!([item["task_id"], item["slot_id"]]).to_string();
+        let check = format!("view:query_select:{key}");
+        let cancel = format!("view:cancel_slot:{slot}");
+        let shown = self.touch() || selected || self.scene.motion(&parent).hover > 0.0
+            || self.scene.motion(if pending { &cancel } else { &check }).hover > 0.0;
+        if (selectable && !pending || pending && item["task_id"].is_string())
+            && shown && face.w >= target.w && face.h >= target.h {
+            let button = target.centered(24.0, 24.0);
+            let pal = ui::row::tile_action_plate(self.scene, self.pal, button, selected);
+            if pending {
+                ui::button::page_icon_button(self.scene, &pal, button, ButtonKind::Ghost.style(), Some(IconId::X),
+                    ButtonHit { target: Some(target), ..ButtonHit::new(if enabled { "view:cancel_slot" } else { "" }, &slot) }, "Cancel");
+            } else {
+                ui::toggle::option_checkbox(self.scene, &pal, target.centered(14.0, 14.0), selected);
+                if enabled { ui::hit(self.scene, target, "view:query_select", key); }
+            }
+        }
     }
 }

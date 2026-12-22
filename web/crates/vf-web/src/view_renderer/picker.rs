@@ -79,6 +79,7 @@ impl Draw<'_, '_> {
         let max = cache.map_or(0.0, |page| (page.height(h) - list.h).max(0.0));
         let scroll = state.scroll.min(max);
         let plan = QueryPlan {
+            selection_id: None, media: None,
             id: cache_id.clone(), tool: query.tool.clone(), args, height: h, key: None,
             group_by: (master_groups.is_some() && group.is_none() && !two).then(|| "$item.group".into()),
             doc: Arc::clone(&self.doc), local: self.local.clone(),

@@ -171,7 +171,7 @@ impl VfWebApp {
             && self.page_run_allowed(plugin)
             && let Ok((task_id, slot_id)) = serde_json::from_str(payload)
         {
-            intents.push(ClientIntent::CancelGlobalPluginTask { plugin_id: plugin.clone(), task_id, slot_id: Some(slot_id) });
+            intents.push(ClientIntent::CancelGlobalPluginTask { plugin_id: plugin.clone(), task_id, slot_id });
         }
     }
 
@@ -180,8 +180,8 @@ impl VfWebApp {
         let instance = self.page_runs.iter().find_map(|(instance, run)| matches!(run, PageRun::Task { plugin: owner, op, id, .. }
             if owner == plugin && (op == request || id.as_deref() == Some(request))).then(|| instance.clone()));
         let task = payload["task_id"].as_str().filter(|_| status == 200);
-        let ended = task.is_some_and(|task| !matches!(payload["status"].as_str(), Some("queued" | "running"))
-            || self.task_has_receipt(plugin, task));
+        let seen = task.is_some_and(|task| self.task_has_receipt(plugin, task));
+        let ended = seen || task.is_some() && !matches!(payload["status"].as_str(), Some("queued" | "running"));
         let run = instance.as_ref().and_then(|instance| self.page_runs.get_mut(instance));
         let Some(task) = task else {
             match run {
@@ -201,7 +201,7 @@ impl VfWebApp {
             }
             if ended {
                 self.page_runs.remove(&instance.unwrap_or_default());
-                self.mark_plugin_done(plugin);
+                if !seen { self.mark_plugin_done(plugin); }
             }
         }
         self.read_tasks_after(plugin, 0);
@@ -738,10 +738,43 @@ mod tests {
         let request = asks(&mut app).remove(0);
         let rows: Vec<_> = (0..64).map(|row| json!({"task_id":format!("t{row}"),"created_ms":99 - row,"attachments":[]})).collect();
         view_reply(&mut app, request, 200, json!({"recent_receipts":rows}));
+        let mut old = receipt("old");
+        old["created_ms"] = json!(1);
+        for cancelled in [true, false] {
+            old["summary"]["task"]["cancelled"] = json!(cancelled);
+            patch(&mut app, json!([]), json!([old]));
+        }
+        assert_eq!(app.state.plugin_view_data["audio"]["recent_receipts"].as_array().unwrap().last().unwrap()["task_id"], "old");
         app.page_frame.receipts = true;
         app.finish_plugin_frame();
         assert!(matches!(app.frame_intents.as_slice(), [ClientIntent::PluginReceipts { session_uid, before_ms, before_node_id: None,
             before_task_id: Some(task), .. }] if session_uid.is_empty() && before_ms == "36" && task == "t63"), "{:?}", app.frame_intents);
+    }
+
+    #[test]
+    fn a_terminal_patch_stops_an_in_flight_view_read_and_a_late_submit_stays_read() {
+        for status in [0, 401, 503] {
+            let mut app = app();
+            app.set_reduced_motion(true);
+            app.start_page_run(run(), &mut Vec::new());
+            patch(&mut app, json!([task("t1", Some(12))]), json!([]));
+            let first = asks(&mut app).remove(0);
+            let read = view_reply(&mut app, first, 200, json!({"active_tasks":[task("t1", Some(12))]}));
+            assert!(read.is_empty());
+            app.now_ms += 1_000;
+            let pending = asks(&mut app).remove(0);
+            patch(&mut app, json!([]), json!([receipt("t1")]));
+            assert!(view_reply(&mut app, pending, status, json!({})).is_empty());
+            assert_eq!(app.next_task_read(), None, "status {status}");
+            assert!(app.needs_rerender, "the terminal update still needs one frame");
+            app.render_frame(1080.0, 740.0, 2.0);
+            assert_eq!(app.compute_next_timer_ms(), None, "status {status}");
+            app.set_global_route(None);
+            assert!(reply(&mut app, "analyze-1", 200, json!({"task_id":"t1","status":"running"})).is_empty());
+            assert!(app.global.unread_plugin_done.is_empty());
+            app.render_frame(1080.0, 740.0, 2.0);
+            assert_eq!(app.compute_next_timer_ms(), None);
+        }
     }
 
     #[test]

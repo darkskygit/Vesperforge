@@ -467,6 +467,8 @@ const member = { session_uid: "member", team_id: 7 };
 test("HTTP intent fences reject stale requests and replies at each address scope", async () => {
   const cases = [
     [{ kind: "fetch_fs_dirs", seq: 1 }, ["generation"], "fs_dirs_loaded"],
+    ...["plugin_view_state", "plugin_receipts", "plugin_query", "plugin_ui_call"].map((kind) =>
+      [{ kind, ...session, plugin_id: "plugin", request: "view-request" }, ["generation"], "plugin_reply"]),
     [{ kind: "submit_global_plugin_task", plugin_id: "plugin", op_id: "op" }, [], "plugin_reply"],
     [{ kind: "cancel_global_plugin_task", plugin_id: "plugin", task_id: "task" }, [], "plugin_reply"],
     [{ kind: "revoke_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],

@@ -189,18 +189,57 @@ pub enum ItemStatus {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ListLayout {
     #[default]
     Rows,
     Tiles,
     HeroTiles,
+    HorizontalStrip { #[serde(default = "fixed_u16::<72>")] height_px: u16 },
+    JustifiedRows { #[serde(default = "fixed_u16::<180>")] target_height_px: u16 },
+}
+
+impl Serialize for ListLayout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Rows => serializer.serialize_str("rows"),
+            Self::Tiles => serializer.serialize_str("tiles"),
+            Self::HeroTiles => serializer.serialize_str("hero_tiles"),
+            _ => Self::serialize(self, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ListLayout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = match Value::deserialize(deserializer)? {
+            Value::String(kind) => serde_json::json!({"kind":kind}),
+            value => value,
+        };
+        Self::deserialize(value).map_err(serde::de::Error::custom)
+    }
 }
 
 impl ListLayout {
-    pub fn is_tiles(self) -> bool {
-        !matches!(self, Self::Rows)
-    }
+    pub fn is_tiles(self) -> bool { matches!(self, Self::Tiles | Self::HeroTiles) }
+    pub fn is_media(self) -> bool { matches!(self, Self::HorizontalStrip { .. } | Self::JustifiedRows { .. }) }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageMode {
+    #[default]
+    Images,
+    Samples,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AspectBoxSpec {
+    pub width_expr: String,
+    pub height_expr: String,
+    pub boxes_expr: String,
+    pub on_select: Option<ViewAction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +395,8 @@ pub enum ViewNode {
         surface: SurfaceStyle,
         #[serde(default)]
         layout: ListLayout,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         template: Option<Box<ViewNode>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -453,6 +494,22 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "is_default")]
         multiple: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
+    Stage {
+        images_expr: String,
+        selection_list: Option<String>,
+        #[serde(default)]
+        mode: StageMode,
+        overlay: Option<AspectBoxSpec>,
+        on_select: Option<ViewAction>,
+        when: Option<String>,
+    },
+    AspectBox {
+        width_expr: String,
+        height_expr: String,
+        boxes_expr: String,
+        on_select: Option<ViewAction>,
         when: Option<String>,
     },
     Caption {
@@ -566,7 +623,7 @@ impl ViewNode {
     pub fn when(&self) -> Option<&str> {
         match self {
             Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
-            | Self::Text { when, .. } | Self::SegmentedText { when, .. } | Self::Picker { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
+            | Self::Stage { when, .. } | Self::AspectBox { when, .. } | Self::Text { when, .. } | Self::SegmentedText { when, .. } | Self::Picker { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
             | Self::Input { when, .. } | Self::Choice { when, .. } | Self::TagGroup { when, .. } => when.as_deref(),
             Self::Notice(notice) => notice.when.as_deref(),
             _ => None,
@@ -583,6 +640,8 @@ impl ViewNode {
             Self::Text { .. } => "text",
             Self::SegmentedText { .. } => "segmented_text",
             Self::Picker { .. } => "picker",
+            Self::Stage { .. } => "stage",
+            Self::AspectBox { .. } => "aspect_box",
             Self::Caption { .. } => "caption",
             Self::Image { .. } => "image",
             Self::Toggle { .. } => "toggle",
@@ -648,7 +707,7 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
     }
     for (i, node) in spec.sidebar.iter().enumerate() {
         check_node(node, &format!("/sidebar/{i}"),
-            &["section", "list", "item", "field", "image", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"],
+            &["section", "list", "item", "field", "image", "stage", "aspect_box", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"],
             1, &mut counts, &tools)?;
     }
     if let Some(footer) = &spec.footer {
@@ -806,11 +865,20 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls_limit(actions, 4, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
-                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"], counts)?;
+                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "stage", "aspect_box", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"], counts)?;
             }
         }
         ViewNode::List { source, key, empty, group_by, group_meta, layout, template, templates,
-            query, selection_bar, expanded_key, expanded_body, .. } => {
+            query, selection_bar, selection_id, expanded_key, expanded_body, .. } => {
+            if selection_id.as_ref().is_some_and(|id| !layout.is_media() || id.trim().is_empty()) {
+                return Err(invalid(path, "expected a nonempty selection ID on a media layout"));
+            }
+            if layout.is_media() && (query.is_none() || expanded_key.is_some() || !expanded_body.is_empty()) {
+                return Err(invalid(path, "media layouts require a query and have no expanded row body"));
+            }
+            if matches!(layout, ListLayout::HorizontalStrip { height_px: 0 } | ListLayout::JustifiedRows { target_height_px: 0 }) {
+                return Err(invalid(path, "expected a positive layout height"));
+            }
             if let Some(query) = query {
                 if query.tool.trim().is_empty() || !tools(&query.tool).2 {
                     return Err(invalid(&format!("{path}/query/tool"), "expected a read tool without confirmation"));
@@ -832,7 +900,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 if let Some(expr) = expr { binding(expr, name)?; }
             }
             text(empty.as_deref(), "empty")?;
-            if template.is_none() && templates.is_empty() {
+            if !layout.is_media() && template.is_none() && templates.is_empty() {
                 return Err(invalid(&format!("{path}/templates"), "expected a row template"));
             }
             if let Some(template) = template {
@@ -843,7 +911,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                     return Err(invalid(&format!("{path}/template/title"), "expected a data binding"));
                 }
             }
-            let kinds: &[_] = if layout.is_tiles() { &["item"] }
+            let kinds: &[_] = if layout.is_tiles() || layout.is_media() { &["item"] }
                 else { &["field", "item", "notice", "text", "segmented_text", "caption", "tag_group"] };
             for (i, template) in templates.iter().enumerate() {
                 child(template, &format!("templates/{i}"), kinds, counts)?;
@@ -881,6 +949,22 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             binding(value, "value")?;
         }
         ViewNode::SegmentedText { segments, .. } => binding(segments, "segments")?,
+        ViewNode::Stage { images_expr, overlay, on_select, .. } => {
+            binding(images_expr, "images_expr")?;
+            if let Some(on_select) = on_select { action(on_select, "on_select")?; }
+            if let Some(boxes) = overlay {
+                binding(&boxes.width_expr, "overlay/width_expr")?;
+                binding(&boxes.height_expr, "overlay/height_expr")?;
+                binding(&boxes.boxes_expr, "overlay/boxes_expr")?;
+                if let Some(on_select) = &boxes.on_select { action(on_select, "overlay/on_select")?; }
+            }
+        }
+        ViewNode::AspectBox { width_expr, height_expr, boxes_expr, on_select, .. } => {
+            binding(width_expr, "width_expr")?;
+            binding(height_expr, "height_expr")?;
+            binding(boxes_expr, "boxes_expr")?;
+            if let Some(on_select) = on_select { action(on_select, "on_select")?; }
+        }
         ViewNode::Picker { selected_label, selected_summary, query, master_groups, preview, on_select, .. } => {
             if query.tool.trim().is_empty() || !tools(&query.tool).2 {
                 return Err(invalid(&format!("{path}/query/tool"), "expected a read tool without confirmation"));

@@ -123,14 +123,16 @@ impl Draw<'_, '_> {
     pub(super) fn footer_parts(&mut self, rect: Rect, summary: &str, parts: &[ViewFooterSegment]) {
         let tm = TypeRole::Meta.metrics();
         let summary_tm = TypeRole::Ui.metrics();
-        let y = rect.y + (rect.h + summary_tm.line_height - tm.line_height) * 0.5;
+        let hit_height = if self.touch() { 44.0 } else { 28.0 };
+        let y = rect.bottom() - hit_height * 0.5 - tm.line_height * 0.5;
         ui::label(self.scene, rect.x, y - summary_tm.line_height, summary, self.pal.fg1,
             summary_tm, FontWeight::Regular, rect.w);
         let mut x = rect.x;
         for (i, part) in parts.iter().enumerate() {
-            let text = self.text(&part.text, None);
+            let text = crate::tokens::truncate_end(self.measure, &self.text(&part.text, None), tm.size,
+                false, FontWeight::Regular, rect.right() - x);
+            if text.is_empty() { break; }
             let w = self.measure.measure_width(&text, tm.size, false, FontWeight::Regular);
-            if x + w > rect.right() { break; }
             let id = format!("footer/detail/{i}");
             let click = part.action.as_ref().is_some_and(|action| self.bind(&id, action, None, Value::Null, None));
             let ink = match part.tone {
@@ -140,8 +142,12 @@ impl Draw<'_, '_> {
                 _ if click => self.pal.fg1,
                 _ => self.pal.fg3,
             };
+            if click {
+                let face = Rect::new(x, rect.bottom() - hit_height, w, hit_height);
+                ui::menu::menu_row_hover(self.scene, self.pal, face, &format!("view:button:{id}"));
+                ui::hit_styled(self.scene, face, "view:button", id, HitHoverStyle::None);
+            }
             ui::label(self.scene, x, y, &text, ink, tm, FontWeight::Regular, w);
-            if click { ui::hit(self.scene, Rect::new(x, y - 3.0, w, tm.line_height + 6.0), "view:button", id); }
             x += w + 12.0;
         }
     }

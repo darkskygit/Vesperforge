@@ -8,6 +8,7 @@ use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
 use crate::tokens::{M_MOVE, Palette2026, RectExt, TOUCH_TARGET, TypeRole, truncate_end};
+use crate::ui::image_canvas::{COMPARE_GAP, ImageGeometry, compare_cell, compare_columns, pan_fraction};
 use crate::ui::media::{VIEWER_TITLE_H, viewer_caption, viewer_cell, viewer_footer_top, viewer_navigation};
 use crate::ui::{META_GAP, block_hits, hit_styled, hit_with_tooltip, lerp_rect};
 
@@ -42,55 +43,6 @@ struct ViewerLayout {
     viewport: Rect,
     narrow: bool,
     coarse: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ImageGeometry {
-    cell: Rect,
-    natural: (f32, f32),
-    fit_scale: f32,
-}
-
-impl ImageGeometry {
-    fn size(self, k: f32) -> (f32, f32) {
-        let scale = self.fit_scale * k;
-        (self.natural.0 * scale, self.natural.1 * scale)
-    }
-
-    fn overflow(self, k: f32) -> (f32, f32) {
-        let (w, h) = self.size(k);
-        ((w - self.cell.w).max(0.0), (h - self.cell.h).max(0.0))
-    }
-
-    fn image(self, k: f32, pan: (f32, f32)) -> Rect {
-        let (w, h) = self.size(k);
-        let (ox, oy) = self.overflow(k);
-        Rect::new(
-            self.cell.x + (self.cell.w - w) * 0.5 + pan.0 * ox,
-            self.cell.y + (self.cell.h - h) * 0.5 + pan.1 * oy,
-            w,
-            h,
-        )
-    }
-}
-
-const COMPARE_GAP: f32 = 8.0;
-
-fn compare_columns(avail: Rect, count: usize) -> usize {
-    if count == 2 && avail.w < avail.h { 1 } else { 2 }
-}
-
-fn compare_cell(avail: Rect, count: usize, slot: usize) -> Rect {
-    let columns = compare_columns(avail, count);
-    let rows = count.div_ceil(columns);
-    let w = ((avail.w - (columns - 1) as f32 * COMPARE_GAP) / columns as f32).max(1.0);
-    let h = ((avail.h - (rows - 1) as f32 * COMPARE_GAP) / rows as f32).max(1.0);
-    Rect::new(avail.x + (slot % columns) as f32 * (w + COMPARE_GAP),
-        avail.y + (slot / columns) as f32 * (h + COMPARE_GAP), w, h)
-}
-
-fn pan_fraction(pixels: f32, overflow: f32) -> f32 {
-    if overflow > 0.0 { (pixels / overflow).clamp(-0.5, 0.5) } else { 0.0 }
 }
 
 /// The open viewer. Empty `items` means closed.

@@ -36,7 +36,7 @@ use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, validate_
 
 /// Where a receipt stands in a list. A global task has a task ID and no call, and in one
 /// millisecond the calls of chats come first.
-fn receipt_place(receipt: &Value) -> Option<(i64, Option<i64>, Option<String>)> {
+pub(crate) fn receipt_place(receipt: &Value) -> Option<(i64, Option<i64>, Option<String>)> {
     let (call, task) = (receipt["call_node_id"].as_i64(), receipt["task_id"].as_str());
     (call.is_some() || task.is_some()).then(|| Some((receipt["created_ms"].as_i64()?, call, task.map(str::to_owned))))?
 }

@@ -1,6 +1,7 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 use serde::Deserialize;
 use crate::tokens::RectExt;
+use vf_harness_proto::view::ListLayout;
 use super::*;
 
 #[derive(Clone)]
@@ -9,7 +10,9 @@ pub(crate) struct QueryPlan {
     pub tool: String,
     pub args: Value,
     pub height: f32,
+    pub media: Option<(ListLayout, f32)>,
     pub key: Option<String>,
+    pub selection_id: Option<String>,
     pub group_by: Option<String>,
     pub doc: Arc<Value>,
     pub local: Value,
@@ -23,6 +26,8 @@ pub(crate) struct QueryPlan {
 #[derive(Default)]
 pub(crate) struct QueryPage {
     pending: Option<(String, bool)>,
+    pub(crate) media: std::cell::RefCell<Option<crate::view_renderer::collection::MediaCells>>,
+    selection_anchor: Option<String>,
     plan: Option<QueryPlan>,
     dirty: bool,
     pub failed: Option<bool>,
@@ -52,6 +57,17 @@ impl QueryEntry {
 }
 
 impl QueryPage {
+    pub(crate) fn selection_id(&self) -> Option<&str> {
+        self.plan.as_ref()?.selection_id.as_deref()
+    }
+
+    pub(super) fn invalidate_media(&mut self) {
+        if self.plan.as_ref().is_some_and(|plan| plan.sources.iter().any(|source| source == "receipts.media")) {
+            self.dirty = true;
+            self.pending = None;
+        }
+    }
+
     pub(super) fn invalidate(&mut self, patch: &PluginViewPatch) {
         let collection = self.plan.as_ref().and_then(|plan| plan.args["collection"].as_str());
         let Some(plan) = &self.plan else { return; };
@@ -78,6 +94,7 @@ impl QueryPage {
         self.entries.last().map_or(0.0, |entry| entry.top + entry.height(row))
     }
     fn apply(&mut self, plan: &QueryPlan, reply: QueryReply, append: bool) {
+        self.media.get_mut().take();
         if !append {
             self.entries.clear();
             self.indices.clear();
@@ -204,6 +221,7 @@ impl VfWebApp {
                     .ne(plan.args.as_object().into_iter().flatten().filter(|(k, _)| *k != "collapsed_groups")))
             {
                 cache.selected.clear();
+                cache.selection_anchor = None;
             }
             let refresh = std::mem::take(&mut cache.dirty);
             let retry = std::mem::take(&mut cache.retry).then(|| cache.failed.take()).flatten();
@@ -245,8 +263,9 @@ impl VfWebApp {
             && let Some((key, old_top)) = &plan.anchor && let Some(index) = cache.indices.get(key) {
             let extra = plan.expansion.as_ref().and_then(|(key, height)| cache.indices.get(key)
                 .filter(|at| *at < index).map(|_| *height)).unwrap_or_default();
-            let delta = cache.entries[*index].top + extra - old_top;
-            self.scroll_query_by(plan.sidebar, delta);
+            let new_top = plan.media.and_then(|media| cache.media_cells(media).face(*index))
+                .map_or_else(|| cache.entries[*index].top + extra, |face| face.y);
+            self.scroll_query_by(plan.sidebar, new_top - old_top);
         }
         self.needs_rerender = true;
     }
@@ -316,6 +335,7 @@ impl VfWebApp {
 
     pub(crate) fn picker_key(&mut self, key: &str, intents: &mut Vec<ClientIntent>) -> bool {
         let Some(picker) = &mut self.page_interaction.picker else { return false; };
+        if matches!(key, " " | "Space" | "Spacebar") { return !picker.search_focused; }
         if !matches!(key, "/" | "ArrowDown" | "ArrowUp" | "Enter" | "Tab") { return false; }
         if picker.composing { return true; }
         self.needs_rerender = true;
@@ -396,17 +416,39 @@ impl VfWebApp {
     }
 
     pub(crate) fn clear_query_selection(&mut self, id: &str) {
-        if let Some(page) = self.plugin_views.queries.get_mut(id) { page.selected.clear(); }
+        if let Some(page) = self.plugin_views.queries.get_mut(id) {
+            page.selected.clear();
+            page.selection_anchor = None;
+        }
     }
 
     pub(crate) fn toggle_query_selection(&mut self, payload: &str) {
-        if let Some((id, key)) = payload.split_once("/row/")
-            && let Some(page) = self.plugin_views.queries.get_mut(id)
-            && page.indices.contains_key(key)
-            && page.plan.as_ref().is_some_and(|plan| page.can_select(plan)) {
-            if !page.selected.remove(key) { page.selected.insert(key.into()); }
-            self.page_interaction.query_focus = Some(id.into());
+        self.select_query_pointer(payload, false);
+    }
+
+    pub(crate) fn select_query_pointer(&mut self, payload: &str, shift: bool) {
+        let Some((id, key)) = payload.split_once("/row/") else { return; };
+        let Some(page) = self.plugin_views.queries.get_mut(id) else { return; };
+        let Some(&index) = page.indices.get(key) else { return; };
+        if !self.page_frame.batch_lists.contains(id) { return; }
+        if page.entries[index].item.as_ref().is_some_and(|item| item["pending"] == true) { return; }
+        let Some(plan) = page.plan.as_ref().filter(|plan| page.can_select(plan)) else { return; };
+        let strip = matches!(plan.media, Some((ListLayout::HorizontalStrip { .. }, _)));
+        if shift && matches!(plan.media, Some((ListLayout::JustifiedRows { .. }, _)))
+            && let Some(start) = page.selection_anchor.as_ref().and_then(|key| page.indices.get(key)).copied()
+        {
+            let keys = page.entries[start.min(index)..=start.max(index)].iter()
+                .filter(|row| row.item.as_ref().is_some_and(|item| item["pending"] != true))
+                .map(|row| row.key.clone());
+            page.selected.extend(keys);
+        } else {
+            if !page.selected.remove(key) && (!strip || page.selected.len() < 4) { page.selected.insert(key.into()); }
+            page.selection_anchor = Some(key.into());
         }
+        page.focused = Some(key.into());
+        self.page_interaction.query_focus = Some(id.into());
+        self.page_interaction.focus = None;
+        self.needs_rerender = true;
     }
 
     pub(crate) fn query_key(&mut self, key: &str, intents: &mut Vec<ClientIntent>) -> bool {
@@ -425,7 +467,9 @@ impl VfWebApp {
         let current = page.focused.as_ref().and_then(|key| page.indices.get(key)).copied();
         if key == "Enter" && let Some(index) = current {
             let payload = format!("{id}/row/{}", page.entries[index].key);
-            self.activate_query_row(&payload, intents);
+            if page.plan.as_ref().is_some_and(|plan| plan.media.is_some()) && self.page_action(&payload).is_none() {
+                self.toggle_query_selection(&payload);
+            } else { self.activate_query_row(&payload, intents); }
             return true;
         }
         if key == " " && let Some(index) = current && self.page_frame.batch_lists.contains(&id) {
@@ -433,19 +477,32 @@ impl VfWebApp {
             self.toggle_query_selection(&payload);
             return true;
         }
-        let next = match key {
-            "ArrowDown" => (current.map_or(0, |i| i + 1)..page.entries.len()).find(|&i| page.entries[i].item.is_some()),
-            "ArrowUp" => (0..current.unwrap_or(page.entries.len())).rev().find(|&i| page.entries[i].item.is_some()),
+        let Some(plan) = &page.plan else { return false; };
+        let navigable = |i: usize| page.entries[i].item.as_ref().is_some_and(|item| plan.media.is_none() || item["pending"] != true);
+        let forward = match key {
+            "ArrowDown" => true,
+            "ArrowUp" => false,
+            "ArrowRight" if plan.media.is_some() => true,
+            "ArrowLeft" if plan.media.is_some() => false,
             _ => return false,
         };
+        let next = if forward { (current.map_or(0, |i| i + 1)..page.entries.len()).find(|&i| navigable(i)) }
+            else { (0..current.unwrap_or(page.entries.len())).rev().find(|&i| navigable(i)) };
         if let Some(i) = next {
             let entry = &page.entries[i];
             page.focused = Some(entry.key.clone());
-            let y = origin + entry.top + if expanded.is_some_and(|at| i > at) { extra } else { 0.0 };
-            let top = clip.y + if entry.header.is_some() { 32.0 } else { 0.0 };
-            let delta = if y < top { y - top } else { (y + row - clip.bottom()).max(0.0) };
-            let sidebar = page.plan.as_ref().is_some_and(|plan| plan.sidebar);
-            self.scroll_query_by(sidebar, delta);
+            let face = plan.media.and_then(|media| page.media_cells(media).face(i));
+            if let Some((ListLayout::HorizontalStrip { .. }, _)) = plan.media && let Some(face) = face {
+                let scroll = self.page_interaction.strip_offsets.entry(id).or_default();
+                *scroll = scroll.clamp((face.right() - clip.w).max(0.0).min(face.x), face.x);
+            } else {
+                let offset = entry.top + if expanded.is_some_and(|at| i > at) { extra } else { 0.0 };
+                let y = origin + face.map_or(offset, |face| face.y);
+                let top = clip.y + if entry.header.is_some() { 32.0 } else { 0.0 };
+                let delta = if y < top { y - top } else { (y + face.map_or(row, |face| face.h) - clip.bottom()).max(0.0) };
+                let sidebar = plan.sidebar;
+                self.scroll_query_by(sidebar, delta);
+            }
         }
         self.needs_rerender = true;
         true
@@ -471,8 +528,8 @@ impl VfWebApp {
 #[test]
 fn plugin_query_groups_follow_reply_order_across_pinned_items_and_pages() {
     let plan = QueryPlan {
-        id: "catalog".into(), tool: "lookup".into(), args: json!({}), height: 32.0,
-        key: None, group_by: Some("$item.group".into()), doc: Arc::new(Value::Null), local: Value::Null,
+        id: "catalog".into(), tool: "lookup".into(), args: json!({}), height: 32.0, media: None,
+        key: None, selection_id: None, group_by: Some("$item.group".into()), doc: Arc::new(Value::Null), local: Value::Null,
         near_end: false, anchor: None, expansion: None, sidebar: false, sources: Vec::new(),
     };
     let mut page = QueryPage { collapsed: BTreeSet::from(["B".into(), "D".into()]), ..Default::default() };
@@ -567,16 +624,28 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     app.retry_query("s0/0");
     let (next, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
     assert_eq!(args["cursor"], "next");
+    app.render_frame(1440.0, 900.0, 1.0);
+    let previous_clip = app.page_frame.collection_viewports["s0/0"].0;
     app.queue_plugin_patch(PluginViewPatch { plugin_id:"catalog".into(), live_state:BTreeMap::from([("rev".into(), json!(2))]), ..Default::default() });
     reply(&mut app, &next, 200, json!({"content":{"items":[],"total":0}}));
     assert_eq!(app.plugin_views.queries["s0/0"].total, Some(2001));
-    let (fresh, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
+    let refreshing = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(refreshing.scene.hit_regions.iter().any(|hit| hit.action == "view:selection_bar"));
+    assert!(!refreshing.scene.hit_regions.iter().any(|hit| hit.action == "view:query_clear"));
+    assert_eq!(app.page_frame.collection_viewports["s0/0"].0, previous_clip);
+    let (fresh, args) = query(refreshing.intents);
     assert!(app.plugin_views.queries["s0/0"].selected.contains("item-0"));
     let anchor = args["anchor_item_key"].as_str().unwrap();
-    reply(&mut app, &fresh, 200, json!({"content":{"items":[{"id":anchor,"name":"Kept","group":"Group"}],"total":1}}));
-    assert!(app.global.scroll < 84.0, "scroll stays at the refreshed anchor: {}", app.global.scroll);
+    let old_top = app.plugin_views.queries["s0/0"].plan.as_ref().unwrap().anchor.as_ref().unwrap().1;
+    let before = old_top - app.global.scroll;
+    let fresh_items: Vec<_> = std::iter::once(json!({"id":anchor,"name":"Kept","group":"Group"}))
+        .chain((0..40).map(|i| json!({"id":format!("fresh-{i}"),"name":"New","group":"Group"}))).collect();
+    reply(&mut app, &fresh, 200, json!({"content":{"items":fresh_items,"total":41}}));
+    let refreshed = &app.plugin_views.queries["s0/0"];
+    assert_eq!(refreshed.entries[refreshed.indices[anchor]].top - app.global.scroll, before);
     app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":"catalog","task_receipts":[{"task_id":"t1","tool_name":"studio.generate","status":"done","created_ms":1,"summary":{},"attachments":[]}]})).unwrap());
     assert!(app.plugin_views.queries["s0/0"].dirty, "the result of a task changes the listed images");
+    app.global.scroll = 0.0;
     app.toggle_query_group("s0/0/group/Group");
     let (collapsed, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
     assert_eq!(args["collapsed_groups"], json!(["Group"]));
@@ -669,6 +738,10 @@ fn picker_debounces_composition_pages_and_restores_focus() {
     let (initial, args) = request(open).unwrap();
     assert_eq!(args["limit"], 50);
     assert_eq!(app.compute_next_timer_ms(), None);
+    app.blur_picker("s0/0");
+    assert!(app.picker_key(" ", &mut Vec::new()));
+    assert!(app.page_interaction.picker.is_some());
+    assert!(app.picker_key("Tab", &mut Vec::new()));
     app.state.set_local_value(&instance("catalog","catalog",None), "drawer", json!(true));
     let items: Vec<_> = (0..50).map(|i| json!({"id":format!("r{i}"),"label":"Recording","group":"Archive"})).collect();
     app.query_reply(&initial, 200, &json!({"items":items, "pinned_selected":[{"id":"pin","label":"Pinned","note":"Preview"}],
@@ -766,7 +839,8 @@ fn text_attribution_and_footer_scroll_use_the_page_clock() {
                 {"kind":"segmented_text","segments":"$doc.sample.parts"},
                 {"kind":"text","value":"$doc.sample.long","max_lines":1}]},
             {"kind":"section","children":vec![json!({"kind":"item","title":"More"}); 40]}],
-        "footer":{"summary":"Review","detail_items":[{"text":"Go to origin","action":{"kind":"scroll_to","target":"origin"}}],
+        "footer":{"summary":"Review","detail_items":[{"text":"Go to origin","action":{"kind":"scroll_to","target":"origin"}},
+            {"text":"A long detail ".repeat(24)}],
             "primary":{"kind":"button","label":"Done","when":"false","action":{"kind":"set_local","key":"done"}}}
     }})).unwrap();
     app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
@@ -786,7 +860,13 @@ fn text_attribution_and_footer_scroll_use_the_page_clock() {
     let frame = app.render_frame(800.0, 540.0, 1.0);
     assert!(has(&frame, "Changed") && !has(&frame, "After"));
     assert!(!frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text {text,..} if text.starts_with("XXXX"))));
-    assert!(frame.scene.hit_regions.iter().any(|hit| hit.payload == "footer/detail/0"));
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.payload == "footer/detail/0" && hit.rect.h >= 28.0));
+    app.set_input_modality(crate::state::InputModality { coarse_pointer:true, can_hover:false });
+    let phone = app.render_frame(390.0, 540.0, 2.0);
+    assert!(phone.scene.hit_regions.iter().any(|hit| hit.payload == "footer/detail/0" && hit.rect.h >= 44.0));
+    assert!(phone.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+        if text.starts_with("A long detail") && text.ends_with('…'))));
+    app.set_input_modality(crate::state::InputModality::default());
     app.handle_hit_action("view:button", "footer/detail/0", &mut Vec::new());
     app.render_frame(800.0, 540.0, 1.0);
     app.render_frame(800.0, 540.0, 1.0);
@@ -810,4 +890,99 @@ fn text_attribution_and_footer_scroll_use_the_page_clock() {
     app.render_frame(800.0, 540.0, 1.0);
     assert!(app.page_interaction.scroll_target.is_none());
     assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn media_collections_window_strip_cells_and_select_a_gallery_range() {
+    use crate::{app::UiEvent, global_stage::GlobalRoute, state::PluginRegistration};
+    use vf_gpui::{scene::{DrawCommand, IconId}, theme::ThemeMode};
+    for (horizontal, selectable) in [(true, false), (true, true), (false, true)] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        let layout = if horizontal { "horizontal_strip" } else { "justified_rows" };
+        let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"media":"receipts.media"},"spec":{"sections":[
+            {"kind":"section","children":[{"kind":"list","query":{"tool":"lookup"},
+                "layout":{"kind":layout},"group_by":"$item.group",
+                "selection_id":(horizontal && selectable).then_some("strip"),
+                "selection_bar":if horizontal { vec![] } else { vec![json!({"kind":"button","label":"Batch","action":{"kind":"set_local","key":"batch"}})] }},
+                {"kind":"stage","images_expr":"null","selection_list":"strip","when":if horizontal {"true"} else {"false"}}]}
+        ]}})).unwrap();
+        app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views: vec![view],
+            origin: vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+        app.global.catalog_loaded = true;
+        app.state.connection = ConnectionStatus::Connected;
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+        app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:None }));
+        let first = app.render_frame(1080.0, 740.0, 2.0);
+        let state = first.intents.iter().find_map(|intent| match intent {
+            ClientIntent::PluginViewState { request, .. } => Some(request.clone()), _ => None,
+        }).unwrap();
+        let request = first.intents.iter().find_map(|i| match i {
+            ClientIntent::PluginQuery { request, .. } => Some(request), _ => None,
+        }).unwrap();
+        let items: Vec<_> = (0..200).map(|i| json!({"id":format!("item-{i}"),"group":if i < 2 {"A"} else {"B"},
+            "width":800,"height":600,"hash":format!("{i:064x}"),"starred":i == 1,
+            "pending":i == 0,"task_id":"job","slot_id":"slot","progress_text":"12/28"})).collect();
+        app.query_reply(request, 200, &json!({"items":items,"total":201,"next_cursor":"next"}));
+        let frame = app.render_frame(1080.0, 740.0, 2.0);
+        let cells: Vec<_> = frame.scene.hit_regions.iter().filter(|hit| hit.action == "view:media_cell").collect();
+        assert!((3..32).contains(&cells.len()));
+        assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Icon { id: IconId::Star, .. })));
+        let cancel = frame.scene.hit_regions.iter().find(|hit| hit.action == "view:cancel_slot").unwrap();
+        let hit = vf_gpui::input::hit_test(&frame.scene.hit_regions, cancel.rect.x + 10.0, cancel.rect.y + 10.0).unwrap();
+        assert_eq!(hit.action, "view:cancel_slot");
+        assert_eq!(frame.scene.hit_regions.iter().any(|hit| hit.action == "view:query_select"), selectable);
+        app.select_query_pointer("s0/0/row/item-0", true);
+        assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
+        if horizontal {
+            let before = app.global.max_scroll;
+            app.handle_hit_action("view:media_cell", "s0/0/row/item-2", &mut Vec::new());
+            let picked = app.render_frame(1080.0, 740.0, 2.0);
+            assert_eq!(app.plugin_views.queries["s0/0"].selected.contains("item-2"), selectable);
+            assert_eq!(app.global.max_scroll, before);
+            assert!(!picked.scene.hit_regions.iter().any(|hit| hit.action == "view:selection_bar"));
+            if selectable {
+                app.select_query_pointer("s0/0/row/item-10", false);
+                let compared = app.render_frame(1080.0, 740.0, 2.0);
+                let images: Vec<_> = compared.scene.commands.iter().filter_map(|cmd| match cmd {
+                    DrawCommand::Image { hash, cover:false, .. } => Some(hash.as_str()), _ => None,
+                }).collect();
+                assert_eq!(images, [format!("{:064x}", 2), format!("{:064x}", 10)]);
+            }
+            let cancel_ink = frame.scene.all_commands().find_map(|cmd| match cmd {
+                DrawCommand::Icon { id: IconId::X, rect, .. } if rect.intersect(cancel.rect).w > 0.0
+                    && rect.intersect(cancel.rect).h > 0.0 => Some(rect.bottom()),
+                _ => None,
+            }).unwrap();
+            assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { y, text, .. }
+                if text == "12/28" && *y >= cancel_ink)));
+            assert_eq!(cells[0].rect.h, 72.0);
+            assert_eq!(cells[1].rect.x - cells[0].rect.right(), 4.0);
+            assert_eq!(cells[2].rect.x - cells[1].rect.right(), 12.0);
+            app.dispatch_ui_event(UiEvent::Wheel { x: cells[0].rect.x + 4.0, y: cells[0].rect.y + 4.0,
+                delta_x:0.0, delta_y:25_000.0, delta_mode:0 });
+            let end = app.render_frame(1080.0, 740.0, 2.0);
+            assert!(!end.scene.hit_regions.iter().any(|hit| hit.payload == "s0/0/row/item-0"));
+            assert!(end.intents.iter().any(|i| matches!(i, ClientIntent::PluginQuery { args, .. } if args["cursor"] == "next")));
+        } else {
+            app.select_query_pointer("s0/0/row/item-1", false);
+            assert!(app.query_key("ArrowDown", &mut Vec::new()) && app.query_key(" ", &mut Vec::new()));
+            app.select_query_pointer("s0/0/row/item-4", true);
+            assert_eq!(app.plugin_views.queries["s0/0"].selected,
+                BTreeSet::from(["item-1","item-2","item-3","item-4"].map(str::to_owned)));
+            app.global.scroll = 760.0;
+            app.render_frame(1080.0, 740.0, 2.0);
+            app.plugin_reply(PluginRequest::ViewState, "catalog".into(), state, 200,
+                json!({"plugin_id":"catalog","recent_media_receipts":[{"task_id":"ended"}]}), &mut Vec::new());
+            let refresh = app.render_frame(1080.0, 740.0, 2.0).intents.into_iter().find_map(|intent| match intent {
+                ClientIntent::PluginQuery { request, args, .. } => Some((request, args["anchor_item_key"].as_str()?.to_owned())),
+                _ => None,
+            }).unwrap();
+                let before = app.plugin_views.queries["s0/0"].plan.as_ref().unwrap().anchor.as_ref().unwrap().1 - app.global.scroll;
+            app.query_reply(&refresh.0, 200, &json!({"items":&items[2..],"total":198}));
+            let page = &app.plugin_views.queries["s0/0"];
+            let after = page.media_cells(page.plan.as_ref().unwrap().media.unwrap()).face(page.indices[&refresh.1]).unwrap().y - app.global.scroll;
+            assert!((after - before).abs() < 0.5);
+        }
+    }
 }

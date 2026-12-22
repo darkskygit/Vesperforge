@@ -3891,9 +3891,17 @@ mod tests {
 }
 
 
+#[cfg(not(target_arch = "wasm32"))]
+mod media;
+
 pub(crate) fn plugin_view_demo(app: &mut crate::app::VfWebApp, name: &str) {
     use crate::state::{ConnectionStatus, PluginRegistration};
     use serde_json::json;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(view) = name.strip_prefix("plugin-view-media-") {
+        media::load(app, view);
+        return;
+    }
     if name.starts_with("plugin-view-home-") || name.starts_with("plugin-view-studio-")
         || name == "plugin-view-tabs-overflow" {
         reference_plugin_demo(app, name);

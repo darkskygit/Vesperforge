@@ -4122,6 +4122,10 @@ impl VfWebApp {
     }
 
     pub(crate) fn register_plugin_layout_scrolls(&mut self) {
+        for (id, rect, offset, max) in &self.page_frame.strips {
+            self.scroll_router_regions.push(scroll_region(&format!("plugin_strip/{id}"),
+                *rect, ScrollAxes::Horizontal, *offset, *max, false));
+        }
         if let Some((rect, max)) = self.page_frame.drawer_scroll {
             self.page_interaction.drawer_offset = self.page_interaction.drawer_offset.min(max);
             self.register_scroll("plugin_drawer", rect, ScrollAxes::Vertical, self.page_interaction.drawer_offset, max, self.page_frame.inspector_resize.is_none());
@@ -4250,9 +4254,9 @@ impl VfWebApp {
 
     fn wheel_scroll(&mut self, wheel: WheelInput) {
         let mut wheel = wheel;
-        if self.scroll_router_regions.iter().rev().take_while(|region| !region.modal)
-            .any(|region| (matches!(region.id.as_str(), "attachments" | "bento")
-                || region.id.as_str() == "plugin_categories" && region.axes == ScrollAxes::Horizontal) && region.rect.contains(wheel.x, wheel.y))
+        if self.scroll_router_regions.iter().rev().find(|region| region.rect.contains(wheel.x, wheel.y))
+            .is_some_and(|region| !region.modal && (matches!(region.id.as_str(), "attachments" | "bento")
+                || region.id.as_str().starts_with("plugin_strip/") || region.id.as_str() == "plugin_categories" && region.axes == ScrollAxes::Horizontal))
             && wheel.delta_y.abs() > wheel.delta_x.abs()
         {
             (wheel.delta_x, wheel.delta_y) = (wheel.delta_y, 0.0);
@@ -4355,6 +4359,9 @@ impl VfWebApp {
             "plugin_sidebar" => self.page_interaction.sidebar_scroll = y,
             "plugin_drawer" => self.page_interaction.drawer_offset = y,
             "plugin_categories" => self.page_interaction.category_offset = x + y,
+            name if name.starts_with("plugin_strip/") => {
+                self.page_interaction.strip_offsets.insert(name["plugin_strip/".len()..].to_owned(), x);
+            }
             "plugin_tabs" => self.plugin_views.overflow_scroll = y,
             "palette" => self.palette_scroll = y,
             "mention_menu" => self.mention_menu_scroll = y,
@@ -4596,7 +4603,7 @@ impl VfWebApp {
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
         self.pointer_changed = false;
-        if self.viewer_pointer(&event) {
+        if self.viewer_pointer(&event) || self.stage_pointer(&event) {
             self.pointer_changed = true;
             self.needs_rerender = true;
             return intents;
@@ -4791,12 +4798,12 @@ impl VfWebApp {
             }
             UiEvent::TouchStart { x, y, clicks } => {
                 let press = UiEvent::PointerDown { x, y, clicks, shift: false, button: 0, touch: true };
-                if !self.viewer_pointer(&press) && !self.start_page_slide(x, y, &mut intents) {
+                if !self.viewer_pointer(&press) && !self.stage_pointer(&press) && !self.start_page_slide(x, y, &mut intents) {
                     self.touch_start(x, y, clicks);
                 }
             }
             UiEvent::TouchMove { x, y } => {
-                if self.viewer_pointer(&UiEvent::PointerMove { x, y }) {
+                if self.viewer_pointer(&UiEvent::PointerMove { x, y }) || self.stage_pointer(&UiEvent::PointerMove { x, y }) {
                     self.pointer_changed = true;
                     self.needs_rerender = true;
                     return intents;
@@ -4810,8 +4817,10 @@ impl VfWebApp {
                 }
                 if cancelled {
                     self.viewer.cancel_press();
+                    self.page_interaction.stage_press = None;
                 } else {
                     self.viewer_pointer(&UiEvent::PointerUp { x, y });
+                    self.stage_pointer(&UiEvent::PointerUp { x, y });
                 }
             }
             UiEvent::KeyDown {
@@ -5952,6 +5961,50 @@ impl VfWebApp {
             .find(|region| region.action == origin.0 && region.payload == origin.1).map(|region| region.rect));
         self.close_transient_menus("viewer:open");
         self.viewer.open_compare(items, active - start, origin, self.now_ms, compare);
+    }
+
+    fn stage_pointer(&mut self, event: &UiEvent) -> bool {
+        use crate::view_renderer::StagePress;
+        let (x, y, clicks, wheel) = match *event {
+            UiEvent::PointerDown { x, y, clicks, button: 0, .. } => (x, y, clicks, None),
+            UiEvent::Wheel { x, y, delta_y, .. } => (x, y, 0, Some(delta_y)),
+            UiEvent::PointerMove { x, y } | UiEvent::PointerUp { x, y } => {
+                let Some(press) = &self.page_interaction.stage_press else { return false; };
+                if let Some(frame) = self.page_frame.stages.get(&press.id) {
+                    self.page_interaction.stages.entry(press.id.clone()).or_default().drag(frame, press, x, y);
+                }
+                if matches!(event, UiEvent::PointerUp { .. }) { self.page_interaction.stage_press = None; }
+                return true;
+            }
+            _ => return false,
+        };
+        let Some(hit) = self.pointer_hit(x, y, false) else { return false; };
+        let divider = hit.action == "view:stage_divider";
+        let (id, index) = if divider { (hit.payload.as_str(), 0) }
+            else if hit.action == "view:stage_image" || wheel.is_some() && hit.action == "view:button"
+                && hit.payload.contains("/overlay/box/")
+            {
+                let Some((id, tail)) = hit.payload.rsplit_once("/image/") else { return false; };
+                let Some(index) = tail.split('/').next().and_then(|index| index.parse().ok()) else { return false; };
+                (id, index)
+            } else { return false; };
+        let id = id.to_owned();
+        let Some(frame) = self.page_frame.stages.get(&id) else { return false; };
+        let Some(&cell) = frame.cells.get(index) else { return false; };
+        self.page_interaction.stage_focus = Some(id.clone());
+        let state = self.page_interaction.stages.entry(id.clone()).or_default();
+        if let Some(delta) = wheel {
+            let container = self.scroll_router_regions.iter().rev().find(|region| region.rect.contains(x, y));
+            if !state.zoomed() && container.is_some_and(|region| region.max_y > 0.0) { return false; }
+            state.wheel(cell, frame.dpr, x, y, delta);
+        } else if clicks == 2 && !divider {
+            state.toggle_zoom();
+        } else {
+            let (ox, oy) = cell.overflow(state.scale(cell, frame.dpr));
+            if !divider && (!state.zoomed() || ox <= 0.0 && oy <= 0.0) { return false; }
+            self.page_interaction.stage_press = Some(StagePress { id, index, x, y, pan: state.pan, divider });
+        }
+        true
     }
 
     /// Pointer input over the open viewer: a press on the image, its drag and the wheel.

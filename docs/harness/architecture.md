@@ -437,10 +437,36 @@ A collection `query` runs a read tool without confirmation and keeps its cursor 
 in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. Changing filters or dispatching a batch action clears the selection.
 
 A `picker` queries only while open and sends `q`, `limit: 50`, optional `group` and `cursor`.
+The reply supplies `items` and `total` and can include `pinned_selected`, `groups` with counts and `next_cursor`.
 Preview nodes bind the highlighted item. `on_select` receives the row as `$item` and its key as `$local.value`.
+A picker with `multiple = true` stays open after selection so the action can update the current set.
 
 `segmented_text` binds segments with IDs, text, optional source labels, actions and UTF-8 cut offsets.
 Both text nodes support `max_lines`. Footer `detail_items` can use `scroll_to` to target an `anchor_id`.
+
+A `stage` binds `images_expr` to up to four objects with `hash`, pixel `width` and `height`,
+and optional `id` and `label`. The default `images` mode shares zoom and pan across its images.
+With two images, Wipe or C switches between separate cells and a movable divider over the images.
+When the image fits, touch drags scroll the page and the wheel scrolls any scrollable container.
+The divider takes its own drag, and a double tap switches between Fit and 100%.
+In `samples` mode each labelled cell can dispatch `on_select` with its row as `$item` and its ID as
+`$local.value`. A stage can name a collection's `selection_id` in `selection_list` to compare up to
+four selected images in collection order whenever the collection has at least two.
+
+An `aspect_box` evaluates `width_expr` and `height_expr` and fits their aspect ratio into its frame.
+Its `boxes_expr` yields objects with `id`, `x`, `y`, `w`, `h` in normalized coordinates, and optional
+`label`, `selected` and `tone`. The `warning` tone uses an amber dashed outline. `on_select` receives
+the box as `$item` and its ID as `$local.value`. A stage can put the same fields inside `overlay`
+and evaluate them for each image as `$item` when Regions is enabled.
+
+Paged lists can set `layout = { kind = "horizontal_strip", height_px = 72 }` for a filmstrip
+or `layout = { kind = "justified_rows", target_height_px = 180 }` for a gallery. Both use
+`hash`, `width` and `height` from each row. An optional item template supplies an image binding
+or a click action. The strip keeps cells at least 64 px high and separates groups by 12 px and entries in the same group by 4 px.
+A `pending = true` row stays outside selection and can supply `progress_text` and a `task_id`
+with optional `slot_id` for cancellation. A `selection_id` or `selection_bar` enables selection.
+The strip allows four selected cells. The gallery pins headings, marks `starred` rows and supports
+Shift-click ranges. On refresh, `anchor_item_key` lets the tool include the visible item.
 
 An item template that declares `leading` reserves an icon slot in every row. The slot stays
 blank when the icon name is empty or unknown. `leading` accepts these icon names from `IconId::ALL`.

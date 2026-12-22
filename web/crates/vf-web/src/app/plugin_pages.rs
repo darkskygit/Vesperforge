@@ -7,7 +7,7 @@ use vf_harness_proto::{events::{PluginViewPatch, ServiceHealthView}, expr::{Eval
 use super::VfWebApp;
 use crate::{
     inspector::RightStageMode,
-    state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone, merge_receipts},
+    state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone, merge_receipts, receipt_place},
     view_renderer::{ViewButtonAction, document, instance},
 };
 
@@ -57,6 +57,7 @@ pub(crate) struct Confirmation {
 
 #[derive(Default)]
 struct ReceiptPage {
+    cursor: Option<(i64, Option<i64>, Option<String>)>,
     request: Option<String>,
     more: bool,
     retry_on_scroll: bool,
@@ -384,9 +385,7 @@ impl VfWebApp {
             return;
         }
         if !page.more || page.request.is_some() || page.retry_on_scroll { return; }
-        let Some(last) = self.state.plugin_view_data[&plugin]["recent_receipts"].as_array().and_then(|rows| rows.last()) else { return; };
-        let Some(ms) = last["created_ms"].as_i64() else { return; };
-        let (node, task) = (last["call_node_id"].as_i64(), last["task_id"].as_str().map(str::to_owned));
+        let Some((ms, node, task)) = page.cursor.clone() else { return; };
         let request = self.state.next_op_id();
         page.request = Some(request.clone());
         self.frame_intents.push(ClientIntent::PluginReceipts { session_uid: session, plugin_id: plugin,
@@ -405,6 +404,12 @@ impl VfWebApp {
                         self.plugin_views.run_after_edit = None;
                         self.page_run_error(Some("Could not read the saved settings".into()));
                     }
+                    if status == 401 {
+                        self.plugin_views.task_reads.remove(&plugin);
+                        return;
+                    }
+                    let active = replay.active_tasks.as_ref().map_or_else(|| self.has_global_task(&plugin), |tasks| !tasks.is_empty());
+                    if !replay.task_receipts.is_empty() && !active { return; }
                     if tasks { self.plugin_views.task_reads.insert(plugin, self.now_ms.saturating_add(1_000)); }
                     else { self.read_tasks_after(&plugin, 1_000); }
                     return;
@@ -420,6 +425,7 @@ impl VfWebApp {
                     return;
                 }
                 page.more = payload.as_array().is_some_and(|rows| rows.len() == RECEIPT_PAGE);
+                page.cursor = payload.as_array().and_then(|rows| rows.last()).and_then(receipt_place);
                 if status == 200 && let Some(data) = self.state.plugin_view_data.get_mut(&plugin) {
                     merge_receipts(&mut data["recent_receipts"], payload);
                 }
@@ -542,11 +548,21 @@ impl VfWebApp {
 
     fn apply_plugin_view_state(&mut self, plugin: String, mut payload: Value, replay: PluginViewPatch) {
         let before = self.listed_tasks(&plugin);
+        let current = self.active_plugin() == Some(plugin.as_str());
         let data = self.state.plugin_view_data.entry(plugin.clone()).or_insert_with(|| json!({}));
+        if current && self.state.session.is_none() && (payload["recent_media_receipts"] != data["recent_media_receipts"]
+            || payload["recent_receipts"].as_array().is_some_and(|fresh| fresh.iter().any(|receipt|
+                !data["recent_receipts"].as_array().is_some_and(|saved| saved.contains(receipt)))))
+        {
+            for page in self.plugin_views.queries.values_mut() { page.invalidate_media(); }
+        }
         let saved = std::mem::take(&mut data["recent_receipts"]);
         let fresh = payload["recent_receipts"].as_array().is_some_and(|rows| rows.len() == RECEIPT_PAGE);
         let page = self.plugin_views.pages.entry(plugin.clone()).or_default();
-        if saved.as_array().is_none_or(|rows| rows.len() < RECEIPT_PAGE) { page.more = fresh; }
+        if page.cursor.is_none() {
+            page.more = fresh;
+            page.cursor = payload["recent_receipts"].as_array().and_then(|rows| rows.last()).and_then(receipt_place);
+        }
         merge_receipts(&mut payload["recent_receipts"], saved);
         if let Ok(health) = serde_json::from_value::<ServiceHealthView>(payload["service_health"].clone()) {
             self.state.boundary.service_health(&plugin, health);

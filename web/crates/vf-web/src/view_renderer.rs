@@ -16,9 +16,11 @@ use crate::{
     ui::{self, ButtonHit, ButtonKind, status::StatusDot, toggle::ControlSurface},
 };
 
-mod collection;
+pub(crate) mod collection;
 mod picker;
 mod text;
+mod stage;
+pub(crate) use stage::{StageFrame, StagePress, StageState};
 pub(crate) use picker::PickerState;
 mod layout;
 
@@ -109,6 +111,10 @@ impl InputKind {
 
 #[derive(Default)]
 pub(crate) struct PageInteraction {
+    pub stages: BTreeMap<String, StageState>,
+    pub stage_press: Option<StagePress>,
+    pub stage_focus: Option<String>,
+    pub strip_offsets: BTreeMap<String, f32>,
     pub picker: Option<PickerState>,
     pub scroll_target: Option<(String, Option<u64>)>,
     pub menu: Option<String>,
@@ -176,6 +182,8 @@ impl PageRunPhase {
 
 #[derive(Default)]
 pub(crate) struct PageFrame {
+    pub stages: BTreeMap<String, StageFrame>,
+    pub strips: Vec<(String, Rect, f32, f32)>,
     pub picker_popup: Option<Rect>,
     pub picker_scroll: Option<(Rect, f32)>,
     pub picker_group_scroll: Option<(Rect, f32)>,
@@ -338,6 +346,7 @@ fn interaction_matches(k: &InteractionSnap, i: &PageInteraction) -> bool {
 
 fn clone_page_frame(s: &PageFrame) -> PageFrame {
     PageFrame {
+        stages: BTreeMap::new(), strips: Vec::new(),
         picker_popup: None, picker_scroll: None, picker_group_scroll: None, picker_multiple: false,
         scroll_target: None, scroll_expand: None,
         queries: Vec::new(), collection_viewports: BTreeMap::new(),
@@ -394,6 +403,7 @@ impl Page<'_> {
         if (matches!(self.service, Some(ServiceHealthView::Starting)) && !self.offline)
             || !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default)
             || self.interaction.scroll_target.is_some() || self.interaction.picker.is_some() || !app.plugin_views.queries.is_empty()
+            || !self.interaction.stages.is_empty()
             || app.force_full_frame || self.interaction.menu.is_some() || scene.clip_depth() != 0
         {
             if let Some(entry) = slot.as_mut() { entry.paint = None; }
@@ -434,7 +444,7 @@ impl Page<'_> {
         replay_scene(scene, &baked);
         if let Some(entry) = slot.as_mut() {
             let i = self.interaction;
-            entry.paint = (!frame.busy && frame.queries.is_empty()).then(|| CachedPageScene {
+            entry.paint = (!frame.busy && frame.queries.is_empty() && frame.stages.is_empty()).then(|| CachedPageScene {
                 scalars, plugin_reg: reg.cloned(), service: self.service.clone(),
                 hovered_view_hit: hovered.map(str::to_owned),
                 busy_action: self.busy_action.map(|(a, b)| (a.to_owned(), b.to_owned())),
@@ -633,6 +643,7 @@ struct RowMetrics {
 #[derive(Clone, Copy)]
 enum ControlPlacement {
     Default,
+    Inactive,
     Field { options: Option<Rect> },
     Inline,
     Lead,
@@ -1675,6 +1686,13 @@ impl Draw<'_, '_> {
                 if hit { ui::hit(self.scene, rect, "view:button", id); }
                 h
             }
+            ViewNode::Stage { .. } => self.stage(node, rect, id, item),
+            ViewNode::AspectBox { width_expr, height_expr, boxes_expr, on_select, .. } => {
+                let height = (rect.w * 0.75).clamp(96.0, 220.0);
+                self.aspect_box(Rect { h: height, ..rect }, id, [width_expr, height_expr, boxes_expr],
+                    on_select.as_ref(), item, false);
+                height
+            }
             ViewNode::Image { src, aspect } => {
                 let hash = self.text(src, item);
                 if hash.is_empty() { return 0.0; }
@@ -2122,7 +2140,8 @@ impl Draw<'_, '_> {
         let cy = rect.y + rect.h * 0.5;
         let touch = self.touch();
         let target = ui::row::page_control_target(rect, touch);
-        let hittable = !self.in_scroll_column || scroll_hit_visible(touch, self.body, target);
+        let inactive = matches!(placement, ControlPlacement::Inactive);
+        let hittable = !inactive && (!self.in_scroll_column || scroll_hit_visible(touch, self.body, target));
         match node {
             ViewNode::Picker { .. } => self.picker_trigger(node, target, id, item, hittable),
             ViewNode::Button { label, action, primary, variant, icon, disabled, menu_actions, .. } => {
@@ -2135,7 +2154,7 @@ impl Draw<'_, '_> {
                     return;
                 }
                 let label = self.text(label, item);
-                let off = self.test(disabled.as_deref(), item, false);
+                let off = inactive || self.test(disabled.as_deref(), item, false);
                 let action_name = if hittable && !off { "view:button" } else { "" };
                 let enabled = !off && self.bind(id, action, item, Value::Null, None);
                 if enabled {
@@ -2177,7 +2196,7 @@ impl Draw<'_, '_> {
                         ui::label_in(self.scene, face.inset(5.0, 0.0), &label, if enabled { ink } else { pal.fg3 },
                             TypeRole::Ui.metrics(), FontWeight::Medium, vf_gpui::scene::TextAlign::Center);
                     }
-                    self.control_menu(split, &menu_id, controls, item, None, false);
+                    if !inactive { self.control_menu(split, &menu_id, controls, item, None, false); }
                     return;
                 }
                 if let Some(icon) = icon.as_deref().and_then(icon_named) {
@@ -2212,7 +2231,7 @@ impl Draw<'_, '_> {
             }
             ViewNode::Toggle { value, on_change } => {
                 let on = self.value(value, item).as_bool().unwrap_or_default();
-                let enabled = self.bind(id, on_change, item, json!(!on), None);
+                let enabled = !inactive && self.bind(id, on_change, item, json!(!on), None);
                 let edge = if matches!(placement, ControlPlacement::Field { .. }) { rect.x + ui::toggle::SWITCH_W } else { rect.right() };
                 ui::toggle::switch(self.scene, pal, ControlSurface::Paper, edge, cy, if on { 1.0 } else { 0.0 }, if enabled { 1.0 } else { 0.42 });
                 if enabled && hittable { ui::hit(self.scene, target, "view:button", id); }
@@ -2228,7 +2247,7 @@ impl Draw<'_, '_> {
                     instance == self.instance && pending.strip_prefix(id).is_some_and(|tail| tail.starts_with('/'))
                 });
                 self.frame.busy |= busy;
-                let enabled = (!options.is_empty() || !footer.is_empty() || *clearable && !value.is_null())
+                let enabled = !inactive && (!options.is_empty() || !footer.is_empty() || *clearable && !value.is_null())
                     && !(on_change.is_invoke() && (self.page.invokes_disabled() || self.page.busy_action.is_some()));
                 let has_menu_actions = !footer.is_empty() || *clearable || options.iter().any(|option| option.badge.is_some());
                 let trigger = ui::row::options_width(touch);
@@ -2269,7 +2288,7 @@ impl Draw<'_, '_> {
                     }
                     if !has_menu_actions { return; }
                 }
-                let open = (enabled || *multiple && busy) && self.page.interaction.menu.as_deref() == Some(id);
+                let open = !inactive && (enabled || *multiple && busy) && self.page.interaction.menu.as_deref() == Some(id);
                 let (anchor, hittable) = if let Some(target) = options_rect.filter(|_| inline_width.is_some()) {
                     let hittable = scroll_hit_visible(touch, self.body, target);
                     let face = Rect { x: target.x + (target.w - 24.0) * 0.5, w: 24.0, ..target };
@@ -2648,6 +2667,68 @@ mod tests {
         }.render(&mut scene, &Palette2026::light(), measure, body,
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
         scene.finish()
+    }
+
+    #[test]
+    fn media_stage_clips_each_side_and_shares_selectable_region_geometry() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let overlay = json!({"width_expr":"800","height_expr":"600","boxes_expr":"$doc.media.boxes",
+            "on_select":{"kind":"set_local","key":"box"}});
+        let view: PluginView = serde_json::from_value(json!({"id":"media","title":"Media","data":{"media":"state.media"},
+            "spec":{"sections":[{"kind":"section","children":[
+                {"kind":"stage","images_expr":"$doc.media.images","overlay":overlay},
+                {"kind":"aspect_box","width_expr":"800","height_expr":"600","boxes_expr":"$doc.media.boxes",
+                    "on_select":{"kind":"set_local","key":"box"}}
+            ]},{"kind":"section","children":vec![json!({"kind":"item","title":"Below"}); 24]}]}})).unwrap();
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"media":{
+            "images":[{"hash":"a".repeat(64),"width":2400,"height":1800},{"hash":"b".repeat(64),"width":2400,"height":1800}],
+            "boxes":[{"id":"region","x":0.1,"y":0.2,"w":0.3,"h":0.4,"tone":"warning","label":"Region"}]
+        }}}));
+        app.state.register_plugin_entry(PluginRegistration { plugin_id:"studio".into(), views:vec![view],
+            origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+        app.state.connection = crate::state::ConnectionStatus::Connected;
+        app.global.catalog_loaded = true;
+        use crate::app::UiEvent;
+        app.dispatch_ui_event(UiEvent::GlobalRoute { route: Some(crate::global_stage::GlobalRoute::Page {
+            plugin:"studio".into(), view:"media".into(), param:None }) });
+        app.set_reduced_motion(true);
+        let first = app.render_frame(1000.0, 800.0, 2.0).scene;
+        let divider = |scene: &vf_gpui::scene::SceneFrame| scene.hit_regions.iter().any(|hit| hit.action == "view:stage_divider");
+        assert!(!divider(&first));
+        let id = app.page_frame.stages.keys().next().unwrap().clone();
+        let state = app.page_interaction.stages.entry(id.clone()).or_default();
+        state.toggle("wipe");
+        state.toggle("overlay");
+        let scene = app.render_frame(1000.0, 800.0, 2.0).scene;
+        assert!(divider(&scene));
+        let frame = &app.page_frame.stages[&id];
+        assert_eq!(frame.rect, frame.cells[0].cell);
+        assert_eq!(frame.rect, frame.cells[1].cell);
+        assert_eq!(scene.all_commands().filter(|cmd| matches!(cmd,
+            DrawCommand::PushClip { rect } if (rect.w - frame.rect.w / 2.0).abs() < 1.0 && (rect.h - frame.rect.h).abs() < 1.0)).count(), 2);
+        assert!(scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::StrokeRect { color, dashed:true, .. }
+            if color == &Palette2026::light().amber.to_css())));
+        for key in [format!("{id}/image/0/overlay/box/0"), "s0/1/box/0".into()] {
+            assert!(app.page_frame.actions.iter().any(|action| action.id == key && action.value == "region"));
+            assert!(scene.hit_regions.iter().any(|hit| hit.payload == key && hit.rect.w > 0.0 && hit.rect.h > 0.0));
+        }
+        app.page_interaction.stages.get_mut(&id).unwrap().toggle_zoom();
+        for width in [840.0, 1080.0] {
+            let resized = app.render_frame(width, 800.0, 2.0).scene;
+            assert!(resized.all_commands().any(|cmd| matches!(cmd,
+                DrawCommand::Image { hash, rect, .. } if hash.starts_with('a') && rect.w == 1200.0)));
+        }
+        app.page_interaction.stages.clear();
+        let frame = app.render_frame(390.0, 550.0, 2.0);
+        let rect = frame.scene.hit_regions.iter().find(|hit| hit.action == "view:stage_image").unwrap().rect;
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        app.dispatch_ui_event(UiEvent::Wheel { x, y, delta_x:0.0, delta_y:40.0, delta_mode:0 });
+        assert!(app.global.scroll > 0.0);
+        app.global.scroll = 0.0;
+        app.render_frame(390.0, 550.0, 2.0);
+        app.dispatch_ui_event(UiEvent::TouchStart { x, y, clicks:1 });
+        app.dispatch_ui_event(UiEvent::TouchMove { x, y:y - 40.0 });
+        assert!(app.global.scroll > 0.0);
     }
 
     #[test]

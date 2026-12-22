@@ -254,6 +254,19 @@ impl VfWebApp {
         if !prefer_text && !mod_primary && !ctrl && !alt && !self.composer.focused
             && self.plugin_page_accepts_keys()
         {
+            if key.eq_ignore_ascii_case("c") && self.page_interaction.menu.is_none()
+                && self.page_interaction.edit.is_none() && self.page_interaction.picker.is_none()
+                && let Some(id) = self.page_interaction.stage_focus.as_ref()
+                    .filter(|id| self.page_frame.stages.get(*id).is_some_and(|frame| frame.cells.len() == 2))
+                    .or_else(|| self.page_frame.stages.iter().find_map(|(id, frame)| (frame.cells.len() == 2).then_some(id)))
+                    .cloned()
+            {
+                if !repeat {
+                    self.handle_hit_action("view:stage_button", &format!("{id}/wipe"), &mut intents);
+                    self.needs_rerender = true;
+                }
+                return (true, intents);
+            }
             if self.query_key(&key, &mut intents) { return (true, intents); }
             if key == "Tab" && self.move_page_focus(shift).is_some() {
                 return (true, intents);

@@ -793,7 +793,22 @@ impl VfWebApp {
                 self.activate_query_row(payload, intents);
             }
             "view:query_group" => self.toggle_query_group(payload),
-            "view:query_select" => self.toggle_query_selection(payload),
+            "view:stage_button" => {
+                if let Some((id, button)) = payload.rsplit_once('/')
+                    && self.page_frame.stages.contains_key(id)
+                {
+                    self.page_interaction.stage_focus = Some(id.into());
+                    let stage = self.page_interaction.stages.entry(id.into()).or_default();
+                    stage.toggle(button);
+                }
+            }
+            "view:query_select" => self.select_query_pointer(payload, self.last_shift_down),
+            "view:media_cell" => {
+                let range = self.last_shift_down && payload.split_once("/row/")
+                    .is_some_and(|(id, _)| self.page_frame.batch_lists.contains(id));
+                if !range && self.page_action(payload).is_some() { self.activate_query_row(payload, intents); }
+                else { self.select_query_pointer(payload, self.last_shift_down); }
+            }
             "view:query_clear" => self.clear_query_selection(payload),
             "view:query_retry" => self.retry_query(payload),
             "view:dismiss_drawer" => self.dismiss_stage_drawer(intents),
