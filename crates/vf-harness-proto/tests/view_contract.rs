@@ -115,3 +115,20 @@ fn section_leads_count_toward_the_node_limit() {
     wire["sections"][999]["actions"] = json!([button()]);
     assert_eq!(validate_view_spec(&spec(wire)).unwrap_err().pointer, "/sections/999/actions/0");
 }
+
+#[test]
+fn form_controls_round_trip_and_reject_unknown_fields() {
+    let action = json!({"kind":"set_local","key":"selection","value":"$local.value"});
+    let entry = json!({"label":"All","action":action});
+    let tags = json!({"kind":"tag_group","mode":"toggle","value":"$local.selection","options_source":"$doc.options",
+        "on_change":action,"group_action":entry});
+    let field = json!({"kind":"field","label":"Levels","locked":"true","muted":"false","origin":"Preset","status_text":"Ready",
+        "menu_actions":[entry],"control":{"kind":"number","value":"0","inline":true,"marks":"$doc.marks","on_change":action}});
+    let item = json!({"kind":"item","title":"Settings","notice":{"tone":"info","text":"Saved"},"menu_actions":[entry]});
+    let mut split = button();
+    split["menu_actions"] = json!([entry]);
+    let mut invalid = json!({"sections":[{"kind":"section","actions":[split],"children":[tags,field,item]}]});
+    validate_view_spec(&spec(invalid.clone())).unwrap();
+    invalid["sections"][0]["children"][0]["group_action"]["unexpected"] = json!(true);
+    assert!(serde_json::from_value::<ViewSpec>(invalid).is_err());
+}

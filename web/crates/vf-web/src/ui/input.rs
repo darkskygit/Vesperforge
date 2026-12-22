@@ -103,6 +103,11 @@ pub(crate) fn slider(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, f
     track_marker(scene, pal, track, track.x + track.w * fraction, enabled);
 }
 
+pub(crate) fn slider_mark(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, x: f32, emphasis: bool) {
+    scene.fill_rect(Rect::new(x - 0.5, track.y - 3.0, 1.0, track.h + 6.0),
+        if emphasis { pal.fg2 } else { pal.fg3 }, 0.0);
+}
+
 pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, fraction: f32,
     value: &str, id: &str, enabled: bool, focused: bool) {
     let track = number_track(rect);

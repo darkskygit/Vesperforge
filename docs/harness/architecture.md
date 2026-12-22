@@ -791,6 +791,8 @@ a live solo or lead session. The host returns 409 when a confirmation flag or de
 requires confirmation before dispatch. The caller can confirm and resubmit the same operation.
 A tool marked `ui_only = true` remains available to views and stays out of model requests.
 
+A successful write can return `undo` with a label, arguments and an unconfirmed write tool in
+the same plugin. The host sends inverses up to 64 KiB to the caller and omits them from audit receipts.
 A `costly` tool returns 422 from `ui-call`. `RunPluginTool` runs that tool in an active solo
 session and commits the summary, call and receipt without sending a model request. It rejects
 archived sessions, Team sessions, Plan mode and tools that require confirmation. A direct

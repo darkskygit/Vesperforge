@@ -35,7 +35,6 @@ pub fn segmented_width(measurer: &dyn TextMeasurer, labels: &[&str]) -> f32 {
 pub(crate) fn segmented_width_for_pointer(measurer: &dyn TextMeasurer, labels: &[&str], touch: bool) -> f32 {
     4.0 + labels
         .iter()
-        .take(4)
         .map(|label| segment_width(measurer, label, touch))
         .sum::<f32>()
 }
@@ -64,7 +63,6 @@ pub(crate) fn segmented_for_pointer(
     touch: bool,
 ) {
     let tm = TypeRole::Meta.metrics();
-    let segments = &segments[..segments.len().min(4)];
     let labels: Vec<&str> = segments.iter().map(|(l, _)| *l).collect();
     let w = segmented_width_for_pointer(measurer, &labels, touch);
     let track = Rect::new(right - w, cy - SEG_H * 0.5, w, SEG_H);

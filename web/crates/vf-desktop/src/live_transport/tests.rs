@@ -2256,3 +2256,14 @@ fn rejected_worker_context_commands_reload_team_snapshot_to_rollback_optimistic_
 
     transport.shutdown();
 }
+
+#[test]
+fn plugin_undo_reply_preserves_inverse_arguments() {
+    let payload = r#"{"undo":{"label":"Updated","tool":"level.set","args":{"level":1}}}"#;
+    assert!(matches!(
+        super::fetch::build_plugin_reply(
+            "ui_call", "home".into(), "write".into(), 200, payload.into()
+        ),
+        Some(vf_web::app::UiEvent::PluginReply { payload: body, .. }) if body == payload
+    ));
+}

@@ -340,7 +340,9 @@ the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`
 | `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. Adjacent fields have 16 px between them. |
 | `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
 | `toggle` | A switch shows a Boolean value. |
-| `choice` | Up to four short single select options fit in a segmented control. Longer or multiple choices open a menu with a proportional trigger label. The menu aligns to the right edge of the trigger and keeps at least 8 px from the panel edge. |
+| Plugin actions | Headers retain primary actions first and put the rest in the same row’s More menu. A split button has a separate menu trigger, with left-aligned rows. A footer menu opens above its trigger. |
+| Form details | Tags wrap across rows and use a separate removal target. Number marks snap on drag before a single release commit. Field and item origins yield space to the main name and can appear with a modified marker. |
+| `choice` | Up to six single select options use segments when their measured widths fit. Longer or multiple choices open a menu with a proportional trigger label. The menu aligns to the right edge of the trigger and keeps at least 8 px from the panel edge. |
 | `number` | A bounded value with at most 200 steps uses the Deck track marker. Dragging previews the value and releasing commits it. The right-aligned readout displays optional units and accepts direct entry in a native monospace field. A disabled track keeps its fill in a muted color. |
 | `input` | A native input handles text editing. A changed draft commits on blur, and Enter submits a single line. |
 | `button` | A page can have one primary button. Other buttons use the secondary face. |
@@ -998,7 +1000,7 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 | `Mod+Alt+B` | Toggle Right Stage | No |
 | `Mod+Up`, `Mod+Down` | Previous or next user turn. Follow that turn in the open Details drawer | No |
 | `End` | Jump to latest | No |
-| `Mod+Z` | Activate the visible file-revert or navigation Undo | No |
+| `Mod+Z` | Activate the visible file-revert or navigation Undo, or the six-second plugin Undo outside text editing | No |
 | `z` | Rewind to before the focused prompt, roll back files to before the focused step, or in `Changes` revert the focused hunk or file | No |
 | `r` | Toggle Raw on the focused tool card, or in `Changes` review the changes | Yes, host owned |
 | `i` | Open Details for the focused prompt or step outside text input | Yes, host owned |

@@ -289,6 +289,8 @@ fn rail_row(
         row,
         button,
         ui::row::ListRow {
+            origin: "",
+            title_tip: None,
             title,
             leading: Some(ui::row::RowLeading::Icon(icon)),
             subtitle: "",

@@ -467,6 +467,7 @@ impl SessionKernel {
         }
         let class = declaration.class();
         let audit = class != PluginToolClass::Read;
+        let reversible = class == PluginToolClass::Write && !declaration.confirm();
         if audit && !session.is_empty() {
             self.with_db(|conn| {
                 let session = tree::session(conn, &session)?;
@@ -500,22 +501,34 @@ impl SessionKernel {
                 if let Some(result) = store.claim_ui(&session, &call.op_id, &fingerprint, &call.tool,
                     &json!(domain.domains).to_string())? { return Ok(result); }
             }
-            let (content, is_error, needs_run) = if let Some(service) = service {
+            let (mut content, is_error, needs_run, undo) = if let Some(service) = service {
                 match service.call_tool(&call.tool, call.args, Caller::Ui, None).await {
-                    Ok(reply) => (reply.content, reply.is_error, reply.backend_task.is_some()),
-                    Err(error) => (error, true, false),
+                    Ok(reply) => (reply.content, reply.is_error, reply.backend_task.is_some(), reply.undo),
+                    Err(error) => (error, true, false, None),
                 }
             } else {
                 let ctx = ToolCtx { caller_env: None, workspace: root.clone().or_else(|| kernel.inner.vesperforge_home.clone()).unwrap_or_default(), run: RunPolicy::HOST, session_uid: None };
                 let (out, needs_run) = tool.call_ui(call.args, &ctx).await;
-                (out.content, out.is_error, needs_run)
+                (out.content, out.is_error, needs_run, None)
             };
-            let result = if needs_run {
-                backend_task_requires_run()
-            } else { json!({"content":content,"is_error":is_error}) };
+            let embedded = serde_json::from_str::<Value>(&content).ok().and_then(|mut body| {
+                let undo = body.as_object_mut()?.remove("undo")?;
+                content = body.to_string();
+                Some(undo)
+            });
+            let mut result = if needs_run { backend_task_requires_run() } else { json!({"content":content,"is_error":is_error}) };
             if audit {
                 let receipt = store.finish_ui(&session, &call.op_id, &result)?;
                 kernel.patch_view(root.as_deref(), &id, |patch| patch.receipt_appended.push(receipt));
+            }
+            if reversible && !needs_run && !is_error
+                && let Some(value) = undo.or(embedded).filter(|value| value.to_string().len() <= 64 * 1024)
+                && let Ok(undo) = serde_json::from_value::<vf_harness_proto::view::ViewUndo>(value)
+                && !undo.label.trim().is_empty()
+                && doc.manifest.capabilities.tools.iter().any(|entry| entry.name() == undo.tool
+                    && entry.class() == PluginToolClass::Write && !entry.costly() && !entry.confirm())
+            {
+                result["undo"] = json!(undo);
             }
             Ok(result)
         }).await.map_err(|error| KernelError::Io(std::io::Error::other(error)))?

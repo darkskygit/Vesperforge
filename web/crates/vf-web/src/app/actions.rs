@@ -787,6 +787,7 @@ impl VfWebApp {
                 self.page_interaction.close_menu();
                 if open {
                     self.page_interaction.menu = Some(payload.to_owned());
+                    self.page_interaction.focus = Some(payload.to_owned());
                     self.page_interaction.menu_scroll = 0.0;
                     self.page_interaction.menu_query.clear();
                 }
@@ -804,7 +805,11 @@ impl VfWebApp {
                 }
                 self.commit_page_edit(false, intents);
                 if let Some(act) = self.page_action(payload) {
-                    self.page_interaction.close_menu();
+                    if !self.page_interaction.menu.as_ref().is_some_and(|menu|
+                        payload.strip_prefix(menu).is_some_and(|tail| tail.starts_with('/')))
+                    {
+                        self.page_interaction.close_menu();
+                    }
                     let draft = if act.value.is_null() { String::new() } else {
                         act.value.as_str().map_or_else(|| act.value.to_string(), str::to_owned)
                     };
@@ -820,7 +825,7 @@ impl VfWebApp {
                 self.commit_page_edit(false, intents);
                 let button = self.page_action(payload);
                 if !button.as_ref().is_some_and(|button| button.keep_menu_open) {
-                    self.page_interaction.close_menu();
+                    self.page_interaction.escape();
                 }
                 if let Some(button) = button {
                     let edit_pending = self.plugin_views.pending.as_ref().is_some_and(|(call, _)| call.instance == button.instance_id)
@@ -2406,8 +2411,8 @@ impl VfWebApp {
             action.doc = current.doc;
             action.item = current.item;
         }
-        action.value = if let Some(kind @ InputKind::Number { clearable, .. }) = action.input {
-            if clearable && draft.trim().is_empty() {
+        action.value = if let Some(kind @ InputKind::Number { clearable, .. }) = action.input.as_ref() {
+            if *clearable && draft.trim().is_empty() {
                 if action.value.is_null() { return; }
                 Value::Null
             } else {
@@ -2560,7 +2565,11 @@ impl VfWebApp {
             "rollback:noop" | "card:menu_noop" | "toast:bg" => {}
             "toast:action" => {
                 if let Some(toast) = self.undo_toast.take() {
-                    if toast.action == "sessions:unarchive" {
+                    if toast.action == "plugin:undo" {
+                        if self.now_ms < toast.until_ms {
+                            self.undo_plugin_call(&toast.payload, intents);
+                        }
+                    } else if toast.action == "sessions:unarchive" {
                         let revision = self.archive_undo.take()
                             .filter(|(uid, _)| uid == &toast.payload)
                             .map(|(_, revision)| revision);

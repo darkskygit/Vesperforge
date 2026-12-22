@@ -10032,7 +10032,7 @@ fn plugin_fields_submit_only_changed_text_or_numbers() {
 
     let number = ViewButtonAction {
         value: json!(7),
-        input: Some(InputKind::Number { min: Some(0.0), max: Some(10.0), step: 1.0, track: None, clearable: false }),
+        input: Some(InputKind::Number { min: Some(0.0), max: Some(10.0), step: 1.0, track: None, clearable: false, marks: Default::default() }),
         ..action
     };
     for (enter, changed) in [(false, 8), (true, 9)] {
@@ -10297,7 +10297,7 @@ fn a_blocked_run_reads_its_whole_reason_in_the_fixed_footer() {
 
 #[cfg(feature = "visual-fixture")]
 #[test]
-fn wrapped_section_actions_start_on_the_left_edge_and_trailing_ghost_text_ends_on_the_content_edge() {
+fn section_actions_overflow_on_the_same_row_and_wide_actions_keep_the_edge() {
     use vf_gpui::scene::DrawCommand;
     use vf_gpui::text::TextMeasurer;
 
@@ -10308,7 +10308,14 @@ fn wrapped_section_actions_start_on_the_left_edge_and_trailing_ghost_text_ends_o
     app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_demo_state("plugin-view-studio-rs-gallery-models");
     let frame = app.render_frame(390.0, 844.0, 2.0).scene;
-    assert_eq!(hit(&frame, "s0/a0").x, 24.0, "the wrapped filter row starts on the content edge");
+    let more = hit(&frame, "s0/more");
+    let lead = frame.hit_regions.iter().find(|hit| hit.payload.starts_with("s0/lead")).unwrap().rect;
+    assert!((more.y + more.h * 0.5 - lead.y - lead.h * 0.5).abs() < 0.01);
+    assert_eq!(more.right(), 366.0);
+    assert!(!frame.hit_regions.iter().any(|hit| hit.payload == "s0/a0"));
+    assert!(app.handle_hit_action("view:menu", "s0/more", &mut Vec::new()));
+    let opened = app.render_frame(390.0, 844.0, 2.0).scene;
+    assert!(opened.hit_regions.iter().any(|hit| hit.payload.starts_with("s0/more/a0") && !hit.action.is_empty()));
 
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);

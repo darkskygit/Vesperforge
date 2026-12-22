@@ -201,6 +201,32 @@ pub struct ChoiceOption {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewActionItem {
+    pub label: String,
+    pub action: ViewAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagMode {
+    Toggle,
+    Removable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewUndo {
+    pub label: String,
+    pub tool: String,
+    pub args: serde_json::Map<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewNode {
     Section {
@@ -246,6 +272,18 @@ pub enum ViewNode {
         templates: Vec<ViewNode>,
     },
     Item {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        muted: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locked: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        menu_actions: Vec<ViewActionItem>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notice: Option<ViewNotice>,
         title: String,
         subtitle: Option<String>,
         image: Option<String>,
@@ -268,6 +306,16 @@ pub enum ViewNode {
         when: Option<String>,
     },
     Field {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        muted: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        locked: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        menu_actions: Vec<ViewActionItem>,
         label: String,
         control: Box<ViewNode>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,7 +371,23 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         when: Option<String>,
     },
+    TagGroup {
+        mode: TagMode,
+        value: String,
+        options_source: String,
+        on_change: ViewAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group_action: Option<ViewActionItem>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        add_action: Option<ViewActionItem>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
     Number {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marks: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        inline: bool,
         value: String,
         min: Option<f64>,
         max: Option<f64>,
@@ -350,6 +414,8 @@ pub enum ViewNode {
         when: Option<String>,
     },
     Button {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        menu_actions: Vec<ViewActionItem>,
         label: String,
         #[serde(default)]
         primary: bool,
@@ -374,7 +440,7 @@ impl ViewNode {
         match self {
             Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
             | Self::Text { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
-            | Self::Input { when, .. } | Self::Choice { when, .. } => when.as_deref(),
+            | Self::Input { when, .. } | Self::Choice { when, .. } | Self::TagGroup { when, .. } => when.as_deref(),
             Self::Notice(notice) => notice.when.as_deref(),
             _ => None,
         }
@@ -393,6 +459,7 @@ impl ViewNode {
             Self::Toggle { .. } => "toggle",
             Self::Choice { .. } => "choice",
             Self::Number { .. } => "number",
+            Self::TagGroup { .. } => "tag_group",
             Self::Input { .. } => "input",
             Self::Button { .. } => "button",
         }
@@ -433,7 +500,7 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
     }
     for (i, node) in spec.sidebar.iter().enumerate() {
         check_node(node, &format!("/sidebar/{i}"),
-            &["section", "list", "item", "field", "image", "input", "notice", "text", "caption"],
+            &["section", "list", "item", "field", "image", "input", "notice", "text", "caption", "tag_group"],
             1, &mut counts, &tools)?;
     }
     if let Some(footer) = &spec.footer {
@@ -496,6 +563,23 @@ fn check_notice(notice: &ViewNotice, path: &str, depth: usize,
     check_controls(&notice.actions, &format!("{path}/actions"), &["button"], depth + 1, counts, tools)
 }
 
+fn check_menu(items: &[ViewActionItem], path: &str, depth: usize,
+    counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
+    counts.0 += items.len();
+    if items.len() > 6 || !items.is_empty() && (depth > MAX_VIEW_DEPTH || counts.0 > 2000) {
+        return Err(invalid(path, "too many or too deeply nested actions"));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let path = format!("{path}/{i}");
+        check_text(Some(&item.label), &format!("{path}/label"))?;
+        for (expr, field) in [(&item.when, "when"), (&item.disabled, "disabled")] {
+            if let Some(expr) = expr { check_binding(expr, &format!("{path}/{field}"))?; }
+        }
+        check_action(&item.action, &format!("{path}/action"), tools)?;
+    }
+    Ok(())
+}
+
 fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
     counts: &mut (usize, bool), tools: &impl Fn(&str) -> (bool, bool)) -> Check {
     counts.0 += 1;
@@ -518,6 +602,26 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
     let text = |s: Option<&str>, field: &str| check_text(s, &format!("{path}/{field}"));
     if !matches!(node, ViewNode::Notice(_)) && let Some(when) = node.when() { binding(when, "when")?; }
     match node {
+        ViewNode::Field { muted, locked, origin, status_text, menu_actions, notice, .. }
+        | ViewNode::Item { muted, locked, origin, status_text, menu_actions, notice, .. } => {
+            for (expr, field) in [(muted, "muted"), (locked, "locked")] {
+                if let Some(expr) = expr { binding(expr, field)?; }
+            }
+            text(origin.as_deref(), "origin")?;
+            text(status_text.as_deref(), "status_text")?;
+            check_menu(menu_actions, &format!("{path}/menu_actions"), depth + 1, counts, tools)?;
+            if let Some(notice) = notice {
+                counts.0 += 1;
+                let notice_path = format!("{path}/notice");
+                if depth == MAX_VIEW_DEPTH || counts.0 > 2000 {
+                    return Err(invalid(&notice_path, "notice is not allowed here"));
+                }
+                check_notice(notice, &notice_path, depth + 1, counts, tools)?;
+            }
+        }
+        _ => {}
+    }
+    match node {
         ViewNode::Section { title, summary, modified, collapsible, open, lead, emphasis, actions, children, .. } => {
             if !open && !collapsible {
                 return Err(invalid(&format!("{path}/open"), "a closed section must be collapsible"));
@@ -537,7 +641,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls_limit(actions, 4, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
-                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption"], counts)?;
+                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption", "tag_group"], counts)?;
             }
         }
         ViewNode::List { source, key, empty, group_by, group_meta, layout, template, templates, .. } => {
@@ -558,7 +662,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 }
             }
             let kinds: &[_] = if layout.is_tiles() { &["item"] }
-                else { &["field", "item", "notice", "text", "caption"] };
+                else { &["field", "item", "notice", "text", "caption", "tag_group"] };
             for (i, template) in templates.iter().enumerate() {
                 child(template, &format!("templates/{i}"), kinds, counts)?;
             }
@@ -581,21 +685,13 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls(actions, &format!("{path}/actions"), &["toggle", "number", "button", "choice"],
                 depth + 1, counts, tools)?;
         }
-        ViewNode::Field { label, control, notice, modified, on_reset, indent, .. } => {
+        ViewNode::Field { label, control, modified, on_reset, indent, .. } => {
             text(Some(label), "label")?;
-            child(control, "control", &["toggle", "choice", "number", "input", "button"], counts)?;
+            child(control, "control", &["toggle", "choice", "number", "input", "button", "tag_group"], counts)?;
             for (expr, name) in [(modified, "modified"), (indent, "indent")] {
                 if let Some(expr) = expr { binding(expr, name)?; }
             }
             if let Some(reset) = on_reset { action(reset, "on_reset")?; }
-            if let Some(notice) = notice {
-                counts.0 += 1;
-                let notice_path = format!("{path}/notice");
-                if depth == MAX_VIEW_DEPTH || counts.0 > 2000 {
-                    return Err(invalid(&notice_path, "notice is not allowed here"));
-                }
-                check_notice(notice, &notice_path, depth + 1, counts, tools)?;
-            }
         }
         ViewNode::Notice(notice) => check_notice(notice, path, depth, counts, tools)?,
         ViewNode::Text { label, value, .. } => {
@@ -628,7 +724,16 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls(footer_actions, &format!("{path}/footer_actions"), &["button"], depth + 1, counts, tools)?;
             action(on_change, "on_change")?;
         }
-        ViewNode::Number { value, min, max, step, unit, on_change, placeholder, .. } => {
+        ViewNode::TagGroup { value, options_source, on_change, group_action, add_action, .. } => {
+            binding(value, "value")?;
+            binding(options_source, "options_source")?;
+            action(on_change, "on_change")?;
+            for (entry, field) in [(group_action, "group_action"), (add_action, "add_action")] {
+                check_menu(entry.as_slice(), &format!("{path}/{field}"), depth + 1, counts, tools)?;
+            }
+        }
+        ViewNode::Number { value, min, max, step, unit, on_change, placeholder, marks, .. } => {
+            if let Some(marks) = marks { binding(marks, "marks")?; }
             binding(value, "value")?;
             for (bound, name) in [(min, "min"), (max, "max"), (step, "step")] {
                 if bound.is_some_and(|n| !n.is_finite() || name == "step" && n <= 0.0) {
@@ -648,7 +753,8 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             action(on_submit, "on_submit")?;
             if let Some(change) = on_change { action(change, "on_change")?; }
         }
-        ViewNode::Button { label, primary, variant, icon, disabled, action: click, .. } => {
+        ViewNode::Button { label, primary, variant, icon, disabled, action: click, menu_actions, .. } => {
+            check_menu(menu_actions, &format!("{path}/menu_actions"), depth + 1, counts, tools)?;
             text(Some(label), "label")?;
             if *primary && *variant == ButtonVariant::Ghost {
                 return Err(invalid(&format!("{path}/variant"), "a primary button cannot use the ghost variant"));
@@ -1003,14 +1109,16 @@ mod tests {
     }
 
     #[test]
-    fn section_lead_uses_the_same_depth_budget_as_other_controls() {
+    fn section_leads_and_action_items_share_the_view_budget() {
         let node: ViewNode = serde_json::from_value(json!({
-            "kind":"section",
-            "lead":{"kind":"button","label":"Open","action":{"kind":"compose","text":"Open"}}
+            "kind":"section","lead":{"kind":"button","label":"Open","action":{"kind":"compose","text":"Open"},
+                "menu_actions":[{"label":"Close","action":{"kind":"set_local","key":"open","value":"false"}}]}
         })).unwrap();
-        let check = |depth| check_node(&node, "/section", &["section"], depth, &mut (0, false), &|_| (false, false));
-        check(MAX_VIEW_DEPTH - 1).unwrap();
-        assert_eq!(check(MAX_VIEW_DEPTH).unwrap_err().pointer, "/section/lead");
+        let check = |depth, count| check_node(&node, "/section", &["section"], depth, &mut (count, false), &|_| (false, false));
+        check(MAX_VIEW_DEPTH - 2, 1997).unwrap();
+        assert_eq!(check(MAX_VIEW_DEPTH, 0).unwrap_err().pointer, "/section/lead");
+        assert_eq!(check(MAX_VIEW_DEPTH - 1, 0).unwrap_err().pointer, "/section/lead/menu_actions");
+        assert_eq!(check(MAX_VIEW_DEPTH - 2, 1998).unwrap_err().pointer, "/section/lead/menu_actions");
     }
 
     #[test]

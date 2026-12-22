@@ -610,6 +610,7 @@ impl Service {
 
 #[derive(Deserialize)]
 pub(crate) struct ServiceToolReply {
+    pub(crate) undo: Option<Value>,
     pub(crate) content: String,
     #[serde(default)]
     pub(crate) is_error: bool,

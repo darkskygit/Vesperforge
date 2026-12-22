@@ -72,6 +72,10 @@ while IFS= read -r line; do
     case "$line" in
         *'"service.init"'*|*'"service.ping"'*) reply "$id" '{"ok":true}' ;;
         *'"service.shutdown"'*) exit 0 ;;
+        *'"fixture_undo":true'*)
+            err=false; case "$line" in *'"fail":true'*) err=true;; esac
+            reply "$id" "{\"content\":\"{\\\"done\\\":true,\\\"undo\\\":{\\\"args\\\":{}}}\",\"is_error\":$err,\"undo\":{\"label\":\"Updated\",\"tool\":\"generate\",\"args\":{\"level\":1}}}"
+            ;;
         *'"name":"publish"'*)
             end=$((tick + 100))
             while [ "$tick" -lt "$end" ]; do
@@ -458,6 +462,24 @@ sections = [{ kind = "section", title = "Recipes" }]
     let rest = rest.as_array().unwrap();
     assert_eq!(rest.len(), 6);
     assert_eq!(rest[0]["call_node_id"], last - 1);
+    fx.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ui_call_exposes_undo_only_for_successful_writes_and_excludes_it_from_audit() {
+    let fx = Fixture::new(Scripted::default()).await;
+    for (i, (name, fail, status, offered)) in [
+        ("generate", false, StatusCode::OK, true), ("generate", true, StatusCode::OK, false),
+        ("inspect", false, StatusCode::OK, false), ("erase", false, StatusCode::OK, false),
+        ("costly", false, StatusCode::UNPROCESSABLE_ENTITY, false),
+    ].into_iter().enumerate() {
+        let (got, body) = fx.ui(name, &format!("undo-{i}"), json!({"fixture_undo":true,"fail":fail}), true).await;
+        assert_eq!(got, status);
+        assert_eq!(body.get("undo").is_some(), offered, "{body}");
+        if offered { assert_eq!(body["undo"]["args"], json!({"level":1})); }
+    }
+    assert_eq!(fx.count("plugin_store.sqlite", "SELECT count(*) FROM plugin_ui_audit WHERE op_id LIKE 'undo-%'"), 3);
+    assert_eq!(fx.count("plugin_store.sqlite", "SELECT count(*) FROM plugin_ui_audit WHERE instr(summary_json, 'undo') > 0"), 0);
     fx.kernel.shutdown().await;
 }
 

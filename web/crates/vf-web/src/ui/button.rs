@@ -538,16 +538,26 @@ pub fn split_button(
     style: ButtonStyle,
     main: ButtonHit<'_>,
     split: ButtonHit<'_>,
+    split_enabled: bool,
 ) -> (Rect, Color) {
     let r = button_height(rect, style.size);
-    let fg = button_fill(scene, pal, r, style);
+    let tail_style = style.disabled(!split_enabled);
+    let fg = button_fill(scene, pal, r, tail_style);
     let main_rect = Rect::new(r.x, r.y, (r.w - split_w).max(0.0), r.h);
     let end = Rect::new(main_rect.right(), r.y, split_w, r.h);
+    let main_ink = if style.disabled != tail_style.disabled {
+        scene.push_clip(main_rect);
+        if style.disabled { scene.fill_rect(r, pal.well, style.size.radius()); }
+        let ink = button_fill(scene, pal, r, style.focused(false));
+        scene.pop_clip();
+        ink
+    } else { fg };
     activate(scene, pal, main_rect, style, main);
-    activate(scene, pal, end, style, split.tip("More approval options", None));
+    let split = if split.tooltip.is_some() { split } else { split.tip("More approval options", None) };
+    activate(scene, pal, end, tail_style, split);
     scene.fill_rect(Rect::new(end.x, end.y, 1.0, end.h), fg.faded(0.32), 0.0);
     scene.icon(IconId::ChevDown, icon_rect(end, ButtonSize::Compact), fg, ICON_STROKE);
-    (main_rect, fg)
+    (main_rect, main_ink)
 }
 
 #[cfg(test)]

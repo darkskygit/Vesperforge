@@ -4728,7 +4728,7 @@ fn render_stream_card(
                 let split = Rect::new(allow_r.right(), by, split_w, 28.0);
                 let tail = ButtonHit { target: Some(hit_btn(split)), ..ButtonHit::new("approval:split_menu", approval_id) };
                 // The split face paints the fill, so lay the label and keycap out with the same row the button uses.
-                let (main_r, white) = split_button(scene, pal, full_allow_r, split_w, style, main, tail);
+                let (main_r, white) = split_button(scene, pal, full_allow_r, split_w, style, main, tail, !style.disabled);
                 let label_w = measurer.measure_width("Allow once", ui_tm.size, false, FontWeight::Medium);
                 let key_w = if show_keycap { keycap_width(measurer, &allow_key) } else { 0.0 };
                 let gap = if show_keycap { 6.0 } else { 0.0 };

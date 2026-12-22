@@ -13,60 +13,57 @@ pub(crate) const CHIP_H: f32 = 22.0;
 pub(crate) fn value_chip(
     scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, emphasized: bool, tm: TypeMetrics,
 ) {
-    chip_with_role(scene, pal, rect, text, None, false, emphasized, false, tm);
+    let face = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
+    scene.fill_rect(face, if emphasized { pal.accent_soft } else { pal.hover }, R_CHIP);
+    super::label(scene, face.x + 4.0, face.y + (face.h - tm.line_height) * 0.5, text,
+        if emphasized { pal.accent_ink } else { pal.fg2 }, tm, FontWeight::Regular, (face.w - 8.0).max(0.0));
 }
 
-pub(crate) const CHOICE_CHROME_WIDTH: f32 = 24.0;
+pub(crate) const CHOICE_CHROME_WIDTH: f32 = 36.0;
 
-pub(crate) fn choice_path_label(measure: &dyn TextMeasurer, text: &str, width: f32, lead: bool) -> String {
-    let size = TypeRole::Ui.metrics().size;
-    let chrome = if lead { 18.0 } else { CHOICE_CHROME_WIDTH };
-    let available = (width - chrome).max(0.0);
-    let weight = if lead { FontWeight::Medium } else { FontWeight::Regular };
-    let fits = |text: &str| measure.measure_width(text, size, false, weight) <= available;
-    if !text.contains(" / ") || fits(text) { return text.to_owned(); }
-    for (index, _) in text.match_indices(" / ") {
-        let tail = format!("…{}", &text[index..]);
-        if fits(&tail) { return tail; }
+pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
+    rect: Rect, text: &str, lead: bool, open: bool, placeholder: bool, modified: bool) -> bool {
+    let face = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
+    if !lead || open {
+        scene.fill_rect(if lead { rect } else { face }, if lead { pal.well } else { pal.page_segmented_well }, R_CHIP);
     }
-    let last = text.rsplit(" / ").next().unwrap_or(text);
-    for (index, _) in last.char_indices() {
-        let tail = format!("…{}", &last[index..]);
-        if fits(&tail) { return tail; }
-    }
-    "…".into()
-}
-
-pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool, placeholder: bool) {
-    chip_with_role(scene, pal, rect, text, None, true, open, placeholder, TypeRole::Ui.metrics());
-}
-
-pub(crate) fn section_choice(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool, placeholder: bool) {
-    if open { scene.fill_rect(rect, pal.well, R_CHIP); }
-    let cy = rect.y + rect.h * 0.5;
     let tm = TypeRole::Ui.metrics();
-    let ink = if placeholder { pal.fg3 } else { pal.fg1 };
-    super::label(scene, rect.x, cy - tm.line_height * 0.5, text, ink, tm, FontWeight::Medium, (rect.w - 18.0).max(0.0));
-    scene.icon(IconId::ChevDown, Rect::new(rect.right() - 14.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+    let cy = rect.y + rect.h * 0.5;
+    let y = cy - tm.line_height * 0.5;
+    let mut x = rect.x + 10.0;
+    let arrow_x = rect.right() - 22.0;
+    let mut width = (rect.w - CHOICE_CHROME_WIDTH).max(0.0);
+    if modified {
+        scene.dot(arrow_x - 5.0, cy, 3.0, pal.marker, 1.0, 0.0);
+        width = (width - 10.0).max(0.0);
+    }
+    let weight = if lead { FontWeight::Medium } else { FontWeight::Regular };
+    let (prefix, name) = text.rsplit_once(" / ").unwrap_or(("", text));
+    let mut truncated = false;
+    if !prefix.is_empty() {
+        let measure_width = |text: &str| measure.measure_width(text, tm.size, false, FontWeight::Regular);
+        let gap = measure_width(" / ");
+        let shown = crate::tokens::truncate_end(measure, prefix, tm.size, false, FontWeight::Regular, width * 0.65 - gap);
+        truncated = shown != prefix;
+        if !shown.is_empty() {
+            let w = (measure_width(shown.as_str()) + gap).min(width * 0.65);
+            super::label(scene, x, y, format!("{shown} / "), pal.fg3, tm, FontWeight::Regular, w);
+            x += w;
+            width -= w;
+        }
+    }
+    let shown = crate::tokens::truncate_end(measure, name, tm.size, false, weight, width);
+    truncated |= shown != name;
+    super::label(scene, x, y, shown, if placeholder { pal.fg3 } else { pal.fg1 }, tm, weight, width);
+    scene.icon(IconId::ChevDown, Rect::new(arrow_x, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+    truncated
 }
 
-fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
-    leading: Option<IconId>, arrow: bool, emphasized: bool, placeholder: bool, tm: vf_gpui::text::TypeMetrics) {
-    let r = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
-    let fg = if placeholder { pal.fg3 } else if emphasized && !arrow { pal.accent_ink } else if arrow { pal.fg1 } else { pal.fg2 };
-    scene.fill_rect(r, if arrow { pal.page_segmented_well } else if emphasized { pal.accent_soft } else { pal.hover }, R_CHIP);
-    let mut x = r.x + 4.0;
-    let mut right = r.right() - 4.0;
-    if let Some(icon) = leading {
-        scene.icon(icon, Rect::new(x, r.y + 5.0, 12.0, 12.0), fg, ICON_STROKE);
-        x += 16.0;
-    }
-    if arrow {
-        right -= 12.0;
-        scene.icon(IconId::ChevDown, Rect::new(right, r.y + 5.0, 12.0, 12.0), if emphasized { pal.fg1 } else { pal.fg3 }, ICON_STROKE);
-        right -= 4.0;
-    }
-    super::label(scene, x, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Regular, (right - x).max(0.0));
+pub(crate) fn tag_face(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, selected: bool) -> Color {
+    let face = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
+    scene.fill_rect(face, if selected { pal.accent_soft } else { pal.well }, R_CHIP);
+    if selected { scene.stroke_rect(face, pal.active, HAIRLINE, R_CHIP, false); }
+    if selected { pal.accent_ink } else { pal.fg2 }
 }
 
 pub(crate) fn chip_frame(

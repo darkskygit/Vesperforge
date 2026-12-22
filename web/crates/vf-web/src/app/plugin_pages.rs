@@ -21,7 +21,7 @@ pub enum PluginRequest {
     UiCall,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Invocation {
     pub session: String,
     pub plugin: String,
@@ -336,7 +336,7 @@ impl VfWebApp {
                 }
             }
             PluginRequest::UiCall => {
-                if self.plugin_views.pending.as_ref().is_none_or(|(call, _)| call.op != request) { return; }
+                if self.plugin_views.pending.as_ref().is_none_or(|(call, _)| call.op != request || call.plugin != plugin) { return; }
                 let (call, confirmed) = self.plugin_views.pending.take().unwrap();
                 if status == 401 || status == 0 {
                     self.plugin_views.coalesced_next = None;
@@ -360,6 +360,7 @@ impl VfWebApp {
                     };
                     self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
                 } else {
+                    self.arm_plugin_undo(&call, &payload);
                     if let Some((view_id, param)) = call.then_open {
                         let current = match &self.global.route {
                             Some(crate::global_stage::GlobalRoute::Page { plugin: active, view, param })
@@ -394,6 +395,46 @@ impl VfWebApp {
         }
         self.dispatch_coalesced_plugin_call(intents);
         self.needs_rerender = true;
+    }
+
+    fn arm_plugin_undo(&mut self, call: &Invocation, reply: &Value) {
+        self.undo_toast.take_if(|toast| toast.action == "plugin:undo");
+        let Ok(undo) = serde_json::from_value::<vf_harness_proto::view::ViewUndo>(reply["undo"].clone()) else { return };
+        if undo.label.trim().is_empty() || undo.tool.trim().is_empty() { return; }
+        let inverse = Invocation {
+            tool: undo.tool, args: Value::Object(undo.args), then_open: None,
+            label: "Undo".into(), title: undo.label.clone(), ..call.clone()
+        };
+        self.undo_toast = Some(super::UndoToast {
+            text: undo.label,
+            action_label: "Undo".into(),
+            action: "plugin:undo".into(),
+            payload: json!(inverse).to_string(),
+            until_ms: self.now_ms.saturating_add(super::UNDO_TOAST_MS),
+            tone: ToastTone::Default,
+        });
+    }
+
+    pub(super) fn plugin_undo_available(&self) -> bool {
+        !self.has_modal_overlay() && self.plugin_views.pending.is_none()
+            && !self.composer.focused && !self.composer.is_composing && self.page_interaction.edit.is_none()
+            && !self.page_interaction.menu_search_focused && self.workspace_editor.is_none() && self.sessions.editing.is_none()
+            && self.state.connection == ConnectionStatus::Connected
+            && self.undo_toast.as_ref().is_some_and(|toast|
+                toast.action == "plugin:undo" && self.now_ms < toast.until_ms)
+    }
+
+    pub(super) fn undo_plugin_call(&mut self, payload: &str, intents: &mut Vec<ClientIntent>) {
+        let Ok(mut call) = serde_json::from_str::<Invocation>(payload) else { return };
+        if self.plugin_views.pending.is_some() || self.plugin_views.confirmation.is_some()
+            || self.state.connection != ConnectionStatus::Connected || !self.state.plugin_enabled(&call.plugin)
+            || !call.session.is_empty() && !self.state.session.as_ref().is_some_and(|s| s.uid == call.session)
+        {
+            return;
+        }
+        call.op = self.state.next_op_id();
+        intents.push(call.intent(false));
+        self.plugin_views.pending = Some((call, false));
     }
 
     pub(super) fn dispatch_coalesced_plugin_call(&mut self, intents: &mut Vec<ClientIntent>) {
@@ -465,6 +506,51 @@ impl VfWebApp {
 mod tests {
     use super::*;
     use crate::state::PluginRegistration;
+
+    #[test]
+    fn plugin_undo_uses_the_reply_scope_and_expires_without_a_timer() {
+        use crate::app::UiEvent;
+        for trigger in ["expire", "click", "key", "composer"] {
+            let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+            app.set_reduced_motion(true);
+            app.state.connection = ConnectionStatus::Connected;
+            app.state.register_plugin_entry(PluginRegistration { plugin_id: "home".into(), ..Default::default() });
+            app.plugin_views.pending = Some((Invocation {
+                session: String::new(), plugin: "home".into(), op: "change".into(), tool: "level.set".into(),
+                args: json!({"level": 2}), title: "Level".into(), label: "Set".into(), plugin_title: "Home".into(),
+                action: "s0/a0".into(), instance: "home/settings/".into(), then_open: None,
+            }, false));
+            let payload = json!({"undo":{"label":"Level changed","tool":"level.set","args":{"level":1}}});
+            app.dispatch_ui_event(UiEvent::PluginReply { kind: PluginRequest::UiCall, plugin_id: "home".into(),
+                request: "change".into(), status: 200, payload: payload.to_string() });
+            assert_eq!(app.undo_toast.as_ref().map(|toast| toast.until_ms), Some(6_000));
+            app.render_frame(1024.0, 768.0, 1.0);
+            assert_eq!(app.compute_next_timer_ms(), Some(6_000));
+            let mut intents = Vec::new();
+            match trigger {
+                "click" => { app.handle_hit_action("toast:action", "", &mut intents); }
+                "key" | "composer" => {
+                    app.composer.focused = trigger == "composer";
+                    let (handled, key_intents) = app.route_key_down_with_repeat(true, false, false, false,
+                        "z".into(), false, "", "");
+                    if trigger == "key" { assert!(handled); }
+                    intents = key_intents;
+                }
+                _ => {
+                    app.dispatch_ui_event(UiEvent::Tick { now_ms: 5_999 });
+                    assert!(app.undo_toast.is_some());
+                    app.dispatch_ui_event(UiEvent::Tick { now_ms: 6_000 });
+                    app.render_frame(1024.0, 768.0, 1.0);
+                    assert_eq!(app.compute_next_timer_ms(), None);
+                }
+            }
+            assert_eq!(app.undo_toast.is_some(), trigger == "composer");
+            assert_eq!(intents.iter().filter(|intent| matches!(intent,
+                ClientIntent::PluginUiCall { session_uid, plugin_id, tool, args, confirmed: false, op_id }
+                    if session_uid.is_empty() && plugin_id == "home" && tool == "level.set"
+                        && *args == json!({"level":1}) && op_id != "change")).count(), usize::from(matches!(trigger, "click" | "key")));
+        }
+    }
 
     #[test]
     fn isolated_page_retains_its_reset_and_disable_returns_to_details() {
@@ -608,7 +694,7 @@ mod tests {
                 id: "side9/2".into(), plugin_id: "studio".into(), instance_id: "studio/create/".into(),
                 action: serde_json::from_value(json!({"kind":"invoke","tool":"studio.workbench"})).unwrap(),
                 doc: std::sync::Arc::new(Value::Null), item: None, value: json!(4),
-                input: Some(InputKind::Number { min: Some(1.0), max: Some(8.0), step: 1.0, track: None, clearable: false }),
+                input: Some(InputKind::Number { min: Some(1.0), max: Some(8.0), step: 1.0, track: None, clearable: false, marks: Default::default() }),
                 on_change: None, keep_menu_open: false, plugin_title: "Image Studio".into(), target_title: "Create".into(),
                 button_label: None, disabled: None,
             };

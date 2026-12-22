@@ -15,6 +15,8 @@ pub(crate) enum RowLeading {
 
 pub(crate) struct ListRow<'a> {
     pub title: &'a str,
+    pub origin: &'a str,
+    pub title_tip: Option<&'a str>,
     pub leading: Option<RowLeading>,
     pub subtitle: &'a str,
     pub progress: Option<f32>,
@@ -126,6 +128,20 @@ pub(crate) fn list_row(
         let title_w = measure.measure_width(&title, tm.size, false, FontWeight::Regular).min(title_width);
         scene.icon(IconId::External, Rect::new(x + title_w + 4.0, title_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }
+    if title != row.title && let Some(key) = row.title_tip {
+        if hit.action.is_empty() {
+            super::inert_with_tooltip(scene, Rect::new(x, title_y, title_width, tm.line_height),
+                &format!("view:tip:{key}/title"), "", row.title);
+        } else {
+            scene.tooltip(&id, row.title, None);
+        }
+    }
+    if !row.origin.is_empty() && title == row.title {
+        let start = x + measure.measure_width(&title, tm.size, false, FontWeight::Regular)
+            + if external_at_title { 22.0 } else { 6.0 };
+        label_with_tip(scene, pal.fg3, measure, Rect::new(start, title_y, (x + width - start).max(0.0), tm.line_height),
+            row.origin, TypeRole::Meta.metrics(), FontWeight::Regular, &format!("{}/origin", hit.payload));
+    }
     label(scene, x, title_y, title, ink, tm, FontWeight::Regular, title_width);
     if !row.subtitle.is_empty() {
         let meta = TypeRole::Meta.metrics();
@@ -208,7 +224,7 @@ pub(crate) const fn options_width(touch: bool) -> f32 {
 
 pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
     rect: Rect, title: &str, summary: &str, modified: bool, title_emphasis: bool,
-    fold: Option<(&str, bool)>, hittable: bool, label_width: f32) {
+    fold: Option<(&str, bool)>, hittable: bool, label_width: f32, key: &str) {
     let mut right = rect.right();
     let cy = rect.y + rect.h * 0.5;
     if modified {
@@ -232,10 +248,14 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
         let title_w = measure.measure_width(title, tm.size, false, FontWeight::Medium)
             .min((right - title_x).max(0.0));
         let summary_x = (rect.x + label_width).max(title_x + title_w + 12.0);
-        label(scene, title_x, y, title, pal.fg1, tm, FontWeight::Medium, title_w);
+        let shown_title = truncate_end(measure, title, tm.size, false, FontWeight::Medium, title_w);
+        label(scene, title_x, y, &shown_title, pal.fg1, tm, FontWeight::Medium, title_w);
         let width = (right - summary_x).max(0.0);
-        let summary = truncate_end(measure, summary, tm.size, false, FontWeight::Regular, width);
-        label(scene, summary_x, y, summary, pal.fg3, tm, FontWeight::Regular, width);
+        let shown_summary = truncate_end(measure, summary, tm.size, false, FontWeight::Regular, width);
+        label(scene, summary_x, y, &shown_summary, pal.fg3, tm, FontWeight::Regular, width);
+        if hittable && (shown_title != title || shown_summary != summary) {
+            scene.tooltip(id, if shown_title != title { title } else { summary }, None);
+        }
     } else {
         let available = (right - rect.x).max(0.0);
         let meta = TypeRole::Ui.metrics();
@@ -249,14 +269,20 @@ pub(crate) fn section_bar(scene: &mut SceneBuilder, pal: &Palette2026, measure: 
             });
             let y = cy - tm.line_height * 0.5;
             let prefix_w = measure.measure_width(&prefix, tm.size, false, FontWeight::Regular).min(title_w * 0.65);
-            label(scene, rect.x, y, &prefix, pal.fg3, tm, FontWeight::Regular, prefix_w);
-            label(scene, rect.x + prefix_w, y, name, pal.fg1, tm, FontWeight::Medium, title_w - prefix_w);
+            let shown_prefix = truncate_end(measure, &prefix, tm.size, false, FontWeight::Regular, prefix_w);
+            let shown_name = truncate_end(measure, name, tm.size, false, FontWeight::Medium, title_w - prefix_w);
+            if shown_prefix != prefix || shown_name != name {
+                super::inert_with_tooltip(scene, Rect { w: title_w, ..rect }, &format!("view:tip:{key}/title"), "", title);
+            }
+            label(scene, rect.x, y, shown_prefix, pal.fg3, tm, FontWeight::Regular, prefix_w);
+            label(scene, rect.x + prefix_w, y, shown_name, pal.fg1, tm, FontWeight::Medium, title_w - prefix_w);
         } else {
-            section_header(scene, pal, Rect { w: title_w, ..rect }, title);
+            label_with_tip(scene, pal.fg3, measure, Rect { w: title_w, ..rect }, title,
+                TypeRole::Meta.metrics(), FontWeight::Regular, &format!("{key}/title"));
         }
         if summary_w > 0.0 {
-            scene.label(Rect::new(right - summary_w, rect.y, summary_w, rect.h),
-                summary, pal.fg3, meta.size, meta.mono, FontWeight::Regular, TextAlign::Right);
+            label_with_tip(scene, pal.fg3, measure, Rect::new(right - summary_w, rect.y, summary_w, rect.h),
+                summary, meta, FontWeight::Regular, &format!("{key}/summary"));
         }
     }
 }
@@ -267,8 +293,17 @@ pub(crate) fn field_control_column(rect: Rect, name: &str, label_width: f32, tou
     Rect { x: rect.x + offset, w: (rect.w - offset - reserved).max(0.0), ..rect }
 }
 
+pub(crate) fn label_with_tip(scene: &mut SceneBuilder, ink: vf_gpui::theme::Color, measure: &dyn TextMeasurer,
+    rect: Rect, text: &str, tm: TypeMetrics, weight: FontWeight, id: &str) {
+    let shown = truncate_end(measure, text, tm.size, tm.mono, weight, rect.w);
+    if shown != text && rect.w > 0.0 {
+        super::inert_with_tooltip(scene, rect, &format!("view:tip:{id}"), "", text);
+    }
+    label(scene, rect.x, rect.y + (rect.h - tm.line_height) * 0.5, shown, ink, tm, weight, rect.w);
+}
+
 pub(crate) fn field_row_layout(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, mut control: Rect, name: &str, depth: u64, mark_target: f32, force_stack: bool) -> (Rect, Rect) {
+    rect: Rect, mut control: Rect, name: &str, depth: u64, mark_target: f32, force_stack: bool, id: &str, muted: bool) -> (Rect, Rect) {
     let tm = TypeRole::Ui.metrics();
     let x = rect.x + depth as f32 * 14.0;
     let label_w = measure.measure_width(name, tm.size, false, FontWeight::Regular);
@@ -280,7 +315,10 @@ pub(crate) fn field_row_layout(scene: &mut SceneBuilder, pal: &Palette2026, meas
     let shown = truncate_end(measure, name, tm.size, false, FontWeight::Regular, max_width);
     let shown_w = measure.measure_width(&shown, tm.size, false, FontWeight::Regular).min(max_width);
     let y = rect.y + (row_h - tm.line_height) * 0.5;
-    label(scene, x, y, shown, pal.fg2, tm, FontWeight::Regular, max_width);
+    if shown != name && max_width > 0.0 {
+        super::inert_with_tooltip(scene, Rect::new(x, y, max_width, tm.line_height), &format!("view:tip:{id}/label"), "", name);
+    }
+    label(scene, x, y, shown, if muted { pal.fg3 } else { pal.fg2 }, tm, FontWeight::Regular, max_width);
     if stack {
         control = Rect { x, y: control.y + row_h + 4.0, w: (rect.right() - x).max(0.0), ..control };
     }
@@ -468,7 +506,7 @@ pub(crate) fn choice_menu_row(scene: &mut SceneBuilder, pal: &Palette2026, measu
         end -= 6.0;
     }
     label(scene, rect.x + 8.0, rect.y + (rect.h - tm.line_height) * 0.5, title,
-        pal.fg1, tm, FontWeight::Regular, (end - rect.x - 8.0).max(0.0));
+        if key.is_some() { pal.fg1 } else { pal.fg3 }, tm, FontWeight::Regular, (end - rect.x - 8.0).max(0.0));
     if let Some(key) = key { super::hit(scene, rect, "view:button", key); }
 }
 

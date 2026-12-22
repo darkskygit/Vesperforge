@@ -1001,7 +1001,7 @@ impl VfWebApp {
 
     /// Closes every surface a hit action does not keep open.
     pub(crate) fn close_transient_menus(&mut self, action: &str) {
-        if !matches!(action, "view:menu" | "view:menu_body" | "view:menu_search" | "view:button") {
+        if !matches!(action, "view:menu" | "view:menu_body" | "view:menu_search" | "view:button" | "view:edit") {
             self.needs_rerender |= self.page_interaction.close_menu();
         }
         self.close_surfaces(|s| s.spec().dismiss == Dismiss::OtherAction && !s.keep_open_for_action(action));
@@ -4359,16 +4359,40 @@ impl VfWebApp {
     }
 
     fn move_page_focus(&mut self, reverse: bool) -> Option<String> {
-        let fields: Vec<_> = self.page_frame.actions.iter().filter(|action| action.input.is_some()).collect();
-        let current = self.page_interaction.focus.as_deref()
-            .and_then(|id| fields.iter().position(|action| action.id == id));
+        let mut fields: Vec<_> = self.page_frame.actions.iter().filter(|action| action.input.is_some())
+            .map(|action| action.id.as_str()).collect();
+        let frame = self.last_frame.as_ref();
+        if let Some(frame) = frame {
+            let menu = self.page_interaction.menu.as_deref();
+            fields.extend(frame.hit_regions.iter().filter(|hit| hit.action == "view:menu"
+                || hit.id.starts_with("view:tip:")
+                || matches!(hit.action.as_str(), "view:button" | "view:fold") && frame.tooltips.contains_key(&hit.id)
+                || hit.action == "view:button" && menu.is_some_and(|id|
+                    hit.payload.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')))
+                || hit.action == "view:button" && frame.hit_regions.iter().any(|tail| tail.action == "view:menu"
+                    && tail.payload.strip_suffix("/menu") == Some(hit.payload.as_str()))).map(|hit| {
+                    hit.id.strip_prefix("view:tip:").unwrap_or(&hit.payload)
+                }));
+        }
+        let current = self.page_interaction.focus.as_deref().and_then(|id| fields.iter().position(|field| *field == id));
         let index = match (current, reverse) {
             (Some(i), false) => Some(i + 1),
             (Some(i), true) => i.checked_sub(1),
             (None, true) => fields.len().checked_sub(1),
             (None, false) => Some(0),
         };
-        let focus = index.and_then(|i| fields.get(i)).map(|action| action.id.clone());
+        let focus = index.and_then(|i| fields.get(i)).map(|id| (*id).to_owned());
+        let tip = focus.as_ref().and_then(|id| {
+            let frame = frame?;
+            let hit = frame.hit_regions.iter().rev().find(|hit|
+                (hit.payload == *id || hit.id.strip_prefix("view:tip:") == Some(id)) && frame.tooltips.contains_key(&hit.id))?;
+            let tip = frame.tooltips.get(&hit.id)?;
+            Some((hit.id.as_str(), crate::tooltip::TooltipTarget {
+                rect: hit.rect, label: tip.label.clone(), keycap: tip.keycap.clone(),
+            }))
+        });
+        let (tip_id, tip) = tip.map_or((None, None), |(id, tip)| (Some(id), Some(tip)));
+        self.tooltip.on_focus_visible(tip_id, tip, true, false, self.now_ms);
         self.needs_rerender |= self.page_interaction.focus != focus;
         self.page_interaction.focus = focus.clone();
         focus
@@ -4380,7 +4404,7 @@ impl VfWebApp {
             .filter(|hit| hit.action == "view:slide")
             .and_then(|hit| self.page_action(&hit.payload));
         let Some(action) = action else { return false };
-        let Some(value) = action.input.and_then(|input| input.at(x)) else { return false };
+        let Some(value) = action.input.as_ref().and_then(|input| input.at(x)) else { return false };
         self.commit_page_edit(false, intents);
         self.page_interaction.close_menu();
         self.page_interaction.focus = Some(action.id.clone());
@@ -4391,7 +4415,7 @@ impl VfWebApp {
 
     fn move_page_slide(&mut self, x: f32) -> bool {
         let Some((action, value)) = &mut self.page_interaction.drag else { return false };
-        if let Some(next) = action.input.and_then(|input| input.at(x)) {
+        if let Some(next) = action.input.as_ref().and_then(|input| input.at(x)) {
             self.pointer_changed = next != *value;
             *value = next;
         }
@@ -4402,7 +4426,7 @@ impl VfWebApp {
         let Some((mut action, value)) = self.page_interaction.drag.take() else { return false };
         self.page_interaction.focus = None;
         if !cancelled && !self.has_modal_overlay() {
-            action.value = json!(action.input.and_then(|input| input.at(x)).unwrap_or(value));
+            action.value = json!(action.input.as_ref().and_then(|input| input.at(x)).unwrap_or(value));
             self.activate_view_action(action, intents);
         }
         self.needs_rerender = true;
@@ -4629,7 +4653,7 @@ impl VfWebApp {
                 let hit = self.pointer_hit(x, y, touch || !self.modality.can_hover).cloned();
                 if !touch && self.start_page_slide(x, y, &mut intents) { return intents; }
                 if self.page_interaction.menu.is_some()
-                    && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:menu_search" | "view:button"))
+                    && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:menu_search" | "view:button" | "view:edit"))
                 {
                     self.page_interaction.close_menu();
                     self.needs_rerender = true;

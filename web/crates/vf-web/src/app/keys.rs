@@ -119,7 +119,7 @@ impl VfWebApp {
             return (true, Vec::new());
         }
         let mut intents = Vec::new();
-        if mod_primary && !shift && !alt && key.eq_ignore_ascii_case("z") && self.tree_undo_available() {
+        if mod_primary && !shift && !alt && key.eq_ignore_ascii_case("z") && (self.tree_undo_available() || !prefer_text && self.plugin_undo_available()) {
             if !repeat { self.handle_hit_action("toast:action", "", &mut intents); }
             return (true, intents);
         }
@@ -133,9 +133,7 @@ impl VfWebApp {
         if self.global.route.is_some() && !mod_primary && !ctrl && !alt && !shift && key == "Escape" {
             if let Some(surface) = self.top_escape_surface() {
                 surface.close(self);
-            } else if self.page_interaction.edit.take().is_some() || self.page_interaction.close_menu() {
-                self.page_interaction.focus = None;
-                self.page_interaction.edit_due = None;
+            } else if self.page_interaction.escape() {
             } else if self.panels.drawer_left_open {
                 self.panels.drawer_left_open = false;
             } else if !prefer_text && !self.has_blocking_dialog() && !repeat {
@@ -250,12 +248,36 @@ impl VfWebApp {
             if key == "Tab" && self.move_page_focus(shift).is_some() {
                 return (true, intents);
             }
-            if key == "Enter" && let Some(id) = self.page_interaction.focus.clone()
-                && self.page_action(&id).is_some_and(|action| action.input.is_some())
+            if self.page_interaction.edit.is_none()
+                && let Some(id) = self.page_interaction.focus.clone()
             {
-                self.handle_hit_action("view:edit", &id, &mut intents);
-                self.needs_rerender = true;
-                return (true, intents);
+                if matches!(key.as_str(), "ArrowLeft" | "ArrowRight")
+                    && let Some(mut action) = self.page_action(&id)
+                    && let Some(kind @ crate::view_renderer::InputKind::Number { min, step, track: Some(_), .. }) = action.input.as_ref()
+                {
+                    let n = action.value.as_f64().unwrap_or(min.unwrap_or_default());
+                    let direction = if key == "ArrowLeft" { -1.0 } else { 1.0 };
+                    if let Some(next) = kind.number(n + direction * step * if shift { 5.0 } else { 1.0 })
+                        && next != n
+                    {
+                        action.value = serde_json::json!(next);
+                        self.activate_view_action(action, &mut intents);
+                        self.needs_rerender = true;
+                    }
+                    return (true, intents);
+                }
+                if key == "Enter" || key == " " {
+                    let hit = self.last_frame.as_ref().and_then(|frame| frame.hit_regions.iter().rev()
+                        .find(|hit| matches!(hit.action.as_str(), "view:menu" | "view:button" | "view:fold") && hit.payload == id))
+                        .map(|hit| hit.action.clone());
+                    let action = hit.as_deref().or_else(|| (key == "Enter"
+                        && self.page_action(&id).is_some_and(|action| action.input.is_some())).then_some("view:edit"));
+                    if let Some(action) = action {
+                        self.handle_hit_action(action, &id, &mut intents);
+                        self.needs_rerender = true;
+                        return (true, intents);
+                    }
+                }
             }
         }
         if alt
@@ -898,10 +920,8 @@ impl VfWebApp {
         if let Some(surface) = self.top_escape_surface() {
             surface.close(self);
         } else if self.plugin_page_accepts_keys()
-            && (self.page_interaction.edit.take().is_some() || self.page_interaction.close_menu())
+            && (self.page_interaction.escape())
         {
-            self.page_interaction.focus = None;
-            self.page_interaction.edit_due = None;
             self.needs_rerender = true;
         } else if self.tree_nav.open.is_some() {
             self.close_tree();
@@ -947,10 +967,8 @@ impl VfWebApp {
             return Some(Vec::new());
         }
         if self.plugin_page_accepts_keys()
-            && (self.page_interaction.edit.take().is_some() || self.page_interaction.close_menu())
+            && (self.page_interaction.escape())
         {
-            self.page_interaction.focus = None;
-            self.page_interaction.edit_due = None;
             self.last_escape_ms = None;
             self.needs_rerender = true;
             return Some(Vec::new());

@@ -6,7 +6,7 @@ use vf_harness_proto::{
     events::ServiceHealthView,
     expr::{EvalBudget, EvalContext, Expr, TemplateSegment, eval_parsed, parse_expr},
     view::{ButtonVariant, ChoiceOption, FooterDetail, ItemStatus, ListLayout, PluginView, SectionEmphasis,
-        SurfaceStyle, ViewAction, ViewFooter, ViewNode, ViewNotice, compile_view_text, eval_compiled_view_text, image_aspect},
+        SurfaceStyle, TagMode, ViewAction, ViewActionItem, ViewFooter, ViewNode, ViewNotice, compile_view_text, eval_compiled_view_text, image_aspect},
 };
 
 use crate::{
@@ -73,26 +73,29 @@ pub(crate) struct ViewButtonAction {
     pub disabled: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum InputKind {
     Text { multiline: bool },
-    Number { min: Option<f64>, max: Option<f64>, step: f64, track: Option<Rect>, clearable: bool },
+    Number { min: Option<f64>, max: Option<f64>, step: f64, track: Option<Rect>, clearable: bool, marks: Arc<[f64]> },
 }
 
 impl InputKind {
-    pub(crate) fn number(self, value: f64) -> Option<f64> {
+    pub(crate) fn number(&self, value: f64) -> Option<f64> {
         let Self::Number { min, max, step, .. } = self else { return None };
         if !value.is_finite() { return None; }
         let bounded = value.max(min.unwrap_or(f64::MIN)).min(max.unwrap_or(f64::MAX));
-        let value = if let (Some(min), Some(max)) = (min, max) {
+        let value = if let (Some(min), Some(max)) = (*min, *max) {
             (min + ((bounded - min) / step).round() * step).min(max)
         } else { bounded };
         Some(value)
     }
 
-    pub(crate) fn at(self, x: f32) -> Option<f64> {
-        let Self::Number { min: Some(min), max: Some(max), track: Some(track), .. } = self else { return None };
-        self.number(min + (max - min) * f64::from(((x - track.x) / track.w).clamp(0.0, 1.0)))
+    pub(crate) fn at(&self, x: f32) -> Option<f64> {
+        let Self::Number { min: Some(min), max: Some(max), track: Some(track), marks, .. } = self else { return None };
+        let span = max - min;
+        let value = min + span * f64::from(((x - track.x) / track.w).clamp(0.0, 1.0));
+        let mark = marks.iter().copied().min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
+        mark.filter(|mark| (mark - value).abs() <= span * 0.015).or_else(|| self.number(value))
     }
 }
 
@@ -112,6 +115,21 @@ pub(crate) struct PageInteraction {
 }
 
 impl PageInteraction {
+    pub(crate) fn escape(&mut self) -> bool {
+        if self.edit.take().is_some() {
+            self.edit_due = None;
+            self.focus = None;
+            return true;
+        }
+        if let Some(menu) = self.menu.take() {
+            self.menu_search_focused = false;
+            self.focus = Some(menu.find("/more/").map_or(menu.as_str(), |i| &menu[..i + 5]).to_owned());
+            return true;
+        }
+        false
+    }
+
+
     pub(crate) fn close_menu(&mut self) -> bool {
         self.menu_search_focused = false;
         self.menu.take().is_some()
@@ -469,11 +487,11 @@ impl Page<'_> {
             y += 28.0;
         }
         if let Some((footer, rect)) = footer {
-            draw.body = sidebar;
+            draw.body = Rect { h: sidebar.h + rect.h, ..sidebar };
             draw.frame.footer = Some(rect);
             draw.footer(footer, rect);
         }
-        if let Some(menu) = draw.menu.take() {
+        while let Some(menu) = draw.menu.take() {
             draw.choice_menu(menu);
         }
         (y + scroll - results.bottom()).max(0.0)
@@ -535,6 +553,7 @@ struct ChoiceMenu {
     footer: Vec<(String, ViewNode)>,
     item: Option<Value>,
     search: bool,
+    controls: Vec<(String, ViewNode)>,
 }
 
 fn choice_value(value: &Value, option: Option<&str>, multiple: bool, clearable: bool) -> Value {
@@ -571,6 +590,8 @@ enum ControlPlacement {
     Field { options: Option<Rect> },
     Inline,
     Lead,
+    LeadModified,
+    Menu,
     Notice,
     PairedNumber,
     Tile { selected: bool },
@@ -778,7 +799,7 @@ impl Draw<'_, '_> {
                 let title = title.as_deref().map_or(String::new(), |s| self.text(s, None));
                 let closed = *collapsible && !self.local[&id].as_bool().unwrap_or(*open);
                 let lead = lead.as_deref().filter(|node| self.visible(node, None));
-                let actions: Vec<_> = node_actions.iter().enumerate().filter(|(_, action)| self.visible(action, None)).collect();
+                let mut actions: Vec<_> = node_actions.iter().enumerate().filter(|(_, action)| self.visible(action, None)).collect();
                 let shown: Vec<_> = children.iter().enumerate().filter(|(_, child)| self.visible(child, None)).collect();
                 let summary = summary.as_deref().map_or(String::new(), |s| self.text(s, None));
                 let modified = self.test(modified.as_deref(), None, false);
@@ -803,64 +824,71 @@ impl Draw<'_, '_> {
                 if has_bar {
                     let fold_h = if touch { 44.0 } else { 36.0 };
                     if !*collapsible && !title.is_empty() && !self.canvas { y += 12.0; }
-                    let global_actions = self.page.global && !actions.is_empty();
                     let action_h = if touch && (!node_actions.is_empty() || lead.is_some()) { 44.0 }
                         else { ui::row::SECTION_BAR_HEIGHT };
-                    let limit = w / (actions.len() as f32 + 0.5);
-                    let widths: Vec<_> = actions.iter().map(|(_, control)| {
-                        let preferred = self.control_width(control, None);
-                        if global_actions { preferred.max(if touch { 44.0 } else { 0.0 }) }
-                        else { preferred.min(limit) }
-                    }).collect();
-                    let gaps = actions.len().saturating_sub(1) as f32 * 6.0;
-                    let actions_sum = widths.iter().sum::<f32>();
-                    let actions_span = actions_sum + gaps;
-                    let title_w = if title.is_empty() { if modified { 12.0 } else { 0.0 } }
-                        else { self.measure.measure_width(&title, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 32.0 };
-                    let title_w = if *collapsible && !summary.is_empty() { title_w.max(metrics.label) + 44.0 } else { title_w };
-                    let lead_w = lead.map_or(0.0, |control| self.control_width_in(control, None, ControlPlacement::Lead).min(w));
-                    let lead_gap = if lead.is_none() { 0.0 } else if modified { 20.0 } else { 8.0 };
-                    let split = !actions.is_empty() && (global_actions || lead.is_some())
-                        && actions_span + 6.0 + title_w + lead_w + lead_gap > w;
-                    let bar_h = if *collapsible { fold_h } else if split && lead.is_none() {
-                        ui::row::SECTION_BAR_HEIGHT
-                    } else if lead.is_some() { 44.0 }
-                    else if *emphasis == SectionEmphasis::Title { action_h.max(36.0) } else { action_h };
-                    let actions_y = if split { y + bar_h + 8.0 } else { y + (bar_h - action_h) * 0.5 };
-                    // Wrapped actions start on the left edge and shrink only when the row is too narrow.
-                    let mut right = if split && actions_span <= w { x + actions_span } else { x + w };
-                    let shrink = (w - gaps).max(0.0) / actions_sum.max(1.0);
-                    for ((j, control), width) in actions.into_iter().zip(widths).rev() {
-                        let width = if global_actions && actions_span > w { width * shrink } else { width };
-                        // The last ghost text button puts its text on the right edge, as an unlabelled field
-                        // puts it on the left edge. The face keeps its width, so the touch target does not shrink.
+                    let tm = TypeRole::Ui.metrics();
+                    let title_w = self.measure.measure_width(&title, tm.size, false, FontWeight::Medium);
+                    let lead_w = lead.map_or(0.0, |control| self.control_width_in(control, None, ControlPlacement::Lead)
+                        + if modified { 10.0 } else { 0.0 });
+                    let min = crate::tokens::pointer_size(28.0, touch);
+                    let gap = 6.0;
+                    let title_reserve = title_w.min(96.0) + if *collapsible { 18.0 } else { 0.0 };
+                    let lead_reserve = lead_w.min(140.0).min(w * 0.46);
+                    actions.sort_by_key(|(_, node)| match node {
+                        ViewNode::Button { primary: true, .. } | ViewNode::Button { variant: ButtonVariant::Primary, .. } => 0,
+                        ViewNode::Choice { .. } => 1,
+                        _ => 2,
+                    });
+                    let budget = (w - title_reserve - lead_reserve - if modified && lead.is_none() { 12.0 } else { 0.0 }).max(min);
+                    let widths: Vec<_> = actions.iter().map(|(_, node)| self.control_width(node, None).max(min)).collect();
+                    let total: f32 = widths.iter().map(|width| width + gap).sum();
+                    let overflow = total > budget;
+                    let show = if overflow {
+                        let mut available = budget - min - gap;
+                        widths.iter().take_while(|&&width| {
+                            available -= width + gap;
+                            available >= 0.0
+                        }).count()
+                    } else { actions.len() };
+                    let bar_h = if *collapsible { fold_h } else if lead.is_some() { 44.0 }
+                        else if *emphasis == SectionEmphasis::Title { action_h.max(36.0) } else { action_h };
+                    let actions_y = y + (bar_h - action_h) * 0.5;
+                    let mut right = x + w;
+                    if overflow {
+                        right -= min;
+                        let overflow_id = format!("{id}/more");
+                        let controls = actions[show..].iter().map(|(j, node)|
+                            (format!("{overflow_id}/a{j}"), (*node).clone())).collect();
+                        self.control_menu(Rect::new(right, actions_y, min, action_h), &overflow_id, controls, None, Some(IconId::More), modified);
+                        right -= gap;
+                    }
+                    for ((j, control), width) in actions.into_iter().zip(widths).take(show).rev() {
                         let dx = match control {
-                            ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, .. }
-                                if !card && !split && right == x + w && !action.opens_url() =>
+                            ViewNode::Button { label, action, primary: false, variant: ButtonVariant::Ghost, icon: None, menu_actions, .. }
+                                if !card && right == x + w && !action.opens_url() && menu_actions.is_empty() =>
                             {
-                                let text_w = self.measure.measure_width(&self.text(label, None), TypeRole::Ui.metrics().size, false, FontWeight::Regular);
+                                let text_w = self.measure.measure_width(&self.text(label, None), tm.size, false, FontWeight::Regular);
                                 ((width - text_w).max(0.0) * 0.5).min(rect.right() - (x + w))
                             }
                             _ => 0.0,
                         };
                         right -= width;
-                        if (right - x).abs() < 0.01 { right = x; }
                         self.control(control, Rect::new(right + dx, actions_y, width, action_h), &format!("{id}/a{j}"), None);
-                        right -= 6.0;
+                        right -= gap;
                     }
+                    let lead_w = lead_w.min((right - x - title_reserve).max(0.0));
                     if let Some(control) = lead {
-                        self.control_in(control, Rect::new(x, y, lead_w, bar_h), &format!("{id}/lead"), None, ControlPlacement::Lead);
-                        if modified {
-                            self.scene.dot(x + lead_w + 6.0, y + bar_h * 0.5, 3.0, self.pal.marker, 1.0, 0.0);
-                        }
+                        let choice = matches!(control, ViewNode::Choice { .. });
+                        let placement = if modified && choice { ControlPlacement::LeadModified } else { ControlPlacement::Lead };
+                        self.control_in(control, Rect::new(x, y, lead_w, bar_h), &format!("{id}/lead"), None, placement);
                     }
-                    let left = x + lead_w + lead_gap;
-                    let bar = Rect::new(left, y, ((if split { x + w } else { right }) - left).max(0.0), bar_h);
+                    let left = x + lead_w + if lead.is_some() && !title.is_empty() { 8.0 } else { 0.0 };
+                    let bar = Rect::new(left, y, (right - left).max(0.0), bar_h);
                     let fold_key = if *open { id.clone() } else { format!("closed/{id}") };
-                    ui::row::section_bar(self.scene, self.pal, self.measure, bar, &title, &summary, modified && lead.is_none(),
-                        *emphasis == SectionEmphasis::Title, collapsible.then_some((fold_key.as_str(), closed)),
-                        scroll_hit_visible(touch, self.body, bar), metrics.label);
-                    y = if split { actions_y + action_h } else { bar.bottom() };
+                    ui::row::section_bar(self.scene, self.pal, self.measure, bar, &title, &summary,
+                        modified && lead.is_none() && !overflow, *emphasis == SectionEmphasis::Title,
+                        collapsible.then_some((fold_key.as_str(), closed)), scroll_hit_visible(touch, self.body, bar), metrics.label, &id);
+                    y = bar.bottom();
                     if lead.is_some() {
                         y += 4.0;
                         if prefix != "side" {
@@ -934,8 +962,10 @@ impl Draw<'_, '_> {
 
     fn number_pair(&mut self, fields: [(usize, &ViewNode); 2], row: Rect, id: &str, label_w: f32) -> bool {
         let pair = fields.map(|(slot, field)| {
-            let ViewNode::Field { label, control, notice: None, modified, on_reset, indent: None, .. } = field
+            let ViewNode::Field { label, control, notice: None, modified, on_reset, indent: None,
+                muted: None, locked: None, origin: None, status_text: None, menu_actions, .. } = field
                 else { return None };
+            if !menu_actions.is_empty() { return None; }
             let ViewNode::Number { min, max, step, unit, .. } = control.as_ref() else { return None };
             number_slider(*min, *max, *step).is_none().then_some((slot, label, control.as_ref(), unit, modified, on_reset))
         });
@@ -979,10 +1009,13 @@ impl Draw<'_, '_> {
     }
 
     fn number_after_choice(&self, first: &ViewNode, next: &ViewNode, row: Rect, metrics: RowMetrics) -> Option<Rect> {
-        let ViewNode::Field { label, control, .. } = first else { return None };
+        let ViewNode::Field { label, control, locked: None, status_text: None, menu_actions, .. } = first else { return None };
+        if !menu_actions.is_empty() { return None; }
         if !matches!(control.as_ref(), ViewNode::Choice { multiple: false, .. }) { return None; }
         let (width, _) = self.choice_layout(control, None)?;
-        let ViewNode::Field { label: next_label, control, notice: None, modified, indent: None, .. } = next else { return None };
+        let ViewNode::Field { label: next_label, control, notice: None, modified, indent: None,
+            muted: None, locked: None, origin: None, status_text: None, menu_actions, .. } = next else { return None };
+        if !menu_actions.is_empty() { return None; }
         let ViewNode::Number { min, max, step, unit: None, .. } = control.as_ref() else { return None; };
         if !self.text(next_label, None).is_empty() || number_slider(*min, *max, *step).is_some() { return None; }
         let column = ui::row::field_control_column(row, &self.text(label, None), metrics.label, self.touch(), metrics.options);
@@ -1217,7 +1250,7 @@ impl Draw<'_, '_> {
             if !options.iter().any(|option| choice_selected(&value, &option.value)) { return None; }
         }
         let labels: Vec<_> = options.iter().take(9).map(|option| option.label.as_str()).collect();
-        let width = self.choice_inline_width(&labels, *multiple, self.touch(), options_source.is_none() && !*clearable)?;
+        let width = self.choice_inline_width(&labels, *multiple, self.touch())?;
         let menu = *clearable || options.iter().any(|option| option.badge.is_some())
             || footer_actions.iter().any(|node| self.visible(node, item));
         Some((width, menu))
@@ -1371,10 +1404,11 @@ impl Draw<'_, '_> {
                                 any_selected)
                         } else if matches!(row, ViewNode::Item { .. }) {
                             let h = self.item_height(row, Some(item));
-                            if (Rect { h, ..cell }).intersect(self.body).h > 0.0 {
-                                self.item(row, Rect { h, ..cell }, &id, Some(item));
-                            }
-                            h
+                            if (Rect { h, ..cell }).intersect(self.body).h > 0.0
+                                || matches!(row, ViewNode::Item { notice: Some(_), .. })
+                            {
+                                self.item(row, Rect { h, ..cell }, &id, Some(item))
+                            } else { h }
                         } else {
                             let cell = if let ViewNode::Caption { action, .. } = row {
                                 Rect { h: caption_row_height(self.touch(), action.is_some()), ..cell }
@@ -1404,14 +1438,22 @@ impl Draw<'_, '_> {
                 y - rect.y
             }
             ViewNode::Item { .. } => self.item(node, Rect { h: self.item_height(node, item), ..rect }, id, item),
-            ViewNode::Field { label, control, notice, modified, on_reset, indent, .. } => {
+            ViewNode::Field { label, control, notice, modified, on_reset, indent, muted, locked, origin, status_text, menu_actions, .. } => {
                 let (_, depth) = self.indent(rect, indent.as_deref(), item);
                 let title = self.text(label, item);
                 let touch = self.touch();
+                let menu_id = format!("{id}/more");
+                let menu = self.action_controls(menu_actions, &menu_id, item);
+                let menu_w = if menu.is_empty() { 0.0 } else { crate::tokens::pointer_size(28.0, touch) + 4.0 };
+                let status = status_text.as_deref().map_or(String::new(), |s| self.text(s, item));
+                let suffix_w = self.row_status(rect, &status, menu_w);
+                let available = Rect { w: (rect.w - menu_w - suffix_w).max(0.0), ..rect };
+                self.control_menu(Rect { x: rect.right() - menu_w + 4.0, w: menu_w - 4.0, ..rect },
+                    &menu_id, menu, item, Some(IconId::More), false);
                 let field_options = metrics.options && (!title.is_empty()
                     || self.choice_layout(control, item).is_some_and(|(_, menu)| menu));
                 let number_without_label = title.is_empty() && matches!(control.as_ref(), ViewNode::Number { .. });
-                let mut column = ui::row::field_control_column(rect, &title, metrics.label, touch, field_options);
+                let mut column = ui::row::field_control_column(available, &title, metrics.label.min(available.w), touch, field_options);
                 if number_without_label {
                     column.x += metrics.label;
                     column.w = (column.w - metrics.label).max(0.0);
@@ -1419,8 +1461,22 @@ impl Draw<'_, '_> {
                 let stack = self.choice_path_width(control, item).is_some_and(|width| width > column.w);
                 let changed = self.test(modified.as_deref(), item, false);
                 let mark_size = if touch { 44.0 } else { 20.0 };
+                let locked = self.test(locked.as_deref(), item, false);
+                let muted = self.test(muted.as_deref(), item, false);
+                let mut label_area = available;
+                if locked {
+                    self.scene.icon(IconId::Lock, Rect::new(rect.x, rect.y + (rect.h - 12.0) * 0.5, 12.0, 12.0),
+                        self.pal.fg3, vf_gpui::scene::ICON_STROKE);
+                    label_area.x += 16.0;
+                    label_area.w = (label_area.w - 16.0).max(0.0);
+                }
                 let (mut face, label_rect) = ui::row::field_row_layout(self.scene, self.pal, self.measure,
-                    rect, column, &title, depth, if modified.is_some() { mark_size } else { 0.0 }, stack);
+                    label_area, column, &title, depth, if modified.is_some() { mark_size } else { 0.0 }, stack, id, muted);
+                let origin = origin.as_deref().map_or(String::new(), |s| self.text(s, item));
+                let edge = if face.y > rect.y { available.right() } else { face.x };
+                let origin_x = label_rect.right() + 6.0 + if changed { mark_size * 0.5 + 4.0 } else { 0.0 };
+                self.row_origin(Rect { x: origin_x, w: (edge - origin_x - 8.0).max(0.0), ..label_rect },
+                    &origin, &format!("{id}/origin"));
                 if changed {
                     let cy = label_rect.y + label_rect.h * 0.5;
                     let x = if number_without_label { face.x + face.w.min(NUMBER_WIDTH) + 4.0 }
@@ -1444,7 +1500,7 @@ impl Draw<'_, '_> {
                     face.y += 6.0;
                     face.h = h;
                 }
-                let options = field_options.then(|| Rect::new(rect.right() - option_w, face.y, option_w, face.h));
+                let options = field_options.then(|| Rect::new(available.right() - option_w, face.y, option_w, face.h));
                 if matches!(control.as_ref(), ViewNode::Button { .. })
                     || !title.is_empty() && matches!(control.as_ref(), ViewNode::Toggle { .. })
                 {
@@ -1459,16 +1515,22 @@ impl Draw<'_, '_> {
                     let text_w = self.measure.measure_width(&self.text(label, item), TypeRole::Ui.metrics().size, false, FontWeight::Regular);
                     face.x = label_rect.x - (face.w - text_w).max(0.0) * 0.5;
                 }
-                self.control_in(control, face, id, item, ControlPlacement::Field { options });
-                let mut h = face.bottom() - rect.y + if multiline_h.is_some() { 6.0 } else { 0.0 };
-                if let Some(notice) = notice {
-                    let (indented, _) = self.indent(rect, indent.as_deref(), item);
-                    let notice_h = self.notice_row(notice, Rect { y: rect.y + h + 4.0, ..indented }, &format!("{id}/notice"), item);
-                    if notice_h > 0.0 { h += 8.0 + notice_h; }
-                }
+                let control_h = if matches!(control.as_ref(), ViewNode::TagGroup { .. }) {
+                    let target = crate::tokens::pointer_size(28.0, touch);
+                    if face.w < target * 2.0 && !title.is_empty() && face.y == rect.y {
+                        face = Rect { y: rect.bottom(), ..available };
+                    }
+                    self.tag_group(control, face, id, item)
+                } else {
+                    self.control_in(control, face, id, item, ControlPlacement::Field { options });
+                    face.h
+                };
+                let h = face.y - rect.y + control_h + if multiline_h.is_some() { 6.0 } else { 0.0 };
+                let h = self.row_notice(notice.as_ref(), Rect { h, ..self.indent(available, indent.as_deref(), item).0 }, id, item);
                 ui::row::workbench_indent(self.scene, self.pal, Rect { h, ..rect }, depth);
                 h
             }
+            ViewNode::TagGroup { .. } => self.tag_group(node, rect, id, item),
             ViewNode::Notice(notice) => {
                 let height = self.notice_row(notice, Rect { y: rect.y + 4.0, ..rect }, id, item);
                 if height > 0.0 { height + 8.0 } else { 0.0 }
@@ -1480,7 +1542,8 @@ impl Draw<'_, '_> {
                 if let Some(label) = label {
                     let label = self.text(label, item);
                     let tm = TypeRole::Meta.metrics();
-                    ui::label(self.scene, rect.x, y, &label, self.pal.fg3, tm, FontWeight::Medium, rect.w);
+                    ui::row::label_with_tip(self.scene, self.pal.fg3, self.measure, Rect { h: tm.line_height, ..rect },
+                        &label, tm, FontWeight::Medium, id);
                     y += tm.line_height + 4.0;
                 }
                 let tm = TypeRole::Ui.metrics();
@@ -1543,8 +1606,95 @@ impl Draw<'_, '_> {
         }
     }
 
+    fn row_notice(&mut self, notice: Option<&ViewNotice>, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
+        let Some(notice) = notice else { return rect.h };
+        let height = self.notice_row(notice, Rect { y: rect.bottom() + 4.0, ..rect }, &format!("{id}/notice"), item);
+        rect.h + if height > 0.0 { height + 8.0 } else { 0.0 }
+    }
+
+    fn row_status(&mut self, rect: Rect, status: &str, menu_w: f32) -> f32 {
+        if status.is_empty() { return 0.0; }
+        let tm = TypeRole::Meta.metrics();
+        let width = self.measure.measure_width(status, tm.size, false, FontWeight::Regular).min(rect.w * 0.25);
+        ui::label_in(self.scene, Rect { x: rect.right() - menu_w - width - 4.0, w: width, ..rect },
+            status, self.pal.fg3, tm, FontWeight::Regular, vf_gpui::scene::TextAlign::Right);
+        width + 8.0
+    }
+
+    fn row_origin(&mut self, rect: Rect, origin: &str, id: &str) {
+        if origin.is_empty() || rect.w <= 0.0 { return; }
+        ui::row::label_with_tip(self.scene, self.pal.fg3, self.measure, rect, origin, TypeRole::Meta.metrics(),
+            FontWeight::Regular, id);
+    }
+
+    fn tag_group(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
+        let ViewNode::TagGroup { mode, value, options_source, on_change, group_action, add_action, .. } = node else { return rect.h };
+        if !self.visible(node, item) || rect.w <= 0.0 { return 0.0; }
+        let options = self.choices(&[], Some(options_source), item);
+        let value = self.value(value, item);
+        let touch = self.touch();
+        let size = crate::tokens::pointer_size(28.0, touch);
+        let tm = TypeRole::Ui.metrics();
+        let gap = 4.0;
+        let top = rect.y + (rect.h - size).max(0.0) * 0.5;
+        let (mut x, mut y) = (rect.x, top);
+        let mut place = |w: f32| {
+            let w = w.min(rect.w);
+            if x > rect.x && x + w > rect.right() {
+                x = rect.x;
+                y += size + gap;
+            }
+            let face = Rect::new(x, y, w, size);
+            x += w + gap;
+            face
+        };
+        if let Some(entry) = group_action.as_ref().filter(|a| self.test(a.when.as_deref(), item, true)) {
+                let label = self.text(&entry.label, item);
+                let face = place(ui::button::button_width(self.measure, &label, tm, 4.0).max(size));
+                let all = !options.is_empty() && options.iter().all(|option| choice_selected(&value, &option.value));
+                let values = if all { Vec::new() } else { options.iter().map(|o| &o.value).collect() };
+                let key = format!("{id}/group");
+                let enabled = !self.test(entry.disabled.as_deref(), item, false)
+                    && self.bind(&key, &entry.action, item, json!(values), None);
+                ui::button::page_button(self.scene, self.pal, face, ButtonKind::Ghost.style().disabled(!enabled),
+                    &label, false, ButtonHit { target: Some(face), ..ButtonHit::new(if enabled && scroll_hit_visible(touch, self.body, face) { "view:button" } else { "" }, &key) });
+        }
+        for (i, option) in options.iter().enumerate() {
+            let selected = choice_selected(&value, &option.value);
+            if *mode == TagMode::Removable && !selected { continue; }
+            let remove = *mode == TagMode::Removable;
+            let width = ui::button::button_width(self.measure, &option.label, tm, 4.0).max(size);
+            let face = place(width + if remove { size } else { 0.0 });
+            let key = format!("{id}/tag/{i}");
+            let next = choice_value(&value, Some(&option.value), true, false);
+            let enabled = self.bind(&key, on_change, item, next, None) && scroll_hit_visible(touch, self.body, face);
+            let ink = ui::chip::tag_face(self.scene, self.pal, face, selected && !remove);
+            let label = Rect { x: face.x + 10.0, w: (face.w - 20.0 - if remove { size } else { 0.0 }).max(0.0), ..face };
+            ui::row::label_with_tip(self.scene, ink, self.measure, label, &option.label, tm, FontWeight::Regular, &key);
+            if remove {
+                let remove = Rect { x: face.right() - size.min(face.w), w: size.min(face.w), ..face };
+                ui::button::page_icon_button(self.scene, self.pal, remove, ButtonKind::Ghost.style().disabled(!enabled), Some(IconId::X),
+                    ButtonHit { target: Some(remove), ..ButtonHit::new("view:button", &key) }, "Remove");
+            } else if enabled {
+                ui::hit(self.scene, face, "view:button", &key);
+            }
+        }
+        if let Some(entry) = add_action.as_ref().filter(|a| self.test(a.when.as_deref(), item, true)) {
+            let face = place(size);
+            let key = format!("{id}/add");
+            let enabled = !self.test(entry.disabled.as_deref(), item, false)
+                && self.bind(&key, &entry.action, item, value, None)
+                && scroll_hit_visible(touch, self.body, face);
+            ui::button::page_icon_button(self.scene, self.pal, face, ButtonKind::Ghost.style().disabled(!enabled),
+                Some(IconId::Plus), ButtonHit { target: Some(face), ..ButtonHit::new(if enabled { "view:button" } else { "" }, &key) },
+                &self.text(&entry.label, item));
+        }
+        y - top + size.max(rect.h)
+    }
+
     fn item(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
-        let ViewNode::Item { title, subtitle, status, leading, value, progress, progress_text, action, actions, selected, .. } = node else { return 0.0 };
+        let ViewNode::Item { title, subtitle, status, leading, value, progress, progress_text, action, actions, selected,
+            muted, locked, origin, status_text: suffix, menu_actions, notice, .. } = node else { return 0.0 };
         let stop = self.page.run_action.is_some_and(|(running, phase)| running == id && phase.can_stop()) && matches!(action, Some(ViewAction::Run { .. }));
         let title = if stop { "Stop".into() } else { self.text(title, item) };
         self.item_title = Some(title.clone());
@@ -1574,45 +1724,55 @@ impl Draw<'_, '_> {
             let scale = (budget - minimum) / (total - minimum);
             widths.iter_mut().for_each(|width| *width = min + (*width - min) * scale);
         }
-        let control_w = widths.iter().map(|w| w + 4.0).sum();
+        let menu_id = format!("{id}/more");
+        let menu = self.action_controls(menu_actions, &menu_id, item);
+        let menu_w = if menu.is_empty() { 0.0 } else { crate::tokens::pointer_size(28.0, touch) + 4.0 };
+        let suffix = suffix.as_deref().map_or(String::new(), |s| self.text(s, item));
+        let suffix_w = self.row_status(rect, &suffix, menu_w);
+        let control_w = widths.iter().map(|w| w + 4.0).sum::<f32>() + menu_w + suffix_w;
         let subtitle = self.item_subtitle(subtitle.as_deref(), &title, item);
         let value = value.as_deref().map_or(String::new(), |s| self.text(s, item));
         let progress_text = progress_text.as_deref().map_or(String::new(), |s| self.text(s, item));
         let progress = progress.as_deref().and_then(|s| self.value(s, item).as_f64()).map(|v| v as f32);
-        let icon = leading.as_deref().and_then(|s| icon_named(&self.text(s, item)));
+        let locked = self.test(locked.as_deref(), item, false);
+        let icon = if locked { Some(IconId::Lock) } else { leading.as_deref().and_then(|s| icon_named(&self.text(s, item))) };
         let selected = self.test(selected.as_deref(), item, false);
         let leading = if status.is_some() {
-            Some(ui::row::RowLeading::Status { dot, icon, has_icon_slot: leading.is_some() })
+            Some(ui::row::RowLeading::Status { dot, icon, has_icon_slot: leading.is_some() || locked })
         } else {
-            leading.as_ref().map(|_| icon.map_or(ui::row::RowLeading::EmptyIcon, ui::row::RowLeading::Icon))
+            (leading.is_some() || locked).then(|| icon.map_or(ui::row::RowLeading::EmptyIcon, ui::row::RowLeading::Icon))
         };
+        let origin = origin.as_deref().map_or(String::new(), |s| self.text(s, item));
         ui::row::list_row(self.scene, self.pal, self.measure, rect, hit,
-            ui::row::ListRow { title: &title, subtitle: &subtitle, progress, progress_text: &progress_text,
-                inactive: matches!(dot, Some(StatusDot::Inactive)), leading, detail: None, process_count: None,
+            ui::row::ListRow { title: &title, origin: &origin, title_tip: Some(id), subtitle: &subtitle, progress, progress_text: &progress_text,
+                inactive: matches!(dot, Some(StatusDot::Inactive)) || self.test(muted.as_deref(), item, false), leading, detail: None, process_count: None,
                 value: &value, value_tm: item_value_metrics(&value), status: None, trailing: None,
                 external: action.as_ref().is_some_and(ViewAction::opens_url), emphasis: true, selected, hovered: false, control_w });
-        let mut right = rect.right();
+        self.control_menu(Rect { x: rect.right() - menu_w + 4.0, w: menu_w - 4.0, ..rect },
+            &menu_id, menu, item, Some(IconId::More), false);
+        let mut right = rect.right() - menu_w - suffix_w;
         for ((i, node), w) in controls.into_iter().zip(widths).rev() {
             right -= w;
             self.control_in(node, Rect::new(right, rect.y, w, rect.h), &format!("{id}/control/{i}"), item, ControlPlacement::Inline);
             right -= 4.0;
         }
         self.item_title = None;
-        rect.h
+        self.row_notice(notice.as_ref(), rect, id, item)
     }
 
     fn tile(&mut self, node: &ViewNode, image: Rect, id: &str, item: &Value, cover: bool, any_selected: bool) -> f32 {
         let ViewNode::Item { title, subtitle, image: hash, action, actions, status, leading, progress,
-            progress_text, value, selected, .. } = node else { return 0.0 };
+            progress_text, value, selected, muted, locked, origin, status_text, menu_actions, notice, .. } = node else { return 0.0 };
         let item = Some(item);
         let touch = self.touch();
-        let details = status.is_some() || progress.is_some() || progress_text.is_some() || value.is_some()
+        let details = muted.is_some() || locked.is_some() || origin.is_some() || status_text.is_some()
+            || !menu_actions.is_empty() || notice.is_some() || status.is_some() || progress.is_some() || progress_text.is_some() || value.is_some()
             || actions.iter().any(|node| self.visible(node, item) && !matches!(node, ViewNode::Button { icon: Some(_), .. }));
         let caption_h = if details { self.item_height(node, item) } else { ui::row::TILE_CAPTION_H };
         let caption = Rect { y: image.bottom() + ui::row::TILE_CAPTION_GAP, h: caption_h, ..image };
-        let height = caption.bottom() - image.y;
+        let mut height = caption.bottom() - image.y;
         let bounds = Rect { h: height, ..image };
-        if bounds.intersect(self.body).h <= 0.0 { return height; }
+        if bounds.intersect(self.body).h <= 0.0 && notice.is_none() { return height; }
 
         let hash = hash.as_deref().map_or(String::new(), |s| self.text(s, item));
         let stop = matches!(action, Some(ViewAction::Run { .. }))
@@ -1625,7 +1785,7 @@ impl Draw<'_, '_> {
         ui::row::tile_card(self.scene, self.pal, image, &hash, cover, selected);
         let active = if details {
             let previous_actions = self.frame.actions.len();
-            self.item(node, caption, id, item);
+            height += self.item(node, caption, id, item) - caption.h;
             self.frame.actions.get(previous_actions).is_some_and(|action| action.id == id)
         } else {
             let subtitle = self.item_subtitle(subtitle.as_deref(), &title, item);
@@ -1691,7 +1851,7 @@ impl Draw<'_, '_> {
         let footer_gaps = footer_widths.len().saturating_sub(1) as f32 * footer_gap;
         let width = if footer_widths.is_empty() { menu.rect.w } else { menu.rect.w.max(footer_total + footer_gaps + 8.0) };
         let anchor = Rect { x: menu.rect.right() - width, w: width, ..menu.rect };
-        let layout = ui::row::choice_menu_layout(menu.body, anchor, menu.rows.len(),
+        let layout = ui::row::choice_menu_layout(menu.body, anchor, menu.rows.len().max(menu.controls.len()),
             menu.search, !menu.footer.is_empty(), touch, self.page.interaction.menu_scroll);
         if layout.bounds.h <= 0.0 { return; }
         let prior = self.scene.layer();
@@ -1705,13 +1865,17 @@ impl Draw<'_, '_> {
             ui::hit(self.scene, rect, "view:menu_search", &menu.id);
         }
         self.scene.push_clip(layout.rows);
-        if menu.rows.is_empty() {
+        if menu.rows.is_empty() && menu.controls.is_empty() {
             ui::row::section_header(self.scene, self.pal, layout.rows, "No matching options");
         }
         for i in layout.visible.clone() {
-            let row = &menu.rows[i];
             let rect = Rect::new(layout.rows.x, layout.rows.y + i as f32 * layout.row_h - layout.scroll,
                 layout.rows.w, layout.row_h);
+            if let Some((id, control)) = menu.controls.get(i) {
+                self.control_in(control, rect, id, menu.item.as_ref(), ControlPlacement::Menu);
+                continue;
+            }
+            let row = &menu.rows[i];
             let enabled = menu.enabled && (!touch || rect.intersect(layout.rows).h >= layout.row_h) && {
                 let value = choice_value(&menu.value, row.option.as_deref(), menu.multiple, menu.clearable);
                 self.bind(&row.key, &menu.action, menu.item.as_ref(), value, None)
@@ -1739,12 +1903,47 @@ impl Draw<'_, '_> {
         self.frame.choice_scroll = Some((layout.bounds, layout.max_scroll));
     }
 
-    fn choice_inline_width(&self, labels: &[&str], multiple: bool, touch: bool, static_options: bool) -> Option<f32> {
+    fn control_menu(&mut self, rect: Rect, id: &str, controls: Vec<(String, ViewNode)>,
+        item: Option<&Value>, icon: Option<IconId>, modified: bool) {
+        if controls.is_empty() { return; }
+        let open = self.page.interaction.menu.as_deref().is_some_and(|menu|
+            menu == id || menu.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')));
+        let target = ui::row::page_control_target(rect, self.touch());
+        let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:menu", id) };
+        let style = ButtonKind::Ghost.style().focused(self.page.interaction.focus.as_deref() == Some(id));
+        if icon.is_some() && scroll_hit_visible(self.touch(), self.body, target) {
+            ui::button::page_icon_button(self.scene, self.pal, rect, style, icon, hit, "More actions");
+        }
+        if modified {
+            self.scene.dot(rect.right() - 6.0, rect.y + rect.h * 0.5 - 6.0, 2.0, self.pal.marker, 1.0, 0.0);
+        }
+        if open && (!self.in_scroll_column || target.intersect(self.body).h > 0.0) {
+            let width = controls.iter().map(|(_, node)| self.control_width(node, item) + 16.0)
+                .fold(160.0, f32::max).min(self.body.w);
+            let y = self.frame.footer.filter(|_| id.starts_with("footer/")).map_or(rect.y, |footer| footer.y);
+            self.menu = Some(ChoiceMenu {
+                body: self.body, rect: Rect { x: rect.right() - width, y, w: width, ..rect },
+                id: id.into(), rows: Vec::new(), controls,
+                action: ViewAction::SetLocal { key: String::new(), value: None },
+                value: Value::Null, multiple: false, clearable: false, enabled: true,
+                footer: Vec::new(), item: item.cloned(), search: false,
+            });
+        }
+    }
+
+    fn action_controls(&self, actions: &[ViewActionItem], id: &str, item: Option<&Value>) -> Vec<(String, ViewNode)> {
+        actions.iter().enumerate().filter(|(_, entry)| self.test(entry.when.as_deref(), item, true))
+            .map(|(i, entry)| (format!("{id}/{i}"), ViewNode::Button {
+                label: entry.label.clone(), disabled: entry.disabled.clone(), action: entry.action.clone(),
+                primary: false, variant: ButtonVariant::Ghost, icon: None, when: None, menu_actions: Vec::new(),
+            })).collect()
+    }
+
+    fn choice_inline_width(&self, labels: &[&str], multiple: bool, touch: bool) -> Option<f32> {
         if multiple && (1..=8).contains(&labels.len()) {
             Some(ui::row::choice_pills_width(self.measure, labels, touch))
-        } else if !multiple && (2..=4).contains(&labels.len())
-            && labels.iter().all(|label| !label.contains(" / "))
-            && (static_options && labels.len() <= 3 || labels.iter().all(|s| s.chars().count() <= 12)) {
+        } else if !multiple && (2..=6).contains(&labels.len())
+            && labels.iter().all(|label| !label.contains(" / ")) {
             Some(ui::toggle::segmented_width_for_pointer(self.measure, labels, touch))
         } else {
             None
@@ -1758,9 +1957,12 @@ impl Draw<'_, '_> {
     fn control_width_in(&self, node: &ViewNode, item: Option<&Value>, placement: ControlPlacement) -> f32 {
         match node {
             ViewNode::Toggle { .. } => 44.0,
-            ViewNode::Button { icon: Some(_), .. } => crate::tokens::pointer_size(24.0, self.touch()),
-            ViewNode::Button { label, action, primary, variant, .. } => {
-                ui::button::button_width(self.measure, &self.text(label, item), TypeRole::Ui.metrics(), 5.0)
+            ViewNode::Button { label, action, primary, variant, icon, menu_actions, .. } => {
+                let button = if icon.is_some() { crate::tokens::pointer_size(24.0, self.touch()) }
+                    else { ui::button::button_width(self.measure, &self.text(label, item), TypeRole::Ui.metrics(), 5.0) };
+                button + if menu_actions.iter().any(|entry| self.test(entry.when.as_deref(), item, true)) {
+                    crate::tokens::pointer_size(28.0, self.touch())
+                } else { 0.0 }
                     + if action.opens_url() { 16.0 } else { 0.0 }
                     + if self.page.compose_new_session && (*primary || *variant == ButtonVariant::Primary) && matches!(action, ViewAction::Compose { .. }) {
                         ui::button::button_width(self.measure, "In new session", TypeRole::Ui.metrics(), 5.0) + 6.0
@@ -1779,14 +1981,14 @@ impl Draw<'_, '_> {
                     || options.iter().any(|option| option.badge.is_some());
                 let value = self.value(value, item);
                 let (selected, has_pick) = self.choice_label(&options, &value, *multiple, placeholder.as_deref(), item);
-                let lead = matches!(placement, ControlPlacement::Lead);
+                let lead = matches!(placement, ControlPlacement::Lead | ControlPlacement::LeadModified);
                 let tm = TypeRole::Ui.metrics();
                 let dropdown = if lead {
-                    crate::tokens::pointer_size(self.measure.measure_width(&selected, tm.size, false, FontWeight::Medium) + 18.0, touch)
+                    crate::tokens::pointer_size(self.measure.measure_width(&selected, tm.size, false, FontWeight::Medium) + ui::chip::CHOICE_CHROME_WIDTH, touch)
                 } else {
-                    (self.measure.measure_width(&selected, tm.size, false, FontWeight::Regular) + 26.0).max(114.0)
+                    (self.measure.measure_width(&selected, tm.size, false, FontWeight::Regular) + ui::chip::CHOICE_CHROME_WIDTH).max(114.0)
                 };
-                self.choice_inline_width(&labels, *multiple, touch, options_source.is_none() && !*clearable)
+                self.choice_inline_width(&labels, *multiple, touch)
                     .filter(|_| (!lead || options_source.is_none()) && (has_pick || placeholder.is_none()))
                     .map_or(dropdown, |width| {
                         let trigger = if menu { crate::tokens::pointer_size(24.0, touch) + 4.0 } else { 0.0 };
@@ -1809,7 +2011,7 @@ impl Draw<'_, '_> {
         let target = ui::row::page_control_target(rect, touch);
         let hittable = !self.in_scroll_column || scroll_hit_visible(touch, self.body, target);
         match node {
-            ViewNode::Button { label, action, primary, variant, icon, disabled, .. } => {
+            ViewNode::Button { label, action, primary, variant, icon, disabled, menu_actions, .. } => {
                 let primary = *primary || *variant == ButtonVariant::Primary;
                 let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, phase)|
                     phase.can_stop() && (running == id || primary || id == "footer/primary"));
@@ -1837,6 +2039,33 @@ impl Draw<'_, '_> {
                     style = style.link_ink();
                 }
                 if rect.h < 28.0 { style = style.compact(); }
+                let menu_id = format!("{id}/menu");
+                let controls = self.action_controls(menu_actions, &menu_id, item);
+                if matches!(placement, ControlPlacement::Menu) {
+                    let w = if controls.is_empty() { 0.0 } else { ui::row::options_width(touch) };
+                    ui::row::choice_menu_row(self.scene, pal, self.measure, Rect { w: rect.w - w, ..rect },
+                        &label, None, (enabled && hittable).then_some(id), false);
+                    self.control_menu(Rect { x: rect.right() - w, w, ..rect }, &menu_id, controls, item, Some(IconId::ChevDown), false);
+                    return;
+                }
+                if !controls.is_empty() {
+                    let w = crate::tokens::pointer_size(28.0, touch).min(rect.w * 0.5);
+                    let split = Rect { x: rect.right() - w, w, ..rect };
+                    let face = Rect { w: rect.w - w, ..rect };
+                    let main = ButtonHit { target: Some(face), ..ButtonHit::new(if enabled { action_name } else { "" }, id) };
+                    let arrow = ButtonHit { target: Some(split), ..ButtonHit::new(if hittable { "view:menu" } else { "" }, &menu_id) };
+                    let focused = self.page.interaction.focus.as_deref().is_some_and(|key| key == id || key == menu_id);
+                    let (face, ink) = ui::button::split_button(self.scene, pal, rect, w, style.focused(focused),
+                        main, arrow.tip("More actions", None), true);
+                    if let Some(icon) = icon.as_deref().and_then(icon_named) {
+                        self.scene.icon(icon, face.centered(12.0, 12.0), if enabled { ink } else { pal.fg3 }, vf_gpui::scene::ICON_STROKE);
+                    } else {
+                        ui::label_in(self.scene, face.inset(5.0, 0.0), &label, if enabled { ink } else { pal.fg3 },
+                            TypeRole::Ui.metrics(), FontWeight::Medium, vf_gpui::scene::TextAlign::Center);
+                    }
+                    self.control_menu(split, &menu_id, controls, item, None, false);
+                    return;
+                }
                 if let Some(icon) = icon.as_deref().and_then(icon_named) {
                     let face = Rect::new(rect.x + (rect.w - 24.0) * 0.5, cy - 12.0, 24.0, 24.0);
                     let tile_pal;
@@ -1901,8 +2130,9 @@ impl Draw<'_, '_> {
                     _ => (rect, None),
                 };
                 let labels: Vec<_> = options.iter().take(9).map(|option| option.label.as_str()).collect();
-                let lead = matches!(placement, ControlPlacement::Lead);
-                let inline_width = self.choice_inline_width(&labels, *multiple, touch, options_source.is_none() && !*clearable).filter(|&width|
+                let lead = matches!(placement, ControlPlacement::Lead | ControlPlacement::LeadModified);
+                let inline_width = self.choice_inline_width(&labels, *multiple, touch).filter(|&width|
+                    !matches!(placement, ControlPlacement::LeadModified) &&
                     (!lead || options_source.is_none()) && (picked.is_some() || placeholder.is_none()) && width <= inline_rect.w
                     && (!has_menu_actions || options_rect.is_some()));
                 if let Some(width) = inline_width {
@@ -1939,14 +2169,15 @@ impl Draw<'_, '_> {
                     (target, hittable)
                 } else {
                     let (label, has_pick) = self.choice_label(&options, &value, *multiple, placeholder.as_deref(), item);
-                    let label = ui::chip::choice_path_label(self.measure, &label, rect.w, lead);
-                    if lead {
-                        ui::chip::section_choice(self.scene, pal, rect, &label, open, !has_pick);
-                    } else {
-                        ui::chip::choice_chip(self.scene, pal, rect, &label, open, !has_pick);
-                    }
+                    let truncated = ui::chip::choice_chip(self.scene, pal, self.measure, rect, &label, lead, open,
+                        !has_pick, matches!(placement, ControlPlacement::LeadModified));
                     let hittable = scroll_hit_visible(touch, self.body, target);
-                    ui::hit(self.scene, target, if enabled && hittable { "view:menu" } else { "" }, id);
+                    let action = if enabled && hittable { "view:menu" } else { "" };
+                    if truncated && hittable {
+                        ui::hit_with_tooltip(self.scene, target, action, id, label, None);
+                    } else {
+                        ui::hit(self.scene, target, action, id);
+                    }
                     (target, hittable)
                 };
                 if !open || !hittable || anchor.intersect(self.body).h <= 0.0 { return; }
@@ -1964,7 +2195,7 @@ impl Draw<'_, '_> {
                         selected: false, option: None });
                 }
                 self.menu = Some(ChoiceMenu { body: self.body, rect: anchor, id: format!("search/{id}"), rows, action: on_change.clone(),
-                    value, multiple: *multiple, clearable: *clearable, enabled, footer, item: item.cloned(), search });
+                    value, multiple: *multiple, clearable: *clearable, enabled, footer, item: item.cloned(), search, controls: Vec::new() });
             }
             ViewNode::Input { value, placeholder, multiline, mono, on_submit, on_change, .. } => {
                 let value = self.value(value, item);
@@ -1973,14 +2204,14 @@ impl Draw<'_, '_> {
                 let placeholder = placeholder.as_deref().map_or(String::new(), |s| self.text(s, item));
                 self.text_field(rect, id, value.as_str().unwrap_or_default(), &placeholder, enabled, *mono, *multiline);
             }
-            ViewNode::Number { value, min, max, step, unit, on_change, placeholder, clearable } => {
+            ViewNode::Number { value, min, max, step, unit, on_change, placeholder, clearable, marks, inline } => {
                 let value = self.value(value, item);
                 let slider_range = number_slider(*min, *max, *step);
                 let step = step.filter(|s| *s > 0.0 && s.is_finite()).unwrap_or(1.0);
-                let in_field = matches!(placement, ControlPlacement::Field { .. });
+                let in_field = matches!(placement, ControlPlacement::Field { .. }) && (!inline || rect.w < 148.0);
                 let unit = if matches!(placement, ControlPlacement::PairedNumber) { String::new() }
                     else { unit.as_deref().map_or(String::new(), |s| self.text(s, item)) };
-                let named_inline = matches!(placement, ControlPlacement::Inline) && !unit.is_empty();
+                let named_inline = matches!(placement, ControlPlacement::Inline) && !unit.is_empty() && !inline;
                 let number = if named_inline {
                     let tm = TypeRole::Ui.metrics();
                     let label_w = self.measure.measure_width(&unit, tm.size, false, FontWeight::Regular);
@@ -1997,7 +2228,15 @@ impl Draw<'_, '_> {
                 } else { Rect { w: rect.w - 56.0, ..rect } };
                 let bounded = slider_range.filter(|_| !named_inline && slider.w >= 44.0);
                 let track = bounded.map(|_| if in_field { ui::input::slider_track(slider) } else { ui::input::number_track(rect) });
-                let kind = InputKind::Number { min: *min, max: *max, step, track, clearable: *clearable };
+                let marks: Vec<_> = bounded.and_then(|(lo, hi)| {
+                    let marks = self.value(marks.as_deref()?, item);
+                    Some(marks.as_array()?.iter().filter_map(|mark| {
+                        let value = mark["value"].as_f64().filter(|v| (lo..=hi).contains(v))?;
+                        Some((value, mark["label"].as_str().map(str::to_owned), mark["emphasis"] == true))
+                    }).collect())
+                }).unwrap_or_default();
+                let kind = InputKind::Number { min: *min, max: *max, step, track, clearable: *clearable,
+                    marks: marks.iter().map(|(value, _, _)| *value).collect() };
                 let enabled = self.bind(id, on_change, item, value.clone(), Some(kind));
                 let n = self.page.interaction.drag.as_ref().filter(|(act, _)| act.id == id).map(|(_, value)| *value)
                     .or_else(|| value.as_f64()).unwrap_or(min.unwrap_or_default());
@@ -2018,6 +2257,22 @@ impl Draw<'_, '_> {
                     if let Some((fraction, track)) = fraction {
                         ui::input::slider(self.scene, pal, track, fraction, enabled);
                         ui::hit(self.scene, slider, if enabled && hittable { "view:slide" } else { "" }, id);
+                    }
+                }
+                if let Some(((_, track), (lo, hi))) = fraction.zip(bounded) {
+                    for (value, label, emphasis) in marks {
+                        let x = track.x + track.w * ((value - lo) / (hi - lo)) as f32;
+                        ui::input::slider_mark(self.scene, pal, track, x, emphasis);
+                        if let Some(label) = label && hittable {
+                            let mark = Rect::new(x - 3.0, slider.y, 6.0, slider.h).intersect(slider);
+                            let hit_id = format!("view:mark:{id}/{value}");
+                            self.scene.tooltip(&hit_id, label, None);
+                            self.scene.push_hit(vf_gpui::input::HitRegion {
+                                id: hit_id, rect: mark, payload: id.into(),
+                                cursor: vf_gpui::input::CursorKind::Default,
+                                action: if enabled { "view:slide".into() } else { String::new() },
+                            });
+                        }
                     }
                 }
             }
@@ -2065,6 +2320,82 @@ mod tests {
     use super::*;
     use vf_gpui::{anchor::DomAnchorKind, scene::DrawCommand, text::CachedTextMeasurer};
     use vf_harness_proto::view::ViewKind;
+
+    #[test]
+    fn long_selector_keeps_its_prefix_and_names_the_ellipsized_choice() {
+        let label = "Prefix / Very Long Name With Many Words";
+        let view = serde_json::from_value(json!({"id":"selectors","title":"Selectors","spec":{"sections":[
+            {"kind":"section","lead":{"kind":"choice","value":"1","placeholder":label,"options":[
+                {"value":"a","label":"A"}],"on_change":{"kind":"set_local","key":"selection"}}}
+        ]}})).unwrap();
+        let mut app = crate::app::VfWebApp::new(ThemeMode::Light, false);
+        let scene = draw_at_width(&mut app, view, false, 180.0);
+        let hit = scene.hit_regions.iter().find(|hit| hit.payload == "s0/lead").unwrap();
+        let prefix_x = scene.all_commands().find_map(|command| match command {
+            DrawCommand::Text { text, x, .. } if text == "Prefix / " => Some(*x),
+            _ => None,
+        }).expect("prefix survives truncation");
+        assert_eq!(prefix_x, hit.rect.x + 10.0);
+        assert!(scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text.ends_with('…'))));
+        assert_eq!(scene.tooltips[&hit.id].label, label);
+    }
+
+    #[test]
+    fn long_removable_tags_wrap_and_the_remove_target_is_separate() {
+        let change = json!({"kind":"set_local","key":"selected","value":"$local.value"});
+        let mut app = crate::app::VfWebApp::new(ThemeMode::Light, false);
+        let labels: Vec<_> = (0..5).map(|i| json!({"value":i.to_string(),"label":format!("Long descriptive category {i}")})).collect();
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"labels":labels,"selected":["0","1","2","3","4"]}}));
+        let view = serde_json::from_value(json!({"id":"tags","title":"Tags","data":{"labels":"state.labels","selected":"state.selected"},"spec":{"sections":[
+            {"kind":"section","children":[{"kind":"tag_group","mode":"removable",
+                "value":"$doc.selected","options_source":"$doc.labels","on_change":change},
+                {"kind":"field","label":"","control":{"kind":"button","label":"Next","action":change}}]}
+        ]}})).unwrap();
+        let scene = draw_page(&mut app, view, false, 390.0, 844.0, true);
+        let removes: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.payload.contains("/tag/")).collect();
+        assert_eq!(removes.len(), 5);
+        assert!(removes.windows(2).all(|pair| pair[0].rect.bottom() < pair[1].rect.y));
+        let first = &removes[0].rect;
+        assert!(first.w >= 44.0 && first.h >= 44.0);
+        let y = first.y + first.h * 0.5;
+        let pointer = vf_gpui::input::hit_test(&scene.hit_regions, first.x - 16.0, y);
+        assert!(!pointer.is_some_and(|hit| hit.action == "view:button"));
+        let pointer = vf_gpui::input::hit_test_touch(&scene.hit_regions, first.x + first.w * 0.5, y).unwrap();
+        assert_eq!(pointer.payload, removes[0].payload);
+        let next = scene.hit_regions.iter().find(|hit| hit.payload == "s0/1").unwrap();
+        assert!(next.rect.y >= removes[4].rect.bottom());
+    }
+
+    #[test]
+    fn slider_marks_preview_then_commit_once() {
+        use crate::app::UiEvent;
+        let mut app = crate::app::VfWebApp::new(ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"marks":[{"value":40.25},{"value":70.25}]}}));
+        let view = serde_json::from_value(json!({"id":"settings","title":"Settings","data":{"marks":"state.marks"},
+            "spec":{"sections":[{"kind":"section","children":[{"kind":"field","label":"Level","control":{
+                "kind":"number","inline":true,"value":"25","min":0,"max":100,"step":1,"marks":"$doc.marks",
+                "on_change":{"kind":"set_local","key":"level","value":"$local.value"}
+            }}]}]}})).unwrap();
+        let frame = draw_at_width(&mut app, view, false, 800.0);
+        let slider = frame.hit_regions.iter().find(|h| h.action == "view:slide").unwrap();
+        let act = app.page_frame.actions.iter().find(|a| a.id == slider.payload).unwrap();
+        let kind @ InputKind::Number { track: Some(track), .. } = act.input.as_ref().unwrap() else { panic!("expected slider") };
+        let x = |fraction: f32| track.x + track.w * fraction;
+        assert_eq!(kind.at(x(0.41)), Some(40.25));
+        assert_eq!(kind.at(x(0.43)), Some(43.0));
+        let (first, next, y) = (x(0.41), x(0.71), slider.rect.centered(1.0, 1.0).y);
+        let instance = act.instance_id.clone();
+        app.last_frame = Some(frame);
+        assert!(app.dispatch_ui_event(UiEvent::PointerDown { x: first, y, clicks: 1, shift: false, button: 0, touch: false }).is_empty());
+        assert!(app.dispatch_ui_event(UiEvent::PointerMove { x: next, y }).is_empty());
+        assert_eq!(app.page_interaction.drag.as_ref().map(|(_, value)| *value), Some(70.25));
+        assert!(!app.state.local_states.contains_key(&instance));
+        app.dispatch_ui_event(UiEvent::PointerUp { x: next, y });
+        assert_eq!(app.state.local_states[&instance]["level"], json!(70.25));
+        assert!(app.page_interaction.drag.is_none());
+        app.dispatch_ui_event(UiEvent::PointerUp { x: first, y });
+        assert_eq!(app.state.local_states[&instance]["level"], json!(70.25));
+    }
 
     #[test]
     fn bare_ghost_button_uses_link_ink_and_other_controls_keep_their_ink() {
@@ -2621,20 +2952,31 @@ mod tests {
     }
 
     #[test]
-    fn phone_footer_gives_longer_labels_the_room_left_by_shorter_actions() {
+    fn phone_footer_sizes_actions_and_opens_split_menu_above_the_footer() {
         let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
         let button = |label| json!({"kind":"button","label":label,"action":{"kind":"set_local","key":"choice"}});
-        let view = serde_json::from_value(json!({"id":"details","title":"Details","spec":{
+        let mut view: PluginView = serde_json::from_value(json!({"id":"details","title":"Details","spec":{
             "sections":[{"kind":"section"}],"footer":{
                 "summary":"Summary","primary":button("Use settings"),"secondary":[button("Vary"),button("Upscale")]
             }
         }})).unwrap();
-        let scene = draw(&mut app, view, false);
+        let scene = draw(&mut app, view.clone(), false);
         let tm = TypeRole::Ui.metrics();
         let width = CachedTextMeasurer::new().measure_width("Use settings", tm.size, false, FontWeight::Medium);
         assert!(scene.commands.iter().any(|cmd| matches!(cmd,
             DrawCommand::Text { text, max_width: Some(max), .. } if text == "Use settings" && *max >= width)));
         assert!(scene.hit_regions.iter().filter(|hit| hit.action == "view:button").all(|hit| hit.rect.w >= 44.0));
+        let ViewNode::Button { menu_actions, .. } = view.spec.as_mut().unwrap().footer.as_mut().unwrap().primary.as_mut()
+            else { unreachable!() };
+        menu_actions.push(serde_json::from_value(json!({"label":"Restore","action":{"kind":"set_local","key":"restored"}})).unwrap());
+        let frame = draw(&mut app, view.clone(), false);
+        let trigger = frame.hit_regions.iter().find(|hit| hit.action == "view:menu" && hit.payload == "footer/primary/menu").unwrap();
+        app.handle_hit_action("view:menu", &trigger.payload, &mut Vec::new());
+        let open = draw(&mut app, view, false);
+        let row = open.hit_regions.iter().find(|hit| hit.action == "view:button" && hit.payload == "footer/primary/menu/0").unwrap();
+        assert!(row.rect.bottom() <= app.page_frame.footer.unwrap().y);
+        assert!(open.overlay.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
+            if text == "Restore" && (*x - row.rect.x - 8.0).abs() <= 0.5)));
     }
 
     #[test]
@@ -2768,6 +3110,14 @@ mod tests {
             let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
             draw(&mut app, view.clone(), false);
             app.handle_hit_action("view:edit", "s0/0", &mut Vec::new());
+            app.state.connection = crate::state::ConnectionStatus::Connected;
+            app.undo_toast = Some(crate::app::UndoToast {
+                text: "Changed".into(), action_label: "Undo".into(), action: "plugin:undo".into(),
+                payload: String::new(), until_ms: 6_000, tone: crate::state::ToastTone::Default,
+            });
+            assert!(app.page_interaction.edit.is_some());
+            app.route_key_down_with_repeat(true, false, false, false, "z".into(), false, "", "");
+            assert!(app.undo_toast.is_some());
             app.dispatch_ui_event(UiEvent::EphemeralInput {
                 id: "s0/0".into(), purpose: "plugin-field".into(), text: "saved".into(), is_composing: false,
             });
@@ -2807,7 +3157,7 @@ mod tests {
         let view: PluginView = serde_json::from_value(json!({
             "id":"channels","title":"Channels","spec":{"sections":[{"kind":"section","children":[
                 {"kind":"field","label":"Reference channel balance for the headphone preview",
-                    "indent":"3","modified":"$local.changed",
+                    "indent":"3","modified":"$local.changed","origin":"Preset",
                     "on_reset":{"kind":"set_local","key":"changed","value":"false"},
                     "control":{"kind":"choice","multiple":true,"value":"$local.channels",
                         "options":[{"label":"Left","value":"l"},{"label":"Right","value":"r"}],
@@ -2831,9 +3181,35 @@ mod tests {
             app.state.set_local_value("studio/channels/", "changed", json!(true));
             let after = draw_at_width(&mut app, view.clone(), false, width);
             assert_eq!(geometry(&before), geometry(&after));
+            if width == 960.0 {
+                assert!(after.all_commands().any(|draw| matches!(draw, DrawCommand::Text { text, .. } if text == "Preset")));
+            }
             let reset = after.hit_regions.iter().find(|hit| hit.payload == "s0/0/reset").unwrap();
             let target = if width == 390.0 { 44.0 } else { 20.0 };
             assert_eq!((reset.rect.w, reset.rect.h), (target, target));
+        }
+    }
+
+    #[test]
+    fn five_and_six_choice_segments_are_reachable_and_fit_or_use_a_menu() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        for count in [5, 6] {
+            let options: Vec<_> = (1..=count).map(|i| json!({"label":format!("Mode {i}"),"value":i.to_string()})).collect();
+            let view: PluginView = serde_json::from_value(json!({"id":"mode","title":"Mode","spec":{"sections":[
+                {"kind":"section","lead":{"kind":"choice","options":options,"value":"$local.mode",
+                    "on_change":{"kind":"set_local","key":"mode","value":"$local.value"}}}
+            ]}})).unwrap();
+            let wide = draw_at_width(&mut app, view.clone(), false, 800.0);
+            let segments: Vec<_> = wide.hit_regions.iter().filter(|hit| hit.payload.starts_with("s0/lead/")).collect();
+            assert_eq!(segments.len(), count);
+            app.handle_hit_action("view:button", &segments.last().unwrap().payload, &mut Vec::new());
+            assert_eq!(app.state.local_states["studio/mode/"]["mode"], count.to_string());
+            let wide = draw_at_width(&mut app, view.clone(), false, 800.0);
+            let last = segments.last().unwrap().rect;
+            assert!(wide.all_commands().any(|draw| matches!(draw, DrawCommand::StrokeRect { rect, .. }
+                if (rect.x - last.x).abs() <= 0.5 && (rect.w - last.w).abs() <= 0.5)));
+            assert!(draw_at_width(&mut app, view, false, 240.0).hit_regions.iter()
+                .any(|hit| hit.action == "view:menu" && hit.payload == "s0/lead"));
         }
     }
 

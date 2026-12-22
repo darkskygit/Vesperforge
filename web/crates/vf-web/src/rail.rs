@@ -503,6 +503,8 @@ fn draw_rail_row(
     list_row(scene, pal, measurer, row_rect,
         ButtonHit { id: Some(&hit_id), ..ButtonHit::new("sessions:open", &row.uid) },
         ListRow {
+            origin: "",
+            title_tip: None,
             title: &short_session_title(&row.title, &row.uid),
             leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(crate::ui::row::RowLeading::Icon(IconId::Branch)),
             subtitle: "", progress: None, progress_text: "", inactive: false, control_w: if coarse { TOUCH_TARGET } else { 0.0 }, external: false,
