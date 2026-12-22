@@ -17,6 +17,9 @@ use crate::{
 };
 
 mod collection;
+mod picker;
+mod text;
+pub(crate) use picker::PickerState;
 mod layout;
 
 use crate::app::plugin_pages::{QueryPage, QueryPlan};
@@ -106,6 +109,8 @@ impl InputKind {
 
 #[derive(Default)]
 pub(crate) struct PageInteraction {
+    pub picker: Option<PickerState>,
+    pub scroll_target: Option<(String, Option<u64>)>,
     pub menu: Option<String>,
     pub menu_scroll: f32,
     pub menu_query: String,
@@ -171,6 +176,12 @@ impl PageRunPhase {
 
 #[derive(Default)]
 pub(crate) struct PageFrame {
+    pub picker_popup: Option<Rect>,
+    pub picker_scroll: Option<(Rect, f32)>,
+    pub picker_group_scroll: Option<(Rect, f32)>,
+    pub picker_multiple: bool,
+    pub scroll_target: Option<(f32, bool)>,
+    pub scroll_expand: Option<(String, String)>,
     pub actions: Vec<ViewButtonAction>,
     pub queries: Vec<QueryPlan>,
     pub inspector_resize: Option<(f32, f32, f32)>,
@@ -327,6 +338,8 @@ fn interaction_matches(k: &InteractionSnap, i: &PageInteraction) -> bool {
 
 fn clone_page_frame(s: &PageFrame) -> PageFrame {
     PageFrame {
+        picker_popup: None, picker_scroll: None, picker_group_scroll: None, picker_multiple: false,
+        scroll_target: None, scroll_expand: None,
         queries: Vec::new(), collection_viewports: BTreeMap::new(),
         inspector_resize: None, drawer_key: None, drawer_scroll: None, category_scroll: None,
         batch_lists: BTreeSet::new(), drawer_open: false, narrow_detail: false,
@@ -380,7 +393,7 @@ impl Page<'_> {
         };
         if (matches!(self.service, Some(ServiceHealthView::Starting)) && !self.offline)
             || !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default)
-            || !app.plugin_views.queries.is_empty()
+            || self.interaction.scroll_target.is_some() || self.interaction.picker.is_some() || !app.plugin_views.queries.is_empty()
             || app.force_full_frame || self.interaction.menu.is_some() || scene.clip_depth() != 0
         {
             if let Some(entry) = slot.as_mut() { entry.paint = None; }
@@ -476,7 +489,7 @@ impl Page<'_> {
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, menu: None,
-            in_scroll_column: false, canvas: false, queries, collection_row: None, query_sidebar: false,
+            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false,
             title, item_title: None, plugin_title,
         };
         if !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default) {
@@ -526,6 +539,7 @@ impl Page<'_> {
         while let Some(menu) = draw.menu.take() {
             draw.choice_menu(menu);
         }
+        if let Some(picker) = draw.picker.take() { draw.picker_overlay(picker); }
         (y + scroll - results.bottom()).max(0.0)
     }
 
@@ -608,7 +622,7 @@ fn scroll_hit_visible(touch: bool, body: Rect, raw: Rect) -> bool {
     !touch || raw.h < 44.0 || raw.intersect(body).h >= 44.0
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RowMetrics {
     label: f32,
     options: bool,
@@ -687,7 +701,7 @@ fn caption_row_height(touch: bool, actionable: bool) -> f32 {
 }
 
 fn text_block(node: &ViewNode) -> bool {
-    matches!(node, ViewNode::Text { .. })
+    matches!(node, ViewNode::Text { .. } | ViewNode::SegmentedText { .. })
         || list_templates(node).is_some_and(|mut rows| rows.all(|row| matches!(row, ViewNode::Text { .. })))
 }
 
@@ -727,6 +741,7 @@ struct Draw<'a, 'b> {
     in_scroll_column: bool,
     canvas: bool,
     menu: Option<ChoiceMenu>,
+    picker: Option<picker::Picker>,
     title: String,
     item_title: Option<String>,
     plugin_title: &'a str,
@@ -828,7 +843,7 @@ impl Draw<'_, '_> {
         for (i, node) in nodes.iter().enumerate() {
             if !self.visible(node, None) { continue; }
             let id = format!("{prefix}{i}");
-            if let ViewNode::Section { title, actions: node_actions, children, collapsible, summary, modified, open,
+            if let ViewNode::Section { title, actions: node_actions, children, collapsible, summary, summary_segments, modified, open,
                 lead, emphasis, surface, .. } = node
             {
                 let title = title.as_deref().map_or(String::new(), |s| self.text(s, None));
@@ -836,7 +851,17 @@ impl Draw<'_, '_> {
                 let lead = lead.as_deref().filter(|node| self.visible(node, None));
                 let mut actions: Vec<_> = node_actions.iter().enumerate().filter(|(_, action)| self.visible(action, None)).collect();
                 let shown: Vec<_> = children.iter().enumerate().filter(|(_, child)| self.visible(child, None)).collect();
-                let summary = summary.as_deref().map_or(String::new(), |s| self.text(s, None));
+                let parts = closed.then(|| summary_segments.as_deref().map(|expr| self.value(expr, None))).flatten();
+                let summary = summary.as_deref().filter(|_| parts.is_none()).map_or(String::new(), |s| self.text(s, None));
+                if closed && let Some((target, None)) = &self.page.interaction.scroll_target
+                    && shown.iter().any(|(_, node)| node.anchor_id().is_some_and(|id| self.text(id, None) == *target)
+                        || matches!(node, ViewNode::List { source, query: None, .. } if
+                            list_templates(node).is_some_and(|templates| self.value(source, None).as_array().into_iter().flatten().any(|item|
+                                templates.clone().find(|row| self.visible(row, Some(item))).and_then(ViewNode::anchor_id)
+                                    .is_some_and(|id| self.text(id, Some(item)) == *target)))))
+                {
+                    self.frame.scroll_expand = Some((self.instance.clone(), id.clone()));
+                }
                 let modified = self.test(modified.as_deref(), None, false);
                 let card = *surface == SurfaceStyle::Card;
                 let inset = if card { 8.0 } else { 0.0 };
@@ -924,9 +949,15 @@ impl Draw<'_, '_> {
                     let left = x + lead_w + if lead.is_some() && !title.is_empty() { 8.0 } else { 0.0 };
                     let bar = Rect::new(left, y, (right - left).max(0.0), bar_h);
                     let fold_key = if *open { id.clone() } else { format!("closed/{id}") };
+                    self.mark_scroll_target(node, bar, None);
                     ui::row::section_bar(self.scene, self.pal, self.measure, bar, &title, &summary,
                         modified && lead.is_none() && !overflow, *emphasis == SectionEmphasis::Title,
                         collapsible.then_some((fold_key.as_str(), closed)), scroll_hit_visible(touch, self.body, bar), metrics.label, &id);
+                    if let Some(parts) = &parts {
+                        let offset = if modified && lead.is_none() && !overflow { 12.0 } else { 0.0 };
+                        let x = (bar.x + metrics.label).max(bar.x + 18.0 + title_w + 12.0);
+                        self.summary_parts(Rect { w: (bar.w - offset).max(0.0), ..bar }, parts, x);
+                    }
                     y = bar.bottom();
                     if lead.is_some() {
                         y += 4.0;
@@ -936,6 +967,7 @@ impl Draw<'_, '_> {
                         }
                     }
                 }
+                if !has_bar { self.mark_scroll_target(node, Rect { y, ..row }, None); }
                 if !closed && !shown.is_empty() {
                     let content_y = y;
                     let canvas_filter = self.canvas && shown.iter().all(|(_, child)| is_canvas_filter(child));
@@ -976,6 +1008,7 @@ impl Draw<'_, '_> {
         let mut after_text = false;
         while let Some((i, child)) = rows.next() {
             if let Some(&(j, next)) = rows.peek()
+                && child.anchor_id().is_none() && next.anchor_id().is_none()
                 && self.number_pair([(i, child), (j, next)], row, id, metrics.label)
             {
                 rows.next();
@@ -1112,8 +1145,12 @@ impl Draw<'_, '_> {
         if blocked && self.measure.measure_width(&summary, TypeRole::Ui.metrics().size, false, FontWeight::Regular) > copy_w {
             detail.clear();
         }
-        ui::row::workbench_footer_copy(self.scene, self.pal, self.measure,
-            Rect::new(rect.x + pad, rect.y, copy_w, rect.h), &summary, &detail);
+        let copy = Rect::new(rect.x + pad, rect.y, copy_w, rect.h);
+        if footer.detail_items.is_empty() || blocked {
+            ui::row::workbench_footer_copy(self.scene, self.pal, self.measure, copy, &summary, &detail);
+        } else {
+            self.footer_parts(copy, &summary, &footer.detail_items);
+        }
         self.scene.pop_clip();
     }
 
@@ -1318,8 +1355,19 @@ impl Draw<'_, '_> {
         subtitle.map(|s| self.text(s, item)).filter(|s| s != title).unwrap_or_default()
     }
 
+    fn mark_scroll_target(&mut self, node: &ViewNode, rect: Rect, item: Option<&Value>) {
+        let Some((target, until)) = &self.page.interaction.scroll_target else { return; };
+        if !node.anchor_id().is_some_and(|id| self.text(id, item) == *target) { return; }
+        if until.is_some() {
+            ui::menu::menu_row(self.scene, self.pal, rect, "", true, 0.0);
+        } else if self.frame.scroll_target.is_none() {
+            self.frame.scroll_target = Some((rect.y + rect.h * 0.5 - self.body.y - self.body.h * 0.5, self.query_sidebar));
+        }
+    }
+
     fn node(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, metrics: RowMetrics) -> f32 {
         if !self.visible(node, item) { return 0.0; }
+        self.mark_scroll_target(node, rect, item);
         match node {
             ViewNode::List { query: Some(_), .. } => self.collection(node, rect, id, metrics),
             ViewNode::List { source, layout, key, empty, group_by, group_meta, surface, template, templates, .. } => {
@@ -1444,6 +1492,7 @@ impl Draw<'_, '_> {
                                 any_selected)
                         } else if matches!(row, ViewNode::Item { .. }) {
                             let h = self.item_height(row, Some(item));
+                            self.mark_scroll_target(row, Rect { h, ..cell }, Some(item));
                             if (Rect { h, ..cell }).intersect(self.body).h > 0.0
                                 || matches!(row, ViewNode::Item { notice: Some(_), .. })
                             {
@@ -1575,7 +1624,7 @@ impl Draw<'_, '_> {
                 let height = self.notice_row(notice, Rect { y: rect.y + 4.0, ..rect }, id, item);
                 if height > 0.0 { height + 8.0 } else { 0.0 }
             }
-            ViewNode::Text { label, value, .. } => {
+            ViewNode::Text { label, value, max_lines, .. } => {
                 let value = self.value(value, item);
                 let Some(value) = value.as_str().filter(|value| !value.trim().is_empty()) else { return 0.0; };
                 let mut y = rect.y;
@@ -1586,6 +1635,9 @@ impl Draw<'_, '_> {
                         &label, tm, FontWeight::Medium, id);
                     y += tm.line_height + 4.0;
                 }
+                if max_lines.is_some() {
+                    return y - rect.y + self.text_flow(Rect { y, ..rect }, id, &[text::Segment::plain(value)], *max_lines, item);
+                }
                 let tm = TypeRole::Ui.metrics();
                 for line in self.measure.wrap_lines(value, rect.w, tm.size, tm.mono, FontWeight::Regular) {
                     ui::label(self.scene, rect.x, y, &line, self.pal.fg1, tm, FontWeight::Regular, rect.w);
@@ -1593,7 +1645,13 @@ impl Draw<'_, '_> {
                 }
                 y - rect.y
             }
-            ViewNode::Caption { label, value, badge, action, indent, .. } => {
+            ViewNode::SegmentedText { segments, max_lines, .. } => {
+                let values = self.value(segments, item);
+                let segments: Vec<_> = values.as_array().into_iter().flatten()
+                    .filter_map(|segment| serde_json::from_value::<text::Segment>(segment.clone()).ok()).collect();
+                self.text_flow(rect, id, &segments, *max_lines, item)
+            }
+            ViewNode::Caption { label, value, previous_value, badge, action, indent, .. } => {
                 let touch = self.touch();
                 let row_h = caption_row_height(touch, action.is_some());
                 let h = if metrics.has_fields || rect.h > row_h { rect.h } else { row_h };
@@ -1602,6 +1660,7 @@ impl Draw<'_, '_> {
                 ui::row::workbench_indent(self.scene, self.pal, rect, depth);
                 let label = self.text(label, item);
                 let value = self.text(value, item);
+                let previous = previous_value.as_deref().map_or(String::new(), |s| self.text(s, item));
                 let badge = badge.as_deref().map_or(String::new(), |s| self.text(s, item));
                 let hit = scroll_hit_visible(touch, self.body, rect)
                     && action.as_ref().is_some_and(|a| self.bind(id, a, item, Value::Null, None));
@@ -1612,7 +1671,7 @@ impl Draw<'_, '_> {
                 // options button center.
                 let chevron_inset = if action.is_some() { ui::row::options_width(touch) * 0.5 - 6.0 } else { 0.0 };
                 ui::row::workbench_caption(self.scene, self.pal, self.measure, Rect { w: rect.w - chevron_inset, ..rect },
-                    indented.x, value_x, &label, &value, &badge, action.is_some());
+                    indented.x, value_x, &label, (&previous, &value), &badge, action.is_some());
                 if hit { ui::hit(self.scene, rect, "view:button", id); }
                 h
             }
@@ -1635,6 +1694,10 @@ impl Draw<'_, '_> {
                     ui::hit(self.scene, rect, "view:image", &hash);
                 }
                 rect.bottom() - top
+            }
+            ViewNode::Picker { .. } => {
+                self.control(node, rect, id, item);
+                rect.h
             }
             ViewNode::Input { .. } => {
                 let height = self.input_height(node, rect.w, id, item);
@@ -1934,7 +1997,7 @@ impl Draw<'_, '_> {
                 self.frame.actions.last_mut().unwrap().keep_menu_open = true;
             }
             ui::row::choice_menu_row(self.scene, self.pal, self.measure, rect, &row.label,
-                row.badge.as_deref(), enabled.then_some(row.key.as_str()), row.selected);
+                row.badge.as_deref(), enabled.then_some(ButtonHit::new("view:button", &row.key)), row.selected);
         }
         self.scene.pop_clip();
         if let Some(footer) = layout.footer {
@@ -2061,6 +2124,7 @@ impl Draw<'_, '_> {
         let target = ui::row::page_control_target(rect, touch);
         let hittable = !self.in_scroll_column || scroll_hit_visible(touch, self.body, target);
         match node {
+            ViewNode::Picker { .. } => self.picker_trigger(node, target, id, item, hittable),
             ViewNode::Button { label, action, primary, variant, icon, disabled, menu_actions, .. } => {
                 let primary = *primary || *variant == ButtonVariant::Primary;
                 let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, _)|
@@ -2094,7 +2158,7 @@ impl Draw<'_, '_> {
                 if matches!(placement, ControlPlacement::Menu) {
                     let w = if controls.is_empty() { 0.0 } else { ui::row::options_width(touch) };
                     ui::row::choice_menu_row(self.scene, pal, self.measure, Rect { w: rect.w - w, ..rect },
-                        &label, None, (enabled && hittable).then_some(id), false);
+                        &label, None, (enabled && hittable).then_some(ButtonHit::new("view:button", id)), false);
                     self.control_menu(Rect { x: rect.right() - w, w, ..rect }, &menu_id, controls, item, Some(IconId::ChevDown), false);
                     return;
                 }

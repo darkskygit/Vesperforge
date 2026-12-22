@@ -781,12 +781,20 @@ impl VfWebApp {
                     self.state.toggle_local_bool(&instance, key, default_open);
                 }
             }
+            "view:picker" => self.open_picker(payload, intents),
+            "view:picker_close" => self.close_picker(),
+            "view:picker_body" => {}
+            "view:picker_search" => if let Some(picker) = &mut self.page_interaction.picker { picker.search_focused = true; },
+            "view:picker_group" => self.picker_group(payload),
+            "view:picker_pick" => self.pick(payload, intents),
+            "view:picker_retry" => self.retry_query(payload),
             "view:query_row" => {
                 self.commit_page_edit(false, intents);
                 self.activate_query_row(payload, intents);
             }
             "view:query_group" => self.toggle_query_group(payload),
             "view:query_select" => self.toggle_query_selection(payload),
+            "view:query_clear" => self.clear_query_selection(payload),
             "view:query_retry" => self.retry_query(payload),
             "view:dismiss_drawer" => self.dismiss_stage_drawer(intents),
             "view:drawer_body" | "view:selection_bar" => {}
@@ -850,6 +858,7 @@ impl VfWebApp {
                     } else {
                         self.activate_view_action_in(button, action == "view:compose_new", false, intents);
                     }
+                    if let Some((list, _)) = payload.split_once("/selection/") { self.clear_query_selection(list); }
                 }
             }
             "card:focus" => {
@@ -2454,6 +2463,10 @@ impl VfWebApp {
         let ctx = EvalContext { doc: &act.doc, local: &local, item: act.item.as_ref() };
         let session = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         match act.action {
+            ViewAction::ScrollTo { target } => if let Some(target) = view_text(&target, &ctx) {
+                self.page_interaction.scroll_target = Some((target, None));
+                self.needs_rerender = true;
+            },
             ViewAction::SetLocal { key, value } => {
                 let value = match value {
                     Some(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),

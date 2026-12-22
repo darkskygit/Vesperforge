@@ -725,6 +725,7 @@ pub fn render_workbench_frame(
                 let modal = app.page_frame.inspector_resize.is_none() && app.page_frame.category_scroll.is_none();
                 app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, modal);
             }
+            app.register_plugin_overlay_scrolls();
             if let Some((menu, max)) = app.page_frame.choice_scroll {
                 app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, right_uses_overlay);
             }
@@ -778,6 +779,7 @@ pub fn render_workbench_frame(
             let modal = app.page_frame.inspector_resize.is_none() && app.page_frame.category_scroll.is_none();
             app.register_scroll("plugin_sidebar", sidebar, ScrollAxes::Vertical, app.page_interaction.sidebar_scroll, max, modal);
         }
+        app.register_plugin_overlay_scrolls();
         if let Some((rect, max)) = app.page_frame.choice_scroll {
             app.register_scroll("plugin_choice", rect, ScrollAxes::Vertical,
                 app.page_interaction.menu_scroll, max, true);

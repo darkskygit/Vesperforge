@@ -1753,6 +1753,14 @@ impl VfWebApp {
     pub(crate) fn tick_timers(&mut self) {
         self.activate_queued_rollback();
         self.sync_page_edit();
+        if self.page_interaction.scroll_target.as_ref().is_some_and(|(_, until)| until.is_some_and(|until| self.now_ms >= until)) {
+            self.page_interaction.scroll_target = None;
+        }
+        if let Some(picker) = &mut self.page_interaction.picker
+            && picker.due.is_some_and(|due| due <= self.now_ms)
+        {
+            picker.due = None;
+        }
         self.state.rollback_checking = self.rollback_pending.as_ref().and_then(|p| {
             (self.now_ms.saturating_sub(p.started_ms) >= 300)
                 .then_some(p.node_id)
@@ -3570,7 +3578,7 @@ impl VfWebApp {
         frame.intents.append(&mut self.frame_intents);
         // A pause card that left or entered the view changes the Pulse Bar, so the browser asks for
         // one more frame even when this frame had nothing else to animate.
-        if (self.team.is_none() && self.sync_pause_cards_after_render(viewport_h)) || pruned_tails {
+        if (self.team.is_none() && self.sync_pause_cards_after_render(viewport_h)) || pruned_tails || self.needs_rerender {
             frame.next_timer_ms = self.compute_next_timer_ms();
         }
         frame
@@ -3840,6 +3848,12 @@ impl VfWebApp {
         };
         if (self.page_frame.busy || self.rail_is_visible() && self.global_task_running()) && !self.reduced_motion { at(16); }
         if let Some(due) = self.next_task_read() { at(due.saturating_sub(self.now_ms).max(1)); }
+        if let Some((_, Some(until))) = &self.page_interaction.scroll_target && *until > self.now_ms {
+            at(*until - self.now_ms);
+        }
+        if let Some(due) = self.page_interaction.picker.as_ref().and_then(|picker| picker.due) {
+            at(due.saturating_sub(self.now_ms).max(1));
+        }
         if let Some(due) = self.page_interaction.edit_due { at(due.saturating_sub(self.now_ms).max(1)); }
         if self.turn_detail_target().is_some() && self.turn_detail.loading() && !self.reduced_motion {
             at(50);
@@ -4095,6 +4109,18 @@ impl VfWebApp {
         self.scroll_router_regions.push(scroll_region(id, rect, axes, offset, max, modal));
     }
 
+    pub(crate) fn register_plugin_overlay_scrolls(&mut self) {
+        let (Some(picker), Some(popup)) = (&self.page_interaction.picker, self.page_frame.picker_popup) else { return; };
+        let (scroll, group_scroll) = (picker.scroll, picker.group_scroll);
+        self.register_scroll("plugin_picker_barrier", popup, ScrollAxes::Vertical, 0.0, 0.0, true);
+        if let Some((rect, max)) = self.page_frame.picker_scroll {
+            self.register_scroll("plugin_picker", rect, ScrollAxes::Vertical, scroll.min(max), max, false);
+        }
+        if let Some((rect, max)) = self.page_frame.picker_group_scroll {
+            self.register_scroll("plugin_picker_group", rect, ScrollAxes::Vertical, group_scroll.min(max), max, false);
+        }
+    }
+
     pub(crate) fn register_plugin_layout_scrolls(&mut self) {
         if let Some((rect, max)) = self.page_frame.drawer_scroll {
             self.page_interaction.drawer_offset = self.page_interaction.drawer_offset.min(max);
@@ -4225,7 +4251,8 @@ impl VfWebApp {
     fn wheel_scroll(&mut self, wheel: WheelInput) {
         let mut wheel = wheel;
         if self.scroll_router_regions.iter().rev().take_while(|region| !region.modal)
-            .any(|region| matches!(region.id.as_str(), "attachments" | "bento") && region.rect.contains(wheel.x, wheel.y))
+            .any(|region| (matches!(region.id.as_str(), "attachments" | "bento")
+                || region.id.as_str() == "plugin_categories" && region.axes == ScrollAxes::Horizontal) && region.rect.contains(wheel.x, wheel.y))
             && wheel.delta_y.abs() > wheel.delta_x.abs()
         {
             (wheel.delta_x, wheel.delta_y) = (wheel.delta_y, 0.0);
@@ -4323,6 +4350,8 @@ impl VfWebApp {
             }
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
+            "plugin_picker" => if let Some(picker) = &mut self.page_interaction.picker { picker.scroll = y; },
+            "plugin_picker_group" => if let Some(picker) = &mut self.page_interaction.picker { picker.group_scroll = y; },
             "plugin_sidebar" => self.page_interaction.sidebar_scroll = y,
             "plugin_drawer" => self.page_interaction.drawer_offset = y,
             "plugin_categories" => self.page_interaction.category_offset = x + y,
@@ -4370,7 +4399,7 @@ impl VfWebApp {
         let frame = self.last_frame.as_ref();
         if let Some(frame) = frame {
             let menu = self.page_interaction.menu.as_deref();
-            fields.extend(frame.hit_regions.iter().filter(|hit| hit.action == "view:menu"
+            fields.extend(frame.hit_regions.iter().filter(|hit| matches!(hit.action.as_str(), "view:menu" | "view:picker")
                 || hit.id.starts_with("view:tip:")
                 || matches!(hit.action.as_str(), "view:button" | "view:fold") && frame.tooltips.contains_key(&hit.id)
                 || hit.action == "view:button" && menu.is_some_and(|id|
@@ -5336,7 +5365,9 @@ impl VfWebApp {
                 is_composing,
             } => {
                 if purpose.starts_with("plugin-field") {
-                    if id.strip_prefix("search/").is_some_and(|menu| self.page_interaction.menu.as_deref() == Some(menu)) {
+                    if self.page_interaction.picker.as_ref().is_some_and(|picker| picker.id == id) {
+                        self.picker_input(text, is_composing);
+                    } else if id.strip_prefix("search/").is_some_and(|menu| self.page_interaction.menu.as_deref() == Some(menu)) {
                         self.page_interaction.menu_query = text;
                         self.page_interaction.menu_scroll = 0.0;
                     } else if let Some((action, draft)) = &mut self.page_interaction.edit && action.id == id {
@@ -5396,7 +5427,9 @@ impl VfWebApp {
                 mod_primary,
             } => {
                 if purpose.starts_with("plugin-field") {
-                    if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
+                    if !mod_primary && self.page_interaction.picker.as_ref().is_some_and(|picker| picker.id == id) {
+                        self.picker_key(&key, &mut intents);
+                    } else if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
                         if key == "Enter" {
                             self.commit_page_edit(true, &mut intents);
                         } else if key == "Tab" && !mod_primary {
@@ -5500,6 +5533,8 @@ impl VfWebApp {
                     } else if self.page_interaction.menu.as_deref().is_some_and(|menu| id.strip_prefix("search/") == Some(menu)) {
                         self.page_interaction.menu_search_focused = false;
                         self.needs_rerender = true;
+                    } else {
+                        self.blur_picker(&id);
                     }
                 }
             }

@@ -23,6 +23,10 @@ fn field_focus(scene: &mut SceneBuilder, rect: Rect, ink: Color, radius: f32) {
         FIELD_FOCUS_HALO, radius + FIELD_FOCUS_HALO_OFFSET, false);
 }
 
+pub(crate) fn row_focus(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect) {
+    scene.fill_rect(Rect::new(rect.x + 2.0, rect.y + 6.0, 2.0, rect.h - 12.0), pal.accent, 0.0);
+}
+
 pub(crate) fn text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, invalid: bool) {
     scene.fill_rect(rect, pal.bg1, R_CHIP);
     field_focus(scene, rect, if invalid { pal.red } else { pal.accent }, R_CHIP);

@@ -351,7 +351,26 @@ impl VfWebApp {
     pub(super) fn finish_plugin_frame(&mut self) {
         if self.page_frame.drawer_key.is_none() { self.page_interaction.drawer_closed = None; }
         if !self.page_frame.narrow_detail && self.close_collection_detail() { self.needs_rerender = true; }
+        if self.page_frame.picker_scroll.is_none() { self.close_picker(); }
         self.finish_queries();
+        if self.page_interaction.scroll_target.as_ref().is_some_and(|(_, until)| until.is_none()) {
+            if let Some((instance, section)) = self.page_frame.scroll_expand.take() {
+                self.state.set_local_value(&instance, &section, Value::Bool(true));
+                self.needs_rerender = true;
+            } else if let Some((delta, sidebar)) = self.page_frame.scroll_target {
+                let region = if sidebar { "plugin_sidebar" } else if self.global.route.is_some() { "global_stage" } else { "right_stage" };
+                if let Some(scroll) = self.scroll_router_regions.iter().find(|scroll| scroll.id.as_str() == region) {
+                    let y = (scroll.offset_y + delta).clamp(0.0, scroll.max_y);
+                    if sidebar { self.page_interaction.sidebar_scroll = y; }
+                    else if self.global.route.is_some() { self.global.scroll = y; }
+                    else { self.diff_scroll_y = y; }
+                }
+                if let Some((_, until)) = &mut self.page_interaction.scroll_target { *until = Some(self.now_ms.saturating_add(1_200)); }
+                self.needs_rerender = true;
+            } else {
+                self.page_interaction.scroll_target = None;
+            }
+        }
         self.plugin_views.anchor = None;
         if !self.page_frame.receipts { return; }
         let Some(plugin) = self.active_plugin().map(str::to_owned) else { return; };
@@ -490,6 +509,7 @@ impl VfWebApp {
         !self.has_modal_overlay() && self.plugin_views.pending.is_none()
             && !self.composer.focused && !self.composer.is_composing && self.page_interaction.edit.is_none()
             && !self.page_interaction.menu_search_focused && self.workspace_editor.is_none() && self.sessions.editing.is_none()
+            && !self.page_interaction.picker.as_ref().is_some_and(|p| p.search_focused || p.composing)
             && self.state.connection == ConnectionStatus::Connected
             && self.undo_toast.as_ref().is_some_and(|toast|
                 toast.action == "plugin:undo" && self.now_ms < toast.until_ms)

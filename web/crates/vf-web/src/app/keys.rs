@@ -80,6 +80,12 @@ impl VfWebApp {
             self.needs_rerender = true;
             return (true, intents);
         }
+        if key == "Escape" && !mod_primary && !ctrl && !alt && !shift
+            && !self.has_blocking_dialog() && self.top_escape_surface() == Some(SurfaceId::PluginPicker)
+        {
+            self.close_picker();
+            return (true, Vec::new());
+        }
         if !mod_primary && !ctrl && !alt && !shift {
             let mut intents = Vec::new();
             if self.context_menu_key(&key, &mut intents) {
@@ -242,6 +248,9 @@ impl VfWebApp {
                 return (true, intents);
             }
         }
+        if !mod_primary && !ctrl && !alt && self.picker_key(&key, &mut intents) {
+            return (true, intents);
+        }
         if !prefer_text && !mod_primary && !ctrl && !alt && !self.composer.focused
             && self.plugin_page_accepts_keys()
         {
@@ -269,7 +278,7 @@ impl VfWebApp {
                 }
                 if key == "Enter" || key == " " {
                     let hit = self.last_frame.as_ref().and_then(|frame| frame.hit_regions.iter().rev()
-                        .find(|hit| matches!(hit.action.as_str(), "view:menu" | "view:button" | "view:fold") && hit.payload == id))
+                        .find(|hit| matches!(hit.action.as_str(), "view:menu" | "view:picker" | "view:button" | "view:fold") && hit.payload == id))
                         .map(|hit| hit.action.clone());
                     let action = hit.as_deref().or_else(|| (key == "Enter"
                         && self.page_action(&id).is_some_and(|action| action.input.is_some())).then_some("view:edit"));

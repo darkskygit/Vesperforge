@@ -121,12 +121,13 @@ impl Draw<'_, '_> {
         };
         self.scene.pop_clip();
         while let Some(menu) = self.menu.take() { self.choice_menu(menu); }
+        if let Some(picker) = self.picker.take() { self.picker_overlay(picker); }
         max
     }
 
     fn category_strip(&mut self, nodes: &[ViewNode], rect: Rect) {
         let offset = self.page.interaction.category_offset;
-        let mut x = rect.x + 8.0 - offset;
+        let mut x = rect.x + 16.0 - offset;
         self.scene.push_clip(rect);
         for (i, node) in nodes.iter().enumerate() {
             if !self.visible(node, None) { continue; }
@@ -165,11 +166,11 @@ impl Draw<'_, '_> {
     fn category_cell(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
         let width = if let ViewNode::Item { title, .. } = node {
             let title = self.text(title, item);
-            self.measure.measure_width(&title, TypeRole::Ui.metrics().size, false, FontWeight::Regular) + 24.0
+            self.measure.measure_width(&title, TypeRole::Ui.metrics().size, false, FontWeight::Regular).ceil() + 24.0
         } else {
             self.control_width(node, item).max(44.0)
-        }.min(240.0);
-        let face = Rect { w: width, ..rect };
+        };
+        let face = Rect { w: width, y: rect.y + 6.0, h: (rect.h - 12.0).max(0.0), ..rect };
         if face.x < self.body.right() && face.right() > self.body.x {
             if matches!(node, ViewNode::Item { .. }) { self.item(node, face, id, item); }
             else { self.control(node, face, id, item); }
@@ -195,7 +196,8 @@ mod tests {
                 {"kind":"section","children":if id == "stage" { stage_rows.clone() } else { vec![stage_rows[0].clone()] }},
                 {"kind":"section","title":"Details"}]}})).unwrap();
         let views = vec![view("stage", json!({"kind":"stage_right_inspector","stage_drawer_key":"$local.drawer",
-            "stage_drawer":{"kind":"section","title":"Drawer","children": vec![json!({"kind":"text","value":"'Setting'"}); 55]}})),
+            "stage_drawer_on_dismiss":{"kind":"set_local","key":"drawer","value":"'closed'"},
+            "stage_drawer":{"kind":"section","title":"Drawer","when":"$local.drawer != 'closed'","children": vec![json!({"kind":"text","value":"'Setting'"}); 55]}})),
             view("three", json!({"kind":"three_pane"}))];
         app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views,
             origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
@@ -242,6 +244,14 @@ mod tests {
                 assert!(cy < ry);
                 assert!(app.page_frame.category_scroll.is_some_and(|(rect, max, horizontal)|
                     rect.h == 44.0 && max > 0.0 && horizontal));
+            }
+            if width == 960.0 {
+                let (rect, _, _) = app.page_frame.category_scroll.unwrap();
+                assert_eq!(cx - rect.x, 16.0);
+                assert!(pos("Category 0").is_some());
+                app.dispatch_ui_event(UiEvent::Wheel { x: rect.x + 30.0, y: rect.y + 18.0,
+                    delta_x: 0.0, delta_y: 40.0, delta_mode: 0 });
+                assert_eq!(app.page_interaction.category_offset, 40.0);
             }
             if width < 720.0 {
                 assert!(pos("Details").is_none());

@@ -44,6 +44,7 @@ pub(crate) struct QueryEntry {
     pub top: f32,
     pub header: Option<usize>,
     pub count: Option<usize>,
+    pub pinned: bool,
 }
 
 impl QueryEntry {
@@ -67,6 +68,12 @@ impl QueryPage {
             self.pending = None;
         }
     }
+    pub fn can_select(&self, plan: &QueryPlan) -> bool {
+        self.failed != Some(false) && !self.dirty && !self.pending.as_ref().is_some_and(|(_, append)| !append)
+            && self.plan.as_ref().is_some_and(|old| old.args == plan.args && old.tool == plan.tool
+                && old.group_by == plan.group_by && old.height == plan.height)
+    }
+
     pub fn height(&self, row: f32) -> f32 {
         self.entries.last().map_or(0.0, |entry| entry.top + entry.height(row))
     }
@@ -86,7 +93,7 @@ impl QueryPage {
         let mut next_group = 0;
         let add_header = |page: &mut Self, key: String, top: &mut f32, count: Option<usize>| {
             let index = page.entries.len();
-            page.entries.push(QueryEntry { key, top: *top, item: None, header: Some(index), count });
+            page.entries.push(QueryEntry { key, top: *top, item: None, header: Some(index), count, pinned: false });
             *top += 32.0;
             index
         };
@@ -117,8 +124,13 @@ impl QueryPage {
                 }
             }
             if self.indices.contains_key(&key) { continue; }
+            if pinned && self.entries.is_empty() && plan.id.ends_with("/picker") {
+                header = Some(add_header(self, "Selected".into(), &mut top, None));
+            } else if !pinned && plan.id.ends_with("/picker") && plan.group_by.is_none() && self.entries.last().is_some_and(|row| row.pinned) {
+                header = Some(add_header(self, plan.args["group"].as_str().unwrap_or("All").into(), &mut top, None));
+            }
             self.indices.insert(key.clone(), self.entries.len());
-            self.entries.push(QueryEntry { key, item: Some(item), top, header, count:None });
+            self.entries.push(QueryEntry { key, item: Some(item), top, header, count:None, pinned });
             top += plan.height;
         }
         if reply.next_cursor.is_none() {
@@ -185,7 +197,14 @@ impl VfWebApp {
         let Some(plugin_id) = self.active_plugin().map(str::to_owned) else { return; };
         for plan in std::mem::take(&mut self.page_frame.queries) {
             let cache = self.plugin_views.queries.entry(plan.id.clone()).or_default();
-            let changed = cache.plan.as_ref().is_none_or(|old| old.args != plan.args || old.tool != plan.tool);
+            let changed = cache.plan.as_ref().is_none_or(|old| old.args != plan.args || old.tool != plan.tool
+                || old.group_by != plan.group_by || old.height != plan.height);
+            if changed && cache.plan.as_ref().is_some_and(|old| old.tool != plan.tool
+                || old.args.as_object().into_iter().flatten().filter(|(k, _)| *k != "collapsed_groups")
+                    .ne(plan.args.as_object().into_iter().flatten().filter(|(k, _)| *k != "collapsed_groups")))
+            {
+                cache.selected.clear();
+            }
             let refresh = std::mem::take(&mut cache.dirty);
             let retry = std::mem::take(&mut cache.retry).then(|| cache.failed.take()).flatten();
             let append = !changed && !refresh && retry.unwrap_or(cache.total.is_some());
@@ -230,6 +249,99 @@ impl VfWebApp {
             self.scroll_query_by(plan.sidebar, delta);
         }
         self.needs_rerender = true;
+    }
+
+    pub(crate) fn open_picker(&mut self, id: &str, intents: &mut Vec<ClientIntent>) {
+        if self.page_interaction.edit_composing { return; }
+        if self.page_interaction.picker.as_ref().is_some_and(|picker| picker.id == id) {
+            self.close_picker();
+            return;
+        }
+        self.commit_page_edit(false, intents);
+        self.close_picker();
+        self.page_interaction.close_menu();
+        self.page_interaction.focus = Some(id.to_owned());
+        self.page_interaction.picker = Some(crate::view_renderer::PickerState {
+            id: id.to_owned(), search_focused: !self.modality.coarse_pointer, ..Default::default()
+        });
+    }
+
+    pub(crate) fn close_picker(&mut self) {
+        if let Some(picker) = self.page_interaction.picker.take() {
+            self.plugin_views.queries.remove(&format!("{}/picker", picker.id));
+            self.page_interaction.focus = Some(picker.id);
+            self.needs_rerender = true;
+        }
+    }
+
+    pub(crate) fn picker_input(&mut self, text: String, composing: bool) {
+        let Some(picker) = &mut self.page_interaction.picker else { return; };
+        if picker.search == text && picker.composing == composing { return; }
+        picker.search = text;
+        picker.composing = composing;
+        picker.scroll = 0.0;
+        picker.due = (!composing).then_some(self.now_ms.saturating_add(120));
+        if let Some(cache) = self.plugin_views.queries.get_mut(&format!("{}/picker", picker.id)) {
+            cache.dirty |= cache.pending.take().is_some();
+            cache.focused = None;
+        }
+    }
+
+    pub(crate) fn blur_picker(&mut self, id: &str) {
+        let Some(picker) = self.page_interaction.picker.as_mut().filter(|picker| picker.id == id) else { return; };
+        if picker.composing {
+            picker.search = self.plugin_views.queries.get(&format!("{id}/picker")).and_then(|cache| cache.plan.as_ref())
+                .and_then(|plan| plan.args["q"].as_str()).unwrap_or_default().into();
+        }
+        picker.search_focused = false;
+        picker.composing = false;
+        self.needs_rerender = true;
+    }
+
+    pub(crate) fn picker_group(&mut self, group: &str) {
+        let Some(picker) = &mut self.page_interaction.picker else { return; };
+        if picker.composing || picker.group.as_deref().unwrap_or("") == group { return; }
+        picker.group = (!group.is_empty()).then(|| group.into());
+        picker.scroll = 0.0;
+        self.plugin_views.queries.remove(&format!("{}/picker", picker.id));
+    }
+
+    pub(crate) fn pick(&mut self, id: &str, intents: &mut Vec<ClientIntent>) {
+        let Some(picker) = &self.page_interaction.picker else { return; };
+        if picker.composing || picker.due.is_some() { return; }
+        let Some(action) = self.page_action(id) else { return; };
+        if !self.page_frame.picker_multiple { self.close_picker(); }
+        self.activate_view_action(action, intents);
+    }
+
+    pub(crate) fn picker_key(&mut self, key: &str, intents: &mut Vec<ClientIntent>) -> bool {
+        let Some(picker) = &mut self.page_interaction.picker else { return false; };
+        if !matches!(key, "/" | "ArrowDown" | "ArrowUp" | "Enter" | "Tab") { return false; }
+        if picker.composing { return true; }
+        self.needs_rerender = true;
+        if key == "/" || key == "Tab" {
+            picker.search_focused = true;
+            return true;
+        }
+        let id = format!("{}/picker", picker.id);
+        let Some(page) = self.plugin_views.queries.get_mut(&id) else { return true; };
+        let Some((list, max)) = self.page_frame.picker_scroll else { return true; };
+        let Some(plan) = &page.plan else { return true; };
+        let first = page.entries.partition_point(|row| row.top + row.height(plan.height) <= picker.scroll);
+        let current = page.focused.as_ref().and_then(|key| page.indices.get(key).copied())
+            .or_else(|| (first..page.entries.len()).find(|&i| page.entries[i].item.is_some()));
+        let target = match key {
+            "Enter" => current,
+            "ArrowUp" => current.and_then(|i| (0..i).rev().find(|&i| page.entries[i].item.is_some())),
+            _ => current.and_then(|i| (i + 1..page.entries.len()).find(|&i| page.entries[i].item.is_some())),
+        };
+        if let Some(i) = target {
+            let row = &page.entries[i];
+            page.focused = Some(row.key.clone());
+            picker.scroll = picker.scroll.clamp((row.top + plan.height - list.h).max(0.0).min(row.top), row.top).min(max);
+            if key == "Enter" { self.pick(&format!("{id}/{i}"), intents); }
+        }
+        true
     }
 
     pub(crate) fn activate_query_row(&mut self, payload: &str, intents: &mut Vec<ClientIntent>) {
@@ -283,10 +395,15 @@ impl VfWebApp {
         self.close_collection_detail() || self.page_interaction.query_focus.take().is_some()
     }
 
+    pub(crate) fn clear_query_selection(&mut self, id: &str) {
+        if let Some(page) = self.plugin_views.queries.get_mut(id) { page.selected.clear(); }
+    }
+
     pub(crate) fn toggle_query_selection(&mut self, payload: &str) {
         if let Some((id, key)) = payload.split_once("/row/")
             && let Some(page) = self.plugin_views.queries.get_mut(id)
-            && page.indices.contains_key(key) {
+            && page.indices.contains_key(key)
+            && page.plan.as_ref().is_some_and(|plan| page.can_select(plan)) {
             if !page.selected.remove(key) { page.selected.insert(key.into()); }
             self.page_interaction.query_focus = Some(id.into());
         }
@@ -379,7 +496,7 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     use vf_gpui::{scene::DrawCommand, theme::ThemeMode};
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"revision":"state.rev","media":"receipts.media"},"spec":{"sections":[
-        {"kind":"section","children":[{"kind":"list","query":{"tool":"lookup","row_height":"compact"},
+        {"kind":"section","children":[{"kind":"list","query":{"tool":"lookup","row_height":"compact","args":"$local.filters"},
             "group_by":"$item.group","collapsible_groups":true,"expanded_key":"item-0","expanded_body":[
                 {"kind":"text","value":"$item.name"}],
             "selection_bar":[{"kind":"button","label":"Batch","action":{"kind":"set_local","key":"batch"}}],
@@ -404,6 +521,12 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     let rows = frame.scene.all_commands().filter(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text.starts_with("Row "))).count();
     assert!((2..=35).contains(&rows) && app.page_frame.collection_viewports["s0/0"].4 > 0.0);
+    let x: Vec<_> = frame.scene.all_commands().filter_map(|cmd| match cmd {
+        DrawCommand::Text { text, x, .. } if text == "Row 0" => Some(*x), _ => None,
+    }).collect();
+    assert_eq!(x.len(), 2);
+    assert_eq!(x[0], x[1]);
+    assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Icon { id: vf_gpui::scene::IconId::ChevDown, .. })));
     app.activate_query_row("s0/0/row/item-0", &mut Vec::new());
     assert!(app.query_key("ArrowDown", &mut Vec::new()));
     assert_eq!(app.plugin_views.queries["s0/0"].focused.as_deref(), Some("item-1"));
@@ -416,10 +539,22 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     assert!(selection.scene.all_commands().any(|cmd|
         matches!(cmd, DrawCommand::Text { text, .. } if text == "Batch")));
     assert!(selection.scene.hit_regions.iter().any(|hit| hit.action == "view:selection_bar"));
+    assert!(selection.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "2 selected")));
+    assert!(selection.scene.hit_regions.iter().any(|hit| hit.action == "view:query_clear"));
+    let ink = crate::tokens::Palette2026::light().accent.to_css();
+    assert!(selection.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::FillRect { rect, color, .. }
+        if rect.w == 2.0 && color == &ink)));
     let batch = app.page_frame.actions.iter().find(|action| action.id.starts_with("s0/0/selection/")).unwrap();
     assert_eq!(batch.item.as_ref().unwrap()["keys"], json!(["item-0", "item-1"]));
+    app.handle_hit_action("view:button", "s0/0/selection/0", &mut Vec::new());
+    assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
+    app.toggle_query_selection("s0/0/row/item-0");
     assert!(app.escape_query_layer(&mut Vec::new()));
     assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
+    app.toggle_query_selection("s0/0/row/item-0");
+    app.handle_hit_action("view:query_clear", "s0/0", &mut Vec::new());
+    assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
+    app.toggle_query_selection("s0/0/row/item-0");
     app.global.scroll = 63_700.0;
     let (next, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
     assert_eq!(args["cursor"], "next");
@@ -436,6 +571,7 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     reply(&mut app, &next, 200, json!({"content":{"items":[],"total":0}}));
     assert_eq!(app.plugin_views.queries["s0/0"].total, Some(2001));
     let (fresh, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
+    assert!(app.plugin_views.queries["s0/0"].selected.contains("item-0"));
     let anchor = args["anchor_item_key"].as_str().unwrap();
     reply(&mut app, &fresh, 200, json!({"content":{"items":[{"id":anchor,"name":"Kept","group":"Group"}],"total":1}}));
     assert!(app.global.scroll < 84.0, "scroll stays at the refreshed anchor: {}", app.global.scroll);
@@ -444,7 +580,18 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     app.toggle_query_group("s0/0/group/Group");
     let (collapsed, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
     assert_eq!(args["collapsed_groups"], json!(["Group"]));
-    reply(&mut app, &collapsed, 401, Value::Null);
+    reply(&mut app, &collapsed, 200, json!({"items":[],"total":1,"groups":[{"group":"Group","count":1}]}));
+    assert!(app.render_frame(1440.0, 900.0, 1.0).scene.all_commands().any(|cmd|
+        matches!(cmd, DrawCommand::Icon { id: vf_gpui::scene::IconId::ChevRight, .. })));
+    app.toggle_query_group("s0/0/group/Group");
+    let (reopen, _) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
+    assert!(app.plugin_views.queries["s0/0"].selected.contains("item-0"));
+    app.state.set_local_value(&instance("catalog","catalog",None), "filters", json!({"q":"new filter"}));
+    let (filtered, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
+    assert_eq!(args["q"], "new filter");
+    assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
+    reply(&mut app, &reopen, 200, page.clone());
+    reply(&mut app, &filtered, 401, Value::Null);
     reply(&mut app, &collapsed, 200, page.clone());
     assert!(app.plugin_views.queries.is_empty());
     app.set_global_route(None);
@@ -488,4 +635,179 @@ fn plugin_query_retries_an_initial_failure_and_pins_a_partially_scrolled_group()
     let frame = app.render_frame(760.0, 480.0, 1.0);
     let clip = app.page_frame.collection_viewports["s0/0"].0;
     assert!(frame.scene.hit_regions.iter().any(|hit| hit.payload == "s0/0/group/B" && (hit.rect.y - clip.y).abs() < 1.0));
+}
+
+#[test]
+fn picker_debounces_composition_pages_and_restores_focus() {
+    use crate::{global_stage::GlobalRoute, state::PluginRegistration, app::UiEvent};
+    let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.register_plugin_entry(PluginRegistration {
+        plugin_id: "catalog".into(), origin: vf_harness_proto::ext::Origin::UserGlobal,
+        views: vec![serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"groups":"state.groups"},"spec":{
+            "layout":{"kind":"stage_right_inspector","stage_drawer_on_dismiss":{"kind":"set_local","key":"drawer","value":"false"},
+                "stage_drawer":{"kind":"section","title":"Drawer","when":"$local.drawer","children":vec![json!({"kind":"item","title":"Drawer row"}); 40]}},
+            "sidebar":[{"kind":"section"},{"kind":"section","children":vec![json!({"kind":"item","title":"Sidebar row"}); 40]}],
+            "sections":[{"kind":"section","children":[{"kind":"picker","selected_label":"Choose recording",
+                "query":{"tool":"lookup"},"master_groups":"$doc.groups","multiple":true,
+                "preview":[{"kind":"text","value":"$item.note"}],
+                "on_select":{"kind":"set_local","key":"pick"}}]}]}})).unwrap()], ..Default::default()
+    });
+    app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"groups":["Archive"]}}));
+    app.global.catalog_loaded = true;
+    app.state.connection = ConnectionStatus::Connected;
+    app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:None }));
+    let request = |frame: crate::app::RenderedAppFrame| frame.intents.into_iter().find_map(|intent| match intent {
+        ClientIntent::PluginQuery { request, args, .. } => Some((request, args)),
+        _ => None,
+    });
+    let closed = app.render_frame(1000.0, 760.0, 1.0);
+    let trigger = closed.scene.hit_regions.iter().find(|hit| hit.action == "view:picker").unwrap().payload.clone();
+    assert!(request(closed).is_none());
+    assert!(app.handle_hit_action("view:picker", &trigger, &mut Vec::new()));
+    let open = app.render_frame(1000.0, 760.0, 1.0);
+    let (initial, args) = request(open).unwrap();
+    assert_eq!(args["limit"], 50);
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.state.set_local_value(&instance("catalog","catalog",None), "drawer", json!(true));
+    let items: Vec<_> = (0..50).map(|i| json!({"id":format!("r{i}"),"label":"Recording","group":"Archive"})).collect();
+    app.query_reply(&initial, 200, &json!({"items":items, "pinned_selected":[{"id":"pin","label":"Pinned","note":"Preview"}],
+        "total":51,"next_cursor":"next"}));
+    let frame = app.render_frame(1000.0, 760.0, 1.0);
+    assert!(app.page_frame.picker_group_scroll.is_some());
+    assert_eq!(frame.scene.dom_anchors.iter().filter(|anchor| anchor.id == "s0/0").count(), 1);
+    assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "All")));
+    assert_eq!(app.plugin_views.queries["s0/0/picker"].entries[2].key, "All");
+    assert!(app.picker_key("ArrowDown", &mut Vec::new()));
+    assert_eq!(app.plugin_views.queries["s0/0/picker"].focused.as_deref(), Some("r0"));
+    assert!(app.picker_key("ArrowUp", &mut Vec::new()));
+    assert!(app.picker_key("Enter", &mut Vec::new()));
+    assert_eq!(app.state.local_states[&instance("catalog","catalog",None)]["pick"], "pin");
+    assert!(app.page_interaction.picker.is_some());
+    assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Preview")));
+    let list = app.page_frame.picker_scroll.unwrap().0;
+    let ink = crate::tokens::Palette2026::light().accent.to_css();
+    use vf_gpui::scene::DrawCommand;
+    assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::FillRect { rect, color, .. }
+        if rect.x == list.x + 2.0 && rect.w == 2.0 && color == &ink)));
+    assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Line { x1, x2, y1, .. }
+        if (*x1 - list.right()).abs() <= 0.5 && x1 == x2 && *y1 == list.y)));
+    let wheel = |app: &mut VfWebApp, x, y| app.dispatch_ui_event(UiEvent::Wheel { x, y, delta_x:0.0, delta_y:80.0, delta_mode:0 });
+    let overlap = list.intersect(app.page_frame.drawer_scroll.unwrap().0);
+    assert!(overlap.w > 8.0 && overlap.h > 8.0);
+    wheel(&mut app, overlap.x + 8.0, overlap.y + 8.0);
+    assert!(app.page_interaction.picker.as_ref().unwrap().scroll > 0.0);
+    assert_eq!(app.page_interaction.drawer_offset, 0.0);
+    wheel(&mut app, list.right() + 8.0, list.y + 8.0);
+    assert_eq!(app.page_interaction.sidebar_scroll, 0.0);
+    app.page_interaction.picker.as_mut().unwrap().scroll = app.page_frame.picker_scroll.unwrap().1;
+    let (next, args) = request(app.render_frame(1000.0, 760.0, 1.0)).unwrap();
+    assert_eq!(args["cursor"], "next");
+    app.query_reply(&next, 200, &json!({"items":[{"id":"last","label":"Last"}],"total":51}));
+    assert!(app.plugin_views.queries["s0/0/picker"].indices.contains_key("last"));
+    let input = |text: &str, is_composing| UiEvent::EphemeralInput {
+        id:"s0/0".into(), purpose:"plugin-field".into(), text:text.into(), is_composing,
+    };
+    app.dispatch_ui_event(input("日", true));
+    app.dispatch_ui_event(UiEvent::EphemeralKeyDown {
+        id:"s0/0".into(), purpose:"plugin-field".into(), key:"Enter".into(), shift:false, mod_primary:false,
+    });
+    assert_eq!(app.state.local_states[&instance("catalog","catalog",None)]["pick"], "pin");
+    let composing = app.render_frame(500.0, 760.0, 1.0);
+    assert!(composing.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "Recording")));
+    assert!(!composing.scene.hit_regions.iter().any(|hit| hit.action == "view:picker_pick"));
+    assert!(request(composing).is_none());
+    assert!(app.page_frame.picker_group_scroll.is_none());
+    assert_eq!(app.compute_next_timer_ms(), None);
+    let list = app.page_frame.picker_scroll.unwrap().0;
+    wheel(&mut app, list.x + 8.0, list.y + 8.0);
+    assert!(app.page_interaction.picker.as_ref().unwrap().scroll > 0.0);
+    assert_eq!(app.page_interaction.drawer_offset, 0.0);
+    app.undo_toast = Some(crate::app::UndoToast { text:"Changed".into(), action_label:"Undo".into(),
+        action:"plugin:undo".into(), payload:String::new(), until_ms:6000, tone:crate::state::ToastTone::Default });
+    assert!(!app.plugin_undo_available());
+    assert!(app.route_key_down(true,false,false,false,"z".into(),"","main").1.is_empty());
+    assert!(app.undo_toast.is_some());
+    app.dispatch_ui_event(UiEvent::EphemeralBlur { id:trigger, purpose:"plugin-field".into() });
+    let picker = app.page_interaction.picker.as_ref().unwrap();
+    assert!(!picker.search_focused && !picker.composing && picker.search.is_empty());
+    assert!(app.plugin_undo_available());
+    assert!(request(app.render_frame(1000.0, 760.0, 1.0)).is_none());
+    app.dispatch_ui_event(input("日本", false));
+    assert_eq!(app.render_frame(500.0, 760.0, 1.0).next_timer_ms, Some(120));
+    app.dispatch_ui_event(UiEvent::Tick { now_ms:119 });
+    assert!(request(app.render_frame(500.0, 760.0, 1.0)).is_none());
+    app.dispatch_ui_event(UiEvent::Tick { now_ms:120 });
+    let pending = app.render_frame(500.0, 760.0, 1.0);
+    assert!(pending.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "Recording")));
+    assert!(!pending.scene.hit_regions.iter().any(|hit| hit.action == "view:picker_pick"));
+    let (_, args) = request(pending).unwrap();
+    assert_eq!(args["q"], "日本");
+    app.undo_toast = None;
+    assert!(app.route_key_down(false,false,false,false,"Escape".into(),"","main").0);
+    assert_eq!(app.page_interaction.focus.as_deref(), Some("s0/0"));
+    assert!(app.page_interaction.picker.is_none());
+    app.render_frame(500.0, 760.0, 1.0);
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn text_attribution_and_footer_scroll_use_the_page_clock() {
+    use crate::{app::UiEvent, global_stage::GlobalRoute, state::PluginRegistration};
+    use vf_gpui::scene::DrawCommand;
+    let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"sample":"state.sample"},"spec":{
+        "sections":[{"kind":"section","children":vec![json!({"kind":"item","title":"Earlier"}); 14]},
+            {"kind":"section","title":"Source","collapsible":true,"open":false,
+            "summary_segments":"$doc.sample.summary","children":[
+                {"kind":"caption","label":"Title","value":"After","previous_value":"Before"},
+                {"kind":"list","source":"$doc.sample.rows","template":{"kind":"item","anchor_id":"{$item.anchor}","title":"{$item.title}"}},
+                {"kind":"segmented_text","segments":"$doc.sample.parts"},
+                {"kind":"text","value":"$doc.sample.long","max_lines":1}]},
+            {"kind":"section","children":vec![json!({"kind":"item","title":"More"}); 40]}],
+        "footer":{"summary":"Review","detail_items":[{"text":"Go to origin","action":{"kind":"scroll_to","target":"origin"}}],
+            "primary":{"kind":"button","label":"Done","when":"false","action":{"kind":"set_local","key":"done"}}}
+    }})).unwrap();
+    app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
+        origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+    app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"sample":{
+        "rows":[{"anchor":"origin","title":"Origin"}],
+        "parts":[{"id":"first","text":"中文","cut_from_byte":4,"origin_label":"Source"},
+            {"id":"complete","text":" Done","cut_from_byte":5}],
+        "summary":[{"text":"Changed","modified":true},{"text":"X".repeat(1000)}],
+        "long":"A sentence breaks across lines. ".repeat(7)
+    }}}));
+    app.state.connection = ConnectionStatus::Connected;
+    app.global.catalog_loaded = true;
+    app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(),view:"catalog".into(),param:None }));
+    let has = |frame: &crate::app::RenderedAppFrame, value| frame.scene.all_commands().any(|cmd|
+        matches!(cmd, DrawCommand::Text { text, .. } if text == value));
+    let frame = app.render_frame(800.0, 540.0, 1.0);
+    assert!(has(&frame, "Changed") && !has(&frame, "After"));
+    assert!(!frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text {text,..} if text.starts_with("XXXX"))));
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.payload == "footer/detail/0"));
+    app.handle_hit_action("view:button", "footer/detail/0", &mut Vec::new());
+    app.render_frame(800.0, 540.0, 1.0);
+    app.render_frame(800.0, 540.0, 1.0);
+    let frame = app.render_frame(800.0, 540.0, 1.0);
+    assert!(has(&frame, "Before → ") && has(&frame, "After") && has(&frame, "Show all"));
+    let ink = crate::tokens::Palette2026::light().fg3.to_css();
+    assert_eq!(frame.scene.all_commands().filter(|cmd| matches!(cmd, DrawCommand::Text { text,.. } if text.trim() == "[cut]")).count(), 1);
+    let toggle = frame.scene.hit_regions.iter().find(|hit| hit.payload == "closed/text/s1/3").unwrap();
+    assert!(toggle.rect.w < 64.0);
+    assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, color,.. } if text == "文" && color == &ink)));
+    let target = frame.scene.all_commands().find_map(|cmd| match cmd {
+        DrawCommand::Text { text, y, .. } if text == "Origin" => Some(*y), _ => None,
+    }).unwrap();
+    let stage = app.scroll_router_regions.iter().find(|scroll| scroll.id.as_str() == "global_stage").unwrap();
+    let center = (stage.rect.y + app.page_frame.footer.unwrap().y) * 0.5;
+    assert!((target - center).abs() < 12.0, "{target} should be near {center}");
+    app.handle_hit_action("view:fold", "closed/text/s1/3", &mut Vec::new());
+    assert!(has(&app.render_frame(800.0, 540.0, 1.0), "Show less"));
+    assert_eq!(app.compute_next_timer_ms(), Some(1_200));
+    app.dispatch_ui_event(UiEvent::Tick { now_ms:1_200 });
+    app.render_frame(800.0, 540.0, 1.0);
+    assert!(app.page_interaction.scroll_target.is_none());
+    assert_eq!(app.compute_next_timer_ms(), None);
 }

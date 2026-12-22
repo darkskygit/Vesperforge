@@ -807,7 +807,7 @@ impl Table {
 }
 
 #[test]
-fn collection_query_requires_a_read_tool_without_confirmation() {
+fn collection_and_picker_require_read_tools_without_confirmation() {
     let manifest = r#"
 id = "catalog"
 version = "1"
@@ -822,8 +822,15 @@ title = "Catalog"
 kind = "section"
 children = [{ kind = "list", query = { tool = "lookup" }, template = { kind = "item", title = '{$item.name}' } }]
 "#;
-    assert!(Manifest::parse(manifest).is_ok());
-    for tool in ["class = \"write\"", "class = \"read\", costly = true", "class = \"read\", confirm = true"] {
-        assert!(Manifest::parse(&manifest.replace("class = \"read\"", tool)).is_err(), "{tool}");
+    let picker = manifest.replace("kind = \"list\"", "kind = \"picker\"").replace(
+        "template = { kind = \"item\", title = '{$item.name}' }",
+        "selected_label = \"Choose\", on_select = { kind = \"set_local\", key = \"chosen\" }",
+    );
+    for spec in [manifest, picker.as_str()] {
+        assert!(Manifest::parse(spec).is_ok());
+        for tool in ["class = \"write\"", "class = \"read\", costly = true", "class = \"read\", confirm = true"] {
+            assert_eq!(Manifest::parse(&spec.replace("class = \"read\"", tool)).err().unwrap().pointer,
+                "/view/0/spec/sections/0/children/0/query/tool", "{tool}");
+        }
     }
 }

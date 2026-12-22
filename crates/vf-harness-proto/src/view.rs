@@ -110,10 +110,22 @@ impl CollectionRowHeight {
 pub struct ViewFooter {
     pub summary: String,
     pub detail: Option<FooterDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_items: Vec<ViewFooterSegment>,
     pub issue_action: Option<Box<ViewNode>>,
     pub primary: Box<ViewNode>,
     #[serde(default)]
     pub secondary: Vec<ViewNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewFooterSegment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ViewAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<NoticeTone>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +240,7 @@ pub enum ViewAction {
     Run { tool: String, args: RunArgs, summary: String },
     SetLocal { key: String, value: Option<String> },
     Open { target: OpenTarget },
+    ScrollTo { target: String },
     Compose {
         text: String,
         /// An expression for images from this page's receipts to attach to the draft.
@@ -292,9 +305,13 @@ pub struct ViewUndo {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewNode {
     Section {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
         title: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary_segments: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         modified: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -345,6 +362,8 @@ pub enum ViewNode {
         templates: Vec<ViewNode>,
     },
     Item {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         muted: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +398,8 @@ pub enum ViewNode {
         when: Option<String>,
     },
     Field {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         muted: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,13 +425,39 @@ pub enum ViewNode {
     },
     Notice(ViewNotice),
     Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_lines: Option<u16>,
         value: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<String>,
     },
+    SegmentedText {
+        segments: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_lines: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
+    Picker {
+        selected_label: String,
+        query: CollectionQuerySpec,
+        on_select: ViewAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        master_groups: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preview: Vec<ViewNode>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        multiple: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+    },
     Caption {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_value: Option<String>,
         label: String,
         value: String,
         badge: Option<String>,
@@ -509,10 +556,17 @@ fn is_true(value: &bool) -> bool { *value }
 fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
 
 impl ViewNode {
+    pub fn anchor_id(&self) -> Option<&str> {
+        match self {
+            Self::Section { anchor_id, .. } | Self::Field { anchor_id, .. } | Self::Item { anchor_id, .. } => anchor_id.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn when(&self) -> Option<&str> {
         match self {
             Self::Section { when, .. } | Self::Item { when, .. } | Self::Field { when, .. }
-            | Self::Text { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
+            | Self::Text { when, .. } | Self::SegmentedText { when, .. } | Self::Picker { when, .. } | Self::Caption { when, .. } | Self::Button { when, .. }
             | Self::Input { when, .. } | Self::Choice { when, .. } | Self::TagGroup { when, .. } => when.as_deref(),
             Self::Notice(notice) => notice.when.as_deref(),
             _ => None,
@@ -527,6 +581,8 @@ impl ViewNode {
             Self::Field { .. } => "field",
             Self::Notice(_) => "notice",
             Self::Text { .. } => "text",
+            Self::SegmentedText { .. } => "segmented_text",
+            Self::Picker { .. } => "picker",
             Self::Caption { .. } => "caption",
             Self::Image { .. } => "image",
             Self::Toggle { .. } => "toggle",
@@ -581,6 +637,9 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
             check_action(action, "/layout/stage_drawer_on_dismiss", &tools)?;
         }
         if let Some(drawer) = stage_drawer {
+            if stage_drawer_on_dismiss.is_none() {
+                return Err(invalid("/layout/stage_drawer_on_dismiss", "required with a stage drawer"));
+            }
             check_node(drawer, "/layout/stage_drawer", &["section"], 1, &mut counts, &tools)?;
         }
     }
@@ -589,7 +648,7 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
     }
     for (i, node) in spec.sidebar.iter().enumerate() {
         check_node(node, &format!("/sidebar/{i}"),
-            &["section", "list", "item", "field", "image", "input", "notice", "text", "caption", "tag_group"],
+            &["section", "list", "item", "field", "image", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"],
             1, &mut counts, &tools)?;
     }
     if let Some(footer) = &spec.footer {
@@ -605,6 +664,19 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
                 }
             }
             None => {}
+        }
+        if footer.detail_items.len() > 4 {
+            return Err(invalid("/footer/detail_items", "expected at most four detail segments"));
+        }
+        for (i, segment) in footer.detail_items.iter().enumerate() {
+            let path = format!("/footer/detail_items/{i}");
+            check_text(Some(&segment.text), &format!("{path}/text"))?;
+            if let Some(action) = &segment.action {
+                if matches!(action, ViewAction::Run { .. }) {
+                    return Err(invalid(&format!("{path}/action"), "run requires an explicit button or item click"));
+                }
+                check_action(action, &format!("{path}/action"), &tools)?;
+            }
         }
         for (field, control) in [("primary", Some(footer.primary.as_ref())),
             ("issue_action", footer.issue_action.as_deref())]
@@ -690,6 +762,9 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
     let binding = |s: &str, field: &str| check_binding(s, &format!("{path}/{field}"));
     let text = |s: Option<&str>, field: &str| check_text(s, &format!("{path}/{field}"));
     if !matches!(node, ViewNode::Notice(_)) && let Some(when) = node.when() { binding(when, "when")?; }
+    if node.anchor_id().is_some_and(|id| id.trim().is_empty()) {
+        return Err(invalid(&format!("{path}/anchor_id"), "expected an anchor id"));
+    }
     match node {
         ViewNode::Field { muted, locked, origin, status_text, menu_actions, notice, .. }
         | ViewNode::Item { muted, locked, origin, status_text, menu_actions, notice, .. } => {
@@ -711,7 +786,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
         _ => {}
     }
     match node {
-        ViewNode::Section { title, summary, modified, collapsible, open, lead, emphasis, actions, children, .. } => {
+        ViewNode::Section { title, summary, summary_segments, modified, collapsible, open, lead, emphasis, actions, children, .. } => {
             if !open && !collapsible {
                 return Err(invalid(&format!("{path}/open"), "a closed section must be collapsible"));
             }
@@ -726,11 +801,12 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             }
             text(title.as_deref(), "title")?;
             text(summary.as_deref(), "summary")?;
+            if let Some(segments) = summary_segments { binding(segments, "summary_segments")?; }
             if let Some(modified) = modified { binding(modified, "modified")?; }
             check_controls_limit(actions, 4, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
-                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "notice", "text", "caption", "tag_group"], counts)?;
+                child(node, &format!("children/{i}"), &["list", "item", "field", "image", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"], counts)?;
             }
         }
         ViewNode::List { source, key, empty, group_by, group_meta, layout, template, templates,
@@ -750,7 +826,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls_limit(selection_bar, 4, &format!("{path}/selection_bar"), &["button", "choice", "toggle"],
                 depth + 1, counts, tools)?;
             for (i, node) in expanded_body.iter().enumerate() {
-                child(node, &format!("expanded_body/{i}"), &["field", "input", "notice", "text", "caption", "tag_group"], counts)?;
+                child(node, &format!("expanded_body/{i}"), &["field", "input", "notice", "text", "segmented_text", "caption", "tag_group"], counts)?;
             }
             for (expr, name) in [(key, "key"), (group_by, "group_by"), (group_meta, "group_meta")] {
                 if let Some(expr) = expr { binding(expr, name)?; }
@@ -768,7 +844,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 }
             }
             let kinds: &[_] = if layout.is_tiles() { &["item"] }
-                else { &["field", "item", "notice", "text", "caption", "tag_group"] };
+                else { &["field", "item", "notice", "text", "segmented_text", "caption", "tag_group"] };
             for (i, template) in templates.iter().enumerate() {
                 child(template, &format!("templates/{i}"), kinds, counts)?;
             }
@@ -793,7 +869,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
         }
         ViewNode::Field { label, control, modified, on_reset, indent, .. } => {
             text(Some(label), "label")?;
-            child(control, "control", &["toggle", "choice", "number", "input", "button", "tag_group"], counts)?;
+            child(control, "control", &["toggle", "choice", "number", "input", "picker", "button", "tag_group"], counts)?;
             for (expr, name) in [(modified, "modified"), (indent, "indent")] {
                 if let Some(expr) = expr { binding(expr, name)?; }
             }
@@ -804,7 +880,22 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             text(label.as_deref(), "label")?;
             binding(value, "value")?;
         }
-        ViewNode::Caption { label, value, badge, action: click, indent, .. } => {
+        ViewNode::SegmentedText { segments, .. } => binding(segments, "segments")?,
+        ViewNode::Picker { selected_label, selected_summary, query, master_groups, preview, on_select, .. } => {
+            if query.tool.trim().is_empty() || !tools(&query.tool).2 {
+                return Err(invalid(&format!("{path}/query/tool"), "expected a read tool without confirmation"));
+            }
+            if let Some(args) = &query.args { binding(args, "query/args")?; }
+            if let Some(groups) = master_groups { binding(groups, "master_groups")?; }
+            text(Some(selected_label), "selected_label")?;
+            text(selected_summary.as_deref(), "selected_summary")?;
+            action(on_select, "on_select")?;
+            for (i, node) in preview.iter().enumerate() {
+                child(node, &format!("preview/{i}"), &["text", "segmented_text", "caption", "image", "notice", "item"], counts)?;
+            }
+        }
+        ViewNode::Caption { label, value, previous_value, badge, action: click, indent, .. } => {
+            text(previous_value.as_deref(), "previous_value")?;
             text(Some(label), "label")?;
             text(Some(value), "value")?;
             text(badge.as_deref(), "badge")?;
@@ -921,6 +1012,10 @@ fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool,
             }
             if let RunArgs::Expression(args) = args { expr(args, "args")?; }
             text(summary, "summary")
+        }
+        ViewAction::ScrollTo { target } => {
+            if target.trim().is_empty() { return Err(invalid(&format!("{path}/target"), "expected an anchor id")); }
+            text(target, "target")
         }
         ViewAction::SetLocal { key, value } => {
             if key.trim().is_empty() { return Err(invalid(&format!("{path}/key"), "expected a local key")); }
@@ -1259,4 +1354,16 @@ mod tests {
         assert_eq!(err.pointer, "/sections/0/actions/0/action/then_open");
         assert!(err.message.contains("page target"), "{}", err.message);
     }
+}
+
+#[test]
+fn stage_drawer_requires_a_dismiss_action() {
+    let mut wire = serde_json::json!({
+        "layout":{"kind":"stage_right_inspector","stage_drawer":{"kind":"section"}},
+        "sections":[{"kind":"section"}]
+    });
+    let error = validate_view_spec(&serde_json::from_value(wire.clone()).unwrap()).unwrap_err();
+    assert_eq!(error.pointer, "/layout/stage_drawer_on_dismiss");
+    wire["layout"]["stage_drawer_on_dismiss"] = serde_json::json!({"kind":"set_local","key":"drawer"});
+    assert!(validate_view_spec(&serde_json::from_value(wire).unwrap()).is_ok());
 }

@@ -434,7 +434,13 @@ level, appends objects and skips null. It enforces the same operation and collec
 as other expressions.
 
 A collection `query` runs a read tool without confirmation and keeps its cursor pages
-in the initiating window. Refreshes preserve the current item key.
+in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. Changing filters or dispatching a batch action clears the selection.
+
+A `picker` queries only while open and sends `q`, `limit: 50`, optional `group` and `cursor`.
+Preview nodes bind the highlighted item. `on_select` receives the row as `$item` and its key as `$local.value`.
+
+`segmented_text` binds segments with IDs, text, optional source labels, actions and UTF-8 cut offsets.
+Both text nodes support `max_lines`. Footer `detail_items` can use `scroll_to` to target an `anchor_id`.
 
 An item template that declares `leading` reserves an icon slot in every row. The slot stays
 blank when the icon name is empty or unknown. `leading` accepts these icon names from `IconId::ALL`.

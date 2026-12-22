@@ -8057,6 +8057,7 @@ fn outside_press_and_escape_close_turn_and_file_menus() {
 
 fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
     match surface {
+        SurfaceId::PluginPicker => app.page_interaction.picker = Some(Default::default()),
         SurfaceId::PluginTabs => app.plugin_views.overflow = true,
         SurfaceId::GlobalRailMore => app.global.more = true,
         SurfaceId::PluginConfirmation => {

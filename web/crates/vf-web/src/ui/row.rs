@@ -493,8 +493,8 @@ pub(crate) fn choice_menu_surface(scene: &mut SceneBuilder, pal: &Palette2026, p
 }
 
 pub(crate) fn choice_menu_row(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, title: &str, badge: Option<&str>, key: Option<&str>, selected: bool) {
-    let id = key.map_or_else(String::new, |key| format!("view:button:{key}"));
+    rect: Rect, title: &str, badge: Option<&str>, hit: Option<ButtonHit<'_>>, selected: bool) {
+    let id = hit.as_ref().map_or_else(String::new, hit_id);
     super::menu::menu_row(scene, pal, rect, &id, selected, scene.motion(&id).hover);
     let tm = TypeRole::Ui.metrics();
     let meta = TypeRole::Meta.metrics();
@@ -510,8 +510,8 @@ pub(crate) fn choice_menu_row(scene: &mut SceneBuilder, pal: &Palette2026, measu
         end -= 6.0;
     }
     label(scene, rect.x + 8.0, rect.y + (rect.h - tm.line_height) * 0.5, title,
-        if key.is_some() { pal.fg1 } else { pal.fg3 }, tm, FontWeight::Regular, (end - rect.x - 8.0).max(0.0));
-    if let Some(key) = key { super::hit(scene, rect, "view:button", key); }
+        if hit.is_some() { pal.fg1 } else { pal.fg3 }, tm, FontWeight::Regular, (end - rect.x - 8.0).max(0.0));
+    if let Some(hit) = hit { super::hit(scene, rect, hit.action, hit.payload); }
 }
 
 fn choice_pill_width(measure: &dyn TextMeasurer, label: &str, touch: bool) -> f32 {
@@ -640,7 +640,7 @@ pub(crate) fn workbench_modified(scene: &mut SceneBuilder, pal: &Palette2026, re
 }
 
 pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
-    rect: Rect, label_x: f32, value_x: f32, title: &str, value: &str, badge: &str, opens: bool) {
+    rect: Rect, label_x: f32, mut value_x: f32, title: &str, (previous, value): (&str, &str), badge: &str, opens: bool) {
     let tm = TypeRole::Ui.metrics();
     let meta = TypeRole::Meta.metrics();
     let badge_w = measure.measure_width(badge, meta.size, false, FontWeight::Regular).min(rect.w * 0.25);
@@ -652,6 +652,18 @@ pub(crate) fn workbench_caption(scene: &mut SceneBuilder, pal: &Palette2026, mea
     let label_w = (label_end - label_x).max(0.0);
     let title = truncate_end(measure, title, tm.size, false, FontWeight::Regular, label_w);
     label(scene, label_x, y, title, pal.fg2, tm, FontWeight::Regular, label_w);
+    if !previous.is_empty() {
+        let room = (text_end - value_x).max(0.0) * 0.5;
+        let arrow = " → ";
+        let arrow_w = measure.measure_width(arrow, tm.size, false, FontWeight::Regular);
+        let previous = truncate_end(measure, previous, tm.size, false, FontWeight::Regular, (room - arrow_w).max(0.0));
+        if !previous.is_empty() {
+            let previous = format!("{previous}{arrow}");
+            let width = measure.measure_width(&previous, tm.size, false, FontWeight::Regular).min(room);
+            label(scene, value_x, y, previous, pal.fg3, tm, FontWeight::Regular, width);
+            value_x += width;
+        }
+    }
     let value_w = (text_end - value_x).max(0.0);
     let shortened;
     let value = if opens {
@@ -776,7 +788,7 @@ mod tests {
         let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
         let value = "Morning tide with the full harbor photo series 2048";
         workbench_caption(&mut scene, &Palette2026::light(), &vf_gpui::text::CachedTextMeasurer::new(),
-            Rect::new(16.0, 40.0, 220.0, 44.0), 16.0, 100.0, "Conversation", value, "", true);
+            Rect::new(16.0, 40.0, 220.0, 44.0), 16.0, 100.0, "Conversation", ("", value), "", true);
         assert!(scene.finish().commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
             if text.starts_with("Morning") && text.contains('…') && text.ends_with("2048"))));
     }

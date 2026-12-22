@@ -320,18 +320,18 @@ when its aspect is outside 2:3 to 3:2.
 A stage layout keeps a resizable right inspector from 760 px and stacks it beneath the canvas below that width.
 A three pane layout moves navigation to one horizontally scrollable row below 1100 px and opens details with Back below 720 px.
 The stage drawer has its own scroll and a fixed close button. Its `stage_drawer_key` can bind the target identity,
-and `stage_drawer_on_dismiss` can clear the plugin's open state.
+and the required `stage_drawer_on_dismiss` clears the plugin's open state.
 
 Flat list rows can show labels, settings, compact actions and notices. Each indentation level
 adds 14 px and a guide line. A label that cannot fit beside its control moves to the line above
-it. A collapsed section shows a single truncated summary. A modified field shows a neutral marker dot.
+it. A collapsed section can show whole summary segments 12 px apart, with a dot before each modified value.
+A modified field shows a neutral marker dot.
 The dot sits after the label without moving it or its control. When it resets the field, the
 dot uses a 20 px desktop target or a 44 px touch target. An unset number or choice shows
 its placeholder in muted text. Short choices fit as segments or inline pills, with an Options
 button when they have badges or menu actions. A choice menu opens beside its trigger with a
 scrolling list capped at ten rows. Search appears above eight options and starts unfocused on
 touch. Declared actions stay pinned below the scrolling rows.
-
 A 28 px offline notice sits below the page header in a recessed surface and stays fixed while
 the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`.
 
@@ -1016,7 +1016,11 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 | `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
 
 In a focused collection, `↑` and `↓` move focus, `Enter` opens the row, and `/` focuses search.
-The row checkbox and Space toggle batch selection. Batch actions receive the selected keys in `$item.keys`.
+The row checkbox and Space toggle batch selection. The batch bar shows the selection count and a clear button.
+Changing filters or dispatching a batch action clears it. Group folds and refreshes preserve it.
+Batch actions receive the selected keys in `$item.keys`.
+In a picker, `/` focuses search, `↑` and `↓` move the highlight, and Enter picks the highlighted row.
+Escape closes the picker and returns focus to its trigger. Composition suspends search and selection.
 Escape can close the drawer, clear search or batch selection, and return to the list from details.
 
 | Tree key | Action |
