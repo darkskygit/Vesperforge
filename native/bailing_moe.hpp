@@ -9,9 +9,11 @@
 
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "metal_kernel.hpp"
 
 #include <mlx/mlx.h>
 
+#include <atomic>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -266,6 +268,72 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
     return expert_bank_project(clip_swiglu(gate_value, up_value, limit), down, ids);
 }
 
+inline std::atomic<uint64_t>& moe_weighted_sum_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t moe_weighted_sum_dispatch_count() {
+    return moe_weighted_sum_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline Array moe_weighted_sum_ref(const Array& r_down, const Array& weights) {
+    return mx::sum(mx::astype(r_down, mx::float32) * mx::expand_dims(weights, -1), 1);
+}
+
+// Fuses BF16 to FP32 cast, expert weight multiply and axis-1 sum in sequential k order
+// for 2 <= K <= 8 with FP contraction disabled so outputs match moe_weighted_sum_ref
+// at 0 ULP without materializing [M, K, D] FP32 intermediates.
+inline Array moe_weighted_sum_metal(const Array& r_down, const Array& weights) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_moe_wsum_seq", {"r_down", "weights"}, {"out"},
+        R"metal(
+        const uint idx = thread_position_in_grid.x;
+        const size_t M = size_t(r_down_shape[0]);
+        const size_t K = size_t(r_down_shape[1]);
+        const size_t D = size_t(r_down_shape[2]);
+        const size_t total = M * D;
+        if (size_t(idx) >= total) return;
+        const size_t m = size_t(idx) / D;
+        const size_t d = size_t(idx) % D;
+        const size_t w_base = m * K;
+        const size_t r_base = (m * K) * D + d;
+        float acc = 0.0f;
+        {
+            #pragma clang fp contract(off)
+            for (size_t k = 0; k < K; ++k) {
+                const float prod = float(r_down[r_base + k * D]) * weights[w_base + k];
+                acc = prod + acc;
+            }
+        }
+        out[idx] = acc;
+        )metal");
+    const int m_rows = r_down.shape(0);
+    const int d_dim = r_down.shape(2);
+    const size_t total = static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim);
+    constexpr int tg = 256;
+    const int grid = static_cast<int>(((total + static_cast<size_t>(tg) - 1) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    moe_weighted_sum_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    auto outs = kernel({r_down, weights}, {{m_rows, d_dim}}, {mx::float32},
+                       {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {});
+    return outs[0];
+}
+
+inline Array moe_weighted_sum(const Array& r_down, const Array& weights) {
+    if (mx::default_device() == mx::Device::gpu &&
+        r_down.ndim() == 3 && weights.ndim() == 2 &&
+        r_down.dtype() == mx::bfloat16 && weights.dtype() == mx::float32 &&
+        r_down.shape(0) > 0 && r_down.shape(1) > 1 && r_down.shape(1) <= 8 && r_down.shape(2) > 0 &&
+        weights.shape(0) == r_down.shape(0) && weights.shape(1) == r_down.shape(1)) {
+        const size_t total = static_cast<size_t>(r_down.shape(0)) * static_cast<size_t>(r_down.shape(2));
+        if (total <= static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
+            return moe_weighted_sum_metal(r_down, weights);
+        }
+    }
+    return moe_weighted_sum_ref(r_down, weights);
+}
+
 inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
                                const BailingV3Config& config, int layer_idx,
                                bool exact_lanes = true) {
@@ -276,8 +344,7 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
     RouterOutput route = alf_lb_route(x, w.gate, w.expert_bias, config, exact_lanes);
     Array r_down = moe_expert_project(x, w, route.expert_ids, routed_limit, exact_lanes);
 
-    Array routed_out = mx::sum(
-        mx::astype(r_down, mx::float32) * mx::expand_dims(route.weights, -1), 1);
+    Array routed_out = moe_weighted_sum(r_down, route.weights);
 
     // 2. Independent shared expert with its own per-layer ClipSwiGLU limit.
     auto [s_gate, s_up] = project_fp8_parts(

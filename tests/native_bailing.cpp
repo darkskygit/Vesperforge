@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1927,6 +1929,238 @@ void test_kda_percore_prefill_parity() {
     std::cout << "PASS test_kda_percore_prefill_parity\n";
 }
 
+void test_moe_weighted_sum_fused_parity() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    std::mt19937 rng(901);
+
+    // 1. Dispatch count gate: non-target shapes must not dispatch the fused kernel.
+    {
+        const uint64_t before = moe_weighted_sum_dispatch_count();
+        Array r_f32 = rand_f32({4, 8, 64}, rng);
+        Array w_f32 = rand_f32({4, 8}, rng);
+        mx::eval({r_f32, w_f32});
+        Array got = moe_weighted_sum(r_f32, w_f32);
+        Array ref = moe_weighted_sum_ref(r_f32, w_f32);
+        check(moe_weighted_sum_dispatch_count() == before,
+              "FP32 r_down must not dispatch fused moe_weighted_sum");
+        check(bits_equal(got, ref), "FP32 fallback must match reference at 0 ULP");
+
+        Array empty_r = mx::zeros({0, 8, 64}, mx::bfloat16);
+        Array empty_w = mx::zeros({0, 8}, mx::float32);
+        Array empty_out = moe_weighted_sum(empty_r, empty_w);
+        mx::eval(empty_out);
+        check(moe_weighted_sum_dispatch_count() == before,
+              "M=0 must not dispatch fused moe_weighted_sum");
+        check(empty_out.shape(0) == 0 && empty_out.shape(1) == 64,
+              "M=0 moe_weighted_sum output shape mismatch");
+
+        Array wide_k_r = rand_bf16({19, 9, 131}, rng);
+        Array wide_k_w = rand_f32({19, 9}, rng);
+        mx::eval({wide_k_r, wide_k_w});
+        Array wide_k_out = moe_weighted_sum(wide_k_r, wide_k_w);
+        Array wide_k_ref = moe_weighted_sum_ref(wide_k_r, wide_k_w);
+        check(moe_weighted_sum_dispatch_count() == before,
+              "K>8 must not dispatch fused moe_weighted_sum");
+        check(bits_equal(wide_k_out, wide_k_ref),
+              "K>8 fallback must match reference at 0 ULP");
+
+        const float neg_zero = -0.0f;
+        const float one = 1.0f;
+        Array k1_r = mx::astype(Array(&neg_zero, {1, 1, 1}, mx::float32), mx::bfloat16);
+        Array k1_w(&one, {1, 1}, mx::float32);
+        mx::eval({k1_r, k1_w});
+        Array k1_out = moe_weighted_sum(k1_r, k1_w);
+        Array k1_ref = moe_weighted_sum_ref(k1_r, k1_w);
+        mx::eval({k1_out, k1_ref});
+        check(moe_weighted_sum_dispatch_count() == before,
+              "K=1 must not dispatch fused moe_weighted_sum");
+        check(bits_equal(k1_out, k1_ref),
+              "K=1 fallback must match reference at 0 ULP");
+        check(k1_out.data<uint32_t>()[0] == 0x80000000u,
+              "K=1 fallback must preserve -0.0");
+    }
+
+    // 2. Target shapes across M={1, 4, 8, 17, 33, 64, 128}, K={2..8}, D=1, Air 2560 and Flash 4096.
+    struct Case {
+        int m;
+        int k;
+        int d;
+    };
+    const std::vector<Case> cases = {
+        {1, 8, 2560},   {4, 8, 2560},   {8, 8, 2560},   {17, 8, 2560},
+        {33, 8, 2560},  {64, 8, 2560},  {128, 8, 2560}, {4, 8, 4096},
+        {5, 2, 1},      {5, 3, 17},     {7, 4, 31},     {9, 5, 47},
+        {17, 6, 63},    {11, 7, 129},   {33, 8, 257},
+    };
+    for (const auto& c : cases) {
+        Array r_down = rand_bf16({c.m, c.k, c.d}, rng);
+        Array weights = rand_f32({c.m, c.k}, rng);
+        mx::eval({r_down, weights});
+        const uint64_t before = moe_weighted_sum_dispatch_count();
+        Array got = moe_weighted_sum(r_down, weights);
+        Array ref = moe_weighted_sum_ref(r_down, weights);
+        mx::eval({got, ref});
+        check(moe_weighted_sum_dispatch_count() == before + 1,
+              "target shape must dispatch fused moe_weighted_sum exactly once");
+        check(mx::all(mx::isfinite(got)).item<bool>(),
+              "fused moe_weighted_sum output must be finite");
+        check(bits_equal(got, ref),
+              "fused moe_weighted_sum 0-ULP mismatch for M=" + std::to_string(c.m) +
+                  " K=" + std::to_string(c.k) + " D=" + std::to_string(c.d));
+    }
+
+    // 3. Offset views: contiguous row-offset slice and strided column-offset slice.
+    {
+        Array big_r = rand_bf16({25, 8, 300}, rng);
+        Array big_w = rand_f32({25, 8}, rng);
+        mx::eval({big_r, big_w});
+
+        Array row_r = mx::slice(big_r, {3, 0, 0}, {20, 8, 300});
+        Array row_w = mx::slice(big_w, {3, 0}, {20, 8});
+        const uint64_t before_row = moe_weighted_sum_dispatch_count();
+        Array got_row = moe_weighted_sum(row_r, row_w);
+        Array ref_row = moe_weighted_sum_ref(row_r, row_w);
+        mx::eval({got_row, ref_row});
+        check(moe_weighted_sum_dispatch_count() == before_row + 1,
+              "row-offset slice must dispatch fused moe_weighted_sum");
+        check(mx::all(mx::isfinite(got_row)).item<bool>(), "row-offset output must be finite");
+        check(bits_equal(got_row, ref_row), "row-offset slice 0-ULP mismatch");
+
+        Array col_r = mx::slice(big_r, {3, 0, 13}, {20, 8, 270});
+        const uint64_t before_col = moe_weighted_sum_dispatch_count();
+        Array got_col = moe_weighted_sum(col_r, row_w);
+        Array ref_col = moe_weighted_sum_ref(col_r, row_w);
+        mx::eval({got_col, ref_col});
+        check(moe_weighted_sum_dispatch_count() == before_col + 1,
+              "column-offset slice must dispatch fused moe_weighted_sum");
+        check(mx::all(mx::isfinite(got_col)).item<bool>(), "column-offset output must be finite");
+        check(bits_equal(got_col, ref_col), "column-offset slice 0-ULP mismatch");
+    }
+
+    // 4. Recycled qNaN buffer pool reuse: output must reuse a poisoned buffer and stay 0-ULP finite.
+    {
+        const int m = 33;
+        const int k = 8;
+        const int d = 257;
+        Array r_down = rand_bf16({m, k, d}, rng);
+        Array weights = rand_f32({m, k}, rng);
+        Array ref = moe_weighted_sum_ref(r_down, weights);
+        mx::eval({r_down, weights, ref});
+        mx::synchronize();
+
+        std::set<const void*> poisoned;
+        mx::clear_cache();
+        {
+            const std::vector<float> nan_host(static_cast<size_t>(m) * static_cast<size_t>(d),
+                                              std::numeric_limits<float>::quiet_NaN());
+            std::vector<Array> junk;
+            junk.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                junk.push_back(Array(nan_host.data(), {m, d}, mx::float32));
+            }
+            mx::eval(junk);
+            mx::synchronize();
+            for (const auto& arr : junk) {
+                poisoned.insert(arr.data<void>());
+            }
+        }
+
+        const uint64_t before = moe_weighted_sum_dispatch_count();
+        Array got = moe_weighted_sum(r_down, weights);
+        mx::eval(got);
+        mx::synchronize();
+        check(moe_weighted_sum_dispatch_count() == before + 1,
+              "qNaN pool test must dispatch fused moe_weighted_sum");
+        check(poisoned.contains(got.data<void>()),
+              "qNaN pool test output did not reuse a freed poisoned buffer");
+        check(mx::all(mx::isfinite(got)).item<bool>(),
+              "qNaN pool test output must be finite");
+        check(bits_equal(got, ref),
+              "qNaN pool test output must match reference at 0 ULP");
+    }
+
+    // 5. Special values: cancellation, signed zeros, infinities, 0*Inf and distinct-payload qNaNs.
+    {
+        auto f32_from_bits = [](uint32_t bits) {
+            return std::bit_cast<float>(bits);
+        };
+        const float p_inf = std::numeric_limits<float>::infinity();
+        const float n_inf = -std::numeric_limits<float>::infinity();
+        const float nan_a = f32_from_bits(0x7fc10000u);
+        const float nan_b = f32_from_bits(0x7fc20000u);
+
+        // Finite cancellation and signed zeros: K = 4, D = 3, M = 3.
+        const std::vector<float> fin_r = {
+            // Row 0: exact cancellation [2^25, 1, -2^25, 1] across D=3.
+            33554432.0f, -0.0f, -0.0f,
+            1.0f,        -0.0f,  0.0f,
+            -33554432.0f,-0.0f, -0.0f,
+            1.0f,        -0.0f,  0.0f,
+            // Row 1: all -0.0 and mixed +-0.0.
+            -0.0f, -0.0f,  0.0f,
+            -0.0f,  0.0f, -0.0f,
+            -0.0f, -0.0f,  0.0f,
+            -0.0f, -0.0f, -0.0f,
+            // Row 2: negative cancellation [-2^25, -1, 2^25, -1].
+            -33554432.0f, 1.0f, -1.0f,
+            -1.0f,       -1.0f,  1.0f,
+            33554432.0f,  1.0f, -1.0f,
+            -1.0f,       -1.0f,  1.0f,
+        };
+        const std::vector<float> fin_w = {
+            1.0f, 1.0f, 1.0f, 1.0f,
+            1.0f, 1.0f, 1.0f, 1.0f,
+            1.0f, 1.0f, 1.0f, 1.0f,
+        };
+        Array fin_r_arr = mx::astype(Array(fin_r.data(), {3, 4, 3}, mx::float32), mx::bfloat16);
+        Array fin_w_arr(fin_w.data(), {3, 4}, mx::float32);
+        mx::eval({fin_r_arr, fin_w_arr});
+        const uint64_t before_fin = moe_weighted_sum_dispatch_count();
+        Array fin_got = moe_weighted_sum(fin_r_arr, fin_w_arr);
+        Array fin_ref = moe_weighted_sum_ref(fin_r_arr, fin_w_arr);
+        mx::eval({fin_got, fin_ref});
+        check(moe_weighted_sum_dispatch_count() == before_fin + 1,
+              "finite special values must dispatch fused moe_weighted_sum");
+        check(mx::all(mx::isfinite(fin_got)).item<bool>(),
+              "finite special values output must be finite");
+        check(bits_equal(fin_got, fin_ref),
+              "finite special values (cancellation and signed zero) 0-ULP mismatch");
+
+        // Non-finite group (+-Inf, 0*Inf, distinct-payload qNaNs): bit-exact without isfinite.
+        const std::vector<float> nf_r = {
+            // Row 0: +Inf, -Inf, 0*Inf, +Inf + (-Inf).
+            p_inf, n_inf, 0.0f,  p_inf,
+            1.0f,  1.0f,  p_inf, n_inf,
+            0.0f,  0.0f,  1.0f,  0.0f,
+            1.0f,  1.0f,  0.0f,  1.0f,
+            // Row 1: distinct-payload qNaN ordering (nan_a then nan_b, and nan_b then nan_a).
+            nan_a, nan_b, 1.0f,  1.0f,
+            nan_b, nan_a, nan_a, nan_b,
+            1.0f,  1.0f,  nan_b, nan_a,
+            1.0f,  1.0f,  1.0f,  1.0f,
+        };
+        const std::vector<float> nf_w = {
+            1.0f, 1.0f, p_inf, 0.0f,
+            1.0f, 1.0f, 1.0f,  1.0f,
+        };
+        Array nf_r_arr = mx::astype(Array(nf_r.data(), {2, 4, 4}, mx::float32), mx::bfloat16);
+        Array nf_w_arr(nf_w.data(), {2, 4}, mx::float32);
+        mx::eval({nf_r_arr, nf_w_arr});
+        const uint64_t before_nf = moe_weighted_sum_dispatch_count();
+        Array nf_got = moe_weighted_sum(nf_r_arr, nf_w_arr);
+        Array nf_ref = moe_weighted_sum_ref(nf_r_arr, nf_w_arr);
+        mx::eval({nf_got, nf_ref});
+        check(moe_weighted_sum_dispatch_count() == before_nf + 1,
+              "non-finite special values must dispatch fused moe_weighted_sum");
+        check(bits_equal(nf_got, nf_ref),
+              "non-finite special values (+-Inf, 0*Inf, qNaN payload) 0-ULP mismatch");
+    }
+
+    std::cout << "PASS test_moe_weighted_sum_fused_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1953,6 +2187,7 @@ int main() {
     test_multimodal_3d_mrope_and_rope_pos_decoupling();
     test_want_readout_parity();
     test_kda_percore_prefill_parity();
+    test_moe_weighted_sum_fused_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }
