@@ -535,8 +535,7 @@ inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
     return w.finish();
 }
 
-// Streaming per-block importer that assembles each 4096-row global KV page once
-// directly from staged bytes (zero slice_update copies, O(page_rows) transient RAM).
+// Streaming per-block importer that copies global KV rows into their final MLX pages.
 class SnapshotImporter {
 public:
     SnapshotImporter(Inkling2Session& target,
@@ -724,7 +723,7 @@ public:
         }
         std::vector<Array> pending;
         for (auto& st : stages_) {
-            flush_stage(st, &pending);
+            flush_stage(st);
             staged_.kv_slot(st.cid).global_pool.set_length(expected_length_);
         }
         staged_.set_position(expected_length_);
@@ -740,30 +739,22 @@ private:
         int cid = -1;
         int row_bytes = 0;
         int page_idx = -1;
-        int page_rows = 0;
-        std::vector<uint8_t> buf_k;
-        std::vector<uint8_t> buf_v;
+        int filled_rows = 0;
+        std::shared_ptr<KvPage> page;
     };
 
-    void flush_stage(PageStage& st, std::vector<Array>* batch_eval = nullptr) {
-        if (st.page_idx < 0) return;
-        auto& pool = staged_.kv_slot(st.cid).global_pool;
-        Array k_arr = snap_detail::bf16_array_from_bytes(
-            st.buf_k, {st.page_rows, pool.num_kv_heads(), pool.head_dim()});
-        Array v_arr = snap_detail::bf16_array_from_bytes(
-            st.buf_v, {st.page_rows, pool.num_kv_heads(), pool.head_dim()});
-        if (batch_eval) {
-            batch_eval->push_back(k_arr);
-            batch_eval->push_back(v_arr);
-        } else {
-            mx::eval({k_arr, v_arr});
+    void flush_stage(PageStage& st) {
+        if (!st.page) return;
+        if (st.filled_rows < st.page->capacity_rows) {
+            const size_t filled = static_cast<size_t>(st.filled_rows) * st.row_bytes;
+            const size_t tail = st.page->k.nbytes() - filled;
+            std::memset(st.page->k.data<uint8_t>() + filled, 0, tail);
+            std::memset(st.page->v.data<uint8_t>() + filled, 0, tail);
         }
-        pool.install_page(static_cast<size_t>(st.page_idx),
-                          std::make_shared<KvPage>(st.page_rows, std::move(k_arr), std::move(v_arr)));
+        auto& pool = staged_.kv_slot(st.cid).global_pool;
+        pool.install_page(static_cast<size_t>(st.page_idx), std::move(st.page));
         st.page_idx = -1;
-        st.page_rows = 0;
-        st.buf_k.clear();
-        st.buf_v.clear();
+        st.filled_rows = 0;
     }
 
     void write_stage_rows(PageStage& st, int row_start, int count,
@@ -782,20 +773,25 @@ private:
             }
             if (st.page_idx != p_idx) {
                 flush_stage(st);
-                st.page_idx = p_idx;
-                st.page_rows = p_rows;
+                const mx::Shape shape{p_rows, pool.num_kv_heads(), pool.head_dim()};
                 const size_t p_bytes = static_cast<size_t>(p_rows) * static_cast<size_t>(st.row_bytes);
-                st.buf_k.assign(p_bytes, 0);
-                st.buf_v.assign(p_bytes, 0);
+                Array k(mx::allocator::malloc(p_bytes), shape, mx::bfloat16);
+                Array v(mx::allocator::malloc(p_bytes), shape, mx::bfloat16);
+                st.page = std::make_shared<KvPage>(p_rows, std::move(k), std::move(v));
+                st.page_idx = p_idx;
             }
-            const int take = std::min(count - off, st.page_rows - p_off);
+            if (p_off != st.filled_rows) {
+                throw std::logic_error("inkling2 snapshot: non-contiguous page rows");
+            }
+            const int take = std::min(count - off, p_rows - p_off);
             const size_t nbytes = static_cast<size_t>(take) * static_cast<size_t>(st.row_bytes);
             const size_t dst_off = static_cast<size_t>(p_off) * static_cast<size_t>(st.row_bytes);
             const size_t src_off = static_cast<size_t>(off) * static_cast<size_t>(st.row_bytes);
-            std::memcpy(st.buf_k.data() + dst_off, src_k.data() + src_off, nbytes);
-            std::memcpy(st.buf_v.data() + dst_off, src_v.data() + src_off, nbytes);
+            std::memcpy(st.page->k.data<uint8_t>() + dst_off, src_k.data() + src_off, nbytes);
+            std::memcpy(st.page->v.data<uint8_t>() + dst_off, src_v.data() + src_off, nbytes);
             off += take;
-            if (p_off + take == st.page_rows) {
+            st.filled_rows += take;
+            if (st.filled_rows == p_rows) {
                 flush_stage(st);
             }
         }
