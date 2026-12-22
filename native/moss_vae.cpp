@@ -23,11 +23,18 @@ Array group_norm(const Weights& w, const Array& x, const std::string& key) {
     }
     const auto grouped = mx::reshape(x, {1, x.shape(1) * x.shape(2), groups, channels / groups});
     const auto mean = mx::mean(grouped, {1, 3}, true);
-    const auto centered = grouped - mean;
-    const auto var = mx::mean(mx::square(centered), {1, 3}, true);
-    auto normed = mx::reshape(centered * mx::rsqrt(var + 1e-6f), x.shape());
-    return normed * mx::astype(w.get(key + ".weight"), mx::float32)
-        + mx::astype(w.get(key + ".bias"), mx::float32);
+    // Recompute the centered values in each consumer to avoid storing a full activation.
+    static const auto squared_deviation = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{mx::square(inputs[0] - inputs[1])};
+    });
+    static const auto affine = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{((inputs[0] - inputs[1]) * inputs[2]) * inputs[3] + inputs[4]};
+    });
+    const auto var = mx::mean(squared_deviation({grouped, mean})[0], {1, 3}, true);
+    const mx::Shape affine_shape{1, 1, groups, channels / groups};
+    const auto weight = mx::reshape(mx::astype(w.get(key + ".weight"), mx::float32), affine_shape);
+    const auto bias = mx::reshape(mx::astype(w.get(key + ".bias"), mx::float32), affine_shape);
+    return mx::reshape(affine({grouped, mean, mx::rsqrt(var + 1e-6f), weight, bias})[0], x.shape());
 }
 
 Array residual(const Weights& w, const Array& x, const std::string& key, bool diffusers) {

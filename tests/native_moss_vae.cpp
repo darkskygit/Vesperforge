@@ -1,7 +1,12 @@
-// clang++ -std=c++20 -Werror tests/native_moss_vae.cpp native/moss_vae.cpp
-#include "moss.hpp"
+// clang++ -std=c++20 -Werror tests/native_moss_vae.cpp
+#include "../native/moss_vae.cpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace mx = mlx::core;
 using vf::Array;
@@ -88,10 +93,110 @@ bool check(mx::Dtype dtype, const std::string& prefix) {
         && equal.item<bool>();
 }
 
+Array group_norm_reference(const Weights& w, const Array& x) {
+    const auto grouped = mx::reshape(x, {1, x.shape(1) * x.shape(2), 32, x.shape(3) / 32});
+    const auto mean = mx::mean(grouped, {1, 3}, true);
+    const auto centered = grouped - mean;
+    const auto var = mx::mean(mx::square(centered), {1, 3}, true);
+    const auto normed = mx::reshape(centered * mx::rsqrt(var + 1e-6f), x.shape());
+    return normed * w.get("norm.weight") + w.get("norm.bias");
+}
+
+bool check_group_norm() {
+    constexpr int side = 257;
+    constexpr int channels = 96;
+    constexpr int elements = side * side * channels;
+    constexpr float input_nan = std::bit_cast<float>(0x7fc01234u);
+    constexpr float poison_nan = std::bit_cast<float>(0x7fc05173u);
+    const mx::Shape shape{1, side, side, channels};
+    Weights w;
+    w.tensors.emplace("norm.weight", mx::arange(channels, mx::float32) * 0.003f + 0.9f);
+    w.tensors.emplace("norm.bias", mx::arange(channels, mx::float32) * 0.0003f - 0.01f);
+
+    const auto indices = mx::arange(elements, mx::int32);
+    const auto finite = mx::astype(indices % Array(113), mx::float32) * 0.017f - 0.9f;
+    const auto alternating = mx::where(indices % Array(2) == Array(0), Array(65536.f), Array(-65536.f));
+    const std::array cases{
+        finite,
+        mx::where(indices % Array(7) == Array(0), Array(-0.0f), alternating),
+        mx::where(indices == Array(0), Array(input_nan), finite),
+    };
+    mx::eval(w.get("norm.weight"), w.get("norm.bias"));
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto input = mx::reshape(cases[i], shape);
+        mx::eval(input);
+        const auto expected = group_norm_reference(w, input);
+        mx::eval(expected);
+        mx::synchronize();
+        mx::clear_cache();
+        std::array<std::uintptr_t, 4> poisoned{};
+        {
+            std::vector<Array> buffers;
+            for (size_t j = 0; j < poisoned.size(); ++j) {
+                auto buffer = mx::allocator::malloc(input.nbytes());
+                auto* data = static_cast<float*>(buffer.buffer().raw_ptr());
+                std::fill_n(data, input.size(), poison_nan);
+                poisoned[j] = reinterpret_cast<std::uintptr_t>(data);
+                buffers.emplace_back(std::move(buffer), shape, mx::float32);
+            }
+        }
+        const auto actual = vf::moss::group_norm(w, input, "norm");
+        mx::eval(actual);
+        const auto address = reinterpret_cast<std::uintptr_t>(actual.data<float>());
+        if (std::find(poisoned.begin(), poisoned.end(), address) == poisoned.end()) {
+            std::fprintf(stderr, "GroupNorm case %zu did not reuse a poisoned output buffer\n", i);
+            return false;
+        }
+        if (actual.shape() != expected.shape() || actual.dtype() != mx::float32 ||
+            std::memcmp(actual.data<float>(), expected.data<float>(), expected.nbytes()) != 0 ||
+            (i != 2 && !mx::all(mx::isfinite(actual)).item<bool>())) {
+            std::fprintf(stderr, "GroupNorm case %zu differs from stock\n", i);
+            return false;
+        }
+
+        std::printf("GroupNorm case %zu matches stock at 0 ULP with poisoned buffer reuse\n", i);
+    }
+    return true;
+}
+
+bool check_group_norm_peak() {
+    constexpr int channels = 96;
+    Weights w;
+    w.tensors.emplace("norm.weight", mx::ones({channels}, mx::float32));
+    w.tensors.emplace("norm.bias", mx::zeros({channels}, mx::float32));
+    const auto input = mx::random::uniform(
+        -1.0f, 1.0f, {1, 1024, 1024, channels}, mx::float32, mx::random::key(17));
+    mx::eval(input, w.get("norm.weight"), w.get("norm.bias"));
+
+    const auto stock = [&] { return group_norm_reference(w, input); };
+    const auto fused = [&] { return vf::moss::group_norm(w, input, "norm"); };
+    mx::eval(stock());
+    mx::eval(fused());
+    const auto peak = [](const auto& normalize) {
+        mx::synchronize();
+        mx::clear_cache();
+        const auto active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        mx::eval(normalize());
+        mx::synchronize();
+        return mx::get_peak_memory() - active;
+    };
+    const auto stock_peak = peak(stock);
+    const auto fused_peak = peak(fused);
+    std::printf("GroupNorm MLX peak above live input: %zu -> %zu bytes\n", stock_peak, fused_peak);
+    if (stock_peak < fused_peak || stock_peak - fused_peak < input.nbytes() / 2) {
+        std::fprintf(stderr, "GroupNorm peak did not shrink by half an activation\n");
+        return false;
+    }
+    mx::clear_cache();
+    return true;
+}
+
 } // namespace
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
+    if (!check_group_norm_peak() || !check_group_norm()) return 1;
     for (const auto dtype : {mx::bfloat16, mx::float32}) {
         for (const auto* prefix : {"", "decoder."}) {
             if (!check(dtype, prefix)) {
