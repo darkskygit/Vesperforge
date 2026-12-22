@@ -14,6 +14,8 @@
 #include "metal41_nax.hpp"
 #include "stream_sync.hpp"
 
+#include <mlx/primitives.h>
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -34,6 +36,19 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+namespace vf::krea2 {
+Array swiglu_fused(const Array& gate_raw, const Array& up);
+Array adaln_mod_cast_fused(const Array& norm_f32,
+                           const Array& gain_f32,
+                           const Array& shift_f32,
+                           mx::Dtype trunk_dtype);
+Array gated_residual_fused(const Array& x,
+                           const Array& proj_out,
+                           const Array& gate_f32,
+                           mx::Dtype trunk_dtype);
+Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+} // namespace vf::krea2
 
 namespace {
 
@@ -2628,6 +2643,499 @@ void test_krea2_real_nvfp4_safetensors_e2e_stream_and_lora_bypass() {
     std::filesystem::remove_all(dir);
 }
 
+bool bit_equal_raw(const Array& a, const Array& b) {
+    if (a.dtype() != b.dtype() || a.shape() != b.shape()) {
+        return false;
+    }
+    const auto ac = mx::contiguous(a);
+    const auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
+std::set<std::uintptr_t> poison_pool_qnan(const mx::Shape& shape, mx::Dtype dtype, int count) {
+    mx::synchronize();
+    mx::clear_cache();
+
+    size_t nelems = 1;
+    for (int d : shape) {
+        nelems *= static_cast<size_t>(d);
+    }
+    const size_t elem_size = dtype == mx::float32 ? sizeof(uint32_t) : sizeof(uint16_t);
+    const size_t nbytes = nelems * elem_size;
+
+    std::vector<Array> junk;
+    junk.reserve(static_cast<size_t>(count));
+    std::set<std::uintptr_t> addrs;
+    for (int k = 0; k < count; ++k) {
+        auto buffer = mx::allocator::malloc(nbytes);
+        auto* raw = buffer.buffer().raw_ptr();
+        Array a(std::move(buffer), shape, dtype);
+        if (dtype == mx::float32) {
+            const uint32_t pattern = 0x7fc0deadU + static_cast<uint32_t>(k);
+            auto* dst = static_cast<uint32_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return {};
+            }
+        } else {
+            const uint16_t pattern = static_cast<uint16_t>(
+                (dtype == mx::bfloat16 ? 0x7fc5U : 0x7e55U) + static_cast<uint16_t>(k));
+            auto* dst = static_cast<uint16_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return {};
+            }
+        }
+        addrs.insert(reinterpret_cast<std::uintptr_t>(raw));
+        junk.push_back(std::move(a));
+    }
+    mx::synchronize();
+    junk.clear();
+    return addrs;
+}
+
+bool graph_has_compiled(const Array& root, mx::Device expected_device, bool& device_match) {
+    device_match = true;
+    bool found = false;
+    std::set<std::uintptr_t> visited;
+    std::vector<Array> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        Array cur = std::move(stack.back());
+        stack.pop_back();
+        if (!visited.insert(cur.id()).second) {
+            continue;
+        }
+        if (cur.has_primitive()) {
+            const std::string_view pname(cur.primitive().name());
+            if (pname == "Compiled" || pname.rfind("Compiled", 0) == 0) {
+                found = true;
+                if (cur.primitive().stream().device != expected_device) {
+                    device_match = false;
+                }
+            }
+            for (const auto& in : cur.inputs()) {
+                stack.push_back(in);
+            }
+        }
+    }
+    return found;
+}
+
+bool array_all_finite(const Array& a) {
+    const auto ok = mx::all(mx::isfinite(mx::astype(a, mx::float32)));
+    mx::eval(ok);
+    return ok.item<bool>();
+}
+
+Array make_edge_case_array(mx::Dtype dtype, int rows, int cols, uint32_t seed) {
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    std::vector<float> vals(n);
+    uint32_t s = seed ? seed : 0x13579bdfU;
+    for (size_t i = 0; i < n; ++i) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        vals[i] = (static_cast<float>(s & 0xFFFFFFU) / 16777216.0f) * 16.0f - 8.0f;
+    }
+    const float specials[] = {
+        0.0f, -0.0f, 1e-6f, -1e-6f, 1e-38f, -1e-38f,
+        0.5f, -0.5f, 1.0f, -1.0f, 10.0f, -10.0f,
+        88.0f, -88.0f, 89.0f, -89.0f, 1000.0f, -1000.0f,
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    const size_t nspec = sizeof(specials) / sizeof(specials[0]);
+    for (size_t i = 0; i < std::min(n, nspec); ++i) {
+        vals[i] = specials[i];
+    }
+    if (n > nspec + 2) {
+        uint32_t q1 = 0x7fc00000U;
+        uint32_t q2 = 0x7fc01234U;
+        uint32_t q3 = 0xffc05678U;
+        std::memcpy(&vals[nspec + 0], &q1, 4);
+        std::memcpy(&vals[nspec + 1], &q2, 4);
+        std::memcpy(&vals[nspec + 2], &q3, 4);
+    }
+    Array a(vals.data(), {rows, cols}, mx::float32);
+    if (dtype != mx::float32) {
+        a = mx::astype(a, dtype);
+    }
+    mx::eval(a);
+    return a;
+}
+
+void test_krea2_fused_activations_0_ulp() {
+    ScopedEnvVar clear_fused_env("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
+    check(mx::default_device() == mx::Device::gpu, "krea2_fused_activations_requires_gpu");
+    if (mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+
+    auto stock_swiglu = [](const Array& g, const Array& u) {
+        return (g * mx::sigmoid(g)) * u;
+    };
+    auto stock_adaln = [](const Array& norm_f32, const Array& gain_f32,
+                          const Array& shift_f32, mx::Dtype dt) {
+        const auto h = gain_f32 * norm_f32 + shift_f32;
+        return h.dtype() == dt ? h : mx::astype(h, dt);
+    };
+    auto stock_gated_res = [](const Array& x, const Array& proj,
+                              const Array& gate_f32, mx::Dtype dt) {
+        const auto pf = proj.dtype() == mx::float32 ? proj : mx::astype(proj, mx::float32);
+        const auto gf = gate_f32 * pf;
+        return x + (gf.dtype() == dt ? gf : mx::astype(gf, dt));
+    };
+    auto stock_attn_gate = [](const Array& attn, const Array& gate) {
+        return attn * mx::sigmoid(gate);
+    };
+
+    // 1. Single-op strict 0-ULP across BF16/FP16/FP32 with -0.0, +/-inf, qNaN,
+    //    verified Compiled lazy node, verified poisoned pool buffer address reuse,
+    //    and >= 65536 elements for A1/A4 contiguous_n kernels.
+    bool ops_ok = true;
+    bool poison_reuse_ok = true;
+    bool gpu_compiled_ok = true;
+    for (const mx::Dtype dt : {mx::bfloat16, mx::float16, mx::float32}) {
+        const auto check_op = [&](const mx::Shape& shape, const char* tag,
+                                  const Array& ref, auto&& make_fused) {
+            mx::eval(ref);
+            mx::synchronize();
+            const auto poisoned = poison_pool_qnan(shape, dt, 4);
+            const Array got = make_fused();
+            bool dev_ok = false;
+            const bool has_comp = graph_has_compiled(got, mx::Device::gpu, dev_ok) && dev_ok;
+            if (!has_comp) {
+                std::fprintf(stderr, "missing Compiled on %s prim=%s\n", tag,
+                             got.has_primitive() ? got.primitive().name() : "<none>");
+            }
+            gpu_compiled_ok = gpu_compiled_ok && has_comp;
+            mx::eval(got);
+            mx::synchronize();
+            const auto got_addr = reinterpret_cast<std::uintptr_t>(got.data<uint8_t>());
+            const bool reused = !poisoned.empty() && (poisoned.count(got_addr) > 0);
+            if (!reused) {
+                std::fprintf(stderr, "poison reuse miss on %s addr=%#zx\n", tag,
+                             static_cast<size_t>(got_addr));
+            }
+            poison_reuse_ok = poison_reuse_ok && reused;
+            const bool eq = bit_equal_raw(ref, got);
+            if (!eq) {
+                std::fprintf(stderr, "bit mismatch on %s\n", tag);
+            }
+            ops_ok = ops_ok && eq;
+        };
+
+        for (const auto& dims : std::array<std::pair<int, int>, 2>{{{64, 64}, {256, 512}}}) {
+            const int rows = dims.first;
+            const int cols = dims.second;
+            const mx::Shape sh{rows, cols};
+
+            const auto g = make_edge_case_array(dt, rows, cols, 9401);
+            const auto u = make_edge_case_array(dt, rows, cols, 9402);
+            check_op(sh, "swiglu", stock_swiglu(g, u), [&]() { return swiglu_fused(g, u); });
+
+            const auto attn = make_edge_case_array(dt, rows, cols, 9409);
+            const auto ag = make_edge_case_array(dt, rows, cols, 9410);
+            check_op(sh, "attn_sig_gate", stock_attn_gate(attn, ag),
+                     [&]() { return attn_sig_gate_fused(attn, ag); });
+        }
+
+        const mx::Shape sh64{64, 64};
+        const auto norm = make_edge_case_array(mx::float32, 64, 64, 9403);
+        const auto gain = make_edge_case_array(mx::float32, 1, 64, 9404);
+        const auto shift = make_edge_case_array(mx::float32, 1, 64, 9405);
+        check_op(sh64, "adaln_mod_cast", stock_adaln(norm, gain, shift, dt),
+                 [&]() { return adaln_mod_cast_fused(norm, gain, shift, dt); });
+
+        const auto x = make_edge_case_array(dt, 64, 64, 9406);
+        const auto proj = make_edge_case_array(dt, 64, 64, 9407);
+        const auto gate = make_edge_case_array(mx::float32, 1, 64, 9408);
+        check_op(sh64, "gated_residual", stock_gated_res(x, proj, gate, dt),
+                 [&]() { return gated_residual_fused(x, proj, gate, dt); });
+    }
+    check(gpu_compiled_ok, "krea2_fused_activations_gpu_graph_has_compiled");
+    check(poison_reuse_ok, "krea2_fused_activations_reuses_poisoned_pool_buffer");
+    check(ops_ok, "krea2_fused_activations_ops_0_ulp_edge_and_qnan_pool");
+
+    // 2. Multi-consumer shared input complete snapshots and dual-consumer 0-ULP check.
+    {
+        uint32_t seed = 9500;
+        const auto g = mx::contiguous(synth_typed({32, 64}, seed, mx::bfloat16, 0.5f));
+        const auto u = mx::contiguous(synth_typed({32, 64}, seed, mx::bfloat16, 0.5f));
+        const auto x = mx::contiguous(synth_typed({32, 64}, seed, mx::bfloat16, 0.5f));
+        const auto proj = mx::contiguous(synth_typed({32, 64}, seed, mx::bfloat16, 0.5f));
+        const auto gate_f32 = mx::contiguous(synth_f32({1, 64}, seed, 0.5f));
+        mx::eval(g, u, x, proj, gate_f32);
+        mx::synchronize();
+
+        std::vector<uint8_t> g_snap(g.data<uint8_t>(), g.data<uint8_t>() + g.nbytes());
+        std::vector<uint8_t> u_snap(u.data<uint8_t>(), u.data<uint8_t>() + u.nbytes());
+        std::vector<uint8_t> x_snap(x.data<uint8_t>(), x.data<uint8_t>() + x.nbytes());
+        std::vector<uint8_t> proj_snap(proj.data<uint8_t>(), proj.data<uint8_t>() + proj.nbytes());
+        std::vector<uint8_t> gate_snap(gate_f32.data<uint8_t>(), gate_f32.data<uint8_t>() + gate_f32.nbytes());
+
+        // Precompute independent stock references for both consumers before shared eval.
+        const auto ref_sw = stock_swiglu(g, u);
+        const auto ref_g_other = g + u;
+        const auto ref_gr = stock_gated_res(x, proj, gate_f32, mx::bfloat16);
+        const auto ref_x_other = x + proj;
+        const auto ref_p_other = proj + proj;
+        const auto ref_gate_other = gate_f32 + gate_f32;
+        mx::eval(ref_sw, ref_g_other, ref_gr, ref_x_other, ref_p_other, ref_gate_other);
+        mx::synchronize();
+
+        const auto sw = swiglu_fused(g, u);
+        const auto g_other = g + u;
+        const auto gr = gated_residual_fused(x, proj, gate_f32, mx::bfloat16);
+        const auto x_other = x + proj;
+        const auto p_other = proj + proj;
+        const auto gate_other = gate_f32 + gate_f32;
+        mx::eval(sw, g_other, gr, x_other, p_other, gate_other);
+        mx::synchronize();
+
+        const bool inputs_intact =
+            std::memcmp(g.data<uint8_t>(), g_snap.data(), g_snap.size()) == 0 &&
+            std::memcmp(u.data<uint8_t>(), u_snap.data(), u_snap.size()) == 0 &&
+            std::memcmp(x.data<uint8_t>(), x_snap.data(), x_snap.size()) == 0 &&
+            std::memcmp(proj.data<uint8_t>(), proj_snap.data(), proj_snap.size()) == 0 &&
+            std::memcmp(gate_f32.data<uint8_t>(), gate_snap.data(), gate_snap.size()) == 0;
+        const bool dual_consumers_ok =
+            bit_equal_raw(sw, ref_sw) &&
+            bit_equal_raw(g_other, ref_g_other) &&
+            bit_equal_raw(gr, ref_gr) &&
+            bit_equal_raw(x_other, ref_x_other) &&
+            bit_equal_raw(p_other, ref_p_other) &&
+            bit_equal_raw(gate_other, ref_gate_other);
+        check(inputs_intact && dual_consumers_ok, "krea2_fused_activations_shared_input_intact");
+    }
+
+    // 3. Full DiT forward step and 3D TextFusion 0-ULP parity across BF16, FP16 and FP32
+    //    against stock control, with finite guards against same-bit NaN false greens.
+    {
+        bool dit_ok = true;
+        bool tf_ok = true;
+        uint32_t seed = 9600;
+        for (const mx::Dtype dt : {mx::bfloat16, mx::float16, mx::float32}) {
+            DitConfig cfg = make_synth_dit_cfg();
+            cfg.num_layers = 2;
+            auto raw = build_krea2_single_file(cfg, "", dt, dt, false, seed);
+            seed += 100;
+            Weights w;
+            normalize_krea2_tensors(raw, w, &cfg);
+            const Array txt = synth_typed({4, cfg.hidden_size}, seed, dt, 0.2f);
+            const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+            const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+
+            Array v_fused(0.0f);
+            {
+                ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
+                v_fused = dit_forward_step(w, lat, txt, rope, 0.6f, cfg);
+                mx::eval(v_fused);
+            }
+            Array v_stock(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                v_stock = dit_forward_step(w, lat, txt, rope, 0.6f, cfg);
+                mx::eval(v_stock);
+            }
+            dit_ok = dit_ok &&
+                array_all_finite(v_fused) &&
+                array_all_finite(v_stock) &&
+                bit_equal_raw(v_fused, v_stock);
+
+            const Array taps = synth_typed({5, cfg.num_taps, cfg.text_hidden_size}, seed, dt, 0.2f);
+            Array tf_fused(0.0f);
+            {
+                ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
+                tf_fused = run_text_fusion_and_txt_in(w, taps, cfg);
+                mx::eval(tf_fused);
+            }
+            Array tf_stock(0.0f);
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                tf_stock = run_text_fusion_and_txt_in(w, taps, cfg);
+                mx::eval(tf_stock);
+            }
+            tf_ok = tf_ok &&
+                array_all_finite(tf_fused) &&
+                array_all_finite(tf_stock) &&
+                bit_equal_raw(tf_fused, tf_stock);
+        }
+        check(dit_ok, "krea2_dit_fused_activations_vs_stock_0_ulp");
+        check(tf_ok, "krea2_txtfusion_fused_activations_vs_stock_0_ulp");
+    }
+
+    // 4. Bidirectional Compiled lazy-graph checks and GPU -> CPU -> GPU cross-device fallback.
+    {
+        uint32_t seed = 9700;
+        const auto g = synth_typed({16, 32}, seed, mx::bfloat16, 0.5f);
+        const auto u = synth_typed({16, 32}, seed, mx::bfloat16, 0.5f);
+        const auto norm = synth_f32({16, 32}, seed, 0.5f);
+        const auto gain = synth_f32({1, 32}, seed, 0.5f);
+        const auto shift = synth_f32({1, 32}, seed, 0.5f);
+        const auto x = synth_typed({16, 32}, seed, mx::bfloat16, 0.5f);
+        const auto proj = synth_typed({16, 32}, seed, mx::bfloat16, 0.5f);
+        const auto gate = synth_f32({1, 32}, seed, 0.5f);
+        mx::eval(g, u, norm, gain, shift, x, proj, gate);
+        mx::synchronize();
+
+        // GPU with VESPERFORGE_KREA2_FUSED_ACTIVATIONS=0 must not contain Compiled.
+        bool gpu_disabled_ok = true;
+        {
+            ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+            const auto d_sw = swiglu_fused(g, u);
+            const auto d_ad = adaln_mod_cast_fused(norm, gain, shift, mx::bfloat16);
+            const auto d_gr = gated_residual_fused(x, proj, gate, mx::bfloat16);
+            const auto d_ag = attn_sig_gate_fused(x, u);
+            bool dev_ok = false;
+            gpu_disabled_ok =
+                !graph_has_compiled(d_sw, mx::Device::gpu, dev_ok) &&
+                !graph_has_compiled(d_ad, mx::Device::gpu, dev_ok) &&
+                !graph_has_compiled(d_gr, mx::Device::gpu, dev_ok) &&
+                !graph_has_compiled(d_ag, mx::Device::gpu, dev_ok) &&
+                bit_equal_raw(d_sw, stock_swiglu(g, u)) &&
+                bit_equal_raw(d_ad, stock_adaln(norm, gain, shift, mx::bfloat16)) &&
+                bit_equal_raw(d_gr, stock_gated_res(x, proj, gate, mx::bfloat16)) &&
+                bit_equal_raw(d_ag, stock_attn_gate(x, u));
+        }
+
+        // CPU fallback must not contain Compiled and must stay 0-ULP.
+        mx::set_default_device(mx::Device::cpu);
+        const auto cpu_sw = swiglu_fused(g, u);
+        const auto cpu_ad = adaln_mod_cast_fused(norm, gain, shift, mx::bfloat16);
+        const auto cpu_gr = gated_residual_fused(x, proj, gate, mx::bfloat16);
+        const auto cpu_ag = attn_sig_gate_fused(x, u);
+        bool cpu_dev_ok = false;
+        const bool cpu_no_compiled =
+            !graph_has_compiled(cpu_sw, mx::Device::cpu, cpu_dev_ok) &&
+            !graph_has_compiled(cpu_ad, mx::Device::cpu, cpu_dev_ok) &&
+            !graph_has_compiled(cpu_gr, mx::Device::cpu, cpu_dev_ok) &&
+            !graph_has_compiled(cpu_ag, mx::Device::cpu, cpu_dev_ok);
+        const bool cpu_ok =
+            cpu_no_compiled &&
+            bit_equal_raw(cpu_sw, stock_swiglu(g, u)) &&
+            bit_equal_raw(cpu_ad, stock_adaln(norm, gain, shift, mx::bfloat16)) &&
+            bit_equal_raw(cpu_gr, stock_gated_res(x, proj, gate, mx::bfloat16)) &&
+            bit_equal_raw(cpu_ag, stock_attn_gate(x, u));
+
+        // Switch back to GPU: must emit Compiled on GPU stream and match stock at 0-ULP.
+        mx::set_default_device(mx::Device::gpu);
+        const auto gpu_sw = swiglu_fused(g, u);
+        const auto gpu_ad = adaln_mod_cast_fused(norm, gain, shift, mx::bfloat16);
+        const auto gpu_gr = gated_residual_fused(x, proj, gate, mx::bfloat16);
+        const auto gpu_ag = attn_sig_gate_fused(x, u);
+        bool d1 = false, d2 = false, d3 = false, d4 = false;
+        const bool gpu_compiled_after =
+            graph_has_compiled(gpu_sw, mx::Device::gpu, d1) && d1 &&
+            graph_has_compiled(gpu_ad, mx::Device::gpu, d2) && d2 &&
+            graph_has_compiled(gpu_gr, mx::Device::gpu, d3) && d3 &&
+            graph_has_compiled(gpu_ag, mx::Device::gpu, d4) && d4;
+        const bool gpu_after_ok =
+            gpu_compiled_after &&
+            bit_equal_raw(gpu_sw, stock_swiglu(g, u)) &&
+            bit_equal_raw(gpu_ad, stock_adaln(norm, gain, shift, mx::bfloat16)) &&
+            bit_equal_raw(gpu_gr, stock_gated_res(x, proj, gate, mx::bfloat16)) &&
+            bit_equal_raw(gpu_ag, stock_attn_gate(x, u));
+        check(gpu_disabled_ok && cpu_ok && gpu_after_ok,
+              "krea2_fused_activations_gpu_cpu_gpu_fallback_0_ulp");
+    }
+
+    // 5. Deterministic peak memory reduction gate for adaLN, gated residual and multi-layer FFN.
+    {
+        uint32_t seed = 9800;
+        const int seq = 2048;
+        const int d = 6144;
+        const auto norm = synth_f32({seq, d}, seed, 0.2f);
+        const auto gain = synth_f32({1, d}, seed, 0.2f);
+        const auto shift = synth_f32({1, d}, seed, 0.2f);
+        const auto x = synth_typed({seq, d}, seed, mx::bfloat16, 0.2f);
+        const auto proj = synth_typed({seq, d}, seed, mx::bfloat16, 0.2f);
+        const auto gate = synth_f32({1, d}, seed, 0.2f);
+        mx::eval(norm, gain, shift, x, proj, gate);
+        mx::synchronize();
+
+        auto measure_peak = [](auto&& fn) -> size_t {
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            {
+                auto out = fn();
+                mx::eval(out);
+                mx::synchronize();
+            }
+            return mx::get_peak_memory();
+        };
+
+        // Warmup compiled kernels and verify 0-ULP on >= 65536 element [2048, 6144] tensors.
+        {
+            const auto w1 = adaln_mod_cast_fused(norm, gain, shift, mx::bfloat16);
+            const auto r1 = stock_adaln(norm, gain, shift, mx::bfloat16);
+            const auto w2 = gated_residual_fused(x, proj, gate, mx::bfloat16);
+            const auto r2 = stock_gated_res(x, proj, gate, mx::bfloat16);
+            mx::eval(w1, r1, w2, r2);
+            mx::synchronize();
+            check(bit_equal_raw(w1, r1) && bit_equal_raw(w2, r2),
+                  "krea2_adaln_and_gated_residual_large_contiguous_0_ulp");
+        }
+
+        const size_t adaln_stock_peak = measure_peak([&]() {
+            return stock_adaln(norm, gain, shift, mx::bfloat16);
+        });
+        const size_t adaln_fused_peak = measure_peak([&]() {
+            return adaln_mod_cast_fused(norm, gain, shift, mx::bfloat16);
+        });
+        const size_t res_stock_peak = measure_peak([&]() {
+            return stock_gated_res(x, proj, gate, mx::bfloat16);
+        });
+        const size_t res_fused_peak = measure_peak([&]() {
+            return gated_residual_fused(x, proj, gate, mx::bfloat16);
+        });
+
+        constexpr size_t kMinSaveBytes = 32ULL * 1024ULL * 1024ULL;
+        check(adaln_fused_peak + kMinSaveBytes <= adaln_stock_peak,
+              "krea2_adaln_mod_cast_fused_reduces_peak_memory");
+        check(res_fused_peak + kMinSaveBytes <= res_stock_peak,
+              "krea2_gated_residual_fused_reduces_peak_memory");
+
+        // Multi-layer FFN peak memory reduction gate (2 layers, [2048, 1024] -> ffn 8192).
+        const int ffn_d = 1024;
+        const int ffn_h = 8192;
+        const auto fx = synth_typed({seq, ffn_d}, seed, mx::bfloat16, 0.1f);
+        const auto fg0 = synth_typed({ffn_h, ffn_d}, seed, mx::bfloat16, 0.02f);
+        const auto fu0 = synth_typed({ffn_h, ffn_d}, seed, mx::bfloat16, 0.02f);
+        const auto fd0 = synth_typed({ffn_d, ffn_h}, seed, mx::bfloat16, 0.02f);
+        const auto fg1 = synth_typed({ffn_h, ffn_d}, seed, mx::bfloat16, 0.02f);
+        const auto fu1 = synth_typed({ffn_h, ffn_d}, seed, mx::bfloat16, 0.02f);
+        const auto fd1 = synth_typed({ffn_d, ffn_h}, seed, mx::bfloat16, 0.02f);
+        mx::eval(fx, fg0, fu0, fd0, fg1, fu1, fd1);
+        mx::synchronize();
+
+        auto run_2l_ffn = [&](bool fused) {
+            auto step = [&](const Array& in, const Array& wg, const Array& wu, const Array& wd) {
+                const auto g = mx::matmul(in, mx::transpose(wg));
+                const auto u = mx::matmul(in, mx::transpose(wu));
+                const auto act = fused ? swiglu_fused(g, u) : stock_swiglu(g, u);
+                return in + mx::matmul(act, mx::transpose(wd));
+            };
+            return step(step(fx, fg0, fu0, fd0), fg1, fu1, fd1);
+        };
+
+        // Warmup and 0-ULP check on the 2-layer FFN.
+        const auto ffn_ref = run_2l_ffn(false);
+        const auto ffn_got = run_2l_ffn(true);
+        check(bit_equal_raw(ffn_ref, ffn_got), "krea2_2l_ffn_swiglu_fused_0_ulp");
+
+        const size_t ffn_stock_peak = measure_peak([&]() { return run_2l_ffn(false); });
+        const size_t ffn_fused_peak = measure_peak([&]() { return run_2l_ffn(true); });
+        constexpr size_t kMinFfnSaveBytes = 16ULL * 1024ULL * 1024ULL;
+        check(ffn_fused_peak + kMinFfnSaveBytes <= ffn_stock_peak,
+              "krea2_2l_ffn_swiglu_fused_reduces_peak_memory");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2643,6 +3151,7 @@ int main() {
     test_streamed_blocks_and_unloaded_timestep_mlp_0_ulp();
     test_krea2_fused_quant_vs_unfused_0_ulp();
     test_krea2_fused_qk_norm_rope_0_ulp();
+    test_krea2_fused_activations_0_ulp();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

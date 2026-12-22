@@ -44,6 +44,18 @@
 #include <vector>
 
 namespace vf::krea2 {
+
+Array swiglu_fused(const Array& gate_raw, const Array& up);
+Array adaln_mod_cast_fused(const Array& norm_f32,
+                           const Array& gain_f32,
+                           const Array& shift_f32,
+                           mx::Dtype trunk_dtype);
+Array gated_residual_fused(const Array& x,
+                           const Array& proj_out,
+                           const Array& gate_f32,
+                           mx::Dtype trunk_dtype);
+Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+
 namespace {
 
 bool starts_with(std::string_view s, std::string_view prefix) {
@@ -930,8 +942,11 @@ void validate_dit_config_json(const std::filesystem::path& path, DitConfig& cfg)
     }
 }
 
-Array silu(const Array& x) {
-    return x * mx::sigmoid(x);
+// Set VESPERFORGE_KREA2_FUSED_ACTIVATIONS=0 to disable compiled elementwise
+// SwiGLU, adaLN modulation, gated residual and attention gate fusion for A/B runs.
+bool krea2_fused_activations_enabled() {
+    const char* v = std::getenv("VESPERFORGE_KREA2_FUSED_ACTIVATIONS");
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 // Set VESPERFORGE_KREA2_FUSED_QUANT=0 to disable fused SwiGLU and gated-attention
@@ -1142,7 +1157,7 @@ Array run_fusion_block(const Weights& w,
                              {batch, seq, num_kv_heads, head_dim});
         const auto v = mx::reshape(linear_typed_shared(h, shared, w, vk, loras),
                                    {batch, seq, num_kv_heads, head_dim});
-        const auto gate = mx::sigmoid(linear_typed_shared(h, shared, w, gk, loras));
+        const auto gate_raw = linear_typed_shared(h, shared, w, gk, loras);
 
         q = zero_center_rms_norm(q, w.get(blk + ".attn.qnorm.scale"), norm_eps);
         k = zero_center_rms_norm(k, w.get(blk + ".attn.knorm.scale"), norm_eps);
@@ -1155,10 +1170,10 @@ Array run_fusion_block(const Weights& w,
         if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
             vf::image_proj::is_int8_convrot_layer(w, wok)) {
             const auto qwo = vf::image_proj::mul_gate_rotate_quantize_h256(
-                attn_flat, gate, attn_flat.dtype());
+                attn_flat, mx::sigmoid(gate_raw), attn_flat.dtype());
             x = x + vf::image_proj::linear_w8a8(qwo, w, wok, attn_flat.dtype());
         } else {
-            x = x + linear_typed(attn_flat * gate, w, wok, loras);
+            x = x + linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), w, wok, loras);
         }
     }
 
@@ -1182,7 +1197,7 @@ Array run_fusion_block(const Weights& w,
                 gate_raw, up, gate_raw.dtype());
             x = x + vf::image_proj::linear_w8a8(qff, w, fdk, gate_raw.dtype());
         } else {
-            x = x + linear_typed(silu(gate_raw) * up, w, fdk, loras);
+            x = x + linear_typed(swiglu_fused(gate_raw, up), w, fdk, loras);
         }
     }
     return x;
@@ -1421,8 +1436,7 @@ Array dit_forward_with_mod(const Weights& w,
             if (!skip_h1) {
                 const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
                 const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
-                const auto h1_f32 = gain1 * norm1 + shift1;
-                h1 = h1_f32.dtype() == trunk_dtype ? h1_f32 : mx::astype(h1_f32, trunk_dtype);
+                h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
             }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (any_i8) {
@@ -1433,7 +1447,7 @@ Array dit_forward_with_mod(const Weights& w,
             auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
             auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
             const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
-            const auto sig_gate = mx::sigmoid(linear_typed_shared(h1, shared, bw, wgk, loras));
+            const auto gate_raw = linear_typed_shared(h1, shared, bw, wgk, loras);
 
             const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
             const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
@@ -1472,14 +1486,12 @@ Array dit_forward_with_mod(const Weights& w,
             if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
                 vf::image_proj::is_int8_convrot_layer(bw, wok)) {
                 const auto qwo = vf::image_proj::mul_gate_rotate_quantize_h256(
-                    attn_flat, sig_gate, trunk_dtype);
+                    attn_flat, mx::sigmoid(gate_raw), trunk_dtype);
                 wo_out = vf::image_proj::linear_w8a8(qwo, bw, wok, trunk_dtype);
             } else {
-                wo_out = linear_typed(attn_flat * sig_gate, bw, wok, loras);
+                wo_out = linear_typed(attn_sig_gate_fused(attn_flat, gate_raw), bw, wok, loras);
             }
-            const auto wo_f32 = wo_out.dtype() == mx::float32 ? wo_out : mx::astype(wo_out, mx::float32);
-            const auto gated_f32 = gate1 * wo_f32;
-            x = x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));
+            x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
         }
 
         // 2. SwiGLU FFN
@@ -1506,8 +1518,7 @@ Array dit_forward_with_mod(const Weights& w,
             if (!skip_h2) {
                 const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
                 const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
-                const auto h2_f32 = gain2 * norm2 + shift2;
-                h2 = h2_f32.dtype() == trunk_dtype ? h2_f32 : mx::astype(h2_f32, trunk_dtype);
+                h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
             }
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (any_i8) {
@@ -1525,11 +1536,9 @@ Array dit_forward_with_mod(const Weights& w,
                     gate_raw, up, trunk_dtype);
                 ff_out = vf::image_proj::linear_w8a8(qff, bw, fdk, trunk_dtype);
             } else {
-                ff_out = linear_typed(silu(gate_raw) * up, bw, fdk, loras);
+                ff_out = linear_typed(swiglu_fused(gate_raw, up), bw, fdk, loras);
             }
-            const auto ff_f32 = ff_out.dtype() == mx::float32 ? ff_out : mx::astype(ff_out, mx::float32);
-            const auto gated_f32 = gate2 * ff_f32;
-            x = x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));
+            x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
         }
 
         if ((is_streamed(i) || (i + 1) % 4 == 0) && (i + 1) < cfg.num_layers) {
@@ -1550,8 +1559,8 @@ Array dit_forward_with_mod(const Weights& w,
 
     const auto x_img_f32 = x_img.dtype() == mx::float32 ? x_img : mx::astype(x_img, mx::float32);
     const auto norm_f = zero_center_rms_norm(x_img_f32, w.get("last.norm.scale"), cfg.norm_eps);
-    const auto h_final_f32 = (Array(1.0f, mx::float32) + scale_f) * norm_f + shift_f;
-    const auto h_final = h_final_f32.dtype() == trunk_dtype ? h_final_f32 : mx::astype(h_final_f32, trunk_dtype);
+    const auto h_final = adaln_mod_cast_fused(
+        norm_f, Array(1.0f, mx::float32) + scale_f, shift_f, trunk_dtype);
     const auto out_tokens = linear_typed(h_final, w, "last.linear", loras);
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
     return unpatchify_symmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
@@ -2028,6 +2037,102 @@ Array gelu_tanh(const Array& x) {
         Array(0.5f, mx::float32),
         Array(1.0f, mx::float32),
     })[0];
+}
+
+Array swiglu_fused(const Array& gate_raw, const Array& up) {
+    if (mx::default_device() != mx::Device::gpu || !krea2_fused_activations_enabled()) {
+        return (gate_raw * mx::sigmoid(gate_raw)) * up;
+    }
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto& g = inputs[0];
+        const auto& u = inputs[1];
+        return std::vector<Array>{(g * mx::sigmoid(g)) * u};
+    }, true);
+    return compiled({gate_raw, up})[0];
+}
+
+Array adaln_mod_cast_fused(const Array& norm_f32,
+                           const Array& gain_f32,
+                           const Array& shift_f32,
+                           mx::Dtype trunk_dtype) {
+    auto stock = [&]() {
+        const auto h_f32 = gain_f32 * norm_f32 + shift_f32;
+        return h_f32.dtype() == trunk_dtype ? h_f32 : mx::astype(h_f32, trunk_dtype);
+    };
+    if (mx::default_device() != mx::Device::gpu || !krea2_fused_activations_enabled()) {
+        return stock();
+    }
+    if (trunk_dtype == mx::bfloat16) {
+        static const auto compiled_bf16 = mx::compile(+[](const std::vector<Array>& inputs) {
+            return std::vector<Array>{mx::astype(inputs[1] * inputs[0] + inputs[2], mx::bfloat16)};
+        }, true);
+        return compiled_bf16({norm_f32, gain_f32, shift_f32})[0];
+    }
+    if (trunk_dtype == mx::float16) {
+        static const auto compiled_fp16 = mx::compile(+[](const std::vector<Array>& inputs) {
+            return std::vector<Array>{mx::astype(inputs[1] * inputs[0] + inputs[2], mx::float16)};
+        }, true);
+        return compiled_fp16({norm_f32, gain_f32, shift_f32})[0];
+    }
+    if (trunk_dtype == mx::float32) {
+        static const auto compiled_fp32 = mx::compile(+[](const std::vector<Array>& inputs) {
+            return std::vector<Array>{inputs[1] * inputs[0] + inputs[2]};
+        }, true);
+        return compiled_fp32({norm_f32, gain_f32, shift_f32})[0];
+    }
+    return stock();
+}
+
+Array gated_residual_fused(const Array& x,
+                           const Array& proj_out,
+                           const Array& gate_f32,
+                           mx::Dtype trunk_dtype) {
+    auto stock = [&]() {
+        const auto proj_f32 = proj_out.dtype() == mx::float32 ? proj_out : mx::astype(proj_out, mx::float32);
+        const auto gated_f32 = gate_f32 * proj_f32;
+        return x + (gated_f32.dtype() == trunk_dtype ? gated_f32 : mx::astype(gated_f32, trunk_dtype));
+    };
+    if (mx::default_device() != mx::Device::gpu || !krea2_fused_activations_enabled()) {
+        return stock();
+    }
+    if (trunk_dtype == mx::bfloat16) {
+        static const auto compiled_bf16 = mx::compile(+[](const std::vector<Array>& inputs) {
+            const auto proj_f32 = inputs[1].dtype() == mx::float32
+                ? inputs[1]
+                : mx::astype(inputs[1], mx::float32);
+            return std::vector<Array>{inputs[0] + mx::astype(inputs[2] * proj_f32, mx::bfloat16)};
+        }, true);
+        return compiled_bf16({x, proj_out, gate_f32})[0];
+    }
+    if (trunk_dtype == mx::float16) {
+        static const auto compiled_fp16 = mx::compile(+[](const std::vector<Array>& inputs) {
+            const auto proj_f32 = inputs[1].dtype() == mx::float32
+                ? inputs[1]
+                : mx::astype(inputs[1], mx::float32);
+            return std::vector<Array>{inputs[0] + mx::astype(inputs[2] * proj_f32, mx::float16)};
+        }, true);
+        return compiled_fp16({x, proj_out, gate_f32})[0];
+    }
+    if (trunk_dtype == mx::float32) {
+        static const auto compiled_fp32 = mx::compile(+[](const std::vector<Array>& inputs) {
+            const auto proj_f32 = inputs[1].dtype() == mx::float32
+                ? inputs[1]
+                : mx::astype(inputs[1], mx::float32);
+            return std::vector<Array>{inputs[0] + inputs[2] * proj_f32};
+        }, true);
+        return compiled_fp32({x, proj_out, gate_f32})[0];
+    }
+    return stock();
+}
+
+Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw) {
+    if (mx::default_device() != mx::Device::gpu || !krea2_fused_activations_enabled()) {
+        return attn_flat * mx::sigmoid(gate_raw);
+    }
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{inputs[0] * mx::sigmoid(inputs[1])};
+    }, true);
+    return compiled({attn_flat, gate_raw})[0];
 }
 
 Array patchify_symmetric(const Array& latent_nchw, int patch_h, int patch_w) {
