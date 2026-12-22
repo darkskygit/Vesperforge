@@ -3199,12 +3199,11 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
 
         // Compile each Trellis geometry once. Trunk layers that qualify for
         // TrellisFoldedMoEPrimitive warm the modular folded pipeline (runtime route_mode
-        // covers 1 to 12 rows above 32 GPU cores in one dispatch, and 1 plus 9 rows cover
+        // covers 1 to 16 rows above 32 GPU cores in one dispatch, and 1 plus 9 rows cover
         // concurrent and unified waves up to 16 rows on smaller GPUs) and skip the narrow
         // decode_union and shared-expert row buckets that folded decode replaces.
         const bool has_nax = mx::metal::is_nax_available();
         const bool use_folded_hc = cfg.hc_mult == dsv41_prefill_seg::hc_post_streams;
-        const bool partial_fold_rows = trellis_moe::fold_max_rows() < trellis_moe::union_split_max_rows;
         std::vector<uint8_t> folded_layers(static_cast<size_t>(std::max(0, cfg.num_layers)), 0);
         std::unordered_set<std::string> folded_shared_keys;
         if (has_nax && cfg.shared_experts > 0 && cfg.moe_topk > 0 &&
@@ -3227,7 +3226,6 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
 
         std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_decode_shapes;
-        std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_decode_tail_shapes;
         std::set<std::tuple<TrellisCode, int, int, int>> trellis_dense_prefill_shapes;
         constexpr std::string_view suffix = ".tq_words";
         for (const auto& [name, tensor] : weights.tensors) {
@@ -3248,10 +3246,6 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                         }
                     }
                 }
-            } else if (partial_fold_rows && has_nax && trellis::nax_rows_supported(*proj) &&
-                       !trellis_dense_decode_shapes.contains(shape_key) &&
-                       trellis_dense_decode_tail_shapes.insert(shape_key).second) {
-                roots.push_back(trellis::nax_rows(*proj, zeros_for(16, proj->k)));
             }
             if (trellis::prefill_tile_aligned(*proj) &&
                 trellis_dense_prefill_shapes.insert(shape_key).second) {
@@ -3271,46 +3265,34 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         }
         if (has_nax && cfg.shared_experts > 0) {
             std::set<std::tuple<TrellisCode, int, int, int, bool>> trellis_paired_shapes;
-            std::set<std::tuple<TrellisCode, int, int, int, bool>> trellis_paired_tail_shapes;
-            auto warm_paired_shared = [&](const std::string& base, bool tail_only) {
+            auto warm_paired_shared = [&](const std::string& base) {
                 const std::string sp = base + ".ffn.shared_experts";
                 const auto* tr1 = weights.trellis_linear(sp + ".w1");
                 const auto* tr3 = weights.trellis_linear(sp + ".w3");
                 if (!tr1 || !tr3) return;
                 const auto key = std::tuple{tr1->code, tr1->k, tr1->n, tr1->rot_in,
                                             trellis::same_input_signs(*tr1, *tr3)};
-                if (!tail_only) {
-                    if (trellis_paired_shapes.insert(key).second) {
-                        for (const int rows : {1, 3, 6, 16}) {
-                            if (auto out = trellis::project_paired_swiglu(
-                                    *tr1, *tr3, zeros_for(rows, tr1->k), cfg.swiglu_limit)) {
-                                roots.push_back(std::move(*out));
-                            }
+                if (trellis_paired_shapes.insert(key).second) {
+                    for (const int rows : {1, 3, 6, 16}) {
+                        if (auto out = trellis::project_paired_swiglu(
+                                *tr1, *tr3, zeros_for(rows, tr1->k), cfg.swiglu_limit)) {
+                            roots.push_back(std::move(*out));
                         }
-                    }
-                } else if (!trellis_paired_shapes.contains(key) &&
-                           trellis_paired_tail_shapes.insert(key).second) {
-                    if (auto out = trellis::project_paired_swiglu(
-                            *tr1, *tr3, zeros_for(16, tr1->k), cfg.swiglu_limit)) {
-                        roots.push_back(std::move(*out));
                     }
                 }
             };
             for (int layer = 0; layer < cfg.num_layers; ++layer) {
                 if (!folded_layers[static_cast<size_t>(layer)]) {
-                    warm_paired_shared(model.layer_key(layer), false);
-                } else if (partial_fold_rows) {
-                    warm_paired_shared(model.layer_key(layer), true);
+                    warm_paired_shared(model.layer_key(layer));
                 }
             }
             if (cfg.has_dspark()) {
                 for (int s = 0; s < cfg.dspark_num_stages; ++s) {
-                    warm_paired_shared(model.key("mtp." + std::to_string(s)), false);
+                    warm_paired_shared(model.key("mtp." + std::to_string(s)));
                 }
             }
         }
         std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_narrow_shapes;
-        std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_tail_shapes;
         std::set<std::tuple<TrellisCode, TrellisCode, int, int, int, int, bool>> trellis_moe_wide_shapes;
         for (int layer = 0; layer < cfg.num_layers; ++layer) {
             const auto* bank = weights.trellis_experts(model.layer_key(layer) + ".ffn.experts");
@@ -3332,12 +3314,6 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                             sw_for(1, cfg.moe_topk), cfg.swiglu_limit));
                     }
                 }
-            } else if (partial_fold_rows && has_nax &&
-                       !trellis_moe_narrow_shapes.contains(bank_shape) &&
-                       trellis_moe_tail_shapes.insert(bank_shape).second) {
-                roots.push_back(trellis_moe::trellis_moe_decode_union(
-                    *bank, zeros_for(9, bank->hidden), idx_for(9, cfg.moe_topk),
-                    sw_for(9, cfg.moe_topk), cfg.swiglu_limit));
             }
             if (trellis_moe_wide_shapes.insert(bank_shape).second) {
                 if (has_nax) {
@@ -3388,7 +3364,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     }
                 };
                 warm_rows(1);
-                if (!partial_fold_rows) {
+                if (trellis_moe::folded_split_plan(*bank, 9) != trellis_moe::folded_split_plan(*bank, 1)) {
                     warm_rows(9);
                 }
             }

@@ -1367,10 +1367,8 @@ void check_folded_t6_shared() {
 
     namespace ds = vf::dsv41;
     const bool has_nax = mx::metal::is_nax_available();
-    require(gpu::fold_max_rows(64) == 12 && gpu::fold_max_rows(33) == 12,
-            "high-core folded row ceiling must be 12");
-    require(gpu::fold_max_rows(32) == 16 && gpu::fold_max_rows(20) == 16,
-            "low-core folded row ceiling must be 16");
+    constexpr int fold_max = gpu::union_split_max_rows;
+    static_assert(fold_max == 16);
     std::mt19937 rng(4801);
 
     auto run_geometry = [&](int hidden, int inter_routed, int inter_shared,
@@ -1422,24 +1420,19 @@ void check_folded_t6_shared() {
                             " ir=" + std::to_string(inter_routed));
             }
 
-            const int dev_fold_max = gpu::fold_max_rows();
             for (const int m : row_cases) {
-                if (expected_gu_parts > 0 && m <= gpu::union_split_max_rows) {
+                if (expected_gu_parts > 0 && m <= fold_max) {
                     const gpu::FoldedSplitPlan high_plan{expected_gu_parts, expected_dn_parts, false};
                     const gpu::FoldedSplitPlan low_plan =
                         (m <= 8) ? high_plan : gpu::FoldedSplitPlan{1, 1, true};
                     const gpu::FoldedSplitPlan dev_plan =
                         (vf::device_gpu_cores() > 32) ? high_plan : low_plan;
-                    if (m <= gpu::fold_max_rows(64)) {
-                        require(gpu::folded_split_plan(bank, m, 64) == high_plan,
-                                "64-core folded split plan mismatch at m=" + std::to_string(m));
-                    }
+                    require(gpu::folded_split_plan(bank, m, 64) == high_plan,
+                            "64-core folded split plan mismatch at m=" + std::to_string(m));
                     require(gpu::folded_split_plan(bank, m, 20) == low_plan,
                             "20-core folded split plan mismatch at m=" + std::to_string(m));
-                    if (m <= dev_fold_max) {
-                        require(gpu::folded_split_plan(bank, m) == dev_plan,
-                                "device folded split plan mismatch at m=" + std::to_string(m));
-                    }
+                    require(gpu::folded_split_plan(bank, m) == dev_plan,
+                            "device folded split plan mismatch at m=" + std::to_string(m));
                 }
 
                 const int total_routes = m * k_topk;
@@ -1524,26 +1517,23 @@ void check_folded_t6_shared() {
                     equal_bits(got_off.data<Bf>(), expected.data<Bf>(), expected.size(), "fold=0 " + tag);
 
                     unsetenv("VESPERFORGE_DSV41_FOLD_MOE");
-                    if (check_poison && m <= dev_fold_max) {
+                    if (check_poison && m <= fold_max) {
                         poison_scratch_pool();
                     }
                     const uint64_t before_def = gpu::folded_calls;
                     const auto got_def = mx::contiguous(
                         ds::moe_forward_routed(x, sel, weights, "ffn", cfg, true, m, nullptr, false, hc_ptr));
                     mx::eval(got_def);
-                    const uint64_t want_inc = (has_nax && m <= dev_fold_max) ? 1u : 0u;
+                    const uint64_t want_inc = (has_nax && m <= fold_max) ? 1u : 0u;
                     require(gpu::folded_calls - before_def == want_inc,
                             "default fold mode dispatch count mismatch: " + tag);
                     equal_bits(got_def.data<Bf>(), expected.data<Bf>(), expected.size(), "fold=1 " + tag);
 
                     if (check_alt_core_tier && has_nax) {
-                        for (const int tier_cores : {64, 20}) {
-                            const bool want_tier = (m <= gpu::fold_max_rows(tier_cores));
-                            require(gpu::can_fold_shared_t6(bank, sh1, sh3, sh2, m, k_topk, tier_cores) == want_tier,
-                                    "can_fold_shared_t6 mismatch for cores=" + std::to_string(tier_cores) + ": " + tag);
-                        }
+                        require(gpu::can_fold_shared_t6(bank, sh1, sh3, sh2, m, k_topk) == (m <= fold_max),
+                                "can_fold_shared_t6 mismatch: " + tag);
                         const int alt_cores = (vf::device_gpu_cores() > 32) ? 20 : 64;
-                        const bool want_alt = (m <= gpu::fold_max_rows(alt_cores));
+                        const bool want_alt = (m <= fold_max);
                         if (want_alt && check_poison) {
                             poison_scratch_pool();
                         }
@@ -1606,9 +1596,9 @@ void check_folded_t6_shared() {
                  {1, 4, 8, 9, 12, 16, 17}, true, 5, 3, false);
 
     // DeepSeek-V4.1 40-layer geometry with 4-by-3 concurrent splits, 9-segment ROT_DN=256 reduction,
-    // 384-expert compact route table, high-core R<=12 and low-core R<=16 caps, and NaN-poisoned scratch reuse.
+    // 384-expert compact route table, the 16-row cap on both core tiers, and NaN-poisoned scratch reuse.
     run_geometry(5120, 2304, 2304, 1024, 256, 1024, 256, 384, 6, true, true,
-                 {1, 8, 9, 12, 13, 16, 17}, true, 4, 3, true);
+                 {1, 6, 8, 9, 12, 13, 14, 15, 16, 17}, true, 4, 3, true);
 
     // Non-T6 shared experts must stay on the separate path without incrementing folded_calls.
     {

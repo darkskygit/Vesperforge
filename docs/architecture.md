@@ -266,9 +266,9 @@ expert takes 32-row tiles. For at most 16 rows, with or without the compact rout
 threadgroups (`PARTS > 1`). Only then a separate finish kernel adds the segment partials
 in segment order before the output transform, which keeps the reduction order. When a
 layer pairs a tile-aligned Trellis routed bank with ungrouped `T6` shared experts
-(`N % 128 == 0`) at `topk <= 16` on NAX GPUs, up to 12 rows above 32 GPU cores and up to
-16 rows at or below 32 GPU cores, with up rotations in `{128, 256, 512, 1024}` (matching
-on `w1` and `w3`) and down rotations in `{128, 256, 512}`, `TrellisFoldedMoEPrimitive`
+(`N % 128 == 0`) at `topk <= 16` and up to 16 rows on NAX GPUs, with up rotations in
+`{128, 256, 512, 1024}` (matching on `w1` and `w3`) and down rotations in
+`{128, 256, 512}`, `TrellisFoldedMoEPrimitive`
 folds the three shared projections, the routed projections, the routed and shared sum,
 and optional four-stream `hc_post` into one five-wave Metal pipeline at `0 ULP`. Waves 2
 and 4 overlap concurrent multi-part routed (`decode_union_parts`, four gate and up parts

@@ -361,17 +361,9 @@ inline constexpr auto decode_union_finish_source = R"metal(
 // Threadgroups per expert that keep a decode_union launch from ending in a long single-wave tail.
 inline constexpr int union_target_tiles = 128;
 
-// Widest batch that splits K, with or without the compact route table. Wider batches keep one
-// part and the fused epilogue.
+// Widest batch that splits K or folds shared experts, with or without the compact route table.
+// Wider batches keep the separate path with one part and the fused epilogue.
 inline constexpr int union_split_max_rows = 16;
-
-// GPUs above 32 cores fold up to 12 decode or verify rows, while 13 to 16 rows take the
-// separate multi-part path. GPUs at or below 32 cores fold up to 16 rows.
-inline constexpr int fold_high_core_max_rows = 12;
-
-inline int fold_max_rows(int gpu_cores = vf::device_gpu_cores()) {
-    return (gpu_cores > 32) ? fold_high_core_max_rows : union_split_max_rows;
-}
 
 inline bool decode_union_compact(int rows, int total_routes, int experts) {
     return rows > 1 &&
@@ -3279,12 +3271,11 @@ inline bool can_fold_shared_t6(const TrellisExpertBank& bank,
                                const TrellisLinearEntry& sh_w3,
                                const TrellisLinearEntry& sh_w2,
                                int rows,
-                               int topk,
-                               int gpu_cores = vf::device_gpu_cores()) {
+                               int topk) {
     if (!fold_moe_enabled() ||
         mx::default_device() != mx::Device::gpu ||
         !mx::metal::is_nax_available() ||
-        rows < 1 || rows > fold_max_rows(gpu_cores) ||
+        rows < 1 || rows > union_split_max_rows ||
         topk < 1 || topk > 16 ||
         bank.num_experts < 1 ||
         bank.hidden <= 0 || bank.inter <= 0 ||
@@ -3350,7 +3341,7 @@ inline std::optional<Array> try_forward_folded_t6(const TrellisExpertBank& bank,
     const int topk = ids.shape(1);
     if (x.shape(1) != bank.hidden || ids.shape(0) != rows ||
         weights.shape(0) != rows || weights.shape(1) != topk ||
-        !can_fold_shared_t6(bank, sh_w1, sh_w3, sh_w2, rows, topk, gpu_cores)) {
+        !can_fold_shared_t6(bank, sh_w1, sh_w3, sh_w2, rows, topk)) {
         return std::nullopt;
     }
     const bool hc_enabled = hc != nullptr && hc->residual != nullptr && hc->post != nullptr && hc->comb != nullptr;
