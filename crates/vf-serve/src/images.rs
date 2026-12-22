@@ -969,7 +969,7 @@ pub(crate) async fn plan(State(app): State<Arc<App>>, req: Request) -> Result<Js
         Err(fault) => json!({
             "valid": false, "effective": null, "estimated_memory": null,
             "issues": [ImageIssue { pointer: fault.pointer, severity: "error",
-                code: fault.code, message: fault.message }],
+                code: fault.code, message: fault.message, kept_byte_len: None }],
         }),
     }))
 }

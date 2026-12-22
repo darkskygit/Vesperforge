@@ -228,6 +228,9 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         assert_eq!(caps["size_multiple"], size.2);
         assert_eq!(caps["max_prompt_tokens"], limit);
         assert_eq!(caps["weights_digest"].as_str().unwrap().len(), 64);
+        if model == "moss-image" {
+            assert_eq!(caps["cfg"]["fixed"], 3.0);
+        }
         if model == "h3-image" {
             assert_eq!(caps["steps"]["fixed"], 6);
             assert_eq!(caps["cfg"], Value::Null);
@@ -262,7 +265,7 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         json!([])
     );
 
-    for count in [768, 1024] {
+    for (count, sampler) in [(768, "flow_euler"), (1024, " FLOW_EULER ")] {
         let prompt = format!("<|im_start|> {}", "test ".repeat(count));
         let expected_tokens = tokenizers::Tokenizer::from_file(&tokenizer)
             .unwrap()
@@ -275,7 +278,7 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
             &base,
             json!({
                 "model": "moss-image", "prompt": prompt, "negative_prompt": prompt,
-                "size": "256x256",
+                "size": "256x256", "steps": 50, "cfg": 3.0, "sampler": sampler,
             }),
         )
         .await;
@@ -285,11 +288,30 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         assert_eq!(report["issues"], json!([]));
     }
 
+    for (option, value, pointer) in [
+        ("steps", json!(20), "/steps"),
+        ("cfg", json!(4.0), "/cfg"),
+        ("sampler", json!("euler"), "/sampler"),
+    ] {
+        let mut request = json!({
+            "model": "moss-image", "prompt": "test", "size": "256x256",
+            "steps": 50, "cfg": 3.0, "sampler": "flow_euler",
+        });
+        request[option] = value;
+        let response = client.post(format!("{base}{JOBS}")).json(&request).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let report = plan(&client, &base, request).await;
+        assert_eq!(report["valid"], false, "{report}");
+        assert_eq!(report["issues"][0]["pointer"], pointer);
+    }
+
+    let first_omitted = format!("{}中文 test  ", "中文 test ".repeat(255));
+    let prompt = format!("{first_omitted}{}", "中文 test ".repeat(14));
     let report = plan(
         &client,
         &base,
         json!({
-            "model": "anima", "prompt": "test ".repeat(540), "negative_prompt": "test",
+            "model": "anima", "prompt": prompt, "negative_prompt": "test",
             "size": "32x32", "cfg": 1, "loras": [{"path":"a.safetensors","scale":0.8}],
         }),
     )
@@ -300,6 +322,10 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
     assert_eq!(report["effective"]["loras"][0]["path"], "a.safetensors");
     assert!(report["estimated_memory"]["wired_bytes"].as_u64().unwrap() > 0);
     assert_eq!(report["issues"][0]["code"], "prompt_truncated");
+    let kept = report["issues"][0]["kept_byte_len"].as_u64().unwrap() as usize;
+    assert_eq!(kept, first_omitted.len());
+    assert!(prompt.is_char_boundary(kept));
+    assert!(prompt[kept..].starts_with("中文"));
     assert_eq!(report["issues"][1]["code"], "negative_ignored_at_cfg");
     for (model, size, path, pointer) in [
         ("anima", "32x32", Some("../up.safetensors"), "/loras"),
@@ -316,6 +342,12 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         assert_eq!(report["issues"][0]["pointer"], pointer, "{report}");
         assert_eq!(report["issues"][0]["severity"], "error");
     }
+    let report = plan(&client, &base, json!({
+        "model": "h3-image", "size": "32x32", "prompt": "test ".repeat(4097),
+    })).await;
+    assert_eq!(report["valid"], false, "{report}");
+    assert_eq!(report["issues"][0]["pointer"], "/prompt");
+    assert!(report["issues"][0].get("kept_byte_len").is_none());
     let malformed = client
         .post(format!("{base}{JOBS}/plan"))
         .header("content-type", "application/json")

@@ -48,6 +48,8 @@ pub struct Krea2PromptTokens {
 pub struct Krea2PromptEncoding {
     pub tokens: Krea2PromptTokens,
     pub original_user_tokens: usize,
+    /// First omitted byte in the original user prompt.
+    pub kept_byte_len: Option<usize>,
 }
 
 impl Krea2PromptEncoding {
@@ -377,8 +379,8 @@ pub fn encode_krea2_prompt_with_stats(
         .into());
     }
 
-    let (body_ids, original_user_tokens) = if prompt.is_empty() {
-        (prefix_ids.to_vec(), 0)
+    let (body_ids, original_user_tokens, kept_byte_len) = if prompt.is_empty() {
+        (prefix_ids.to_vec(), 0, None)
     } else {
         let combined = format!("{KREA2_PROMPT_PREFIX}{prompt}");
         let full_enc = base
@@ -393,7 +395,7 @@ pub fn encode_krea2_prompt_with_stats(
             .into());
         }
         let original_user = full_ids.len() - KREA2_PREFIX_DROP;
-        let ids = if original_user > KREA2_MAX_USER_TOKENS {
+        let (ids, kept_byte_len) = if original_user > KREA2_MAX_USER_TOKENS {
             let mut combined_tok = tokenizer.clone();
             configure_user_truncation(
                 &mut combined_tok,
@@ -418,11 +420,13 @@ pub fn encode_krea2_prompt_with_stats(
                 )
                 .into());
             }
-            truncated
+            let (start, _) = full_enc.get_offsets()[truncated.len()];
+            let offset = start.saturating_sub(KREA2_PROMPT_PREFIX.len());
+            (truncated, Some(prompt.floor_char_boundary(offset)))
         } else {
-            full_ids.to_vec()
+            (full_ids.to_vec(), None)
         };
-        (ids, original_user)
+        (ids, original_user, kept_byte_len)
     };
 
     let user_token_count = body_ids.len() - KREA2_PREFIX_DROP;
@@ -437,6 +441,7 @@ pub fn encode_krea2_prompt_with_stats(
             user_token_count,
         },
         original_user_tokens,
+        kept_byte_len,
     })
 }
 
@@ -882,6 +887,7 @@ mod tests {
             "snow",
             "red",
             "blue",
+            "中文",
         ] {
             vocab.entry(w.to_owned()).or_insert_with(|| {
                 let id = next_id;
@@ -937,8 +943,12 @@ mod tests {
         assert_eq!(&short.ids[37..], &empty.ids[34..]);
         assert!(!short.ids.contains(&151643));
 
-        let long_prompt = vec!["fox"; 600].join(" ");
-        let long = encode_krea2_prompt(&tok, &long_prompt).unwrap();
+        let kept = format!("{}中文  ", "中文 fox ".repeat(236));
+        let prompt = format!("{kept}fox {}", "中文 fox ".repeat(63));
+        let encoding = encode_krea2_prompt_with_stats(&tok, &prompt).unwrap();
+        assert_eq!(encoding.kept_byte_len, Some(kept.len()));
+        assert!(prompt.is_char_boundary(encoding.kept_byte_len.unwrap()));
+        let long = encoding.tokens;
         assert_eq!(long.prefix_drop, 34);
         assert_eq!(long.user_token_count, 473);
         assert_eq!(long.ids.len(), 34 + 473 + 5);

@@ -320,7 +320,9 @@ server-side `lora_dir` and submit adapter paths within it. MiniMax-H3-Image
 uses six PDD steps and accepts dimensions from 32 through 4096 in multiples
 of 32. These families support text-to-image, including generation followed
 by a configured upscaler. MiniMax-H3-Image accepts no LoRA or negative
-prompt. MOSS-Image uses 50 steps with CFG 3.0 and encodes the full prompt.
+prompt and rejects prompts over 4096 tokens. MOSS-Image uses 50 steps, CFG
+3.0 and the `flow_euler` sampler. Requests may supply these fixed values
+when replaying an image. MOSS-Image encodes the full prompt.
 It reports `max_prompt_tokens: null` in its capabilities and plan.
 Resident MOSS-Image keeps a bounded prompt conditioning cache that the server
 invalidates when the encoder or tokenizer changes.
@@ -328,6 +330,11 @@ invalidates when the encoder or tokenizer changes.
 See [Images](images.md) for capability discovery and the LoRA catalog.
 Use the plan endpoint to validate a request against the configured memory
 budget, check handoff limits and read prompt warnings before submitting.
+When Anima (512 tokens) or Krea 2 (473 user tokens) truncates a prompt, the
+`prompt_truncated` warning includes `kept_byte_len`. This is the UTF-8 byte
+offset where omitted text begins in the original field named by the warning's
+JSON Pointer. If the offset falls inside a character, it moves back to that
+character's start. Anima reports the earlier offset from its two encoders.
 The estimate covers the largest stage of a pipeline. The server keeps
 progress in memory and writes the completed result and asset together to
 SQLite. The image TTL applies to both the result and its idempotency key.

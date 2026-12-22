@@ -67,7 +67,9 @@ impl StagedImage {
                 } else {
                     p.tokenizer.clone()
                 };
-                let tokenizer = Tokenizer::from_file(file).map_err(config_error)?;
+                let mut tokenizer = Tokenizer::from_file(file).map_err(config_error)?;
+                tokenizer.with_padding(None);
+                tokenizer.with_truncation(None).map_err(config_error)?;
                 (Ok(tokenizer), None)
             }
         };
@@ -193,7 +195,7 @@ impl StagedImage {
                     let stats = encode_anima_prompt_with_stats(&self.tokenizer, t5, prompt)
                         .map_err(|err| invalid(err.to_string()).at(pointer))?;
                     let count = stats.qwen_original_tokens.max(stats.t5_original_tokens);
-                    prompt_warning(&mut details, pointer, count, limit);
+                    prompt_warning(&mut details, pointer, stats.kept_byte_len, limit);
                     if pointer == "/prompt" {
                         details.effective["prompt_tokens"] = json!(count);
                     }
@@ -241,7 +243,7 @@ impl StagedImage {
                 let mut encode = |prompt: &str, pointer: &str| -> Result<_> {
                     let stats = encode_krea2_prompt_with_stats(&self.tokenizer, prompt)
                         .map_err(|err| invalid(err.to_string()).at(pointer))?;
-                    prompt_warning(&mut details, pointer, stats.original_user_tokens, limit);
+                    prompt_warning(&mut details, pointer, stats.kept_byte_len, limit);
                     if pointer == "/prompt" {
                         details.effective["prompt_tokens"] = json!(stats.original_user_tokens);
                     }
@@ -261,6 +263,7 @@ impl StagedImage {
                 severity: "warning",
                 code: "negative_ignored_at_cfg",
                 message: "Negative prompt has no effect at this CFG value".into(),
+                kept_byte_len: None,
             });
         }
         details.effective["steps"] = json!(steps);

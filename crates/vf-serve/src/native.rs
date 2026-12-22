@@ -4279,6 +4279,7 @@ fn decode_image_data(encoded: &str) -> Result<Vec<u8>> {
 
 const MOSS_STEPS: usize = 50;
 const MOSS_CFG: f32 = 3.0;
+const MOSS_SAMPLER: &str = "flow_euler";
 const H3_PROMPT_TOKENS: usize = 4096;
 
 pub(crate) fn image_limits(family: &str) -> ModelCapabilities {
@@ -4340,8 +4341,8 @@ pub(crate) fn image_capabilities(
         }
         _ => (
             json!({"default":MOSS_STEPS,"min":MOSS_STEPS,"max":MOSS_STEPS,"fixed":MOSS_STEPS}),
-            json!({"default":MOSS_CFG,"min":MOSS_CFG,"max":MOSS_CFG,"negative_effective_above":1.0}),
-            None, json!(["flow_euler"]),
+            json!({"default":MOSS_CFG,"min":MOSS_CFG,"max":MOSS_CFG,"fixed":MOSS_CFG,"negative_effective_above":1.0}),
+            None, json!([MOSS_SAMPLER]),
         ),
     };
     json!({
@@ -4437,11 +4438,12 @@ impl NativeImages {
     }
 }
 
-fn prompt_warning(details: &mut ImageDetails, pointer: &str, count: usize, limit: usize) {
-    if count > limit {
+fn prompt_warning(details: &mut ImageDetails, pointer: &str, kept_byte_len: Option<usize>, limit: usize) {
+    if let Some(kept_byte_len) = kept_byte_len {
         details.warnings.push(ImageIssue {
             pointer: pointer.into(), severity: "warning", code: "prompt_truncated",
             message: format!("Prompt exceeds {limit} tokens and will be truncated"),
+            kept_byte_len: Some(kept_byte_len),
         });
     }
 }
@@ -5142,10 +5144,14 @@ impl ImageEngineBackend for NativeImages {
                 }
 
                 let (model_id, moss) = self.resolve_moss(&model).map_err(|fault| fault.at("/model"))?;
-                if options.steps.is_some() || options.cfg.is_some() || options.sampler.is_some() {
-                    return Err(crate::text_api::invalid(
-                        "MOSS-Image does not support custom steps, cfg or sampler",
-                    ).at(if options.steps.is_some() { "/steps" } else if options.cfg.is_some() { "/cfg" } else { "/sampler" }));
+                if options.steps.is_some_and(|steps| steps != MOSS_STEPS) {
+                    return Err(crate::text_api::invalid("MOSS-Image requires exactly 50 steps").at("/steps"));
+                }
+                if options.cfg.is_some_and(|cfg| cfg != MOSS_CFG) {
+                    return Err(crate::text_api::invalid("MOSS-Image requires CFG 3.0").at("/cfg"));
+                }
+                if options.sampler.as_deref().is_some_and(|s| !s.trim().eq_ignore_ascii_case(MOSS_SAMPLER)) {
+                    return Err(crate::text_api::invalid("MOSS-Image requires the flow_euler sampler").at("/sampler"));
                 }
                 let caps = ModelCapabilities::moss_image();
                 caps.validate(&spec).map_err(capability_fault)?;
@@ -5167,7 +5173,7 @@ impl ImageEngineBackend for NativeImages {
                     .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt").at("/negative_prompt"))?;
                 let mut details = ImageDetails { effective: json!({
                     "model": model_id, "width": width, "height": height, "seed": seed,
-                    "steps": MOSS_STEPS, "cfg": MOSS_CFG, "sampler": "flow_euler",
+                    "steps": MOSS_STEPS, "cfg": MOSS_CFG, "sampler": MOSS_SAMPLER,
                     "prompt_tokens": positive.len(), "max_prompt_tokens": null,
                     "weights_digest": moss.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
                 }), ..Default::default() };

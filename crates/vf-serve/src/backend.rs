@@ -201,6 +201,8 @@ pub struct ImageIssue {
     pub severity: &'static str,
     pub code: &'static str,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_byte_len: Option<usize>,
 }
 
 #[derive(Default)]

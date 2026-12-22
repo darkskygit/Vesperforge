@@ -2911,9 +2911,9 @@ async fn image_phase_a_rejects_unsupported_requests_without_loading_models() {
         ("h3", "/v1/images/generations", json!({"output":"/output.png"}), "file output"),
         ("h3", "/v1/images/generations", json!({"noise":"fixture.npy"}), "noise files"),
         ("h3", "/vf/v1/image-jobs", json!({"noise_path":"fixture.npy"}), "noise files"),
-        ("moss", "/v1/images/generations", json!({"steps":0}), "custom steps, cfg or sampler"),
-        ("moss", "/v1/images/generations", json!({"cfg":-10}), "custom steps, cfg or sampler"),
-        ("moss", "/v1/images/generations", json!({"sampler":"bogus"}), "custom steps, cfg or sampler"),
+        ("moss", "/v1/images/generations", json!({"steps":0}), "exactly 50 steps"),
+        ("moss", "/v1/images/generations", json!({"cfg":-10}), "CFG 3.0"),
+        ("moss", "/v1/images/generations", json!({"sampler":"bogus"}), "flow_euler sampler"),
     ] {
         let size = if model == "moss" { "256x256" } else { "32x32" };
         let mut body = json!({"model":model,"size":size,"prompt":"test"});
