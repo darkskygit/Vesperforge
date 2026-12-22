@@ -1387,12 +1387,13 @@ inline constexpr auto nax_t6_finish_source = R"metal(
 // The 128-column grid leaves too few independent tiles on these projections.
 // Keep the wide 32768 x 1280 projection on its single-pass kernel.
 inline int nax_t6_split_k(const TrellisLinearEntry& tr, int rows, bool paired) {
-    if (tr.code != TrellisCode::T6 || rows < 1 || rows > 6 || tr.grouped_words) return 0;
+    if (tr.code != TrellisCode::T6 || rows < 1 || rows > nax_tile_rows || tr.grouped_words) return 0;
     if (tr.k == 5120 && tr.rot_in == 1024) {
         if (paired ? tr.n == 2304 : (tr.n == 512 || tr.n == 1280)) return 512;
     }
     if (!paired && tr.n == 5120) {
-        if (tr.k == 8192 && tr.rot_in == 4096) return 1024;
+        // The extra reduction pass costs more on smaller GPUs above ten rows.
+        if (tr.k == 8192 && tr.rot_in == 4096) return rows > 10 && vf::device_gpu_cores() <= 32 ? 0 : 1024;
         if (tr.k == 2304 && tr.rot_in == 256) return 256;
     }
     return 0;
@@ -1408,7 +1409,7 @@ inline array nax_t6_rows(const TrellisLinearEntry& tr, const array& x, int kr,
         "trellis_nax_t6_finish", {"partial", "r1", "s1", "r3", "s3", "rows", "limit"}, {"y"},
         nax_t6_finish_source, std::string(signs_header) + codes_header + nax_rows_header + nax_swiglu_header);
     const int n = tr.n, k = tr.k, rows = x.shape(0), xg = rotation_group(tr.rot_in);
-    // The selected shapes need at most 2 x 6 x 5120 x 16 floats.
+    // The largest partial holds 16 segments x 16 rows x 5120 columns (5 MiB).
     const int num = up ? 2 : 1, segments = k / xg;
     const auto& other = up ? *up : tr;
     const auto rotated = rotate(tr, x);

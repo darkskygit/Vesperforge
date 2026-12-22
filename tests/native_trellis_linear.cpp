@@ -1178,9 +1178,10 @@ void test_t6_dense_split_k() {
         const auto [n, k, rot] = shape;
         auto weights = make_weights(TrellisCode::T6, n, k, rot, rng);
         const auto& tr = *weights.trellis_linear("proj");
-        require((gpu::nax_t6_split_k(tr, 6, false) != 0) == (n != 32768), "T6 dense split policy");
-        require(!gpu::nax_t6_split_k(tr, 7, false), "wide batches keep the stock kernel");
-        for (int rows = 1; rows <= 6; ++rows) {
+        require(!gpu::nax_t6_split_k(tr, 17, false), "T6 dense split requires one row tile");
+        for (int rows = 1; rows <= 16; ++rows) {
+            const bool split = n != 32768 && (k != 8192 || rows <= 10 || vf::device_gpu_cores() > 32);
+            require((gpu::nax_t6_split_k(tr, rows, false) != 0) == split, "T6 dense split policy");
             std::vector<Bf> values(size_t(rows) * k);
             for (auto& v : values) v = Bf(float(int(rng() % 2047) - 1023) / 64.0f);
             const Array x(values.data(), {rows, k}, mx::bfloat16);
@@ -1210,8 +1211,9 @@ void test_t6_paired_swiglu_split_k() {
     mx::eval({w1.signs_concat, w3.signs_concat});
     require(gpu::same_input_signs(w1, w3) && gpu::nax_split_k(w1) < k,
             "T6 paired SwiGLU needs shared input signs and split K");
-    require(gpu::nax_t6_split_k(w1, 6, true) == 512, "T6 paired split policy");
-    for (int rows = 1; rows <= 6; ++rows) {
+    require(!gpu::nax_t6_split_k(w1, 17, true), "T6 paired split requires one row tile");
+    for (int rows = 1; rows <= 16; ++rows) {
+        require(gpu::nax_t6_split_k(w1, rows, true) == 512, "T6 paired split policy");
         std::vector<Array> actual, expected;
         // Queue independent projections together to exercise scratch lifetimes.
         for (int i = 0; i < 3; ++i) {
