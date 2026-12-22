@@ -419,7 +419,15 @@ fn reference_manifests_use_spec_pages_and_host_gates() {
 
 #[tokio::test(start_paused = true)]
 async fn page_state_excludes_user_docs_and_receipt_cursor_covers_the_last_page() {
-    let fx = Fixture::new(Scripted::default()).await;
+    let manifest = format!("{}{}", MANIFEST.replace("state = true", "state = true\nslots = [\"page\"]"), r#"
+[[view]]
+id = "recipes"
+title = "Recipes"
+data = { recipes = "docs.workspace.recipes" }
+[view.spec]
+sections = [{ kind = "section", title = "Recipes" }]
+"#);
+    let fx = Fixture::with_manifest(Scripted::default(), false, &manifest).await;
     let workspace = fx.kernel.session_workspace(&fx.addr.session).unwrap();
     fx.kernel.plugin_documents(ID, Some(&workspace)).unwrap()
         .put("recipes", "portrait", None, json!({"guidance":6})).unwrap();
@@ -1515,7 +1523,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     assert_eq!(full["recent_media_receipts"].as_array().unwrap().iter()
         .map(|row| row["attachments"].as_array().unwrap().len()).sum::<usize>(), 16);
     for source in ["workbench", "pickers", "library", "detail", "adapter_search"] {
-        assert!(live[source].to_string().len() < 64 * 1024, "{source} exceeds a state publish");
+        assert!(live[source].to_string().len() <= vf_harness_proto::limits::MAX_PLUGIN_LIVE_STATE_BYTES, "{source} exceeds a state publish");
     }
     let image = four["recent_media_receipts"][0]["attachments"][0]["blob_hash"].as_str().unwrap().to_owned();
     assert_eq!(four["recent_media_receipts"][0]["attachments"][0]["meta"]["ordinal"], 5);
@@ -2304,7 +2312,7 @@ async fn global_plugins_open_without_sessions_and_keep_one_service_scope() {
             {
                 assert_eq!(patch.plugin_id, "bridge");
                 assert_eq!(patch.user_docs["recipes"]["snow"].rev, 1);
-                assert_eq!(patch.user_docs["subjects"]["fox"].rev, 1);
+                assert!(!patch.user_docs.contains_key("subjects"));
                 break;
             }
         }
@@ -2809,4 +2817,398 @@ async fn studio_delete_images_via_delete_tool_fences_agent_across_sessions() {
     );
 
     kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn state_publish_allows_512kib_rejects_oversize_without_permission_error_and_keeps_record_limit() {
+    const CHILD: &str = "VF_TEST_LIVE_LIMIT_CHILD";
+    let home = if let Ok(path) = std::env::var(CHILD) {
+        PathBuf::from(path)
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "state_publish_allows_512kib_rejects_oversize_without_permission_error_and_keeps_record_limit", "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let manifest = r#"
+id = "bridge"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "bridge.rpc", class = "read", ui_only = true, description = "Call a fixture method.", parameters = { type = "object" } },
+]
+[capabilities.records]
+streams = ["events"]
+max_mb = 2
+retention_days = 7
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = { payload = "state.payload" }
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#;
+    let path = home.join("plugins/bridge");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("plugin.toml"), manifest).unwrap();
+    std::fs::write(path.join("worker.js"), BRIDGE_WORKER).unwrap();
+    let kernel = SessionKernel::start_with_permission_mode(KernelConfig {
+        data_dir: home.join("state/harness"), model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::SandboxAuto))),
+    }, Some(PermissionMode::SandboxAuto)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/bridge/reload", Value::Null).await.0, StatusCode::OK);
+
+    let live_limit = vf_harness_proto::limits::MAX_PLUGIN_LIVE_STATE_BYTES;
+    let ok_payload = "x".repeat(live_limit - 2);
+    assert_eq!(json!(ok_payload).to_string().len(), live_limit);
+    let ok = bridge_rpc(&app, "state.publish", json!({"entity_id":"payload","state":ok_payload})).await;
+    assert!(ok.is_null(), "expected exact 512 KiB state.publish to succeed, got {ok}");
+    let (status, view) = host_request(&app, "GET", "/v1/plugins/bridge/view-state", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["live_state"]["payload"].as_str().unwrap().len(), live_limit - 2);
+
+    let too_large = "x".repeat(live_limit - 1);
+    assert_eq!(json!(too_large).to_string().len(), live_limit + 1);
+    let err = bridge_rpc(&app, "state.publish", json!({"entity_id":"payload","state":too_large})).await;
+    assert_eq!(err["code"], -32000, "oversized state.publish must fail with limit error code, got {err}");
+    let msg = err["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("512 KiB"), "expected byte limit error for oversized state.publish, got {err}");
+    assert!(!msg.contains("is not allowed") && !msg.contains("denied"),
+        "oversized state.publish must not report a permission error, got {err}");
+    let (_, after_reject) = host_request(&app, "GET", "/v1/plugins/bridge/view-state", Value::Null).await;
+    assert_eq!(after_reject["live_state"]["payload"].as_str().unwrap().len(), live_limit - 2,
+        "rejected state.publish must not overwrite previous state");
+
+    let rec_limit = 64 * 1024;
+    let rec_ok = "r".repeat(rec_limit - 2);
+    assert_eq!(json!(rec_ok).to_string().len(), rec_limit);
+    let rec_ok_reply = bridge_rpc(&app, "records.append", json!({
+        "records": [{"stream":"events","entity_id":"e1","ts_ms":1,"payload":rec_ok}]
+    })).await;
+    assert!(rec_ok_reply.is_null(), "expected exact 64 KiB records.append to succeed, got {rec_ok_reply}");
+
+    let rec_too_large = "r".repeat(rec_limit - 1);
+    assert_eq!(json!(rec_too_large).to_string().len(), rec_limit + 1);
+    let rec_err = bridge_rpc(&app, "records.append", json!({
+        "records": [{"stream":"events","entity_id":"e1","ts_ms":2,"payload":rec_too_large}]
+    })).await;
+    assert_eq!(rec_err["code"], -32000, "oversized records.append must fail with limit error code, got {rec_err}");
+    let rec_msg = rec_err["message"].as_str().unwrap_or_default();
+    assert!(rec_msg.contains("64 KiB"), "expected records.append to keep its 64 KiB limit, got {rec_err}");
+
+    kernel.shutdown().await;
+    drop(clock);
+    let _ = clock_guard.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn view_state_and_sse_filter_user_docs_by_view_data_bindings() {
+    const CHILD: &str = "VF_TEST_DOC_FILTER_CHILD";
+    let home = if let Ok(path) = std::env::var(CHILD) {
+        PathBuf::from(path)
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "view_state_and_sse_filter_user_docs_by_view_data_bindings", "--nocapture"])
+            .env(CHILD, dir.path()).env("VESPERFORGE_HOME", dir.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let unbound_manifest = r#"
+id = "unbound"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "unbound.rpc", class = "read", ui_only = true, description = "Call a fixture method.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+user = ["unused"]
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = { marker = "state.marker" }
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#;
+    let bound_manifest = r#"
+id = "bridge"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "bridge.rpc", class = "read", ui_only = true, description = "Call a fixture method.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+user = ["notes", "other"]
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = { notes = "docs.user.notes" }
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#;
+    for (id, manifest, worker) in [
+        ("unbound", unbound_manifest, BRIDGE_WORKER.replace("bridge.rpc", "unbound.rpc")),
+        ("bridge", bound_manifest, BRIDGE_WORKER.to_owned()),
+    ] {
+        let path = home.join("plugins").join(id);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(path.join("worker.js"), worker).unwrap();
+    }
+    let kernel = SessionKernel::start_with_permission_mode(KernelConfig {
+        data_dir: home.join("state/harness"), model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::SandboxAuto))),
+    }, Some(PermissionMode::SandboxAuto)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/unbound/reload", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/bridge/reload", Value::Null).await.0, StatusCode::OK);
+
+    // Seed 3,000 docs into the unbound plugin's user collection.
+    let conn = rusqlite::Connection::open(home.join("state/harness/plugin_store.sqlite")).unwrap();
+    conn.execute(
+        "WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i<2999)
+         INSERT INTO plugin_doc (plugin_id,collection,doc_key,rev,deleted,updated_ms,value_json)
+         SELECT 'unbound','unused',printf('doc_%04d', i),1,0,1,printf('{\"i\":%d}', i) FROM ids",
+        [],
+    ).unwrap();
+    drop(conn);
+    let (status, unbound_view) = host_request(&app, "GET", "/v1/plugins/unbound/view-state", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{unbound_view}");
+    assert!(unbound_view.get("user_docs").is_none(), "unbound plugin view must omit user_docs, got {}", unbound_view.get("user_docs").unwrap());
+
+    // Seed both collections on the partially bound plugin.
+    let bound_docs = kernel.plugin_documents("bridge", None).unwrap();
+    bound_docs.put("notes", "n1", None, json!({"text":"keep"})).unwrap();
+    bound_docs.put("other", "o1", None, json!({"text":"hide"})).unwrap();
+    let (status, bound_view) = host_request(&app, "GET", "/v1/plugins/bridge/view-state", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bound_view["user_docs"]["notes"]["n1"]["value"]["text"], "keep");
+    assert!(bound_view["user_docs"].get("other").is_none(), "unbound collection must not appear in view-state");
+
+    let workspace = home.join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let addr = kernel.open(workspace, HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+
+    // Unbound docs.put must not emit a user_docs SSE patch.
+    let unbound_rpc = |method: &str, params: Value| host_request(&app, "POST", "/v1/plugins/unbound/ui-call",
+        json!({"tool":"unbound.rpc","op_id":uuid::Uuid::new_v4().to_string(),"args":{"method":method,"params":params}}));
+    let (status, put_body) = unbound_rpc("docs.put", json!({"scope":"user","collection":"unused","key":"extra","value":{"i":3000}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let put_doc: Value = serde_json::from_str(put_body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(put_doc["rev"], 1, "unbound docs.put must succeed, got {put_doc}");
+    assert_eq!(put_doc["value"], json!({"i": 3000}));
+    assert_eq!(unbound_rpc("state.publish", json!({"entity_id":"marker","state":"done"})).await.0, StatusCode::OK);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        if let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev {
+            assert!(patch.user_docs.is_empty(), "unbound collection must not emit user_docs patch: {:?}", patch.user_docs.keys().collect::<Vec<_>>());
+            if patch.plugin_id == "unbound" && patch.live_state.get("marker") == Some(&json!("done")) {
+                break;
+            }
+        }
+    }
+
+    // Partially bound docs.put emits only the bound collection.
+    assert_eq!(bridge_rpc(&app, "docs.put", json!({"scope":"user","collection":"other","key":"o2","value":{"text":"drop"}})).await["rev"], 1);
+    assert_eq!(bridge_rpc(&app, "docs.put", json!({"scope":"user","collection":"notes","key":"n2","value":{"text":"send"}})).await["rev"], 1);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        if let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev
+            && patch.plugin_id == "bridge"
+        {
+            assert!(!patch.user_docs.contains_key("other"), "unbound collection leaked into SSE patch");
+            if !patch.user_docs.is_empty() {
+                assert_eq!(patch.user_docs["notes"]["n2"].rev, 1);
+                break;
+            }
+        }
+    }
+
+    // Hot-reload unbinding a collection before the 50 ms coalescing tick drops the stale doc patch while preserving other fields.
+    assert_eq!(bridge_rpc(&app, "docs.put", json!({"scope":"user","collection":"notes","key":"n3","value":{"text":"stale"}})).await["rev"], 1);
+    let rebound_manifest = bound_manifest.replace("data = { notes = \"docs.user.notes\" }", "data = { marker = \"state.marker\" }");
+    std::fs::write(home.join("plugins/bridge/plugin.toml"), rebound_manifest).unwrap();
+    assert_eq!(host_request(&app, "POST", "/v1/plugins/bridge/reload", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(bridge_rpc(&app, "state.publish", json!({"entity_id":"marker","state":"after-reload"})).await, Value::Null);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        if let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev
+            && patch.plugin_id == "bridge"
+        {
+            assert!(patch.user_docs.is_empty(), "reloaded plugin must not flush previously bound collection: {:?}", patch.user_docs.keys().collect::<Vec<_>>());
+            if patch.live_state.get("marker") == Some(&json!("after-reload")) {
+                break;
+            }
+        }
+    }
+
+    kernel.shutdown().await;
+    drop(clock);
+    let _ = clock_guard.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn workspace_view_state_and_sse_filter_docs_by_view_data_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let workspace = root.join("workspace");
+    let unbound_manifest = r#"
+id = "ws-unbound"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "ws-unbound.rpc", class = "read", ui_only = true, description = "Call a fixture method.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+workspace = ["unused"]
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = { marker = "state.marker" }
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#;
+    let bound_manifest = r#"
+id = "ws-bound"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "ws-bound.rpc", class = "read", ui_only = true, description = "Call a fixture method.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+workspace = ["notes", "other"]
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = { notes = "docs.workspace.notes" }
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#;
+    for (id, manifest, tool) in [
+        ("ws-unbound", unbound_manifest, "ws-unbound.rpc"),
+        ("ws-bound", bound_manifest, "ws-bound.rpc"),
+    ] {
+        let path = PathBuf::from(".vf/plugins").join(id);
+        let target = workspace.join(&path);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(target.join("worker.js"), BRIDGE_WORKER.replace("bridge.rpc", tool)).unwrap();
+        let preview = PluginPreview::read(&workspace, &path).unwrap();
+        trust.grant(&workspace, id, &preview.content_hash).unwrap();
+    }
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+
+    let addr = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+    kernel.plugin_documents("ws-unbound", Some(&workspace)).unwrap()
+        .put("unused", "u1", None, json!({"text":"hide"})).unwrap();
+    let bound_docs = kernel.plugin_documents("ws-bound", Some(&workspace)).unwrap();
+    bound_docs.put("notes", "n1", None, json!({"text":"keep"})).unwrap();
+    bound_docs.put("other", "o1", None, json!({"text":"hide"})).unwrap();
+
+    let (status, unbound_view) = host_request(&app, "GET", &format!("/v1/sessions/{}/plugins/ws-unbound/view-state", addr.session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{unbound_view}");
+    assert!(unbound_view.get("workspace_docs").is_none(), "unbound workspace plugin must omit workspace_docs, got {unbound_view}");
+
+    let (status, bound_view) = host_request(&app, "GET", &format!("/v1/sessions/{}/plugins/ws-bound/view-state", addr.session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{bound_view}");
+    assert_eq!(bound_view["workspace_docs"]["notes"]["n1"]["value"]["text"], "keep");
+    assert!(bound_view["workspace_docs"].get("other").is_none(), "unbound workspace collection must not appear in view-state");
+
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let call = |id: &str, tool: &str, method: &str, params: Value| {
+        let app = app.clone();
+        let uri = format!("/v1/sessions/{}/plugins/{id}/ui-call", addr.session);
+        let body = json!({"tool": tool, "op_id": uuid::Uuid::new_v4().to_string(), "args": {"method": method, "params": params}});
+        async move { host_request(&app, "POST", &uri, body).await }
+    };
+    let (status, put_body) = call("ws-unbound", "ws-unbound.rpc", "docs.put",
+        json!({"scope":"workspace","collection":"unused","key":"u2","value":{"text":"still-hidden"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let put_doc: Value = serde_json::from_str(put_body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(put_doc["rev"], 1, "unbound workspace docs.put must succeed, got {put_doc}");
+    assert_eq!(call("ws-unbound", "ws-unbound.rpc", "state.publish",
+        json!({"entity_id":"marker","state":"done"})).await.0, StatusCode::OK);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        if let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev {
+            assert!(patch.docs.is_empty(), "unbound workspace collection must not emit docs patch: {:?}", patch.docs.keys().collect::<Vec<_>>());
+            if patch.plugin_id == "ws-unbound" && patch.live_state.get("marker") == Some(&json!("done")) {
+                break;
+            }
+        }
+    }
+
+    let (status, other_body) = call("ws-bound", "ws-bound.rpc", "docs.put",
+        json!({"scope":"workspace","collection":"other","key":"o2","value":{"text":"drop"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let other_doc: Value = serde_json::from_str(other_body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(other_doc["rev"], 1);
+    let (status, notes_body) = call("ws-bound", "ws-bound.rpc", "docs.put",
+        json!({"scope":"workspace","collection":"notes","key":"n2","value":{"text":"send"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let notes_doc: Value = serde_json::from_str(notes_body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(notes_doc["rev"], 1);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    loop {
+        if let ServerEvent::PluginViewPatch(patch) = events.next().await.unwrap().ev
+            && patch.plugin_id == "ws-bound"
+        {
+            assert!(!patch.docs.contains_key("other"), "unbound workspace collection leaked into SSE patch");
+            if !patch.docs.is_empty() {
+                assert_eq!(patch.docs["notes"]["n2"].rev, 1);
+                break;
+            }
+        }
+    }
+
+    kernel.shutdown().await;
+    drop(clock);
+    let _ = clock_guard.await;
 }

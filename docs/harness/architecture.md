@@ -617,7 +617,7 @@ Use live state for current values, records for recent history, documents for set
   separate WAL database with one writer and read-only readers.
   Live state upserts by scope and entity. Records append in batches and
   prune the oldest entries in the same transaction. The defaults are 50,000 entries, 64 MiB and
-  30 days per plugin. The byte budget includes stream and entity keys. Each value is limited to 64 KiB. Record pages use a cursor and hold up to
+  30 days per plugin. The byte budget includes stream and entity keys. Each live state value is limited to 512 KiB, and each record value is limited to 64 KiB. Record pages use a cursor and hold up to
   500 entries. Scope is either user or the SHA-256 of the canonical workspace path.
 - Workspace documents live at `<workspace>/.vf/plugins/<id>/<collection>/<key>.json`.
   The host rejects symlinks and workspace credentials, locks the collection and replaces files
@@ -732,7 +732,7 @@ modes. The approval carries the complete arguments and a host-written reason.
 The host checks capabilities before services access live state, records, documents or image
 operations. Open views receive volatile updates up to 20 times per second. Workspace updates
 go to sessions in that workspace. Global updates go to every active session stream. Document
-patches carry changed keys and revisions. Global document patches use `user_docs` and carry
+patches carry changed keys and revisions only for collections referenced by a view binding in `view.data`. Global document patches use `user_docs` and carry
 a null value at the deletion revision. Media receipts and pin changes use the `media_receipts`
 patch field. UI audit receipts use `receipt_appended`.
 Workers page their own history with `receipts.list`, using the receipt cursor and optional media or pin filters.
@@ -752,7 +752,7 @@ Garbage collection reclaims unreferenced blobs and metadata.
 
 Under `/v1/sessions/{session}/plugins/{plugin}`, `view-state`, `receipts` and `ui-call`
 address a workspace plugin. Under `/v1/plugins/{plugin}`, the same routes address an installed
-global plugin without a session. `view-state` returns declared documents, live state, recent
+global plugin without a session. `view-state` returns documents referenced by a view binding in `view.data` (omitting `user_docs` and `workspace_docs` when no collection is bound), live state, recent
 records and receipts, and service health. Use `receipts.media` in a view to bind the media
 receipt page. The read-only `tasks` source exposes in-flight tasks in `active_tasks`
 for the plugin's workspace or global scope. Each task carries its call and session IDs,

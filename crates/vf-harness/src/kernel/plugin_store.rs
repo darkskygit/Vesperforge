@@ -6,11 +6,13 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vf_harness_proto::ext::{PluginDocument, Record, RecordQuery};
+use vf_harness_proto::limits::MAX_PLUGIN_LIVE_STATE_BYTES;
 
 use super::{KernelError, db, lock, plugin_docs::{DocEdit, DocOperation, validate_name}};
 
 const MAX_DOC_BYTES: usize = 256 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_PLUGIN_RECORD_BYTES: usize = 64 * 1024;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS plugin_doc (
@@ -308,10 +310,10 @@ fn key_size(key: &str, range: std::ops::RangeInclusive<usize>) -> Result<usize, 
     Ok(key.len())
 }
 
-fn payload(value: &Value) -> Result<String, KernelError> {
+fn payload(value: &Value, limit: usize, label: &str) -> Result<String, KernelError> {
     let json = value.to_string();
-    if json.len() > 64 * 1024 {
-        return Err(KernelError::Invalid("plugin value exceeds 64 KiB".into()));
+    if json.len() > limit {
+        return Err(KernelError::Invalid(format!("{label} exceeds {} KiB", limit / 1024)));
     }
     Ok(json)
 }
@@ -335,7 +337,8 @@ impl PluginStoreScope<'_> {
             "INSERT INTO plugin_live_state VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT DO UPDATE SET updated_ms=excluded.updated_ms, state_json=excluded.state_json
              WHERE excluded.updated_ms >= updated_ms",
-            params![self.plugin, self.scope, entity, updated_ms, payload(value)?],
+            params![self.plugin, self.scope, entity, updated_ms,
+                payload(value, MAX_PLUGIN_LIVE_STATE_BYTES, "plugin live state")?],
         )?;
         Ok(())
     }
@@ -352,7 +355,7 @@ impl PluginStoreScope<'_> {
     pub fn append_records(&self, records: &[Record], quota: RecordQuota) -> Result<(), KernelError> {
         let values = records.iter().map(|record| {
             let keys = key_size(&record.stream, 1..=128)? + key_size(&record.entity_id, 0..=256)?;
-            let value = payload(&record.payload)?;
+            let value = payload(&record.payload, MAX_PLUGIN_RECORD_BYTES, "plugin value")?;
             Ok::<_, KernelError>(((keys + value.len()) as i64, value))
         }).collect::<Result<Vec<_>, _>>()?;
         let mut conn = lock(&self.store.writer);

@@ -551,8 +551,7 @@ impl Service {
                 return Ok(json!({"status":reply.status,"headers":reply.headers,"body_base64":STANDARD.encode(body)}));
 
             }
-            "state.get" if self.capabilities.state => {},
-            "state.publish" if self.capabilities.state && params["state"].to_string().len() <= 64 * 1024 => {},
+            "state.get" | "state.publish" if self.capabilities.state => {},
             "records.append" | "records.query" => {
                 let records = self.capabilities.records.as_ref().ok_or_else(denied)?;
                 let declared = |value: &Value| value["stream"].as_str()

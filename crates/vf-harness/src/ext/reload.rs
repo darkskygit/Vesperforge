@@ -425,6 +425,23 @@ pub(crate) struct PublishedPlugin {
     pub rules: Arc<Rules>,
     pub(crate) service: Option<Arc<Service>>,
     has_surfaces: bool,
+    bound_user_docs: Arc<std::collections::BTreeSet<String>>,
+    bound_workspace_docs: Arc<std::collections::BTreeSet<String>>,
+}
+
+pub(crate) fn referenced_doc_collections(
+    manifest: &Manifest,
+    user: bool,
+) -> std::collections::BTreeSet<String> {
+    let prefix = if user { "docs.user." } else { "docs.workspace." };
+    manifest
+        .views
+        .iter()
+        .flat_map(|view| view.data.values())
+        .filter_map(|source| source.strip_prefix(prefix))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl PublishedPlugin {
@@ -644,6 +661,27 @@ impl Registry {
 
     pub(crate) fn global_plugin_doc(&self, id: &str) -> Option<PluginDoc> {
         self.global_layer().plugins.get(&None)?.get(id).filter(|p| p.gate.active() && p.source_is_current()).map(|p| p.doc())
+    }
+
+    pub(crate) fn bound_doc_collections(
+        &self,
+        workspace: Option<&Path>,
+        plugin_id: &str,
+    ) -> Option<Arc<std::collections::BTreeSet<String>>> {
+        let key = match workspace {
+            Some(path) => Some(path.canonicalize().ok()?),
+            None => None,
+        };
+        let layer = self.global_layer();
+        let entry = layer.plugins.get(&key)?.get(plugin_id)?;
+        if !entry.gate.active() {
+            return None;
+        }
+        Some(if workspace.is_none() {
+            entry.bound_user_docs.clone()
+        } else {
+            entry.bound_workspace_docs.clone()
+        })
     }
 
     pub(crate) fn plugin_directory(&self, workspace: &Path, plugin_id: &str) -> Option<PathBuf> {
@@ -918,6 +956,8 @@ async fn prepare(
                 .map(|runner| (runner.clone(), guard_points)),
         }))));
     }
+    let bound_user_docs = Arc::new(referenced_doc_collections(&manifest, true));
+    let bound_workspace_docs = Arc::new(referenced_doc_collections(&manifest, false));
     Ok((
         PublishedPlugin {
             gate,
@@ -926,6 +966,8 @@ async fn prepare(
             rules,
             service,
             has_surfaces,
+            bound_user_docs,
+            bound_workspace_docs,
         },
         process,
     ))

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use vf_harness_proto::ext::{DocScope, PluginToolClass, PluginDocument, Record, R
 use vf_harness_proto::tree::{PluginReceipt, ReceiptQuery, SessionAddr};
 
 use crate::ext::actuate::extract_actuate_domains;
-use crate::ext::reload::PluginDoc;
+use crate::ext::reload::{PluginDoc, referenced_doc_collections};
 use crate::ext::services::{Caller, NetHttpResponse, ServiceHealth, ServiceHostCallbacks, ServiceKey};
 use crate::ext::{BoxFuture, ToolCtx};
 use crate::sandbox::RunPolicy;
@@ -140,11 +140,18 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                         let edits: Vec<super::plugin_docs::DocEdit> = decode(&params["ops"])?;
                         let keys: Vec<_> = edits.iter().map(|edit| (edit.collection.clone(), edit.key.clone())).collect();
                         let changed = docs.batch(edits).map_err(rpc)?;
-                        kernel.patch_global_view(&key.plugin_id, |patch| {
-                            for ((collection, name), doc) in keys.iter().zip(&changed) {
-                                patch_document(patch, true, collection, name, doc);
-                            }
-                        });
+                        if kernel.inner.bus.has_plugin_subscribers(None)
+                            && let Some(bound) = kernel.inner.registry.bound_doc_collections(None, &key.plugin_id)
+                            && keys.iter().any(|(collection, _)| bound.contains(collection))
+                        {
+                            kernel.patch_global_view(&key.plugin_id, |patch| {
+                                for ((collection, name), doc) in keys.iter().zip(&changed) {
+                                    if bound.contains(collection) {
+                                        patch_document(patch, true, collection, name, doc);
+                                    }
+                                }
+                            });
+                        }
                         return Ok(json!(changed));
                     }
                     let collection: &str = decode(&params["collection"])?;
@@ -162,9 +169,14 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                         docs.put(collection, name, expected_rev,
                             params.get("value").ok_or_else(|| rpc("missing document value"))?.clone())
                     }.map_err(rpc)?;
-                    kernel.patch_view(scope, &key.plugin_id, |patch| {
-                        patch_document(patch, scope.is_none(), collection, name, &doc);
-                    });
+                    if kernel.inner.bus.has_plugin_subscribers(scope)
+                        && kernel.inner.registry.bound_doc_collections(scope, &key.plugin_id)
+                            .is_some_and(|bound| bound.contains(collection))
+                    {
+                        kernel.patch_view(scope, &key.plugin_id, |patch| {
+                            patch_document(patch, scope.is_none(), collection, name, &doc);
+                        });
+                    }
                     Ok(json!(doc))
                 }
                 "receipts.list" => {
@@ -277,7 +289,26 @@ impl SessionKernel {
             tokio::spawn(async move {
                 clock.tick().await;
                 let mut pending = lock(&kernel.inner.plugin_views);
-                for ((root, _), patch) in pending.take().unwrap_or_default() {
+                for ((root, plugin_id), mut patch) in pending.take().unwrap_or_default() {
+                    if !patch.user_docs.is_empty() || !patch.docs.is_empty() {
+                        let bound = kernel.inner.registry.bound_doc_collections(root.as_deref(), &plugin_id);
+                        let keep = |docs: &mut BTreeMap<String, BTreeMap<String, PluginDocument>>| {
+                            docs.retain(|collection, _| bound.as_ref().is_some_and(|set| set.contains(collection)));
+                        };
+                        keep(&mut patch.user_docs);
+                        keep(&mut patch.docs);
+                    }
+                    let has_any = patch.service_health.is_some()
+                        || !patch.live_state.is_empty()
+                        || !patch.docs.is_empty()
+                        || !patch.user_docs.is_empty()
+                        || !patch.records.is_empty()
+                        || !patch.media_receipts.is_empty()
+                        || patch.active_tasks.is_some()
+                        || !patch.receipt_appended.is_empty();
+                    if !has_any {
+                        continue;
+                    }
                     match root {
                         Some(root) => kernel.inner.bus.plugin_view(&root, patch),
                         None => kernel.inner.bus.plugin_view_global(patch),
@@ -334,15 +365,29 @@ impl SessionKernel {
             Some(service.health.borrow().view())
         } else { None };
         let store = self.plugin_store().scope(id, root)?;
-        let caps = doc.manifest.capabilities;
+        let caps = &doc.manifest.capabilities;
         let documents = match (root, &caps.docs) {
             (Some(root), Some(spec)) => {
-                let docs = self.plugin_documents(id, Some(root))?;
-                spec.workspace.iter().map(|name| Ok((name.clone(), docs.list_collection(name)?)))
-                    .collect::<Result<std::collections::BTreeMap<_, _>, KernelError>>()?
+                let bound = referenced_doc_collections(&doc.manifest, false);
+                let selected: Vec<_> = spec.workspace.iter().filter(|name| bound.contains(name.as_str())).collect();
+                if selected.is_empty() {
+                    None
+                } else {
+                    let docs = self.plugin_documents(id, Some(root))?;
+                    Some(selected.into_iter().map(|name| Ok((name.clone(), docs.list_collection(name)?)))
+                        .collect::<Result<BTreeMap<_, _>, KernelError>>()?)
+                }
             }
-            (None, Some(spec)) => self.inner.plugin_store.doc_lists(id, &spec.user)?,
-            (_, None) => Default::default(),
+            (None, Some(spec)) => {
+                let bound = referenced_doc_collections(&doc.manifest, true);
+                let selected: Vec<_> = spec.user.iter().filter(|name| bound.contains(name.as_str())).cloned().collect();
+                if selected.is_empty() {
+                    None
+                } else {
+                    Some(self.inner.plugin_store.doc_lists(id, &selected)?)
+                }
+            }
+            (_, None) => None,
         };
         let mut records = HashMap::new();
         for stream in caps.records.iter().flat_map(|spec| &spec.streams) {
@@ -365,9 +410,10 @@ impl SessionKernel {
         let addr = SessionAddr { session: session.unwrap_or_default().into(), branch: "main".into() };
         let field = if root.is_some() { "workspace_docs" } else { "user_docs" };
         let mut view = json!({"plugin_id":id,"rev":self.inner.registry.pin(&addr).rev,"service_health":service_health,
-            (field):documents,"live_state":store.all_live()?,"recent_records":records,
+            "live_state":store.all_live()?,"recent_records":records,
             "active_tasks":active_tasks,"recent_receipts":receipts,
             "recent_ui_calls":store.recent_ui(session.unwrap_or_default())?});
+        if let Some(documents) = documents { view[field] = json!(documents); }
         if let Some(media) = media { view["recent_media_receipts"] = json!(media); }
         Ok(view)
     }
