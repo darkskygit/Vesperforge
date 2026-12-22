@@ -44,6 +44,7 @@ function itemEdit(mutation, slot, value, index, previous, previousIndex, newDefa
   })
 }
 function inlineMount(mutation, definition, owner, currentSlots = []) {
+  rejectUnknownKeys(definition, NESTED_FIELDS[definition.slot_id ? "slot mount" : "inline slot"], definition.slot_id ? "slot mount" : "inline slot")
   if (definition.slot_id) return mountFrom(definition)
   const candidateId = definition.id ? idOf(definition.id) : slug(`${owner.item_id}-${definition.label}`)
   const existingMount = (currentSlots ?? []).find(mount => {
@@ -79,14 +80,15 @@ function mergeMounts(existing, incoming, build) {
   }
   return merged
 }
-function normalizeItem(mutation, slotId, current, input, fallbackId = null, options = {}) {
+function normalizeItem(mutation, slotId, current, input, fallbackId = null) {
+  rejectUnknownKeys(input, SAVE_FIELDS.item, "item")
   const label = text(input.label ?? current?.label ?? fallbackId, "Item name")
   const id = current?.id ?? idOf(input.id ?? fallbackId ?? slug(label))
   const item = { ...normalizedPayload(current ?? {}, input), id, label }
   if (owns(input, "slots")) {
     if (!Array.isArray(input.slots)) fail("Child slots must be a list")
     const build = definition => inlineMount(mutation, definition, { slot_id: slotId, item_id: id }, current?.slots)
-    item.slots = current && !options.replaceSlots ? mergeMounts(current.slots, input.slots, build) : input.slots.map(build)
+    item.slots = current ? mergeMounts(current.slots, input.slots, build) : input.slots.map(build)
   }
   return item
 }
@@ -154,7 +156,7 @@ function ensureItemParent(mutation, parts) {
     index, owner.item, index)
   return data.slots[mount.slot_id]
 }
-function saveItem(mutation, args, options = {}) {
+function saveItem(mutation, args) {
   const data = mutation.data
   const input = args.item ?? {}
   const path = text(args.path, "Item path")
@@ -170,7 +172,7 @@ function saveItem(mutation, args, options = {}) {
   const previous = target?.item
   const index = previous ? slot.items.indexOf(previous) : slot.items.length
   const id = previous?.id ?? freshId(input.id ? idOf(input.id) : slug(name), id => slot.items.some(item => item.id === id))
-  const value = normalizeItem(mutation, slot.id, previous, { label: previous?.label ?? name, ...input }, id, options)
+  const value = normalizeItem(mutation, slot.id, previous, { label: previous?.label ?? name, ...input }, id)
   itemEdit(mutation, slot, value, input.index == null ? index :
     integer(input.index, 0, slot.items.length - Number(Boolean(previous)), "Item position"), previous, index)
   for (const child of previous?.slots ?? []) {
@@ -179,7 +181,7 @@ function saveItem(mutation, args, options = {}) {
   const displayPath = target?.path ?? `${slot.label} / ${value.label}`
   return { path: displayPath, lines: [`${previous ? "~" : "+"} ${displayPath}`] }
 }
-function saveRecipe(mutation, args, options = {}) {
+function saveRecipe(mutation, args) {
   const input = args.recipe ?? {}
   const row = findOrCreate(mutation.data, args.path ?? input.id, "recipes", input.name)
   const current = row.doc?.value
@@ -200,12 +202,8 @@ function saveRecipe(mutation, args, options = {}) {
       recipe.sequence = normalizeSequence(input.sequence, false)
     }
   }
-  if (owns(input, "prefix")) {
-    const mergedPrefix = current ? mergeObject(current.prefix, input.prefix) : mergeObject({}, input.prefix)
-    recipe.prefix = normalizedPayload({}, mergedPrefix)
-  } else {
-    recipe.prefix = normalizedPayload({}, recipe.prefix ?? {})
-  }
+  if (owns(input, "prefix")) rejectUnknownKeys(input.prefix ?? {}, NESTED_FIELDS.prefix, "prefix")
+  recipe.prefix = normalizedPayload({}, owns(input, "prefix") ? mergeObject(current?.prefix, input.prefix) : recipe.prefix ?? {})
   if (owns(input, "params")) {
     recipe.params = current ? mergeObject(current.params, input.params) : mergeObject({}, input.params)
   }
@@ -214,7 +212,8 @@ function saveRecipe(mutation, args, options = {}) {
   }
   if (owns(input, "slots")) {
     if (!Array.isArray(input.slots)) fail("Slots must be a list")
-    recipe.slots = current && !options.replaceSlots
+    rejectUnknownEntries(input.slots, "slot mount")
+    recipe.slots = current
       ? mergeMounts(current.slots, input.slots, definition => {
         const key = mountId(definition)
         const existing = current.slots.find(mount => mountId(mount) === key)
@@ -224,6 +223,7 @@ function saveRecipe(mutation, args, options = {}) {
   } else {
     recipe.slots = recipe.slots.map(mountFrom)
   }
+  reconcileSequence(input, recipe, "Recipes", { prefix: {}, slots: [], suffix_positive: "" })
   mutation.set("recipes", recipe.id, recipe)
   return { path: recipe.name, lines: [`${current ? "~" : "+"} ${recipe.name}`] }
 }
@@ -301,6 +301,7 @@ function saveAdapter(mutation, catalog, args) {
   applyAdapterMeta(adapter, input)
   if (owns(input, "prompt_sets")) {
     if (!Array.isArray(input.prompt_sets)) fail("Word groups must be lists")
+    rejectUnknownEntries(input.prompt_sets, "word group")
     if (current) {
       const merged = [...current.prompt_sets]
       for (const group of input.prompt_sets) {
@@ -573,11 +574,10 @@ function saveDraft(mutation, recipe, draft, args) {
   }
   const targetId = saveAs ? freshId(slug(name), id => owns(mutation.data.recipes, id)) : (recipe.id ?? slug(name))
   const patch = {
-    name, model, defaults, params, prefix: recipe.prefix, slots: recipe.slots,
-    suffix_positive: recipe.suffix_positive, suppress_slots: recipe.suppress_slots ?? [],
-    subject_ids: recipe.subject_ids ?? [],
+    name, model, defaults, params, suppress_slots: recipe.suppress_slots ?? [], subject_ids: recipe.subject_ids ?? [],
+    ...(Array.isArray(recipe.sequence) ? { sequence: recipe.sequence }
+      : { prefix: recipe.prefix, slots: recipe.slots, suffix_positive: recipe.suffix_positive }),
   }
-  if (Array.isArray(recipe.sequence)) patch.sequence = recipe.sequence
   saveRecipe(mutation, { path: targetId, recipe: patch })
   const saved = mutation.data.recipes[targetId].value
   // Keep the edited picks of embedded parts so they return when a part is added on top of another recipe.

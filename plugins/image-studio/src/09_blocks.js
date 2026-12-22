@@ -14,7 +14,7 @@ function blockMountedIn(data, blockId) {
   return refs
 }
 
-function saveBlock(mutation, args, options = {}) {
+function saveBlock(mutation, args) {
   const input = args.block ?? {}
   const row = findOrCreate(mutation.data, args.path ?? input.id, "blocks", input.name)
   const current = row.doc?.value
@@ -39,7 +39,8 @@ function saveBlock(mutation, args, options = {}) {
   }
   if (owns(input, "slots")) {
     if (!Array.isArray(input.slots)) fail("Slots must be a list")
-    block.slots = current && !options.replaceSlots
+    rejectUnknownEntries(input.slots, "slot mount")
+    block.slots = current
       ? mergeMounts(current.slots, input.slots, definition => {
         const key = mountId(definition)
         const existing = (current.slots ?? []).find(mount => mountId(mount) === key)
@@ -59,6 +60,7 @@ function saveBlock(mutation, args, options = {}) {
   if (owns(input, "layout")) {
     block.layout = input.layout == null ? null : normalizeLayout(input.layout)
   }
+  reconcileSequence(input, block, "Parts", { positive: "", negative: "", slots: [] })
   mutation.set("blocks", block.id, block)
   return { path: block.name, lines: [`${current ? "~" : "+"} ${block.name}`] }
 }

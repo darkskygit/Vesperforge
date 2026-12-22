@@ -4,7 +4,6 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   const model = models(catalog).find(model => model.id === modelId)
   const activeModel = model ?? (modelId && { id: modelId })
   const issues = []
-  const slotRows = []
   const rows = []
   const partRows = []
   const active = []
@@ -175,29 +174,18 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     if (changedNote) issues.push(issue(`${full}: ${changedNote}`, "/slots"))
     const singleEntry = selectedEntries.length === 1 ? selectedEntries[0] : null
     const editRef = singleEntry ? `${singleEntry.origin_slot_id}=${singleEntry.item.id}` : null
-    const legacyNote = [switchNote?.text, changedNote, orphan && `${orphan.note}: ${orphan.label}`].filter(Boolean).join(" · ") || null
     const structuredNote = switchNote
       ?? (changedNote ? { tone: "warning", text: changedNote, action: { op: "use_old_words", path, label: "Use old words" } }
         : orphan ? orphanNote(`${orphan.note}: ${orphan.label}`, orphan) : null)
-    const row = {
-      key: path, row_kind: mode, depth: indent, label, slot_id: slot.id, options, modified, allow_none: allowNone,
-      varies: varied, value: mode === "multi" ? selectedIds : selectedIds[0] ?? NONE,
-      edit: editRef, note: legacyNote, use_old_words: hasOldWords, orphan,
-    }
     if (!pinned) {
-      const finalRow = mode === "single" && options.length === 1 && !varied && !row.note
-        ? { ...row, row_kind: "caption", slot_label: label, value: options[0].label } : row
-      slotRows.push(finalRow)
+      const caption = mode === "single" && options.length === 1 && !varied && !(switchNote?.text || changedNote || orphan)
       rows.push({
-        key: path, section, owner_key: ownerKey, row_kind: finalRow.row_kind, label, slot_id: slot.id,
-        value: finalRow.value, options, depth: indent, modified, note: structuredNote, edit: editRef,
+        key: path, section, owner_key: ownerKey, row_kind: caption ? "caption" : mode, label, slot_id: slot.id,
+        value: caption ? options[0].label : mode === "multi" ? selectedIds : selectedIds[0] ?? NONE,
+        options, depth: indent, modified, note: structuredNote, edit: editRef,
       })
     }
-    slotRows.push(...removed)
     rows.push(...removed.map(orph => orphanRow(orph, section, ownerKey, slot.id)))
-    if ((pinned || varied) && changedNote) {
-      slotRows.push({ ...row, key: `history:${path}`, path, row_kind: "history_field", note: changedNote })
-    }
     active.push({
       id: slot.id, key: path, path: full, label, pinned, slot, mount, options, selectedIds,
       defaultIds: defaultEntries.map(e => e.candidate_id),
@@ -224,14 +212,9 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         pendingJoin: slotPending, scope: section, slotIds: [...ancestry],
       })
       if (hasChildren(item) && (pinned || (mode === "multi" && selectedEntries.length > 1))) {
-        const captionRow = {
-          ...itemSource, key: `${path}=${entry.candidate_id}`, row_kind: "caption", slot_label: label,
-          value: item.label, edit: `${entry.origin_slot_id}=${item.id}`, badge: pinned ? "pinned" : null,
-        }
-        slotRows.push(captionRow)
         rows.push({
-          key: captionRow.key, section, owner_key: ownerKey, row_kind: "caption", label, slot_id: slot.id,
-          value: item.label, options: [], depth: indent, modified: false, note: null, edit: captionRow.edit,
+          key: `${path}=${entry.candidate_id}`, section, owner_key: ownerKey, row_kind: "caption", label, slot_id: slot.id,
+          value: item.label, options: [], depth: indent, modified: false, note: null, edit: `${entry.origin_slot_id}=${item.id}`,
         })
       }
       for (const child of item.slots ?? []) {
@@ -349,24 +332,20 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       for (const orphan of draft.orphaned_picks ?? []) {
         if (orphan.path.includes("/") || explicitMountIds.has(orphan.path)) continue
         const topOrphans = takeOrphanRows(orphan.path, orphan.depth)
-        slotRows.push(...topOrphans)
         rows.push(...topOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", orphan.slot_id)))
       }
       promptEmitted = true
-      slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
       payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run", route: "", scope: "recipe" }, {
         originKey: null, allowRepeat: true, joinBefore: node.join_before, negJoinBefore: node.neg_join_before, scope: "recipe",
       })
     }
   }
   if (!promptEmitted) {
-    slotRows.push({ key: "prompt", row_kind: "prompt", depth: 0, label: "Prompt", varies: draft.mode === "compare" && draft.vary?.target === "prompt" })
     payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run", route: "", scope: "recipe" }, {
       originKey: null, allowRepeat: true, scope: "recipe",
     })
   }
   const tailOrphans = takeOrphanRows(null, 0)
-  slotRows.push(...tailOrphans)
   rows.push(...tailOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", null)))
   const layoutRes = finalizeLayout(data, { layoutBlocks, build, rows, partRows, active, overrides, model, modelId, params, issues, addSegment, binding })
   for (const [file, override] of Object.entries(adapterOverrides)) {
@@ -411,7 +390,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   if (!request.prompt && !hasRegionPrompt && !options.allowEmpty) issues.push(issue(EMPTY_PROMPT_MESSAGE, "/prompt", "error"))
   return {
     request, model, params, active, active_regions: layoutRes.active_regions,
-    slot_rows: slotRows, rows, part_rows: partRows, adapters: [...adapterMap.values()],
+    rows, part_rows: partRows, adapters: [...adapterMap.values()],
     build, picks, issues, layout_execution: layoutRes.layout_execution,
     layout_note: layoutRes.layout_note, layout: layoutRes.layout, consumed: layoutRes.consumed ?? [],
   }

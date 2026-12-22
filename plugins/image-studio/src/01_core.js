@@ -175,7 +175,6 @@ function splitClauses(source) {
   if (last) clauses.push(last)
   return clauses
 }
-function clauseKey(text) { return text.replace(/\s+/g, " ").replace(/[A-Z]/g, char => char.toLowerCase()) }
 function issue(message, pointer = "", severity = "warning", action = null) {
   return { severity, pointer, message, action }
 }
@@ -215,6 +214,7 @@ function assignFields(current, patch, fields) {
 function normalizeBindings(bindings = []) {
   if (!Array.isArray(bindings)) fail("Adapters must be a list")
   return bindings.map(binding => {
+    if (typeof binding === "object") rejectUnknownKeys(binding, NESTED_FIELDS["adapter binding"], "adapter binding")
     if (binding.scale != null && !Number.isFinite(binding.scale)) fail("Adapter scale must be a number")
     if (binding.use_sets != null && (!Array.isArray(binding.use_sets) || binding.use_sets.some(id => typeof id !== "string"))) {
       fail("Adapter word groups must be a list of names")

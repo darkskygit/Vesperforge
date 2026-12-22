@@ -106,9 +106,8 @@ function* editWorkbench(data, args, caller) {
     return yield* detail(data, args.value)
   }
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value })
-  if (["edit_detail", "new_item", "edit_mount", "move_mount", "add_mount", "move_item", "new_group",
-    "preview_set", "edit_group", "set_group_defaults", "attach_adapter", "edit_attached_adapter",
-    "detach_adapter", "new_slot", "edit_prefix"].includes(args.op)) {
+  if (["new_item", "add_mount", "move_item", "new_group", "preview_set", "edit_group", "set_group_defaults",
+    "attach_adapter", "edit_attached_adapter", "detach_adapter", "new_slot"].includes(args.op)) {
     return yield* editLibrary(data, args, caller)
   }
   if (args.op === "refresh") {
@@ -345,8 +344,8 @@ function* editWorkbench(data, args, caller) {
 }
 
 function* editLibrary(data, args, caller) {
-  const applied = function* (target, path, value, options = {}) {
-    return yield* saveTool(data, { target, path, [target]: value }, caller, options)
+  const applied = function* (target, path, value) {
+    return yield* saveTool(data, { target, path, [target]: value }, caller)
   }
   if (args.op === "new_item") {
     const row = assetPath(data, args.path, "slot", activeRecipe(data))
@@ -357,18 +356,10 @@ function* editLibrary(data, args, caller) {
   if (args.op === "move_item") {
     return yield* saveTool(data, { target: "item", path: args.path, item: { index: args.value } }, caller)
   }
-  if (args.op === "edit_prefix" && args.target === "recipe" && !args.field) {
-    const row = assetPath(data, args.id ?? args.path, "recipe")
-    return yield* applied("recipe", row.id, { prefix: { ...row.doc.value.prefix, ...args.value } })
-  }
   const target = args.target
-  const subItemOp = ["move_mount", "edit_mount", "preview_set", "edit_group"].includes(args.op)
+  const subItemOp = ["preview_set", "edit_group"].includes(args.op)
   const path = subItemOp ? args.id : (args.id ?? args.path)
   if (!target || !path) fail("Specify target and path for Library edits")
-  if (args.op === "edit_detail") {
-    if (args.field !== "label") fail("Choose an editable field")
-    return yield* applied(target, path, { [["recipe", "block", "subject"].includes(target) ? "name" : "label"]: args.value })
-  }
   if (["new_group", "edit_group", "preview_set", "set_group_defaults"].includes(args.op)) {
     if (target !== "adapter") fail("Select an adapter first")
     let adapter
@@ -405,9 +396,6 @@ function* editLibrary(data, args, caller) {
   }
   const row = assetPath(data, path, target, activeRecipe(data))
   const asset = row.item ?? row.doc.value
-  if (args.op === "edit_prefix" && target === "recipe") {
-    return yield* applied(target, path, { prefix: { ...asset.prefix, [args.field]: args.value } })
-  }
   if (args.op === "new_slot" && target === "item") {
     const label = text(args.value, "Slot name")
     return yield* applied(target, path, { slots: [{ label, items: [] }] })
@@ -438,26 +426,11 @@ function* editLibrary(data, args, caller) {
     }
     return yield* applied(target, path, target === "recipe" ? recipeAdapterPatch(asset, loras) : target === "block" ? { adapters: loras } : { loras })
   }
-  if (!["recipe", "item"].includes(target)) fail("Select a recipe or item first")
-  const mounts = [...(asset.slots ?? [])]
-  if (args.op === "add_mount") {
-    const slot = data.slots[args.value]?.value
-    if (!slot?.shared) fail("Choose a shared slot")
-    const mountIdValue = freshId(slot.id, id => mounts.some(mount => mountId(mount) === id))
-    mounts.push({ slot_id: slot.id, mount_id: mountIdValue })
-    return yield* applied(target, path, { slots: [{ slot_id: slot.id, mount_id: mountIdValue }] })
-  }
-  const index = mounts.findIndex(mount => mountId(mount) === args.path)
-  if (index < 0) fail("Choose a mounted slot")
-  const mount = mounts[index]
-  if (args.op === "move_mount") {
-    const to = Math.max(0, Math.min(mounts.length - 1, index + args.value))
-    mounts.splice(index, 1)
-    mounts.splice(to, 0, mount)
-    return yield* applied(target, path, { slots: mounts }, { replaceSlots: true })
-  }
-  mounts[index] = mountFrom({ ...mount, ...args.value })
-  return yield* applied(target, path, { slots: [mounts[index]] })
+  if (target !== "item") fail("Select an item first")
+  const slot = data.slots[args.value]?.value
+  if (!slot?.shared) fail("Choose a shared slot")
+  const mountIdValue = freshId(slot.id, id => (asset.slots ?? []).some(mount => mountId(mount) === id))
+  return yield* applied(target, path, { slots: [{ slot_id: slot.id, mount_id: mountIdValue }] })
 }
 
 function* toolCall(name, args, caller, sessionUid = null) {

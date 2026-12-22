@@ -324,7 +324,7 @@ test("classic service initializes without seeding fixed asset kinds", () => {
   eq(fixture.state.workbench.summary, "Enter a prompt or choose a slot with words")
   eq(fixture.state.workbench.show_notes, false)
   eq(fixture.state.workbench.ready, false)
-  eq(fixture.state.workbench.slot_rows[0].row_kind, "prompt")
+  eq(fixture.state.workbench.rows, [])
   eq(fixture.state.library.slots, [])
   assert(fixture.calls.every(frame => frame.method !== "docs.batch"))
 })
@@ -346,10 +346,10 @@ test("the footer shows the only blocker verbatim and counts multiple blockers", 
 test("sampling summary fills omitted planner values from the active model", () => {
   composition()
   wb("refresh")
-  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4.0, euler")
+  eq(fixture.state.workbench.sampling_summary, "Random · 1 image · 24 steps")
   fixture.planIssues = [{ severity: "error", pointer: "/steps", message: "Invalid options" }]
   wb("refresh")
-  eq(fixture.state.workbench.controls.sampling_summary, "24 steps, CFG 4.0, euler")
+  eq(fixture.state.workbench.sampling_summary, "Random · 1 image · 24 steps")
 })
 test("four layers, placement, verbatim segments and multi selection follow definition order", () => {
   composition()
@@ -357,7 +357,7 @@ test("four layers, placement, verbatim segments and multi selection follow defin
   eq(result.request.prompt,
     'photo, silver hair, mira_v2, Wool coat, knit texture, SILVER   HAIR, beret, (gold, blue), "scene, long", silver star, velvet cape, rose pin, Silver hair\nA long sentence stays intact, Rainy café, film grain')
   eq(result.picks.map(row => row.depth), [0,1,2,3,2,0])
-  eq(result.slot_rows.filter(row => row.row_kind === "caption" && row.slot_label === "Outfit").map(row => row.value), ["Winter coat","Cape"])
+  eq(result.rows.filter(row => row.row_kind === "caption" && row.label === "Outfit").map(row => row.value), ["Winter coat","Cape"])
   eq(result.build.filter(row => row.deduped).map(row => row.text), [])
   eq(splitClauses('one [a, b], two {c, d}\nthree "x\\", y", four'), ["one [a, b]","two {c, d}",'three "x\\", y"',"four"])
   eq(result.request.size, { mode: "aspect_preset", num: 3, den: 4, max_side: 1024 })
@@ -366,8 +366,8 @@ test("pinned slots keep build and summary rows but remove one indentation step",
   composition()
   fixture.collections.recipes.portraits.value.slots[0].pinned = true
   const result = resolve()
-  eq(result.slot_rows[0].badge, "pinned")
-  eq(result.slot_rows[1].depth, 0)
+  eq(result.rows[0].row_kind, "caption")
+  eq(result.rows[1].depth, 0)
   assert(result.build.some(row => row.caption && row.pinned))
   bad("generate", { recipe: "portraits", picks: { Character: "Mira" } }, /pinned/)
   bad("plan", { recipe: "portraits", vary: { target: "Character", values: ["mira","pip"] } }, /pinned/)
@@ -390,7 +390,7 @@ test("A mount exposes its own None option and resolves its custom name", () => {
   fixture.collections.recipes.portraits.value.slots[1].none_label = "Not added"
   fixture.collections.recipes.portraits.value.slots[1].default = []
   const result = resolve({ Scene: "not added" })
-  const row = result.slot_rows.find(row => row.label === "Scene")
+  const row = result.rows.find(row => row.label === "Scene")
   eq(row.options[0], { value: "", label: "Not added", badge: "default" })
   eq(row.value, "")
   assert(!result.request.prompt.includes("Rainy café"))
@@ -423,11 +423,11 @@ test("picks follow canonical parent paths, sticky stage and save defaults", () =
   eq(fixture.collections.recipes.portraits.value.defaults["character=mira/mira-outfit=coat/hat"], ["off"])
   eq(fixture.collections.workbench.stage.value.picks, {})
   wb("set_pick", {path:"Character",value:"mira"})
-  eq(fixture.state.workbench.slot_rows.find(row => row.label === "Hat").value, "off")
+  eq(fixture.state.workbench.rows.find(row => row.label === "Hat").value, "off")
   const before = fixture.countBatches
   bad("workbench", {op:"set_pick",path:"Outfit",value:[]}, /Keep at least one.+Outfit/, "ui")
   eq(fixture.countBatches, before)
-  eq(fixture.state.workbench.slot_rows.find(row => row.label === "Outfit").value, ["coat"])
+  eq(fixture.state.workbench.rows.find(row => row.label === "Outfit").value, ["coat"])
   wb("switch", {value:"other"})
   eq(fixture.state.workbench.draft.run_positive, "Only in other")
   wb("switch", {value:"-untitled"})
@@ -482,15 +482,15 @@ test("Selection marks compare effective ordered and multi defaults", () => {
   composition()
   fixture.collections.slots["mira-outfit"].value.default = ["coat", "cape"]
   const equal = resolve({ Outfit:["cape", "coat"], Character:"mira" })
-  assert(!equal.slot_rows.find(row => row.label === "Outfit").modified)
+  assert(!equal.rows.find(row => row.label === "Outfit").modified)
   assert(choiceTree({name:"Portraits"}, equal.picks).includes("Outfit · Winter coat, Cape · default"))
   const edited = resolve({ Outfit:["cape"] })
-  assert(edited.slot_rows.find(row => row.label === "Outfit").modified)
+  assert(edited.rows.find(row => row.label === "Outfit").modified)
   assert(!choiceTree({name:"Portraits"}, edited.picks).includes("Outfit · Cape · default"))
   wb("switch", {value:"portraits"})
   wb("set_pick", {path:"Outfit",value:["cape"]})
   wb("set_pick", {path:"Outfit",value:["cape","coat"]})
-  assert(!fixture.state.workbench.slot_rows.find(row => row.label === "Outfit").modified)
+  assert(!fixture.state.workbench.rows.find(row => row.label === "Outfit").modified)
 })
 test("History reports display paths, human field names and both original words", () => {
   composition()
@@ -503,9 +503,9 @@ test("History reports display paths, human field names and both original words",
   eq(fixture.state.changes[0].caller, "Agent")
   wb("open_change", {value:fixture.state.changes[0].id})
   assert(fixture.state.change.content.split("\n").includes("- Positive words: night market"))
-  wb("edit_prefix", {target:"recipe",id:"portraits",value:{negative:"glare"}})
+  wb("edit_field", {target:"recipe",id:"portraits",field:"name",value:"Portrait set"})
   eq(fixture.state.changes[0].caller, "You")
-  eq(fixture.collections.recipes.portraits.value.prefix, {positive:"photo",negative:"glare"})
+  eq(fixture.collections.recipes.portraits.value.name, "Portrait set")
 })
 test("plan does not mutate data and a fixed model omits unsupported controls", () => {
   reset()
@@ -685,14 +685,13 @@ test("Use settings preserves changed and orphaned choices and only recreates one
   eq(draft.param_overrides.seed,700)
   eq(draft.orphaned_picks.length,1)
   eq(draft.orphaned_picks[0].entries.length,3)
-  const removed = fixture.state.workbench.slot_rows.find(row => row.orphan?.key === draft.orphaned_picks[0].key)
+  const removed = fixture.state.workbench.rows.find(row => row.note?.action?.path === draft.orphaned_picks[0].key)
   eq(removed.label, "Outfit")
   eq(removed.depth, 1)
-  assert(removed.orphan.detail.includes("Wool coat"))
   const orphanNote = fixture.state.workbench.rows.find(row => row.note?.action?.op === "dismiss_orphan").note
   eq([orphanNote.action.path, orphanNote.recreate], [draft.orphaned_picks[0].key, draft.orphaned_picks[0].key])
   assert(fixture.state.workbench.positive.includes("Wool coat"))
-  assert(fixture.state.workbench.slot_rows.some(row => row.note === "Changed since #1284"))
+  assert(fixture.state.workbench.rows.some(row => row.note?.text === "Changed since #1284"))
   wb("use_old_words",{path:"character"})
   assert(fixture.state.workbench.positive.includes("silver hair"))
   wb("set_pick",{path:"character",value:"mira"})
@@ -1004,7 +1003,6 @@ test("Model, Upscale and CFG show one settled value", () => {
   eq(fixture.state.workbench.controls.params.upscale, "upscale-a")
   for (const [cfg, text] of [[1, "CFG 1.0"], [4.5, "CFG 4.5"]]) {
     wb("set_param", { field: "cfg", value: cfg })
-    assert(fixture.state.workbench.controls.sampling_summary.includes(text), fixture.state.workbench.controls.sampling_summary)
     assert(fixture.state.workbench.sampling_summary.includes(text), fixture.state.workbench.sampling_summary)
   }
   wb("set_param", { field: "cfg", value: 4 })
@@ -1249,7 +1247,7 @@ test("shownDetail refreshes in place for agent edits and sub-item deletes while 
   eq(fixture.state.detail.key, "portraits")
   eq(fixture.state.detail.mounts.map(row => row.slot_id), ["character"])
   // Write path never reads shownDetail even when a detail page is open.
-  bad("workbench", { op: "edit_detail", field: "label", value: "Renamed" }, /Specify target and path/, "ui")
+  bad("workbench", { op: "attach_adapter", value: "renamed.safetensors" }, /Specify target and path/, "ui")
 })
 test("Gallery dismiss persists in workbench docs across restarts", () => {
   reset()
@@ -1589,10 +1587,8 @@ test("vary.target prompt compares prompts while keeping recipe, picks, adapters 
   eq(paramLabels, ["Prompt", "CFG", "Steps", "Sampler", "Model", "Seed"])
   wb("vary_target", { value: "cfg" })
   eq(fixture.state.workbench.controls.vary_placeholder, "2 to 16 comma-separated values")
-  eq(fixture.state.workbench.slot_rows.find(row => row.row_kind === "prompt").varies, false)
   wb("vary_target", { value: "prompt" })
   eq(fixture.state.workbench.controls.vary_placeholder, "2 to 16 prompts separated by |")
-  eq(fixture.state.workbench.slot_rows.find(row => row.row_kind === "prompt").varies, true)
   wb("vary_values", { value: "a cat, on sofa | a dog, in park" })
   eq(fixture.state.workbench.draft.vary.values, ["a cat, on sofa", "a dog, in park"])
   eq(fixture.state.workbench.vary_text, "a cat, on sofa | a dog, in park")
@@ -1600,7 +1596,7 @@ test("vary.target prompt compares prompts while keeping recipe, picks, adapters 
   wb("vary_values", { value: fixture.state.workbench.vary_text })
   eq(fixture.state.workbench.draft.vary.values, ["a cat, on sofa", "a dog, in park"])
   wb("mode", { value: "single" })
-  eq(fixture.state.workbench.slot_rows.find(row => row.row_kind === "prompt").varies, false)
+  eq(fixture.state.workbench.draft.mode, "single")
 })
 test("findCatalogLora does not cross-bind a single file belonging to another explicit model", () => {
   reset()
@@ -1745,7 +1741,7 @@ test("Adapter Civitai lookup enforces two-step confirmation, SHA-256 hygiene, ex
   assert(fixture.collections.adapters.valid.value.prompt_sets[1].positive.startsWith("cinematic lighting, "))
   wb("civitai_apply", { id: "valid", field: "triggers" })
   eq(fixture.collections.adapters.valid.value.prompt_sets.length, 2)
-  wb("open", { value: { target: "new_item", path: "Scene" } })
+  wb("open", { value: { target: "slot", path: "Scene" } })
   eq(adapterLookup, null)
   wb("open", { value: { target: "adapter", path: "other.safetensors" } })
   eq(fixture.state.detail.civitai, null)
@@ -2025,7 +2021,6 @@ test("blocks CRUD, undo, cycle guard, overlayable picker split and detail projec
   eq(fixture.state.library.parts.length, 2)
   wb("open", { value: { route: "block:rain-stop" } })
   eq(fixture.state.detail.target, "block")
-  eq(fixture.state.detail.can_open_in_create, true)
   eq(fixture.state.detail.fields.show_in_create, true)
   eq(fixture.state.detail.fields.positive, "waiting at a bus stop in the rain")
   // Cycle detection: self-cycle and mutual cycle
@@ -3075,9 +3070,9 @@ test("R2: deleteSubject with 70 linked assets chunks commit and undo, Rename sup
   eq(fixture.collections.recipes["rec-69"].value.subject_ids, ["mega"])
   // Library Rename works for subject and block.
   ok("save", { target: "block", block: { id: "blk-1", name: "Old Part", positive: "sky" } })
-  wb("edit_detail", { target: "subject", id: "mega", field: "label", value: "Mega Prime" })
+  wb("edit_field", { target: "subject", id: "mega", field: "name", value: "Mega Prime" })
   eq(fixture.collections.subjects.mega.value.name, "Mega Prime")
-  wb("edit_detail", { target: "block", id: "blk-1", field: "label", value: "New Part" })
+  wb("edit_field", { target: "block", id: "blk-1", field: "name", value: "New Part" })
   eq(fixture.collections.blocks["blk-1"].value.name, "New Part")
   // saveSubject unique short name updates existing; duplicate (name, series) rejected; ambiguous short name rejected.
   ok("save", { target: "subject", subject: { name: "Mega Prime", aliases: ["MP"] } })
@@ -3714,6 +3709,67 @@ test("A region keeps the recipe words it took in for Frozen settings and Save as
   wb("save_as_recipe", { image: hash, value: "Pairless" })
   const saved = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "Pairless").value
   assert(saved.prefix.positive.startsWith("photo, silver hair") && !saved.prefix.positive.includes("two figures"), saved.prefix.positive)
+})
+test("studio.save rejects unknown fields with the allowed list and reads back a saved sequence", () => {
+  composition()
+  for (const [target, path, value, allowed] of [
+    ["recipe", "Portraits", { name: "Portraits", description: "x" }, "Allowed: id, name, model, sequence,"],
+    ["block", "Sky", { name: "Sky", prompt: "x" }, "Allowed: id, name, overlayable,"],
+    ["slot", "Scene", { label: "Scene", words: "x" }, "Allowed: id, label, shared,"],
+    ["item", "Scene / Café", { prompt: "x" }, "Allowed: id, label, positive,"],
+    ["adapter", "mix", { file: "mix.safetensors", weight: 1 }, "Allowed: id, file, label,"],
+    ["subject", "Mira", { name: "Mira", description: "x" }, "Allowed: id, name, series, aliases"],
+  ]) {
+    const before = fixture.countBatches
+    const result = call("save", { target, path, [target]: value })
+    assert(result.is_error && result.content.includes(`Unknown ${target} field(s): `) && result.content.includes(allowed), result.content)
+    eq(fixture.countBatches, before)
+  }
+  bad("save", { target: "recipe", recipe: "Night" }, /recipe must be an object/)
+  bad("save", { target: "recipe", recipe: { name: "Night", sequence: [{ kind: "inline", prompt: "x" }] } },
+    /Unknown inline sequence entry field\(s\): prompt\. Allowed: .*positive/)
+  bad("save", { target: "block", block: { name: "Sky", sequence: [{ kind: "slot", slot: "scene" }] } },
+    /Unknown slot sequence entry field\(s\): slot\. Allowed: .*slot_id/)
+  eq(fixture.collections.recipes.night, undefined)
+  for (const [target, path, value, pattern] of [
+    ["slot", "Scene", { items: [{ label: "Dawn", prompt: "x" }] }, /Unknown item field\(s\): prompt\. Allowed: .*positive/],
+    ["recipe", "Portraits", { prefix: { prompt: "x" } }, /Unknown prefix field\(s\): prompt\. Allowed: positive, negative, loras/],
+    ["recipe", "Portraits", { slots: [{ slot_id: "scene", defaults: ["cafe"] }] }, /Unknown slot mount field\(s\): defaults\. Allowed: .*default,/],
+    ["item", "Character / Mira", { slots: [{ label: "Mood", words: "x" }] }, /Unknown inline slot field\(s\): words\. Allowed: .*items/],
+    ["adapter", "mix", { file: "mix.safetensors", prompt_sets: [{ id: "base", words: "x" }] }, /Unknown word group field\(s\): words\. Allowed: id, label, positive, negative/],
+    ["item", "Scene / Café", { loras: [{ file: "mix.safetensors", weight: 1 }] }, /Unknown adapter binding field\(s\): weight\. Allowed: file, scale/],
+  ]) {
+    const before = fixture.countBatches
+    bad("save", { target, path, [target]: value }, pattern)
+    eq(fixture.countBatches, before)
+  }
+  ok("save", { target: "block", block: { id: "sky", name: "Sky", positive: "blue sky" } })
+  ok("save", { target: "recipe", recipe: { name: "Night", model: "image-a", sequence: [
+    { kind: "inline", positive: "night city\nsecond line" }, { kind: "block", block_id: "sky" },
+    { kind: "slot", slot_id: "scene", default: ["market"] }, { kind: "run_prompt" },
+  ] } })
+  eq(fixture.collections.recipes.night.value.sequence.map(node => node.kind), ["inline", "block", "slot", "run_prompt"])
+  eq(ok("read", { section: "recipes", path: "Night" }).content.split("\n"), [
+    "Night (night) · image-a", "  Text: night city", "  Part · Sky", "  Slot · Scene: Night market", "  This run",
+  ])
+  const plan = ok("plan", { recipe: "Night", prompt: "rain" }).content
+  assert(plan.includes("night city") && plan.includes("blue sky") && plan.includes("night market"), plan)
+  // Adding a sequence to an older recipe or part clears the fields the sequence replaces.
+  ok("save", { target: "recipe", path: "Portraits", recipe: { sequence: [
+    { kind: "inline", positive: "photo" }, { kind: "slot", slot_id: "scene" }, { kind: "run_prompt" },
+  ] } })
+  const portraits = fixture.collections.recipes.portraits.value
+  eq([portraits.prefix, portraits.slots, portraits.suffix_positive], [{}, [], ""])
+  eq(ok("read", { section: "recipes", path: "Portraits" }).content.split("\n"), [
+    "Portraits (portraits) · image-a", "  Text: photo", "  Slot · Scene: Café", "  This run",
+  ])
+  bad("save", { target: "recipe", path: "Portraits", recipe: { slots: [{ slot_id: "character" }] } },
+    /Recipes with sequence cannot set prefix, slots or suffix_positive\. Edit sequence entries instead/)
+  bad("save", { target: "recipe", path: "Portraits", recipe: { prefix: { positive: "film" } } }, /Recipes with sequence cannot set/)
+  ok("save", { target: "block", path: "Sky", block: { slots: [], sequence: [{ kind: "inline", positive: "dusk sky" }, { kind: "slot", slot_id: "scene" }] } })
+  eq(fixture.collections.blocks.sky.value.positive, "")
+  eq(ok("read", { section: "blocks", path: "Sky" }).content.split("\n"), ["Sky (sky)", "  Text: dusk sky", "  Slot · Scene: Café"])
+  bad("save", { target: "block", path: "Sky", block: { positive: "blue" } }, /Parts with sequence cannot set positive, negative or slots/)
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

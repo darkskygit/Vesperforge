@@ -163,18 +163,6 @@ function adapterFiles(data, catalog) {
   adapterFilesMemo = { data, catalog, files }
   return files
 }
-// The choice menu searches label, value and badge, so one list serves every adapter picker.
-function adapterChoices(files, catalog, model) {
-  const usable = new Set(catalog.loras.filter(row => !model || !row.model || row.model === model).map(row => fileName(row.name ?? row.file)))
-  const seen = new Set()
-  const out = []
-  for (const row of files) {
-    if (!usable.has(row.file) || seen.has(row.file)) continue
-    seen.add(row.file)
-    out.push({ value: row.file, label: row.profile_label ?? row.label, badge: row.uses ?? undefined })
-  }
-  return out
-}
 function searchAdapters(files, catalog, query = "", model = null, scope = "create") {
   const q = typeof query === "string" ? query.trim().toLowerCase() : ""
   let pool
@@ -232,9 +220,6 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const params = resolved.params
   const choice = value => ({ value, label: value })
   const configured = models(catalog)
-  const steps = effective?.steps ?? caps.steps?.fixed ?? params.steps ?? caps.steps?.default
-  const cfg = effective?.cfg ?? params.cfg ?? caps.cfg?.default
-  const sampler = effective?.sampler ?? params.sampler ?? caps.samplers?.[0]
   const presets = sizePresets(caps, params)
   const pixels = ["pixels", "custom"].includes(params.size_mode) || (params.size_mode == null && (params.width != null || params.height != null))
   const width = params.width ?? resolved.model?.defaults?.width ?? 1024
@@ -250,8 +235,6 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
     // Stored pixels name their preset. A size chosen as Custom stays Custom while it is edited.
     size_choice: draft.param_overrides?.size_mode === "custom" ? "Custom" : pixels ? preset?.value ?? "Custom" : params.aspect ?? "1:1",
     seed_mode: params.seed_policy === "fixed" || params.seed_policy !== "random" && params.seed != null ? "fixed" : "random",
-    sampling_summary: [steps != null ? `${steps} steps` : null,
-      cfg != null ? `CFG ${cfgText(cfg)}` : null, sampler].filter(Boolean).join(", "),
     supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
     has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
     has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
@@ -401,6 +384,43 @@ const DETAIL_FIELDS = {
   slot: ["selection", "default", "allow_none", "none_label", "subject_ids", "model_families", "include_slots"],
   adapter: ["aliases", "subject_ids", "default_scale", "recommended_scale"],
   subject: ["series", "aliases"],
+}
+// Fields each studio.save target accepts. Any other key fails instead of being dropped.
+const SAVE_FIELDS = {
+  recipe: ["id", "name", "model", "sequence", "prefix", "slots", "defaults", "params", "suffix_positive", "suppress_slots", "subject_ids"],
+  block: ["id", "name", "overlayable", "positive", "negative", "sequence", "slots", "defaults", "adapters", "loras", "layout", "subject_ids", "model_families"],
+  slot: ["id", "label", "shared", "selection", "allow_none", "none_label", "model_families", "default", "include_slots", "auto_attach", "subject_ids", "items", "move_item"],
+  item: ["id", "label", "positive", "negative", "loras", "slots", "index"],
+  adapter: ["id", "file", "label", "model", "default_scale", "recommended_scale", "aliases", "subject_ids", "prompt_sets", "default_sets", "acknowledge_sha256", "relink_to"],
+  subject: ["id", "name", "series", "aliases"],
+}
+// Fields of the objects nested in a saved asset.
+const MOUNT_FIELDS = ["slot_id", "mount_id", "label", "allow_none", "none_label", "default", "after_prompt", "pinned"]
+const NESTED_FIELDS = {
+  "slot mount": MOUNT_FIELDS, "inline slot": [...SAVE_FIELDS.slot, "mount_id", "pinned", "after_prompt"],
+  prefix: ["positive", "negative", "loras"], "word group": ["id", "label", "positive", "negative"],
+  "adapter binding": ["file", "scale", "use_sets", "weights", "enabled"],
+}
+function rejectUnknownKeys(input, allowed, label) {
+  if (input == null || typeof input !== "object" || Array.isArray(input)) fail(`${label} must be an object`)
+  const unknown = Object.keys(input).filter(key => !allowed.includes(key))
+  if (unknown.length) fail(`Unknown ${label} field(s): ${unknown.join(", ")}. Allowed: ${allowed.join(", ")}`)
+}
+function rejectUnknownEntries(list, label) {
+  if (Array.isArray(list)) for (const entry of list) rejectUnknownKeys(entry, NESTED_FIELDS[label], label)
+}
+// A recipe or part with a sequence keeps its words and slots there, so the older fields stay empty.
+// Passing an older field as empty is allowed, so a caller can clear it while it adds a sequence.
+function reconcileSequence(input, asset, label, cleared) {
+  if (!Array.isArray(asset.sequence)) return
+  const keys = Object.keys(cleared)
+  if (keys.some(key => owns(input, key) && !same(input[key], cleared[key]))) {
+    fail(`${label} with sequence cannot set ${keys.slice(0, -1).join(", ")} or ${keys.at(-1)}. Edit sequence entries instead`)
+  }
+  Object.assign(asset, cleared)
+}
+function orderLines(data, nodes, asset) {
+  return orderProjection(data, nodes, asset).map(row => `  ${row.label}${row.value ? `: ${row.value}` : ""}`)
 }
 // One edit of one detail field. A slot shown in every recipe needs None as its default, so that edit waits.
 function* editDetailField(data, args, caller) {

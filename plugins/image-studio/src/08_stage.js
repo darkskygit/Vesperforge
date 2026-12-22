@@ -7,10 +7,15 @@ function joinKindOf(sep) {
   return "custom"
 }
 
+const SEQUENCE_FIELDS = {
+  block: ["block_id"], slot: ["slot_id", "mount_id", "label", "allow_none", "none_label", "default", "pinned"],
+  inline: ["id", "label", "positive", "negative", "adapters", "loras"], run_prompt: [], overlays: [],
+}
 function normalizeSequenceNode(node, forBlock = false) {
   if (!node || typeof node !== "object" || Array.isArray(node)) fail("Sequence entries must be objects")
   const allowed = forBlock ? ["block", "slot", "inline"] : ["block", "slot", "inline", "run_prompt", "overlays"]
   if (!allowed.includes(node.kind)) fail(`Invalid sequence node kind '${node.kind}'`)
+  rejectUnknownKeys(node, ["kind", "join_before", "neg_join_before", "allow_repeat", ...SEQUENCE_FIELDS[node.kind]], `${node.kind} sequence entry`)
   const out = { kind: node.kind }
   if (node.join_before != null) {
     if (typeof node.join_before !== "string") fail("join_before must be text")

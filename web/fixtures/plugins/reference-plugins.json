@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "f420c984438ed020645e892ba6a740b569bd203481bba55608b9bccb4234e2d6",
+      "content_hash": "a2b1f09b208e762065d40abc3a9acf7864cbffd48cfbf59a092086e46dbb8ec2",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -123,9 +123,11 @@
                 "additionalProperties": false,
                 "properties": {
                   "adapter": {
+                    "description": "file, label, model, prompt_sets, default_sets",
                     "type": "object"
                   },
                   "block": {
+                    "description": "name, positive, negative, sequence, slots, adapters, layout",
                     "type": "object"
                   },
                   "change_id": {
@@ -138,6 +140,7 @@
                     "type": "array"
                   },
                   "item": {
+                    "description": "label, positive, negative, loras, slots",
                     "type": "object"
                   },
                   "keep": {
@@ -147,12 +150,15 @@
                     "type": "string"
                   },
                   "recipe": {
+                    "description": "name, model, sequence [{kind: inline(positive)|block(block_id)|slot(slot_id)|run_prompt}], params, defaults, prefix, slots, subject_ids",
                     "type": "object"
                   },
                   "slot": {
+                    "description": "label, selection, items, default, allow_none",
                     "type": "object"
                   },
                   "subject": {
+                    "description": "name, series, aliases",
                     "type": "object"
                   },
                   "target": {
@@ -10901,7 +10907,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "24 steps, CFG 4.0, euler",
             "seed_mode": "random",
             "selected": "",
             "single_model": null,
@@ -10971,15 +10976,6 @@
           "sampling_modified": false,
           "sampling_summary": "Random · 1 image · 24 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            }
-          ],
           "summary": "Enter a prompt or choose a slot with words",
           "vary_options": [],
           "vary_targets": [
@@ -16972,7 +16968,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "99 steps, CFG 4.0, euler",
             "seed_mode": "fixed",
             "selected": "",
             "single_model": null,
@@ -17221,189 +17216,6 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 99 steps",
           "show_notes": true,
-          "slot_rows": [
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": "style=analogue",
-              "key": "style",
-              "label": "Style",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "style",
-              "use_old_words": false,
-              "value": "analogue",
-              "varies": false
-            },
-            {
-              "badge": "pinned",
-              "depth": 0,
-              "edit": "character=mira",
-              "key": "character=mira",
-              "label": "Character · Mira",
-              "modified": false,
-              "path": "character",
-              "pinned": true,
-              "route": "item:character=mira",
-              "row_kind": "caption",
-              "scope": "recipe",
-              "shared": true,
-              "slot_ids": [
-                "character"
-              ],
-              "slot_label": "Character",
-              "value": "Mira"
-            },
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "outfit=coat",
-              "key": "character=mira/outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
-              "row_kind": "caption",
-              "slot_id": "outfit",
-              "slot_label": "Outfit",
-              "use_old_words": false,
-              "value": "Winter coat",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 1,
-              "edit": "hat=beret",
-              "key": "character=mira/outfit=coat/hat",
-              "label": "Hat",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Beret",
-                  "value": "beret"
-                },
-                {
-                  "label": "No hat",
-                  "value": "none"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "hat",
-              "use_old_words": false,
-              "value": "beret",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 2,
-              "edit": "emblem=star",
-              "key": "character=mira/outfit=coat/hat=beret/emblem",
-              "label": "Emblem",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Star",
-                  "value": "star"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "emblem",
-              "use_old_words": false,
-              "value": "star",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 1,
-              "edit": "action=reading",
-              "key": "character=mira/outfit=coat/action",
-              "label": "Action",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Reading",
-                  "value": "reading"
-                },
-                {
-                  "label": "Waiting",
-                  "value": "waiting"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "action",
-              "use_old_words": false,
-              "value": "reading",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": null,
-              "key": "scene",
-              "label": "Scene",
-              "modified": true,
-              "note": null,
-              "options": [
-                {
-                  "label": "Not added",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "scene",
-              "use_old_words": false,
-              "value": "",
-              "varies": false
-            }
-          ],
           "summary": "This model accepts at most 50 steps",
           "vary_options": [],
           "vary_targets": [
@@ -17721,7 +17533,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "24 steps, CFG 4.0, euler",
             "seed_mode": "fixed",
             "selected": "",
             "single_model": null,
@@ -17959,190 +17770,6 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": "style=analogue",
-              "key": "style",
-              "label": "Style",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "style",
-              "use_old_words": false,
-              "value": "analogue",
-              "varies": false
-            },
-            {
-              "badge": "pinned",
-              "depth": 0,
-              "edit": "character=mira",
-              "key": "character=mira",
-              "label": "Character · Mira",
-              "modified": false,
-              "path": "character",
-              "pinned": true,
-              "route": "item:character=mira",
-              "row_kind": "caption",
-              "scope": "recipe",
-              "shared": true,
-              "slot_ids": [
-                "character"
-              ],
-              "slot_label": "Character",
-              "value": "Mira"
-            },
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "outfit=coat",
-              "key": "character=mira/outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
-              "row_kind": "caption",
-              "slot_id": "outfit",
-              "slot_label": "Outfit",
-              "use_old_words": false,
-              "value": "Winter coat",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 1,
-              "edit": "hat=beret",
-              "key": "character=mira/outfit=coat/hat",
-              "label": "Hat",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Beret",
-                  "value": "beret"
-                },
-                {
-                  "label": "No hat",
-                  "value": "none"
-                }
-              ],
-              "orphan": null,
-              "row_kind": "single",
-              "slot_id": "hat",
-              "use_old_words": false,
-              "value": "beret",
-              "varies": true
-            },
-            {
-              "allow_none": true,
-              "depth": 2,
-              "edit": "emblem=star",
-              "key": "character=mira/outfit=coat/hat=beret/emblem",
-              "label": "Emblem",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Star",
-                  "value": "star"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "emblem",
-              "use_old_words": false,
-              "value": "star",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 1,
-              "edit": "action=reading",
-              "key": "character=mira/outfit=coat/action",
-              "label": "Action",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Reading",
-                  "value": "reading"
-                },
-                {
-                  "label": "Waiting",
-                  "value": "waiting"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "action",
-              "use_old_words": false,
-              "value": "reading",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": null,
-              "key": "scene",
-              "label": "Scene",
-              "modified": true,
-              "note": null,
-              "options": [
-                {
-                  "label": "Not added",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "scene",
-              "use_old_words": false,
-              "value": "",
-              "varies": false
-            }
-          ],
           "summary": "2 images",
           "vary_options": [
             {
@@ -20343,7 +19970,6 @@
                 "value": "pdd"
               }
             ],
-            "sampling_summary": "8 steps, pdd",
             "seed_mode": "fixed",
             "selected": "",
             "single_model": null,
@@ -20569,166 +20195,6 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 8 steps",
           "show_notes": true,
-          "slot_rows": [
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "character=mira",
-              "key": "character",
-              "label": "Character",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Mira",
-                  "value": "mira"
-                },
-                {
-                  "label": "Pip",
-                  "value": "pip"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "character",
-              "use_old_words": false,
-              "value": "mira",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 1,
-              "edit": "outfit=coat",
-              "key": "character=mira/outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
-              "row_kind": "caption",
-              "slot_id": "outfit",
-              "slot_label": "Outfit",
-              "use_old_words": false,
-              "value": "Winter coat",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 2,
-              "edit": "hat=beret",
-              "key": "character=mira/outfit=coat/hat",
-              "label": "Hat",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Beret",
-                  "value": "beret"
-                },
-                {
-                  "label": "No hat",
-                  "value": "none"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "hat",
-              "use_old_words": false,
-              "value": "beret",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 3,
-              "edit": "emblem=star",
-              "key": "character=mira/outfit=coat/hat=beret/emblem",
-              "label": "Emblem",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Star",
-                  "value": "star"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "emblem",
-              "use_old_words": false,
-              "value": "star",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 2,
-              "edit": "action=reading",
-              "key": "character=mira/outfit=coat/action",
-              "label": "Action",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Reading",
-                  "value": "reading"
-                },
-                {
-                  "label": "Waiting",
-                  "value": "waiting"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "action",
-              "use_old_words": false,
-              "value": "reading",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": null,
-              "key": "scene",
-              "label": "Scene",
-              "modified": true,
-              "note": null,
-              "options": [
-                {
-                  "label": "Not added",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "scene",
-              "use_old_words": false,
-              "value": "",
-              "varies": false
-            }
-          ],
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -22940,7 +22406,6 @@
             ]
           },
           "auto": false,
-          "can_open_in_create": false,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -22967,23 +22432,11 @@
           "more": true,
           "mounts": [
             {
-              "allow_none": false,
-              "default": [
-                "coat"
-              ],
               "item_labels": "Winter coat",
               "key": "outfit",
               "label": "Outfit",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
               "path": "character=mira / outfit",
               "slot_id": "outfit",
-              "summary": "1 item",
               "value": "Winter coat"
             }
           ],
@@ -22997,8 +22450,7 @@
           "set_rows": [],
           "subjects": [],
           "target": "item",
-          "title": "Character / Mira",
-          "used_in": ""
+          "title": "Character / Mira"
         },
         "library": {
           "adapter_total": 1,
@@ -24582,7 +24034,6 @@
             ]
           },
           "auto": false,
-          "can_open_in_create": true,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -24614,23 +24065,11 @@
           "more": true,
           "mounts": [
             {
-              "allow_none": true,
-              "default": [
-                "cafe"
-              ],
               "item_labels": "Rainy café",
               "key": "scene",
               "label": "Scene",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
               "path": "window / scene",
               "slot_id": "scene",
-              "summary": "1 item",
               "value": "Rainy café"
             }
           ],
@@ -24790,8 +24229,7 @@
             "mira"
           ],
           "target": "block",
-          "title": "Two at the window",
-          "used_in": ""
+          "title": "Two at the window"
         },
         "library": {
           "adapter_total": 2,
@@ -25144,7 +24582,6 @@
             "subject_ids": []
           },
           "auto": false,
-          "can_open_in_create": true,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -25185,8 +24622,7 @@
           "set_rows": [],
           "subjects": [],
           "target": "block",
-          "title": "Film lens",
-          "used_in": ""
+          "title": "Film lens"
         },
         "library": {
           "adapter_total": 2,
@@ -25563,7 +24999,6 @@
             "suppress_slots": []
           },
           "auto": false,
-          "can_open_in_create": true,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -25592,73 +25027,30 @@
           "more": true,
           "mounts": [
             {
-              "allow_none": true,
-              "default": [
-                "analogue"
-              ],
               "item_labels": "Analogue, Studio",
               "key": "style",
               "label": "Style",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
               "path": "portraits / style",
               "slot_id": "style",
-              "summary": "2 items",
               "value": "Analogue"
             },
             {
-              "allow_none": false,
-              "default": [
-                "mira"
-              ],
               "item_labels": "Mira, Pip",
               "key": "character",
               "label": "Character",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Mira",
-                  "value": "mira"
-                },
-                {
-                  "label": "Pip",
-                  "value": "pip"
-                }
-              ],
               "path": "portraits / character",
               "pinned": false,
               "slot_id": "character",
-              "summary": "2 items",
               "value": "Mira"
             },
             {
               "after_prompt": true,
-              "allow_none": true,
-              "default": [
-                "cafe"
-              ],
               "item_labels": "Rainy café",
               "key": "scene",
               "label": "Scene",
               "none_label": "Not added",
-              "options": [
-                {
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
               "path": "portraits / scene",
               "slot_id": "scene",
-              "summary": "1 item",
               "value": "Rainy café"
             }
           ],
@@ -25794,8 +25186,7 @@
             "mira"
           ],
           "target": "recipe",
-          "title": "Winter Portraits",
-          "used_in": ""
+          "title": "Winter Portraits"
         },
         "library": {
           "adapter_total": 2,
@@ -26087,7 +25478,6 @@
             "suppress_slots": []
           },
           "auto": false,
-          "can_open_in_create": true,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -26116,73 +25506,30 @@
           "more": true,
           "mounts": [
             {
-              "allow_none": true,
-              "default": [
-                "analogue"
-              ],
               "item_labels": "Analogue, Studio",
               "key": "style",
               "label": "Style",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
               "path": "portraits / style",
               "slot_id": "style",
-              "summary": "2 items",
               "value": "Analogue"
             },
             {
-              "allow_none": false,
-              "default": [
-                "mira"
-              ],
               "item_labels": "Mira, Pip",
               "key": "character",
               "label": "Character",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Mira",
-                  "value": "mira"
-                },
-                {
-                  "label": "Pip",
-                  "value": "pip"
-                }
-              ],
               "path": "portraits / character",
               "pinned": false,
               "slot_id": "character",
-              "summary": "2 items",
               "value": "Mira"
             },
             {
               "after_prompt": true,
-              "allow_none": true,
-              "default": [
-                "cafe"
-              ],
               "item_labels": "Rainy café",
               "key": "scene",
               "label": "Scene",
               "none_label": "Not added",
-              "options": [
-                {
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
               "path": "portraits / scene",
               "slot_id": "scene",
-              "summary": "1 item",
               "value": "Rainy café"
             }
           ],
@@ -26318,8 +25665,7 @@
             "mira"
           ],
           "target": "recipe",
-          "title": "Winter Portraits",
-          "used_in": ""
+          "title": "Winter Portraits"
         },
         "library": {
           "adapter_total": 2,
@@ -26980,7 +26326,6 @@
             ]
           },
           "auto": false,
-          "can_open_in_create": false,
           "default_options": [
             {
               "label": "Analogue",
@@ -27118,8 +26463,7 @@
             "mira"
           ],
           "target": "slot",
-          "title": "Style",
-          "used_in": "Fixed Steps, Pinned Portrait, Winter Portraits, Two at the window"
+          "title": "Style"
         },
         "library": {
           "adapter_total": 2,
@@ -27899,7 +27243,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "24 steps, CFG 4.0, euler",
             "seed_mode": "fixed",
             "selected": "",
             "single_model": null,
@@ -28012,52 +27355,6 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": true,
-          "slot_rows": [
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": null,
-              "key": "accessory",
-              "label": "Accessories",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Scarf",
-                  "value": "scarf"
-                },
-                {
-                  "badge": "default",
-                  "label": "Gloves",
-                  "value": "gloves"
-                },
-                {
-                  "label": "Lapel pin",
-                  "value": "pin"
-                }
-              ],
-              "row_kind": "multi",
-              "slot_id": "accessory",
-              "use_old_words": false,
-              "value": [
-                "scarf",
-                "gloves"
-              ],
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            }
-          ],
           "summary": "Choose what to vary",
           "vary_options": [],
           "vary_targets": [
@@ -28351,7 +27648,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "24 steps, CFG 4.0, euler",
             "seed_mode": "fixed",
             "selected": "",
             "single_model": null,
@@ -28583,189 +27879,6 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": "style=analogue",
-              "key": "style",
-              "label": "Style",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "style",
-              "use_old_words": false,
-              "value": "analogue",
-              "varies": false
-            },
-            {
-              "badge": "pinned",
-              "depth": 0,
-              "edit": "character=mira",
-              "key": "character=mira",
-              "label": "Character · Mira",
-              "modified": false,
-              "path": "character",
-              "pinned": true,
-              "route": "item:character=mira",
-              "row_kind": "caption",
-              "scope": "recipe",
-              "shared": true,
-              "slot_ids": [
-                "character"
-              ],
-              "slot_label": "Character",
-              "value": "Mira"
-            },
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "outfit=coat",
-              "key": "character=mira/outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
-              "row_kind": "caption",
-              "slot_id": "outfit",
-              "slot_label": "Outfit",
-              "use_old_words": false,
-              "value": "Winter coat",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 1,
-              "edit": "hat=beret",
-              "key": "character=mira/outfit=coat/hat",
-              "label": "Hat",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Beret",
-                  "value": "beret"
-                },
-                {
-                  "label": "No hat",
-                  "value": "none"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "hat",
-              "use_old_words": false,
-              "value": "beret",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 2,
-              "edit": "emblem=star",
-              "key": "character=mira/outfit=coat/hat=beret/emblem",
-              "label": "Emblem",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Star",
-                  "value": "star"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "emblem",
-              "use_old_words": false,
-              "value": "star",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 1,
-              "edit": "action=reading",
-              "key": "character=mira/outfit=coat/action",
-              "label": "Action",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Reading",
-                  "value": "reading"
-                },
-                {
-                  "label": "Waiting",
-                  "value": "waiting"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "action",
-              "use_old_words": false,
-              "value": "reading",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": null,
-              "key": "scene",
-              "label": "Scene",
-              "modified": true,
-              "note": null,
-              "options": [
-                {
-                  "label": "Not added",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "scene",
-              "use_old_words": false,
-              "value": "",
-              "varies": false
-            }
-          ],
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -29080,7 +28193,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "24 steps, CFG 4.0, euler",
             "seed_mode": "fixed",
             "selected": "image-model",
             "single_model": null,
@@ -29358,203 +28470,6 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": true,
-          "slot_rows": [
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": "style=analogue",
-              "key": "style",
-              "label": "Style",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "style",
-              "use_old_words": false,
-              "value": "analogue",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "character=mira",
-              "key": "character",
-              "label": "Character",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Mira",
-                  "value": "mira"
-                },
-                {
-                  "label": "Pip",
-                  "value": "pip"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "character",
-              "use_old_words": false,
-              "value": "mira",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 1,
-              "edit": "outfit=coat",
-              "key": "character=mira/outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": "Changed since #1",
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "outfit",
-              "use_old_words": true,
-              "value": "coat",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 2,
-              "edit": "hat=beret",
-              "key": "character=mira/outfit=coat/hat",
-              "label": "Hat",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Beret",
-                  "value": "beret"
-                },
-                {
-                  "label": "No hat",
-                  "value": "none"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "hat",
-              "use_old_words": false,
-              "value": "beret",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 3,
-              "edit": "emblem=star",
-              "key": "character=mira/outfit=coat/hat=beret/emblem",
-              "label": "Emblem",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Star",
-                  "value": "star"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "emblem",
-              "use_old_words": false,
-              "value": "star",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 2,
-              "edit": "action=reading",
-              "key": "character=mira/outfit=coat/action",
-              "label": "Action",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Reading",
-                  "value": "reading"
-                },
-                {
-                  "label": "Waiting",
-                  "value": "waiting"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "action",
-              "use_old_words": false,
-              "value": "reading",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": null,
-              "key": "scene",
-              "label": "Scene",
-              "modified": true,
-              "note": "Deleted since #1: Scene · Night market",
-              "options": [
-                {
-                  "label": "Not added",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Rainy café",
-                  "value": "cafe"
-                }
-              ],
-              "orphan": {
-                "can_recreate": true,
-                "depth": 0,
-                "detail": "paper lanterns",
-                "key": "orphan:scene=market",
-                "label": "Scene · Night market",
-                "note": "Deleted since #1",
-                "row_kind": "orphan_field"
-              },
-              "row_kind": "single",
-              "slot_id": "scene",
-              "use_old_words": false,
-              "value": "",
-              "varies": false
-            }
-          ],
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -30784,7 +29699,6 @@
             "suppress_slots": []
           },
           "auto": true,
-          "can_open_in_create": true,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -30809,27 +29723,11 @@
           "more": true,
           "mounts": [
             {
-              "allow_none": false,
-              "default": [
-                "coat"
-              ],
               "item_labels": "Rain coat, Cape",
               "key": "outfit",
               "label": "Outfit",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Rain coat",
-                  "value": "coat"
-                },
-                {
-                  "label": "Cape",
-                  "value": "cape"
-                }
-              ],
               "path": "r12 / outfit",
               "slot_id": "outfit",
-              "summary": "2 items",
               "value": "Rain coat"
             }
           ],
@@ -30909,8 +29807,7 @@
           "set_rows": [],
           "subjects": [],
           "target": "recipe",
-          "title": "R12 Harbor",
-          "used_in": ""
+          "title": "R12 Harbor"
         },
         "gallery": {
           "images": null
@@ -31166,7 +30063,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "28 steps, CFG 1.0, euler",
             "seed_mode": "random",
             "selected": "",
             "single_model": "anima-turbo",
@@ -31255,40 +30151,6 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 4 images · 28 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "outfit=coat",
-              "key": "outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Rain coat",
-                  "value": "coat"
-                },
-                {
-                  "label": "Cape",
-                  "value": "cape"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "outfit",
-              "use_old_words": false,
-              "value": "coat",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            }
-          ],
           "summary": "4 images",
           "vary_options": [],
           "vary_targets": [
@@ -33336,7 +32198,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "28 steps, CFG 1.0, euler",
             "seed_mode": "random",
             "selected": "",
             "single_model": "anima-turbo",
@@ -33429,40 +32290,6 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 1 image · 28 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "outfit=coat",
-              "key": "outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Rain coat",
-                  "value": "coat"
-                },
-                {
-                  "label": "Cape",
-                  "value": "cape"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "outfit",
-              "use_old_words": false,
-              "value": "coat",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            }
-          ],
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -36968,7 +35795,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "28 steps, CFG 1.0, euler",
             "seed_mode": "random",
             "selected": "",
             "single_model": null,
@@ -37036,15 +35862,6 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 2 images · 28 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            }
-          ],
           "summary": "2 images",
           "vary_options": [],
           "vary_targets": [
@@ -39887,7 +38704,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "28 steps, CFG 1.0, euler",
             "seed_mode": "random",
             "selected": "",
             "single_model": "anima-turbo",
@@ -39978,40 +38794,6 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 1 image · 28 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "outfit=coat",
-              "key": "outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Rain coat",
-                  "value": "coat"
-                },
-                {
-                  "label": "Cape",
-                  "value": "cape"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "outfit",
-              "use_old_words": false,
-              "value": "coat",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            }
-          ],
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -43258,7 +42040,7 @@
         "events": [
           {
             "entity_id": "switch.fan",
-            "id": 85,
+            "id": 86,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43273,7 +42055,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 84,
+            "id": 85,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43288,7 +42070,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 83,
+            "id": 84,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43303,7 +42085,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 82,
+            "id": 83,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43318,7 +42100,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 81,
+            "id": 82,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43333,7 +42115,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 80,
+            "id": 81,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43348,7 +42130,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 79,
+            "id": 80,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43363,7 +42145,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 78,
+            "id": 79,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43378,7 +42160,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 77,
+            "id": 78,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43393,7 +42175,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 76,
+            "id": 77,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43408,7 +42190,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 75,
+            "id": 76,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43423,7 +42205,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 74,
+            "id": 75,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43438,7 +42220,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 73,
+            "id": 74,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43453,7 +42235,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 72,
+            "id": 73,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43468,7 +42250,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 71,
+            "id": 72,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43483,7 +42265,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 70,
+            "id": 71,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43498,7 +42280,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 69,
+            "id": 70,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43513,7 +42295,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 68,
+            "id": 69,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43528,7 +42310,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 67,
+            "id": 68,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43543,7 +42325,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 66,
+            "id": 67,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43558,7 +42340,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 65,
+            "id": 66,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43573,7 +42355,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 64,
+            "id": 65,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43588,7 +42370,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 63,
+            "id": 64,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43603,7 +42385,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 62,
+            "id": 63,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43618,7 +42400,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 61,
+            "id": 62,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43633,7 +42415,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 60,
+            "id": 61,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43648,7 +42430,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 59,
+            "id": 60,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43663,7 +42445,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 58,
+            "id": 59,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43678,7 +42460,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 57,
+            "id": 58,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43693,7 +42475,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 56,
+            "id": 57,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43708,7 +42490,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 55,
+            "id": 56,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43723,7 +42505,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 54,
+            "id": 55,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43738,7 +42520,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 53,
+            "id": 54,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43753,7 +42535,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 52,
+            "id": 53,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43768,7 +42550,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 51,
+            "id": 52,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43783,7 +42565,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 50,
+            "id": 51,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43798,7 +42580,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 49,
+            "id": 50,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43813,7 +42595,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 48,
+            "id": 49,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43828,7 +42610,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 47,
+            "id": 48,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43843,7 +42625,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 46,
+            "id": 47,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43858,7 +42640,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 45,
+            "id": 46,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43873,7 +42655,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 44,
+            "id": 45,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43888,7 +42670,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 43,
+            "id": 44,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43903,7 +42685,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 42,
+            "id": 43,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43918,7 +42700,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 41,
+            "id": 42,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -43933,7 +42715,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 40,
+            "id": 41,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -43948,7 +42730,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 39,
+            "id": 40,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -43963,7 +42745,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 38,
+            "id": 39,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -43978,7 +42760,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 37,
+            "id": 38,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -43993,7 +42775,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 36,
+            "id": 37,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -44008,7 +42790,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 35,
+            "id": 36,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -44023,7 +42805,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 34,
+            "id": 35,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -44038,7 +42820,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 33,
+            "id": 34,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -44053,7 +42835,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 32,
+            "id": 33,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -44068,7 +42850,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 31,
+            "id": 32,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -44083,7 +42865,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 30,
+            "id": 31,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -44098,7 +42880,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 29,
+            "id": 30,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -44113,7 +42895,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 28,
+            "id": 29,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -44128,7 +42910,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 27,
+            "id": 28,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -44143,7 +42925,7 @@
           },
           {
             "entity_id": "light.counter",
-            "id": 26,
+            "id": 27,
             "payload": {
               "icon": "sun",
               "id": "light.counter",
@@ -44158,7 +42940,7 @@
           },
           {
             "entity_id": "switch.fan",
-            "id": 25,
+            "id": 26,
             "payload": {
               "icon": "power",
               "id": "switch.fan",
@@ -44173,7 +42955,7 @@
           },
           {
             "entity_id": "light.floor",
-            "id": 24,
+            "id": 25,
             "payload": {
               "icon": "sun",
               "id": "light.floor",
@@ -44188,7 +42970,7 @@
           },
           {
             "entity_id": "light.hall",
-            "id": 23,
+            "id": 24,
             "payload": {
               "icon": "sun",
               "id": "light.hall",
@@ -44203,7 +42985,7 @@
           },
           {
             "entity_id": "lock.front_door",
-            "id": 22,
+            "id": 23,
             "payload": {
               "icon": "lock",
               "id": "lock.front_door",
@@ -44376,7 +43158,6 @@
             "suppress_slots": []
           },
           "auto": true,
-          "can_open_in_create": true,
           "default_options": [],
           "errors": [],
           "everywhere": [],
@@ -44405,77 +43186,30 @@
           "more": true,
           "mounts": [
             {
-              "allow_none": true,
-              "default": [
-                "analogue"
-              ],
               "item_labels": "Analogue, Studio",
               "key": "style",
               "label": "Style",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
               "path": "portraits / style",
               "slot_id": "style",
-              "summary": "2 items",
               "value": "Analogue"
             },
             {
-              "allow_none": false,
-              "default": [
-                "mira"
-              ],
               "item_labels": "Mira, Pip",
               "key": "character",
               "label": "Character",
-              "none_label": "None",
-              "options": [
-                {
-                  "label": "Mira",
-                  "value": "mira"
-                },
-                {
-                  "label": "Pip",
-                  "value": "pip"
-                }
-              ],
               "path": "portraits / character",
               "pinned": false,
               "slot_id": "character",
-              "summary": "2 items",
               "value": "Mira"
             },
             {
               "after_prompt": true,
-              "allow_none": true,
-              "default": [
-                "cafe"
-              ],
               "item_labels": "Rainy café, Night market",
               "key": "scene",
               "label": "Scene",
               "none_label": "Not added",
-              "options": [
-                {
-                  "label": "Rainy café",
-                  "value": "cafe"
-                },
-                {
-                  "label": "Night market",
-                  "value": "market"
-                }
-              ],
               "path": "portraits / scene",
               "slot_id": "scene",
-              "summary": "2 items",
               "value": "Rainy café"
             }
           ],
@@ -44609,8 +43343,7 @@
           "set_rows": [],
           "subjects": [],
           "target": "recipe",
-          "title": "Winter Portraits",
-          "used_in": ""
+          "title": "Winter Portraits"
         },
         "gallery": {
           "images": null
@@ -44986,7 +43719,6 @@
                 "value": "er_sde"
               }
             ],
-            "sampling_summary": "24 steps, CFG 4.0, euler",
             "seed_mode": "fixed",
             "selected": "",
             "single_model": null,
@@ -45226,199 +43958,6 @@
           "sampling_modified": false,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
-          "slot_rows": [
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": "style=analogue",
-              "key": "style",
-              "label": "Style",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Analogue",
-                  "value": "analogue"
-                },
-                {
-                  "label": "Studio",
-                  "value": "studio"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "style",
-              "use_old_words": false,
-              "value": "analogue",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 0,
-              "edit": "character=mira",
-              "key": "character",
-              "label": "Character",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Mira",
-                  "value": "mira"
-                },
-                {
-                  "label": "Pip",
-                  "value": "pip"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "character",
-              "use_old_words": false,
-              "value": "mira",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 1,
-              "edit": "outfit=coat",
-              "key": "character=mira/outfit",
-              "label": "Outfit",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Winter coat",
-                  "value": "coat"
-                }
-              ],
-              "row_kind": "caption",
-              "slot_id": "outfit",
-              "slot_label": "Outfit",
-              "use_old_words": false,
-              "value": "Winter coat",
-              "varies": false
-            },
-            {
-              "allow_none": false,
-              "depth": 2,
-              "edit": "hat=beret",
-              "key": "character=mira/outfit=coat/hat",
-              "label": "Hat",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "badge": "default",
-                  "label": "Beret",
-                  "value": "beret"
-                },
-                {
-                  "label": "No hat",
-                  "value": "none"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "hat",
-              "use_old_words": false,
-              "value": "beret",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 3,
-              "edit": "emblem=star",
-              "key": "character=mira/outfit=coat/hat=beret/emblem",
-              "label": "Emblem",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Star",
-                  "value": "star"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "emblem",
-              "use_old_words": false,
-              "value": "star",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 2,
-              "edit": "action=reading",
-              "key": "character=mira/outfit=coat/action",
-              "label": "Action",
-              "modified": false,
-              "note": null,
-              "options": [
-                {
-                  "label": "None",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Reading",
-                  "value": "reading"
-                },
-                {
-                  "label": "Waiting",
-                  "value": "waiting"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "action",
-              "use_old_words": false,
-              "value": "reading",
-              "varies": false
-            },
-            {
-              "depth": 0,
-              "key": "prompt",
-              "label": "Prompt",
-              "row_kind": "prompt",
-              "varies": false
-            },
-            {
-              "allow_none": true,
-              "depth": 0,
-              "edit": "scene=market",
-              "key": "scene",
-              "label": "Scene",
-              "modified": true,
-              "note": null,
-              "options": [
-                {
-                  "label": "Not added",
-                  "value": ""
-                },
-                {
-                  "badge": "default",
-                  "label": "Rainy café",
-                  "value": "cafe"
-                },
-                {
-                  "label": "Night market",
-                  "value": "market"
-                }
-              ],
-              "row_kind": "single",
-              "slot_id": "scene",
-              "use_old_words": false,
-              "value": "market",
-              "varies": false
-            }
-          ],
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [

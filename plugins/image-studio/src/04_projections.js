@@ -212,7 +212,7 @@ function* workbenchProjection(data, catalog) {
     report = yield* planItems(generated)
   } catch (error) {
     report = { valid: false, reports: [], issues: [issue(error.message, "", "error")] }
-    resolved ??= { request: {}, params: {}, active: [], adapters: [], slot_rows: [{ key: "prompt", row_kind: "prompt" }], build: [] }
+    resolved ??= { request: {}, params: {}, active: [], adapters: [], build: [] }
   }
   let issues = report.issues.map(issueActions)
   if (catalog.error) issues = [issue(catalog.error, "", "error"), ...issues]
@@ -284,7 +284,7 @@ function* workbenchProjection(data, catalog) {
     },
     controls, adapter_rows: adapterRows,
     catalog_incomplete: catalog.loras_complete === false,
-    slot_rows: resolved.slot_rows, build: buildRows,
+    build: buildRows,
     positive: resolved.request.prompt, negative: resolved.request.negative_prompt,
     vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
     vary_text: draft.vary?.values?.join(selectedTarget === "prompt" ? " | " : ", ") ?? "",
@@ -461,9 +461,6 @@ function* detail(data, args, catalog) {
       ...imageDetailLayout(provenance),
     }
     shownImageState = value
-  } else if (target === "new_item") {
-    const slot = assetPath(data, path, "slot")
-    value = { target, path, label: `New item in ${slot.label}` }
   } else if (target === "subject") {
     catalog ??= yield* imageCatalog(true)
     const row = assetPath(data, path, "subject")
@@ -528,12 +525,9 @@ function* detail(data, args, catalog) {
       const itemOptions = slot?.items.map(item => ({ label: item.label, value: item.id })) ?? []
       return {
         ...mount, label: mount.label ?? slot?.label ?? mount.slot_id, key: mountId(mount),
-        summary: `${itemOptions.length} ${itemOptions.length === 1 ? "item" : "items"}`,
         item_labels: itemOptions.map(item => item.label).join(", "),
         value: itemOptions.filter(item => (mount.default ?? slot?.default ?? []).includes(item.value)).map(item => item.label).join(", "),
         path: `${row.key} / ${mountId(mount)}`,
-        default: mount.default ?? slot?.default ?? [], none_label: mount.none_label ?? slot?.none_label ?? "None",
-        allow_none: mount.allow_none ?? slot?.allow_none, options: itemOptions,
       }
     })
     const items = asset.items?.map((item, index) => ({
@@ -544,7 +538,7 @@ function* detail(data, args, catalog) {
     }))
     value = {
       target, path, route: `${target}:${row.key}`, label: row.label, asset, mounts, items, adapter_rows: adapterRows,
-      key: row.key, can_open_in_create: target === "recipe" || target === "block",
+      key: row.key,
       fields: detailFieldsProjection(target, asset),
       subjects: asset.subject_ids ?? [],
       links: assetLinksProjection(data, catalog, target, row, asset),
@@ -552,8 +546,6 @@ function* detail(data, args, catalog) {
         : (target === "block" && Array.isArray(asset.sequence) ? orderProjection(data, asset.sequence, asset) : []),
       everywhere: target === "recipe" ? everywhereProjection(data, asset, catalog) : [],
       regions: target === "block" ? blockDetailRegions(data, asset) : [],
-      used_in: target === "slot" ? mountedIn(data, row.id).join(", ")
-        : target === "block" ? blockMountedIn(data, row.id).join(", ") : "",
       title: target === "item" ? row.path : row.label,
       parent_slot: target === "item" ? row.doc.value.id : null,
       default_options: asset.items?.map(item => ({ label: item.label, value: item.id })) ?? [],

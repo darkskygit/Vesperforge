@@ -1006,7 +1006,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         state["live_state"]["workbench"]["positive"].as_str().is_some_and(|text| text.contains("paper lanterns"))
     ).await;
     let workbench = &full["live_state"]["workbench"];
-    assert!(workbench["slot_rows"].as_array().unwrap().iter().any(|row| row["depth"] == 3));
+    assert!(workbench["rows"].as_array().unwrap().iter().any(|row| row["depth"] == 3));
     assert_eq!(workbench["ready"], true);
     let adapter_rows = workbench["adapter_rows"].as_array().unwrap();
     assert_eq!(adapter_rows.iter().map(|row| row["row_kind"].as_str().unwrap()).collect::<Vec<_>>(),
@@ -1072,10 +1072,10 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let restored = studio_view(&kernel, &addr, |state|
         state["live_state"]["workbench"]["draft"]["locked_from_image"] == "#1"
     ).await;
-    assert!(restored["live_state"]["workbench"]["slot_rows"].as_array().unwrap().iter()
-        .any(|row| row["orphan"].is_object() || row["row_kind"] == "orphan_field"));
-    let modified: Vec<_> = restored["live_state"]["workbench"]["slot_rows"].as_array().unwrap().iter()
-        .filter(|row| row["modified"] == true).map(|row| row["label"].clone()).collect();
+    assert!(restored["live_state"]["workbench"]["rows"].as_array().unwrap().iter()
+        .any(|row| row["note"]["action"]["op"] == "dismiss_orphan" || row["row_kind"] == "orphan_field"));
+    let modified: Vec<_> = restored["live_state"]["workbench"]["rows"].as_array().unwrap().iter()
+        .filter(|row| row["modified"] == true && row["row_kind"] != "orphan_field").map(|row| row["label"].clone()).collect();
     assert_eq!(modified, [json!("Scene")]);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"image","path":hash}})).await;
     let image = kernel.global_plugin_view_state(STUDIO).await.unwrap();
@@ -1221,7 +1221,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"accessories"})).await;
     let multi = studio_view(&kernel, &addr, |state|
-        state["live_state"]["workbench"]["slot_rows"][0]["row_kind"] == "multi"
+        state["live_state"]["workbench"]["rows"][0]["row_kind"] == "multi"
     ).await;
     kernel.dispatch(KernelCommand::Prompt {
         addr: addr.clone(), op: OpId("studio-agent-edit".into()), content: vec![ContentPart::Text {
@@ -1255,6 +1255,31 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(docs.get("adapters", "film").unwrap().unwrap(), profile_before);
     assert!(docs.get("workbench", "draft-collision-0").unwrap().unwrap().value
         ["adapter_overrides"].get("fixture.safetensors").is_some());
+
+    let unknown = kernel.global_plugin_ui_call(STUDIO.into(), vf_harness::kernel::plugin_views::UiCall {
+        tool: "studio.save".into(), op_id: "unknown-recipe-field".into(),
+        args: json!({"target":"recipe","recipe":{"name":"Dusk","description":"warm dusk street"}}),
+        confirmed: true,
+    }).await.unwrap();
+    assert_eq!(unknown["is_error"], true, "{unknown}");
+    assert!(unknown["content"].as_str().unwrap().contains(
+        "Unknown recipe field(s): description. Allowed: id, name, model, sequence, prefix, slots"), "{unknown}");
+    assert!(docs.get("recipes", "dusk").unwrap().is_none());
+    let entry = kernel.global_plugin_ui_call(STUDIO.into(), vf_harness::kernel::plugin_views::UiCall {
+        tool: "studio.save".into(), op_id: "unknown-sequence-field".into(),
+        args: json!({"target":"recipe","recipe":{"name":"Dusk","sequence":[{"kind":"inline","prompt":"warm dusk street"}]}}),
+        confirmed: true,
+    }).await.unwrap();
+    assert_eq!(entry["is_error"], true, "{entry}");
+    assert!(entry["content"].as_str().unwrap().contains(
+        "Unknown inline sequence entry field(s): prompt. Allowed: kind, join_before, neg_join_before, allow_repeat, id, label, positive"), "{entry}");
+    assert!(docs.get("recipes", "dusk").unwrap().is_none());
+    studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","recipe":{"name":"Dusk","sequence":[
+        {"kind":"inline","positive":"warm dusk street"},{"kind":"slot","slot_id":"scene"},{"kind":"run_prompt"}
+    ]}})).await;
+    let read = studio_call(&kernel, &mut serial, "read", json!({"section":"recipes","path":"Dusk"})).await;
+    let read = read["content"].as_str().unwrap();
+    assert!(read.contains("  Text: warm dusk street\n  Slot · Scene") && read.ends_with("  This run"), "{read}");
 
     let ha = reference_view(&kernel, &addr, HOME,
         async || kernel.plugin_view_state(&addr.session, HOME).await,

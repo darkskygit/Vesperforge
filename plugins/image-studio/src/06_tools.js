@@ -335,15 +335,16 @@ function* keepImages(args, sessionUid = null) {
   return { content: images.map(image => `${image.label} ${args.keep ? "kept" : "unkept"}`).join("\n") }
 }
 
-function* saveTool(data, args, caller, options = {}) {
+function* saveTool(data, args, caller) {
   if (args.target === "keep") return yield* keepImages(args)
   if (args.target === "undo") return yield* undoChange(data, args.change_id, caller)
+  if (owns(SAVE_FIELDS, args.target)) rejectUnknownKeys(args[args.target] ?? {}, SAVE_FIELDS[args.target], args.target)
   const mutation = new Mutation(data)
   let change
   switch (args.target) {
-    case "recipe": change = saveRecipe(mutation, args, options); break
-    case "block": change = saveBlock(mutation, args, options); break
-    case "item": change = saveItem(mutation, args, options); break
+    case "recipe": change = saveRecipe(mutation, args); break
+    case "block": change = saveBlock(mutation, args); break
+    case "item": change = saveItem(mutation, args); break
     case "slot": {
       const input = args.slot ?? {}
       const row = findOrCreate(data, args.path ?? input.id, "slots", input.label)
@@ -506,15 +507,19 @@ function* readTool(data, args, sessionUid = null) {
       : documents(data, "blocks").map(row => row.doc.value)
     for (const block of blocks) {
       lines.push(`${block.name} (${block.id})${block.overlayable ? " · shown in Create" : ""}`)
-      if (block.positive) lines.push(`  ${block.positive.split("\n")[0]}`)
-      for (const mount of block.slots ?? []) lines.push(`  slot: ${mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id}`)
+      if (Array.isArray(block.sequence)) lines.push(...orderLines(data, block.sequence, block))
+      else {
+        if (block.positive) lines.push(`  ${block.positive.split("\n")[0]}`)
+        for (const mount of block.slots ?? []) lines.push(`  slot: ${mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id}`)
+      }
     }
   }
   if (section === "recipes") {
     const recipes = args.path ? [recipeByName(data, args.path)] : documents(data, "recipes").map(row => row.doc.value)
     for (const recipe of recipes) {
       lines.push(`${recipe.name} (${recipe.id})${recipe.model ? ` · ${recipe.model}` : ""}`)
-      for (const mount of recipe.slots) lines.push(`  ${mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id}${mount.pinned ? " · pinned" : ""}`)
+      if (Array.isArray(recipe.sequence)) lines.push(...orderLines(data, recipe.sequence, recipe))
+      else for (const mount of recipe.slots) lines.push(`  ${mount.label ?? data.slots[mount.slot_id]?.value.label ?? mount.slot_id}${mount.pinned ? " · pinned" : ""}`)
     }
   }
   if (section === "slots" || args.path && section === "overview") {
