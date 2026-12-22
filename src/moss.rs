@@ -18,6 +18,34 @@ use crate::moss_lora::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Encode a MOSS prompt, including the chat wrapper for plain text.
+pub fn encode_prompt(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Vec<u32>> {
+    let formatted;
+    let text = if text.starts_with("<|im_start|>") {
+        text
+    } else {
+        formatted = format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            text.trim()
+        );
+        &formatted
+    };
+    let mut untruncated;
+    let tokenizer = if tokenizer.get_truncation().is_some() {
+        untruncated = tokenizer.clone();
+        untruncated.with_truncation(None)?;
+        &untruncated
+    } else {
+        tokenizer
+    };
+    let encoding = tokenizer.encode(text, false)?;
+    let ids = encoding.get_ids();
+    if ids.is_empty() {
+        return Err("Image prompt must contain tokens".into());
+    }
+    Ok(ids.to_vec())
+}
+
 /// Default number of DiT blocks executed per `MossRun::advance` slice (`~250 ms` on Apple Silicon).
 pub const DEFAULT_MOSS_MAX_BLOCKS: usize = 6;
 
@@ -514,10 +542,9 @@ impl MossConditioning {
         guidance: f32,
     ) -> Result<Self> {
         if positive.is_empty()
-            || positive.len() > 4096
             || !guidance.is_finite()
             || guidance < 0.0
-            || (guidance != 1.0 && (negative.is_empty() || negative.len() > 4096))
+            || (guidance != 1.0 && negative.is_empty())
         {
             return Err("Invalid MOSS text conditioning inputs".into());
         }
@@ -1430,10 +1457,9 @@ fn validate_request(input: &ImageRequest<'_>, options: DenoiseOptions) -> Result
         .into_iter()
         .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
         || input.positive.is_empty()
-        || input.positive.len() > 4096
         || !input.guidance.is_finite()
         || input.guidance < 0.0
-        || (input.guidance != 1.0 && (input.negative.is_empty() || input.negative.len() > 4096))
+        || (input.guidance != 1.0 && input.negative.is_empty())
         || input
             .skip_unconditional
             .is_some_and(|index| !(0..42).contains(&index))
@@ -1624,6 +1650,36 @@ fn collect_dit_loadable_tensors(header: &crate::moss_lora::SafetensorsHeader) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_prompt_keeps_all_tokens_and_chat_markers() {
+        let mut tokenizer = tokenizers::Tokenizer::from_bytes(br#"{
+            "version":"1.0",
+            "pre_tokenizer":{"type":"WhitespaceSplit"},
+            "model":{"type":"WordLevel","vocab":{
+                "[UNK]":0,"<|im_start|>user":1,"test":2,"last<|im_end|>":3,
+                "<|im_start|>assistant":4,"<think>":5
+            },"unk_token":"[UNK]"}
+        }"#)
+        .unwrap();
+        tokenizer
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: 512,
+                ..Default::default()
+            }))
+            .unwrap();
+
+        for count in [768, 1024, 4097] {
+            let body = format!("{}last", "test ".repeat(count));
+            let mut expected = vec![1];
+            expected.extend(std::iter::repeat_n(2, count));
+            expected.extend([3, 4, 5]);
+            assert_eq!(encode_prompt(&tokenizer, &body).unwrap(), expected);
+            let wrapped = format!("<|im_start|>user\n{body}<|im_end|>\n<|im_start|>assistant\n<think>\n");
+            assert_eq!(encode_prompt(&tokenizer, &wrapped).unwrap(), expected);
+        }
+        assert_eq!(tokenizer.get_truncation().unwrap().max_length, 512);
+    }
 
     fn write_test_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
         let mut header_map = serde_json::Map::new();

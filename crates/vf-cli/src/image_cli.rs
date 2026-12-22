@@ -33,7 +33,7 @@ use vesperforge::krea2::{
 };
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImageReceipt, ImageRequest,
-    MossSampler, generate_with_options_and_loras, sgm_uniform_sigmas, validate_sigmas,
+    MossSampler, encode_prompt, generate_with_options_and_loras, sgm_uniform_sigmas, validate_sigmas,
 };
 use vesperforge::moss_lora::{
     MossLoraLayer, SafetensorsHeader, TargetModel, normalize_lora_layers,
@@ -684,25 +684,6 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
         Command::Run(options) => Ok(Some(options)),
         Command::Help | Command::Version => Ok(None),
     }
-}
-
-fn prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
-    let formatted = if text.starts_with("<|im_start|>") {
-        text.to_owned()
-    } else {
-        format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
-            text.trim()
-        )
-    };
-    let ids = tokenizer
-        .encode(formatted.as_str(), false)?
-        .get_ids()
-        .to_vec();
-    if ids.is_empty() || ids.len() > 4096 {
-        return Err("MOSS conditioning requires 1 to 4096 tokens".into());
-    }
-    Ok(ids)
 }
 
 fn sigmas(steps: usize, shift: f32) -> Vec<f32> {
@@ -1457,10 +1438,10 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
     let tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| format!("Load {}: {e}", tokenizer_path.display()))?;
-    let positive = prompt_ids(&tokenizer, prompt)?;
+    let positive = encode_prompt(&tokenizer, prompt)?;
     let negative_prompt = options.negative.as_deref().unwrap_or("");
     let negative = if guidance != 1.0 {
-        prompt_ids(&tokenizer, negative_prompt)?
+        encode_prompt(&tokenizer, negative_prompt)?
     } else {
         Vec::new()
     };

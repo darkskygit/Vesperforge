@@ -44,7 +44,7 @@ use vesperforge::{
     precision::{self, Plan, PrecisionMode},
     moss::{
         DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossConditioning,
-        MossModel, MossRunRequest, OwnedMossRun,
+        MossModel, MossRunRequest, OwnedMossRun, encode_prompt,
     },
     moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
@@ -4279,7 +4279,6 @@ fn decode_image_data(encoded: &str) -> Result<Vec<u8>> {
 
 const MOSS_STEPS: usize = 50;
 const MOSS_CFG: f32 = 3.0;
-const MOSS_PROMPT_TOKENS: usize = 512;
 const H3_PROMPT_TOKENS: usize = 4096;
 
 pub(crate) fn image_limits(family: &str) -> ModelCapabilities {
@@ -4330,19 +4329,19 @@ pub(crate) fn image_capabilities(
             (
                 json!({"default": steps, "min": 1, "max": STAGED_MAX_STEPS, "fixed": null}),
                 cfg,
-                tokens, json!(["euler", "er_sde"]),
+                Some(tokens), json!(["euler", "er_sde"]),
             )
         }
         "h3-image" => {
             let steps = H3_PDD_SIGMAS.len() - 1;
             (json!({"default":steps,"min":steps,"max":steps,"fixed":steps}),
-                Value::Null, H3_PROMPT_TOKENS, json!(["pdd"]),
+                Value::Null, Some(H3_PROMPT_TOKENS), json!(["pdd"]),
             )
         }
         _ => (
             json!({"default":MOSS_STEPS,"min":MOSS_STEPS,"max":MOSS_STEPS,"fixed":MOSS_STEPS}),
             json!({"default":MOSS_CFG,"min":MOSS_CFG,"max":MOSS_CFG,"negative_effective_above":1.0}),
-            MOSS_PROMPT_TOKENS, json!(["flow_euler"]),
+            None, json!(["flow_euler"]),
         ),
     };
     json!({
@@ -4445,34 +4444,6 @@ fn prompt_warning(details: &mut ImageDetails, pointer: &str, count: usize, limit
             message: format!("Prompt exceeds {limit} tokens and will be truncated"),
         });
     }
-}
-
-fn moss_prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<(Vec<u32>, usize)> {
-    const SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n";
-    let wrapped = !text.starts_with("<|im_start|>");
-    let formatted = if wrapped {
-        format!("<|im_start|>user\n{}{SUFFIX}", text.trim())
-    } else {
-        text.to_owned()
-    };
-    let encoding = tokenizer.encode(formatted.as_str(), false)
-        .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt"))?;
-    let ids = encoding.get_ids();
-    if ids.is_empty() {
-        return Err(crate::text_api::invalid("Image prompt must contain tokens"));
-    }
-    let mut kept = ids[..ids.len().min(MOSS_PROMPT_TOKENS)].to_vec();
-    if wrapped && ids.len() > MOSS_PROMPT_TOKENS {
-        let suffix_start = formatted.len() - SUFFIX.len();
-        if let Some(suffix) = encoding.get_offsets().iter().position(|&(start, _)| start >= suffix_start) {
-            let suffix = &ids[suffix..];
-            if suffix.len() < MOSS_PROMPT_TOKENS {
-                kept.truncate(MOSS_PROMPT_TOKENS - suffix.len());
-                kept.extend_from_slice(suffix);
-            }
-        }
-    }
-    Ok((kept, ids.len()))
 }
 
 fn resolve_lora_layers(
@@ -5190,19 +5161,16 @@ impl ImageEngineBackend for NativeImages {
                     normalize_lora_layers(&loras, &target)
                         .map_err(|e| crate::text_api::invalid(e.to_string()).at("/loras"))?;
                 }
-                let (positive, prompt_tokens) = moss_prompt_ids(&moss.tokenizer, &prompt)
-                    .map_err(|fault| fault.at("/prompt"))?;
-                let (negative, negative_tokens) = moss_prompt_ids(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))
-                    .map_err(|fault| fault.at("/negative_prompt"))?;
+                let positive = encode_prompt(&moss.tokenizer, &prompt)
+                    .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt").at("/prompt"))?;
+                let negative = encode_prompt(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))
+                    .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt").at("/negative_prompt"))?;
                 let mut details = ImageDetails { effective: json!({
                     "model": model_id, "width": width, "height": height, "seed": seed,
                     "steps": MOSS_STEPS, "cfg": MOSS_CFG, "sampler": "flow_euler",
-                    "prompt_tokens": prompt_tokens, "max_prompt_tokens": MOSS_PROMPT_TOKENS,
+                    "prompt_tokens": positive.len(), "max_prompt_tokens": null,
                     "weights_digest": moss.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
                 }), ..Default::default() };
-                prompt_warning(&mut details, "/prompt", prompt_tokens, MOSS_PROMPT_TOKENS);
-                prompt_warning(&mut details, "/negative_prompt", negative_tokens, MOSS_PROMPT_TOKENS,
-                );
                 self.record_loras(&mut details, moss.config.lora_dir.as_deref(), &loras)?;
                 let (effective_residency, memory) = if moss.disk_fingerprint.is_some() {
                     (moss.residency, moss.lane_memory)

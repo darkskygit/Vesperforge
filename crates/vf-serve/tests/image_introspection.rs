@@ -208,10 +208,10 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
     let client = Client::new();
     let collection = get(&client, &base, "/v1/models").await;
     for (model, size, limit) in [
-        ("moss-image", (256, 2048, 16), 512),
-        ("anima", (16, 4096, 16), 512),
-        ("krea2", (16, 4096, 16), 473),
-        ("h3-image", (32, 4096, 32), 4096),
+        ("moss-image", (256, 2048, 16), Value::Null),
+        ("anima", (16, 4096, 16), json!(512)),
+        ("krea2", (16, 4096, 16), json!(473)),
+        ("h3-image", (32, 4096, 32), json!(4096)),
     ] {
         let item = get(&client, &base, &format!("/v1/models/{model}")).await;
         let listed = collection["data"]
@@ -261,6 +261,29 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
         get(&client, &base, "/vf/v1/loras?model=h3-image").await["data"],
         json!([])
     );
+
+    for count in [768, 1024] {
+        let prompt = format!("<|im_start|> {}", "test ".repeat(count));
+        let expected_tokens = tokenizers::Tokenizer::from_file(&tokenizer)
+            .unwrap()
+            .encode(prompt.as_str(), false)
+            .unwrap()
+            .get_ids()
+            .len();
+        let report = plan(
+            &client,
+            &base,
+            json!({
+                "model": "moss-image", "prompt": prompt, "negative_prompt": prompt,
+                "size": "256x256",
+            }),
+        )
+        .await;
+        assert_eq!(report["valid"], true, "{report}");
+        assert_eq!(report["effective"]["prompt_tokens"], expected_tokens);
+        assert_eq!(report["effective"]["max_prompt_tokens"], Value::Null);
+        assert_eq!(report["issues"], json!([]));
+    }
 
     let report = plan(
         &client,

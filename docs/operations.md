@@ -320,7 +320,8 @@ server-side `lora_dir` and submit adapter paths within it. MiniMax-H3-Image
 uses six PDD steps and accepts dimensions from 32 through 4096 in multiples
 of 32. These families support text-to-image, including generation followed
 by a configured upscaler. MiniMax-H3-Image accepts no LoRA or negative
-prompt. MOSS-Image uses 50 steps with CFG 3.0 and a 512-token prompt limit.
+prompt. MOSS-Image uses 50 steps with CFG 3.0 and encodes the full prompt.
+It reports `max_prompt_tokens: null` in its capabilities and plan.
 Resident MOSS-Image keeps a bounded prompt conditioning cache that the server
 invalidates when the encoder or tokenizer changes.
 
