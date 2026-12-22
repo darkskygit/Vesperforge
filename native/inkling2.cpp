@@ -68,8 +68,17 @@ Array message_controller_mix_with_inv(const Array& x_f,
     Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
     Array m_inv = unweighted_rms_inv_f32(m_f, eps);
     const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    // Keep the original RMS inputs and share row-major buffers across the two kernels.
+    // MLX only knows a lazy view's layout after evaluation.
+    const auto row_major = [](const Array& input) {
+        // Leave single rows to the kernels to avoid compacting a view of a larger buffer.
+        return input.shape(0) == 1 || (input.is_available() && input.flags().row_contiguous)
+            ? input : mx::contiguous(input);
+    };
+    const Array x_kernel = on_gpu ? row_major(x_f) : x_f;
+    const Array m_kernel = on_gpu ? row_major(m_f) : m_f;
     Array u_bf16 = on_gpu
-        ? mc_scale_concat_bf16_metal(x_f, x_inv, m_f, m_inv)
+        ? mc_scale_concat_bf16_metal(x_kernel, x_inv, m_kernel, m_inv)
         : mx::astype(mx::concatenate({x_f * x_inv, m_f * m_inv}, -1), mx::bfloat16);
     Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
     Array raw_gates = w.forget_gain
@@ -77,7 +86,7 @@ Array message_controller_mix_with_inv(const Array& x_f,
         : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
                            linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
     if (on_gpu) {
-        return message_controller_gate_mix_metal(raw_gates, x_f, m_f);
+        return message_controller_gate_mix_metal(raw_gates, x_kernel, m_kernel);
     }
     Array gates = mx::tanh(raw_gates);
     const int d = x_f.shape(1);

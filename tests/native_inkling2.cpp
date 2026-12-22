@@ -2622,6 +2622,126 @@ void test_message_controller_scale_concat_bf16_zero_ulp() {
     std::cout << "PASS: message_controller_scale_concat_bf16_zero_ulp\n";
 }
 
+void test_message_controller_strided_inputs() {
+    check(mx::default_device() == mx::Device::gpu, "strided controller test requires Metal");
+    constexpr int d = 2304;
+    constexpr int rank = 64;
+    constexpr float eps = 1e-6f;
+    std::mt19937 rng(3517);
+    std::array<MessageControllerWeights, 4> weights;
+    for (auto& w : weights) {
+        w.down_weight = rand_bf16({rank, 2 * d}, rng);
+        w.forget_gain = rand_bf16({2 * d, rank}, rng);
+        mx::eval({w.down_weight, *w.forget_gain});
+    }
+
+    const auto slice = [](const Array& bank, int slot) {
+        return mx::squeeze(mx::slice(bank, {0, slot, 0}, {bank.shape(0), slot + 1, d}), 1);
+    };
+    const auto stock = [](const Array& x, const Array& m, const MessageControllerWeights& w) {
+        // Keep each Metal kernel's own copy, as in the separate input paths.
+        const auto u = mc_scale_concat_bf16_metal(
+            x, unweighted_rms_inv_f32(x, eps), m, unweighted_rms_inv_f32(m, eps));
+        const auto z = linear_project(u, w.down_weight, true, mx::bfloat16);
+        const auto gates = linear_project(z, *w.forget_gain, true, mx::float32);
+        return message_controller_gate_mix_metal(gates, x, m);
+    };
+    const auto compare = [](const Array& expected, const Array& actual) {
+        check(expected.shape() == actual.shape() && expected.dtype() == actual.dtype() &&
+                  expected.flags().row_contiguous && actual.flags().row_contiguous,
+              "controller output layout mismatch");
+        check(std::memcmp(expected.data<void>(), actual.data<void>(), expected.nbytes()) == 0,
+              "strided controller output must match stock byte for byte");
+    };
+
+    constexpr int rows = 64;
+    const Array messages = rand_f32({rows, 4, d}, rng);
+    const Array qkv = rand_f32({rows, 3, d}, rng);
+    const Array local = rand_f32({rows, d}, rng);
+    auto msg_view = slice(messages, 3);
+    auto qkv_view = slice(qkv, 2);
+    mx::eval({msg_view, qkv_view});
+    check(!msg_view.flags().row_contiguous && msg_view.strides()[0] == 4 * d &&
+              !qkv_view.flags().row_contiguous && qkv_view.strides()[0] == 3 * d,
+          "controller fixture must have the production row strides");
+
+    for (bool global : {false, true}) {
+        std::vector<Array> expected;
+        for (int i = 0; i < 4; ++i) {
+            expected.push_back(stock(global && i < 3 ? slice(qkv, i) : local,
+                                     slice(messages, i), weights[i]));
+        }
+        mx::eval(expected);
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<const void*> poisoned;
+        {
+            // Construct dense host arrays so each donor owns a distinct allocation.
+            const std::vector<float> nan_data(rows * d, std::numeric_limits<float>::quiet_NaN());
+            std::vector<Array> donors;
+            for (int i = 0; i < 32; ++i) {
+                donors.emplace_back(nan_data.data(), mx::Shape{rows, d}, mx::float32);
+                const auto ptr = donors.back().data<float>();
+                check(std::isnan(ptr[0]) && std::isnan(ptr[rows * d - 1]) &&
+                          std::find(poisoned.begin(), poisoned.end(), ptr) == poisoned.end(),
+                      "controller poison must fill distinct dense buffers");
+                poisoned.push_back(ptr);
+            }
+        }
+        std::vector<Array> actual;
+        for (int i = 0; i < 4; ++i) {
+            actual.push_back(message_controller_mix(global && i < 3 ? slice(qkv, i) : local,
+                                                     slice(messages, i), weights[i], eps, true));
+        }
+        mx::eval(actual);
+        mx::synchronize();
+        for (size_t i = 0; i < actual.size(); ++i) {
+            compare(expected[i], actual[i]);
+            const auto ptr = actual[i].data<void>();
+            check(std::find(poisoned.begin(), poisoned.end(), ptr) != poisoned.end(),
+                  "each controller output must reuse a poisoned buffer");
+        }
+    }
+
+    const auto peak = [&](const Array& x, const Array& m, bool shared) {
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        const Array out = shared ? message_controller_mix(x, m, weights[0], eps, true)
+                                 : stock(x, m, weights[0]);
+        mx::eval(out);
+        mx::synchronize();
+        return mx::get_peak_memory() - active;
+    };
+    const size_t stock_peak = peak(slice(qkv, 1), slice(messages, 2), false);
+    const size_t shared_peak = peak(slice(qkv, 1), slice(messages, 2), true);
+    const size_t two_copies = 2 * rows * d * sizeof(float);
+    check(stock_peak >= shared_peak && stock_peak - shared_peak >= two_copies,
+          "sharing strided inputs must save two full input copies at the single-controller peak (" +
+              std::to_string(stock_peak) + " -> " + std::to_string(shared_peak) + " bytes)");
+
+    for (int width : {1, 4}) {
+        const Array decode_messages = rand_f32({width, 4, d}, rng);
+        const Array decode_qkv = rand_f32({width, 3, d}, rng);
+        const auto expected = stock(slice(decode_qkv, 1), slice(decode_messages, 2), weights[0]);
+        const auto actual = message_controller_mix(slice(decode_qkv, 1), slice(decode_messages, 2),
+                                                   weights[0], eps, true);
+        mx::eval({expected, actual});
+        mx::synchronize();
+        compare(expected, actual);
+        const size_t decode_shared = peak(slice(decode_qkv, 1), slice(decode_messages, 2), true);
+        const size_t decode_stock = peak(slice(decode_qkv, 1), slice(decode_messages, 2), false);
+        check(width == 1 ? decode_shared == decode_stock : decode_shared < decode_stock,
+              "unexpected allocation peak for decode width " + std::to_string(width) + " (" +
+                  std::to_string(decode_stock) + " -> " + std::to_string(decode_shared) + " bytes)");
+        std::cout << "PASS: message_controller_decode_peak W=" << width << " ("
+                  << decode_stock << " -> " << decode_shared << " bytes)\n";
+    }
+    std::cout << "PASS: message_controller_strided_inputs (single controller peak "
+              << stock_peak << " -> " << shared_peak << " bytes)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2645,6 +2765,7 @@ int main() {
     test_mtp_verify_batch_mixed_widths_and_parity();
     test_dense_linear_exact_9_to_32_zero_ulp();
     test_message_controller_scale_concat_bf16_zero_ulp();
+    test_message_controller_strided_inputs();
     test_mtp_propose_batch_zero_ulp();
     test_multimodal_prefill_chunked_zero_ulp();
     test_snapshot_zerocopy_and_want_readout();
