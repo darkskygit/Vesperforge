@@ -2483,13 +2483,11 @@ impl TextModel {
         want_mtp: Option<bool>,
         wired_limits_override: Option<[u64; 4]>,
     ) -> Result<Self, TextError> {
-        let env = crate::load_policy::EnvKnobs::from_env();
-        let want_dspark = crate::load_policy::deepseek41_want_dspark(want_mtp, streams, &env);
         Self::deepseek41_steps_with_hooks(
             path,
             streams,
             cache,
-            want_dspark,
+            want_mtp,
             None,
             wired_limits_override,
             || Ok(()),
@@ -2515,7 +2513,7 @@ impl TextModel {
             path,
             streams,
             None,
-            include_mtp,
+            Some(include_mtp),
             Some((checkpoint_bytes, 0, configure_wired)),
             wired_limits_override,
             || Ok(()),
@@ -2545,7 +2543,7 @@ impl TextModel {
             path,
             streams,
             None,
-            include_mtp,
+            Some(include_mtp),
             Some((text_bytes, vision_bytes, false)),
             None,
             || Ok(()),
@@ -2561,7 +2559,9 @@ impl TextModel {
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
         let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env()
-            && crate::load_policy::deepseek41_dspark_supports_streams(streams);
+            && crate::load_policy::deepseek41_dspark_supports_streams(
+                streams, crate::load_policy::Checkpoint::probe(path).deepseek41_trellis,
+            );
         Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), after_fingerprint)
     }
 
@@ -2579,7 +2579,7 @@ impl TextModel {
             path,
             streams,
             cache,
-            want_dspark,
+            Some(want_dspark),
             admitted,
             Self::TEST_DEEPSEEK41_WIRED_LIMITS,
             after_inspect,
@@ -2591,14 +2591,16 @@ impl TextModel {
         path: &Path,
         streams: usize,
         cache: Option<&Path>,
-        want_dspark: bool,
+        want_mtp: Option<bool>,
         admitted: Option<(u64, u64, bool)>,
         wired_limits_override: Option<[u64; 4]>,
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        let pinned = DeepSeek41Manifest::inspect_pinned(path, want_dspark)
-            .map_err(|err| file_error(path, err))?;
+        let (pinned, want_dspark) = DeepSeek41Manifest::inspect_pinned_with_mtp(path, |config| {
+            use crate::load_policy::{EnvKnobs, deepseek41_declares_trellis, deepseek41_want_dspark};
+            deepseek41_want_dspark(want_mtp, streams, deepseek41_declares_trellis(config), &EnvKnobs::from_env())
+        }).map_err(|err| file_error(path, err))?;
         let root = pinned.root;
         let mut manifest = pinned.manifest;
         let config_bytes = pinned.config_bytes;
@@ -11691,7 +11693,7 @@ mod tests {
         let (fixture, _) = super::deepseek41_fixture::Fixture::new();
         let root = &fixture.0;
         let mut loader = TextModelLoader::new(TextModel::deepseek41_steps_with_hooks(
-            root, 1, None, false, None, TextModel::TEST_DEEPSEEK41_WIRED_LIMITS, || Ok(()), || Ok(()),
+            root, 1, None, Some(false), None, TextModel::TEST_DEEPSEEK41_WIRED_LIMITS, || Ok(()), || Ok(()),
         ));
         let mut saw_waiting_io = false;
         let loaded = loop {
@@ -13117,7 +13119,7 @@ mod tests {
             path,
             1,
             None,
-            false,
+            Some(false),
             Some((budget, 0, false)),
             TextModel::TEST_DEEPSEEK41_WIRED_LIMITS,
             || Ok(()),
@@ -14953,18 +14955,18 @@ mod tests {
         let (_, plain_mtp, plain_auto) = TextModel::served_policy_flags(ModelLoad::Plain);
         let plain_want = TextModel::checkpoint_want_mtp(plain_mtp, plain_auto);
         assert_eq!(plain_want, Some(false));
-        assert!(!deepseek41_want_dspark(plain_want, 1, &EnvKnobs::default()));
+        assert!(!deepseek41_want_dspark(plain_want, 1, false, &EnvKnobs::default()));
 
         let (_, auto_mtp, auto_flags) =
             TextModel::served_policy_flags(ModelLoad::AutoMtp { dense: true, flash: false });
         let auto_want = TextModel::checkpoint_want_mtp(auto_mtp, auto_flags);
         assert_eq!(auto_want, None);
-        assert!(deepseek41_want_dspark(auto_want, 1, &EnvKnobs::default()));
+        assert!(deepseek41_want_dspark(auto_want, 1, false, &EnvKnobs::default()));
 
         let (_, explicit_mtp, explicit_auto) = TextModel::served_policy_flags(ModelLoad::Mtp);
         let explicit_want = TextModel::checkpoint_want_mtp(explicit_mtp, explicit_auto);
         assert_eq!(explicit_want, Some(true));
-        assert!(deepseek41_want_dspark(explicit_want, 4, &EnvKnobs::default()));
+        assert!(deepseek41_want_dspark(explicit_want, 4, false, &EnvKnobs::default()));
 
         let (_, nax_plain, nax_auto) =
             TextModel::served_policy_flags(ModelLoad::GlmSparseNax { mtp: false });

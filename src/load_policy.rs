@@ -149,6 +149,7 @@ pub struct Checkpoint {
     /// GLM with the NextN (`layers.45.eh_proj`) head in its weight index.
     pub glm_nextn: bool,
     pub deepseek41: bool,
+    pub deepseek41_trellis: bool,
     pub bailing: bool,
     pub inkling2: bool,
     pub ernie55: bool,
@@ -188,7 +189,7 @@ impl Checkpoint {
             });
         Self {
             glm, flash_next: model_type == Some("qwen4_exp"), qwen4_moe: model_type == Some("qwen4_moe"),
-            glm_nextn, deepseek41, bailing,
+            glm_nextn, deepseek41, deepseek41_trellis: deepseek41 && deepseek41_declares_trellis(&config), bailing,
             inkling2: false, ernie55: false,
         }
     }
@@ -218,7 +219,7 @@ impl Checkpoint {
             flash_next: checkpoint.is_flash_next(),
             qwen4_moe: checkpoint.is_qwen4_moe(),
             glm_nextn: glm && checkpoint.has_mtp(),
-            deepseek41: false,
+            deepseek41: false, deepseek41_trellis: false,
             bailing: false,
             inkling2: false,
             ernie55: false,
@@ -539,7 +540,7 @@ pub fn resolve_for_host(
                     !input.comparison
                         && !env.mtp_disabled()
                         && env.dsv41_dspark_enabled()
-                        && deepseek41_dspark_supports_streams(streams)
+                        && deepseek41_dspark_supports_streams(streams, checkpoint.deepseek41_trellis)
                 }
                 Entry::Serve => !env.mtp_disabled() && env.dsv41_dspark_enabled(),
             },
@@ -947,15 +948,20 @@ pub fn deepseek41_dspark_enabled_env() -> bool {
     dspark.as_deref() != Some(OsStr::new("0")) && mtp.as_deref() != Some(OsStr::new("0"))
 }
 
-/// DSpark draft cap per lane on batched W = 2..32 decode steps.
-/// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable batched neural DSpark.
-/// Defaults to 0 (disabled).
-pub fn deepseek41_dspark_batch_k() -> usize {
-    std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|k| k.min(5))
-        .unwrap_or(0)
+pub(crate) fn deepseek41_declares_trellis(config: &Value) -> bool {
+    let layout = &config["omlx_oqh"];
+    layout["version"].as_u64() == Some(2)
+        && layout["tensors"].as_object().is_some_and(|tensors| !tensors.is_empty())
+}
+
+unsafe extern "C" {
+    fn vf_dsv41_dspark_batch_k(width: usize, trellis: bool) -> i32;
+}
+
+/// DSpark draft cap for this width and checkpoint layout, including the explicit environment override.
+pub fn deepseek41_dspark_batch_k(streams: usize, trellis: bool) -> usize {
+    // SAFETY: The native policy only reads environment and host properties.
+    unsafe { vf_dsv41_dspark_batch_k(streams, trellis) as usize }
 }
 
 /// Shared verify rows of a copy-only DeepSeek batch of two to four lanes.
@@ -989,8 +995,8 @@ pub fn deepseek41_dspark_admitted(trunk_bytes: u64, mtp_bytes: u64, working_set:
 }
 
 /// Whether a fixed-width batch run can use the DSpark draft head.
-pub fn deepseek41_dspark_supports_streams(streams: usize) -> bool {
-    streams <= 1 || deepseek41_dspark_batch_k() > 0
+pub fn deepseek41_dspark_supports_streams(streams: usize, trellis: bool) -> bool {
+    streams <= 1 || deepseek41_dspark_batch_k(streams, trellis) > 0
 }
 
 /// Admit DeepSeek DSpark weights only when host headroom is available.
@@ -1076,11 +1082,11 @@ fn wired_limit_for_floor(floor: u64, limits: [u64; 4]) -> Option<u64> {
 }
 
 /// Resolve whether DeepSeek DSpark should be inspected/loaded given an optional CLI override.
-pub fn deepseek41_want_dspark(want_mtp: Option<bool>, streams: usize, env: &EnvKnobs) -> bool {
+pub fn deepseek41_want_dspark(want_mtp: Option<bool>, streams: usize, trellis: bool, env: &EnvKnobs) -> bool {
     match want_mtp {
         Some(false) => false,
         Some(true) => true,
-        None => !env.mtp_disabled() && env.dsv41_dspark_enabled() && deepseek41_dspark_supports_streams(streams),
+        None => !env.mtp_disabled() && env.dsv41_dspark_enabled() && deepseek41_dspark_supports_streams(streams, trellis),
     }
 }
 
@@ -1103,10 +1109,10 @@ pub fn configure_deepseek41_wired_with_mtp(
     want_mtp: Option<bool>,
 ) -> Result<MemoryLease, TextError> {
     let env = EnvKnobs::from_env();
-    let want_dspark = deepseek41_want_dspark(want_mtp, streams, &env);
-    let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
-        .map_err(TextError::other)?;
-    configure_deepseek41_wired_manifest(&manifest, streams, true)
+    let (pinned, _) = crate::deepseek41_loader::DeepSeek41Manifest::inspect_pinned_with_mtp(path, |config| {
+        deepseek41_want_dspark(want_mtp, streams, deepseek41_declares_trellis(config), &env)
+    }).map_err(TextError::other)?;
+    configure_deepseek41_wired_manifest(&pinned.manifest, streams, true)
 }
 
 /// Compute the DeepSeek wired pool from one live headroom snapshot with no sleep or FFI write.
@@ -2048,10 +2054,10 @@ mod tests {
         assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
     }
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, qwen4_moe: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: true, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, qwen4_moe: false, glm_nextn: false, deepseek41: false, deepseek41_trellis: false, bailing: false, inkling2: false, ernie55: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput {
@@ -2410,18 +2416,18 @@ mod tests {
     fn deepseek41_dspark_batch_k_and_streams_policy() {
         if let Some(expected_k) = std::env::var("VF_TEST_EXPECT_DSPARK_BATCH_K").ok() {
             let expected_k: usize = expected_k.parse().unwrap();
-            assert_eq!(deepseek41_dspark_batch_k(), expected_k);
-            assert!(deepseek41_dspark_supports_streams(1));
-            assert_eq!(deepseek41_dspark_supports_streams(2), expected_k > 0);
-            assert_eq!(deepseek41_dspark_supports_streams(4), expected_k > 0);
+            assert_eq!(deepseek41_dspark_batch_k(4, false), expected_k);
+            assert!(deepseek41_dspark_supports_streams(1, false));
+            assert_eq!(deepseek41_dspark_supports_streams(2, false), expected_k > 0);
+            assert_eq!(deepseek41_dspark_supports_streams(4, false), expected_k > 0);
             return;
         }
         // Default without env override: batch_k = 0, supporting W = 1 only.
         if std::env::var_os("VESPERFORGE_DSV41_DSPARK_BATCH_K").is_none() {
-            assert_eq!(deepseek41_dspark_batch_k(), 0);
-            assert!(deepseek41_dspark_supports_streams(1));
-            assert!(!deepseek41_dspark_supports_streams(2));
-            assert!(!deepseek41_dspark_supports_streams(4));
+            assert_eq!(deepseek41_dspark_batch_k(4, false), 0);
+            assert!(deepseek41_dspark_supports_streams(1, false));
+            assert!(!deepseek41_dspark_supports_streams(2, false));
+            assert!(!deepseek41_dspark_supports_streams(4, false));
         }
         let exe = std::env::current_exe().unwrap();
         for (raw, expected) in [
@@ -2930,10 +2936,10 @@ mod tests {
         assert!(resolve(&glm_prompt, &GLM, &env_off).glm_sparse_nax);
 
         // DeepSeek-V4.1 tri-state want_dspark check.
-        assert!(!deepseek41_want_dspark(Some(false), 1, &EnvKnobs::default()));
-        assert!(deepseek41_want_dspark(Some(true), 1, &env_off));
-        assert!(deepseek41_want_dspark(None, 1, &EnvKnobs::default()));
-        assert!(!deepseek41_want_dspark(None, 1, &env_off));
+        assert!(!deepseek41_want_dspark(Some(false), 1, false, &EnvKnobs::default()));
+        assert!(deepseek41_want_dspark(Some(true), 1, false, &env_off));
+        assert!(deepseek41_want_dspark(None, 1, false, &EnvKnobs::default()));
+        assert!(!deepseek41_want_dspark(None, 1, false, &env_off));
 
         // Thread-local CLI override forces *_mtp_enabled() helpers to agree with CLI precedence.
         with_cli_mtp_override(Some(true), || {

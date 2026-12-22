@@ -64,6 +64,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/sysctl.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -310,18 +311,34 @@ int deepseek_dspark_k() {
     return deepseek_dspark_fixed_k().value_or(5);
 }
 
-// Maximum draft tokens per batched W > 1 DSpark step (default 0, bounded to [0, 5]).
-int deepseek_dspark_batch_k() {
+int deepseek_dspark_batch_k(size_t width, bool trellis) noexcept {
     const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_BATCH_K");
-    if (!env || !*env) {
+    if (env || !trellis || width < 3 || width > 4) {
+        return dsv41::resolve_dspark_batch_k(env, width, trellis, 0, 0, 0);
+    }
+    const int cores = device_gpu_cores();
+    if (cores <= 32) {
         return 0;
     }
-    char* end = nullptr;
-    const long val = std::strtol(env, &end, 10);
-    if (!end || *end != '\0' || val < 0) {
-        return 0;
-    }
-    return static_cast<int>(std::min<long>(val, 5));
+    static const auto memory = []() noexcept -> std::pair<uint64_t, uint64_t> {
+        uint64_t physical = 0;
+        size_t size = sizeof(physical);
+        if (sysctlbyname("hw.memsize", &physical, &size, nullptr, 0) != 0 ||
+            size != sizeof(physical)) return {};
+        try {
+            const auto* metal = mx::metal::device(mx::Device::gpu).mtl_device();
+            return {physical, metal ? metal->recommendedMaxWorkingSetSize() : 0};
+        } catch (...) {
+            return {};
+        }
+    }();
+    return dsv41::resolve_dspark_batch_k(env, width, trellis, cores, memory.first, memory.second);
+}
+
+bool deepseek_dspark_maintain(const dsv41::Model& model) {
+    // Keep the rings warm when an eligible batch forms after single-lane decode.
+    return deepseek_dspark_enabled() &&
+        (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k(4, model.weights.has_trellis_weights()) > 0);
 }
 
 // Optional DSpark prefix cutoff on the cumulative product of draft confidences (default 0.15).
@@ -1470,8 +1487,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     Array scores(0.0f);
     if (decoding) {
         const auto decode_plan = sampled_readout ? (plan & ~precision::ds41_decode_nax) : plan;
-        const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled()
-            && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
+        const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_maintain(*state.model.deepseek);
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
                                    image_mask.empty() ? nullptr : &image_mask, &engram,
                                    decode_plan, scores, maintain_dspark);
@@ -3017,8 +3033,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
     const auto decode_plan = sample ? (plan & ~precision::ds41_decode_nax) : plan;
-    const bool maintain_dspark = !any_multimodal && deepseek_dspark_enabled()
-        && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
+    const bool maintain_dspark = !any_multimodal && deepseek_dspark_maintain(*model.deepseek);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
                                decode_plan, scores, maintain_dspark);
@@ -8290,6 +8305,10 @@ extern "C" void vf_ernie55_dspark_stats(const void* handle, uint64_t* out) noexc
     out[5] = state.model.ernie55->dspark ? 1 : 0;
 }
 
+extern "C" int vf_dsv41_dspark_batch_k(size_t width, bool trellis) noexcept {
+    return vf::deepseek_dspark_batch_k(width, trellis);
+}
+
 extern "C" bool vf_dsv41_copy_ready(const void* session_handle, bool sampled) noexcept {
     if (!session_handle) {
         return false;
@@ -8302,8 +8321,7 @@ extern "C" bool vf_dsv41_copy_ready(const void* session_handle, bool sampled) no
     const bool copy_on = state.deepseek_copy.has_value() && vf::deepseek_copy_draft_k() != 0;
     if (sampled) return copy_on;
     const bool dspark_on = state.model.deepseek->config.has_dspark() &&
-                           vf::deepseek_dspark_enabled() &&
-                           (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0) &&
+                           vf::deepseek_dspark_maintain(*state.model.deepseek) &&
                            state.deepseek->dspark_warm();
     return copy_on || dspark_on;
 }
@@ -8492,8 +8510,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
             auto image_mask = vf::deepseek_image_mask(state.model, ids);
             vf::Array scores(0.0f);
-            const bool maintain_dspark = !multimodal && vf::deepseek_dspark_enabled()
-                && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
+            const bool maintain_dspark = !multimodal && vf::deepseek_dspark_maintain(*state.model.deepseek);
             auto decode_plan = target_plan;
             std::optional<uint64_t> mark;
             const bool owns_mark = !ds.active_step;
@@ -8548,8 +8565,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         auto image_mask = vf::deepseek_image_mask(state.model, ids);
         const auto lane = vf::deepseek_lane(ds, ids);
         const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
-        const bool maintain_dspark = vf::deepseek_dspark_enabled()
-            && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
+        const bool maintain_dspark = vf::deepseek_dspark_maintain(*state.model.deepseek);
         *out_verify_rows = count;
         vf::dsv41::VerifyStepResult result;
         try {
@@ -8628,7 +8644,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         // Set VESPERFORGE_DSV41_COPY_BATCH=0 to compare with plain batched decode.
         const char* batch_env = std::getenv("VESPERFORGE_DSV41_COPY_BATCH");
         const bool enabled = !batch_env || std::strcmp(batch_env, "0") != 0;
-        const int dspark_batch_k = vf::deepseek_dspark_batch_k();
+        const int dspark_batch_k = vf::deepseek_dspark_batch_k(count, model.deepseek->weights.has_trellis_weights());
         const bool dspark_enabled = enabled && model.deepseek->config.has_dspark() &&
                                     vf::deepseek_dspark_enabled() && dspark_batch_k > 0;
         // Keep the narrow draft budgets. The wide verifier shares its rows among
@@ -8797,8 +8813,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         // A miss still injects the retained token into the DSpark rings. Keep that
         // update and the target row in the same transaction as speculative rows.
         const auto engram = vf::deepseek_engram(model, {engram_lanes.data(), count});
-        const bool maintain_dspark = !any_multimodal && vf::deepseek_dspark_enabled()
-            && (vf::deepseek_dspark_k() > 0 || dspark_batch_k > 0);
+        const bool maintain_dspark = !any_multimodal && vf::deepseek_dspark_maintain(*model.deepseek);
         const auto steps = vf::dsv41::forward_verify_cohort(
             *model.deepseek, {verify_lanes.data(), count}, &engram, effective_plan, nullptr, maintain_dspark);
         std::copy_n(steps.begin(), count, out);

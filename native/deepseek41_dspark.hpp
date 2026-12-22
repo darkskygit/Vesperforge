@@ -25,6 +25,19 @@
 
 namespace vf::dsv41 {
 
+// VESPERFORGE_DSV41_DSPARK_BATCH_K overrides the per-lane cap from 0 to 5.
+inline int resolve_dspark_batch_k(const char* override_k, size_t width, bool trellis,
+                                  int gpu_cores, uint64_t physical_bytes, uint64_t working_set_bytes) {
+    if (override_k) {
+        char* end = nullptr;
+        const long value = std::strtol(override_k, &end, 10);
+        return end != override_k && *end == '\0' && value >= 0 ? static_cast<int>(std::min(value, 5L)) : 0;
+    }
+    constexpr uint64_t gib = 1ULL << 30;
+    return width >= 3 && width <= 4 && trellis && gpu_cores > 32 &&
+           physical_bytes >= 192 * gib && working_set_bytes >= 160 * gib ? 3 : 0;
+}
+
 struct DsparkProposal {
     std::vector<uint32_t> draft_tokens;
     std::vector<float> confidence_logits;

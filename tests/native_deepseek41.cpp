@@ -9741,6 +9741,48 @@ void test_sparse_decode_nax_candidate() {
     nax_sparse_split_calls() = saved_calls;
 }
 
+void test_dspark_batch_k_policy() {
+    constexpr uint64_t gib = 1ULL << 30;
+    struct Case {
+        size_t width;
+        bool trellis;
+        int gpu_cores;
+        uint64_t physical;
+        uint64_t working_set;
+        const char* override_k;
+        int expected;
+    };
+    for (const auto& c : std::to_array<Case>({
+             {2, true, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {3, true, 64, 256 * gib, 184 * gib, nullptr, 3},
+             {4, true, 64, 256 * gib, 184 * gib, nullptr, 3},
+             {4, true, 33, 192 * gib, 160 * gib, nullptr, 3},
+             {4, false, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {4, true, 32, 256 * gib, 184 * gib, nullptr, 0},
+             {4, true, 64, 192 * gib - 1, 160 * gib, nullptr, 0},
+             {4, true, 64, 256 * gib, 160 * gib - 1, nullptr, 0},
+             {4, true, 64, 128 * gib, 96 * gib, nullptr, 0},
+             {4, true, 64, 64 * gib, 48 * gib, nullptr, 0},
+             {4, true, 64, 256 * gib, 0, nullptr, 0},
+             {5, true, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {32, true, 64, 256 * gib, 184 * gib, nullptr, 0},
+             {4, true, 64, 256 * gib, 184 * gib, "0", 0},
+             {4, true, 64, 256 * gib, 184 * gib, "1", 1},
+             {4, true, 64, 256 * gib, 184 * gib, "2", 2},
+             {4, true, 64, 256 * gib, 184 * gib, "invalid", 0},
+             {5, false, 20, 64 * gib, 48 * gib, "3", 3},
+             {32, true, 64, 256 * gib, 184 * gib, "5", 5},
+         })) {
+        require_true(resolve_dspark_batch_k(c.override_k, c.width, c.trellis, c.gpu_cores,
+                                            c.physical, c.working_set) == c.expected,
+                     "DSpark batch cap mismatch for width " + std::to_string(c.width) +
+                         ", " + std::to_string(c.gpu_cores) + " GPU cores, physical memory " +
+                         std::to_string(c.physical) + ", working set " + std::to_string(c.working_set) +
+                         ", expected " + std::to_string(c.expected));
+    }
+    std::puts("[DSpark batch policy] PASS");
+}
+
 void test_trellis_full_model_end_to_end_zero_ulp() {
     auto cfg = Config::mini_4();
     cfg.hidden_size = 128;
@@ -9886,13 +9928,14 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
     // 2. W = 1..32 batched decode 0-ULP parity against W = 1 serial decode.
     const std::vector<int32_t> base_prompt{1, 3, 5, 7, 11, 13, 17, 19};
     const SnapshotIdentity id_e2e{8106u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
-    Session base(cfg, 64);
-    {
-        std::vector<Session*> vb{&base};
+    const auto prefill_base = [&](Session& session) {
+        std::vector<Session*> lanes{&session};
         std::vector<Array> unused;
-        forward_prefill_cohort(model, vb, {{base_prompt, {}, true, false, false}}, nullptr,
+        forward_prefill_cohort(model, lanes, {{base_prompt, {}, true, false, false}}, nullptr,
                                vf::precision::exact, false, unused);
-    }
+    };
+    Session base(cfg, 64);
+    prefill_base(base);
     const auto base_blocks = export_blocks(base, id_e2e);
     const auto base_anchor = export_anchor(base, id_e2e);
 
@@ -9967,6 +10010,49 @@ void test_trellis_full_model_end_to_end_zero_ulp() {
         mx::eval({lv, ls});
         require_true(compare_exact_f32(lv, ls, "trellis verify continuation").equal,
                      "Trellis verify continuation logits must match serial at 0-ULP");
+    }
+
+    // Prefill live drafter rings before comparing all sixteen target rows.
+    {
+        constexpr uint64_t gib = 1ULL << 30;
+        const int k = resolve_dspark_batch_k(nullptr, 4, model.weights.has_trellis_weights(),
+                                             64, 256 * gib, 184 * gib);
+        require_true(k == 3, "Trellis fixture must enable three drafts per lane");
+        std::array<DsparkProposeLane, 4> draft_lanes{};
+        std::vector<Session> cohort;
+        cohort.reserve(draft_lanes.size());
+        for (size_t i = 0; i < draft_lanes.size(); ++i) {
+            auto& session = cohort.emplace_back(cfg, 64);
+            prefill_base(session);
+            require_true(session.dspark_warm(), "Trellis DSpark fixture needs a warm ring");
+            draft_lanes[i] = {&session, static_cast<uint32_t>(31 + i), k};
+        }
+        const auto proposals = forward_dspark_propose_batch(model, draft_lanes, 0.0f, true);
+        std::array<std::vector<int32_t>, 4> inputs;
+        std::array<VerifyCohortLane, 4> lanes{};
+        std::vector<Array> serial;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto& drafts = proposals[i].draft_tokens;
+            require_true(drafts.size() == static_cast<size_t>(k), "expected three DSpark drafts per lane");
+            inputs[i].push_back(static_cast<int32_t>(draft_lanes[i].anchor_token));
+            inputs[i].insert(inputs[i].end(), drafts.begin(), drafts.end());
+            lanes[i] = {&cohort[i], inputs[i], {}, k + 1, {}};
+
+            Session oracle(cfg, 64);
+            prefill_base(oracle);
+            std::vector<Session*> one{&oracle};
+            for (const int32_t token : inputs[i]) {
+                serial.emplace_back(0.0f);
+                forward_decode_batch(model, one, {token}, nullptr, nullptr,
+                                     vf::precision::exact, serial.back(), true);
+                mx::eval(serial.back());
+            }
+        }
+        Array logits(0.0f);
+        (void)forward_verify_cohort(model, lanes, nullptr, vf::precision::exact, &logits, true);
+        require_true(compare_exact_f32(mx::concatenate(serial, 0), logits, "Trellis W=4 K=3 DSpark").equal,
+                     "all sixteen DSpark verify rows must match single-lane logits at 0 ULP");
+        std::puts("[trellis e2e] W=4 K=3 DSpark verify matches single-lane logits at 0 ULP");
     }
 
     // 4. SessionTransaction rollback 0-ULP parity.
@@ -10341,6 +10427,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--trellis-e2e") {
             test_snapshot_rejects_v1_payloads();
+            test_dspark_batch_k_policy();
             test_trellis_full_model_end_to_end_zero_ulp();
             return 0;
         }
@@ -10399,6 +10486,7 @@ int main(int argc, char** argv) {
         test_prefill_chunk_rows_scaling_and_ragged_cohort();
         test_decode_kernel_prewarm();
         test_snapshot_rejects_v1_payloads();
+        test_dspark_batch_k_policy();
         test_trellis_full_model_end_to_end_zero_ulp();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();

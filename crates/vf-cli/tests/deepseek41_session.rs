@@ -934,9 +934,9 @@ fn dspark_multishard_fingerprint_and_live_admission_degradation() {
         let ample = [240 << 30, 240 << 30, 1, 0];
         assert!(load_policy::deepseek41_dspark_can_admit(&manifest, ample, 1));
         assert!(load_policy::deepseek41_dspark_can_admit(&manifest, ample, 4));
-        assert!(load_policy::deepseek41_dspark_supports_streams(1));
+        assert!(load_policy::deepseek41_dspark_supports_streams(1, false));
         assert_eq!(
-            load_policy::deepseek41_dspark_supports_streams(4),
+            load_policy::deepseek41_dspark_supports_streams(4, false),
             std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K").unwrap() == "3"
         );
         return;
@@ -1038,7 +1038,8 @@ fn dspark_multishard_fingerprint_and_live_admission_degradation() {
 fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
     if let Some(root) = std::env::var_os("VF_TEST_DSPARK_BATCH_K3_ROOT") {
         let cli_w4 = TextModel::load_batch_streams_with(Path::new(&root), 4, |_| Ok(())).unwrap();
-        assert!(cli_w4.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
+        let expected = std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K").is_ok_and(|k| k == "3");
+        assert_eq!(cli_w4.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded, expected);
         return;
     }
     let (fixture, _) = Fixture::new();
@@ -1066,25 +1067,25 @@ fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
         assert_eq!(model.resident_weight_bytes() - plain.resident_weight_bytes(), estimate - trunk_bytes);
     }
 
-    // Fixed-width batch loading drops unused DSpark weights at W > 1 when batch_k == 0 (default),
-    // and admits DSpark weights at W > 1 when VESPERFORGE_DSV41_DSPARK_BATCH_K=3.
     let cli_w1 = TextModel::load_batch_streams_with(&fixture.0, 1, |_| Ok(())).unwrap();
     assert!(cli_w1.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
-    let cli_w4 = TextModel::load_batch_streams_with(&fixture.0, 4, |_| Ok(())).unwrap();
-    assert!(!cli_w4.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
-    assert_eq!(cli_w4.resident_weight_bytes(), plain.resident_weight_bytes());
-    let k3_out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "dspark_policy_selects_the_same_weights_for_estimation_and_loading"])
-        .env("VF_TEST_DSPARK_BATCH_K3_ROOT", &fixture.0)
-        .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
-        .output()
-        .unwrap();
-    assert!(
-        k3_out.status.success(),
-        "batch_k=3: {}{}",
-        String::from_utf8_lossy(&k3_out.stdout),
-        String::from_utf8_lossy(&k3_out.stderr)
-    );
+    for batch_k in [None, Some("0"), Some("3")] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "dspark_policy_selects_the_same_weights_for_estimation_and_loading"])
+            .env("VF_TEST_DSPARK_BATCH_K3_ROOT", &fixture.0);
+        match batch_k {
+            Some(k) => command.env("VESPERFORGE_DSV41_DSPARK_BATCH_K", k),
+            None => command.env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K"),
+        };
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "batch_k={batch_k:?}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 #[test]
@@ -1178,16 +1179,16 @@ fn dspark_single_lane_adapts_after_rejected_drafts_and_honors_fixed_k() {
 #[test]
 fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
     let Ok(width) = std::env::var("VF_TEST_DSPARK_BATCH_WIDTH") else {
-        for width in [4, 32] {
+        for (width, batch_k) in [(4, "0"), (4, "3"), (32, "3")] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "dspark_batch_matches_serial_and_mixes_copy_short_circuit"])
                 .env("VF_TEST_DSPARK_BATCH_WIDTH", width.to_string())
-                .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
+                .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", batch_k)
                 .output()
                 .unwrap();
             assert!(
                 output.status.success(),
-                "batch_k=3 width={width}: {}{}",
+                "batch_k={batch_k} width={width}: {}{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
@@ -1195,6 +1196,7 @@ fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
         return;
     };
     let width: usize = width.parse().unwrap();
+    let neural = load_policy::deepseek41_dspark_batch_k(width, false) > 0;
     let (fixture, _) = Fixture::new();
     fixture.add_dspark(false);
     let model = TextModel::load_batch_streams_with(&fixture.0, width, |_| Ok(())).unwrap();
@@ -1245,8 +1247,11 @@ fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
         assert_eq!(session.consumed(), reference.consumed());
     }
 
-    assert!(batch[0].deepseek_dspark_stats().copy_short_circuits >= 1);
-    assert!(batch[1].deepseek_dspark_stats().steps >= 1 || batch[2].deepseek_dspark_stats().steps >= 1);
+    assert_eq!(batch[0].deepseek_dspark_stats().copy_short_circuits >= 1, neural);
+    assert_eq!(
+        batch[1].deepseek_dspark_stats().steps >= 1 || batch[2].deepseek_dspark_stats().steps >= 1,
+        neural
+    );
 
     // Follow-up step across the full width confirms post-rollback KV/SWA/Indexer/Engram/DSpark state is clean.
     let next_anchors = [80u32, 81, 82, 83];

@@ -4254,7 +4254,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
                 .then(|| stats.deepseek_dspark_accepted as f64 / stats.deepseek_dspark_draft_tokens as f64),
             "tokens_per_step": (stats.deepseek_dspark_steps > 0)
                 .then(|| stats.deepseek_dspark_committed as f64 / stats.deepseek_dspark_steps as f64),
-            "batch_k_cap": crate::load_policy::deepseek41_dspark_batch_k(),
+            "batch_k_cap": load_policy::deepseek41_dspark_batch_k(options.streams, checkpoint.deepseek41_trellis),
         });
     }
     if !run.retired.stats().is_empty() {

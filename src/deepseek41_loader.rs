@@ -615,12 +615,21 @@ impl DeepSeek41Manifest {
         checkpoint: &Path,
         include_mtp: bool,
     ) -> Result<PinnedDeepSeek41, String> {
+        Self::inspect_pinned_with_mtp(checkpoint, |_| include_mtp).map(|(pinned, _)| pinned)
+    }
+
+    /// Select the drafter from the same config bytes the loader pins.
+    pub(crate) fn inspect_pinned_with_mtp(
+        checkpoint: &Path,
+        include_mtp: impl FnOnce(&serde_json::Value) -> bool,
+    ) -> Result<(PinnedDeepSeek41, bool), String> {
         let root = fs::canonicalize(checkpoint).map_err(|err| err.to_string())?;
         let config_path = checkpoint_file(&root, Path::new("config.json"))?;
         let config_bytes = read_pinned_bytes(&config_path)?;
         let config = DeepSeek41Config::parse(&config_bytes)?;
         let raw: serde_json::Value = serde_json::from_slice(&config_bytes).map_err(|err| err.to_string())?;
         let oqh = raw.get("omlx_oqh").map(|value| rotated_banks(value, &raw)).transpose()?;
+        let include_mtp = include_mtp(&raw);
         let (index, index_bytes) = read_index_pinned(&root)?;
         let files = indexed_shards(index.as_ref()).with_engram(&root)?;
 
@@ -795,14 +804,14 @@ impl DeepSeek41Manifest {
             oqh,
             oqh_masks,
         };
-        Ok(PinnedDeepSeek41 {
+        Ok((PinnedDeepSeek41 {
             root,
             manifest,
             config_bytes,
             index_bytes,
             files: pinned_files,
             names: adopted,
-        })
+        }, include_mtp))
     }
 
     /// Main model tensors keyed by their name within the language model.

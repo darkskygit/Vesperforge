@@ -205,9 +205,9 @@ draft ceiling.
 Greedy decode with two to 32 lanes verifies copy or neural DSpark drafts in
 one trunk pass. It can verify up to 128 rows total, including one current
 token per lane, at 0 ULP against single-row target decode in `exact` and
-`auto`. Cohorts of two to four lanes share up to sixteen rows, for copy drafts
-on the exact decode plan and when batched neural DSpark is enabled
-(`VESPERFORGE_DSV41_DSPARK_BATCH_K=1..5`, default `0`). A lane first checks a
+`auto`. Cohorts of two to four lanes share up to sixteen rows for copy drafts
+on the exact decode plan and when batched neural DSpark is enabled (see the
+batched DSpark defaults below). A lane first checks a
 six-token suffix against its existing
 history ring. On the default copy-only path, matched lanes receive one draft
 each in rotating order before any lane receives another, a lane can request
@@ -394,9 +394,15 @@ cutoff `0.15` on the cumulative confidence product of the drafts so far)
 after checking the `0 ms` n-gram copy cache (`0 ULP` verification, controlled by
 `VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,
 `VESPERFORGE_DSV41_DSPARK_CONF`, `VESPERFORGE_DSV41_COPY_EXT_MAX`, and
-`VESPERFORGE_DSV41_DSPARK_BATCH_K`, which
-defaults to `0` and accepts `1..5` to enable `W = 2..32` batched neural DSpark
-within the `128`-row exact cohort verification ceiling).
+`VESPERFORGE_DSV41_DSPARK_BATCH_K`). For cohorts of three or four lanes,
+Trellis checkpoints default to three drafts per lane when Metal reports more
+than 32 GPU cores, at least `192 GiB` of physical memory and a recommended
+Metal working set of at least `160 GiB`. The loader still checks live wired capacity and
+reserves headroom for the trunk and draft weights. The batch cap defaults to
+zero for other widths, layouts and devices. Set
+`VESPERFORGE_DSV41_DSPARK_BATCH_K=0` to disable batched neural drafting or
+`1..5` to set an explicit cap for two to 32 lanes within the 128-row exact
+cohort verification ceiling.
 
 Inkling-2-Mini runs 48 visits across 24 physical layers using fused
 `BlockAttnRes` and rank 64 `MessageController` projections. The loader maps
