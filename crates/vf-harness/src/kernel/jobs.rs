@@ -1281,6 +1281,19 @@ impl SessionKernel {
         lock(&self.inner.jobs.pending_wakes).remove(addr);
     }
 
+    /// Queues the wake of a job that exited after the call `call_node_id` started it.
+    #[cfg(test)]
+    pub(in crate::kernel) fn queue_job_wake(&self, addr: &SessionAddr, call_node_id: i64) {
+        let meta = JobWakeMeta {
+            job_id: "job_fixture".into(),
+            call_node_id,
+            command: "fixture".into(),
+            reason: "exited 0".into(),
+        };
+        let wake = PendingWake { meta, tail_summary: Vec::new() };
+        lock(&self.inner.jobs.pending_wakes).entry(addr.clone()).or_default().push_back(wake);
+    }
+
     /// Commits queued job wake inputs in a single turn once the branch is idle.
     pub(super) fn drain_pending_job_wake(&self, addr: &SessionAddr) {
         if !lock(&self.inner.jobs.pending_wakes).contains_key(addr) {

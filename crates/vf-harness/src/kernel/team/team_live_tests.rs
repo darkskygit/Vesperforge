@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent, StopTarget};
@@ -14,7 +14,9 @@ use crate::ext::BoxFuture;
 use crate::kernel::model::{
     CacheProbe, Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
 };
-use crate::kernel::{Cursor, EventStream, HostInjection, SessionKernel, db};
+use crate::kernel::{Cursor, EventStream, HostInjection, KernelError, SessionKernel, db};
+
+use super::mail;
 
 type Step = Box<dyn Fn(Option<Message>) -> BoxFuture<'static, ModelTurn> + Send + Sync>;
 
@@ -223,6 +225,7 @@ impl Team {
     fn brief(&self, member: i64) -> i64 {
         self.i64(
             "SELECT m.id FROM message m JOIN member b ON b.source_node = m.source_node
+             JOIN delivery d ON d.message_id = m.id AND d.recipient = b.session_id
              WHERE b.session_id = ?1 AND m.sender_scope = 'brief'",
             member,
         )
@@ -1253,4 +1256,236 @@ async fn lead_working_in_a_later_turn_adopts_the_notice_of_its_failed_run() {
     assert_eq!(team.notices(brief), 1);
     team.idle().await;
     assert_eq!(team.count("SELECT COUNT(*) FROM delivery WHERE status = 'delivered'"), 0);
+}
+
+/// The input of a turn that the exit of the fixture job opens.
+const WAKE: &str = "Background job job_fixture (fixture) exited 0.";
+
+#[tokio::test]
+async fn job_wake_of_a_lead_whose_run_failed_before_waiting_adopts_each_notice_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let step: Step = Box::new(move |last| {
+        Box::pin(async move {
+            match result(&last) {
+                ("l-start", _) => unavailable(),
+                ("", _) if user(&last) == "lead" => call(
+                    "l-start",
+                    "start_member",
+                    json!({ "members": [
+                        { "name": "linter", "brief": "lint the code" },
+                        { "name": "writer", "brief": "write the notes" }
+                    ] }),
+                ),
+                ("", _) if user(&last).ends_with("lint the code") || user(&last).ends_with("write the notes") => {
+                    unavailable()
+                }
+                ("", _) if user(&last).contains("without replying to message") => text("caught up"),
+                ("", _) if user(&last) == WAKE => text("job seen"),
+                _ => text("unexpected"),
+            }
+        })
+    });
+    let mut team = team(dir.path(), step).await;
+    assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Failed);
+    team.idle().await;
+    let members = [team.member("linter").0, team.member("writer").0];
+    assert_eq!(members.map(|member| team.run_status(member)), ["failed", "failed"].map(String::from));
+    // Both runs stopped while the lead had no wait, so nothing reported them yet.
+    assert_eq!(team.all_notices(), 0);
+    assert_eq!(team.lead_runs(), ["failed"]);
+
+    let start = team.i64("SELECT id FROM node WHERE kind = 'tool_call' AND call_id = 'l-start' AND session_id = ?1",
+        team.i64("SELECT lead_session_id FROM team WHERE id = ?1", 1));
+    let briefs = members.map(|member| team.brief(member));
+    assert_ne!(briefs[0], briefs[1]);
+    let lead = team.i64("SELECT lead_session_id FROM team WHERE id = ?1", 1);
+    let adopted = |team: &Team, status: &str| {
+        team.conn
+            .query_row(
+                "SELECT COUNT(*) FROM delivery d JOIN message m ON m.id = d.message_id
+                 WHERE m.sender_scope = 'system' AND d.recipient = ?1 AND d.status = ?2",
+                params![lead, status],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    team.kernel.queue_job_wake(&team.lead, start);
+    team.kernel.drain_pending_job_wake(&team.lead);
+    // The transaction that opens the wake turn commits both notices and adopts them, before
+    // the turn runs a single step.
+    assert_eq!(briefs.map(|brief| team.notices(brief)), [1, 1]);
+    assert_eq!((adopted(&team, "picked_up"), adopted(&team, "delivered")), (2, 0));
+    assert_eq!(ended_after(&mut team.events, WAKE).await, RunPhase::Done);
+    team.idle().await;
+    assert_eq!(briefs.map(|brief| team.notices(brief)), [1, 1]);
+    assert_eq!((adopted(&team, "picked_up"), adopted(&team, "delivered")), (2, 0));
+    // The first request of the wake turn already holds the job input and both notices.
+    {
+        let requests = team.model.requests.lock().unwrap();
+        let first = requests
+            .iter()
+            .find(|request| request.messages.iter().any(|m| matches!(m, Message::User { text, .. } if text == WAKE)))
+            .unwrap();
+        let seen = first
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::User { text, .. } if text.contains("without replying to message")))
+            .count();
+        assert_eq!(seen, 2);
+    }
+    // The wake reaches only the lead: each member keeps its one failed run.
+    let runs = |team: &Team| members.map(|member| team.i64("SELECT COUNT(*) FROM run WHERE session_id = ?1", member));
+    assert_eq!(runs(&team), [1, 1]);
+    assert_eq!(team.lead_runs(), ["failed", "done"]);
+
+    // A second wake finds every request answered and adds no notice.
+    team.kernel.queue_job_wake(&team.lead, start);
+    team.kernel.drain_pending_job_wake(&team.lead);
+    assert_eq!(ended_after(&mut team.events, WAKE).await, RunPhase::Done);
+    team.idle().await;
+    assert_eq!(team.all_notices(), 2);
+    assert_eq!(runs(&team), [1, 1]);
+    assert_eq!(team.lead_runs(), ["failed", "done", "done"]);
+}
+
+/// Adds a team whose lead sent `tester` a request from a run that failed before it waited, and
+/// whose `tester` then failed too. Returns `(lead, tester)`.
+fn unanswered_request(tx: &rusqlite::Transaction<'_>) -> Result<(i64, i64), KernelError> {
+    let n: i64 = tx.query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))?;
+    let session = |name: &str| -> Result<i64, KernelError> {
+        tx.execute(
+            "INSERT INTO session (uid, workspace_root, title, created_ms) VALUES (?1, '/w', ?2, 0)",
+            params![format!("{name}-{n}"), name],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO branch (session_id, id, name, updated_ms) VALUES (?1, 'main', 'main', 0)", [id])?;
+        Ok(id)
+    };
+    let node = |session: i64, kind: &str| -> Result<i64, KernelError> {
+        tx.execute("INSERT INTO node (session_id, kind, created_ms) VALUES (?1, ?2, 0)", params![session, kind])?;
+        Ok(tx.last_insert_rowid())
+    };
+    let run = |session: i64, tail: Option<i64>| -> Result<i64, KernelError> {
+        tx.execute(
+            "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
+             VALUES (?1, 'main', 'gone', 1, ?2, 'failed', 0, ?3)",
+            params![session, tail, db::WRITE_LOCK_PROTOCOL],
+        )?;
+        Ok(tx.last_insert_rowid())
+    };
+    let (lead, tester) = (session("lead")?, session("tester")?);
+    tx.execute("INSERT INTO team (lead_session_id, preset, budget) VALUES (?1, 'workspace_write', '{}')", [lead])?;
+    let team = tx.last_insert_rowid();
+    let started = node(lead, "tool_call")?;
+    tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, ?2)", [lead, team])?;
+    tx.execute(
+        "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, ?2, ?3, ?4)",
+        [tester, team, lead, started],
+    )?;
+    let sent = node(lead, "tool_call")?;
+    let failed = run(lead, Some(sent))?;
+    tx.execute(
+        "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'plugin', 'done', ?3)",
+        params![sent, failed, db::WRITE_LOCK_PROTOCOL],
+    )?;
+    tx.execute(
+        "INSERT INTO message (sender_scope, op, body, target, needs_reply, source_node, created_ms)
+         VALUES ('call', ?1, 'run the tests', 'tester', 1, ?2, 0)",
+        params![format!("ask-{n}"), sent],
+    )?;
+    let request = tx.last_insert_rowid();
+    let adopted = node(tester, "inject")?;
+    tx.execute(
+        "INSERT INTO delivery (message_id, recipient, status, adopted_node) VALUES (?1, ?2, 'picked_up', ?3)",
+        [request, tester, adopted],
+    )?;
+    run(tester, Some(adopted))?;
+    Ok((lead, tester))
+}
+
+/// A model that is never asked.
+struct Idle;
+
+impl Model for Idle {
+    fn family(&self) -> &str {
+        "idle"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async { Ok(ModelTurn::default()) })
+    }
+}
+
+/// What one call of `acknowledge_closed_recipients` did: its query plan, the full scan steps
+/// and virtual machine steps of its query, and the notices it committed.
+#[derive(Debug, PartialEq)]
+struct AckCost {
+    plan: Vec<String>,
+    full_scan_steps: i32,
+    vm_steps: i32,
+    notices: i64,
+}
+
+#[tokio::test]
+async fn closed_recipient_check_reads_no_unrelated_team_history() {
+    use rusqlite::StatementStatus::{FullscanStep, VmStep};
+    let measure = |others: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = builtin::start_kernel(dir.path().join("data"), Arc::new(Idle), PermissionMode::Ask, None).unwrap();
+        kernel
+            .write(|tx| {
+                for _ in 0..others {
+                    unanswered_request(tx)?;
+                }
+                let (lead, tester) = unanswered_request(tx)?;
+                let mut costs = Vec::new();
+                // A stopped recipient with a failed run reports nothing yet. The sweep of the
+                // woken lead then reports it.
+                for (waiter, recipient, mode) in [
+                    (None, Some(tester), mail::AckMode::Closed),
+                    (Some(lead), None, mail::AckMode::Sweep),
+                ] {
+                    let sql = mail::ack_sql(waiter.is_some());
+                    let args = params![waiter, recipient, matches!(mode, mail::AckMode::Sweep)];
+                    let mut explain = tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let plan = explain
+                        .query_map(args, |row| row.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    drop(explain);
+                    {
+                        let stmt = tx.prepare_cached(&sql)?;
+                        stmt.reset_status(FullscanStep);
+                        stmt.reset_status(VmStep);
+                    }
+                    let before: i64 = tx.query_row("SELECT COUNT(*) FROM message WHERE sender_scope = 'system'", [], |r| r.get(0))?;
+                    mail::acknowledge_closed_recipients(None, tx, waiter, recipient, mode, &mut Vec::new())?;
+                    let after: i64 = tx.query_row("SELECT COUNT(*) FROM message WHERE sender_scope = 'system'", [], |r| r.get(0))?;
+                    let stmt = tx.prepare_cached(&sql)?;
+                    costs.push(AckCost {
+                        plan,
+                        full_scan_steps: stmt.get_status(FullscanStep),
+                        vm_steps: stmt.get_status(VmStep),
+                        notices: after - before,
+                    });
+                }
+                Ok(costs)
+            })
+            .unwrap()
+    };
+    let (small, large) = (measure(20), measure(100));
+    eprintln!("{small:#?}\n{large:#?}");
+    for cost in &small {
+        for line in &cost.plan {
+            assert!(!line.starts_with("SCAN") || line == "SCAN pair", "{line}\n{:#?}", cost.plan);
+        }
+        assert_eq!(cost.full_scan_steps, 0, "{cost:#?}");
+        assert!(cost.vm_steps > 0, "{cost:#?}");
+    }
+    assert_eq!(small.iter().map(|cost| cost.notices).collect::<Vec<_>>(), [0, 1]);
+    // Five times more teams change nothing the query reads.
+    assert_eq!(small, large);
 }

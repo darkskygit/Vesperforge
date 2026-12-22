@@ -202,6 +202,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_run_active_branch
     ON run(session_id, branch_id) WHERE status IN ('running', 'parked');
 CREATE INDEX IF NOT EXISTS idx_run_owner_active ON run(owner) WHERE status IN ('running', 'parked');
 CREATE INDEX IF NOT EXISTS idx_run_session_running ON run(session_id, id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_run_session ON run(session_id, id);
 
 CREATE TABLE IF NOT EXISTS steer_queue (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -441,6 +442,7 @@ CREATE TABLE IF NOT EXISTS member (
     CHECK ((started_by IS NULL) = (source_node IS NULL))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_member_team ON member(team_id);
+CREATE INDEX IF NOT EXISTS idx_member_wait ON member(json_extract(wait_for, '$.request_id'));
 CREATE TRIGGER IF NOT EXISTS member_identity BEFORE UPDATE OF session_id, team_id, started_by, source_node
 ON member BEGIN SELECT RAISE(ABORT, 'member identity is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS member_kept BEFORE DELETE ON member
@@ -490,6 +492,7 @@ CREATE TABLE IF NOT EXISTS message (
     UNIQUE (sender_scope, op)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_message_reply ON message(reply_to) WHERE reply_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_message_source_node ON message(source_node) WHERE source_node IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS message_sent BEFORE UPDATE ON message
 BEGIN SELECT RAISE(ABORT, 'a committed post is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS message_kept BEFORE DELETE ON message
@@ -532,6 +535,7 @@ CREATE TABLE IF NOT EXISTS delivery (
     CHECK ((status = 'refused') = (reason IS NOT NULL))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_delivery_open ON delivery(recipient, message_id) WHERE status = 'delivered';
+CREATE INDEX IF NOT EXISTS idx_delivery_recipient ON delivery(recipient, status);
 
 -- The latest review of a branch. It never touches the branch's nodes. `owner` is the process
 -- that runs it, so a start marks the running reviews of a dead process as failed.

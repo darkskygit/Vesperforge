@@ -719,7 +719,7 @@ pub(in crate::kernel) fn wait_in_tx(
         }
     }
     let answered: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM message reply JOIN delivery d ON d.message_id = reply.id
+        "SELECT EXISTS (SELECT 1 FROM message reply CROSS JOIN delivery d ON d.message_id = reply.id
          WHERE reply.reply_to = ?1 AND d.recipient = ?2 AND d.status <> 'refused')",
         params![message, session],
         |row| row.get(0),
@@ -1272,7 +1272,8 @@ pub(in crate::kernel) enum AckMode {
 }
 
 /// A wait can be recorded before or after the recipient closes. Both paths use the same
-/// durable check so a real reply or a previously committed system reply always wins.
+/// durable check so a real reply or a previously committed system reply always wins. The caller
+/// sets `waiter` or `recipient`, and the query reads only the requests of that session.
 pub(in crate::kernel) fn acknowledge_closed_recipients(
     kernel: Option<&crate::kernel::SessionKernel>,
     tx: &Transaction<'_>,
@@ -1281,42 +1282,8 @@ pub(in crate::kernel) fn acknowledge_closed_recipients(
     mode: AckMode,
     envs: &mut Vec<Envelope>,
 ) -> Result<(), KernelError> {
-    let sql = format!(
-        "SELECT request.id, waiter.session_id, ws.uid, waiter.team_id,
-                recipient.session_id, recipient.team_id, rs.title, rs.uid, recipient.status,
-                CASE WHEN recipient.status = 'exited' THEN 'exited' ELSE r.status END,
-                r.reason,
-                COALESCE(r.tail_node_id, b.head_node_id),
-                CASE WHEN recipient.status = 'exited' OR r.status <> 'failed' THEN NULL ELSE NULLIF(r.error_text, '') END
-         FROM message request LEFT JOIN node sn ON sn.id = request.source_node
-         JOIN member waiter ON waiter.session_id = sn.session_id
-             OR json_extract(waiter.wait_for, '$.request_id') = request.id
-         JOIN session ws ON ws.id = waiter.session_id
-         JOIN delivery d ON d.message_id = request.id
-         JOIN member recipient ON recipient.session_id = d.recipient
-         JOIN session rs ON rs.id = recipient.session_id
-         JOIN branch b ON b.session_id = recipient.session_id AND b.id = 'main'
-         LEFT JOIN run r ON r.id = (SELECT x.id FROM run x WHERE x.session_id = recipient.session_id
-             ORDER BY x.id DESC LIMIT 1)
-         LEFT JOIN exec e ON e.call_node_id = request.source_node
-         LEFT JOIN run wr ON wr.id = e.run_id
-         WHERE (?1 IS NULL OR waiter.session_id = ?1) AND (?2 IS NULL OR recipient.session_id = ?2)
-           AND waiter.status = 'active' AND NOT ws.archived
-           AND (request.needs_reply OR request.sender_scope = 'brief')
-           AND (recipient.status = 'exited' OR (r.status IN ('done', 'failed', 'aborted', 'interrupted')
-                AND d.status = 'picked_up' AND d.adopted_node <= r.tail_node_id))
-           AND NOT EXISTS (SELECT 1 FROM run WHERE session_id = recipient.session_id
-                AND {live} AND recipient.status = 'active')
-           AND NOT EXISTS (SELECT 1 FROM message reply
-               JOIN delivery rd ON rd.message_id = reply.id AND rd.recipient = waiter.session_id
-               WHERE reply.reply_to = request.id AND rd.status <> 'refused')
-           AND (json_extract(waiter.wait_for, '$.request_id') = request.id
-                OR ((wr.status IN ('failed', 'aborted', 'interrupted')
-                     OR (wr.status = 'done' AND wr.reason IS NOT NULL))
-                    AND (?3 OR (wr.status <> 'aborted' AND recipient.status = 'active'
-                        AND r.status = 'done'))))",
-        live = super::super::LIVE,
-    );
+    debug_assert!(waiter.is_some() || recipient.is_some());
+    let sql = ack_sql(waiter.is_some());
     let sweep = matches!(mode, AckMode::Sweep);
     let mut stmt = tx.prepare_cached(&sql)?;
     let mut rows = stmt.query(params![waiter, recipient, sweep])?;
@@ -1398,6 +1365,60 @@ pub(in crate::kernel) fn acknowledge_closed_recipients(
         // the waiter and report the ended run.
     }
     Ok(())
+}
+
+/// The query of `acknowledge_closed_recipients`. It first collects the (request, waiter) pairs of
+/// the given session: the requests a session sent or waits for, or the requests delivered to it.
+/// Every lookup uses an index, so other teams and sessions never add to its cost.
+pub(super) fn ack_sql(by_waiter: bool) -> String {
+    let seeds = if by_waiter {
+        "SELECT m.id, sn.session_id FROM node sn JOIN message m ON m.source_node = sn.id
+         WHERE sn.session_id = ?1
+         UNION SELECT json_extract(wait_for, '$.request_id'), session_id FROM member WHERE session_id = ?1"
+    } else {
+        // `+` drops the column affinity so the comparison can use `idx_member_wait`.
+        "SELECT d.message_id, sn.session_id FROM delivery d JOIN message m ON m.id = d.message_id
+         JOIN node sn ON sn.id = m.source_node WHERE d.recipient = ?2
+         UNION SELECT d.message_id, w.session_id FROM delivery d
+         JOIN member w ON json_extract(w.wait_for, '$.request_id') = +d.message_id WHERE d.recipient = ?2"
+    };
+    format!(
+        "WITH pair(request_id, waiter_id) AS ({seeds})
+         SELECT request.id, waiter.session_id, ws.uid, waiter.team_id,
+                recipient.session_id, recipient.team_id, rs.title, rs.uid, recipient.status,
+                CASE WHEN recipient.status = 'exited' THEN 'exited' ELSE r.status END,
+                r.reason,
+                COALESCE(r.tail_node_id, b.head_node_id),
+                CASE WHEN recipient.status = 'exited' OR r.status <> 'failed' THEN NULL ELSE NULLIF(r.error_text, '') END
+         FROM pair CROSS JOIN message request ON request.id = pair.request_id
+         JOIN member waiter ON waiter.session_id = pair.waiter_id
+         JOIN session ws ON ws.id = waiter.session_id
+         JOIN delivery d ON d.message_id = request.id
+         JOIN member recipient ON recipient.session_id = d.recipient
+         JOIN session rs ON rs.id = recipient.session_id
+         JOIN branch b ON b.session_id = recipient.session_id AND b.id = 'main'
+         LEFT JOIN run r ON r.id = (SELECT x.id FROM run x WHERE x.session_id = recipient.session_id
+             ORDER BY x.id DESC LIMIT 1)
+         LEFT JOIN exec e ON e.call_node_id = request.source_node
+         LEFT JOIN run wr ON wr.id = e.run_id
+         WHERE (?1 IS NULL OR waiter.session_id = ?1) AND (?2 IS NULL OR recipient.session_id = ?2)
+           AND waiter.status = 'active' AND NOT ws.archived
+           AND (request.needs_reply OR request.sender_scope = 'brief')
+           AND (recipient.status = 'exited' OR (r.status IN ('done', 'failed', 'aborted', 'interrupted')
+                AND d.status = 'picked_up' AND d.adopted_node <= r.tail_node_id))
+           AND NOT EXISTS (SELECT 1 FROM run WHERE session_id = recipient.session_id
+                AND {live} AND recipient.status = 'active')
+           AND NOT EXISTS (SELECT 1 FROM message reply
+               CROSS JOIN delivery rd ON rd.message_id = reply.id AND rd.recipient = waiter.session_id
+               WHERE reply.reply_to = request.id AND rd.status <> 'refused')
+           AND (json_extract(waiter.wait_for, '$.request_id') = request.id
+                OR ((wr.status IN ('failed', 'aborted', 'interrupted')
+                     OR (wr.status = 'done' AND wr.reason IS NOT NULL))
+                    AND (?3 OR (wr.status <> 'aborted' AND recipient.status = 'active'
+                        AND r.status = 'done'))))
+         ORDER BY request.id, recipient.session_id",
+        live = super::super::LIVE,
+    )
 }
 
 /// Turns the delivery of each post `picked_up` with the node `ids` holds for it. A post from a
