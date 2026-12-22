@@ -208,10 +208,20 @@ Array finite_guard(const Array& x) {
 
 // ------------------------------------------------------------------ RRDBNet
 
+Array rrdb_lrelu(const Array& x) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return lrelu(x, 0.2f);
+    }
+    static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+        return std::vector{mx::maximum(input[0], mx::multiply(input[0], input[1]))};
+    }, true);
+    return compiled({x, scalar(0.2f, x.dtype())})[0];
+}
+
 Array rdb(const Model& m, const Array& x, const std::string& p) {
     std::vector<Array> v{x};
     for (int j = 1; j <= 4; ++j) {
-        v.push_back(lrelu(conv(m, mx::concatenate(v, 3), p + ".conv" + std::to_string(j), 1), 0.2f));
+        v.push_back(rrdb_lrelu(conv(m, mx::concatenate(v, 3), p + ".conv" + std::to_string(j), 1)));
     }
     auto c5 = conv(m, mx::concatenate(v, 3), p + ".conv5", 1);
     return mx::add(x, mx::multiply(c5, scalar(0.2f, c5.dtype())));
@@ -224,9 +234,9 @@ Array rrdb(const Model& m, const Array& x, int b) {
 }
 
 Array rrdb_head(const Model& m, const Array& trunk) {
-    auto y = lrelu(conv(m, nearest(trunk, 2), "conv_up1", 1), 0.2f);
-    y = lrelu(conv(m, nearest(y, 2), "conv_up2", 1), 0.2f);
-    return conv(m, lrelu(conv(m, y, "conv_hr", 1), 0.2f), "conv_last", 1);
+    auto y = rrdb_lrelu(conv(m, nearest(trunk, 2), "conv_up1", 1));
+    y = rrdb_lrelu(conv(m, nearest(y, 2), "conv_up2", 1));
+    return conv(m, rrdb_lrelu(conv(m, y, "conv_hr", 1)), "conv_last", 1);
 }
 
 Array rrdb_full(const Model& m, const Array& x) {

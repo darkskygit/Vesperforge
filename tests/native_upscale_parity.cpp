@@ -20,10 +20,13 @@
 
 #include "upscale.cpp"
 
+#include <mlx/primitives.h>
+
 #include <chrono>
 #include <cstdio>
 #include <optional>
 #include <random>
+#include <string_view>
 
 namespace {
 
@@ -354,6 +357,177 @@ void topology(const Topology& t) {
     std::printf("%-22s fp16 vs fp32 whole: PSNR %s dB, max|d| %.2e\n", t.name, db(d.psnr).c_str(), d.max);
 }
 
+Array stock_rrdb_lrelu(const Array& x) {
+    return mx::maximum(x, mx::multiply(x, Array(0.2f, x.dtype())));
+}
+
+void check_rrdb_compile_device(const Array& output, mx::Device device) {
+    bool compiled = false;
+    std::vector<Array> stack{output};
+    while (!stack.empty()) {
+        auto node = std::move(stack.back());
+        stack.pop_back();
+        if (!node.has_primitive()) {
+            continue;
+        }
+        if (std::string_view(node.primitive().name()).starts_with("Compiled")) {
+            check(node.primitive().stream().device == device, "RRDB compiled primitive uses the wrong device");
+            compiled = true;
+        }
+        stack.insert(stack.end(), node.inputs().begin(), node.inputs().end());
+    }
+    check(compiled == (device == mx::Device::gpu), "RRDB activation must compile only on the GPU");
+}
+
+template <typename Bits>
+std::vector<const void*> poison_rrdb_pool(const Array& input, mx::Dtype uint_dtype, Bits qnan) {
+    mx::synchronize();
+    mx::clear_cache();
+    std::vector<Array> buffers;
+    std::vector<const void*> addresses;
+    for (int i = 0; i < 8; ++i) {
+        Array bits(mx::allocator::malloc(input.nbytes()), input.shape(), uint_dtype);
+        std::fill_n(bits.data<Bits>(), input.size(), qnan);
+        auto raw = mx::view(mx::view(bits, input.dtype()), uint_dtype);
+        mx::eval(raw);
+        check(raw.data<Bits>()[0] == qnan && raw.data<Bits>()[input.size() - 1] == qnan,
+              "RRDB pool requires raw qNaN bits");
+        addresses.push_back(raw.data<Bits>());
+        buffers.push_back(std::move(raw));
+    }
+    mx::synchronize();
+    return addresses;
+}
+
+template <typename Bits>
+void check_rrdb_activation(mx::Dtype dtype, mx::Dtype uint_dtype, Bits negative_zero, Bits qnan,
+                           Bits positive, Bits negative) {
+    const mx::Shape shape{1, 32, 32, 64};
+    std::vector<Bits> before(65536);
+    for (size_t i = 0; i < before.size(); ++i) {
+        before[i] = i % 3 == 0 ? positive : negative;
+    }
+    before[0] = negative_zero;
+    before[1] = 0;
+    const Array input = mx::view(Array(before.data(), shape, uint_dtype), dtype);
+    const Array snapshot = mx::view(Array(before.data(), shape, uint_dtype), dtype);
+    mx::eval(input, snapshot);
+
+    for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+        mx::set_default_device(device);
+        auto ref = stock_rrdb_lrelu(snapshot);
+        auto sibling_ref = mx::negative(snapshot);
+        mx::eval(ref, sibling_ref);
+        mx::synchronize();
+        auto addresses = device == mx::Device::gpu ? poison_rrdb_pool(input, uint_dtype, qnan)
+                                                   : std::vector<const void*>{};
+
+        auto result = rrdb_lrelu(input);
+        auto sibling = mx::negative(input);
+        check_rrdb_compile_device(result, device);
+        mx::eval(result, sibling);
+        mx::synchronize();
+        check(result.flags().row_contiguous && sibling.flags().row_contiguous,
+              "RRDB shared consumers must produce contiguous results");
+        check(std::memcmp(input.data<Bits>(), before.data(), input.nbytes()) == 0,
+              "RRDB fusion must preserve shared input bits");
+        check(std::memcmp(result.data<Bits>(), ref.data<Bits>(), result.nbytes()) == 0 &&
+                  std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling.nbytes()) == 0,
+              "RRDB shared consumers must match stock bitwise");
+        check(result.data<Bits>()[0] == negative_zero, "RRDB activation must preserve output negative zero");
+        if (device == mx::Device::gpu) {
+            check(std::find(addresses.begin(), addresses.end(), result.data<Bits>()) != addresses.end(),
+                  "RRDB fused output must reuse a poisoned pool address");
+        }
+    }
+}
+
+void test_rrdb_fusion_dispatch() {
+    check_rrdb_activation<uint16_t>(mx::float16, mx::uint16, 0x8000, 0x7e05, 0x3400, 0xb400);
+    check_rrdb_activation<uint16_t>(mx::bfloat16, mx::uint16, 0x8000, 0x7fc5, 0x3e80, 0xbe80);
+    check_rrdb_activation<uint32_t>(mx::float32, mx::uint32, 0x80000000, 0x7fc51234, 0x3e800000, 0xbe800000);
+    if (failures == 0) {
+        std::puts("RRDB fusion GPU/CPU/GPU routing, signed zero, shared inputs and qNaN pool reuse passed");
+    }
+}
+
+Array stock_rrdb_tile(const Model& m, const Array& input, int tile) {
+    auto run_tiles = [tile](const Array& in, int halo, int scale, const auto& fn) {
+        auto tiles = tiled(in, halo, scale, tile, fn);
+        while (!tiles.step()) {
+        }
+        return tiles.take();
+    };
+    auto stock_rdb = [&](const Array& x, const std::string& p) {
+        std::vector<Array> v{x};
+        for (int j = 1; j <= 4; ++j) {
+            v.push_back(stock_rrdb_lrelu(conv(m, mx::concatenate(v, 3), p + ".conv" + std::to_string(j), 1)));
+        }
+        const auto c5 = conv(m, mx::concatenate(v, 3), p + ".conv5", 1);
+        return mx::add(x, mx::multiply(c5, Array(0.2f, c5.dtype())));
+    };
+    const auto x = mx::astype(mx::expand_dims(input, 0), m.dtype);
+    const auto feat = run_tiles(x, 1, 1, [&](const Array& c, int, int) { return conv(m, c, "conv_first", 1); });
+    auto body = feat;
+    for (int b = 0; b < m.desc.blocks; ++b) {
+        body = run_tiles(body, 15, 1, [&](const Array& c, int, int) {
+            const auto p = "body." + std::to_string(b);
+            auto y = stock_rdb(stock_rdb(stock_rdb(c, p + ".rdb1"), p + ".rdb2"), p + ".rdb3");
+            return finite_guard(mx::add(c, mx::multiply(y, Array(0.2f, y.dtype()))));
+        });
+    }
+    const auto trunk = run_tiles(body, 1, 1, [&](const Array& c, int y, int x) {
+        const auto skip = window(feat, y, y + rows(c), x, x + cols(c));
+        return finite_guard(mx::add(skip, conv(m, c, "conv_body", 1)));
+    });
+    const auto head = run_tiles(trunk, 2, 4, [&](const Array& c, int, int) {
+        auto y = stock_rrdb_lrelu(conv(m, nearest(c, 2), "conv_up1", 1));
+        y = stock_rrdb_lrelu(conv(m, nearest(y, 2), "conv_up2", 1));
+        return conv(m, stock_rrdb_lrelu(conv(m, y, "conv_hr", 1)), "conv_last", 1);
+    });
+    const auto out = window(mx::astype(head, mx::float32), 0, input.shape(0) * 4, 0, input.shape(1) * 4);
+    return mx::squeeze(mx::clip(out, Array(0.0f), Array(1.0f)), 0);
+}
+
+void test_rrdb_tile_peak() {
+    constexpr int tile = 512;
+    constexpr size_t mib = 1024 * 1024;
+    ModelDesc desc;
+    desc.blocks = 6;
+    const auto model = synthetic(desc, mx::float16, 1234);
+    const auto image = test_image(tile, tile);
+    mx::eval(image);
+    const RunOptions options{Tiling::exact, tile, 16, true};
+    auto run_tile = [&](bool fused) {
+        auto out = fused ? run(model, image, options, {}) : stock_rrdb_tile(model, image, tile);
+        mx::eval(out);
+        mx::synchronize();
+        return out;
+    };
+    (void)run_tile(false);
+    (void)run_tile(true);
+
+    auto measure = [&](bool fused) {
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        auto out = run_tile(fused);
+        const size_t peak = mx::get_peak_memory();
+        check(peak >= active, "RRDB MLX peak fell below active bytes");
+        return std::pair{std::move(out), peak - active};
+    };
+    const auto [stock, stock_peak] = measure(false);
+    const auto [fused, fused_peak] = measure(true);
+    auto finite = mx::all(mx::isfinite(fused));
+    mx::eval(finite);
+    check(finite.item<bool>() && stock.shape() == fused.shape() &&
+              std::memcmp(stock.data<float>(), fused.data<float>(), stock.nbytes()) == 0,
+          "RRDB full tile must be finite and match stock bitwise");
+    std::printf("RRDB full tile stock peak=%zu fused peak=%zu bytes\n", stock_peak, fused_peak);
+    check(stock_peak >= fused_peak + 64 * mib, "RRDB full tile must save at least 64 MiB");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -364,6 +538,15 @@ int main(int argc, char** argv) {
         }
     }
     try {
+        if (!mx::is_available(mx::Device::gpu)) {
+            throw std::runtime_error("native upscale tests require a GPU");
+        }
+        mx::set_default_device(mx::Device::gpu);
+        test_rrdb_fusion_dispatch();
+        if (failures != 0) {
+            return 1;
+        }
+        test_rrdb_tile_peak();
         layout_checks();
         auto rrdb = [](int blocks, int unshuffle) {
             ModelDesc d;
