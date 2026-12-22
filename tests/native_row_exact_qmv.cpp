@@ -99,6 +99,18 @@ int main() {
                 }
             }
         }
+        for (int group : {32, 64, 128}) {
+            for (int bits : {4, 8}) {
+                for (int rows : {4, 6, 8, 12, 16}) {
+                    if (!verify(rows, 1536, 1024, group, bits, mx::bfloat16)) {
+                        std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":%d,\"bits\":%d,\"k\":1024,\"n\":1536}\n",
+                                    rows, group, bits);
+                        return 1;
+                    }
+                    ++cases;
+                }
+            }
+        }
         const bool fallback = unsupported();
         std::printf("{\"status\":\"%s\",\"bitwise\":true,\"layouts\":%d,\"small_fallback\":%s}\n",
                     fallback ? "pass" : "fail", cases, fallback ? "true" : "false");

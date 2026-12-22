@@ -234,6 +234,90 @@ array launch_tg_wide(const array& x, const array& w, const array& scales, const 
         std::nullopt, false, {})[0];
 }
 
+inline constexpr auto q4_blocked_header = R"metal(
+inline float dot_pack(float4 x, float4 w) {
+    return x.x * w.x + x.y * w.y + x.z * w.z + x.w * w.w;
+}
+)metal";
+
+inline constexpr auto q4_blocked_source = R"metal(
+    #pragma clang fp contract(off)
+    constexpr int outputs = 4;
+    constexpr int values = 16;
+    constexpr int block = 32 * values;
+    constexpr int packs = values / 4;
+    constexpr int weight_stride = K_SIZE / 8;
+    constexpr int affine_stride = K_SIZE / GS;
+    constexpr int input_stride = K_SIZE / 4;
+    const int lane = int(thread_index_in_simdgroup);
+    const int first_n = int(thread_position_in_grid.y) * outputs;
+    const int first_r = int(threadgroup_position_in_grid.z) * TILE_R;
+    const auto wp = w + size_t(first_n) * weight_stride + lane * 2;
+    const auto xp = (const device packed_bfloat4*)x + size_t(first_r) * input_stride + lane * packs;
+    const auto sc = scales + size_t(first_n) * affine_stride + lane / (GS / values);
+    const auto bs = biases + size_t(first_n) * affine_stride + lane / (GS / values);
+    float output[outputs][TILE_R] = {};
+    for (int k = 0; k < K_SIZE; k += block) {
+        uint2 packed[outputs];
+        #pragma unroll
+        for (int n = 0; n < outputs; ++n) {
+            packed[n] = uint2(*(const device packed_uint2*)(wp + size_t(n) * weight_stride + k / 8));
+        }
+        float sum[TILE_R] = {};
+        float dot[outputs][TILE_R] = {};
+        // Keep one pack of decoded weights and inputs live at a time. The pack sums
+        // and the affine FMA follow the same order as the stock QMV.
+        #pragma unroll
+        for (int i = 0; i < packs; ++i) {
+            float4 decoded[outputs];
+            #pragma unroll
+            for (int n = 0; n < outputs; ++n) {
+                const uint16_t p = uint16_t(packed[n][i / 2] >> (16 * (i % 2)));
+                decoded[n] = float4(p & 0x000f, p & 0x00f0, p & 0x0f00, p & 0xf000);
+            }
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                float4 in = float4(bfloat4(xp[size_t(r) * input_stride + k / 4 + i]));
+                sum[r] += in.x + in.y + in.z + in.w;
+                in *= float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+                #pragma unroll
+                for (int n = 0; n < outputs; ++n) {
+                    dot[n][r] += dot_pack(in, decoded[n]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < outputs; ++n) {
+            const float s = sc[n * affine_stride + k / GS];
+            const float b = bs[n * affine_stride + k / GS];
+            #pragma unroll
+            for (int r = 0; r < TILE_R; ++r) {
+                output[n][r] += fma(s, dot[n][r], sum[r] * b);
+            }
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < outputs; ++n) {
+        #pragma unroll
+        for (int r = 0; r < TILE_R; ++r) {
+            const float value = simd_sum(output[n][r]);
+            if (lane == 0) y[size_t(first_r + r) * N_SIZE + first_n + n] = bfloat16_t(value);
+        }
+    }
+)metal";
+
+template<int Group>
+array launch_q4_blocked(const array& x, const array& w, const array& scales, const array& biases,
+                        int rows_per_tile) {
+    static const auto kernel = vf::metal_kernel("vf_row_exact_qmv_q4_blocked",
+        {"x", "w", "scales", "biases"}, {"y"}, q4_blocked_source, q4_blocked_header, true);
+    const int rows = x.shape(0), n = w.shape(0);
+    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+        {32, n / 4, rows / rows_per_tile}, {32, 2, 1},
+        {{"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"TILE_R", rows_per_tile}, {"GS", Group}},
+        std::nullopt, false, {})[0];
+}
+
 inline bool use_tg_wide(int rows, int outputs) {
     return (rows == 3 || rows == 4 || rows == 5 || rows == 6 || rows == 8) &&
            outputs >= 512 && outputs % 8 == 0;
@@ -242,11 +326,34 @@ inline bool use_tg_wide(int rows, int outputs) {
 template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
-    if (x.shape(0) > 8 || x.shape(0) == 7) {
-        return launch_rows<Group, Bits>(x, w, scales, biases);
+    const int rows = x.shape(0), n = w.shape(0);
+    int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
+    bool use_register_tile = false;
+    if constexpr (Bits == 4 || Bits == 8) {
+        use_register_tile = (rows == 4 || rows == 6 || rows == 8 || rows == 12 || rows == 16) &&
+            x.dtype() == mx::bfloat16 && rps == 4 && n >= 1536;
+        if constexpr (Bits == 8) {
+            // The wider activation reuse pays off at four rows on shorter projections.
+            use_register_tile = use_register_tile && (rows != 4 || x.shape(1) <= 5120);
+        }
+        if (use_register_tile) {
+            // Tile output columns and input rows while keeping the full K reduction in one SIMD group.
+            // Three rows at widths six and twelve give the grid at least as many groups as before.
+            rows_per_tile = rows == 6 || rows == 12 ? 3 : 4;
+            if constexpr (Bits == 4) {
+                return launch_q4_blocked<Group>(x, w, scales, biases, rows_per_tile);
+            } else {
+                rps = rows == 4 ? 2 : 4;
+            }
+        }
     }
-    if (rows_per_tile == x.shape(0) && use_tg_wide(rows_per_tile, w.shape(0))) {
-        return launch_tg_wide<Group, Bits>(x, w, scales, biases);
+    if (!use_register_tile) {
+        if (rows > 8 || rows == 7) {
+            return launch_rows<Group, Bits>(x, w, scales, biases);
+        }
+        if (rows_per_tile == rows && use_tg_wide(rows_per_tile, n)) {
+            return launch_tg_wide<Group, Bits>(x, w, scales, biases);
+        }
     }
     static const auto kernel = [] {
         auto code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
@@ -260,9 +367,7 @@ array launch(const array& x, const array& w, const array& scales, const array& b
             std::to_string(Group), {"x", "w", "scales", "biases"}, {"y"},
             omlx_row_exact_qmv::source, code, true);
     }();
-    const int rows = x.shape(0), n = w.shape(0);
     // Keep two SIMD groups. Every row reuses the same decoded weights within the tile.
-    const int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
     return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
         {32, 2 * (rows / rows_per_tile), n / (2 * rps)}, {32, 2, 1},
         {{"T", x.dtype()}, {"K_SIZE", x.shape(1)}, {"N_SIZE", n},
