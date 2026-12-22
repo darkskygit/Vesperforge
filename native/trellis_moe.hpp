@@ -102,6 +102,38 @@ inline Array decode(const TrellisLinearEntry& tr, const Array& x, const Routes& 
 inline thread_local uint64_t nax_launches = 0;
 inline thread_local uint64_t exact_prefill_calls = 0;
 
+inline constexpr auto decode_union_words = R"metal(
+// Each half of the SIMD group covers a different packet. Four lanes per
+// row group read adjacent columns and share their last coarse word.
+template <int K, int W, int STEP, int FINE, bool GROUPED>
+inline auto trellis_load_union_words(const device uint4* row, int col, uint lane) {
+    const int group = (lane >> 2) & 3;
+    if constexpr (!GROUPED || W < 32) {
+        return trellis_load_row_group<K, W, STEP, FINE, GROUPED>(row, col, group);
+    } else {
+        static_assert(W == 32 || W == 40 || W == 48);
+        const device uint4* tile = row + size_t(col / 4) * W + col % 4;
+        const uint peer = (lane & 16u) | ((lane + 12u) & 15u);
+        const uint4 first = tile[group * 4];
+        // T4, T5 and T6 have four coarse words after four, six or eight fine words.
+        uint4 fine = uint4(0u);
+        uint4 coarse;
+        if constexpr (W == 32) {
+            coarse = tile[(4 + group) * 4];
+        } else if constexpr (W == 40) {
+            const int plane = 4 + group * 6 / 4;
+            const uint4 a = tile[plane * 4], b = tile[(plane + 1) * 4];
+            fine.xy = (group & 1) ? a.zw : a.xy;
+            coarse = (group & 1) ? b : uint4(a.zw, b.xy);
+        } else {
+            fine = tile[(4 + 2 * group) * 4];
+            coarse = tile[(5 + 2 * group) * 4];
+        }
+        return T6RegWords{first, fine, coarse, simd_shuffle(coarse.w, peer)};
+    }
+}
+)metal";
+
 inline constexpr auto decode_union_source = R"metal(
     #pragma clang fp reassociate(off) contract(off)
     constexpr int BM = 16;
@@ -168,7 +200,7 @@ inline constexpr auto decode_union_source = R"metal(
             uchar b[BN * BK];
             half a[BM * BK];
         } ab;
-        float epilogue[8 * BN];
+        float epilogue[BM * BN];
     };
     threadgroup DecodeUnionSmem smem;
     threadgroup float row_xsum[BM];
@@ -208,8 +240,8 @@ inline constexpr auto decode_union_source = R"metal(
             for (uint16_t i = 0; i < total.get_capacity(); ++i) total[i] = 0.0f;
         }
 
-        auto words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(
-            wrow, split_lo * (XG / 16) + kc_tile, group);
+        auto words = trellis_load_union_words<K, W, STEP, FINE, GROUPED>(
+            wrow, split_lo * (XG / 16) + kc_tile, lane);
         for (int split = split_lo; split < split_hi; ++split) {
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
@@ -229,7 +261,7 @@ inline constexpr auto decode_union_source = R"metal(
                 }
                 const int next_k = k + BK;
                 if (next_k < k_end) {
-                    words = trellis_load_row_group<K, W, STEP, FINE, GROUPED>(wrow, next_k / 16 + kc_tile, group);
+                    words = trellis_load_union_words<K, W, STEP, FINE, GROUPED>(wrow, next_k / 16 + kc_tile, lane);
                 }
                 uint4 aval = uint4(0u);
                 if (a_m < n_hits) {
@@ -264,35 +296,23 @@ inline constexpr auto decode_union_source = R"metal(
         }
         if constexpr (PARTS > 1) continue;
 
-        #pragma unroll
-        for (int phase = 0; phase < 2; ++phase) {
-            const int m_base = phase * 8;
-            if (m_base >= n_hits) break;
-            const int m_end = min(n_hits, m_base + 8);
-            if (phase == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (uint16_t i = 0; i < total.get_capacity(); ++i) {
-                const auto idx = total.get_multidimensional_index(i);
-                const int m = int(idx[1]);
-                if (m >= m_base && m < m_end) {
-                    smem.epilogue[(m - m_base) * BN + sg * SN + int(idx[0])] = total[i];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int r = sg; r < m_end - m_base; r += 4) {
-                float zz[4];
-                trellis_exact_fwht128_row(
-                    smem.epilogue + r * BN, expert_rs, rs_scale, expert_osign, col, lane, zz);
-                const uint hit = row_hits[m_base + r];
-                if constexpr (DN) {
-                    const float rw = route_w[hit];
-                    #pragma unroll
-                    for (int q = 0; q < 4; ++q) zz[q] *= rw;
-                    trellis_store_bf16_quad((device bfloat*)y + size_t(hit) * N + col + rb, zz);
-                } else {
-                    *(device float4*)((device float*)y + size_t(hit) * N + col + rb) =
-                        float4(zz[0], zz[1], zz[2], zz[3]);
-                }
+        using Output = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+        Output out(smem.epilogue, Extents(BN, BM), Strides{1, BN});
+        total.store(out.template slice<SN, BM>(sg * SN, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int r = sg; r < n_hits; r += 4) {
+            float zz[4];
+            trellis_exact_fwht128_row(
+                smem.epilogue + r * BN, expert_rs, rs_scale, expert_osign, col, lane, zz);
+            const uint hit = row_hits[r];
+            if constexpr (DN) {
+                const float rw = route_w[hit];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) zz[q] *= rw;
+                trellis_store_bf16_quad((device bfloat*)y + size_t(hit) * N + col + rb, zz);
+            } else {
+                *(device float4*)((device float*)y + size_t(hit) * N + col + rb) =
+                    float4(zz[0], zz[1], zz[2], zz[3]);
             }
         }
     }
@@ -355,7 +375,7 @@ inline const std::string& decode_union_header() {
     static const std::string header = std::string(
         "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
         trellis::signs_header + trellis::codes_header + trellis::nax_rows_header +
-        trellis::exact_prefill_header + trellis::nax_prefill_header;
+        trellis::exact_prefill_header + trellis::nax_prefill_header + decode_union_words;
     return header;
 }
 
