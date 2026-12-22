@@ -301,6 +301,16 @@ CREATE TABLE IF NOT EXISTS node_blob (
     PRIMARY KEY (node_id, slot)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_blob_content ON node_blob(content_hash);
+-- Metadata of one attachment, written once with its slot. Lists read `summary_json` and never the
+-- full `meta_json` behind it.
+CREATE TABLE IF NOT EXISTS node_blob_meta (
+    node_id         INTEGER NOT NULL,
+    slot            TEXT NOT NULL,
+    summary_json    TEXT NOT NULL,
+    meta_json       TEXT NOT NULL,
+    PRIMARY KEY (node_id, slot),
+    FOREIGN KEY (node_id, slot) REFERENCES node_blob(node_id, slot) ON DELETE CASCADE
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_node_call ON node(call_node_id, id) WHERE call_node_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS plugin_receipt_index (
@@ -324,6 +334,7 @@ CREATE TABLE IF NOT EXISTS backend_task (
     started_ms INTEGER NOT NULL
 ) STRICT;
 
+-- Attachment metadata of an older build by content hash. Only read for a slot without its own row.
 CREATE TABLE IF NOT EXISTS blob_meta (
     content_hash BLOB PRIMARY KEY, meta_json TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;

@@ -325,6 +325,7 @@ async fn tool_images_obey_audience_budget_and_model_modalities() {
                     blob_hash: kernel.blobs().put(&[i], "image/png").unwrap(),
                     mime: "image/png".into(),
                     meta: None,
+                    summary: None,
                     audience: match i % 4 {
                         0 => AttachmentAudience::UserOnly,
                         1 => AttachmentAudience::ModelOnly,

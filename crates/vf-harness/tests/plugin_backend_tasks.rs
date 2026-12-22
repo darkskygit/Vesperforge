@@ -95,7 +95,7 @@ fn stub() -> (Stub, Arc<StubState>) {
                 "restarted" => json!({"id": id, "status": "failed", "error": "server_restarted"}),
                 "cancel" => json!({"id": id, "status": "running", "progress": {"stage": "denoising", "step": 1, "total_steps": 3}}),
                 "large" | "oversized" => json!({"id": id, "status": "completed", "asset_id": "asset", "result": {
-                    "seed": 7, "note": "r".repeat(if id == "large" { 6 } else { 17 } * 1024),
+                    "seed": 7, "note": "r".repeat(256 * 1024 - if id == "large" { 32 } else { 0 }),
                 }}),
                 "race" | "completed" => json!({"id": id, "status": "completed", "asset_id": "asset", "result": {
                     "width": 1024, "height": 768, "seed": 7, "effective": {"steps": 21},
@@ -147,7 +147,7 @@ impl ImageBackend for Stub {
             if response.status().is_server_error() {
                 return Err(BackendError::Retry);
             }
-            let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             Ok(serde_json::from_slice(&bytes).unwrap())
         })
     }
@@ -280,6 +280,15 @@ impl Model for Stub {
     }
 }
 
+/// Three byte characters fill the provenance limit to its last two bytes.
+fn large_provenance() -> Value {
+    json!({"text": "雪".repeat((256 * 1024 - 11) / 3)})
+}
+
+fn recipe(name: &str) -> Value {
+    json!({"recipe_name": name, "text": name.repeat(4096)})
+}
+
 struct ImageTool(ToolSpec);
 
 impl Tool for ImageTool {
@@ -306,7 +315,11 @@ impl Tool for ImageTool {
             };
             let items = match args["prompt"].as_str() {
                 Some("partial") => vec![item(Some("Cell 1"), "completed", Value::Null), item(Some("Cell 2"), "restarted", Value::Null)],
-                Some("large") => vec![item(None, "large", json!({"text": "p".repeat(11 * 1024)}))],
+                Some("large") => vec![item(None, "large", large_provenance())],
+                Some("provenance-too-large") => vec![item(None, "completed", json!({"text": "p".repeat(256 * 1024)}))],
+                Some("batch-too-large") => vec![item(None, "completed", large_provenance()); 16],
+                Some("twins") => vec![item(None, "completed", recipe("A")), item(None, "completed", recipe("B"))],
+                Some("recipe-c") => vec![item(None, "completed", recipe("C"))],
                 Some("display-non-object") => vec![vf_harness_proto::jobs::VfImageItem {
                     label: None, request: json!({"prompt": "completed"}), input_blob: None, provenance: Value::Null,
                     display: Some(json!("not-an-object")),
@@ -364,6 +377,7 @@ impl Tool for LookTool {
                         mime: "image/png".into(),
                         audience: vf_harness_proto::tree::AttachmentAudience::ModelOnly,
                         meta: None,
+                        summary: None,
                     }],
                     backend_task: None,
                 },
@@ -969,7 +983,8 @@ async fn backend_task_receipts_record_generic_task_summary_for_all_outcomes() {
     assert!(invalid.summary.get("task").is_none(), "{:?}", invalid.summary);
 }
 
-/// An 11 KiB provenance with a 6 KiB result stores its image. A refused result spends no ordinal.
+/// A full provenance with a full result stores its image and keeps its result node small. A refused result
+/// spends no ordinal.
 #[tokio::test(start_paused = true)]
 async fn image_metadata_fits_the_result_and_provenance_limits_without_spending_ordinals() {
     let dir = tempfile::tempdir().unwrap();
@@ -978,7 +993,7 @@ async fn image_metadata_fits_the_result_and_provenance_limits_without_spending_o
     let refused = new_session(&kernel, &dir.path().join("refused")).await;
     run_to_done(&kernel, &refused, "oversized").await;
     let result = image_result(&kernel, &refused, "image-call");
-    assert_eq!(result.body, "image result metadata exceeds 16 KiB");
+    assert_eq!(result.body, "image result metadata exceeds 256 KiB");
     assert!(result.blobs.is_empty());
 
     let stored = new_session(&kernel, &dir.path().join("stored")).await;
@@ -989,9 +1004,66 @@ async fn image_metadata_fits_the_result_and_provenance_limits_without_spending_o
     let receipt = kernel.plugin_receipts("image", &ReceiptQuery { limit: 1, ..query() }).unwrap().pop().unwrap();
     let meta = receipt.attachments[0].meta.as_ref().unwrap();
     assert_eq!(meta["ordinal"], 1, "the refused image spent no ordinal");
-    assert_eq!(meta["provenance"]["text"].as_str().unwrap().len(), 11 * 1024);
-    assert_eq!(meta["result"]["note"].as_str().unwrap().len(), 6 * 1024);
-    assert!(meta.to_string().len() > 16 * 1024);
+    assert_eq!(meta["provenance"], large_provenance());
+    assert_eq!(meta["result"]["note"].as_str().unwrap().len(), 256 * 1024 - 32);
+    let node_meta = result.meta.unwrap();
+    assert_eq!(node_meta["attachment_meta"], json!({"attachment:000": {"ordinal": 1}}));
+    assert!(node_meta.to_string().len() < 1024, "{node_meta}");
+
+    // An archive carries the metadata, and the imported node is as small as the source.
+    let archive = kernel.export_session(&stored.session).unwrap();
+    let imported = kernel.import_session(dir.path().join("stored"), &archive).unwrap();
+    let copy = image_result(&kernel, &imported, "image-call");
+    assert_eq!(copy.meta.unwrap()["attachment_meta"], node_meta["attachment_meta"]);
+    let db = rusqlite::Connection::open(dir.path().join("data/harness.sqlite")).unwrap();
+    let copied: String = db.query_row("SELECT meta_json FROM node_blob_meta WHERE node_id=?1", [copy.id], |row| row.get(0)).unwrap();
+    assert_eq!(&serde_json::from_str::<Value>(&copied).unwrap(), meta);
+
+    // Metadata without an ordinal leaves nothing in the imported node.
+    db.execute("UPDATE node_blob_meta SET meta_json='{\"note\":1}' WHERE node_id=?1", [result.id]).unwrap();
+    let archive = kernel.export_session(&stored.session).unwrap();
+    let imported = kernel.import_session(dir.path().join("stored"), &archive).unwrap();
+    let copy = image_result(&kernel, &imported, "image-call");
+    assert!(copy.meta.unwrap().get("attachment_meta").is_none());
+    let copied: String = db.query_row("SELECT meta_json FROM node_blob_meta WHERE node_id=?1", [copy.id], |row| row.get(0)).unwrap();
+    assert_eq!(copied, r#"{"note":1}"#);
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_provenance_and_batches_never_reach_the_image_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, state) = stub();
+    let kernel = start(dir.path(), server);
+    for (prompt, message) in [
+        ("provenance-too-large", "image provenance exceeds 256 KiB"),
+        ("batch-too-large", "image batch exceeds 4 MiB"),
+    ] {
+        let addr = new_session(&kernel, &dir.path().join(prompt)).await;
+        run_to_done(&kernel, &addr, prompt).await;
+        let result = image_result(&kernel, &addr, "image-call");
+        assert_eq!(result.meta.as_ref().unwrap()["is_error"], true);
+        assert_eq!(result.body, message);
+    }
+    assert!(state.requests.lock().unwrap().is_empty());
+}
+
+/// The service returns the same bytes for each request, so every image has one content hash.
+#[tokio::test(start_paused = true)]
+async fn equal_images_keep_the_provenance_of_their_own_recipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = stub();
+    let kernel = start(dir.path(), server);
+    for prompt in ["twins", "recipe-c"] {
+        let addr = new_session(&kernel, &dir.path().join(prompt)).await;
+        run_to_done(&kernel, &addr, prompt).await;
+    }
+    let receipts = kernel.plugin_receipts("image", &query()).unwrap();
+    let images: Vec<_> = receipts.iter().rev().flat_map(|receipt| &receipt.attachments).collect();
+    assert_eq!(images.len(), 3);
+    for (image, name) in images.iter().zip(["A", "B", "C"]) {
+        assert_eq!(image.blob_hash, images[0].blob_hash);
+        assert_eq!(image.meta.as_ref().unwrap()["provenance"], recipe(name));
+    }
 }
 
 #[tokio::test(start_paused = true)]

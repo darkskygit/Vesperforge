@@ -384,6 +384,16 @@ impl Manifest {
                     }
                 }
             }
+            // The node keeps each ordinal. The full metadata goes to its attachment below.
+            let mut metadata = serde_json::Map::new();
+            if let Some(meta) = node.meta.as_mut().and_then(serde_json::Value::as_object_mut)
+                && let Some(serde_json::Value::Object(slots)) = meta.remove("attachment_meta")
+            {
+                let ordinals: serde_json::Map<_, _> = slots.iter().filter(|(_, meta)| meta["ordinal"].is_u64())
+                    .map(|(slot, meta)| (slot.clone(), serde_json::json!({"ordinal": meta["ordinal"]}))).collect();
+                if !ordinals.is_empty() { meta.insert("attachment_meta".into(), ordinals.into()); }
+                metadata = slots;
+            }
             tx.execute("INSERT INTO node (session_id, parent_id, gen_id, kind, call_node_id,
                         call_id, body, meta_json, created_ms, id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![session, node.parent_id, node.gen_id.map(|g| gens[&g]), node.kind.as_str(),
@@ -395,6 +405,9 @@ impl Manifest {
                     params![id,b.slot,super::parse_hash(&b.recipe_hash)?.as_bytes().as_slice(),
                         super::parse_hash(&b.content_hash)?.as_bytes().as_slice(),b.mime,i64::try_from(b.byte_len).map_err(|_| invalid("invalid blob length"))?,
                         b.audience.unwrap_or(vf_harness_proto::tree::AttachmentAudience::Both).as_str()])?;
+                if let Some(meta) = metadata.remove(&b.slot) {
+                    super::save_meta(tx, id, &b.slot, &meta, None)?;
+                }
             }
         }
         for s in self.state {
@@ -453,6 +466,17 @@ fn nodes(
         // path copy shares the stored content and its size by hash.
         for blob in &mut node.blobs {
             blob.image_size = None;
+        }
+        // A version 1 archive carries attachment metadata inside its node.
+        let metadata = conn
+            .prepare_cached("SELECT slot, meta_json FROM node_blob_meta WHERE node_id = ?1 AND meta_json != 'null'")?
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !metadata.is_empty() {
+            let meta = node.meta.get_or_insert_with(|| serde_json::json!({}));
+            for (slot, full) in metadata {
+                meta["attachment_meta"][slot] = serde_json::from_str(&full).map_err(json_error)?;
+            }
         }
         history::collect(conn, &mut node)?;
         nodes.push(node);

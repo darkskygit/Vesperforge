@@ -1858,7 +1858,9 @@ pub struct BackendImage {
     pub bytes: Vec<u8>,
 }
 
-use vf_harness_proto::jobs::{BackendTaskSpec, VfImageItem};
+use vf_harness_proto::jobs::{
+    BackendTaskSpec, MAX_IMAGE_BATCH_BYTES, MAX_IMAGE_PROVENANCE_BYTES, MAX_IMAGE_RESULT_BYTES, VfImageItem,
+};
 use vf_harness_proto::tree::{ToolAttachment, ExecStatus};
 
 struct BackendTask {
@@ -2114,9 +2116,13 @@ impl SessionKernel {
                 let seed = Sha256::digest(fingerprint.as_bytes());
                 item.request["seed"] = json!(u64::from_be_bytes(seed[..8].try_into().expect("seed bytes")) & MAX_IMAGE_SEED);
             }
-            if item.provenance.to_string().len() > 12 * 1024 {
-                return Ok(BackendOutcome::error("image provenance exceeds 12 KiB", count));
+            if item.provenance.to_string().len() > MAX_IMAGE_PROVENANCE_BYTES {
+                return Ok(BackendOutcome::error("image provenance exceeds 256 KiB", count));
             }
+        }
+        let batch_bytes = serde_json::to_string(&items).map_err(|error| KernelError::Invalid(error.to_string()))?.len();
+        if batch_bytes > MAX_IMAGE_BATCH_BYTES {
+            return Ok(BackendOutcome::error("image batch exceeds 4 MiB", count));
         }
         let task = BackendTask {
             call, run: start.run_id, epoch: start.epoch, addr: addr.clone(),
@@ -2314,8 +2320,8 @@ impl SessionKernel {
                             let Some(asset) = job.asset_id.as_deref().filter(|id| valid_job_id(id)) else {
                                 break Ok(Err("image job is missing its asset".into()));
                             };
-                            if job.result.as_ref().is_some_and(|value| value.to_string().len() > 16 * 1024) {
-                                break Ok(Err("image result metadata exceeds 16 KiB".into()));
+                            if job.result.as_ref().is_some_and(|value| value.to_string().len() > MAX_IMAGE_RESULT_BYTES) {
+                                break Ok(Err("image result metadata exceeds 256 KiB".into()));
                             }
                             let asset_result = tokio::select! {
                                 biased;
@@ -2326,11 +2332,6 @@ impl SessionKernel {
                             match asset_result {
                                 Ok(image) => {
                                     let result = job.result.unwrap_or(Value::Null);
-                                    // Check the largest ordinal before storing, so a refused image spends no ordinal.
-                                    let bound = json!({"ordinal": u64::MAX, "result": result, "provenance": item.provenance});
-                                    if bound.to_string().len() > super::blob::META_LIMIT {
-                                        break Ok(Err("image result and provenance exceed 29 KiB".into()));
-                                    }
                                     let hash = self.blobs().put(&image.bytes, &image.mime)?;
                                     let ordinal = self.inner.plugin_store.next_image_ordinal(&task.plugin)?;
                                     let mut receipt = format!("#{ordinal}");
@@ -2341,9 +2342,11 @@ impl SessionKernel {
                                     if count == 1 && task.batch.summary_header.is_none() {
                                         receipt = format!("{}\n{receipt}", image_receipt(&result, asset, &hash));
                                     }
+                                    let summary = item.display.as_ref()
+                                        .map(|display| super::plugin_receipts::image_summary(ordinal, &result, display));
                                     let meta = json!({"ordinal": ordinal, "result": result, "provenance": item.provenance});
                                     break Ok(Ok((receipt, ToolAttachment { blob_hash: hash, mime: image.mime,
-                                        audience: Default::default(), meta: Some(meta) })));
+                                        audience: Default::default(), meta: Some(meta), summary })));
                                 }
                                 Err(BackendError::Failed(error)) => break Ok(Err(error)),
                                 Err(BackendError::Retry) => {

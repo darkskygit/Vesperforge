@@ -715,6 +715,9 @@ pub struct ToolAttachment {
     pub audience: AttachmentAudience,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    /// What lists and view patches show of `meta`. Without it the host outlines `meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

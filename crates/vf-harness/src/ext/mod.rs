@@ -1739,7 +1739,7 @@ esac
             })
         };
         assert_eq!(decide(json!({})).decision, ToolDecision::Allow);
-        let verdict = decide(json!({"text": "x".repeat(256 * 1024)}));
+        let verdict = decide(json!({"text": "x".repeat(vf_harness_proto::limits::MAX_PLUGIN_RPC_FRAME_BYTES)}));
         assert_eq!(verdict.decision, ToolDecision::Deny);
         assert!(verdict.reason.contains("frame limit"), "{}", verdict.reason);
         assert_eq!(

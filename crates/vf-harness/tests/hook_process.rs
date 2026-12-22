@@ -325,7 +325,7 @@ async fn bad_hook_replies_quarantine_only_their_exact_provider() {
     );
     assert!(matches!(
         bad_hook
-            .invoke(json!({"text": "x".repeat(256 * 1024)}), text)
+            .invoke(json!({"text": "x".repeat(vf_harness_proto::limits::MAX_PLUGIN_RPC_FRAME_BYTES)}), text)
             .await,
         Err(HookFailure::Unavailable(_))
     ));

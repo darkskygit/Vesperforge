@@ -28,6 +28,14 @@ const fixture = {
   countBatches: 0,
   catalog: {},
 }
+// Every image this suite generates must read back exactly. A key that an older image lacks reads as null.
+const storeProvenance = compactProvenance
+compactProvenance = provenance => {
+  const stored = storeProvenance(provenance)
+  const present = value => JSON.parse(JSON.stringify(value, (_, field) => field === null ? undefined : field))
+  eq(present(hydrateProvenance(clone(stored))), present(provenance))
+  return stored
+}
 const reports = []
 const failures = []
 let testCallId = 0
@@ -104,6 +112,13 @@ function liveData() {
   return Object.fromEntries(COLLECTIONS.map(collection => [collection,
     dict(Object.fromEntries(Object.entries(fixture.collections[collection]).filter(([,doc]) => doc.value !== null)))]))
 }
+// The host lists an image by the display fields of its task. An image without them keeps its short fields.
+function summaryOf({ ordinal, result, provenance }, display) {
+  const { seed, width, height, effective } = result ?? {}
+  const short = row => Object.fromEntries(Object.entries(row ?? {}).filter(([, value]) => typeof value !== "object"))
+  return { ordinal, result: { seed, width, height, effective },
+    provenance: display ?? { ...short(provenance), frozen_request: short(provenance?.frozen_request) } }
+}
 function mock(method, params) {
   if (method === "docs.list") {
     return Object.fromEntries(Object.entries(fixture.collections[params.collection]).filter(([,doc]) => doc.value !== null))
@@ -166,7 +181,8 @@ function mock(method, params) {
   if (method === "receipts.list") return { receipts: fixture.media.filter(row =>
     row.call_node_id < (params.before_node_id ?? Infinity)
     && (!params.session_uid || row.session_uid === params.session_uid)).map(row => ({ ...row,
-      attachments: row.attachments.filter(item => !params.pinned_only || item.pinned),
+      attachments: row.attachments.filter(item => !params.pinned_only || item.pinned)
+        .map(({ display, ...item }) => params.summary ? { ...item, meta: summaryOf(item.meta, display) } : item),
     })).filter(row => row.attachments.length).slice(0, params.limit) }
   if (method === "receipts.delete_attachments") {
     const found = params.selectors.map(id => mock("receipts.lookup", id).attachment)
@@ -183,6 +199,8 @@ function mock(method, params) {
     return null
   }
   if (method === "state.publish") {
+    const bytes = utf8Size(JSON.stringify(params.state))
+    if (bytes > 512 * 1024) throw new Error(`state.${params.entity_id} is ${bytes} bytes`)
     fixture.state[params.entity_id] = params.state
     return null
   }
@@ -291,7 +309,7 @@ function receiptFrom(item, ordinal = 1284, extra = {}) {
   const hash = ordinal.toString(16).padStart(64, "0")
   const request = item.request
   const row = { call_node_id: ordinal, created_ms: ordinal, session_uid: `session-${ordinal}`, attachments: [{
-    blob_hash: hash, mime: "image/png", pinned: false, meta: {
+    blob_hash: hash, mime: "image/png", pinned: false, display: item.display, meta: {
       ordinal, provenance: item.provenance, result: {
         width: 896, height: 1152, seed: request.seed, weights_digest: "weights-1",
         loras: request.loras?.map(layer => ({ name: layer.path, sha256: "lora-1", scale: layer.scale })) ?? [],
@@ -415,7 +433,7 @@ test("picks follow canonical parent paths, sticky stage and save defaults", () =
   wb("switch", {value:"other"})
   wb("prompt", {value:"Only in other"})
   wb("switch", {value:"portraits"})
-  eq(fixture.state.workbench.draft.run_positive, "Only in other")
+  eq(fixture.state.workbench.run_positive, "Only in other")
   wb("set_pick", {path:"Character",value:"mira"})
   wb("set_pick", {path:"Hat",value:"off"})
   wb("set_pick", {path:"Character",value:"pip"})
@@ -429,7 +447,7 @@ test("picks follow canonical parent paths, sticky stage and save defaults", () =
   eq(fixture.countBatches, before)
   eq(fixture.state.workbench.rows.find(row => row.label === "Outfit").value, ["coat"])
   wb("switch", {value:"other"})
-  eq(fixture.state.workbench.draft.run_positive, "Only in other")
+  eq(fixture.state.workbench.run_positive, "Only in other")
   wb("switch", {value:"-untitled"})
   wb("prompt", {value:"Untitled prompt"})
   assert(fixture.collections.workbench.stage.value.run_positive === "Untitled prompt")
@@ -844,13 +862,15 @@ test("Recreating a deleted single pick replaces a chosen fallback", () => {
 test("Older image details retain frozen multi-picks and Keep state", () => {
   composition()
   const item = ok("generate", {recipe:"portraits",picks:{Outfit:["coat","cape"],Scene:[]}}).backend_task.items[0]
+  item.provenance = hydrateProvenance(item.provenance)
   for (const pick of item.provenance.picks) delete pick.selection_label
   const hash = receiptFrom(item, 1)
   wb("gallery_more", {value:{before_ms:2,before_node_id:2}})
   const older = fixture.state.gallery.images[0]
   eq(older.meta.result.width, 896)
-  eq(older.meta.provenance.picks.find(pick => pick.slot_id === "mira-outfit").selection_label, "Winter coat, Cape")
-  eq(older.meta.provenance.picks.find(pick => pick.slot_id === "scene").selection_label, "None")
+  eq(older.meta.provenance.recipe_name, "Portraits")
+  wb("open", {value:{target:"image",path:hash}})
+  eq(fixture.state.image.rows.filter(row => ["Outfit","Scene"].includes(row.label)).map(row => row.value), ["Winter coat, Cape", "None"])
   wb("keep_image", {image:hash,value:true})
   eq(fixture.state.gallery.images[0].pinned, true)
 })
@@ -3640,6 +3660,91 @@ test("Image details freeze each source with changed and deleted states and Save 
   wb("save_as_recipe", { image: hash, value: "Kept" })
   const kept = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "Kept").value
   assert(!kept.prefix.positive.includes("heavy rain") && kept.prefix.positive.startsWith("photo, silver hair"), kept.prefix.positive)
+})
+
+test("An image stores each long text once and settings read back the same as from a full copy", () => {
+  const words = name => `${name} ${"雪原の港".repeat(400)}`
+  const texts = ["scene", "part", "run"].map(words)
+  const run = older => {
+    composition()
+    ok("save", { target: "item", path: "scene=cafe", item: { positive: texts[0] } })
+    ok("save", { target: "block", block: { id: "rain", name: "Rain", overlayable: true, positive: texts[1] } })
+    wb("switch", { value: "portraits" })
+    wb("add_part", { value: "rain" })
+    wb("set_pick", { path: "scene", value: "cafe" })
+    wb("prompt", { value: texts[2] })
+    const item = ok("generate", { base: "workbench", params: { seed: 5 } }).backend_task.items[0]
+    const stored = item.provenance
+    const full = hydrateProvenance(stored)
+    for (const text of texts) eq(JSON.stringify(stored).split(text).length, 2)
+    assert(utf8Size(JSON.stringify(stored)) < utf8Size(JSON.stringify(full)) / 2)
+    assert(utf8Size(JSON.stringify(item.display)) < 450, JSON.stringify(item.display))
+    eq(full.sources.filter(row => texts.includes(row.text)).length, 3)
+    eq(hydrateProvenance(full), full)
+    if (older) {
+      item.provenance = clone(full)
+      for (const pick of item.provenance.picks) for (const chosen of pick.items) chosen.mounts = []
+    }
+    const hash = receiptFrom(item, 7)
+    ok("delete", { target: "item", path: "scene=cafe" })
+    ok("save", { target: "item", path: "character=mira", item: { positive: "white hair" } })
+    wb("open", { value: { target: "image", path: hash } })
+    const { rows, frozen } = fixture.state.image
+    wb("save_as_recipe", { image: hash, value: "Kept" })
+    wb("use_settings", { image: hash })
+    const stage = clone(fixture.collections.workbench.stage.value)
+    for (const orphan of stage.orphaned_picks) for (const entry of orphan.entries) for (const chosen of entry.items) delete chosen.mounts
+    for (const orphan of stage.orphaned_picks) delete orphan.item.mounts
+    const recipe = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "Kept").value
+    assert(recipe.prefix.positive.includes(texts[0]) && !recipe.prefix.positive.includes(texts[1]))
+    eq(stage.orphaned_picks[0].item.payload.positive, texts[0])
+    eq(stage.changed_picks.character[0].payload.positive, "silver hair")
+    // A changed prompt no longer holds the old texts, and an upscale holds them in its origin.
+    const modified = ok("generate", { modify_of: "#7", prompt: "harbor" }).backend_task.items[0].provenance
+    const upscaled = ok("upscale", { image: "#7", model: "upscale-a" }, "ui").backend_task.items[0].provenance
+    for (const text of texts) for (const row of [modified, upscaled]) eq(JSON.stringify(row).split(text).length, 2)
+    return { rows, frozen, stage, recipe }
+  }
+  eq(run(false), run(true))
+})
+test("A compare of long prompts stores each prompt once and keeps its captions in a filtered gallery", () => {
+  composition()
+  const prompts = ["dawn", "dusk"].map(name => `${name} ${"雪原の港".repeat(400)}`)
+  const vary = { target: "prompt", values: prompts }
+  let ordinal = 7
+  for (const base of [{ recipe: "portraits" }, { modify_of: "#7" }]) {
+    const { items } = ok("generate", { ...base, vary }).backend_task
+    for (const [index, item] of items.entries()) {
+      eq(JSON.stringify(item.provenance).split(prompts[index]).length, 2)
+      eq(hydrateProvenance(item.provenance).cell_label, prompts[index])
+      receiptFrom(item, ordinal++)
+    }
+  }
+  wb("gallery_filter", { field: "query", value: "dusk" })
+  const shown = fixture.state.gallery.images.map(image => [image.meta.ordinal, image.meta.provenance.cell_label])
+  eq(shown.map(row => row[0]), [10, 8])
+  for (const [, label] of shown) assert(label.startsWith("dusk 雪原の港") && label.endsWith("…") && utf8Size(label) <= 96, label)
+})
+test("An image with a long prompt opens with cut texts, and its settings and recipe keep the full prompt", () => {
+  for (const line of ["雪原の港".repeat(3500), Array(9).fill("雪原の港\n".repeat(290)).join("x")]) {
+    composition()
+    const prompt = line.trim()
+    assert(utf8Size(prompt) > 30 * 1024)
+    const hash = receiptFrom(ok("generate", { prompt }).backend_task.items[0], 7)
+    wb("open", { value: { target: "image", path: hash } })
+    const image = fixture.state.image
+    assert(utf8Size(JSON.stringify(image)) <= 48 * 1024)
+    assert(image.prompt.endsWith("…") && image.prompt.startsWith("雪原の港"))
+    assert(image.frozen.every(row => utf8Size(row.text) <= 512))
+    wb("use_settings", { image: hash })
+    eq(fixture.state.workbench.run_positive, prompt)
+    eq(fixture.collections.workbench.stage.value.run_positive, prompt)
+    wb("save_as_recipe", { image: hash, value: "Long" })
+    const recipe = Object.values(fixture.collections.recipes).find(doc => doc.value?.name === "Long").value
+    assert(recipe.prefix.positive.includes(prompt))
+    wb("open", { value: { target: "recipe", path: recipe.id } })
+    assert(fixture.state.detail.order.some(row => row.positive === recipe.prefix.positive))
+  }
 })
 
 test("Nested parts indent below their parent part in Build and rows", () => {

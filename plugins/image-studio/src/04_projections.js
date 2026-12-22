@@ -72,28 +72,33 @@ function* publishGallerySelection() {
   } })
 }
 
+const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale"]
+// What tiles, groups and captions read of an image. Lists carry this instead of the full provenance.
+function imageDisplay(provenance) {
+  const shown = {}
+  for (const field of DISPLAY_FIELDS) if (provenance[field] != null) shown[field] = clipText(provenance[field])
+  const { model, scale } = provenance.frozen_request ?? {}
+  if (model != null || scale != null) shown.frozen_request = { model: clipText(model), scale }
+  return shown
+}
+function clipText(value, limit = 96) {
+  if (typeof value !== "string" || utf8Size(value) <= limit) return value
+  let size = 3
+  let end = 0
+  for (const char of value) {
+    size += utf8Size(char)
+    if (size > limit) break
+    end += char.length
+  }
+  return `${value.slice(0, end)}…`
+}
 function galleryAttachment(image, row) {
+  const { ordinal, result = {}, provenance = {} } = image.meta ?? {}
   return { ...image, receipt: {
     call_node_id: row.call_node_id, session_uid: row.session_uid, branch_id: row.branch_id,
     summary: { session_title: row.summary?.session_title ?? null },
-  }, meta: {
-    ...image.meta, provenance: { ...image.meta?.provenance,
-      picks: (image.meta?.provenance?.picks ?? []).map(pick => ({ ...pick,
-        selection_label: pick.selection_label ?? (pick.items.map(item => item.label).join(", ") || "None"),
-      })),
-    },
-  } }
-}
-
-function compactGalleryAttachment({ meta, ...image }) {
-  return { ...image, meta: { ordinal: meta.ordinal,
-    result: meta.result,
-    provenance: { ...meta.provenance, sources: undefined, picks: meta.provenance.picks.map(pick => ({
-        path: pick.path, slot_label: pick.slot_label, depth: pick.depth, pinned: pick.pinned,
-        selection_label: pick.selection_label,
-      })),
-    },
-  } }
+  }, meta: { ordinal, result: { seed: result?.seed, width: result?.width, height: result?.height,
+    effective: { model: result?.effective?.model } }, provenance: imageDisplay(provenance ?? {}) } }
 }
 
 function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
@@ -107,27 +112,24 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
   let state = { ...filters, images: [], next: null }
   // Search a bounded window even when a filter matches no recent receipts.
   scan: for (let page = 0; page < 16; page++) {
-    const { receipts } = yield rpc("receipts.list", {
-      ...cursor, with_attachments: true, pinned_only: kept, limit,
+    const { receipts, next: rest = null } = yield rpc("receipts.list", {
+      ...cursor, with_attachments: true, pinned_only: kept, limit, summary: !(recipe || model || query || adapter),
     })
+    const last = !rest && receipts.length < limit
     for (const [index, row] of receipts.entries()) {
-      const next = { before_ms: row.created_ms, before_node_id: row.call_node_id }
-      const matches = row.attachments.filter(image => image.mime.startsWith("image/") &&
+      const end = index === receipts.length - 1
+      const next = end && rest || { before_ms: row.created_ms, before_node_id: row.call_node_id }
+      const matches = row.attachments.map(hydrateImage).filter(image => image.mime.startsWith("image/") &&
         (!recipe || image.meta?.provenance?.recipe_id === recipe) &&
         (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model) &&
         imageMatchesAdapter(image, adapter) &&
         imageMatchesQuery(image, query, queryData))
-      const images = matches.map(image => galleryAttachment(image, row))
-      let batch = [...state.images, ...images]
-      if (utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) {
-        if (state.images.length) break scan
-        batch = images.map(compactGalleryAttachment)
-        if (utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) fail("Older receipt is too large to display")
-      }
+      const batch = [...state.images, ...matches.map(image => galleryAttachment(image, row))]
+      if (state.images.length && utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) break scan
       cursor = next
-      state = { ...state, images: batch, next: receipts.length < limit && index === receipts.length - 1 ? null : next }
+      state = { ...state, images: batch, next: last && end ? null : next }
     }
-    if (receipts.length < limit) {
+    if (last) {
       state.next = null
       break
     }
@@ -265,7 +267,9 @@ function* workbenchProjection(data, catalog) {
     }))
     return rows
   })
-  const buildRows = buildRowsFromResolved(resolved)
+  // The page edits the words of this run in full. Next to long ones its previews get shorter.
+  const preview = utf8Size(`${draft.run_positive}${draft.run_negative}`) > 8 * 1024 ? 1024 : 12 * 1024
+  const buildRows = buildRowsFromResolved(resolved).map(row => ({ ...row, text: clipText(row.text, preview) }))
   const sourceCount = resolved.build.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
@@ -279,13 +283,12 @@ function* workbenchProjection(data, catalog) {
     layout_note: resolved.layout_note ?? "",
     draft: {
       mode: draft.mode, locked_from_image: draft.locked_from_image,
-      run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, vary: draft.vary,
     },
     controls, adapter_rows: adapterRows,
     catalog_incomplete: catalog.loras_complete === false,
     build: buildRows,
-    positive: resolved.request.prompt, negative: resolved.request.negative_prompt,
+    positive: clipText(resolved.request.prompt, preview), negative: clipText(resolved.request.negative_prompt, preview),
     vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
     vary_text: draft.vary?.values?.join(selectedTarget === "prompt" ? " | " : ", ") ?? "",
     compare_count: draft.vary?.values?.length ? `${draft.vary.values.length} images` : "",
@@ -425,8 +428,10 @@ function* detail(data, args, catalog) {
     const negText = saved.negative_prompt ?? originReq.negative_prompt ?? ""
     const parentAvailable = Boolean(parent)
     const settingsAvailable = Boolean(origin)
+    // The page state holds what the page shows, with long texts cut. The full image stays behind `receipts.lookup`.
+    const { provenance: _provenance, result: _result, receipt: _receipt, ...shown } = image
     value = {
-      ...image,
+      ...shown,
       rows: imageRows(data, image), frozen: frozenProjection(data, image),
       replay_note: notes.join("\n"),
       ref: image.ordinal != null ? `#${image.ordinal}` : image.blob_hash,
@@ -448,8 +453,8 @@ function* detail(data, args, catalog) {
       cfg: effective.cfg ?? saved.cfg ?? null,
       sampler: effective.sampler ?? saved.sampler ?? null,
       adapters,
-      prompt: promptText,
-      negative_prompt: negText,
+      prompt: clipText(promptText, 12 * 1024),
+      negative_prompt: clipText(negText, 4 * 1024),
       replay_available: !notes.length && Boolean(provenance.frozen_request || effective.prompt),
       settings_available: settingsAvailable,
       parent_available: parentAvailable,
@@ -460,6 +465,7 @@ function* detail(data, args, catalog) {
       compare_hashes: compareHashes,
       ...imageDetailLayout(provenance),
     }
+    value = capLists(value, [["frozen"], ["rows"]], () => false, 48 * 1024)
     shownImageState = value
   } else if (target === "subject") {
     catalog ??= yield* imageCatalog(true)
@@ -553,6 +559,11 @@ function* detail(data, args, catalog) {
   }
   if (target !== "image") {
     Object.assign(value, detailExtras(data, catalog ?? (yield* imageCatalog(true)), value))
+    if (target === "recipe" || target === "block") {
+      // `order` and `fields` already carry these words.
+      const { positive: _positive, negative: _negative, prefix: _prefix, sequence: _sequence, ...asset } = value.asset
+      value.asset = asset
+    }
     shownDetail = { target, path, auto: Boolean(args.auto) }
     autoSelect = Boolean(args.auto)
     value.auto = autoSelect

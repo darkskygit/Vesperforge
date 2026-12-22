@@ -6,7 +6,7 @@ use crate::kernel::{
     Secret,
     jobs::{BackendError, BackendImage, BackendJob, ImageAction, ImageBackend},
 };
-use vf_harness_proto::jobs::IMAGE_JOBS_PATH;
+use vf_harness_proto::jobs::{IMAGE_JOBS_PATH, MAX_IMAGE_RESULT_BYTES};
 
 pub(super) struct LocalImageBackend<'a> {
     root: Url,
@@ -117,7 +117,8 @@ impl ImageBackend for LocalImageBackend<'_> {
                 ImageAction::Check(id) => self.send(Method::GET, IMAGE_JOBS_PATH, Some(id), None).await?,
                 ImageAction::Cancel(id) => self.send(Method::DELETE, IMAGE_JOBS_PATH, Some(id), None).await?,
             };
-            serde_json::from_slice(&bytes(response, 256 * 1024).await?)
+            // The body can escape or indent a result that fits its limit.
+            serde_json::from_slice(&bytes(response, 4 * MAX_IMAGE_RESULT_BYTES).await?)
                 .map_err(|_| BackendError::Failed("invalid image job response".into()))
         })
     }

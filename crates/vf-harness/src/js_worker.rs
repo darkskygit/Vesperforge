@@ -21,6 +21,8 @@ use vf_harness_proto::ext::{RpcError, RpcId, RpcRequest, RpcResponse};
 use vf_harness_proto::limits::MAX_SERVICE_RPC_FRAME_BYTES;
 use crate::ext::{hooks::HookPoint, proc::MAX_FRAME, trust::ENTRY_LIMIT};
 
+/// Limits what a service writes while it handles one frame.
+const MAX_SERVICE_OUTPUT_BYTES: usize = 4 * MAX_SERVICE_RPC_FRAME_BYTES;
 const JS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const JS_STACK_LIMIT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_INTERRUPT_POLLS: u64 = 250_000;
@@ -303,9 +305,17 @@ impl ServiceVm {
             install_globals(&ctx, &logs).map_err(convert)?;
             let host = Object::new(ctx.clone()).map_err(convert)?;
             let out = output.clone();
-            host.set("send", Func::from(move |frame: String| {
+            host.set("send", Func::from(move |mut frame: String| {
                 let mut out = out.borrow_mut();
-                if out.len() + frame.len() + 1 > MAX_SERVICE_RPC_FRAME_BYTES || frame.contains('\n') {
+                if frame.len() >= MAX_SERVICE_RPC_FRAME_BYTES
+                    && let Ok(RpcResponse { id: Some(id), result, error: failure, .. }) = serde_json::from_str(&frame)
+                    && (result.is_some() || failure.is_some())
+                {
+                    // An oversized reply fails its own call and keeps the service.
+                    let reply = error(Some(id), -32000, "service reply exceeds its frame limit");
+                    frame = serde_json::to_string(&reply).expect("an error reply is JSON");
+                }
+                if frame.len() >= MAX_SERVICE_RPC_FRAME_BYTES || out.len() + frame.len() >= MAX_SERVICE_OUTPUT_BYTES || frame.contains('\n') {
                     return Err(Error::new_from_js("service output", "bounded JSON line"));
                 }
                 out.push_str(&frame);
@@ -697,7 +707,7 @@ mod tests {
         for source in [
             "let =",
             r#"throw new Error("line\r\nbreak" + "雪".repeat(3000));"#,
-            r#"exports.capabilities = {}; exports.tools = ["x".repeat(300000)];"#,
+            r#"exports.capabilities = {}; exports.tools = ["x".repeat(2200000)];"#,
         ] {
             let (replies, _) = exchange(source, INIT);
             let reply = &replies[0];
@@ -709,6 +719,35 @@ mod tests {
         }
         let (replies, _) = exchange("", &vec![b' '; MAX_FRAME + 1]);
         assert_eq!(replies[0]["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn an_oversized_service_reply_fails_its_call_and_keeps_the_service() {
+        let mut frames = Vec::new();
+        let limit = MAX_SERVICE_RPC_FRAME_BYTES;
+        // Each call sends its notes first. Together they can pass the limit of one frame.
+        for (id, size, failed, notes) in [
+            (0, 0, false, vec![]), (1, limit, false, vec![]), (2, limit, true, vec![]), (3, 4, false, vec![limit / 4 - 100; 5]),
+        ] {
+            let method = if id == 0 { "service.init" } else { "tool.call" };
+            writeln!(frames, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,
+                "params":{"size":size,"failed":failed,"notes":notes}})).unwrap();
+        }
+        let (replies, _) = exchange(r#"
+            exports.service = ({id, params}) => {
+                for (const size of params.notes) host.send(JSON.stringify({jsonrpc: "2.0", method: "note", params: "x".repeat(size)}));
+                const text = "x".repeat(params.size);
+                host.send(JSON.stringify({jsonrpc: "2.0", id, ...(params.failed
+                    ? {error: {code: -32001, message: "failed", data: text}} : {result: {content: text}})}));
+            };
+        "#, &frames);
+        assert_eq!(replies.len(), 9);
+        for id in [1, 2] {
+            assert_eq!(replies[id]["id"], id);
+            assert_eq!(replies[id]["error"], json!({"code":-32000,"message":"service reply exceeds its frame limit"}));
+        }
+        assert!(replies[3..8].iter().all(|note| note["method"] == "note"));
+        assert_eq!(replies[8]["result"]["content"], "xxxx");
     }
 
     #[test]

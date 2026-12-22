@@ -1140,7 +1140,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }})).await;
     let older = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     assert!(older["live_state"]["gallery"]["images"].as_array().unwrap().iter().any(|row|
-        row["blob_hash"] == hash && row["meta"]["provenance"]["picks"].is_array()));
+        row["blob_hash"] == hash && row["meta"]["provenance"]["group"].is_string() && row["meta"]["provenance"]["picks"].is_null()));
 
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_select","value":1})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_select","value":4})).await;
@@ -1774,7 +1774,7 @@ async fn host_request(app: &axum::Router, method: &str, uri: &str, body: Value) 
     let response = route(app.clone(), Request::builder().method(method).uri(uri)
         .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await;
     let status = response.status();
-    let body = to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap();
+    let body = to_bytes(response.into_body(), 8 * 1024 * 1024).await.unwrap();
     (status, if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() })
 }
 
@@ -2057,7 +2057,210 @@ async fn worker_receipt_queries_and_attachment_deletes_are_scoped() {
     kernel.blobs().collect_garbage().unwrap();
     assert!(kernel.blobs().get(hash).unwrap().is_none());
     assert!(kernel.blobs().get(kept_hash).unwrap().is_some());
-    assert_eq!(db.query_row("SELECT count(*) FROM blob_meta", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM node_blob_meta", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
+
+    kernel.shutdown().await;
+    drop(clock);
+    assert!(clock_guard.await.unwrap().is_err());
+}
+
+/// Nine images with 256 KiB provenance each. Views and patches read only summaries, a lookup returns
+/// one full image, and a full list continues over several pages. Metadata of an older build reads the same.
+#[tokio::test(start_paused = true)]
+async fn large_image_metadata_stays_out_of_views_and_pages_through_full_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let workspace = root.join("workspace");
+    let path = PathBuf::from(".vf/plugins/bridge");
+    std::fs::create_dir_all(workspace.join(&path)).unwrap();
+    std::fs::write(workspace.join(&path).join("plugin.toml"), BRIDGE_MANIFEST
+        .replace("user = [\"subjects\", \"recipes\"]", "workspace = [\"recipes\"]")
+        .replace("docs.user.recipes", "docs.workspace.recipes")).unwrap();
+    std::fs::write(workspace.join(&path).join("worker.js"), BRIDGE_WORKER.replace(
+        "provenance: {cell}", "provenance: {cell, words: \"雪\".repeat(87000)}, display: {cell_label: \"Cell \" + cell}")).unwrap();
+    trust.grant(&workspace, "bridge", &PluginPreview::read(&workspace, &path).unwrap().content_hash).unwrap();
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data.clone(), model: Arc::new(Scripted { distinct_images: true, ..Default::default() }), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let addr = kernel.open(workspace, HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    for (key, count) in [("first", 8), ("second", 1)] {
+        kernel.dispatch(KernelCommand::RunPluginTool {
+            addr: addr.clone(), op: OpId(key.into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
+            args: json!({"key":key,"count":count}), summary: "Generate fixture image".into(),
+        }).await.unwrap();
+        next_done(&mut events).await;
+    }
+    let base = format!("/v1/sessions/{}/plugins/bridge", addr.session);
+    let rpc = |method: &str, params: Value| {
+        let args = json!({"tool":"bridge.rpc","op_id":"","args":{"method":method,"params":params}});
+        let (app, uri) = (&app, format!("{base}/ui-call"));
+        async move {
+            let (status, reply) = host_request(app, "POST", &uri, args).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_eq!(reply["is_error"], false, "{reply}");
+            serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap()
+        }
+    };
+    let words = json!("雪".repeat(87000));
+    let images = |receipts: &Value| receipts.as_array().unwrap().iter()
+        .flat_map(|receipt| receipt["attachments"].as_array().unwrap().clone()).collect::<Vec<_>>();
+    let ordinals = |images: &[Value]| images.iter().map(|image| image["meta"]["ordinal"].as_u64().unwrap()).collect::<Vec<_>>();
+    let order = [9, 1, 2, 3, 4, 5, 6, 7, 8];
+    let db = rusqlite::Connection::open(data.join("harness.sqlite")).unwrap();
+
+    // Unreadable full metadata proves that no list touches it.
+    db.execute_batch("CREATE TEMP TABLE kept AS SELECT node_id,slot,meta_json FROM node_blob_meta;
+        UPDATE node_blob_meta SET meta_json='unreadable'").unwrap();
+    let (_, view) = host_request(&app, "GET", &format!("{base}/view-state"), Value::Null).await;
+    let (_, list) = host_request(&app, "GET", &format!("{base}/receipts?limit=64"), Value::Null).await;
+    let page = rpc("receipts.list", json!({"with_attachments":true,"summary":true})).await;
+    for receipts in [&view["recent_receipts"], &view["recent_media_receipts"], &list, &page["receipts"]] {
+        let shown = images(receipts);
+        assert_eq!(ordinals(&shown), order);
+        for image in shown {
+            assert!(image.to_string().len() < 1024, "{image}");
+            assert!(image["meta"]["provenance"]["cell_label"].is_string());
+            assert!(image["meta"]["provenance"].get("words").is_none());
+        }
+    }
+    db.execute_batch("UPDATE node_blob_meta SET meta_json=
+        (SELECT meta_json FROM kept k WHERE k.node_id=node_blob_meta.node_id AND k.slot=node_blob_meta.slot)").unwrap();
+
+    for older in [false, true] {
+        if older {
+            db.execute_batch("UPDATE node SET meta_json=json_set(meta_json,'$.attachment_meta',(
+                    SELECT json_group_object(slot,json(meta_json)) FROM node_blob_meta s WHERE s.node_id=node.id))
+                WHERE id IN (SELECT node_id FROM node_blob_meta);
+                DELETE FROM node_blob_meta").unwrap();
+            let page = rpc("receipts.list", json!({"with_attachments":true,"summary":true})).await;
+            let shown = images(&page["receipts"]);
+            assert_eq!(ordinals(&shown), order);
+            assert!(shown.iter().all(|image| image["meta"].to_string().len() <= 1024));
+        }
+        let found = rpc("receipts.lookup", json!({"ordinal":3})).await;
+        assert_eq!(found["meta"]["provenance"], json!({"cell":2,"words":words}));
+        assert_eq!(found["attachment"]["meta"], found["meta"]);
+        assert!(images(&json!([found["receipt"]])).iter().all(|image| image["meta"].to_string().len() <= 1024));
+
+        let mut all = Vec::new();
+        let mut query = json!({"with_attachments":true,"limit":64});
+        let mut pages = 0;
+        loop {
+            let page = rpc("receipts.list", query.clone()).await;
+            assert!(page.to_string().len() < 3 * 1024 * 1024);
+            all.extend(images(&page["receipts"]));
+            pages += 1;
+            let Some(next) = page.get("next").and_then(Value::as_object) else { break };
+            query.as_object_mut().unwrap().extend(next.clone());
+        }
+        assert_eq!(pages, 2, "{older}");
+        assert_eq!(ordinals(&all), order, "{older}");
+        assert!(all.iter().all(|image| image["meta"]["provenance"]["words"] == words), "{older}");
+    }
+
+    kernel.shutdown().await;
+    drop(clock);
+    assert!(clock_guard.await.unwrap().is_err());
+}
+
+/// Three images share one content hash. The oldest keeps the metadata of an older build, which is found by
+/// that hash. The newer slots have rows of their own without an ordinal, so ordinal 1 never selects them.
+/// Pages also count attachments without metadata.
+#[tokio::test(start_paused = true)]
+async fn ordinals_of_an_older_build_never_select_a_newer_slot_with_the_same_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let workspace = root.join("workspace");
+    let path = PathBuf::from(".vf/plugins/bridge");
+    std::fs::create_dir_all(workspace.join(&path)).unwrap();
+    std::fs::write(workspace.join(&path).join("plugin.toml"), BRIDGE_MANIFEST
+        .replace("user = [\"subjects\", \"recipes\"]", "workspace = [\"recipes\"]")
+        .replace("docs.user.recipes", "docs.workspace.recipes")).unwrap();
+    std::fs::write(workspace.join(&path).join("worker.js"), BRIDGE_WORKER).unwrap();
+    trust.grant(&workspace, "bridge", &PluginPreview::read(&workspace, &path).unwrap().content_hash).unwrap();
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data.clone(), model: Arc::new(Scripted::default()), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let addr = kernel.open(workspace, HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    for key in ["first", "second", "third"] {
+        kernel.dispatch(KernelCommand::RunPluginTool {
+            addr: addr.clone(), op: OpId(key.into()), plugin: "bridge".into(), tool: "bridge.generate".into(),
+            args: json!({"key":key,"count":1}), summary: "Generate fixture image".into(),
+        }).await.unwrap();
+        next_done(&mut events).await;
+    }
+    let uri = format!("/v1/sessions/{}/plugins/bridge/ui-call", addr.session);
+    let rpc = |method: &str, params: Value| {
+        let args = json!({"tool":"bridge.rpc","op_id":"","args":{"method":method,"params":params}});
+        let (app, uri) = (&app, &uri);
+        async move {
+            let (status, reply) = host_request(app, "POST", uri, args).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap()
+        }
+    };
+    let list = rpc("receipts.list", json!({"with_attachments":true})).await;
+    let [third, second, first] = [0, 1, 2].map(|index| (
+        list["receipts"][index]["call_node_id"].clone(), list["receipts"][index]["summary"]["result_node_id"].as_i64().unwrap()));
+    assert_eq!(list["receipts"][0]["attachments"][0]["blob_hash"], list["receipts"][2]["attachments"][0]["blob_hash"]);
+
+    let db = rusqlite::Connection::open(data.join("harness.sqlite")).unwrap();
+    db.execute("INSERT INTO blob_meta SELECT b.content_hash,s.meta_json FROM node_blob b
+        JOIN node_blob_meta s USING (node_id,slot) WHERE b.node_id=?1", [first.1]).unwrap();
+    db.execute("DELETE FROM node_blob_meta WHERE node_id=?1", [first.1]).unwrap();
+    db.execute("UPDATE node SET meta_json=json_remove(meta_json,'$.attachment_meta') WHERE id IN (?1,?2,?3)",
+        [first.1, second.1, third.1]).unwrap();
+    db.execute("UPDATE node_blob_meta SET meta_json='{\"note\":1}',summary_json='{\"note\":1}' WHERE node_id=?1", [second.1]).unwrap();
+    db.execute("UPDATE node_blob_meta SET meta_json='null',summary_json='null' WHERE node_id=?1", [third.1]).unwrap();
+
+    let list = rpc("receipts.list", json!({"with_attachments":true,"summary":true})).await;
+    let metas = [0, 1, 2].map(|index| list["receipts"][index]["attachments"][0]["meta"].clone());
+    assert_eq!((&metas[0], &metas[1], &metas[2]["ordinal"]), (&Value::Null, &json!({"note":1}), &json!(1)));
+    let found = rpc("receipts.lookup", json!({"ordinal":1})).await;
+    assert_eq!((&found["receipt"]["call_node_id"], &found["meta"]["ordinal"]), (&first.0, &json!(1)));
+    assert_eq!(rpc("receipts.delete_attachments", json!({"selectors":[{"ordinal":1}]})).await, json!({"deleted":1}));
+    let left = rpc("receipts.list", json!({"with_attachments":true})).await;
+    let calls: Vec<_> = left["receipts"].as_array().unwrap().iter().map(|receipt| receipt["call_node_id"].clone()).collect();
+    assert_eq!(calls, [third.0, second.0]);
+    assert_eq!(rpc("receipts.lookup", json!({"ordinal":1})).await, json!({"found":false}));
+
+    db.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+        INSERT INTO node_blob SELECT node_id,printf('attachment:%05d',i),recipe_hash,content_hash,'image/png',byte_len,audience
+        FROM node_blob,n WHERE node_id=?1", [second.1]).unwrap();
+    db.execute("DELETE FROM blob_meta", []).unwrap();
+    for summary in [false, true] {
+        let mut query = json!({"with_attachments":true,"limit":64,"summary":summary});
+        let (mut pages, mut total) = (0, 0);
+        loop {
+            let page = rpc("receipts.list", query.clone()).await;
+            assert!(page.to_string().len() <= 2 * 1024 * 1024 + 1024, "{summary}");
+            total += page["receipts"].as_array().unwrap().iter()
+                .map(|receipt| receipt["attachments"].as_array().unwrap().len()).sum::<usize>();
+            pages += 1;
+            let Some(next) = page.get("next").and_then(Value::as_object) else { break };
+            query.as_object_mut().unwrap().extend(next.clone());
+        }
+        assert!(pages > 1, "{summary}");
+        assert_eq!(total, 20_002, "{summary}");
+    }
 
     kernel.shutdown().await;
     drop(clock);
@@ -2604,6 +2807,79 @@ fn studio_agent_tool_schema_stays_within_byte_budget() {
         full_bytes <= 4_800,
         "studio agent tool full compact JSON grew to {full_bytes} bytes (limit 4800)"
     );
+}
+
+/// An image page with a long prompt shows cut texts, while its settings and its recipe get the full
+/// words from the stored metadata. The workbench state holds the words of a run only once.
+#[tokio::test]
+async fn studio_image_with_a_long_prompt_opens_restores_and_saves_as_a_recipe() {
+    const CHILD: &str = "VF_TEST_STUDIO_LONG_PROMPT_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "studio_image_with_a_long_prompt_opens_restores_and_saves_as_a_recipe", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("VESPERFORGE_HOME", dir.path())
+            .env("RUST_MIN_STACK", (16 << 20).to_string())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
+            .expect("studio long prompt subprocess did not exit").unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+
+    let root = home.join("workspace");
+    let data = home.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    write_studio_plugin(&home.join("plugins").join(STUDIO), "");
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(Scripted { distinct_images: true, ..Scripted::default() });
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data, model: backend.clone(), streams: None, log_poll: None,
+        registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
+    }, Arc::new(host)).unwrap();
+    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    studio_view(&kernel, &addr, |state| state["live_state"]["workbench"]["recipe_name"] == "Untitled").await;
+
+    let prompt = "雪原の港".repeat(10 * 1024);
+    assert!(prompt.len() > 100 * 1024);
+    let generate = |op: &str, args: Value| KernelCommand::RunPluginTool {
+        addr: addr.clone(), op: OpId(op.into()), plugin: STUDIO.into(), tool: "studio.generate".into(),
+        args, summary: "Generate".into(),
+    };
+    kernel.dispatch(generate("long-first", json!({"prompt": prompt}))).await.unwrap();
+    next_done(&mut events).await;
+
+    let mut serial = 0;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"image","path":"#1"}})).await;
+    let opened = studio_view(&kernel, &addr, |state| state["live_state"]["image"]["ref"] == "#1").await;
+    let image = &opened["live_state"]["image"];
+    assert!(image.to_string().len() <= 48 * 1024);
+    for text in [&image["prompt"], &image["frozen"][0]["text"]] {
+        let shown = text.as_str().unwrap().strip_suffix('…').expect("a long text is cut");
+        assert!(prompt.starts_with(shown));
+    }
+
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"use_settings","image":"#1"})).await;
+    // A refresh reports a failed publish, so check its reply before waiting for the new state.
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"refresh"})).await;
+    let restored = studio_view(&kernel, &addr, |state| state["live_state"]["workbench"]["run_positive"] == prompt.as_str()).await;
+    let shown = restored["live_state"]["workbench"].to_string().len();
+    assert!(shown <= prompt.len() + 48 * 1024, "the workbench state repeats the prompt in {shown} bytes");
+    kernel.dispatch(generate("long-again", json!({"base":"workbench"}))).await.unwrap();
+    next_done(&mut events).await;
+    let sent: Vec<_> = backend.submitted.lock().unwrap().iter().map(|request| request["prompt"].clone()).collect();
+    assert_eq!(sent, [prompt.as_str(), prompt.as_str()]);
+
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"save_as_recipe","image":"#1","value":"Long"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"recipe","path":"long"}})).await;
+    studio_view(&kernel, &addr, |state| state["live_state"]["detail"]["order"].as_array().into_iter().flatten()
+        .any(|row| row["positive"] == prompt.as_str())).await;
+    kernel.shutdown().await;
 }
 
 #[tokio::test]

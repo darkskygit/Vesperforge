@@ -272,6 +272,11 @@ impl SessionKernel {
                      SELECT ?1, slot, recipe_hash, content_hash, mime, byte_len, audience FROM node_blob WHERE node_id = ?2",
                     params![id, source],
                 )?;
+                tx.execute(
+                    "INSERT INTO node_blob_meta (node_id, slot, summary_json, meta_json)
+                     SELECT ?1, slot, summary_json, meta_json FROM node_blob_meta WHERE node_id = ?2",
+                    params![id, source],
+                )?;
             }
             parent = Some(id);
             envs.push(tree::log(

@@ -16,6 +16,7 @@ use assetpack::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use vf_harness_proto::events::ContentPart;
+use vf_harness_proto::jobs::{MAX_IMAGE_PROVENANCE_BYTES, MAX_IMAGE_RESULT_BYTES};
 use vf_harness_proto::tree::{BlobRef, ToolAttachment};
 
 use super::{KernelError, db};
@@ -23,8 +24,10 @@ use super::{KernelError, db};
 /// How long an uploaded blob stays pinned before a node must reference it.
 const UPLOAD_PIN_MS: i64 = 60 * 60 * 1000;
 
-/// Blob metadata holds the largest image result (16 KiB) and provenance (12 KiB) with their JSON wrapper.
-pub(super) const META_LIMIT: usize = 29 * 1024;
+/// Limits the full metadata of one attachment.
+const META_LIMIT: usize = 1024 * 1024;
+// A finished image never fails on its metadata: the wrapper adds an ordinal and three keys.
+const _: () = assert!(MAX_IMAGE_RESULT_BYTES + MAX_IMAGE_PROVENANCE_BYTES + 1024 <= META_LIMIT);
 
 pub(crate) fn store_options() -> SqliteStoreOptions {
     SqliteStoreOptions {
@@ -202,13 +205,15 @@ fn read_recipe(store: &RusqliteStore<'_>, hash: Hash32) -> Result<Vec<u8>, Kerne
         .read_file(hash).map_err(blob_err)
 }
 
-pub(super) fn set_meta(conn: &Connection, hash: &Hash32, meta: &Value) -> Result<(), KernelError> {
+/// Writes the metadata of one bound slot. The same content in another slot keeps its own row.
+pub(super) fn save_meta(conn: &Connection, node: i64, slot: &str, meta: &Value, summary: Option<&Value>) -> Result<(), KernelError> {
     let body = meta.to_string();
     if body.len() > META_LIMIT {
-        return Err(KernelError::Invalid("blob metadata exceeds 29 KiB".into()));
+        return Err(KernelError::Invalid("blob metadata exceeds 1 MiB".into()));
     }
-    conn.execute("INSERT INTO blob_meta VALUES (?1,?2) ON CONFLICT DO UPDATE SET meta_json=excluded.meta_json",
-        params![hash.as_bytes().as_slice(), body])?;
+    let summary = super::plugin_receipts::outline(summary.unwrap_or(meta));
+    conn.execute("INSERT INTO node_blob_meta(node_id,slot,summary_json,meta_json) VALUES (?1,?2,?3,?4)",
+        params![node, slot, summary.to_string(), body])?;
     Ok(())
 }
 
@@ -220,7 +225,7 @@ pub(super) fn check_tools(conn: &Connection, attachments: &[ToolAttachment]) -> 
     for attachment in attachments {
         require(conn, &parse_hash(&attachment.blob_hash)?)?;
         if attachment.meta.as_ref().is_some_and(|meta| meta.to_string().len() > META_LIMIT) {
-            return Err(KernelError::Invalid("blob metadata exceeds 29 KiB".into()));
+            return Err(KernelError::Invalid("blob metadata exceeds 1 MiB".into()));
         }
     }
     Ok(())
@@ -230,15 +235,15 @@ pub(super) fn bind_tools(conn: &Connection, node: i64, attachments: &[ToolAttach
     for (slot, attachment) in attachments.iter().enumerate() {
         let hash = parse_hash(&attachment.blob_hash)?;
         let facts = require(conn, &hash)?;
+        let slot = format!("attachment:{slot:03}");
         conn.execute(
             "INSERT INTO node_blob(node_id,slot,recipe_hash,content_hash,mime,byte_len,audience)
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![node, format!("attachment:{slot:03}"), facts.recipe_hash.as_bytes().as_slice(), hash.as_bytes().as_slice(),
+            params![node, slot, facts.recipe_hash.as_bytes().as_slice(), hash.as_bytes().as_slice(),
                 attachment.mime, i64::try_from(facts.byte_len).unwrap_or(i64::MAX), attachment.audience.as_str()],
         )?;
-        if let Some(meta) = &attachment.meta {
-            set_meta(conn, &hash, meta)?;
-        }
+        // An attachment without metadata stores null, so its slot never reads the metadata of an older build.
+        save_meta(conn, node, &slot, attachment.meta.as_ref().unwrap_or(&Value::Null), attachment.summary.as_ref())?;
     }
     Ok(())
 }

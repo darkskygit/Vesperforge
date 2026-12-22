@@ -5070,15 +5070,6 @@ impl Blobs {
         })
     }
 
-    pub fn meta(&self, hash: &str) -> Result<Option<Value>, KernelError> {
-        let hash = blob::parse_hash(hash)?;
-        let raw: Option<String> = self.kernel.with_db(|conn| Ok(conn.query_row(
-            "SELECT meta_json FROM blob_meta WHERE content_hash=?1",
-            [hash.as_bytes().as_slice()], |row| row.get(0),
-        ).optional()?))?;
-        raw.map(|json| serde_json::from_str(&json).map_err(|err| KernelError::Blob(err.to_string()))).transpose()
-    }
-
     /// Drops expired uploads and blobs outside the durable reference set.
     pub fn collect_garbage(&self) -> Result<assetpack::GcReport, KernelError> {
         self.kernel.inner.writer.call(blob::collect_garbage)

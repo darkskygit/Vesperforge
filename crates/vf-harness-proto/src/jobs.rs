@@ -130,6 +130,11 @@ pub struct VfImageItem {
 }
 
 pub const MAX_IMAGE_DISPLAY_BYTES: usize = 1024;
+/// Checked before submission, so a finished image always fits its stored metadata.
+pub const MAX_IMAGE_PROVENANCE_BYTES: usize = 256 * 1024;
+pub const MAX_IMAGE_RESULT_BYTES: usize = 256 * 1024;
+/// Limits the serialized items of one task, with their JSON escapes. A service frame holds a full batch.
+pub const MAX_IMAGE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 impl VfImageItem {
     /// Checks that optional pending display metadata is a JSON object within 1 KiB.

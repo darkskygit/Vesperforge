@@ -196,7 +196,6 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
       items: selectedEntries.map(e => ({
         id: e.item.id, candidate_id: e.candidate_id, origin_slot_id: e.origin_slot_id, label: e.item.label,
         payload: draft.frozen_word_overrides?.[path]?.[e.item.id] ?? payloadOf(e.item),
-        mounts: e.item.slots ?? [],
       })),
     })
     if (pinned) build.push({ ...source, text: selectedEntries.map(e => e.item.label).join(", "), caption: true, route: `slot:${slot.id}` })
@@ -474,6 +473,44 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
       cell_label: label ?? choiceLabel(resolved.picks),
     },
   }
+}
+// An image stores each text once. A repeat becomes [index, start, end] into the texts before it, which
+// start with the words of its request. `hydrateProvenance` walks the same rows and restores every value.
+function mapProvenanceTexts(provenance, map) {
+  const request = provenance.frozen_request?.operation === "upscale" ? provenance.origin_request : provenance.frozen_request
+  const texts = [request, ...request?.regions ?? []].flatMap(row => [row?.prompt ?? "", row?.negative_prompt ?? ""])
+  const walk = (row, ...fields) => {
+    const next = { ...row }
+    for (const field of fields) {
+      if (row[field] == null) continue
+      next[field] = map(row[field], texts)
+      if (next[field] === row[field]) texts.push(row[field])
+    }
+    return next
+  }
+  const next = walk(provenance, "run_positive", "run_negative", "cell_label")
+  if (next.sources) next.sources = next.sources.map(row => walk(row, "text"))
+  if (next.layout) next.layout = { ...walk(next.layout, "background"), regions: next.layout.regions?.map(row => walk(row, "positive", "negative")) }
+  if (next.picks) next.picks = next.picks.map(pick => ({ ...pick, items: pick.items.map(item => ({ ...item, payload: walk(item.payload, "positive", "negative") })) }))
+  return next
+}
+function compactProvenance(provenance) {
+  const once = mapProvenanceTexts(provenance, (value, texts) => {
+    const index = value.length > 6 ? texts.findIndex(text => text.includes(value)) : -1
+    if (index < 0) return value
+    const start = texts[index].indexOf(value)
+    const reference = [index, start, start + value.length]
+    return JSON.stringify(reference).length < value.length + 2 ? reference : value
+  })
+  return { ...mapProvenanceDefaults(once, (row, defaults) => {
+    const next = { ...row }
+    // A key an older image never had stays apart from one that holds its default.
+    for (const key of Object.keys(defaults)) {
+      if (row[key] === undefined) next[key] = null
+      else if (same(row[key], defaults[key])) delete next[key]
+    }
+    return next
+  }), compact: 1 }
 }
 const SWEEP_PARAMETERS = ["prompt", "cfg", "steps", "sampler", "model", "seed"]
 function varyTarget(resolved, target) {

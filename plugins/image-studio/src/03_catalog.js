@@ -7,6 +7,28 @@ function* imageCatalog(optional = false) {
     return { models: [], loras: [], loras_complete: true, error: error.message }
   }
 }
+// Applies `map` to each row of an image with the values that `compactProvenance` leaves out.
+function mapProvenanceDefaults(provenance, map) {
+  const next = { ...provenance }
+  if (next.picks) next.picks = next.picks.map(pick => ({
+    ...map(pick, { pinned: false, modified: false, selection_label: pick.items.map(item => item.label).join(", ") }),
+    items: pick.items.map(item => ({ ...map(item, { candidate_id: item.id, origin_slot_id: pick.slot_id }),
+      payload: map(item.payload ?? {}, { positive: "", negative: "", loras: [] }) })),
+  }))
+  if (next.sources) next.sources = next.sources.map(row => map(row, { route: "", channel: "positive" }))
+  return next
+}
+// An image stored before `compact` reads back as it was written.
+function hydrateProvenance(provenance) {
+  if (!provenance?.compact) return provenance
+  const { compact, ...stored } = provenance
+  return mapProvenanceTexts(mapProvenanceDefaults(stored, (row, defaults) => ({ ...defaults, ...row })),
+    (value, texts) => Array.isArray(value) ? texts[value[0]].slice(value[1], value[2]) : value)
+}
+function hydrateImage(image) {
+  const provenance = hydrateProvenance(image.meta?.provenance)
+  return provenance === image.meta?.provenance ? image : { ...image, meta: { ...image.meta, provenance } }
+}
 function* lookupImageOptional(image, sessionUid = null) {
   if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`, sessionUid)
   if (typeof image !== "string") fail("Enter an image number or blob hash")
@@ -16,8 +38,10 @@ function* lookupImageOptional(image, sessionUid = null) {
   if (sessionUid) selector.session_uid = sessionUid
   const reply = yield rpc("receipts.lookup", selector)
   if (!reply.found || !reply.attachment) return null
-  const meta = reply.meta ?? reply.attachment.meta
-  return { ...reply.attachment, ...meta, receipt: reply.receipt, label: meta?.ordinal ? `#${meta.ordinal}` : image }
+  const { meta: attached, ...attachment } = reply.attachment
+  const meta = reply.meta ?? attached
+  return { ...attachment, ...meta, ...(meta?.provenance ? { provenance: hydrateProvenance(meta.provenance) } : {}),
+    receipt: reply.receipt, label: meta?.ordinal ? `#${meta.ordinal}` : image }
 }
 function* lookupImage(image, sessionUid = null) {
   const found = yield* lookupImageOptional(image, sessionUid)
@@ -77,12 +101,12 @@ function* imageCount() {
   let cursor = {}
   let images = 0
   for (;;) {
-    const page = yield rpc("receipts.list", { with_attachments: true, limit: 64, ...cursor })
+    const page = yield rpc("receipts.list", { with_attachments: true, summary: true, limit: 64, ...cursor })
     const rows = page.receipts
     images += rows.reduce((total, row) => total + row.attachments.filter(item => item.mime.startsWith("image/")).length, 0)
-    if (rows.length < 64) return images
+    if (!page.next && rows.length < 64) return images
     const last = rows[rows.length - 1]
-    cursor = { before_ms: last.created_ms, before_node_id: last.call_node_id }
+    cursor = page.next ?? { before_ms: last.created_ms, before_node_id: last.call_node_id }
   }
 }
 
@@ -517,7 +541,7 @@ function frozenProjection(data, image) {
     return !profile || profile.prompt_sets.some(set => set.positive === source.text) ? "" : "changed"
   }
   return (provenance.sources ?? []).filter(source => source.channel === "positive").map((source, index) => ({
-    key: `source:${index}`, label: source.label, text: source.text.split("\n")[0], state: stateOf(source),
+    key: `source:${index}`, label: source.label, text: clipText(source.text.split("\n")[0], 512), state: stateOf(source),
   }))
 }
 

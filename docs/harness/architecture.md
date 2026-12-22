@@ -102,6 +102,7 @@ An in-place parse retry or streaming human steer preemption can raise an active 
 | `plugin_state_patch` | Branch-scoped `asOf` plugin state | Attached only to newly appended `node_id` rows (`NULL` value represents tombstone). Never upserted onto shared ancestors |
 | `session_kv` | Session-scoped mutable plugin KV | Keyed by `(session_id, plugin_id, state_key)` shared by all branches of the session. The owner `core` keeps context limits that wait for a running branch, keyed `context:<branch>`. The owner `core.memory` stores the write-once `snapshot` frozen before a session's first model step so mid-session memory edits never invalidate the prompt KV cache. The owner `team.models` stores the write-once `snapshot` of the team model catalog and wired memory budget injected into the lead's `user_prefix` on its first turn. |
 | `node_blob` | Content-addressed blob bindings | Links `(node_id, slot)` to `assetpack` `recipe_hash`, raw SHA3-256 `content_hash`, `mime`, and `byte_len` |
+| `node_blob_meta` | Metadata of one bound attachment | Keyed by `(node_id, slot)` with a short `summary_json` for lists and the full `meta_json`. It is written once and leaves with its `node_blob` row. |
 | `blob_image_size` | Display size of a stored image | Keyed by content hash with `width` and `height` in pixels after the EXIF orientation. It is written with the content and dropped with it by garbage collection. Content stored before the table has no row until it is stored again |
 | `upload_pin` | Short-lived upload GC leases | Protects uploaded blobs (`expires_ms`) before attachment to a committed node or post |
 | `change_log` | Ordered event cursor and idempotency | Deduplicates client commands via `UNIQUE (session_id, op_id)` and backs SSE cursor replay |
@@ -221,7 +222,8 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
   `nosniff` and a sandboxing content security policy. PNG, JPEG, WebP and GIF can render inline.
   Other types are served as attachments. With `?max_edge=512`, a stored variant takes priority.
   A miss returns the original bytes with `X-Vf-Blob-Variant: original`. The host does not rescale
-  images. Blob metadata is limited to 29 KiB and follows the content hash.
+  images. Attachment metadata is limited to 1 MiB and belongs to its `(node_id, slot)`, so equal
+  images from different requests keep their own. Metadata of an older build is read by content hash.
 - The projector reads live image bytes from the blob store and the model adapter serializes them
   for the configured protocol. A model whose status says it reads text only gets no image bytes,
   and its user message ends with a note such as `[1 image omitted: model reads text only]`.
@@ -346,7 +348,7 @@ child per RPC against a staged copy of the approved entry bytes. A command tool 
 requests use a read-only, network-disabled policy.
 
 Each process exchange is JSON-RPC 2.0 on stdio with one newline-delimited JSON request and reply,
-a 256 KiB frame budget and a default two-second host deadline. Stdout carries the RPC reply. The
+a 2 MiB frame budget and a default two-second host deadline. Stdout carries the RPC reply. The
 JavaScript worker sends console output to stderr and evaluates a classic script with synchronous exports from `module.exports` or `exports`.
 It exposes computation and JSON, with a 64 MiB heap, a 1 MiB stack and a deadline interrupt.
 The VM has no filesystem, network or module loader APIs, and disables dynamic code generation.
@@ -649,9 +651,10 @@ Jobs report per-item progress and forward cancellation to the active remote job.
 checkpoints completed items and the current job ID so recovery resumes at the next unfinished
 item. Completed images enter the blob store as `user_only` attachments. Their metadata holds
 the plugin's image ordinal, the service result and provenance. The tool result lists the image
-numbers and seeds below an optional summary header. Provenance holds up to 12 KiB and the
-service result up to 16 KiB. The host checks both before it stores the image, so a refused image
-takes no ordinal. A task that fails or stops after some items keeps their images on its failed
+numbers and seeds below an optional summary header. Provenance holds up to 256 KiB per item and
+the serialized items of a task up to 4 MiB. The host checks both before it submits the first item,
+so an oversized task spends no image work. The service result holds up to 256 KiB, and a refused
+result takes no ordinal. The result node keeps only the ordinal of each image. A task that fails or stops after some items keeps their images on its failed
 result. A recovered task commits the same result as a live one. Every committed `backend_task`
 receipt records `summary.task = {total, done, cancelled, error?}` (`error` is set only on
 non-cancelled failures), while regular plugin tool calls omit `summary.task`.
@@ -735,9 +738,22 @@ go to sessions in that workspace. Global updates go to every active session stre
 patches carry changed keys and revisions only for collections referenced by a view binding in `view.data`. Global document patches use `user_docs` and carry
 a null value at the deletion revision. Media receipts and pin changes use the `media_receipts`
 patch field. UI audit receipts use `receipt_appended`.
+View-state, patches and both receipt routes carry a summary of at most 1 KiB as the `meta` of each
+attachment. For an image with `display` it holds the ordinal, the seed, size and sampling of the
+result, and `display` as `provenance`. Other metadata above 1 KiB keeps its short fields, drops
+long arrays and cuts long strings. The database stores the summary of each new attachment in
+`summary_json`, apart from its full metadata, so these reads never load that metadata. For an attachment
+of an older build and for the receipt arguments in `final_args_json`, they read the stored value and cut
+it by the same rule.
 Workers page their own history with `receipts.list`, using the receipt cursor and optional media or pin filters.
-`receipts.lookup` finds a visible attachment by ordinal or blob hash and returns its frozen
-metadata and current pin state. These calls use the worker's plugin and workspace scope.
+It returns full metadata, or summaries with `summary: true`. A page stops near 2 MiB and then
+carries `next = {before_ms, before_node_id, after_slot}`, which the worker passes back to continue,
+even inside one receipt. Without `next` a page ends at its `limit`.
+Only an attachment without its own metadata row, which an older build stored, is matched by the
+metadata of its content hash.
+`receipts.lookup` finds a visible attachment by ordinal or blob hash and returns its full frozen
+metadata and current pin state beside a receipt with summaries. A service frame holds up to 8 MiB,
+and a larger result or error reply fails only its own call. These calls use the worker's plugin and workspace scope.
 `receipts.list`, `receipts.lookup` and each delete selector take an optional `session_uid` that
 limits the match to that session. A worker passes the `session_uid` of its tool call to keep a
 listing or an image search in the calling session. A lookup by ordinal without it finds the
@@ -1029,6 +1045,7 @@ order, and a 32-byte SHA3-256 checksum of the preceding bytes. It contains priva
 contents in cleartext. The checksum checks integrity against corruption.
 
 Import validates the graph, causal references, scoped state, and file content and recipe hashes.
+Attachment metadata travels inside its node and returns to its slot on import.
 Structured file-write and rollback paths must be relative and use normal path components. Import
 binds a fresh session to the normalized UTF-8 destination and inserts the remapped history, state
 and blobs in one transaction. Plugin JSON stays opaque. Import creates no workspace files and

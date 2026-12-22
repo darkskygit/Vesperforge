@@ -247,20 +247,10 @@ function backendTask(items, summary) {
     derivation === "upscale" ? `${items[0].provenance.upscale_scale ?? items[0].request.scale ?? 2}×`
       : sharedSeed != null && (count === 1 || items.every(item => item.request.seed === sharedSeed)) ? `seed ${sharedSeed}` : "",
   ]
-  const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation"]
   for (const item of items) {
-    item.provenance = { ...item.provenance, group: groupTitle, group_meta: groupMeta }
-    const display = {}
-    for (const field of DISPLAY_FIELDS) {
-      if (item.provenance[field] != null) display[field] = item.provenance[field]
-    }
-    if (utf8Size(JSON.stringify(display)) > 1024) {
-      for (const field of ["cell_label", "group", "recipe_name"]) {
-        if (typeof display[field] === "string" && display[field].length > 120) display[field] = display[field].slice(0, 120)
-      }
-      if (utf8Size(JSON.stringify(display)) > 1024) delete display.group_meta
-    }
-    item.display = display
+    const provenance = { ...item.provenance, group: groupTitle, group_meta: groupMeta }
+    item.display = imageDisplay(provenance)
+    item.provenance = compactProvenance(provenance)
   }
   return { content: summary, backend_task: {
     service: "vf.image", endpoint_path: "/vf/v1/image-jobs",
@@ -441,11 +431,13 @@ function* readImages(args, sessionUid, data = null) {
   let cursor = {}
   const lines = []
   scan: for (let page = 0; page < 4; page++) {
-    const { receipts } = yield rpc("receipts.list", { ...cursor, with_attachments: true, session_uid: sessionUid, limit: 64 })
+    const { receipts, next } = yield rpc("receipts.list", {
+      ...cursor, with_attachments: true, session_uid: sessionUid, limit: 64, summary: !args.query,
+    })
     for (const row of receipts) {
       for (const item of row.attachments) {
         if (!item.mime?.startsWith("image/")) continue
-        if (!imageMatchesQuery(item, args.query, data)) continue
+        if (!imageMatchesQuery(hydrateImage(item), args.query, data)) continue
         const meta = item.meta ?? {}
         const effective = meta.result?.effective ?? {}
         const saved = meta.provenance?.frozen_request ?? {}
@@ -462,7 +454,8 @@ function* readImages(args, sessionUid, data = null) {
       }
       cursor = { before_ms: row.created_ms, before_node_id: row.call_node_id }
     }
-    if (receipts.length < 64) break
+    if (next) cursor = next
+    else if (receipts.length < 64) break
   }
   return { content: lines.join("\n") || "No images found" }
 }

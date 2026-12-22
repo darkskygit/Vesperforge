@@ -104,7 +104,7 @@ impl Model for Script {
                     call_id: "call".into(),
                     name: "lookup".into(),
                     args: if oversized {
-                        json!({"key":"x".repeat(300 * 1024)})
+                        json!({"key":"x".repeat(vf_harness_proto::limits::MAX_PLUGIN_RPC_FRAME_BYTES)})
                     } else {
                         json!({"key":"raw"})
                     },

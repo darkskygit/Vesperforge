@@ -17,7 +17,7 @@ use crate::ext::services::{Caller, NetHttpResponse, ServiceHealth, ServiceHostCa
 use crate::ext::{BoxFuture, ToolCtx};
 use crate::sandbox::RunPolicy;
 
-use super::plugin_receipts::ReceiptSelector;
+use super::plugin_receipts::{Detail, Page, ReceiptSelector};
 use super::plugin_store::RecordQuota;
 use super::{Inner, KernelError, SessionKernel, actions, db, lock, tree};
 
@@ -61,6 +61,17 @@ impl AttachmentSelector {
         };
         Ok((self.session_uid, selector))
     }
+}
+
+#[derive(Deserialize)]
+struct ListReceipts {
+    #[serde(flatten)]
+    query: ReceiptQuery,
+    /// Returns what views show of each attachment instead of its full metadata.
+    #[serde(default)]
+    summary: bool,
+    #[serde(default)]
+    after_slot: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,10 +191,14 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     Ok(json!(doc))
                 }
                 "receipts.list" => {
-                    let mut query: ReceiptQuery = serde_json::from_value(params).map_err(invalid_params)?;
+                    let ListReceipts { mut query, summary, after_slot } = serde_json::from_value(params).map_err(invalid_params)?;
                     query.limit = query.limit.clamp(1, 64);
-                    let receipts = kernel.workspace_plugin_receipts(&key.plugin_id, &query, root).map_err(rpc)?;
-                    Ok(json!({"receipts": receipts}))
+                    let detail = if summary { Detail::Summary } else { Detail::Full };
+                    let (receipts, next) = kernel
+                        .workspace_plugin_receipts(&key.plugin_id, &query, root, Page::new(detail, after_slot.as_deref())).map_err(rpc)?;
+                    let mut page = json!({"receipts": receipts});
+                    if let Some(next) = next { page["next"] = json!(next); }
+                    Ok(page)
                 }
                 "receipts.lookup" => {
                     let query: AttachmentSelector = serde_json::from_value(params).map_err(invalid_params)?;
