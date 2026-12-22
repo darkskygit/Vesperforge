@@ -255,8 +255,8 @@ routed MoE runs NAX `decode_union` for narrow batches and `trellis_moe_prefill_n
 for prefill above 32 rows (or from 5 rows on small expert banks where
 `rows * topk >= 4 * experts`). Above 256 routes each expert takes 64-row tiles while
 more than 32 rows remain and one 32-row tile for the rest. At `<= 256` routes every
-expert takes 32-row tiles. For at most 8 rows without the compact route table,
-`decode_union` splits K in whole rotation segments so each expert spans about 128
+expert takes 32-row tiles. For at most 16 rows, with or without the compact route table,
+`decode_union` can split K in whole rotation segments so each expert spans about 128
 threadgroups (`PARTS > 1`). Only then a separate finish kernel adds the segment partials
 in segment order before the output transform, which keeps the reduction order. GPUs without NAX run scalar `dense_decode` /
 `dense_prefill_exact` and `trellis_moe_decode` / `trellis_moe_prefill_exact` with

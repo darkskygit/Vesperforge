@@ -3262,7 +3262,9 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             if (bank && trellis_moe_shapes.emplace(bank->gu.code, bank->dn.code, bank->hidden, bank->inter,
                                                    bank->rot_gu, bank->rot_dn, bank->shared_gu_isign).second) {
                 if (has_nax) {
-                    for (const int rows : {1, 2, 9}) {
+                    // One row, the split route table, the split compact table and the one-part
+                    // compact table above the split limit.
+                    for (const int rows : {1, 2, 9, trellis_moe::union_split_max_rows + 1}) {
                         roots.push_back(trellis_moe::trellis_moe_decode_union(
                             *bank, zeros_for(rows, bank->hidden), idx_for(rows, cfg.moe_topk),
                             sw_for(rows, cfg.moe_topk), cfg.swiglu_limit));

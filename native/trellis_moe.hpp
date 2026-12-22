@@ -354,8 +354,9 @@ inline constexpr auto decode_union_finish_source = R"metal(
 // Threadgroups per expert that keep a decode_union launch from ending in a long single-wave tail.
 inline constexpr int union_target_tiles = 128;
 
-// Widest batch that splits K. Wider batches keep one part and the fused epilogue.
-inline constexpr int union_split_max_rows = 8;
+// Widest batch that splits K, with or without the compact route table. Wider batches keep one
+// part and the fused epilogue.
+inline constexpr int union_split_max_rows = 16;
 
 inline bool decode_union_compact(int rows, int total_routes, int experts) {
     return rows > 1 &&
@@ -364,8 +365,8 @@ inline bool decode_union_compact(int rows, int total_routes, int experts) {
 }
 
 // Number of K parts per expert tile. One part keeps the fused epilogue.
-inline int decode_union_parts(const TrellisLinearEntry& tr, int rows, bool compact) {
-    if (compact || rows > union_split_max_rows) return 1;
+inline int decode_union_parts(const TrellisLinearEntry& tr, int rows) {
+    if (rows > union_split_max_rows) return 1;
     const int segments = tr.k / trellis::rotation_group(tr.rot_in);
     const int tiles = tr.n / 128;
     return std::clamp((union_target_tiles + tiles / 2) / tiles, 1, segments);
@@ -392,7 +393,7 @@ inline Array decode_union(const TrellisLinearEntry& tr, const std::vector<Array>
     const auto spec = trellis::parameters(tr.code);
     const float rs_scale = trellis::rscale_normalizer(tr.rot_in);
     const auto output_type = dn ? mx::bfloat16 : mx::float32;
-    const int parts = decode_union_parts(tr, total_routes / routes.topk, compact);
+    const int parts = decode_union_parts(tr, total_routes / routes.topk);
     const int segments = tr.k / xg;
     const auto stage_type = parts == 1 ? output_type : mx::float32;
     auto out = kernel(

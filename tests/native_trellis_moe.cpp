@@ -557,8 +557,9 @@ void check_prefill_model() {
 }
 
 void check_decode_union() {
-    constexpr int hidden = 256, inter = 256, k_topk = 6, k_experts = 128;
-    constexpr int widths[] = {1, 2, 4, 5, 6, 8, 12, 16, 20};
+    // Two rotation segments on both projections so every code runs the K split up to 16 rows.
+    constexpr int hidden = 512, inter = 512, k_topk = 6, k_experts = 128;
+    constexpr int widths[] = {1, 2, 4, 5, 6, 8, 12, 16, 17, 20};
     constexpr TrellisCode all_codes[] = {
         TrellisCode::T2, TrellisCode::T2p5, TrellisCode::T3,
         TrellisCode::T3p5, TrellisCode::T4, TrellisCode::T5, TrellisCode::T6,
@@ -628,7 +629,7 @@ void check_decode_union() {
     }
     const char* route_tag = mx::metal::is_nax_available() ? "NAX" : "scalar fallback";
     std::cout << "PASS decode_union (" << route_tag
-              << ") 0-ULP across all 7 codes, M={1,2,4,5,6,8,12,16,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
+              << ") 0-ULP across all 7 codes, M={1,2,4,5,6,8,12,16,17,20}, shared_gu_isign={0,1}, zero/high/full overlap, verify_nax\n";
 }
 
 void check_decode_union_fp32_rot_and_hits() {
@@ -1332,17 +1333,18 @@ void check_decode_union_parts() {
                                   Array(0u), true};
     };
     const auto gu = entry(3072, 5120), dn = entry(5120, 1536);
-    constexpr int k_topk = 2;
+    constexpr int k_topk = 6;
     struct Case { int rows, experts; bool compact; int gu_parts, dn_parts; };
-    for (const auto& c : {Case{8, 4096, false, 5, 3}, Case{8, 4097, false, 5, 3},
-                          Case{9, 4096, true, 1, 1}, Case{9, 4097, false, 1, 1}, Case{1, 384, false, 5, 3}}) {
+    for (const auto& c : {Case{1, 384, false, 5, 3}, Case{8, 384, false, 5, 3}, Case{9, 384, true, 5, 3},
+                          Case{16, 384, true, 5, 3}, Case{16, 4097, false, 5, 3}, Case{17, 384, true, 1, 1},
+                          Case{32, 384, true, 1, 1}}) {
         const bool compact = gpu::decode_union_compact(c.rows, c.rows * k_topk, c.experts);
         const std::string tag = "rows=" + std::to_string(c.rows) + " experts=" + std::to_string(c.experts);
         require(compact == c.compact, "decode_union compact choice " + tag);
-        require(gpu::decode_union_parts(gu, c.rows, compact) == c.gu_parts, "decode_union gu parts " + tag);
-        require(gpu::decode_union_parts(dn, c.rows, compact) == c.dn_parts, "decode_union dn parts " + tag);
+        require(gpu::decode_union_parts(gu, c.rows) == c.gu_parts, "decode_union gu parts " + tag);
+        require(gpu::decode_union_parts(dn, c.rows) == c.dn_parts, "decode_union dn parts " + tag);
     }
-    std::cout << "PASS decode_union K split only up to 8 rows without the compact table\n";
+    std::cout << "PASS decode_union K split up to 16 rows with or without the compact table\n";
 }
 
 int main(int argc, char** argv) {
