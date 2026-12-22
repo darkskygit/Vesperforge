@@ -190,7 +190,8 @@ pub(crate) fn get(conn: &Connection, hex: &str) -> Result<Option<(Vec<u8>, Strin
 
 pub(super) fn mime(conn: &Connection, content_hash: &Hash32, recipe_hash: &Hash32) -> Result<String, KernelError> {
     let mime: Option<String> = conn.query_row(
-        "SELECT mime FROM node_blob WHERE content_hash = ?1
+        "SELECT mime FROM plugin_task_input WHERE content_hash = lower(hex(?1))
+         UNION ALL SELECT mime FROM node_blob WHERE content_hash = ?1
          UNION ALL SELECT mime FROM message_blob WHERE content_hash = ?1
          UNION ALL SELECT mime FROM plugin_task_blob WHERE content_hash = ?1
          UNION ALL SELECT mime FROM upload_pin WHERE recipe_hash = ?2
@@ -292,7 +293,8 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
                  UNION SELECT after_blob_hash FROM fs_write_file WHERE after_blob_hash IS NOT NULL
                  UNION SELECT saved_blob_hash FROM file_rollback_file WHERE saved_blob_hash IS NOT NULL
                  UNION SELECT json_extract(image.value, '$.hash')
-                 FROM file_rollback_file, json_each(preserved_json) image",
+                 FROM file_rollback_file, json_each(preserved_json) image
+                 UNION SELECT content_hash FROM plugin_task_input",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {

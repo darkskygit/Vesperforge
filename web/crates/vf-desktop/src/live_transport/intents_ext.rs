@@ -190,8 +190,8 @@ impl LiveTransport {
                 command,
             } => {
                 let op = match &command {
-                    vf_harness_proto::events::KernelCommand::Action { op, .. } => op.0.clone(),
-                    _ => String::new(),
+                    KernelCommand::RunPluginTool { op, .. } => op.0.clone(),
+                    _ => return,
                 };
                 self.post(
                     g,
@@ -212,13 +212,6 @@ impl LiveTransport {
                                     .and_then(Value::as_i64)
                             })
                             .flatten();
-                        let nsr = res.status == 409
-                            && d.as_ref()
-                                .and_then(|v| v.get("code"))
-                                .and_then(Value::as_str)
-                                .is_some_and(|c| {
-                                    matches!(c, "session_archived" | "team_session" | "plan_mode")
-                                });
                         this.dispatch_and_execute(
                             app,
                             UiEvent::PluginRunReply {
@@ -228,7 +221,6 @@ impl LiveTransport {
                                 message: run_id
                                     .is_none()
                                     .then(|| extract_error_message(&res.text, res.status)),
-                                new_session_required: nsr,
                             },
                         );
                         true
@@ -610,19 +602,54 @@ impl LiveTransport {
                 request,
                 before_ms,
                 before_node_id,
+                before_task_id,
+            } => {
+                let mut path = format!(
+                    "{}/receipts?before_ms={}",
+                    plugin_path(&session_uid, &plugin_id),
+                    url_encode(&before_ms)
+                );
+                if let Some(id) = before_node_id {
+                    path.push_str(&format!("&before_node_id={}", url_encode(&id)));
+                }
+                if let Some(id) = before_task_id {
+                    path.push_str(&format!("&before_task_id={}", url_encode(&id)));
+                }
+                path.push_str("&limit=64");
+                self.send_plugin(g, "receipts", plugin_id, request, "GET", &path, None);
+            }
+            ClientIntent::SubmitGlobalPluginTask {
+                plugin_id,
+                op_id,
+                tool,
+                args,
             } => self.send_plugin(
                 g,
-                "receipts",
+                "task",
                 plugin_id.clone(),
-                request,
-                "GET",
+                op_id.clone(),
+                "POST",
+                &format!("{}/tasks", plugin_path("", &plugin_id)),
+                to_json_bytes(&json!({ "op_id": op_id, "tool": tool, "args": args })),
+            ),
+            ClientIntent::CancelGlobalPluginTask {
+                plugin_id,
+                task_id,
+                slot_id,
+            } => self.send_plugin(
+                g,
+                "task",
+                plugin_id.clone(),
+                task_id.clone(),
+                "POST",
                 &format!(
-                    "{}/receipts?before_ms={}&before_node_id={}&limit=64",
-                    plugin_path(&session_uid, &plugin_id),
-                    url_encode(&before_ms),
-                    url_encode(&before_node_id)
+                    "{}/tasks/{}/cancel",
+                    plugin_path("", &plugin_id),
+                    url_encode(&task_id)
                 ),
-                None,
+                to_json_bytes(
+                    &slot_id.map_or_else(|| json!({}), |slot| json!({ "slot_id": slot })),
+                ),
             ),
             ClientIntent::PluginQuery {
                 session_uid,
@@ -981,7 +1008,8 @@ impl LiveTransport {
         self.request_http(
             g,
             FenceScope::Generation,
-            false,
+            // A global task belongs to no conversation, so its reply counts after a switch.
+            kind == "task",
             true,
             method,
             path,

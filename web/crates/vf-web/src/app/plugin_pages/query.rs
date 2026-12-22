@@ -59,7 +59,7 @@ impl QueryPage {
         });
         let affects = patch.live_state.keys().any(|key| has_binding("state", key))
             || patch.records.keys().any(|key| has_binding("records", key))
-            || !patch.media_receipts.is_empty() && plan.sources.iter().any(|source| source == "receipts.media")
+            || !(patch.media_receipts.is_empty() && patch.task_receipts.is_empty()) && plan.sources.iter().any(|source| source == "receipts.media")
             || patch.docs.keys().any(|key| collection == Some(key) || has_binding("docs", &format!("workspace.{key}")))
             || patch.user_docs.keys().any(|key| collection == Some(key) || has_binding("docs", &format!("user.{key}")));
         if affects {
@@ -378,7 +378,7 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     use crate::{app::UiEvent, global_stage::GlobalRoute, state::PluginRegistration};
     use vf_gpui::{scene::DrawCommand, theme::ThemeMode};
     let mut app = VfWebApp::new(ThemeMode::Light, false);
-    let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"revision":"state.rev"},"spec":{"sections":[
+    let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"revision":"state.rev","media":"receipts.media"},"spec":{"sections":[
         {"kind":"section","children":[{"kind":"list","query":{"tool":"lookup","row_height":"compact"},
             "group_by":"$item.group","collapsible_groups":true,"expanded_key":"item-0","expanded_body":[
                 {"kind":"text","value":"$item.name"}],
@@ -439,6 +439,8 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     let anchor = args["anchor_item_key"].as_str().unwrap();
     reply(&mut app, &fresh, 200, json!({"content":{"items":[{"id":anchor,"name":"Kept","group":"Group"}],"total":1}}));
     assert!(app.global.scroll < 84.0, "scroll stays at the refreshed anchor: {}", app.global.scroll);
+    app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":"catalog","task_receipts":[{"task_id":"t1","tool_name":"studio.generate","status":"done","created_ms":1,"summary":{},"attachments":[]}]})).unwrap());
+    assert!(app.plugin_views.queries["s0/0"].dirty, "the result of a task changes the listed images");
     app.toggle_query_group("s0/0/group/Group");
     let (collapsed, args) = query(app.render_frame(1440.0, 900.0, 1.0).intents);
     assert_eq!(args["collapsed_groups"], json!(["Group"]));

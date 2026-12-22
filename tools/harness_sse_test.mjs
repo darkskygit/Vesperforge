@@ -467,6 +467,8 @@ const member = { session_uid: "member", team_id: 7 };
 test("HTTP intent fences reject stale requests and replies at each address scope", async () => {
   const cases = [
     [{ kind: "fetch_fs_dirs", seq: 1 }, ["generation"], "fs_dirs_loaded"],
+    [{ kind: "submit_global_plugin_task", plugin_id: "plugin", op_id: "op" }, [], "plugin_reply"],
+    [{ kind: "cancel_global_plugin_task", plugin_id: "plugin", task_id: "task" }, [], "plugin_reply"],
     [{ kind: "revoke_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
     [{ kind: "restore_session_rule", ...session, rule_id: "rule" }, ["generation", "session", "loading"], "session_rules_updated"],
     [{ kind: "apply_worktree", ...session }, ["generation", "session", "loading"], "apply"],
@@ -540,7 +542,7 @@ test("HTTP 401 settles Wasm pending work before sign-in and suppresses follow-up
     ...["start_review", "fetch_review", "cancel_review", "set_review_finding"].map((kind) =>
       [{ kind, ...branch, seq: 1 }, "handle_review_reply_json"]),
     [{ kind: "search_messages", query: "text", seq: 1 }, "message_search_loaded"],
-    ...["plugin_view_state", "plugin_receipts", "plugin_ui_call"].map((kind) =>
+    ...["plugin_view_state", "plugin_receipts", "plugin_ui_call", "submit_global_plugin_task", "cancel_global_plugin_task"].map((kind) =>
       [{ kind, ...session, plugin_id: "plugin", op_id: "op", request: 1 }, "plugin_reply"]),
     [{ kind: "stop_jobs", ...session }, "settle_jobs_json"],
     [{ kind: "refresh_jobs", ...branch, revision: 1 }, "refresh_jobs_json"],
@@ -581,7 +583,9 @@ test("HTTP 401 settles Wasm pending work before sign-in and suppresses follow-up
     const duplicate = context.executeIntent(intent);
     replies.resolve();
     await Promise.all([first, duplicate]);
-    assert.deepEqual(order, ["settled", "sign-in"], intent.kind);
+    // Each reply about a global task counts, also after the first one asked for a sign-in.
+    const late = intent.kind.endsWith("global_plugin_task") ? ["settled"] : [];
+    assert.deepEqual(order, ["settled", "sign-in", ...late], intent.kind);
     assert.equal(context.addressGeneration, 1, intent.kind);
     assert.equal(calls.length, 2, intent.kind);
   }
@@ -628,6 +632,27 @@ test("HTTP transport errors settle local work without stopping the main SSE", as
     if (settled === "fs_dirs_loaded") assert.deepEqual(uiEvents[0].response, { dirs: [] });
     if (settled === "message_search_loaded") assert.equal(uiEvents[0].response, null);
     context.closeEventStream();
+  }
+});
+
+test("Global plugin tasks send their exact requests and settle by operation or task", async () => {
+  const plugin = { plugin_id: "audio/notes" };
+  const receipts = { kind: "plugin_receipts", ...plugin, session_uid: "", request: "older", before_ms: "5" };
+  for (const [intent, method, path, body, request] of [
+    [{ kind: "submit_global_plugin_task", ...plugin, op_id: "op-1", tool: "analyze", args: { source: "studio" } },
+      "POST", "tasks", { op_id: "op-1", tool: "analyze", args: { source: "studio" } }, "op-1"],
+    [{ kind: "cancel_global_plugin_task", ...plugin, task_id: "t/1", slot_id: null }, "POST", "tasks/t%2F1/cancel", {}, "t/1"],
+    [{ kind: "cancel_global_plugin_task", ...plugin, task_id: "t1", slot_id: "slot-01" },
+      "POST", "tasks/t1/cancel", { slot_id: "slot-01" }, "t1"],
+    [{ ...receipts, before_task_id: "t1" }, "GET", "receipts?before_ms=5&before_task_id=t1&limit=64", undefined, "older"],
+    [{ ...receipts, before_node_id: "7" }, "GET", "receipts?before_ms=5&before_node_id=7&limit=64", undefined, "older"],
+  ]) {
+    const { context, calls, uiEvents } = browser(() => Response.json({ status: "queued" }));
+    await context.executeIntent(intent);
+    assert.deepEqual(calls.map(({ url, options }) => [url, options.method, options.body && JSON.parse(options.body)]),
+      [[`/v1/plugins/audio%2Fnotes/${path}`, method, body]]);
+    const [reply] = uiEvents;
+    assert.deepEqual([reply.type, reply.plugin_id, reply.request, reply.status], ["plugin_reply", "audio/notes", request, 200]);
   }
 });
 

@@ -34,12 +34,17 @@ use vf_harness_proto::tree::{
 };
 use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, validate_view_spec, validate_view_title};
 
+/// Where a receipt stands in a list. A global task has a task ID and no call, and in one
+/// millisecond the calls of chats come first.
+fn receipt_place(receipt: &Value) -> Option<(i64, Option<i64>, Option<String>)> {
+    let (call, task) = (receipt["call_node_id"].as_i64(), receipt["task_id"].as_str());
+    (call.is_some() || task.is_some()).then(|| Some((receipt["created_ms"].as_i64()?, call, task.map(str::to_owned))))?
+}
+
 pub(crate) fn merge_receipts(current: &mut Value, incoming: Value) {
     let mut receipts = BTreeMap::new();
     for receipt in incoming.as_array().into_iter().flatten().chain(current.as_array().into_iter().flatten()) {
-        if let (Some(ms), Some(node)) = (receipt["created_ms"].as_i64(), receipt["call_node_id"].as_i64()) {
-            receipts.insert((ms, node), receipt.clone());
-        }
+        if let Some(place) = receipt_place(receipt) { receipts.insert(place, receipt.clone()); }
     }
     *current = Value::Array(receipts.into_values().rev().collect());
 }
@@ -531,13 +536,10 @@ pub enum ClientIntent {
     SetGlobalPluginEnabled { plugin_id: String, enabled: bool },
     ReloadGlobalPlugin { plugin_id: String },
     ComposeNewSession { cwd: String, text: String, submit: bool },
-    /// Opens the conversation a page runs its tool in. `session_uid` names one to reuse, else the host creates one.
-    OpenPluginRunSession {
-        cwd: String,
-        op: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_uid: Option<String>,
-    },
+    /// Runs a tool of a global page without a session. The host runs one `op_id` once.
+    SubmitGlobalPluginTask { plugin_id: String, op_id: String, tool: String, args: Value },
+    /// Stops one image of a task, or all of them without `slot_id`.
+    CancelGlobalPluginTask { plugin_id: String, task_id: String, slot_id: Option<String> },
     RunPluginTool {
         session_uid: String,
         branch_id: String,
@@ -688,7 +690,9 @@ pub enum ClientIntent {
     PluginQuery { session_uid: String, plugin_id: String, request: String, tool: String, args: Value },
     PluginUiCall { session_uid: String, plugin_id: String, op_id: String, tool: String, args: Value, confirmed: bool },
     PluginViewState { session_uid: String, plugin_id: String, request: String },
-    PluginReceipts { session_uid: String, plugin_id: String, request: String, before_ms: String, before_node_id: String },
+    /// Reads the receipts older than one, which is a call of a chat or a global task.
+    PluginReceipts { session_uid: String, plugin_id: String, request: String, before_ms: String,
+        before_node_id: Option<String>, before_task_id: Option<String> },
     OpenTarget {
         target_kind: String,
         target: String,
@@ -1387,7 +1391,8 @@ impl ClientIntent {
             | Self::CancelBtw { .. }
             | Self::KeepBtw { .. }
             | Self::SearchMessages { .. }
-            | Self::OpenPluginRunSession { .. }
+            | Self::SubmitGlobalPluginTask { .. }
+            | Self::CancelGlobalPluginTask { .. }
             | Self::RunPluginTool { .. } => return serde_json::to_value(self),
         };
         let Some(session) = state.session.as_ref().filter(|session| {
@@ -1992,6 +1997,12 @@ impl ClientState {
             .flat_map(|plugin| plugin.views.iter().map(move |view| (plugin, view)))
     }
 
+    /// The unfinished tasks a global plugin runs without a session, in queue order.
+    pub(crate) fn global_tasks(&self, plugin: &str) -> impl Iterator<Item = &Value> {
+        self.plugin_view_data.get(plugin).and_then(|data| data["active_tasks"].as_array()).into_iter().flatten()
+            .filter(|task| task["task_id"].is_string())
+    }
+
     pub(crate) fn global_plugins(&self) -> impl Iterator<Item = &PluginRegistration> {
         self.plugin_registrations.values().filter(|plugin| plugin.origin == Origin::UserGlobal)
     }
@@ -2029,23 +2040,24 @@ impl ClientState {
                 .filter(|receipt| receipt["session_uid"].as_str() == uid)
                 .chain(receipts).take(64).collect::<Vec<_>>());
         }
-        if !patch.media_receipts.is_empty() {
-            let receipts = &mut data["recent_media_receipts"];
-            let mut by_call: BTreeMap<_, _> = std::mem::take(receipts).as_array().into_iter().flatten()
-                .filter_map(|row| Some((row["call_node_id"].as_i64()?, row.clone()))).collect();
-            for receipt in patch.media_receipts {
-                let keep_task = receipt.summary.get("task")
-                    .is_some_and(|t| t["cancelled"] == true || t["error"].is_string());
-                if receipt.attachments.is_empty() && !keep_task {
-                    by_call.remove(&receipt.call_node_id);
-                } else {
-                    by_call.insert(receipt.call_node_id, json!(receipt));
-                }
-            }
-            let mut rows: Vec<_> = by_call.into_values().collect();
-            rows.sort_unstable_by_key(|row| std::cmp::Reverse((row["created_ms"].as_i64(), row["call_node_id"].as_i64())));
+        if !patch.task_receipts.is_empty() {
+            let old = std::mem::replace(&mut data["recent_receipts"], json!(patch.task_receipts));
+            merge_receipts(&mut data["recent_receipts"], old);
+        }
+        let changed: Vec<_> = patch.media_receipts.iter().map(|row| json!(row))
+            .chain(patch.task_receipts.iter().map(|row| json!(row))).collect();
+        if !changed.is_empty() {
+            let mut rows = std::mem::take(&mut data["recent_media_receipts"]).as_array().cloned().unwrap_or_default();
+            rows.retain(|row| !changed.iter().any(|new|
+                (&new["call_node_id"], &new["task_id"]) == (&row["call_node_id"], &row["task_id"])));
+            rows.extend(changed.into_iter().filter(|row| {
+                let task = &row["summary"]["task"];
+                row["attachments"].as_array().is_some_and(|images| !images.is_empty())
+                    || task["cancelled"] == true || task["error"].is_string()
+            }));
+            rows.sort_by_cached_key(|row| std::cmp::Reverse(receipt_place(row)));
             rows.truncate(64);
-            *receipts = Value::Array(rows);
+            data["recent_media_receipts"] = Value::Array(rows);
         }
     }
 
@@ -4511,6 +4523,36 @@ mod tests {
         assert_eq!(data["recent_media_receipts"].as_array().unwrap().len(), 2);
         assert_eq!(data["recent_media_receipts"][0]["call_node_id"], 2);
         assert_eq!(data["recent_media_receipts"][1]["status"], "succeeded");
+    }
+
+    #[test]
+    fn task_receipts_join_the_recent_images_by_task_id() {
+        let mut state = ClientState::default();
+        state.register_plugin_entry(PluginRegistration { plugin_id: "audio".into(), ..Default::default() });
+        let image = json!([{"blob_hash":"aa","mime":"image/png","pinned":false,"meta":null}]);
+        let chat = json!({"call_node_id":7,"session_uid":"review","branch_id":"main","tool_name":"analyze","status":"done",
+            "created_ms":5,"summary":{},"attachments":image});
+        let task = |id: &str, attachments: &Value| json!({"task_id":id,"tool_name":"analyze","status":"done","created_ms":5,
+            "summary":{"task":{"total":1,"done":1,"cancelled":false}},"attachments":attachments});
+        let mut shown = |patch: Value| {
+            state.apply_plugin_view_patch(serde_json::from_value(patch).unwrap());
+            let rows = state.plugin_view_data["audio"]["recent_media_receipts"].clone();
+            (rows[1]["attachments"][0]["pinned"] == true, rows.as_array().unwrap().iter()
+                .map(|row| row["task_id"].as_str().unwrap_or("chat").to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(shown(json!({"plugin_id":"audio","task_receipts":[task("t1", &image), task("t2", &image)]})), (false, vec!["t2".into(), "t1".into()]));
+        assert_eq!(shown(json!({"plugin_id":"audio","media_receipts":[chat]})).1, ["chat", "t2", "t1"]);
+        let mut kept = image.clone();
+        kept[0]["pinned"] = json!(true);
+        assert_eq!(shown(json!({"plugin_id":"audio","task_receipts":[task("t2", &kept)]})), (true, vec!["chat".into(), "t2".into(), "t1".into()]));
+        assert_eq!(shown(json!({"plugin_id":"audio","task_receipts":[task("t2", &json!([]))]})).1, ["chat", "t1"], "a task without images leaves");
+        let all = state.plugin_view_data["audio"]["recent_receipts"].as_array().unwrap();
+        assert_eq!(all.iter().map(|row| (&row["task_id"], row["attachments"].as_array().unwrap().len())).collect::<Vec<_>>(),
+            [(&json!("t2"), 0), (&json!("t1"), 1)], "the list of all receipts keeps it");
+
+        let mut rows = json!([{"created_ms":4,"task_id":"t0"}, {"created_ms":5,"task_id":"t1"}]);
+        merge_receipts(&mut rows, json!([{"created_ms":5,"task_id":"t1"}, {"created_ms":5,"call_node_id":7}, {"created_ms":9}]));
+        assert_eq!(rows, json!([{"created_ms":5,"call_node_id":7}, {"created_ms":5,"task_id":"t1"}, {"created_ms":4,"task_id":"t0"}]));
     }
 
     #[test]

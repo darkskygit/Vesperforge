@@ -97,7 +97,7 @@ impl SessionKernel {
         let spec = extras.backend_task.ok_or_else(|| KernelError::Invalid(format!("tool {name} returned no image task")))?;
         let (items, _) = Self::prepare_image_items(plugin, &None, spec).map_err(|error| KernelError::Invalid(error.into()))?;
         for hash in items.iter().filter_map(|item| item.input_blob.as_deref()) {
-            self.require_plugin_blob(plugin, None, hash)?;
+            self.with_db(|conn| Self::require_plugin_blob(conn, plugin, None, hash))?;
         }
         let backend = self.inner.model.image_backend()
             .ok_or_else(|| KernelError::HostActionFailed("image service unavailable".into()))?;

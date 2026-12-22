@@ -11,7 +11,7 @@ use vf_harness_proto::events::{ApprovalDecision, ApprovalId, Envelope, ServerEve
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
 use vf_web::app::VfWebApp;
 use vf_web::composer::AttachmentUploadState;
-use vf_web::state::{ClientIntent, ConnectionStatus, SubmitKind};
+use vf_web::state::{ClientIntent, ConnectionStatus, PluginRegistration, SubmitKind};
 
 use super::{FenceScope, HostEffect, LiveTransport, PendingUploadFile, TransportEvent};
 
@@ -34,6 +34,7 @@ struct LoopbackHarness {
     required_token: Option<String>,
     logout_auth_headers: Vec<Option<String>>,
     request_auth_headers: Vec<(String, Option<String>)>,
+    plugin_posts: Vec<(String, Value)>,
 }
 
 fn sse_chunk(payload: &str) -> String {
@@ -70,6 +71,7 @@ impl LoopbackHarness {
             required_token: None,
             logout_auth_headers: Vec::new(),
             request_auth_headers: Vec::new(),
+            plugin_posts: Vec::new(),
         }
     }
 
@@ -212,6 +214,10 @@ fn handle_conn(stream: TcpStream, state: Arc<Mutex<LoopbackHarness>>) {
     if let Ok(mut g) = state.lock() {
         g.request_auth_headers
             .push((path.to_owned(), auth_header.clone()));
+        if method == "POST" && path.starts_with("/v1/plugins/") {
+            let body = serde_json::from_slice(&body).unwrap_or_default();
+            g.plugin_posts.push((path.to_owned(), body));
+        }
     }
     let unauthorized = state.lock().ok().is_some_and(|s| {
         s.required_token
@@ -711,7 +717,7 @@ fn open_team_keeps_team_state_after_lead_snapshot_loads() {
 }
 
 #[test]
-fn a_reused_plugin_run_chat_loads_its_branch_without_creating_a_session() {
+fn global_tasks_post_their_exact_requests_and_bring_the_reply_back() {
     let (base_url, harness) = spawn_loopback_harness(false);
     let (tx, rx) = mpsc::channel();
     let mut client = LiveTransport::new(
@@ -723,36 +729,34 @@ fn a_reused_plugin_run_chat_loads_its_branch_without_creating_a_session() {
         }),
     );
     let mut app = VfWebApp::new(ThemeMode::Light, false);
-    client.execute_intents(
-        &mut app,
-        vec![ClientIntent::OpenPluginRunSession {
-            cwd: ".".into(),
-            op: "run-1".into(),
-            session_uid: Some("sess-2".into()),
-        }],
-    );
+    client.open_branch(&mut app, "sess-1", "main");
     pump_until(&rx, &mut client, &mut app, |a, t| {
-        !t.is_address_loading() && a.state.session.as_ref().is_some_and(|s| s.uid == "sess-2")
+        !t.is_address_loading() && a.state.session.is_some()
     });
-    let paths: Vec<String> = harness
-        .lock()
-        .map(|h| {
-            h.request_auth_headers
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        paths
-            .iter()
-            .any(|path| path == "/v1/sessions/sess-2/branches/main"),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.iter().any(|path| path == "/v1/sessions"),
-        "{paths:?}"
-    );
+    app.state.register_plugin_entry(PluginRegistration {
+        plugin_id: "studio".into(),
+        ..Default::default()
+    });
+    let intents = json!([
+        {"kind": "submit_global_plugin_task", "plugin_id": "studio", "op_id": "op-1", "tool": "studio.generate", "args": {"count": 2}},
+        {"kind": "cancel_global_plugin_task", "plugin_id": "studio", "task_id": "task/1", "slot_id": null},
+        {"kind": "cancel_global_plugin_task", "plugin_id": "studio", "task_id": "task/1", "slot_id": "slot-01"},
+    ]);
+    for intent in serde_json::from_value::<Vec<ClientIntent>>(intents).unwrap_or_default() {
+        app.state.toast = None;
+        client.execute_intents(&mut app, vec![intent]);
+        // A switch to another address does not drop the reply.
+        client.address_generation += 1;
+        // The harness has no such route, so its error reaches the page.
+        pump_until(&rx, &mut client, &mut app, |a, _| a.state.toast.is_some());
+    }
+    let sent = harness.lock().ok().map(|h| json!(h.plugin_posts));
+    let expected = json!([
+        ["/v1/plugins/studio/tasks", {"op_id": "op-1", "tool": "studio.generate", "args": {"count": 2}}],
+        ["/v1/plugins/studio/tasks/task%2F1/cancel", {}],
+        ["/v1/plugins/studio/tasks/task%2F1/cancel", {"slot_id": "slot-01"}],
+    ]);
+    assert_eq!(sent, Some(expected));
     client.shutdown();
 }
 

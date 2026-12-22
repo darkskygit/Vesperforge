@@ -58,7 +58,6 @@ mod turn_detail;
 mod composer_flow;
 mod draft_flow;
 mod global_pages;
-pub(crate) use global_pages::PendingCompose;
 mod keys;
 pub(crate) mod plugin_pages;
 pub(crate) use plugin_runs::PluginRunRequest;
@@ -248,18 +247,11 @@ pub enum UiEvent {
         #[serde(default)]
         delta_mode: u8,
     },
-    PluginRunOpened {
-        op: String,
-        session_uid: Option<String>,
-        message: Option<String>,
-    },
     PluginRunReply {
         session_uid: String,
         op: String,
         run_id: Option<i64>,
         message: Option<String>,
-        #[serde(default)]
-        new_session_required: bool,
     },
     EphemeralInput {
         id: String,
@@ -2143,7 +2135,6 @@ impl VfWebApp {
         }
         self.state.stream_fenced = false;
         self.state.connection = crate::state::ConnectionStatus::Connected;
-        self.settle_pending_compose();
         self.reconcile_team_context_popover();
     }
 
@@ -2660,7 +2651,6 @@ impl VfWebApp {
         if self.needs_model_poll() && self.model_poll_at.is_none() {
             self.model_poll_at = Some(self.now_ms.saturating_add(MODEL_POLL_INTERVAL_MS));
         }
-        self.settle_pending_compose();
     }
 
     /// Whether `session_uid` and `branch_id` are the branch on screen.
@@ -3848,7 +3838,8 @@ impl VfWebApp {
         let mut at = |d: u64| {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
         };
-        if self.page_frame.busy && !self.reduced_motion { at(16); }
+        if (self.page_frame.busy || self.rail_is_visible() && self.global_task_running()) && !self.reduced_motion { at(16); }
+        if let Some(due) = self.next_task_read() { at(due.saturating_sub(self.now_ms).max(1)); }
         if let Some(due) = self.page_interaction.edit_due { at(due.saturating_sub(self.now_ms).max(1)); }
         if self.turn_detail_target().is_some() && self.turn_detail.loading() && !self.reduced_motion {
             at(50);
@@ -5335,11 +5326,8 @@ impl VfWebApp {
                     self.needs_rerender = true;
                 }
             }
-            UiEvent::PluginRunOpened { op, session_uid, message } => {
-                self.settle_plugin_run_open(&op, session_uid.as_deref(), message, &mut intents);
-            }
-            UiEvent::PluginRunReply { session_uid, op, run_id, message, new_session_required } => {
-                self.settle_plugin_run_reply(&session_uid, &op, run_id, message, new_session_required, &mut intents);
+            UiEvent::PluginRunReply { session_uid, op, run_id, message } => {
+                self.settle_plugin_run_reply(&session_uid, &op, run_id, message, &mut intents);
             }
             UiEvent::EphemeralInput {
                 id,
@@ -5610,9 +5598,7 @@ impl VfWebApp {
                 }
             }
             UiEvent::SessionCreateFailed { message } => {
-                if self.global.pending_compose.as_ref().is_some_and(|pending| pending.target.is_none()) {
-                    self.global.pending_compose = None;
-                }
+                self.global.pending_compose = None;
                 if matches!(
                     self.pending_fork_edit.as_ref().map(|p| &p.kind),
                     Some(PendingForkEditKind::NewSession { .. })

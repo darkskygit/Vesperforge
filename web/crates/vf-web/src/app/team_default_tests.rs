@@ -407,94 +407,31 @@ fn open_run_page(app: &mut VfWebApp) {
 }
 
 #[test]
-fn a_page_run_from_a_team_opens_a_new_chat_and_closing_returns_to_the_team() {
-    let launchpad = || {
-        let app = launchpad_app();
-        assert!(app.is_team_launchpad());
-        app
-    };
-    let team = || active_team(image_models(), json!([member("lead", true, "model-a")]));
-    for (start, origin) in [(Box::new(launchpad) as Box<dyn Fn() -> VfWebApp>, "launchpad"), (Box::new(team), "lead")] {
-        let mut app = start();
+fn a_page_run_submits_a_task_and_leaves_every_conversation_as_it_is() {
+    for origin in ["launchpad", "team", "archived", "plan", "none"] {
+        let mut app = if origin == "team" { active_team(image_models(), json!([member("lead", true, "model-a")])) } else { launchpad_app() };
         open_run_page(&mut app);
-        assert_eq!(app.global_origin(), Some(origin));
+        match origin {
+            "archived" => app.state.session.as_mut().unwrap_or_else(|| panic!("session")).archived = true,
+            "plan" => app.state.permissions.as_mut().unwrap_or_else(|| panic!("permissions")).mode = crate::state::PermissionMode::Plan,
+            "none" => app.state.session = None,
+            _ => {}
+        }
+        let conversation = |app: &VfWebApp| (app.global_origin().map(str::to_owned), app.is_team_launchpad());
+        let before = conversation(&app);
         let run = super::plugin_runs::PluginRunRequest {
             op: "analyze-1".into(), instance: "audio/review/".into(), action: "footer/primary".into(),
-            plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
+            plugin: "audio".into(), tool: "analyze".into(), args: json!({"source": "studio"}), summary: "Analyze audio".into(),
         };
         let mut intents = Vec::new();
         app.start_page_run(run, &mut intents);
-        assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { .. }]), "{origin}: {intents:?}");
-        if origin == "launchpad" {
-            assert!(app.is_team_launchpad(), "the launchpad stays a team");
-        }
-
-        app.load_path_snapshot(empty_session("fresh", image_models()));
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        intents.clear();
-        app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
-        assert!(intents.iter().any(|intent| matches!(intent,
-            ClientIntent::RunPluginTool { command: vf_harness_proto::events::KernelCommand::RunPluginTool { addr, .. }, .. }
-            if addr.session == "fresh")), "{origin}: {intents:?}");
-        assert_eq!(app.global.origin.as_deref(), Some(origin));
-        assert_eq!(app.global_origin(), Some(origin));
-        assert_eq!(app.state.toast.as_ref().map(|toast| toast.text.as_str()), Some("Running in a new chat"));
-        assert_eq!(app.page_run_action("audio/review/").map(|(action, _)| action), Some("footer/primary"));
-
+        assert!(matches!(intents.as_slice(), [ClientIntent::SubmitGlobalPluginTask { plugin_id, op_id, tool, args }]
+            if plugin_id == "audio" && op_id == "analyze-1" && tool == "analyze" && args["source"] == "studio"), "{origin}: {intents:?}");
+        assert_eq!(conversation(&app), before, "{origin}");
+        assert_eq!(app.page_run_action("audio/review/"), Some(("footer/primary", crate::view_renderer::PageRunPhase::Submitting)));
         intents.clear();
         app.return_from_global(&mut intents);
-        assert!(app.global.route.is_none());
-        let returned = intents.iter().any(|intent| match intent {
-            ClientIntent::OpenTeam { team_id } => origin == "lead" && *team_id == 4,
-            ClientIntent::CheckoutBranch { session_uid, .. } => origin == "launchpad" && session_uid == origin,
-            _ => false,
-        });
-        assert!(returned, "{origin}: {intents:?}");
-    }
-}
-
-fn listed(uid: &str, archived: bool) -> vf_harness_proto::session::SessionSummary {
-    serde_json::from_value(json!({
-        "uid": uid, "workspace": "/work/release", "title": uid, "archived": archived, "meta_rev": 1,
-        "branch_count": 1, "preview": "", "status": "idle", "updated_ms": 0,
-    }))
-    .unwrap_or_else(|err| panic!("row: {err}"))
-}
-
-#[test]
-fn a_page_run_keeps_its_new_chat_when_the_origin_is_archived_or_gone() {
-    for archived_locally in [true, false] {
-        let mut app = launchpad_app();
-        open_run_page(&mut app);
-        let run = |op: &str| super::plugin_runs::PluginRunRequest {
-            op: op.into(), instance: "audio/review/".into(), action: "footer/primary".into(),
-            plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
-        };
-        let mut intents = Vec::new();
-        app.start_page_run(run("analyze-1"), &mut intents);
-        app.load_path_snapshot(empty_session("fresh", image_models()));
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
-        app.settle_plugin_run_reply("fresh", "analyze-1", Some(7), None, false, &mut intents);
-        app.settle_page_run_closed("fresh", "main", 7);
-        let page = |rows| vf_harness_proto::session::SessionPage { sessions: rows, archived_count: 0, next: None };
-        app.sessions.apply_page(page(vec![listed("launchpad", false), listed("fresh", false)]), 0, Some("fresh"));
-        assert_eq!(app.global_origin(), Some("launchpad"));
-        if archived_locally {
-            app.sessions.apply_update(listed("launchpad", true));
-        } else {
-            app.sessions.apply_page(page(vec![listed("fresh", false)]), 0, Some("fresh"));
-            assert!(!app.sessions.has_more);
-        }
-        assert_eq!(app.global_origin(), Some("fresh"), "archived locally {archived_locally}");
-
-        intents.clear();
-        app.start_page_run(run("analyze-2"), &mut intents);
-        assert!(matches!(intents.as_slice(), [ClientIntent::RunPluginTool { session_uid, .. }] if session_uid == "fresh"),
-            "archived locally {archived_locally}: {intents:?}");
-        intents.clear();
-        app.return_from_global(&mut intents);
-        assert!(matches!(intents.as_slice(), [ClientIntent::ReturnFromGlobal]), "archived locally {archived_locally}: {intents:?}");
+        assert!(matches!(intents.as_slice(), [ClientIntent::ReturnFromGlobal]), "{origin}: {intents:?}");
     }
 }
 
@@ -580,78 +517,6 @@ fn compose_writes_the_team_draft_and_keeps_typed_text_for_images() {
     assert_eq!(app.composer.draft_for("team:4", "main").text, "my words\nLook at this");
 }
 
-fn team_row(uid: &str) -> vf_harness_proto::session::SessionSummary {
-    let mut row = listed(uid, false);
-    row.team = Some(vf_harness_proto::session::TeamListing { id: 4, members: 1, running_members: 0, last_from: None });
-    row
-}
-
-fn run_in_new_chat(app: &mut VfWebApp) {
-    open_run_page(app);
-    let run = super::plugin_runs::PluginRunRequest {
-        op: "analyze-1".into(), instance: "audio/review/".into(), action: "footer/primary".into(),
-        plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
-    };
-    let mut intents = Vec::new();
-    app.start_page_run(run, &mut intents);
-    app.load_path_snapshot(empty_session("fresh", image_models()));
-    app.state.connection = crate::state::ConnectionStatus::Connected;
-    app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
-    assert_eq!(app.global.run_session.as_deref(), Some("fresh"));
-    assert!(app.global.route.is_some());
-}
-
-#[test]
-fn compose_from_a_run_chat_lands_in_the_origin_team_once_it_loads() {
-    let team = || {
-        let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
-        run_in_new_chat(&mut app);
-        page_images(&mut app, &[(image_hash(1), "image/png")]);
-        app
-    };
-    let team_snapshot = || serde_json::from_value::<team::TeamSnapshot>(json!({
-        "team": 4, "lead": "lead", "members": [member("lead", true, "model-a")],
-    })).unwrap_or_else(|err| panic!("team: {err}"));
-    for detour in [false, true] {
-        let mut app = team();
-        let images = app.view_attachments("audio", &json!([image_hash(1)]));
-        let mut intents = Vec::new();
-        app.compose_from_view("Discuss".into(), Some(images), false, &mut intents);
-        assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::OpenTeam { team_id: 4 })), "{intents:?}");
-        assert!(app.composer.draft_for("fresh", "main").attachments.is_empty(), "the run chat keeps no draft");
-        if detour {
-            app.load_path_snapshot(empty_session("elsewhere", image_models()));
-        } else {
-            app.load_path_snapshot(empty_session("lead", image_models()));
-        }
-        app.frame_intents.clear();
-        app.load_team_snapshot(team_snapshot());
-        let draft = app.composer.draft_for("team:4", "main");
-        if detour {
-            assert!(draft.text.is_empty() && draft.attachments.is_empty(), "another address drops the draft");
-        } else {
-            assert_eq!((draft.text.as_str(), ready_hashes(&draft.attachments)), ("Discuss", vec![image_hash(1)]));
-            assert!(app.frame_intents.iter().any(|intent| matches!(intent, ClientIntent::FocusComposerAtEnd)));
-        }
-        assert!(app.global.pending_compose.is_none());
-    }
-
-    let mut app = team();
-    app.compose_from_view("Discuss".into(), None, false, &mut Vec::new());
-    assert!(app.global.pending_compose.is_some());
-    app.fail_connection(crate::state::ConnectionStatus::Error { message: "Offline".into() }, 0);
-    assert!(app.global.pending_compose.is_none(), "a failed load drops the held draft");
-
-    let mut app = team();
-    let page = vf_harness_proto::session::SessionPage { sessions: vec![team_row("lead"), listed("fresh", false)],
-        archived_count: 0, next: None };
-    app.sessions.apply_page(page, 0, Some("fresh"));
-    app.global.origin_team = None;
-    let mut intents = Vec::new();
-    app.compose_from_view("Discuss".into(), None, false, &mut intents);
-    assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::OpenTeam { team_id: 4 })), "the row names the team");
-}
-
 #[test]
 fn compose_in_a_new_chat_carries_page_images_and_a_failed_create_drops_them() {
     for mode in ["created", "create fails", "page closes", "connection fails"] {
@@ -676,170 +541,4 @@ fn compose_in_a_new_chat_carries_page_images_and_a_failed_create_drops_them() {
         assert_eq!(ready_hashes(&app.composer.draft_for("fresh", "main").attachments), expected, "{mode}");
         assert!(app.global.pending_compose.is_none());
     }
-}
-
-#[test]
-fn page_runs_reuse_the_newest_live_plugin_chat_of_the_workspace() {
-    let row = |uid: &str, title: &str, workspace: &str, archived: bool, updated_ms: i64| {
-        let mut row = listed(uid, archived);
-        (row.title, row.workspace, row.updated_ms) = (title.into(), workspace.into(), updated_ms);
-        row
-    };
-    let mut studio_team = team_row("studio-team");
-    (studio_team.title, studio_team.updated_ms) = ("Studio".into(), 40);
-    let reusable = || vec![row("studio-old", "Studio", "/work/release", false, 5),
-        row("studio-new", "Studio", "/work/release", false, 9), row("studio-archived", "Studio", "/work/release", true, 20),
-        row("studio-away", "Studio", "/other", false, 30), studio_team.clone()];
-    for (rows, reused, running) in [
-        (reusable(), Some("studio-new"), false),
-        (reusable(), Some("studio-new"), true),
-        (vec![row("studio-archived", "Studio", "/work/release", true, 20), row("notes", "Notes", "/work/release", false, 9)], None, false),
-    ] {
-        let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
-        let mut sessions = vec![team_row("lead")];
-        sessions.extend(rows);
-        app.sessions.apply_page(vf_harness_proto::session::SessionPage { sessions, archived_count: 0, next: None }, 0, Some("lead"));
-        open_run_page(&mut app);
-        app.state.plugin_registrations.get_mut("audio").unwrap_or_else(|| panic!("audio")).title = Some("Studio".into());
-        let run = super::plugin_runs::PluginRunRequest {
-            op: "analyze-1".into(), instance: "audio/review/".into(), action: "footer/primary".into(),
-            plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
-        };
-        let mut intents = Vec::new();
-        app.start_page_run(run, &mut intents);
-        assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { cwd, session_uid, .. }]
-            if cwd == "/work/release" && session_uid.as_deref() == reused), "{reused:?}: {intents:?}");
-        let opened = reused.unwrap_or("fresh");
-        app.load_path_snapshot(empty_session(opened, image_models()));
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        if running {
-            app.state.active_runs.insert("main".into(), crate::state::ActiveRunState {
-                run_id: 2, epoch: 1, phase: RunPhase::Running, turn_key: None, resume_turn_key: None, started_ms: 0,
-                elapsed_s: 0, streaming_text: String::new(), streaming_reasoning: String::new(),
-                reasoning_collapsed: false, active_tool_count: 0, progress: None,
-            });
-        }
-        intents.clear();
-        app.settle_plugin_run_open("analyze-1", Some(opened), None, &mut intents);
-        let renamed = intents.iter().find_map(|intent| match intent {
-            ClientIntent::UpdateSession { title, .. } => title.clone(),
-            _ => None,
-        });
-        assert_eq!(renamed.as_deref(), reused.xor(Some("Studio")), "{reused:?}: {intents:?}");
-        let sent = intents.iter().any(|intent| matches!(intent, ClientIntent::RunPluginTool { session_uid, .. } if session_uid == opened));
-        assert_eq!(sent, !running, "a busy reused chat queues the run");
-        assert_eq!(app.composer.front_queued(opened, "main").is_some(), running);
-        let toast = if reused.is_some() { "Running in Studio" } else { "Running in a new chat" };
-        assert_eq!(app.state.toast.as_ref().map(|toast| toast.text.as_str()), Some(toast));
-        assert_eq!(app.global.origin.as_deref(), Some("lead"));
-        assert_eq!(app.global.origin_team, Some(4));
-    }
-}
-
-fn studio_row(uid: &str, updated_ms: i64) -> vf_harness_proto::session::SessionSummary {
-    let mut row = listed(uid, false);
-    (row.title, row.updated_ms) = ("Studio".into(), updated_ms);
-    row
-}
-
-fn studio_run(op: &str) -> super::plugin_runs::PluginRunRequest {
-    super::plugin_runs::PluginRunRequest {
-        op: op.into(), instance: "audio/review/".into(), action: "footer/primary".into(),
-        plugin: "audio".into(), tool: "analyze".into(), args: json!({}), summary: "Analyze audio".into(),
-    }
-}
-
-fn open_studio_page(app: &mut VfWebApp) {
-    open_run_page(app);
-    app.state.plugin_registrations.get_mut("audio").unwrap_or_else(|| panic!("audio")).title = Some("Studio".into());
-}
-
-fn plan_mode(app: &mut VfWebApp) {
-    app.state.permissions.as_mut().unwrap_or_else(|| panic!("permissions")).mode = crate::state::PermissionMode::Plan;
-}
-
-fn opened_with(intents: &[ClientIntent]) -> Option<Option<String>> {
-    intents.iter().find_map(|intent| match intent {
-        ClientIntent::OpenPluginRunSession { session_uid, .. } => Some(session_uid.clone()),
-        _ => None,
-    })
-}
-
-#[test]
-fn a_plan_mode_chat_is_never_reused_and_a_declining_reuse_opens_a_new_chat() {
-    let page = |sessions| vf_harness_proto::session::SessionPage { sessions, archived_count: 0, next: None };
-
-    // The open conversation declined the run, so the older plugin chat takes it.
-    let mut app = launchpad_app();
-    app.load_path_snapshot(empty_session("studio-new", image_models()));
-    plan_mode(&mut app);
-    app.sessions.apply_page(page(vec![studio_row("studio-new", 9), studio_row("studio-old", 5)]), 0, Some("studio-new"));
-    open_studio_page(&mut app);
-    let mut intents = Vec::new();
-    app.start_page_run(studio_run("analyze-1"), &mut intents);
-    assert_eq!(opened_with(&intents), Some(Some("studio-old".into())), "{intents:?}");
-
-    // A reused chat in Plan mode or archived meanwhile falls back to a new chat once.
-    for archived in [false, true] {
-        let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
-        app.sessions.apply_page(page(vec![team_row("lead"), studio_row("studio-new", 9)]), 0, Some("lead"));
-        open_studio_page(&mut app);
-        let mut intents = Vec::new();
-        app.start_page_run(studio_run("analyze-1"), &mut intents);
-        assert_eq!(opened_with(&intents), Some(Some("studio-new".into())));
-        app.load_path_snapshot(empty_session("studio-new", image_models()));
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        if archived {
-            app.state.session.as_mut().unwrap_or_else(|| panic!("session")).archived = true;
-        } else {
-            plan_mode(&mut app);
-        }
-        intents.clear();
-        app.settle_plugin_run_open("analyze-1", Some("studio-new"), None, &mut intents);
-        assert!(matches!(intents.as_slice(), [ClientIntent::OpenPluginRunSession { session_uid: None, .. }]),
-            "archived {archived}: {intents:?}");
-        assert_eq!(app.page_run_action("audio/review/").map(|(_, phase)| phase),
-            Some(crate::view_renderer::PageRunPhase::Opening));
-        assert!(app.global.run_session.is_none());
-        assert_eq!((app.global.origin.as_deref(), app.global.origin_team), (Some("lead"), Some(4)));
-        app.load_path_snapshot(empty_session("fresh", image_models()));
-        intents.clear();
-        app.settle_plugin_run_open("analyze-1", Some("fresh"), None, &mut intents);
-        assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::UpdateSession { title: Some(title), .. } if title == "Studio")));
-        assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::RunPluginTool { session_uid, .. } if session_uid == "fresh")));
-    }
-}
-
-#[test]
-fn a_reused_chat_keeps_its_queue_order_and_can_recover_from_a_stale_session() {
-    let page = |sessions| vf_harness_proto::session::SessionPage { sessions, archived_count: 0, next: None };
-    let reuse = || {
-        let mut app = active_team(image_models(), json!([member("lead", true, "model-a")]));
-        app.sessions.apply_page(page(vec![team_row("lead"), studio_row("studio-new", 9)]), 0, Some("lead"));
-        open_studio_page(&mut app);
-        let mut intents = Vec::new();
-        app.start_page_run(studio_run("analyze-1"), &mut intents);
-        app.load_path_snapshot(empty_session("studio-new", image_models()));
-        app.state.connection = crate::state::ConnectionStatus::Connected;
-        app
-    };
-
-    let mut app = reuse();
-    app.composer.enqueue_plugin_run("studio-new", "main", PluginRunRequest { instance: "audio/other/".into(), ..studio_run("earlier") });
-    let mut intents = Vec::new();
-    app.settle_plugin_run_open("analyze-1", Some("studio-new"), None, &mut intents);
-    let sent: Vec<_> = intents.iter().filter_map(|intent| match intent {
-        ClientIntent::RunPluginTool { command: vf_harness_proto::events::KernelCommand::RunPluginTool { op, .. }, .. } => Some(op.0.clone()),
-        _ => None,
-    }).collect();
-    assert_eq!(sent, ["earlier"], "queued work goes first");
-    assert!(app.composer.queued_plugin_run("studio-new", "main", "audio/review/").is_some());
-
-    let mut app = reuse();
-    let mut intents = Vec::new();
-    app.settle_plugin_run_open("analyze-1", Some("studio-new"), None, &mut intents);
-    assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::RunPluginTool { session_uid, .. } if session_uid == "studio-new")));
-    intents.clear();
-    app.settle_plugin_run_reply("studio-new", "analyze-1", None, None, true, &mut intents);
-    assert_eq!(opened_with(&intents), Some(None), "a reused chat is not opened, so a stale one recovers: {intents:?}");
 }

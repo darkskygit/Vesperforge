@@ -48,22 +48,11 @@ enum InstalledHealth {
 }
 
 impl VfWebApp {
-    /// The conversation the page returns to. While the page shows a conversation it opened to
-    /// run a tool, that is the origin when it is still live and the run conversation otherwise.
+    /// The conversation the page returns to, while it is open and live.
     pub(crate) fn global_origin(&self) -> Option<&str> {
         let origin = self.global.origin.as_deref()?;
         let active = self.active_rail_uid()?;
-        if active != origin {
-            let run = self.global.run_session.as_deref()
-                .filter(|run| *run == active && !self.state.session.as_ref().is_some_and(|session| session.archived))?;
-            // A row missing from a partial or unloaded list may still be live.
-            let live = match self.sessions.row(origin) {
-                Some(row) => !row.archived,
-                None => !self.sessions.loaded || self.sessions.has_more,
-            };
-            return Some(if live { origin } else { run });
-        }
-        (!self
+        (active == origin && !self
                 .state
                 .session
                 .as_ref()
@@ -198,16 +187,13 @@ impl VfWebApp {
         if self.global.route == route {
             return;
         }
-        self.discard_opening_page_runs();
         self.plugin_views.queries.clear();
         self.plugin_views.run_after_edit = None;
-        // Leaving the page drops a draft that waits for a new conversation. One for the origin stays.
-        if route.is_some() || self.global.pending_compose.as_ref().is_some_and(|pending| pending.target.is_none()) {
-            self.global.pending_compose = None;
-        }
+        // Leaving the page drops images that wait for a new conversation.
+        self.global.pending_compose = None;
+        if let Some(GlobalRoute::Page { plugin, .. }) = &route { self.global.unread_plugin_done.remove(plugin); }
         if self.global.route.is_none() {
             self.global.origin = self.active_rail_uid().map(str::to_owned);
-            self.global.origin_team = self.team.as_ref().map(|team| team.snapshot.team);
         }
         self.global.parent_view = match (&self.global.route, &route) {
             (
@@ -234,8 +220,6 @@ impl VfWebApp {
         };
         if route.is_none() {
             self.global.origin = None;
-            self.global.origin_team = None;
-            self.global.run_session = None;
         }
         self.global.route = route;
         self.global.scroll = 0.0;
@@ -270,12 +254,6 @@ impl VfWebApp {
     }
 
     pub(super) fn return_from_global(&mut self, intents: &mut Vec<ClientIntent>) {
-        // After a run opened another conversation, closing returns to the one the page opened from.
-        if let Some(origin) = self.global_origin().filter(|origin| self.active_rail_uid() != Some(*origin)) {
-            let origin = origin.to_owned();
-            self.handle_hit_action("sessions:open", &origin, intents);
-            return;
-        }
         if self.global.route.is_some() {
             self.set_global_route(None);
             intents.push(ClientIntent::ReturnFromGlobal);
@@ -472,21 +450,12 @@ impl VfWebApp {
         let global = self.global.route.is_some();
         if global && new_session && self.global_origin().is_some() {
             let cwd = self.current_workspace().unwrap_or_else(|| ".".into());
-            self.global.pending_compose = Some(PendingCompose { target: None, text: String::new(), attachments });
+            self.global.pending_compose = attachments;
             intents.push(ClientIntent::ComposeNewSession {
                 cwd,
                 text,
                 submit: false,
             });
-            return;
-        }
-        // While the page shows the conversation a run opened, the draft goes to the origin.
-        if global && let Some(origin) = self.global_origin().filter(|origin| self.active_rail_uid() != Some(*origin)) {
-            let team = self.sessions.row(origin).and_then(|row| row.team.as_ref()).map(|team| team.id)
-                .or(self.global.origin_team);
-            let target = Some((origin.to_owned(), team));
-            self.global.pending_compose = Some(PendingCompose { target, text, attachments });
-            self.return_from_global(intents);
             return;
         }
         self.global.pending_compose = None;
@@ -537,36 +506,12 @@ impl VfWebApp {
         intents.push(ClientIntent::FocusComposerAtEnd);
     }
 
-    /// Lands a draft held for the conversation a page returned to, once it loads. Another address
-    /// drops it, except the lead conversation a team can load before the team itself.
-    pub(super) fn settle_pending_compose(&mut self) {
-        let Some((origin, team)) = self.global.pending_compose.as_ref().and_then(|p| p.target.clone()) else { return };
-        let session = self.state.session.as_ref().is_some_and(|session| session.uid == origin);
-        let arrived = match team {
-            Some(team) => self.team.as_ref().is_some_and(|t| t.snapshot.team == team),
-            None => self.team.is_none() && session,
-        };
-        if !arrived {
-            if !(team.is_some() && self.team.is_none() && session) {
-                self.global.pending_compose = None;
-            }
-            return;
-        }
-        let Some(compose) = self.global.pending_compose.take() else { return };
-        let mut intents = Vec::new();
-        self.land_compose(compose.text, compose.attachments, &mut intents);
-        self.composer.focused = true;
-        self.frame_intents.extend(intents);
-        self.needs_rerender = true;
-    }
-
     pub fn settle_compose_new_session(
         &mut self,
         text: String,
         submit: bool,
     ) -> Vec<ClientIntent> {
-        let attachments = self.global.pending_compose.take_if(|pending| pending.target.is_none())
-            .and_then(|pending| pending.attachments);
+        let attachments = self.global.pending_compose.take();
         let Some(session) = self
             .state
             .session
@@ -594,14 +539,6 @@ impl VfWebApp {
 
 /// A page sends at most this many images to the composer at once.
 const MAX_VIEW_ATTACHMENTS: usize = 4;
-
-/// Text and images a page action sends to the composer. `target` names the conversation and team
-/// it waits for, or none while a new conversation opens for it.
-pub(crate) struct PendingCompose {
-    pub(super) target: Option<(String, Option<i64>)>,
-    text: String,
-    attachments: Option<Vec<DraftAttachment>>,
-}
 
 fn ready_hash(attachment: &DraftAttachment) -> Option<&str> {
     match &attachment.state {

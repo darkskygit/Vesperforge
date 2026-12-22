@@ -23,8 +23,6 @@ pub(super) enum AfterLoad {
     /// Seeds the new conversation's draft and sends it when asked.
     Compose(String, bool),
     TeamLaunchpad,
-    /// Settles the page run that waits for this conversation.
-    PluginRun(String),
     /// Restores a danger toast after fallback boot finishes loading the default snapshot.
     DangerToast(String),
 }
@@ -329,16 +327,6 @@ impl LiveTransport {
                     Ok(snap) => snap,
                     Err((status, message)) => {
                         this.show_connection_error(app, g, status, message);
-                        if let AfterLoad::PluginRun(op) = after {
-                            this.dispatch_and_execute(
-                                app,
-                                UiEvent::PluginRunOpened {
-                                    op,
-                                    session_uid: None,
-                                    message: Some("The session could not be loaded.".to_owned()),
-                                },
-                            );
-                        }
                         return true;
                     }
                 };
@@ -353,14 +341,6 @@ impl LiveTransport {
                     AfterLoad::TeamLaunchpad => {
                         let _ = app.activate_team_launchpad(&sid);
                     }
-                    AfterLoad::PluginRun(op) => this.dispatch_and_execute(
-                        app,
-                        UiEvent::PluginRunOpened {
-                            op,
-                            session_uid: Some(sid.clone()),
-                            message: None,
-                        },
-                    ),
                     AfterLoad::DangerToast(msg) => push_danger_toast(app, &msg),
                 }
                 this.flush_drafts(app, false);

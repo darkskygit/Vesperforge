@@ -243,15 +243,21 @@ function modelServer(state) {
         assert.equal(request.prompt, "Reference portrait, warm lamp, Window light");
         if (state.referenceVariant) assert(Number.isSafeInteger(request.seed) && request.seed !== 8208);
         else assert.equal(request.seed, 8208);
-        state.referenceRequest = request;
+        const id = `reference-${state.imageJobs.push({ request, status: "queued" })}`;
         res.writeHead(202, { "content-type": "application/json" });
-        res.end(JSON.stringify({ id: "reference", status: "queued" }));
+        res.end(JSON.stringify({ id, status: "queued" }));
         return;
       }
-      if (req.method === "GET" && req.url === "/vf/v1/image-jobs/reference") {
+      const imageJob = /^\/vf\/v1\/image-jobs\/(reference-(\d+))$/.exec(req.url);
+      if (imageJob) {
+        const job = state.imageJobs[imageJob[2] - 1];
+        if (req.method === "DELETE") job.status = "cancelled";
+        else if (job.status !== "cancelled") job.status = state.holdImages ? "running" : state.failImages ? "failed" : "completed";
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ id: "reference", status: "completed", asset_id: "reference", result: { elapsed_ms: 320, width: 320, height: 224, seed: state.referenceRequest?.seed,
-          weights_digest: "fixture-weights", effective: { model: "studio-image", cfg: 9, steps: 24, sampler: "euler" }, loras: [] } }));
+        res.end(JSON.stringify({ id: imageJob[1], status: job.status,
+          ...(job.status === "running" && { progress: { stage: "denoising", step: 12, total_steps: 28 } }),
+          ...(job.status === "completed" && { asset_id: "reference", result: { elapsed_ms: 320, width: 320, height: 224, seed: job.request.seed,
+            weights_digest: "fixture-weights", effective: { model: "studio-image", cfg: 9, steps: 24, sampler: "euler" }, loras: [] } }) }));
         return;
       }
       if (req.method === "GET" && req.url === "/vf/v1/assets/reference") {
@@ -481,7 +487,7 @@ async function main() {
   const slowGate = join(tmp, "slow.gate");
   await execFile("mkfifo", [slowGate]);
   const state = {
-    requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [],
+    requests: [], imageJobs: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [],
     handoffGate: Promise.withResolvers(),
   };
   let failTeamWorker, writeTeamWorker;
@@ -3179,7 +3185,8 @@ async function main() {
       return canvas.toDataURL("image/png").split(",")[1];
     })()`), "base64");
     const requestsBeforeGenerate = state.requests.length;
-    await click("view:button", "footer/primary");
+    await api("/v1/commands", { type: "run_plugin_tool", addr: pluginSession, op: "studio-chat-image",
+      plugin: "image-studio", tool: "studio.generate", args: { base: "workbench" }, summary: "Generate Portrait" });
     const imageReceipts = `${studio}/receipts?with_attachments=true&limit=64`;
     const generated = await until("Image Studio commits the first image", async () => {
       const rows = await api(imageReceipts);
@@ -3216,14 +3223,92 @@ async function main() {
     await until("Use settings adopts the first image", async () =>
       (await api(`${studio}/view-state`)).live_state.workbench?.draft?.locked_from_image === "#1");
     state.referenceVariant = true;
+    state.holdImages = true;
+    const sessionList = async () => JSON.stringify((await api("/v1/sessions?limit=200")).sessions.map(row => row.uid).sort());
+    const sessionsBefore = await sessionList();
+    const chatNodes = (await api(pluginBranch)).nodes.length;
     const requestsBeforeVary = state.requests.length;
     await click("view:button", "footer/secondary/0");
-    await until("Vary commits four images from the frozen settings", async () =>
-      (await api(imageReceipts))[0].attachments.length === 4);
-    await waitIdle(pluginSession, "direct Vary ends");
+    const railShows = (tip, progress) => evaluate(`(() => {
+      const scene = vfObserved.frame?.scene;
+      const row = scene?.hit_regions.find(h => h.action === "global:plugin" && h.payload === "image-studio");
+      return Boolean(row) && scene.tooltips?.[row.id]?.label === ${JSON.stringify(tip)} && scene.commands.some(c => c.op === "text" &&
+        c.text === ${JSON.stringify(progress)} && c.y >= row.rect.y && c.y < row.rect.y + row.rect.h);
+    })()`);
+    await click("global:tab", "image-studio/create");
+    await until("the left rail shows the steps of the task", () => railShows("Running", "12/28"));
+    await shot("studio-task");
+    const cancelSlot = await until("each waiting image can be cancelled", async () =>
+      (await hits()).find(h => h.action === "view:cancel_slot" && JSON.parse(h.payload)[1] === "slot-01"));
+    await click("view:cancel_slot", cancelSlot.payload);
+    await until("the cancelled image leaves the page", async () => !await hit("view:cancel_slot", cancelSlot.payload));
+    await click("global:return");
+    check(await railShows("Running", "12/28"), "the left rail keeps the progress in a conversation");
+    state.holdImages = false;
+    await until("the left rail marks the finished task", () => railShows("Finished", "Image Studio"));
+    check((await waitIdleFrames("finished task mark")).nextTimer === null, "the finished task mark needs no frames");
+    await shot("studio-task-finished");
+    const [varied] = await api(imageReceipts);
+    check(varied.task_id === JSON.parse(cancelSlot.payload)[0] && varied.attachments.length === 3 &&
+      varied.summary.slots.map(slot => slot.status).join() === "done,cancelled,done,done", "Vary keeps the images that were not cancelled");
+    await click("global:plugin", "image-studio");
+    await until("the page clears the mark", () => railShows("Healthy", "Image Studio"));
+    check(await sessionList() === sessionsBefore && (await api(pluginBranch)).nodes.length === chatNodes,
+      "tasks leave every conversation as it is");
     check(state.requests.length === requestsBeforeVary, "Vary does not call the chat model");
     await click("global:tab", "image-studio/create");
     await until("Use settings locks the originating seed", () => hasText("Seed locked"));
+    state.referenceVariant = false;
+    state.holdImages = true;
+    await navigate("/?page=image-studio/create");
+    await waitForWasmObserver(evaluate);
+    await click("view:button", "footer/primary");
+    await until("a page without a conversation shows the steps", () => railShows("Running", "12/28"));
+    await click("view:stop");
+    const after = async ({ task_id }, path = imageReceipts) => {
+      const [row] = await api(path);
+      return row.task_id !== task_id && row;
+    };
+    const stopped = await until("Stop ends the task", () => after(varied, `${studio}/receipts?limit=64`));
+    check(stopped.summary.task.cancelled && stopped.attachments.length === 0, "a stopped task leaves a receipt without images");
+    state.holdImages = false;
+    await until("Generate returns after Stop", async () => await hit("view:button", "footer/primary") && !await hit("view:stop"));
+    await click("view:button", "footer/primary");
+    const single = await until("the next task commits its image", () => after(varied));
+    const { ordinal } = single.attachments[0].meta;
+    await until("Results shows the image of the task", () => hasText(`#${ordinal}`));
+    check(await sessionList() === sessionsBefore && await evaluate(`!new URL(location).searchParams.has("session")`),
+      "tasks without a conversation open none");
+    await open(pluginSession);
+    await click("global:plugin", "image-studio");
+    const kept = async () => (await api(imageReceipts)).flatMap(row => row.attachments).find(image => image.meta.ordinal === ordinal)?.pinned;
+    await click("global:tab", "image-studio/gallery");
+    await click("view:button", `s2/0/key:${ordinal}`);
+    await until("the image of a task opens", async () => await hasText("Replay exactly") && await hasText(`#${ordinal}`));
+    await shot("studio-task-image");
+    for (const pinned of [false, true, false]) { // It has the pixels of the first image, so it starts kept.
+      const { id } = await click("view:button", "side0/a0");
+      await until("Keep and Unkeep reach the image of a task", async () => await kept() === pinned &&
+        await evaluate(`vfObserved.frame?.scene.tooltips?.[${JSON.stringify(id)}]?.label`) === (pinned ? "Unkeep" : "Keep"));
+    }
+    state.referenceVariant = true;
+    await click("view:button", "footer/secondary/0");
+    await until("Vary starts from the image of a task", async () => (await after(single)).attachments?.length === 4);
+    await click("global:tab", "image-studio/gallery");
+    await move(...center(await until("the image of a task has a tile", () => hit("view:button", `s2/0/key:${ordinal}`))));
+    await click("view:button", `s2/0/key:${ordinal}/control/0`);
+    await clickStudioRow("Delete");
+    await until("Delete asks first", () => hit("view:confirm"));
+    await key("Enter", "Enter", 13, mac ? 4 : 2);
+    await until("Delete removes the image of a task", async () => await kept() === undefined && !await hit("view:button", `s2/0/key:${ordinal}`));
+    Object.assign(state, { referenceVariant: false, failImages: true });
+    await click("global:tab", "image-studio/create");
+    await click("view:button", "footer/primary");
+    await click("global:tab", "image-studio/gallery");
+    await until("Gallery names the failed task", () => hasText("Image generation failed"));
+    await shot("studio-task-failed");
+    await clickStudioRow("Dismiss");
+    await until("Dismiss hides the failed task", async () => !await hasText("Image generation failed"));
     await click("global:tab", "image-studio/library");
     await until("Library shows the saved recipe", () => hasText("Portrait"));
     for (const width of [640, 390]) {

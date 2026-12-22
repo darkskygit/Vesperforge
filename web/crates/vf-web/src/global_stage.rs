@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::tokens::HAIRLINE;
 use crate::topbar::SEARCH_ICON;
 use serde::{Deserialize, Serialize};
@@ -66,15 +68,14 @@ pub(crate) struct GlobalStage {
     pub route: Option<GlobalRoute>,
     /// The conversation the person opened this page from. Closing the page returns to it.
     pub origin: Option<String>,
-    /// The team the origin led, so closing the page opens the team again.
-    pub origin_team: Option<i64>,
-    /// The conversation this page opened to run a tool when its origin could not run it.
-    pub run_session: Option<String>,
-    /// A draft a page action sent that waits for its conversation to load.
-    pub pending_compose: Option<crate::app::PendingCompose>,
+    /// Images a page action sends to the conversation that opens for them.
+    pub pending_compose: Option<Vec<crate::composer::DraftAttachment>>,
+    /// Plugins whose task ended while another page or conversation was open.
+    pub unread_plugin_done: BTreeSet<String>,
     pub catalog_loaded: bool,
     pub parent_view: Option<String>,
     pub scroll: f32,
+    pub max_scroll: f32,
     pub more: bool,
     pub more_scroll: f32,
 }
@@ -99,6 +100,21 @@ fn plugin_health(
         Some(PluginHealthState::RolledBack) => (Some(StatusDot::Attention), "Rolled back"),
         _ => (None, "Healthy"),
     }
+}
+
+/// The dot, tip and progress of a plugin's global tasks. A task that ended out of sight keeps a dot
+/// until its page opens.
+fn task_status(state: &ClientState, global: &GlobalStage, plugin: &str, now_ms: u64) -> (Option<StatusDot>, &'static str, String) {
+    let tasks: Vec<_> = state.global_tasks(plugin).collect();
+    let Some(running) = tasks.iter().find(|task| task["total"].is_u64()).or(tasks.first()) else {
+        return (global.unread_plugin_done.contains(plugin).then_some(StatusDot::Attention), "Finished", String::new());
+    };
+    let progress = match (running["completed"].as_u64(), running["total"].as_u64()) {
+        (Some(done), Some(total)) => format!("{done}/{total}"),
+        _ if tasks.len() > 1 => format!("{} queued", tasks.len() - 1),
+        _ => String::new(),
+    };
+    (Some(StatusDot::Busy((now_ms % 1000) as f32 * 0.36)), "Running", progress)
 }
 
 pub(crate) fn rail_plugins(state: &ClientState) -> Vec<&PluginRegistration> {
@@ -150,6 +166,7 @@ pub(crate) fn render_rail(
     bounds: Rect,
     plugins: &[&PluginRegistration],
     touch: bool,
+    now_ms: u64,
     plates: &mut Plates,
 ) -> Option<(Rect, f32)> {
     let route = global.route.as_ref();
@@ -173,8 +190,13 @@ pub(crate) fn render_rail(
     let plugin_row = |scene: &mut SceneBuilder, row: Rect, entry: &PluginRegistration| {
         let selected =
             matches!(route, Some(GlobalRoute::Page { plugin, .. }) if plugin == &entry.plugin_id);
-        let (status, health) = plugin_health(state, entry);
+        let (mut status, mut health) = plugin_health(state, entry);
         let disabled = state.safe_mode || entry.disabled;
+        let mut value = if safe_note_fits { health.to_owned() } else { String::new() };
+        if status.is_none() && !disabled {
+            let (task, tip, progress) = task_status(state, global, &entry.plugin_id, now_ms);
+            if task.is_some() { (status, health, value) = (task, tip, progress); }
+        }
         rail_row(
             scene,
             pal,
@@ -183,7 +205,7 @@ pub(crate) fn render_rail(
             IconId::Plugins,
             entry.title(),
             status,
-            if safe_note_fits { health } else { "" },
+            &value,
             selected,
             disabled,
             ButtonHit {
@@ -201,6 +223,9 @@ pub(crate) fn render_rail(
         row.y += row_h;
     }
     if !hidden.is_empty() {
+        let mut dots = hidden.iter().filter(|entry| !state.safe_mode && !entry.disabled)
+            .filter_map(|entry| task_status(state, global, &entry.plugin_id, now_ms).0).collect::<Vec<_>>();
+        dots.sort_by_key(|dot| !matches!(dot, StatusDot::Busy(_)));
         rail_row(
             scene,
             pal,
@@ -208,7 +233,7 @@ pub(crate) fn render_rail(
             row,
             IconId::More,
             "More",
-            None,
+            dots.first().copied(),
             &hidden.len().to_string(),
             global.more,
             false,
@@ -628,6 +653,7 @@ pub(crate) fn render_body(
         }
     };
     app.global.scroll = app.global.scroll.min(max);
+    app.global.max_scroll = max;
     app.register_scroll(
         "global_stage",
         body,

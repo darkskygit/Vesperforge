@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "e8c7f73efd85efd92bf0debd4d5cf7cd17aee5b35f64d5520861334d19b9f3f1",
+      "content_hash": "4f58285f1c9c6d8853b04fcff519411c86a0a1ab846192abafe21f0e5ec2600b",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -589,12 +589,12 @@
                   "children": [
                     {
                       "empty": "No results",
-                      "group_by": "object(\"key\", $item.call_node_id, \"title\", $item.meta.provenance.group)",
+                      "group_by": "object(\"key\", $item.task_id != null ? $item.task_id : $item.call_node_id, \"title\", $item.meta.provenance.group)",
                       "group_meta": "$item.meta.provenance.group_meta != null ? $item.meta.provenance.group_meta : ($item.meta.result.seed != null ? `seed ${$item.meta.result.seed}` : \"\")",
-                      "key": "$item.pending == true ? `pending:${$item.call_node_id}:${$item.slot}` : $item.meta.ordinal",
+                      "key": "$item.pending == true ? `pending:${$item.task_id != null ? $item.task_id : $item.call_node_id}:${$item.slot_id != null ? $item.slot_id : $item.slot}` : $item.meta.ordinal",
                       "kind": "list",
                       "layout": "hero_tiles",
-                      "source": "concat($doc.tasks != null ? flat_map($doc.tasks, $item.items) : null, flat_map(take($doc.media, 16), $item.attachments))",
+                      "source": "concat($doc.tasks != null ? filter(flat_map($doc.tasks, $item.items), $item.pending == true || $item.blob_hash != null) : null, flat_map(take($doc.media, 16), $item.attachments))",
                       "templates": [
                         {
                           "action": null,
@@ -8093,15 +8093,15 @@
                       ],
                       "detail": null,
                       "kind": "notice",
-                      "text": "{len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`))))} runs failed",
+                      "text": "{len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.task_id != null ? $item.task_id : $item.call_node_id}|`))))} runs failed",
                       "tone": "error",
-                      "when": "$doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) > 2"
+                      "when": "$doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.task_id != null ? $item.task_id : $item.call_node_id}|`)))) > 2"
                     },
                     {
-                      "key": "$item.call_node_id",
+                      "key": "$item.task_id != null ? $item.task_id : $item.call_node_id",
                       "kind": "list",
                       "layout": "rows",
-                      "source": "$doc.receipts == null ? null : (len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) <= 2 || $local.show_all_failures == true ? filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`))) : null)",
+                      "source": "$doc.receipts == null ? null : (len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.task_id != null ? $item.task_id : $item.call_node_id}|`)))) <= 2 || $local.show_all_failures == true ? filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.task_id != null ? $item.task_id : $item.call_node_id}|`))) : null)",
                       "templates": [
                         {
                           "actions": [
@@ -8133,7 +8133,7 @@
                             },
                             {
                               "action": {
-                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.call_node_id)",
+                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.task_id != null ? $item.task_id : $item.call_node_id)",
                                 "kind": "invoke",
                                 "tool": "studio.workbench"
                               },
@@ -8167,7 +8167,7 @@
                             },
                             {
                               "action": {
-                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.call_node_id)",
+                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.task_id != null ? $item.task_id : $item.call_node_id)",
                                 "kind": "invoke",
                                 "tool": "studio.workbench"
                               },
@@ -8187,7 +8187,7 @@
                           "actions": [
                             {
                               "action": {
-                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.call_node_id)",
+                                "args": "object(\"op\", \"gallery_dismiss\", \"value\", $item.task_id != null ? $item.task_id : $item.call_node_id)",
                                 "kind": "invoke",
                                 "tool": "studio.workbench"
                               },
@@ -8222,13 +8222,13 @@
                     "when": "$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0"
                   },
                   "title": "{$doc.selection.ordinals != null && len($doc.selection.ordinals) > 0 ? `${len($doc.selection.ordinals)} selected` : \"\"}",
-                  "when": "($doc.selection.ordinals != null && len($doc.selection.ordinals) > 0) || ($doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.call_node_id}|`)))) > 0)"
+                  "when": "($doc.selection.ordinals != null && len($doc.selection.ordinals) > 0) || ($doc.receipts != null && len(filter($doc.receipts, $item.summary.task != null && $item.summary.task.cancelled != true && ($item.summary.task.done == 0 || $item.summary.task.done < $item.summary.task.total) && ($item.tool_name == \"studio.generate\" || $item.tool_name == \"studio.upscale\") && ($doc.gallery.dismissed_keys == null || !contains($doc.gallery.dismissed_keys, `|${$item.task_id != null ? $item.task_id : $item.call_node_id}|`)))) > 0)"
                 },
                 {
                   "actions": [
                     {
                       "action": {
-                        "args": "object(\"op\", \"gallery_more\", \"value\", object(\"before_ms\", sort(sort($doc.media, \"call_node_id\", \"asc\"), \"created_ms\", \"asc\")[0].created_ms, \"before_node_id\", sort(sort($doc.media, \"call_node_id\", \"asc\"), \"created_ms\", \"asc\")[0].call_node_id), \"count\", ($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0))",
+                        "args": "object(\"op\", \"gallery_more\", \"value\", object(\"before_ms\", $doc.media[63].created_ms, \"before_node_id\", $doc.media[63].call_node_id != null ? $doc.media[63].call_node_id : 0, \"before_task_id\", $doc.media[63].task_id), \"count\", ($doc.media != null ? len(flat_map($doc.media, $item.attachments)) : 0))",
                         "kind": "invoke",
                         "tool": "studio.workbench"
                       },

@@ -251,15 +251,16 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     let backend = kernel.inner.model.image_backend().ok_or_else(|| rpc("image service unavailable"))?;
                     let mut request = params.get("request").filter(|request| request.is_object())
                         .ok_or_else(|| rpc("missing image request"))?.clone();
-                    let input: Option<&str> = decode(&params["input_blob"])?;
-                    kernel.fill_image_input(&key.plugin_id, root, input, &mut request).map_err(rpc)?;
+                    if let Some(input) = decode(&params["input_blob"])? {
+                        kernel.fill_image_input(&key.plugin_id, root, input, &mut request).map_err(rpc)?;
+                    }
                     backend.plan(&request).await.map_err(rpc)
                 }
                 "blobs.pin" => {
                     let hash = decode(&params["blob_hash"])?;
                     let keep: bool = decode(&params["pinned"])?;
                     let label: Option<&str> = decode(&params["label"])?;
-                    kernel.require_plugin_blob(&key.plugin_id, root, hash).map_err(rpc)?;
+                    kernel.with_db(|conn| SessionKernel::require_plugin_blob(conn, &key.plugin_id, root, hash)).map_err(rpc)?;
                     kernel.blobs().pin(&key.plugin_id, hash, keep.then_some(label.unwrap_or("keep"))).map_err(rpc)?;
                     kernel.patch_pinned_receipt(&key.plugin_id, hash).map_err(rpc)?;
                     Ok(json!({"blob_hash": hash, "pinned": keep}))
@@ -432,6 +433,8 @@ impl SessionKernel {
             limit: 64, before_ms: None, before_node_id: None, before_task_id: None, status: None, tool_name: None,
             pinned_only: false, with_attachments: false, session_uid: None, include_global: true,
         };
+        // A task that ends between these reads shows in both lists and never in neither.
+        let active_tasks = self.inner.active_tasks.view(root, id);
         let receipts = self.session_plugin_receipts(id, &query, session)?;
         query.with_attachments = true;
         let media = if root.is_none() || doc.manifest.views.iter()
@@ -441,7 +444,6 @@ impl SessionKernel {
         } else {
             None
         };
-        let active_tasks = self.inner.active_tasks.view(root, id);
         let addr = SessionAddr { session: session.unwrap_or_default().into(), branch: "main".into() };
         let field = if root.is_some() { "workspace_docs" } else { "user_docs" };
         let mut view = json!({"plugin_id":id,"rev":self.inner.registry.pin(&addr).rev,"service_health":service_health,

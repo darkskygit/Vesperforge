@@ -3826,6 +3826,47 @@ async fn a_restarted_job_ends_without_its_deleted_input() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_submit_without_an_answer_keeps_its_input_until_the_job_is_known() {
+    let Some(home) = Global::home("a_submit_without_an_answer_keeps_its_input_until_the_job_is_known") else { return };
+    let host = Global::start(home.join("state"), Arc::new(Scripted { distinct_images: true, ..Default::default() }));
+    host.submit("source", 1).await;
+    let input = host.finish().await[0]["attachments"][0]["blob_hash"].take();
+    let (lower, upper) = (input.as_str().unwrap().to_owned(), input.as_str().unwrap().to_ascii_uppercase());
+    let edit = |op: &str| json!({"op_id":op,"tool":"bridge.generate","args":{"key":op,"count":1,"input_blob":upper}});
+    let stored = |host: &Global| {
+        host.sql().execute("UPDATE upload_pin SET expires_ms=0", []).unwrap();
+        host.kernel.blobs().collect_garbage().unwrap();
+        host.kernel.blobs().get(input.as_str().unwrap()).unwrap().map(|(_, mime)| mime)
+    };
+    host.model.lost_replies.store(1, Ordering::Relaxed);
+    let task = host_request(&host.app, "POST", "/v1/plugins/bridge/tasks", edit("edit")).await.1;
+    let waits = host_request(&host.app, "POST", "/v1/plugins/bridge/tasks", edit("waits")).await.1;
+    while host.model.submitted.lock().unwrap().len() < 2 { tokio::task::yield_now().await; }
+    // A task stores the hash in lower case. A stored row in upper case still names the same image.
+    let raise = "UPDATE plugin_task_slot SET item_json=replace(item_json,?1,?2) WHERE instr(item_json,?1)";
+    assert_eq!(host.sql().execute(raise, [&lower, &upper]).unwrap(), 2);
+    let selector = json!({"selectors":[{"blob_hash":input,"include_global":true}]});
+    assert_eq!(bridge_rpc(&host.app, "receipts.delete_attachments", selector).await, json!({"deleted":1}));
+    assert_eq!(stored(&host).as_deref(), Some("image/gif"));
+    assert_eq!(host.cancel(&task, json!({})).await.1["slots"][0]["status"], "running");
+
+    let host = host.restart().await;
+    host.finish().await;
+    let sent = host.model.submitted.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3, "an image that only waited keeps no input");
+    assert!(sent[1]["input"].as_str().unwrap().starts_with("data:image/gif;base64,"));
+    assert_eq!(sent[1], sent[2], "the restart sends the same request");
+    assert_eq!(*host.model.cancels.lock().unwrap(), [3], "the job of the lost submit is stopped");
+    let ended = host.state().await["recent_receipts"].take();
+    for (task, status) in [(&task, "cancelled"), (&waits, "failed")] {
+        let row = ended.as_array().unwrap().iter().find(|row| row["task_id"] == task["task_id"]).unwrap();
+        assert_eq!(row["status"], status);
+    }
+    assert_eq!(stored(&host), None, "the ended image releases its input");
+    host.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn processes_share_one_queue_and_continue_the_tasks_of_a_dead_one() {
     let Some(home) = Global::home("processes_share_one_queue_and_continue_the_tasks_of_a_dead_one") else { return };
     let a = Global::start(home.join("state"), Arc::default());
@@ -3933,6 +3974,24 @@ async fn history_merges_chat_and_global_images_and_chats_never_reach_global_ones
         let resumed = rpc("receipts.list", cursor).await;
         assert_eq!(each(&resumed["receipts"][0]["attachments"], "/meta/ordinal"), [3, 4]);
     }
+
+    // The page holds 64 of the 65 rows, and its Load older button continues at its last row.
+    sql.execute_batch("CREATE TEMP TABLE n AS WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i+1 FROM n WHERE i<161) SELECT i FROM n;
+        INSERT INTO plugin_task SELECT i,'task-'||i,plugin_id,'copy-'||i,fingerprint,status,owner,endpoint,created_ms,5,tool_name,summary_json,args_json
+            FROM plugin_task, n WHERE seq=2;
+        INSERT INTO plugin_task_slot SELECT i,slot_id,status,cancel,job_id,error,preview_json,item_json,input_mime FROM plugin_task_slot, n WHERE task=2;
+        INSERT INTO plugin_task_blob SELECT i,slot_id,1000+i,recipe_hash,content_hash,mime,byte_len,summary_json,meta_json
+            FROM plugin_task_blob, n WHERE task=2;").unwrap();
+    let studio: Value = toml::from_str(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    let gallery = studio["view"].as_array().unwrap().iter().find(|view| view["id"] == "gallery").unwrap();
+    let button = &gallery["spec"]["sections"][2]["actions"][0];
+    let doc = json!({"media":host.state().await["recent_media_receipts"],"gallery":{}});
+    assert_eq!((&button["label"], doc["media"].as_array().unwrap().len()), (&json!("Load older"), 64));
+    let mut older = vf_harness_proto::expr::eval_expr(button["action"]["args"].as_str().unwrap(),
+        &vf_harness_proto::expr::EvalContext { doc: &doc, local: &Value::Null, item: None }, &Default::default()).unwrap()["value"].take();
+    older["include_global"] = json!(true);
+    assert_eq!(each(&rpc("receipts.list", older).await["receipts"], "/summary/args/key"), ["first"]);
+    sql.execute_batch("DELETE FROM plugin_task WHERE seq>=100").unwrap();
 
     // Neither a session nor a call without `include_global` reaches a global image.
     let [late, gone] = [&rows[1]["attachments"][0]["blob_hash"], &rows[2]["attachments"][1]["blob_hash"]];

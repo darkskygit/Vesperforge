@@ -377,13 +377,17 @@ pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
     }
 }
 
-pub(crate) fn tile_action_plate(scene: &mut SceneBuilder, face: Rect) {
+/// Draws the dark plate of a control on an image and returns the colors that read on it.
+pub(crate) fn tile_action_plate(scene: &mut SceneBuilder, pal: &Palette2026, face: Rect, selected: bool) -> Palette2026 {
     scene.fill_rect(face, crate::tokens::VIEWER_SCRIM, R_CHIP);
+    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+    let sel = if selected { pal.active } else { white.faded(0.32) };
+    Palette2026 { fg1: white, fg2: white, fg3: white.faded(0.5), sel, hover: white.faded(0.22), ..*pal }
 }
 
 pub(crate) fn tile_badge(scene: &mut SceneBuilder, image: Rect, icon: IconId) {
     let badge = Rect::new(image.right() - 28.0, image.y + 4.0, 24.0, 24.0);
-    tile_action_plate(scene, badge);
+    scene.fill_rect(badge, crate::tokens::VIEWER_SCRIM, R_CHIP);
     scene.icon(icon, badge.inset(5.0, 5.0), vf_gpui::theme::Color::rgb(255, 255, 255), ICON_STROKE);
 }
 

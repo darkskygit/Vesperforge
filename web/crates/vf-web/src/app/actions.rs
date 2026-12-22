@@ -813,6 +813,7 @@ impl VfWebApp {
             }
             "view:menu_body" => {}
             "view:stop" => self.stop_page_run(payload, intents),
+            "view:cancel_slot" => self.cancel_task_slot(payload, intents),
             "view:edit" => {
                 if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == payload) {
                     return true;
@@ -1325,7 +1326,6 @@ impl VfWebApp {
                 self.sessions_new_menu_open = false;
                 self.panels.drawer_left_open = false;
                 let returning = self.global_origin() == Some(payload) && self.active_rail_uid() == Some(payload);
-                let origin_team = (self.global.origin.as_deref() == Some(payload)).then_some(self.global.origin_team).flatten();
                 self.navigate_global(None, intents);
                 if returning { return true; }
                 if let Some(team_id) = self
@@ -1333,7 +1333,6 @@ impl VfWebApp {
                     .row(payload)
                     .and_then(|row| row.team.as_ref())
                     .map(|t| t.id)
-                    .or(origin_team)
                 {
                     if let Some(row) = self.sessions.row(payload) {
                         self.sessions.seen.insert(row.uid.clone(), row.updated_ms);

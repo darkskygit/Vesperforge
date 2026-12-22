@@ -340,7 +340,7 @@ the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`
 | Primitive | Placement and behavior |
 |---|---|
 | `section` | A page has one or more sections. A section may fold and can put up to three buttons, choices or toggles beside its heading. |
-| `list` | A section can contain a list of rows or tiles. The item template has a bound title. Lists can group by title and show an empty message. Tile images fit entirely in a square recess. |
+| `list` | A section can contain a list of rows or tiles. The item template has a bound title. Lists can group by title and show an empty message. Tile images fit entirely in a square recess. A waiting image of a global task has a cancel button in its corner. |
 | `item` | A section or list can contain items with status, progress and one trailing toggle, number, button or choice. A row can show a leading icon, a right-aligned value and a step count. The value uses sans, and a reading such as `02:18`, `3/5` or `60%` uses monospace. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
 | `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. Adjacent fields have 16 px between them. |
 | `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
@@ -357,6 +357,7 @@ At 390 px the page uses 44 px control targets. Offline pages keep local changes,
 ### 7.1 Global pages
 
 The run rail ends in a fixed, divided list of user-installed plugin pages and Settings, with 16 px icons and rows of 32 px or 44 px for touch. Sort plugins by title. With five or more entries show three and a More row with the remaining count. Promote the active plugin into the third slot. Safe mode dims plugin entries and uses the same status treatment for the entire plugin list.
+While a plugin has global tasks, its row shows the turning dot and, at the end, the steps of the running task such as `12/28` or the number of tasks that wait. When the last one ends while another page is open, the row shows a still attention dot until its page opens. The More row shows the dot of the plugins it hides. A list at rest draws no frames.
 If one label cannot fit the Safe mode suffix, each entry shows the reason on hover and the
 top bar keeps the shield. The list scrolls independently of the fixed rows.
 

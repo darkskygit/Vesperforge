@@ -605,8 +605,9 @@ CREATE TABLE IF NOT EXISTS plugin_task_slot (
     task INTEGER NOT NULL REFERENCES plugin_task(seq) ON DELETE CASCADE, slot_id TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed', 'cancelled')),
     cancel INTEGER NOT NULL DEFAULT 0 CHECK (cancel IN (0, 1)), job_id TEXT, error TEXT,
-    preview_json TEXT NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (task, slot_id)
+    preview_json TEXT NOT NULL, item_json TEXT NOT NULL, input_mime TEXT, PRIMARY KEY (task, slot_id)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_plugin_task_slot_sent ON plugin_task_slot(task) WHERE job_id = '';
 -- The image of a finished slot, written once. Lists read `summary_json` and never the full `meta_json`.
 CREATE TABLE IF NOT EXISTS plugin_task_blob (
     task INTEGER NOT NULL, slot_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -963,6 +964,11 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
             tx.execute_batch(SCHEMA)?;
             add_column(tx, "background_job", "pgid", "INTEGER")?;
             add_column(tx, "background_job", "proc_start_id", "TEXT")?;
+            add_column(tx, "plugin_task_slot", "input_mime", "TEXT")?;
+            // The input image of each request that was sent and has no answer yet.
+            tx.execute_batch("CREATE VIEW IF NOT EXISTS plugin_task_input AS
+                SELECT task, lower(json_extract(item_json, '$.input_blob')) AS content_hash, input_mime AS mime
+                FROM plugin_task_slot WHERE job_id = '' AND input_mime IS NOT NULL")?;
             if !has_column(tx, "node_blob", "audience")? {
                 tx.execute_batch("ALTER TABLE node_blob ADD COLUMN audience TEXT NOT NULL DEFAULT 'both'")?;
             }

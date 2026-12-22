@@ -1778,6 +1778,7 @@ async function streamBtw(intent, generation) {
 }
 
 function checkIntentFence(scope, intent, generation, activeSid, activeTeam) {
+  if (scope === "global") return Boolean(client);
   if (!client || generation !== addressGeneration) return false;
   if (scope === "generation") return true;
   if (scope === "team") return isCurrentTeam(intent.team_id ?? activeTeam, generation, activeSid);
@@ -1878,33 +1879,6 @@ const newSession = {
   },
 };
 
-const openPluginRunSession = {
-  scope: "generation", method: "POST", url: () => "/v1/sessions", settleOnUnauthorized: true,
-  body: (intent) => ({ cwd: intent.cwd }),
-  async settle(intent, res, generation) {
-    const opened = res.data;
-    if (!res.ok || !opened?.session) {
-      return dispatchAndExecute({ type: "plugin_run_opened", op: intent.op, session_uid: null,
-        message: responseMessage(res, "The session could not be created.") }, true, res.status !== 401);
-    }
-    const originRoute = globalRoute(new URL(window.location.href));
-    if (!originRoute || generation !== addressGeneration) {
-      return dispatchAndExecute({ type: "plugin_run_opened", op: intent.op, session_uid: null,
-        message: "The plugin page was closed." });
-    }
-    const loading = loadBranchSnapshot(opened.session, opened.branch || "main");
-    const openedGeneration = addressGeneration;
-    const loaded = await loading;
-    if (openedGeneration !== addressGeneration) return;
-    if (loaded && window.history.state?.vfGlobal) {
-      // Closing the plugin should keep the new origin from the current URL.
-      window.history.replaceState({ ...window.history.state, vfGlobal: false }, "");
-    }
-    return dispatchAndExecute({ type: "plugin_run_opened", op: intent.op,
-      session_uid: loaded ? opened.session : null, message: loaded ? null : "The session could not be loaded." });
-  },
-};
-
 const runPluginTool = {
   scope: "branch", method: "POST", url: () => "/v1/commands", settleOnUnauthorized: true,
   body: (intent) => intent.command,
@@ -1912,7 +1886,6 @@ const runPluginTool = {
     const runId = res.ok ? res.data?.run : null;
     return dispatchAndExecute({ type: "plugin_run_reply", session_uid: intent.session_uid, op: intent.command.op,
       run_id: Number.isInteger(runId) ? runId : null,
-      new_session_required: res.status === 409 && ["session_archived", "team_session", "plan_mode"].includes(res.data?.code),
       message: Number.isInteger(runId) ? null : responseMessage(res, "Plugin action failed") }, true, res.status !== 401);
   },
 };
@@ -1990,10 +1963,10 @@ function rollbackPreflight(route, query) {
 }
 
 function pluginRequest(kind, url, method, body) {
-  return { scope: "generation", method, url, body, settleOnUnauthorized: true,
+  return { scope: kind === "task" ? "global" : "generation", method, url, body, settleOnUnauthorized: true,
     settle(i, { status, text }) {
       return dispatchAndExecute({ type: "plugin_reply", kind, plugin_id: i.plugin_id,
-        request: kind === "ui_call" ? i.op_id : i.request, status, payload: text }, true, status !== 401);
+        request: i.request ?? i.op_id ?? i.task_id, status, payload: text }, true, status !== 401);
     },
   };
 }
@@ -2064,7 +2037,6 @@ const HTTP_INTENT_SPECS = {
     },
   },
   new_session: newSession,
-  open_plugin_run_session: openPluginRunSession,
   run_plugin_tool: runPluginTool,
   new_team_launchpad: newSession,
   new_worktree_session: newSession,
@@ -2153,11 +2125,16 @@ const HTTP_INTENT_SPECS = {
   },
   plugin_view_state: pluginRequest("view_state", (i) => `${pluginPath(i)}/view-state`),
   plugin_receipts: pluginRequest("receipts", (i) => `${pluginPath(i)}/receipts?${new URLSearchParams({
-    before_ms: i.before_ms, before_node_id: i.before_node_id, limit: "64" })}`),
+    before_ms: i.before_ms, ...(i.before_node_id && { before_node_id: i.before_node_id }),
+    ...(i.before_task_id && { before_task_id: i.before_task_id }), limit: "64" })}`),
   plugin_query: pluginRequest("query", (i) => `${pluginPath(i)}/ui-call`, "POST",
     (i) => ({ tool: i.tool, args: i.args, op_id: i.request, confirmed: false })),
   plugin_ui_call: pluginRequest("ui_call", (i) => `${pluginPath(i)}/ui-call`, "POST",
     (i) => ({ tool: i.tool, args: i.args, op_id: i.op_id, confirmed: i.confirmed })),
+  submit_global_plugin_task: pluginRequest("task", (i) => `${pluginPath(i)}/tasks`, "POST",
+    (i) => ({ op_id: i.op_id, tool: i.tool, args: i.args })),
+  cancel_global_plugin_task: pluginRequest("task", (i) => `${pluginPath(i)}/tasks/${encodeURIComponent(i.task_id)}/cancel`, "POST",
+    (i) => (i.slot_id ? { slot_id: i.slot_id } : {})),
 };
 
 function clickDownload(href, fileName) {
@@ -2172,8 +2149,6 @@ function clickDownload(href, fileName) {
 
 async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeSid = client ? client.active_session_uid() : "";
-  // A page run that reuses a conversation loads it without creating one.
-  if (intent.kind === "open_plugin_run_session" && intent.session_uid) return openPluginRunSession.settle(intent, { ok: true, data: { session: intent.session_uid } }, intentGeneration);
   if (Object.hasOwn(HTTP_INTENT_SPECS, intent.kind)) return requestHttp(HTTP_INTENT_SPECS[intent.kind], intent, intentGeneration, activeSid);
   const activeBid = client ? client.active_branch_id() : "main";
 

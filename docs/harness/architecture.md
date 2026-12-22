@@ -104,7 +104,7 @@ An in-place parse retry or streaming human steer preemption can raise an active 
 | `node_blob` | Content-addressed blob bindings | Links `(node_id, slot)` to `assetpack` `recipe_hash`, raw SHA3-256 `content_hash`, `mime`, and `byte_len` |
 | `node_blob_meta` | Metadata of one bound attachment | Keyed by `(node_id, slot)` with a short `summary_json` for lists and the full `meta_json`. It is written once and leaves with its `node_blob` row. |
 | `plugin_task` | Image tasks that a page of a global plugin submitted without a session | `seq` is the queue order and `task_id` the public handle. `UNIQUE (plugin_id, op_id)` makes a retry return the first task. A partial unique index allows one `running` task per plugin. `owner` names the process that runs it |
-| `plugin_task_slot` | One image of a task | Keyed by `(task, slot_id)` with its own status, cancel flag, remote job ID and pending preview |
+| `plugin_task_slot` | One image of a task | Keyed by `(task, slot_id)` with its own status, cancel flag, remote job ID, pending preview and input image type. The view `plugin_task_input` lists the inputs of submits without an answer, which garbage collection keeps |
 | `plugin_task_blob` | The image of a finished slot | Holds the ordinal, the blob binding, a short `summary_json` for lists and the full `meta_json`. A row never changes. Garbage collection keeps its blob until the row is deleted |
 | `blob_image_size` | Display size of a stored image | Keyed by content hash with `width` and `height` in pixels after the EXIF orientation. It is written with the content and dropped with it by garbage collection. Content stored before the table has no row until it is stored again |
 | `upload_pin` | Short-lived upload GC leases | Protects uploaded blobs (`expires_ms`) before attachment to a committed node or post |
@@ -488,12 +488,13 @@ a hash or hash array, optional labels and an optional index, and can request com
 The browser sends invocations to `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`.
 A button or item can also declare `kind = "run"` for a costly tool with `confirm = false`.
 The action carries literal object arguments or an expression that returns an object, plus a
-templated summary. The browser sends `RunPluginTool` to the active branch or adds it to the
-branch queue during existing work. On a global page whose origin is missing, archived, a team,
-an empty conversation that starts as a team or in Plan mode, the first run opens a regular session
-and later runs from the page use it. The new session takes the place of a missing or archived
-origin. Any other origin stays, the page shows `Running in a new chat`, and closing the page
-returns to that origin.
+templated summary. The page of a workspace plugin sends `RunPluginTool` to the active branch or adds it to the
+branch queue during existing work. A global page submits a global task (section 7) and never opens or changes a
+session, whatever conversation it came from. A submit without an answer is sent once more with the same operation ID.
+Stop cancels the task, and a cancel that fails can be sent again. A page that binds `tasks` can also stop a task it
+did not start, and each waiting image has its own cancel button.
+Plugin patches reach the browser on the stream of the open session. Without one, a global page reads `view-state`
+each second while a task of the plugin runs. A failed read is repeated after a second.
 Offline pages keep local actions available. Host actions carry the branch address, view revision and
 operation ID to `POST /v1/commands`. The kernel checks for a prior receipt before rejecting a
 stale revision as `stale_view`. Stage layout settings refer to built in layouts. Older stored
@@ -674,7 +675,8 @@ request. Each plugin runs one task and holds eight more in submit order across a
 one. Both routes return `{task_id, status, slots: [{slot_id, status}]}`. Finished images stay and the rest of the task
 continues. A running image keeps its remote job until the image service reports its end, so a lost cancel request is
 sent again and an image that finished first is kept. When a submit got no answer, a cancel sends it again with the same
-key to find the job. A service that stays away for 12 polls ends the image as `failed`. A task ends `failed` when an
+key to find the job. The slot keeps the hash and type of its input image from the first submit until the job ID or a
+final status arrives, so the same request can be sent after the source attachment is deleted. A service that stays away for 12 polls ends the image as `failed`. A task ends `failed` when an
 image failed, else `done` when an image finished, else `cancelled`. `summary.task` holds the counts and
 `summary.slots` the status of each image.
 A process that waits behind the task of a dead one claims it and continues at the first unfinished image, with its remote

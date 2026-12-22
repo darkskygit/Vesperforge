@@ -1887,12 +1887,13 @@ fn paint_rail(
     let plugins = crate::global_stage::rail_plugins(&app.state);
     let footer_h = crate::global_stage::rail_height(plugins.len(), touch);
     let global = app.global.route.is_some();
+    let dot_ms = if app.reduced_motion { 0 } else { app.now_ms };
     let more = motion.paint(scene, |scene| {
         render_run_rail(
             scene, pal, &measure, &mut app.sessions, &app.state, rect, is_empty,
             active_uid.as_deref(), app.now_ms, narrow, touch, keys, footer_h, !global,
         );
-        crate::global_stage::render_rail(&app.state, &app.global, scene, pal, &measure, rect, &plugins, touch, plates)
+        crate::global_stage::render_rail(&app.state, &app.global, scene, pal, &measure, rect, &plugins, touch, dot_ms, plates)
     });
     if motion.open && let Some((rect, max)) = more {
         app.register_scroll("global_rail", motion.rect(rect), ScrollAxes::Vertical, app.global.more_scroll, max, true);

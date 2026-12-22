@@ -266,14 +266,6 @@ impl LiveTransport {
                 let message = extract_error_message(&res.text, res.status);
                 match (opened, after) {
                     (Some(sid), after) => this.load_branch_snapshot(app, sid, branch, after),
-                    (None, AfterLoad::PluginRun(op)) => this.dispatch_and_execute(
-                        app,
-                        UiEvent::PluginRunOpened {
-                            op,
-                            session_uid: None,
-                            message: Some(message),
-                        },
-                    ),
                     (None, _) => {
                         this.dispatch_and_execute(
                             app,
@@ -597,17 +589,6 @@ impl LiveTransport {
             ClientIntent::ComposeNewSession { cwd, text, submit } => {
                 self.open_new_session(g, cwd, false, AfterLoad::Compose(text, submit))
             }
-            // A reused conversation loads without a create request.
-            ClientIntent::OpenPluginRunSession {
-                op,
-                session_uid: Some(sid),
-                ..
-            } => self.load_branch_snapshot(app, &sid, "main", AfterLoad::PluginRun(op)),
-            ClientIntent::OpenPluginRunSession {
-                op,
-                cwd,
-                session_uid: None,
-            } => self.open_new_session(g, cwd, false, AfterLoad::PluginRun(op)),
             ClientIntent::UpdateSession {
                 session_uid,
                 expected_meta_rev,

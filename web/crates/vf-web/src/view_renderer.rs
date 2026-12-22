@@ -149,9 +149,12 @@ impl PageInteraction {
     }
 }
 
+/// The main button of a page footer.
+pub(crate) const PRIMARY_ACTION: &str = "footer/primary";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageRunPhase {
-    Opening,
+    Submitting,
     Running,
     Queued,
 }
@@ -159,14 +162,10 @@ pub(crate) enum PageRunPhase {
 impl PageRunPhase {
     fn label(self) -> &'static str {
         match self {
-            Self::Opening => "Opening session",
+            Self::Submitting => "Submitting",
             Self::Running => "Running",
             Self::Queued => "Queued",
         }
-    }
-
-    fn can_stop(self) -> bool {
-        self != Self::Opening
     }
 }
 
@@ -1091,7 +1090,7 @@ impl Draw<'_, '_> {
         let tasks = self.page.view.data.iter().any(|(alias, source)| {
             source == "tasks" && self.doc[alias].as_array().is_some_and(|tasks| !tasks.is_empty())
         });
-        if let Some((_, phase)) = self.page.run_action.filter(|(_, phase)| !tasks || !phase.can_stop()) {
+        if let Some((_, phase)) = self.page.run_action.filter(|(_, phase)| !tasks || *phase == PageRunPhase::Submitting) {
             summary = if summary.is_empty() { phase.label().into() } else { format!("{}  {summary}", phase.label()) };
         }
         let mut detail = match &footer.detail {
@@ -1107,7 +1106,7 @@ impl Draw<'_, '_> {
         // A disabled run button gives the whole footer copy to the reason it is blocked.
         let blocked = match footer.primary.as_ref() {
             ViewNode::Button { disabled, action, .. } => self.test(disabled.as_deref(), None, false)
-                && !(matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(_, phase)| phase.can_stop())),
+                && !(matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some()),
             _ => false,
         };
         if blocked && self.measure.measure_width(&summary, TypeRole::Ui.metrics().size, false, FontWeight::Regular) > copy_w {
@@ -1737,7 +1736,7 @@ impl Draw<'_, '_> {
     fn item(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
         let ViewNode::Item { title, subtitle, status, leading, value, progress, progress_text, action, actions, selected,
             muted, locked, origin, status_text: suffix, menu_actions, notice, .. } = node else { return 0.0 };
-        let stop = self.page.run_action.is_some_and(|(running, phase)| running == id && phase.can_stop()) && matches!(action, Some(ViewAction::Run { .. }));
+        let stop = self.page.run_action.is_some_and(|(running, _)| running == id) && matches!(action, Some(ViewAction::Run { .. }));
         let title = if stop { "Stop".into() } else { self.text(title, item) };
         self.item_title = Some(title.clone());
         let status_text = status.as_deref().map(|s| self.text(s, item));
@@ -1818,7 +1817,7 @@ impl Draw<'_, '_> {
 
         let hash = hash.as_deref().map_or(String::new(), |s| self.text(s, item));
         let stop = matches!(action, Some(ViewAction::Run { .. }))
-            && self.page.run_action.is_some_and(|(running, phase)| running == id && phase.can_stop());
+            && self.page.run_action.is_some_and(|(running, _)| running == id);
         let title = if stop { "Stop".into() } else { self.text(title, item) };
         self.item_title = Some(title.clone());
         let active = !details && action.as_ref().is_some_and(|action| self.bind(id, action, item, Value::Null, None));
@@ -1865,6 +1864,15 @@ impl Draw<'_, '_> {
                     let rect = Rect::new(x, y, target, target);
                     self.control_in(control, rect, &key, item, ControlPlacement::Tile { selected });
                 }
+            }
+            if let Some(slot) = item.filter(|item| item["pending"] == true && item["task_id"].is_string() && !self.page.offline) {
+                let rect = Rect::new(image.right() - target - 2.0, image.y + 2.0, target, target);
+                let slot = json!([slot["task_id"], slot["slot_id"]]).to_string();
+                let face = rect.centered(24.0, 24.0);
+                let pal = ui::row::tile_action_plate(self.scene, self.pal, face, false);
+                let hit = if scroll_hit_visible(touch, self.body, rect) { "view:cancel_slot" } else { "" };
+                ui::button::page_icon_button(self.scene, &pal, face, ButtonKind::Ghost.style(), Some(IconId::X),
+                    ButtonHit { target: Some(rect), ..ButtonHit::new(hit, &slot) }, "Cancel image");
             }
             self.item_title = None;
         }
@@ -2055,8 +2063,8 @@ impl Draw<'_, '_> {
         match node {
             ViewNode::Button { label, action, primary, variant, icon, disabled, menu_actions, .. } => {
                 let primary = *primary || *variant == ButtonVariant::Primary;
-                let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, phase)|
-                    phase.can_stop() && (running == id || primary || id == "footer/primary"));
+                let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, _)|
+                    running == id || primary || id == PRIMARY_ACTION);
                 if stop {
                     ui::button::page_button(self.scene, pal, rect, ButtonKind::Secondary.style(), "Stop", false,
                         ButtonHit { target: Some(target), ..ButtonHit::new(if hittable { "view:stop" } else { "" }, &self.instance) });
@@ -2112,13 +2120,8 @@ impl Draw<'_, '_> {
                     let face = Rect::new(rect.x + (rect.w - 24.0) * 0.5, cy - 12.0, 24.0, 24.0);
                     let tile_pal;
                     let pal = if let ControlPlacement::Tile { selected } = placement {
-                        ui::row::tile_action_plate(self.scene, face);
                         style.selected = selected;
-                        let white = vf_gpui::theme::Color::rgb(255, 255, 255);
-                        let ink = white;
-                        let face = if selected { pal.active } else { white.faded(0.32) };
-                        tile_pal = Palette2026 { fg1: ink, fg2: white, fg3: white.faded(0.5), sel: face,
-                            hover: white.faded(0.22), ..*pal };
+                        tile_pal = ui::row::tile_action_plate(self.scene, pal, face, selected);
                         &tile_pal
                     } else { pal };
                     let icon = (!matches!(placement, ControlPlacement::Tile { selected: false }) || icon != IconId::Check)

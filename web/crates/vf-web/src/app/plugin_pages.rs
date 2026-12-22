@@ -23,6 +23,8 @@ pub enum PluginRequest {
     Query,
     Receipts,
     UiCall,
+    /// A submit or a cancel of a global task.
+    Task,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,8 +66,13 @@ struct ReceiptPage {
 pub(crate) struct PluginViewStore {
     pub(crate) queries: BTreeMap<String, QueryPage>,
     query_address: Option<(String, String, String)>,
-    loading: BTreeMap<String, (String, PluginViewPatch)>,
+    /// The request in flight, the patches since it left, and whether it reads tasks.
+    loading: BTreeMap<String, (String, PluginViewPatch, bool)>,
     pub(super) refreshed: Option<String>,
+    /// Patches were missed, so tasks that still show as unfinished may have ended.
+    check_tasks: bool,
+    /// When to read a plugin's tasks again, because no conversation streams them or a result is missing.
+    pub(super) task_reads: BTreeMap<String, u64>,
     ready: BTreeMap<String, (Value, PluginViewPatch)>,
     buffered: BTreeMap<String, PluginViewPatch>,
     pages: BTreeMap<String, ReceiptPage>,
@@ -93,7 +100,7 @@ impl PluginViewStore {
             global(plugin)
         });
         last_update.retain(|plugin, _| global(plugin));
-        *self = Self { pages, last_update, ..Self::default() };
+        *self = Self { pages, last_update, check_tasks: true, ..Self::default() };
     }
 
     pub(super) fn address_loading(&mut self) {
@@ -102,6 +109,7 @@ impl PluginViewStore {
         self.ready.clear();
         self.buffered.clear();
         self.refreshed = None;
+        self.check_tasks = true;
         self.confirmation = None;
         self.pending = None;
         self.coalesced_next = None;
@@ -144,6 +152,10 @@ impl PluginViewStore {
         slot.media_receipts.sort_unstable_by_key(|receipt| (receipt.created_ms, receipt.call_node_id));
         let excess = slot.media_receipts.len().saturating_sub(RECEIPT_PAGE);
         slot.media_receipts.drain(..excess);
+        for receipt in patch.task_receipts {
+            slot.task_receipts.retain(|old| old.task_id != receipt.task_id);
+            slot.task_receipts.push(receipt);
+        }
     }
 }
 
@@ -185,7 +197,7 @@ impl VfWebApp {
 
     pub(super) fn queue_plugin_patch(&mut self, patch: PluginViewPatch) {
         if !self.state.plugin_enabled(&patch.plugin_id) { return; }
-        if let Some((_, replay)) = self.plugin_views.loading.get_mut(&patch.plugin_id) {
+        if let Some((_, replay, _)) = self.plugin_views.loading.get_mut(&patch.plugin_id) {
             PluginViewStore::merge_patch(replay, patch.clone());
         }
         if let Some((_, replay)) = self.plugin_views.ready.get_mut(&patch.plugin_id) {
@@ -199,8 +211,15 @@ impl VfWebApp {
 
             PluginViewStore::merge_patch(self.plugin_views.buffered.entry(patch.plugin_id.clone()).or_default(), patch);
         } else {
-            self.state.apply_plugin_view_patch(patch);
+            self.apply_plugin_patch(patch);
         }
+    }
+
+    fn apply_plugin_patch(&mut self, patch: PluginViewPatch) {
+        let plugin = patch.plugin_id.clone();
+        let before = self.listed_tasks(&plugin);
+        self.state.apply_plugin_view_patch(patch);
+        self.settle_ended_tasks(&plugin, &before);
     }
 
     pub(crate) fn prepare_plugin_frame(&mut self) {
@@ -212,6 +231,9 @@ impl VfWebApp {
         self.plugin_views.ready.retain(|id, _| enabled.contains(id));
         self.plugin_views.buffered.retain(|id, _| enabled.contains(id));
         self.plugin_views.pages.retain(|id, _| enabled.contains(id));
+        self.plugin_views.task_reads.retain(|id, _| enabled.contains(id));
+        self.page_runs.retain(|_, run| !matches!(run, super::plugin_runs::PageRun::Task { plugin, .. } if !enabled.contains(plugin)));
+        self.global.unread_plugin_done.retain(|id| enabled.contains(id));
         if self.plugin_views.confirmation.as_ref().is_some_and(|c| !enabled.contains(&c.call.plugin)) {
             self.plugin_views.confirmation = None;
         }
@@ -243,7 +265,7 @@ impl VfWebApp {
             if self.active_plugin().is_some_and(|id| buffered.contains_key(id) || ready.contains_key(id)) {
                 self.plugin_views.anchor = self.page_frame.first_visible.clone();
             }
-            for (_, patch) in buffered { self.state.apply_plugin_view_patch(patch); }
+            for (_, patch) in buffered { self.apply_plugin_patch(patch); }
             for (id, (payload, replay)) in ready { self.apply_plugin_view_state(id, payload, replay); }
         }
         if let RightStageMode::PluginPanel { plugin_id, view_id, param: Some(param) } = &self.right_stage
@@ -271,6 +293,20 @@ impl VfWebApp {
         }
         #[cfg(feature = "visual-fixture")]
         if self.demo.active && self.global.route.is_some() { return; }
+        if self.state.connection != ConnectionStatus::Connected {
+            self.plugin_views.check_tasks = true;
+        } else if self.global.catalog_loaded && !self.address_loading {
+            let check = std::mem::take(&mut self.plugin_views.check_tasks);
+            let stale: Vec<_> = enabled.iter().filter(|id| self.plugin_views.task_reads.get(*id).is_some_and(|due| *due <= self.now_ms)
+                || check && self.active_plugin() != Some(id) && self.has_global_task(id))
+                .filter(|id| !self.plugin_views.loading(id)).cloned().collect();
+            for id in stale {
+                self.plugin_views.task_reads.remove(&id);
+                let intent = self.request_plugin_view_state(String::new(), id.clone());
+                self.plugin_views.loading.entry(id).and_modify(|read| read.2 = true);
+                self.frame_intents.push(intent);
+            }
+        }
         if matches!(self.global.route, Some(crate::global_stage::GlobalRoute::Settings { .. })) { return; }
         let active = self.active_plugin().filter(|plugin| self.state.plugin_enabled(plugin)).map(str::to_owned);
         if self.address_loading || self.state.connection != ConnectionStatus::Connected || active.is_none() {
@@ -292,9 +328,23 @@ impl VfWebApp {
         self.frame_intents.push(intent);
     }
 
+    /// The next read that a frame can start. A blocked read needs no timer.
+    pub(super) fn next_task_read(&self) -> Option<u64> {
+        if self.state.connection != ConnectionStatus::Connected || self.address_loading || !self.global.catalog_loaded { return None; }
+        self.plugin_views.task_reads.iter().filter(|(id, _)| self.state.plugin_enabled(id) && !self.plugin_views.loading(id))
+            .map(|(_, due)| *due).min()
+    }
+
+    /// Only a conversation streams task progress. Without one the page reads it until its tasks end.
+    pub(super) fn read_tasks_after(&mut self, plugin: &str, delay: u64) {
+        if self.state.session.is_none() && self.has_global_task(plugin) {
+            self.plugin_views.task_reads.insert(plugin.to_owned(), self.now_ms.saturating_add(delay));
+        }
+    }
+
     fn request_plugin_view_state(&mut self, session_uid: String, plugin_id: String) -> ClientIntent {
         let request = self.state.next_op_id();
-        self.plugin_views.loading.insert(plugin_id.clone(), (request.clone(), Default::default()));
+        self.plugin_views.loading.insert(plugin_id.clone(), (request.clone(), Default::default(), false));
         ClientIntent::PluginViewState { session_uid, plugin_id, request }
     }
 
@@ -303,21 +353,25 @@ impl VfWebApp {
         if !self.page_frame.narrow_detail && self.close_collection_detail() { self.needs_rerender = true; }
         self.finish_queries();
         self.plugin_views.anchor = None;
-        if self.global.route.is_some() || !self.page_frame.receipts { return; }
+        if !self.page_frame.receipts { return; }
         let Some(plugin) = self.active_plugin().map(str::to_owned) else { return; };
-        let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
+        let global = self.global.route.is_some();
+        let left = if global { self.global.max_scroll - self.global.scroll } else { self.right_stage_metrics.max_scroll_y - self.diff_scroll_y };
+        let session = if global { Some(String::new()) } else { self.state.session.as_ref().map(|s| s.uid.clone()) };
+        let Some(session) = session else { return; };
         let Some(page) = self.plugin_views.pages.get_mut(&plugin) else { return; };
-        if self.right_stage_metrics.max_scroll_y - self.diff_scroll_y > 120.0 {
+        if left > 120.0 {
             page.retry_on_scroll = false;
             return;
         }
         if !page.more || page.request.is_some() || page.retry_on_scroll { return; }
         let Some(last) = self.state.plugin_view_data[&plugin]["recent_receipts"].as_array().and_then(|rows| rows.last()) else { return; };
-        let (Some(ms), Some(node)) = (last["created_ms"].as_i64(), last["call_node_id"].as_i64()) else { return; };
+        let Some(ms) = last["created_ms"].as_i64() else { return; };
+        let (node, task) = (last["call_node_id"].as_i64(), last["task_id"].as_str().map(str::to_owned));
         let request = self.state.next_op_id();
         page.request = Some(request.clone());
         self.frame_intents.push(ClientIntent::PluginReceipts { session_uid: session, plugin_id: plugin,
-            request, before_ms: ms.to_string(), before_node_id: node.to_string() });
+            request, before_ms: ms.to_string(), before_node_id: node.map(|node| node.to_string()), before_task_id: task });
     }
 
     pub(super) fn plugin_reply(&mut self, kind: PluginRequest, plugin: String, request: String, status: u16, payload: Value, intents: &mut Vec<ClientIntent>) {
@@ -325,13 +379,15 @@ impl VfWebApp {
         match kind {
             PluginRequest::Query => return self.query_reply(&request, status, &payload),
             PluginRequest::ViewState => {
-                if self.plugin_views.loading.get(&plugin).is_none_or(|(id, _)| id != &request) { return; }
-                let (_, replay) = self.plugin_views.loading.remove(&plugin).unwrap();
+                if self.plugin_views.loading.get(&plugin).is_none_or(|(id, ..)| id != &request) { return; }
+                let (_, replay, tasks) = self.plugin_views.loading.remove(&plugin).unwrap();
                 if status != 200 || payload["plugin_id"].as_str() != Some(&plugin) {
                     if self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == plugin) {
                         self.plugin_views.run_after_edit = None;
                         self.page_run_error(Some("Could not read the saved settings".into()));
                     }
+                    if tasks { self.plugin_views.task_reads.insert(plugin, self.now_ms.saturating_add(1_000)); }
+                    else { self.read_tasks_after(&plugin, 1_000); }
                     return;
                 }
                 self.plugin_views.ready.insert(plugin, (payload, replay));
@@ -349,6 +405,7 @@ impl VfWebApp {
                     merge_receipts(&mut data["recent_receipts"], payload);
                 }
             }
+            PluginRequest::Task => self.settle_task_reply(&plugin, &request, status, &payload, intents),
             PluginRequest::UiCall => {
                 if self.plugin_views.pending.as_ref().is_none_or(|(call, _)| call.op != request || call.plugin != plugin) { return; }
                 let (call, confirmed) = self.plugin_views.pending.take().unwrap();
@@ -464,6 +521,7 @@ impl VfWebApp {
     }
 
     fn apply_plugin_view_state(&mut self, plugin: String, mut payload: Value, replay: PluginViewPatch) {
+        let before = self.listed_tasks(&plugin);
         let data = self.state.plugin_view_data.entry(plugin.clone()).or_insert_with(|| json!({}));
         let saved = std::mem::take(&mut data["recent_receipts"]);
         let fresh = payload["recent_receipts"].as_array().is_some_and(|rows| rows.len() == RECEIPT_PAGE);
@@ -476,6 +534,8 @@ impl VfWebApp {
         *data = payload;
         self.plugin_views.last_update.insert(plugin.clone(), self.local_clock_ms);
         self.state.apply_plugin_view_patch(replay);
+        self.settle_ended_tasks(&plugin, &before);
+        self.read_tasks_after(&plugin, 1_000);
         if self.plugin_views.pending.is_none() && self.plugin_views.confirmation.is_none()
             && self.plugin_views.run_after_edit.as_ref().is_some_and(|run| run.plugin_id == plugin)
             && let Some(mut run) = self.plugin_views.run_after_edit.take()

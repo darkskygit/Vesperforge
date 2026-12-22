@@ -2067,6 +2067,17 @@ impl ImageSource<'_> {
         }.optional()
     }
 
+    /// Marks the request as sent. Until it gets an answer the slot keeps its input image, so a restart
+    /// can send the same request again.
+    fn mark_sent(self, conn: &Connection, plugin: &str, input: Option<(&str, String)>) -> Result<(), KernelError> {
+        if let (Self::Global { task, slot }, Some((hash, mime))) = (self, input) {
+            SessionKernel::require_plugin_blob(conn, plugin, None, hash)?;
+            conn.execute("UPDATE plugin_task_slot SET input_mime=?3 WHERE task=?1 AND slot_id=?2", params![task, slot, mime])?;
+        }
+        self.save_job(conn, "")?;
+        Ok(())
+    }
+
     fn save_job(self, conn: &Connection, job: &str) -> rusqlite::Result<usize> {
         match self {
             Self::Chat { call, .. } => conn.execute("UPDATE backend_task SET job_id=?2 WHERE call_node_id=?1", params![call, job]),
@@ -2104,9 +2115,9 @@ impl SessionKernel {
         )? != 0))
     }
 
-    pub(super) fn require_plugin_blob(&self, plugin: &str, root: Option<&Path>, hash: &str) -> Result<(), KernelError> {
+    pub(super) fn require_plugin_blob(conn: &Connection, plugin: &str, root: Option<&Path>, hash: &str) -> Result<(), KernelError> {
         let hash = super::blob::parse_hash(hash)?;
-        let allowed = self.with_db(|conn| Ok(conn.query_row(
+        let allowed = conn.query_row(
             "SELECT EXISTS (
                 SELECT 1 FROM node_blob b JOIN plugin_receipt_index r
                 ON b.node_id=json_extract(r.summary_json,'$.result_node_id') JOIN session s ON s.id=r.session_id
@@ -2116,26 +2127,29 @@ impl SessionKernel {
                 SELECT 1 FROM plugin_task_blob b JOIN plugin_task t ON t.seq=b.task
                 WHERE b.content_hash=?1 AND t.plugin_id=?2 AND ?3 IS NULL
             ) OR EXISTS (
+                SELECT 1 FROM plugin_task_input i JOIN plugin_task t ON t.seq=i.task
+                WHERE i.content_hash=lower(hex(?1)) AND t.plugin_id=?2 AND ?3 IS NULL
+            ) OR EXISTS (
                 SELECT 1 FROM blob_pin WHERE content_hash=?1 AND plugin_id=?2 AND ?3 IS NULL
             )",
             params![hash.as_bytes().as_slice(), plugin, root.map(|root| root.to_string_lossy())],
             |row| row.get::<_, bool>(0),
-        )?))?;
+        )?;
         if !allowed { return Err(KernelError::NotFound("plugin image".into())); }
         Ok(())
     }
 
-    pub(super) fn fill_image_input(&self, plugin: &str, root: Option<&Path>, input: Option<&str>, request: &mut Value)
-        -> Result<(), KernelError>
+    /// Puts the input image in the request and returns its type.
+    pub(super) fn fill_image_input(&self, plugin: &str, root: Option<&Path>, hash: &str, request: &mut Value)
+        -> Result<String, KernelError>
     {
-        let Some(hash) = input else { return Ok(()); };
-        self.require_plugin_blob(plugin, root, hash)?;
+        self.with_db(|conn| Self::require_plugin_blob(conn, plugin, root, hash))?;
         let (bytes, mime) = self.blobs().get(hash)?.filter(|(bytes, mime)|
             bytes.len() <= 64 * 1024 * 1024 && matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif"))
             .ok_or_else(|| KernelError::Invalid("input blob must be a supported image of up to 64 MiB".into()))?;
         let field = if request["operation"] == "upscale" { "input" } else { "base" };
         request[field] = Value::String(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
-        Ok(())
+        Ok(mime)
     }
 
     /// Checks an image task before any image work and gives each item its retry key and seed.
@@ -2161,6 +2175,7 @@ impl SessionKernel {
         let scope = serde_json::to_value(scope).map_err(|_| "the workspace path is not valid UTF-8")?;
         let count = items.len();
         for (index, item) in items.iter_mut().enumerate() {
+            if let Some(hash) = &mut item.input_blob { hash.make_ascii_lowercase(); }
             let mut identity = json!([plugin, scope, idempotency_key]);
             if count > 1 {
                 identity.as_array_mut().expect("identity array").push(json!(index));
@@ -2375,11 +2390,11 @@ impl SessionKernel {
             let action = match task.job_id.as_deref() {
                 Some(id) => ImageAction::Check(id),
                 None => {
-                    if let Some(hash) = input.take() && let Err(error) = self.fill_image_input(task.plugin, task.workspace, Some(hash), &mut request) {
-                        break Ok(Err(error.to_string()));
-                    }
+                    let filled = input.take().map(|hash| self.fill_image_input(task.plugin, task.workspace, hash, &mut request)
+                        .map(|mime| (hash, mime))).transpose();
+                    let kept = match filled { Ok(kept) => kept, Err(error) => break Ok(Err(error.to_string())) };
                     if global && !sent {
-                        self.write(|tx| Ok(source.save_job(tx, "")?))?;
+                        self.write(|tx| source.mark_sent(tx, task.plugin, kept))?;
                         sent = true;
                     }
                     // The retry key of the request finds the job of an earlier request that got no answer.
