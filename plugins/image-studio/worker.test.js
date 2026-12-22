@@ -76,6 +76,7 @@ function reset() {
   fixture.planIssues = null
   fixture.httpHandler = null
   fixture.catalogError = false
+  fixture.pagedDocs = false
   fixture.countBatches = 0
   shownDetail = null
   adapterLookup = null
@@ -90,6 +91,8 @@ function reset() {
   galleryFilters = { kept: false, recipe: "", model: "", query: "", adapter: "" }
   gallerySelection.clear()
   galleryDismissed.clear()
+  invalidateStudioIndex()
+  STAGE_UNDO_RING.length = 0
   fixture.catalog = { models: [
     { id: "image-a", family: "full", kind: "image", default: true, image_capabilities: {
       steps: { default: 24, min: 1, max: 50 }, cfg: { default: 4, min: 0, max: 15 }, samplers: ["euler", "er_sde"],
@@ -121,7 +124,19 @@ function summaryOf({ ordinal, result, provenance }, display) {
 }
 function mock(method, params) {
   if (method === "docs.list") {
-    return Object.fromEntries(Object.entries(fixture.collections[params.collection]).filter(([,doc]) => doc.value !== null))
+    const entries = Object.entries(fixture.collections[params.collection]).filter(([, doc]) => doc.value !== null)
+    if (!fixture.pagedDocs || !params.max_bytes) return Object.fromEntries(entries)
+    entries.sort(([a], [b]) => byText(a, b))
+    const start = params.after_key ? entries.findIndex(([k]) => byText(k, params.after_key) > 0) : 0
+    if (start < 0) return { items: [], next_key: null }
+    const items = []
+    let bytes = 0, i = start
+    for (; i < entries.length; i++) {
+      const [key, doc] = entries[i], size = utf8Size(JSON.stringify(doc)) + key.length + 32
+      if (items.length && bytes + size > params.max_bytes) break
+      items.push({ key, rev: doc.rev, value: doc.value }); bytes += size
+    }
+    return { items, next_key: i < entries.length ? items[items.length - 1].key : null }
   }
   if (method === "docs.batch") {
     fixture.countBatches++
@@ -178,12 +193,45 @@ function mock(method, params) {
     const attachment = receipt?.attachments.find(item => item.meta.ordinal === params.ordinal || item.blob_hash === params.blob_hash)
     return { found: Boolean(attachment), receipt, attachment, meta: attachment?.meta }
   }
-  if (method === "receipts.list") return { receipts: fixture.media.filter(row =>
-    row.call_node_id < (params.before_node_id ?? Infinity)
-    && (!params.session_uid || row.session_uid === params.session_uid)).map(row => ({ ...row,
-      attachments: row.attachments.filter(item => !params.pinned_only || item.pinned)
-        .map(({ display, ...item }) => params.summary ? { ...item, meta: summaryOf(item.meta, display) } : item),
-    })).filter(row => row.attachments.length).slice(0, params.limit) }
+  if (method === "receipts.list") {
+    const splitAt = fixture.receiptSplitAt ?? null
+    const afterSlot = params.after_slot != null && params.after_slot !== "" ? Number(String(params.after_slot).replace(/^att-/, "")) : -1
+    const beforeTask = params.before_task_id != null
+      ? params.before_task_id + (params.after_slot != null ? "\x01" : "")
+      : null
+    const eligible = fixture.media.filter(row => {
+      if (row.task_id) {
+        if (!params.include_global || params.session_uid) return false
+        if (params.before_ms != null && row.created_ms > params.before_ms) return false
+        if (params.before_ms != null && row.created_ms === params.before_ms && beforeTask != null && !(row.task_id < beforeTask)) return false
+        return true
+      }
+      if (params.before_ms != null && row.created_ms > params.before_ms) return false
+      if (params.before_ms != null && row.created_ms === params.before_ms && params.before_node_id != null && !(row.call_node_id < params.before_node_id)) return false
+      if (params.before_ms == null && params.before_node_id != null && !(row.call_node_id < params.before_node_id)) return false
+      return !params.session_uid || row.session_uid === params.session_uid
+    })
+    const receipts = []
+    let next = null
+    for (let i = 0; i < eligible.length && receipts.length < (params.limit ?? 64); i++) {
+      const row = eligible[i]
+      const filtered = row.attachments.filter(item => !params.pinned_only || item.pinned)
+        .map(({ display, ...item }) => params.summary ? { ...item, meta: summaryOf(item.meta, display) } : item)
+      if (!filtered.length) continue
+      const isResume = i === 0 && params.after_slot != null
+      const start = isResume ? afterSlot + 1 : 0
+      const slice = splitAt && filtered.length - start > splitAt ? filtered.slice(start, start + splitAt) : filtered.slice(start)
+      if (!slice.length) continue
+      receipts.push({ ...row, attachments: slice })
+      if (splitAt && start + slice.length < filtered.length) {
+        next = row.task_id
+          ? { before_ms: row.created_ms, before_task_id: row.task_id, after_slot: `att-${start + slice.length - 1}` }
+          : { before_ms: row.created_ms, before_node_id: row.call_node_id + 1, after_slot: `att-${start + slice.length - 1}` }
+        break
+      }
+    }
+    return next ? { receipts, next } : { receipts }
+  }
   if (method === "receipts.delete_attachments") {
     const found = params.selectors.map(id => mock("receipts.lookup", id).attachment)
     if (found.some(item => !item || item.pinned)) throw new Error("Kept images cannot be deleted")
@@ -773,7 +821,7 @@ test("Gallery keeps attachment filters and protects the whole selection from del
   eq(fixture.state.gallery_selection.protected, false)
   ok("delete", { target: "images", ordinals: [1, 2] }, "ui")
   const deletions = fixture.calls.filter(frame => frame.method === "receipts.delete_attachments")
-  eq(deletions.map(frame => frame.params.selectors), [[{ ordinal: 1 }, { ordinal: 2 }]])
+  eq(deletions.map(frame => frame.params.selectors), [[{ ordinal: 1, include_global: true }, { ordinal: 2, include_global: true }]])
   eq(batch.attachments.length, 0)
   eq(fixture.state.gallery.images, [])
   eq(fixture.state.gallery_selection.ordinals, [])
@@ -2875,10 +2923,13 @@ test("Every worker module stays within 600 lines", () => {
   const dir = require("node:path").join(__dirname, "src")
   const modules = readdirSync(dir).filter(name => name.endsWith(".js"))
   assert(modules.length >= 11, `found ${modules.length} modules`)
+  let total = 0
   for (const name of modules) {
     const lines = readFileSync(`${dir}/${name}`, "utf8").split("\n").length - 1
     assert(lines <= 600, `src/${name} has ${lines} lines (limit 600)`)
+    total += lines
   }
+  assert(total <= 7450, `total src lines ${total} exceeds 7450`)
 })
 for (const scale of [1, 2]) test(`Full scale x${scale} recipes, offline adapters, parts, slot items and subjects stay under 60 KB`, () => {
   reset()
@@ -3914,6 +3965,374 @@ test("studio.save stores the model id a recipe names by id or display name and r
   fixture.catalog.models = fixture.catalog.models.filter(model => model.kind === "upscale")
   ok("save", { target: "recipe", path: "picked", recipe: { model: "image-z" } })
   eq(fixture.collections.recipes.picked.value.model, "image-z")
+})
+test("studio.query resident inverted index pages 2000 parts, intersects tokens, invalidates on conflicts/restarts and pages gallery", () => {
+  reset()
+  fixture.pagedDocs = true
+  const kinds = ["scene", "camera", "effect", "model_default", "fragment"]
+  for (let i = 0; i < 100; i++) put("subjects", `subj-${String(i).padStart(3, "0")}`, { schema: 1, id: `subj-${String(i).padStart(3, "0")}`, name: `Hero ${i}`, series: `Series ${i % 10}` })
+  for (let i = 0; i < 300; i++) put("recipes", `rec-${String(i).padStart(3, "0")}`, { schema: 1, id: `rec-${String(i).padStart(3, "0")}`, name: `Recipe ${i}`, model: "image-a", slots: [], defaults: {}, params: {} })
+  for (let i = 0; i < 2000; i++) {
+    const id = `part-${String(i).padStart(4, "0")}`, kind = kinds[i % 5]
+    const name = i === 10 || i === 11 ? "Tie Name" : `Part ${String(i).padStart(4, "0")}`
+    const positive = i === 12 ? `${"a".repeat(119)}🌈emoji_tail` : `tok_${i} padding_${"x".repeat(40)}`
+    put("blocks", id, { schema: 1, id, name, kind, overlayable: kind === "scene" || kind === "camera" || kind === "effect", positive, negative: "", slots: [], defaults: {}, subject_ids: i === 15 ? ["subj-007"] : [], model_families: kind === "model_default" ? ["full"] : [] })
+  }
+  const bigItems = Array.from({ length: 300 }, (_, i) => ({ id: `it-${String(i).padStart(3, "0")}`, label: `Item ${String(i).padStart(3, "0")}`, positive: `item_${i}`, blocks: i === 0 ? ["part-0004"] : [] }))
+  put("slots", "big-slot", { schema: 1, id: "big-slot", label: "Big Slot", shared: true, selection: "single", allow_none: false, default: ["it-000"], items: bigItems })
+  for (let i = 0; i < 150; i++) {
+    const file = `lora-${String(i).padStart(3, "0")}.safetensors`
+    if (i < 120) fixture.catalog.loras.push({ model: "image-a", name: file, sha256: `sha-${i}`, trigger_words: [`trig_${i}`] })
+    if (i >= 30) put("adapters", `ad-${String(i).padStart(3, "0")}`, { schema: 1, id: `ad-${String(i).padStart(3, "0")}`, file, label: i < 40 ? "" : `Adapter ${i}`, model: "image-a", default_scale: 0.8, prompt_sets: i < 40 ? [] : [{ id: "main", label: "Main", positive: `trig_${i}`, negative: "" }], default_sets: i < 40 ? [] : ["main"] })
+  }
+  const listCallsBefore = fixture.calls.filter(c => c.method === "docs.list").length
+  const seen = new Set(), pinned = ["part-0000", "part-1999"]
+  let cursor = null, pages = 0, firstPage = null
+  for (;;) {
+    const res = ok("query", { op: "collection", category: "parts", limit: 50, selected: pinned, ...(cursor ? { cursor } : {}) })
+    const parsedContent = JSON.parse(res.content)
+    eq(parsedContent.total, res.total)
+    if (!pages) {
+      firstPage = res
+      eq(res.total, 2000)
+      eq(res.pinned_selected.map(r => r.id), pinned)
+      eq(Object.values(res.group_counts).reduce((a, b) => a + b, 0), 2000)
+      for (const r of res.pinned_selected) seen.add(r.id)
+    } else eq(res.pinned_selected.length, 0)
+    for (const r of res.items) { assert(!seen.has(r.id), `dup ${r.id}`); seen.add(r.id) }
+    pages++; if (!res.has_more) { eq(res.next_cursor, null); break }
+    cursor = res.next_cursor
+  }
+  eq([seen.size, pages], [2000, 40])
+  assert(fixture.calls.filter(c => c.method === "docs.list").length - listCallsBefore > 6, "cold load must page docs.list")
+  // Changing selected invalidates cursor, while a plain workbench prompt edit does not.
+  bad("query", { op: "collection", category: "parts", limit: 50, selected: ["part-0001"], cursor: firstPage.next_cursor }, /cursor expired|does not match/i)
+  wb("prompt", { value: "draft only" })
+  eq(ok("query", { op: "collection", category: "parts", limit: 50, selected: pinned, cursor: firstPage.next_cursor }).items.length, 50)
+  // Inverted index tokens lookup, full positive (>120 chars) search, same-name cross-page cursor and emoji preview safe truncation.
+  const tie = ok("query", { op: "collection", category: "parts", query: "Tie Name" })
+  eq(tie.items.map(r => r.id), ["part-0010", "part-0011"])
+  const tieP1 = ok("query", { op: "collection", category: "parts", query: "Tie Name", limit: 1 })
+  eq([tieP1.items.map(r => r.id), tieP1.has_more], [["part-0010"], true])
+  const tieP2 = ok("query", { op: "collection", category: "parts", query: "Tie Name", limit: 1, cursor: tieP1.next_cursor })
+  eq([tieP2.items.map(r => r.id), tieP2.has_more], [["part-0011"], false])
+  const emojiHit = ok("query", { op: "collection", category: "parts", query: "part-0012" }).items[0]
+  assert(!/[\ud800-\udfff]$/.test(emojiHit.preview.replace(/…$/, "")), `split surrogate: ${emojiHit.preview}`)
+  eq(ok("query", { op: "collection", category: "parts", query: "emoji_tail" }).items.map(r => r.id), ["part-0012"])
+  eq(ok("query", { op: "collection", category: "parts", query: "Hero 7" }).items.map(r => r.id), ["part-0015"])
+  // Verify STUDIO_INDEX.tokens is actually consulted (removing token from postings hides it from text query).
+  const savedTok = STUDIO_INDEX.tokens.get("1998")
+  STUDIO_INDEX.tokens.delete("1998")
+  eq(ok("query", { op: "collection", category: "parts", query: "1998" }).total, 0)
+  STUDIO_INDEX.tokens.set("1998", savedTok)
+  eq(ok("query", { op: "collection", category: "parts", query: "1998" }).items.map(r => r.id), ["part-1998"])
+  // Picker, scale counts, unregistered adapter detail and workbench adapter_overrides cursor invalidation.
+  const addable = ok("query", { op: "picker", scope: "add_part", model: "image-a", limit: 10 })
+  eq(addable.total, 1200)
+  assert(addable.items.every(r => r.kind !== "fragment" && r.kind !== "model_default"))
+  let slotCount = 0, sc = null
+  do { const r = ok("query", { op: "picker", scope: "slot", slot_id: "big-slot", limit: 100, ...(sc ? { cursor: sc } : {}) }); slotCount += r.items.length; sc = r.next_cursor } while (sc)
+  eq(slotCount, 300)
+  eq(ok("query", { op: "collection", category: "recipes", limit: 5 }).total, 300)
+  eq(ok("query", { op: "collection", category: "subjects", limit: 5 }).total, 100)
+  eq(ok("query", { op: "collection", category: "adapters", filter: { file_missing: true }, limit: 50 }).total, 30)
+  eq(ok("query", { op: "collection", category: "adapters", filter: { unregistered: true }, limit: 50 }).total, 32)
+  const unregDetail = ok("query", { op: "detail", category: "adapters", id: "lora-000.safetensors" })
+  eq(unregDetail.asset.file, "lora-000.safetensors")
+  const adUses1 = ok("query", { op: "collection", category: "adapters", sort: "uses", limit: 5 })
+  wb("set_adapter", { file: "lora-000.safetensors", value: { scale: 0.5 } })
+  bad("query", { op: "collection", category: "adapters", sort: "uses", limit: 5, cursor: adUses1.next_cursor }, /cursor expired/i)
+  // Incremental index update on commit, real CAS conflict invalidation and restart invalidation.
+  ok("save", { target: "block", path: "part-2000", block: { name: "Part 2000", kind: "scene", positive: "fresh" } })
+  const listCallsAfterSave = fixture.calls.filter(c => c.method === "docs.list").length
+  const afterSavePage = ok("query", { op: "collection", category: "parts", limit: 5 })
+  eq(afterSavePage.total, 2001)
+  eq(fixture.calls.filter(c => c.method === "docs.list").length, listCallsAfterSave)
+  bad("query", { op: "collection", category: "parts", cursor: firstPage.next_cursor }, /cursor expired/i)
+  // Real CAS conflict on docs.batch invalidates index and picks up concurrent edits on retry.
+  fixture.conflictsRemaining = 1
+  fixture.collections.blocks["part-0001"].value.positive = "concurrent_token_xyz"
+  fixture.collections.blocks["part-0001"].rev++
+  ok("save", { target: "block", path: "part-2001", block: { name: "Part 2001", kind: "scene", positive: "after_cas" } })
+  const afterCas = ok("query", { op: "collection", category: "parts", query: "concurrent_token_xyz" })
+  eq(afterCas.items.map(r => r.id), ["part-0001"])
+  bad("query", { op: "collection", category: "parts", limit: 5, cursor: afterSavePage.next_cursor }, /cursor expired/i)
+  const det = ok("query", { op: "detail", category: "parts", id: "part-0004" })
+  assert(det.used_by.some(u => (u.label ?? "").includes("Big Slot")), JSON.stringify(det.used_by))
+  // Gallery query with global task receipt (task_id + include_global + before_task_id), 2 MiB mid-receipt split and 1024+ sparse scan.
+  fixture.receiptSplitAt = 2
+  fixture.media = [
+    { task_id: "task-02", created_ms: 1700000000000, attachments: [
+      { blob_hash: "b1", mime: "image/png", pinned: true, meta: { ordinal: 1, result: { effective: { model: "image-a", prompt: "neon rain" } }, provenance: { recipe_id: "rec-000", recipe_name: "Recipe 0" } } },
+      { blob_hash: "b2", mime: "image/png", pinned: false, meta: { ordinal: 2, result: { effective: { model: "image-a", prompt: "neon sun" } }, provenance: { recipe_id: "rec-000", recipe_name: "Recipe 0" } } },
+      { blob_hash: "b3", mime: "image/png", pinned: false, meta: { ordinal: 3, result: { effective: { model: "image-a", prompt: "neon fog" } }, provenance: { recipe_id: "rec-000", recipe_name: "Recipe 0" } } },
+    ] },
+    { call_node_id: 10, created_ms: 1699900000000, session_uid: "s1", attachments: [
+      { blob_hash: "b4", mime: "image/png", pinned: true, meta: { ordinal: 4, result: { effective: { model: "image-a", prompt: "neon chat" } }, provenance: { recipe_id: "rec-000", recipe_name: "Recipe 0" } } },
+    ] },
+  ]
+  const gAll = []
+  let gc = null
+  do {
+    const gp = ok("query", { op: "gallery", query: "neon", limit: 1, ...(gc ? { cursor: gc } : {}) })
+    eq(gp.has_more, Boolean(gp.next_cursor))
+    gAll.push(...gp.items.map(i => `${i.source}:${i.blob_hash}`))
+    if (!gc) bad("query", { op: "gallery", query: "other", limit: 1, cursor: gp.next_cursor }, /cursor expired|does not match/i)
+    gc = gp.next_cursor
+  } while (gc)
+  eq(gAll, ["studio:b1", "studio:b2", "studio:b3", "chat:b4"])
+  eq(ok("query", { op: "gallery", source: "studio" }).items.map(i => i.blob_hash), ["b1", "b2", "b3"])
+  eq(ok("query", { op: "gallery", source: "chat", kept: true }).items.map(i => i.blob_hash), ["b4"])
+  // Verify chat tool receipts.list / lookup never pass include_global: true.
+  const chatCallsBefore = fixture.calls.length
+  ok("read", { section: "images" }, "agent", "s1")
+  const chatListCall = fixture.calls.slice(chatCallsBefore).find(c => c.method === "receipts.list")
+  eq([chatListCall.params.session_uid, Boolean(chatListCall.params.include_global)], ["s1", false])
+  // gallery_dismiss accepts both positive integer call_node_id and string task_id (rejecting '|' or >64 chars).
+  wb("gallery_dismiss", { value: 42 })
+  wb("gallery_dismiss", { value: "task-failed-01" })
+  eq(fixture.state.gallery.dismissed_keys, "|42|task-failed-01|")
+  bad("workbench", { op: "gallery_dismiss", value: "bad|id" }, /Receipt id/i, "ui")
+  bad("workbench", { op: "gallery_dismiss", value: "x".repeat(65) }, /Receipt id/i, "ui")
+  fixture.receiptSplitAt = null
+  // Sparse gallery: 1030 non-matching receipts before 1 matching receipt.
+  fixture.media = Array.from({ length: 1031 }, (_, i) => ({
+    call_node_id: 2000 - i, created_ms: 1700000000000 - i * 1000, session_uid: null,
+    attachments: [{ blob_hash: `sp-${i}`, mime: "image/png", pinned: false, meta: { ordinal: i + 1, result: { effective: { model: "image-a", prompt: i === 1030 ? "rare_needle" : "common" } }, provenance: { recipe_id: "rec-000", recipe_name: "Recipe 0" } } }],
+  }))
+  const sp1 = ok("query", { op: "gallery", query: "rare_needle", limit: 10 })
+  eq([sp1.items.length, sp1.has_more, Boolean(sp1.next_cursor)], [0, true, true])
+  const sp2 = ok("query", { op: "gallery", query: "rare_needle", limit: 10, cursor: sp1.next_cursor })
+  eq([sp2.items.map(i => i.blob_hash), sp2.has_more, sp2.next_cursor], [["sp-1030"], false, null])
+})
+
+test("block kinds, Show in Create double-toggle, model_default switching and non-overlayable part rejection", () => {
+  reset()
+  ok("save", { target: "block", path: "md-a", block: { name: "Full Default", kind: "model_default", position: "first", positive: "masterpiece", model_families: ["full"] } })
+  ok("save", { target: "block", path: "md-b", block: { name: "Fixed Default", kind: "model_default", position: "last", positive: "turbo_tail", model_families: ["fixed"] } })
+  ok("save", { target: "block", path: "frag-1", block: { name: "Frag", kind: "fragment", positive: "silver hair" } })
+  ok("save", { target: "block", path: "scene-1", block: { name: "Rain", kind: "effect", positive: "raindrops" } })
+  bad("workbench", { op: "add_part", value: "frag-1" }, /cannot be added/i, "ui")
+  bad("workbench", { op: "add_part", value: "md-a" }, /cannot be added/i, "ui")
+  bad("workbench", { op: "set_part", path: "part:new", value: "frag-1" }, /cannot be added/i, "ui")
+  bad("plan", { base: "defaults", overlays: ["md-a"] }, /cannot be added/i)
+  // Show in Create double-toggle keeps kind and overlayable in sync.
+  wb("edit_field", { target: "block", id: "scene-1", field: "show_in_create", value: false })
+  eq([fixture.collections.blocks["scene-1"].value.kind, fixture.collections.blocks["scene-1"].value.overlayable], ["fragment", false])
+  wb("edit_field", { target: "block", id: "scene-1", field: "show_in_create", value: true })
+  eq([fixture.collections.blocks["scene-1"].value.kind, fixture.collections.blocks["scene-1"].value.overlayable], ["scene", true])
+  // model_default applies by model family and switches cleanly.
+  wb("prompt", { value: "portrait" })
+  eq(fixture.state.workbench.positive, "masterpiece, portrait")
+  wb("set_param", { field: "model", value: "image-b" })
+  eq(fixture.state.workbench.positive, "portrait, turbo_tail")
+})
+
+test("slot item shared fragments, after_positive without blocks, make_own_copy dedupe and studio.save validation", () => {
+  reset()
+  ok("save", { target: "block", path: "f1", block: { name: "F1", kind: "fragment", positive: "silver hair", negative: "bad hair" } })
+  ok("save", { target: "slot", path: "looks", block: undefined, slot: { label: "Looks", shared: true, selection: "single", allow_none: false, default: ["a"], items: [
+    { id: "a", label: "A", positive: "alice", blocks: ["f1", "f1"], after_positive: "tail_a" },
+    { id: "b", label: "B", positive: "bob", after_positive: "tail_b_only" },
+  ] } })
+  bad("save", { target: "slot", path: "bad-slot", slot: { label: "Bad", shared: true, items: [{ id: "x", label: "X", blocks: ["missing-block"] }] } }, /missing part/i)
+  bad("save", { target: "block", path: "bad-kind", block: { name: "Bad", kind: "bogus" } }, /Invalid part kind/i)
+  ok("save", { target: "recipe", path: "r1", recipe: { name: "R1", model: "image-a", slots: [{ slot_id: "looks", mount_id: "looks" }] } })
+  wb("switch", { value: "r1" })
+  eq(fixture.state.workbench.positive, "alice, silver hair, tail_a")
+  wb("set_pick", { path: "looks", value: ["b"] })
+  eq(fixture.state.workbench.positive, "bob, tail_b_only")
+  // make_own_copy deduplicates shared fragments by block id.
+  wb("make_own_copy", { path: "looks=a" })
+  const itemA = fixture.collections.slots.looks.value.items.find(i => i.id === "a")
+  eq([itemA.blocks, itemA.after_positive, itemA.positive], [undefined, undefined, "alice, silver hair, tail_a"])
+})
+
+test("cross-subject switch prevents same-id bleed, preserves shared includes and prunes exited source adapters", () => {
+  reset()
+  put("slots", "shared-outfits", { schema: 1, id: "shared-outfits", label: "Shared Outfits", shared: true, selection: "single", allow_none: false, default: ["hoodie"], items: [{ id: "hoodie", label: "Hoodie", positive: "oversized hoodie" }] })
+  put("slots", "look-a", { schema: 1, id: "look-a", label: "Look", shared: true, include_slots: ["shared-outfits"], selection: "single", allow_none: false, default: ["casual"], items: [
+    { id: "casual", label: "A Casual", positive: "alice casual", loras: [{ file: "mix.safetensors", scale: 0.7 }] },
+    { id: "formal", label: "A Formal", positive: "alice formal" },
+  ] })
+  put("slots", "look-b", { schema: 1, id: "look-b", label: "Look", shared: true, include_slots: ["shared-outfits"], selection: "single", allow_none: false, default: ["default-b"], items: [
+    { id: "default-b", label: "B Default", positive: "bob default" },
+    { id: "formal", label: "B Formal", positive: "bob formal" },
+  ] })
+  put("recipes", "alice", { schema: 1, id: "alice", name: "Alice", model: "image-a", slots: [{ slot_id: "look-a", mount_id: "look" }], defaults: {}, params: {} })
+  put("recipes", "bob", { schema: 1, id: "bob", name: "Bob", model: "image-a", slots: [{ slot_id: "look-b", mount_id: "look" }], defaults: {}, params: {} })
+  wb("switch", { value: "alice" })
+  // preview_look + 2-axis weights/words + source vs standalone LoRA pruning across switch & Untitled.
+  const pv = ok("query", { op: "preview_look", path: "look", item_id: "formal" })
+  assert(pv.removes.adapters.some(a => a.file === "mix.safetensors") && pv.brings.words.includes("alice formal"))
+  wb("set_adapter", { file: "mix.safetensors", value: { scale: 0.45, weights: false } })
+  assert(fixture.state.workbench.positive.includes("file triggers"))
+  // Stateless plan or Compare sweep changing picks must NOT resurrect exited from_source LoRA override.
+  const statelessSwap = ok("plan", { base: "workbench", picks: { look: "formal" } })
+  assert(!statelessSwap.positive.includes("file triggers"), "exited from_source LoRA must not resurrect in stateless plan")
+  wb("set_adapter", { file: "raw.safetensors", value: { scale: 0.6 } })
+  // Switching to Untitled with no explicit picks must still prune exited source LoRA and keep standalone LoRA.
+  wb("switch", { value: "-untitled" })
+  assert(!fixture.collections.workbench.stage.value.adapter_overrides["mix.safetensors"], "source LoRA must prune on switch to Untitled")
+  assert(fixture.collections.workbench.stage.value.adapter_overrides["raw.safetensors"]?.standalone, "standalone LoRA persists")
+  // remove_adapter on absent file is a no-op (does not inject ghost tombstone).
+  wb("remove_adapter", { file: "mix.safetensors" })
+  assert(!fixture.collections.workbench.stage.value.adapter_overrides["mix.safetensors"])
+  // Cross-subject switch: Alice's 'formal' must NOT bleed into Bob's exclusive 'formal'.
+  wb("switch", { value: "alice" })
+  wb("set_pick", { path: "look", value: ["formal"] })
+  wb("switch", { value: "bob" })
+  assert(fixture.state.workbench.positive.includes("bob default") && !fixture.state.workbench.positive.includes("bob formal"))
+  assert(fixture.collections.workbench.stage.value.switch_notes.look)
+  // Shared include_slots item carries over across subjects.
+  wb("switch", { value: "alice" })
+  wb("set_pick", { path: "look", value: ["shared-outfits:hoodie"] })
+  wb("switch", { value: "bob" })
+  assert(fixture.state.workbench.positive.includes("oversized hoodie"))
+})
+
+test("reset_stage, clear_draft and stage_undo enforce single-use and revision checks", () => {
+  reset()
+  put("slots", "s1", { schema: 1, id: "s1", label: "Look", shared: true, selection: "single", allow_none: false, default: ["a"], items: [{ id: "a", label: "A", positive: "pa" }, { id: "b", label: "B", positive: "pb" }] })
+  put("recipes", "r1", { schema: 1, id: "r1", name: "R1", model: "image-a", slots: [{ slot_id: "s1", mount_id: "look" }], defaults: {}, params: {} })
+  wb("switch", { value: "r1" })
+  wb("prompt", { value: "KEEP_POS" })
+  wb("negative", { value: "KEEP_NEG" })
+  wb("set_pick", { path: "look", value: ["b"] })
+  const rs = wb("reset_stage")
+  const rsJson = JSON.parse(rs.content)
+  eq(Object.keys(rsJson.undo).sort(), ["args", "label", "tool"])
+  eq([fixture.state.workbench.run_positive, fixture.state.workbench.run_negative], ["KEEP_POS", "KEEP_NEG"])
+  assert(fixture.state.workbench.positive.includes("pa"))
+  ok("workbench", rsJson.undo.args, "ui")
+  assert(fixture.state.workbench.positive.includes("pb"))
+  bad("workbench", rsJson.undo.args, /already used/i, "ui")
+  // Post-edit rev mismatch rejects stale stage_undo token.
+  const cd = wb("clear_draft")
+  eq([fixture.state.workbench.run_positive, fixture.state.workbench.run_negative], ["", ""])
+  wb("prompt", { value: "INTERVENING_EDIT" })
+  bad("workbench", JSON.parse(cd.content).undo.args, /Stage changed since then/i, "ui")
+})
+
+test("continue_as_it_was restores provenance losslessly without duplicating LoRA words while continue_current falls back on deleted required items", () => {
+  reset()
+  put("blocks", "frag-hair", { schema: 1, id: "frag-hair", name: "Hair Frag", kind: "fragment", positive: "silver hair", negative: "bad hair" })
+  put("blocks", "ov-scene", { schema: 1, id: "ov-scene", name: "Scene", kind: "scene", overlayable: true, positive: "old rain", negative: "dry" })
+  put("slots", "look-a", { schema: 1, id: "look-a", label: "Look", shared: true, selection: "single", allow_none: false, default: ["fallback"], items: [
+    { id: "fallback", label: "Fallback", positive: "alice fallback" },
+    { id: "casual", label: "Casual", positive: "alice casual", blocks: ["frag-hair"], after_positive: "after_tail", loras: [{ file: "mix.safetensors", scale: 0.8 }] },
+  ] })
+  put("recipes", "alice", { schema: 1, id: "alice", name: "Alice", model: "image-a", slots: [{ slot_id: "look-a", mount_id: "look" }], defaults: {}, params: { upscale: "upscale-a" } })
+  wb("switch", { value: "alice" })
+  wb("set_pick", { path: "look", value: ["casual"] })
+  wb("add_part", { value: "ov-scene" })
+  const firstGen = ok("generate", { base: "workbench", params: { seed: 5 } }, "ui")
+  const origPrompt = firstGen.backend_task.items[0].request.prompt
+  eq(firstGen.backend_task.items[0].request.post_processors, [{ type: "upscale", weights: "upscale-a" }])
+  const imgRef = receiptFrom(firstGen.backend_task.items[0], 1)
+  // Unchanged library must report changed_since == [].
+  const cUnchanged = wb("continue_as_it_was", { image: imgRef })
+  eq(JSON.parse(cUnchanged.content).changed_since, [])
+  eq(fixture.state.workbench.positive, origPrompt)
+  // Mutate fragment, overlay negative, and delete picked required item: continue_as_it_was stays lossless, continue_current falls back cleanly.
+  ok("save", { target: "block", path: "frag-hair", block: { positive: "golden hair", negative: "ugly hair" } })
+  ok("save", { target: "block", path: "ov-scene", block: { positive: "new storm", negative: "very dry" } })
+  ok("delete", { target: "item", path: "look-a=casual" })
+  const cOld = wb("continue_as_it_was", { image: imgRef })
+  const cOldJson = JSON.parse(cOld.content)
+  assert(cOldJson.changed_since.some(c => c.id === "frag-hair" && c.field === "positive" && c.status === "changed"))
+  assert(cOldJson.changed_since.some(c => c.id === "ov-scene" && c.field === "negative" && c.status === "changed"))
+  assert(cOldJson.changed_since.some(c => c.id === "look-a=casual" && c.status === "deleted"))
+  eq(fixture.state.workbench.positive, origPrompt)
+  wb("continue_current", { image: imgRef })
+  eq(fixture.state.workbench.positive, "alice fallback, new storm")
+  eq(fixture.collections.workbench.stage.value.orphaned_picks, [])
+  // skip_upscale_once: preserved across plan/preview, ignored by agent, consumed on 1st valid UI generate, restored on 2nd UI generate.
+  wb("skip_upscale_once", { value: true })
+  ok("plan", { base: "workbench" }, "ui")
+  eq(fixture.state.workbench.skip_upscale_once, true)
+  const agentGen = ok("generate", { base: "workbench", params: { seed: 6 } }, "agent")
+  eq(agentGen.backend_task.items[0].request.post_processors, [{ type: "upscale", weights: "upscale-a" }])
+  const gen1 = ok("generate", { base: "workbench", params: { seed: 7 } }, "ui")
+  eq(gen1.backend_task.items[0].request.post_processors, undefined)
+  eq(fixture.state.workbench.skip_upscale_once, false)
+  const gen2 = ok("generate", { base: "workbench", params: { seed: 8 } }, "ui")
+  eq(gen2.backend_task.items[0].request.post_processors, [{ type: "upscale", weights: "upscale-a" }])
+})
+
+test("fill_preview and fill_apply preserve existing prompt_sets, set default_sets for unregistered files and skip concurrently filled labels", () => {
+  reset()
+  const fpUnreg = ok("query", { op: "fill_preview", ids: ["mix.safetensors"] })
+  eq(fpUnreg.entries.length, 1)
+  const faUnreg = wb("fill_apply", { value: fpUnreg.entries })
+  assert(JSON.parse(faUnreg.content).applied >= 2)
+  const created = Object.values(fixture.collections.adapters).find(d => d.value.file === "mix.safetensors").value
+  eq(created.default_sets, ["triggers"])
+  // Existing adapter with negative-only prompt_set must preserve negative and label when fill_apply fills trigger_words.
+  ok("save", { target: "adapter", path: "raw-manual", adapter: {
+    file: "raw.safetensors", label: "Manual Raw", model: "image-a",
+    prompt_sets: [{ id: "triggers", label: "Custom Trig", positive: "", negative: "keep_neg" }],
+    default_sets: ["triggers"],
+  } })
+  const fpExisting = ok("query", { op: "fill_preview", ids: ["raw-manual"] })
+  wb("fill_apply", { value: fpExisting.entries })
+  const updatedRaw = fixture.collections.adapters["raw-manual"].value
+  eq([updatedRaw.prompt_sets[0].label, updatedRaw.prompt_sets[0].negative], ["Custom Trig", "keep_neg"])
+  assert(updatedRaw.prompt_sets[0].positive.includes("raw triggers"))
+  // Re-applying stale preview reports already_filled conflict.
+  const faRace = wb("fill_apply", { value: fpExisting.entries })
+  assert(JSON.parse(faRace.content).conflicts.some(c => c.field === "trigger_words" && c.reason === "already_filled"))
+})
+
+test("kept_byte_len tracks multi-byte UTF-8 and trailing-comma byte ranges, 3-anchor auto_attach and fixed sampling stripping", () => {
+  reset()
+  put("blocks", "ov-rain", { schema: 1, id: "ov-rain", name: "Rain", kind: "effect", overlayable: true, positive: "raindrops,", negative: "" })
+  put("slots", "auto-pre", { schema: 1, id: "auto-pre", label: "AutoPre", shared: true, auto_attach: { scope: "all", default_none: true, anchor: "before_prompt" }, selection: "single", allow_none: true, default: [], items: [{ id: "p1", label: "P1", positive: "ANCHOR_PRE" }] })
+  put("slots", "auto-ov", { schema: 1, id: "auto-ov", label: "AutoOv", shared: true, auto_attach: { scope: "all", default_none: true, anchor: "overlays" }, selection: "single", allow_none: true, default: [], items: [{ id: "o1", label: "O1", positive: "ANCHOR_OV" }] })
+  put("slots", "auto-tail", { schema: 1, id: "auto-tail", label: "AutoTail", shared: true, auto_attach: { scope: "all", default_none: true, anchor: "tail" }, selection: "single", allow_none: true, default: [], items: [{ id: "t1", label: "T1", positive: "ANCHOR_TAIL" }] })
+  put("recipes", "r1", { schema: 1, id: "r1", name: "R1", model: "image-a", slots: [], defaults: {}, params: { steps: 24, cfg: 4, sampler: "euler" } })
+  wb("switch", { value: "r1" })
+  wb("add_part", { value: "ov-rain" })
+  wb("prompt", { value: "中文🌈片段" })
+  wb("set_pick", { path: "auto-pre", value: ["p1"] })
+  wb("set_pick", { path: "auto-ov", value: ["o1"] })
+  wb("set_pick", { path: "auto-tail", value: ["t1"] })
+  // Order: anchor=before_prompt -> overlays ("raindrops,") -> anchor=overlays -> run_prompt -> anchor=tail.
+  const pos = fixture.state.workbench.positive
+  eq(pos, "ANCHOR_PRE, raindrops, ANCHOR_OV, 中文🌈片段, ANCHOR_TAIL")
+  // Trailing comma stripped from "raindrops," must adjust its byte_end so byte slice matches ground truth.
+  const utf8Bytes = str => {
+    const out = []
+    for (const ch of str) {
+      const cp = ch.codePointAt(0)
+      if (cp < 0x80) out.push(cp)
+      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f))
+      else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f))
+      else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f))
+    }
+    return out
+  }
+  const posBytes = utf8Bytes(pos)
+  for (const row of fixture.state.workbench.build.filter(r => r.channel === "positive" && r.byte_start != null)) {
+    eq(posBytes.slice(row.byte_start, row.byte_end), utf8Bytes(row.text.replace(/[ \t]*,[ \t]*$/, "")))
+  }
+  // Silent unlimited model has null kept_byte_len while a truncated model marks the UTF-8 byte boundary.
+  eq(fixture.state.workbench.kept_byte_len, null)
+  const runRow = fixture.state.workbench.build.find(r => r.label === "This run")
+  fixture.planIssues = [{ severity: "warning", pointer: "/prompt", code: "prompt_truncated", message: "Prompt truncated", kept_byte_len: runRow.byte_start + 10 }]
+  wb("set_param", { field: "seed", value: 42 })
+  eq(fixture.state.workbench.kept_byte_len, runRow.byte_start + 10)
+  const cutRow = fixture.state.workbench.build.find(r => r.label === "This run")
+  eq([cutRow.cut_from_byte, cutRow.truncated], [10, false])
+  assert(fixture.state.workbench.build.some(r => r.label.includes("AutoTail") && r.truncated === true))
+  fixture.planIssues = null
+  // Switching to fixed-sampling model strips steps/cfg/sampler from request.
+  wb("set_param", { field: "model", value: "image-b" })
+  const planFixed = ok("plan", { base: "workbench" })
+  assert(planFixed.positive.includes("中文🌈片段"))
+  const genFixed = ok("generate", { base: "workbench" })
+  const reqFixed = genFixed.backend_task.items[0].request
+  eq([reqFixed.steps, reqFixed.cfg, reqFixed.sampler], [undefined, undefined, undefined])
 })
 print(`1..${reports.length}`)
 if (failures.length) throw new Error(failures.join("\n"))

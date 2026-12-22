@@ -170,6 +170,23 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     }
                     let collection: &str = decode(&params["collection"])?;
                     if method == "docs.list" {
+                        let after_key = match params.get("after_key") {
+                            None | Some(Value::Null) => None,
+                            Some(value) => Some(decode::<&str>(value)?),
+                        };
+                        let max_bytes = match params.get("max_bytes") {
+                            None | Some(Value::Null) => None,
+                            Some(value) => Some(decode::<u64>(value)?.clamp(1024, 2 * 1024 * 1024) as usize),
+                        };
+                        if after_key.is_some() || max_bytes.is_some() {
+                            let (items, next_key) = docs
+                                .list_collection_page(collection, after_key, max_bytes.unwrap_or(128 * 1024))
+                                .map_err(rpc)?;
+                            let rows: Vec<_> = items.into_iter()
+                                .map(|(key, doc)| json!({"key": key, "rev": doc.rev, "value": doc.value}))
+                                .collect();
+                            return Ok(json!({"items": rows, "next_key": next_key}));
+                        }
                         return Ok(json!(docs.list_collection(collection).map_err(rpc)?));
                     }
                     let name = decode(&params["key"])?;

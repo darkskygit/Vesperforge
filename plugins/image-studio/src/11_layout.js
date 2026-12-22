@@ -121,17 +121,7 @@ function layoutNoteFor(layoutExecution, model, modelId) {
 }
 
 function joinSegmentList(list, channel) {
-  let acc = ""
-  let hasAny = false
-  for (const row of list) {
-    if (row.channel !== channel || row.deduped) continue
-    const seg = row.full_text ?? row.text
-    if (!seg || !seg.trim()) continue
-    if (!hasAny) { acc = seg; hasAny = true }
-    else if (row.join_before == null) acc = acc.replace(/[ \t]*,[ \t]*$/, "") + ", " + seg
-    else acc = acc + row.join_before + seg
-  }
-  return acc
+  return joinSegmentListWithRanges(list, channel)
 }
 
 function effectiveAspectRatio(params, model) {
@@ -375,6 +365,7 @@ function resolveOverlayIds(data, list) {
   const seen = new Set()
   for (const raw of list) {
     const block = assetPath(data, raw, "block").doc.value
+    if (blockKind(block) === "model_default") fail(`Part '${block.name}' (model_default) cannot be added as a scene/camera/effect part`)
     if (seen.has(block.id)) fail(`Part '${block.name}' is already added`)
     seen.add(block.id)
     out.push(block.id)
@@ -464,6 +455,9 @@ function buildRowsFromResolved(resolved) {
     key: `word-${index}`, channel: row.channel, label: row.label, text: row.text,
     badge: row.badge ?? (row.once ? "once" : row.pinned ? "pinned" : null),
     once: Boolean(row.once), deduped: Boolean(row.deduped), depth: row.depth ?? 0, route: row.route ?? "",
+    ...(row.byte_start != null ? { byte_start: row.byte_start, byte_end: row.byte_end } : {}),
+    ...(row.truncated != null ? { truncated: row.truncated } : {}),
+    ...(row.cut_from_byte != null ? { cut_from_byte: row.cut_from_byte } : {}),
     ...(row.caption ? { caption: true } : {}), ...(row.pinned ? { pinned: true } : {}),
   }))
 }

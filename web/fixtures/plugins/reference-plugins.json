@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "55ad317210a3895ca22f2df57c69cfa17d6b352a20db7fa7b74675a69105080d",
+      "content_hash": "e8c7f73efd85efd92bf0debd4d5cf7cd17aee5b35f64d5520861334d19b9f3f1",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -445,6 +445,12 @@
                   "id": {
                     "type": "string"
                   },
+                  "ids": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
                   "image": {
                     "type": "string"
                   },
@@ -457,8 +463,24 @@
                   "target": {
                     "type": "string"
                   },
+                  "token": {
+                    "type": "string"
+                  },
                   "value": {}
                 },
+                "required": [
+                  "op"
+                ],
+                "type": "object"
+              },
+              "ui_only": true
+            },
+            {
+              "class": "read",
+              "description": "Query indexed assets, pickers, look previews, details, fill previews or gallery.",
+              "name": "studio.query",
+              "parameters": {
+                "additionalProperties": true,
                 "required": [
                   "op"
                 ],
@@ -486,7 +508,9 @@
             "src/08_stage.js",
             "src/09_blocks.js",
             "src/10_subjects.js",
-            "src/11_layout.js"
+            "src/11_layout.js",
+            "src/12_index.js",
+            "src/13_v2_domain.js"
           ],
           "kind": "js_worker"
         },
@@ -9339,6 +9363,7 @@
               "severity": "error"
             }
           ],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": false,
@@ -9369,6 +9394,7 @@
           "sampling_modified": false,
           "sampling_summary": "Random · 1 image · 24 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "Enter a prompt or choose a slot with words",
           "vary_options": [],
           "vary_targets": [
@@ -9442,7 +9468,8 @@
                 "session_uid": "studio-fixture",
                 "summary": {
                   "session_title": "Studio session"
-                }
+                },
+                "task_id": null
               },
               "width": 3840
             },
@@ -9480,7 +9507,8 @@
                 "session_uid": "studio-fixture",
                 "summary": {
                   "session_title": "Studio session"
-                }
+                },
+                "task_id": null
               },
               "width": 896
             }
@@ -9814,7 +9842,8 @@
                 "session_uid": "studio-fixture",
                 "summary": {
                   "session_title": "Studio session"
-                }
+                },
+                "task_id": null
               },
               "width": 1600
             },
@@ -9852,7 +9881,8 @@
                 "session_uid": "studio-fixture",
                 "summary": {
                   "session_title": "Studio session"
-                }
+                },
+                "task_id": null
               },
               "width": 1080
             },
@@ -9890,7 +9920,8 @@
                 "session_uid": "studio-fixture",
                 "summary": {
                   "session_title": "Studio session"
-                }
+                },
+                "task_id": null
               },
               "width": 896
             }
@@ -10263,6 +10294,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 18,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10270,10 +10303,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:pinned",
-              "text": "editorial portrait"
+              "text": "editorial portrait",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 37,
+              "byte_start": 20,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10281,10 +10317,13 @@
               "label": "Style · Analogue",
               "once": false,
               "route": "item:style=analogue",
-              "text": "warm colour grade"
+              "text": "warm colour grade",
+              "truncated": false
             },
             {
               "badge": "Window light",
+              "byte_end": 54,
+              "byte_start": 39,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10292,7 +10331,8 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "soft film grain"
+              "text": "soft film grain",
+              "truncated": false
             },
             {
               "badge": "pinned",
@@ -10308,6 +10348,8 @@
             },
             {
               "badge": "pinned",
+              "byte_end": 67,
+              "byte_start": 56,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10316,10 +10358,13 @@
               "once": false,
               "pinned": true,
               "route": "item:character=mira",
-              "text": "silver hair"
+              "text": "silver hair",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 79,
+              "byte_start": 69,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10328,10 +10373,13 @@
               "once": false,
               "pinned": true,
               "route": "adapter:film",
-              "text": "amber eyes"
+              "text": "amber eyes",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "negative",
               "deduped": false,
               "depth": 0,
@@ -10344,6 +10392,8 @@
             },
             {
               "badge": null,
+              "byte_end": 97,
+              "byte_start": 81,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10351,10 +10401,13 @@
               "label": "Outfit · Winter coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "coarse wool coat"
+              "text": "coarse wool coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 113,
+              "byte_start": 99,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -10362,10 +10415,13 @@
               "label": "Hat · Beret",
               "once": false,
               "route": "item:hat=beret",
-              "text": "burgundy beret"
+              "text": "burgundy beret",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 130,
+              "byte_start": 115,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -10373,10 +10429,13 @@
               "label": "Emblem · Star",
               "once": false,
               "route": "item:emblem=star",
-              "text": "gold embroidery"
+              "text": "gold embroidery",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 146,
+              "byte_start": 132,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -10384,10 +10443,13 @@
               "label": "Action · Reading",
               "once": false,
               "route": "item:action=reading",
-              "text": "holding a book"
+              "text": "holding a book",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 180,
+              "byte_start": 148,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10395,7 +10457,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             }
           ],
           "build_summary": "10 sources · 180 chars",
@@ -10519,6 +10582,7 @@
               "severity": "error"
             }
           ],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -10717,6 +10781,7 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 99 steps",
           "show_notes": true,
+          "skip_upscale_once": false,
           "summary": "This model accepts at most 50 steps",
           "vary_options": [],
           "vary_targets": [
@@ -10827,6 +10892,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 18,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10834,10 +10901,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:pinned",
-              "text": "editorial portrait"
+              "text": "editorial portrait",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 37,
+              "byte_start": 20,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10845,10 +10915,13 @@
               "label": "Style · Analogue",
               "once": false,
               "route": "item:style=analogue",
-              "text": "warm colour grade"
+              "text": "warm colour grade",
+              "truncated": false
             },
             {
               "badge": "Window light",
+              "byte_end": 54,
+              "byte_start": 39,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10856,7 +10929,8 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "soft film grain"
+              "text": "soft film grain",
+              "truncated": false
             },
             {
               "badge": "pinned",
@@ -10872,6 +10946,8 @@
             },
             {
               "badge": "pinned",
+              "byte_end": 67,
+              "byte_start": 56,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10880,10 +10956,13 @@
               "once": false,
               "pinned": true,
               "route": "item:character=mira",
-              "text": "silver hair"
+              "text": "silver hair",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 79,
+              "byte_start": 69,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10892,10 +10971,13 @@
               "once": false,
               "pinned": true,
               "route": "adapter:film",
-              "text": "amber eyes"
+              "text": "amber eyes",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "negative",
               "deduped": false,
               "depth": 0,
@@ -10908,6 +10990,8 @@
             },
             {
               "badge": null,
+              "byte_end": 97,
+              "byte_start": 81,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10915,10 +10999,13 @@
               "label": "Outfit · Winter coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "coarse wool coat"
+              "text": "coarse wool coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 113,
+              "byte_start": 99,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -10926,10 +11013,13 @@
               "label": "Hat · Beret",
               "once": false,
               "route": "item:hat=beret",
-              "text": "burgundy beret"
+              "text": "burgundy beret",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 130,
+              "byte_start": 115,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -10937,10 +11027,13 @@
               "label": "Emblem · Star",
               "once": false,
               "route": "item:emblem=star",
-              "text": "gold embroidery"
+              "text": "gold embroidery",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 146,
+              "byte_start": 132,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -10948,10 +11041,13 @@
               "label": "Action · Reading",
               "once": false,
               "route": "item:action=reading",
-              "text": "holding a book"
+              "text": "holding a book",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 180,
+              "byte_start": 148,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -10959,7 +11055,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             }
           ],
           "build_summary": "10 sources · 180 chars",
@@ -11080,6 +11177,7 @@
           "fixed_message": null,
           "generate_label": "Generate 2",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 2,
           "modified": true,
@@ -11269,6 +11367,7 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "2 images",
           "vary_options": [
             {
@@ -11700,6 +11799,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 18,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -11707,10 +11808,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:fixed",
-              "text": "editorial portrait"
+              "text": "editorial portrait",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 31,
+              "byte_start": 20,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -11718,10 +11822,13 @@
               "label": "Character · Mira",
               "once": false,
               "route": "item:character=mira",
-              "text": "silver hair"
+              "text": "silver hair",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 43,
+              "byte_start": 33,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -11729,10 +11836,13 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "amber eyes"
+              "text": "amber eyes",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "negative",
               "deduped": false,
               "depth": 0,
@@ -11744,6 +11854,8 @@
             },
             {
               "badge": null,
+              "byte_end": 61,
+              "byte_start": 45,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -11751,10 +11863,13 @@
               "label": "Outfit · Winter coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "coarse wool coat"
+              "text": "coarse wool coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 77,
+              "byte_start": 63,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -11762,10 +11877,13 @@
               "label": "Hat · Beret",
               "once": false,
               "route": "item:hat=beret",
-              "text": "burgundy beret"
+              "text": "burgundy beret",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 94,
+              "byte_start": 79,
               "channel": "positive",
               "deduped": false,
               "depth": 3,
@@ -11773,10 +11891,13 @@
               "label": "Emblem · Star",
               "once": false,
               "route": "item:emblem=star",
-              "text": "gold embroidery"
+              "text": "gold embroidery",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 110,
+              "byte_start": 96,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -11784,10 +11905,13 @@
               "label": "Action · Reading",
               "once": false,
               "route": "item:action=reading",
-              "text": "holding a book"
+              "text": "holding a book",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 144,
+              "byte_start": 112,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -11795,7 +11919,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             }
           ],
           "build_summary": "8 sources · 144 chars",
@@ -11914,6 +12039,7 @@
               "severity": "warning"
             }
           ],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -12090,6 +12216,7 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 8 steps",
           "show_notes": true,
+          "skip_upscale_once": false,
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -14282,6 +14409,7 @@
             "adapters": [],
             "defaults": {},
             "id": "window",
+            "kind": "scene",
             "layout": {
               "aspect": null,
               "background": "",
@@ -14864,6 +14992,7 @@
             "adapters": [],
             "defaults": {},
             "id": "lens",
+            "kind": "scene",
             "layout": null,
             "model_families": [],
             "name": "Film lens",
@@ -17428,6 +17557,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17435,10 +17566,13 @@
               "label": "Accessories · Scarf",
               "once": false,
               "route": "item:accessory=scarf",
-              "text": "silk scarf"
+              "text": "silk scarf",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 26,
+              "byte_start": 12,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17446,10 +17580,13 @@
               "label": "Accessories · Gloves",
               "once": false,
               "route": "item:accessory=gloves",
-              "text": "leather gloves"
+              "text": "leather gloves",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 60,
+              "byte_start": 28,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17457,7 +17594,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             }
           ],
           "build_summary": "3 sources · 60 chars",
@@ -17574,6 +17712,7 @@
               "severity": "error"
             }
           ],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 0,
           "modified": true,
@@ -17641,6 +17780,7 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": true,
+          "skip_upscale_once": false,
           "summary": "Choose what to vary",
           "vary_options": [],
           "vary_targets": [
@@ -17727,6 +17867,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 18,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17734,10 +17876,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:pinned",
-              "text": "editorial portrait"
+              "text": "editorial portrait",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 37,
+              "byte_start": 20,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17745,10 +17890,13 @@
               "label": "Style · Analogue",
               "once": false,
               "route": "item:style=analogue",
-              "text": "warm colour grade"
+              "text": "warm colour grade",
+              "truncated": false
             },
             {
               "badge": "Window light",
+              "byte_end": 54,
+              "byte_start": 39,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17756,7 +17904,8 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "soft film grain"
+              "text": "soft film grain",
+              "truncated": false
             },
             {
               "badge": "pinned",
@@ -17772,6 +17921,8 @@
             },
             {
               "badge": "pinned",
+              "byte_end": 67,
+              "byte_start": 56,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17780,10 +17931,13 @@
               "once": false,
               "pinned": true,
               "route": "item:character=mira",
-              "text": "silver hair"
+              "text": "silver hair",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 79,
+              "byte_start": 69,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17792,10 +17946,13 @@
               "once": false,
               "pinned": true,
               "route": "adapter:film",
-              "text": "amber eyes"
+              "text": "amber eyes",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "negative",
               "deduped": false,
               "depth": 0,
@@ -17808,6 +17965,8 @@
             },
             {
               "badge": null,
+              "byte_end": 97,
+              "byte_start": 81,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17815,10 +17974,13 @@
               "label": "Outfit · Winter coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "coarse wool coat"
+              "text": "coarse wool coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 113,
+              "byte_start": 99,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -17826,10 +17988,13 @@
               "label": "Hat · Beret",
               "once": false,
               "route": "item:hat=beret",
-              "text": "burgundy beret"
+              "text": "burgundy beret",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 130,
+              "byte_start": 115,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -17837,10 +18002,13 @@
               "label": "Emblem · Star",
               "once": false,
               "route": "item:emblem=star",
-              "text": "gold embroidery"
+              "text": "gold embroidery",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 146,
+              "byte_start": 132,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -17848,10 +18016,13 @@
               "label": "Action · Reading",
               "once": false,
               "route": "item:action=reading",
-              "text": "holding a book"
+              "text": "holding a book",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 180,
+              "byte_start": 148,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -17859,7 +18030,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             }
           ],
           "build_summary": "10 sources · 180 chars",
@@ -17974,6 +18146,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -18163,6 +18336,7 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -18273,6 +18447,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 18,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18280,10 +18456,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:portraits",
-              "text": "editorial portrait"
+              "text": "editorial portrait",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 37,
+              "byte_start": 20,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18291,10 +18470,13 @@
               "label": "Style · Analogue",
               "once": false,
               "route": "item:style=analogue",
-              "text": "warm colour grade"
+              "text": "warm colour grade",
+              "truncated": false
             },
             {
               "badge": "Window light",
+              "byte_end": 54,
+              "byte_start": 39,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18302,10 +18484,13 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "soft film grain"
+              "text": "soft film grain",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 67,
+              "byte_start": 56,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18313,10 +18498,13 @@
               "label": "Character · Mira",
               "once": false,
               "route": "item:character=mira",
-              "text": "silver hair"
+              "text": "silver hair",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 79,
+              "byte_start": 69,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18324,10 +18512,13 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "amber eyes"
+              "text": "amber eyes",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "negative",
               "deduped": false,
               "depth": 0,
@@ -18339,6 +18530,8 @@
             },
             {
               "badge": null,
+              "byte_end": 97,
+              "byte_start": 81,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -18346,10 +18539,13 @@
               "label": "Outfit · Winter coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "coarse wool coat"
+              "text": "coarse wool coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 113,
+              "byte_start": 99,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -18357,10 +18553,13 @@
               "label": "Hat · Beret",
               "once": false,
               "route": "item:hat=beret",
-              "text": "burgundy beret"
+              "text": "burgundy beret",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 130,
+              "byte_start": 115,
               "channel": "positive",
               "deduped": false,
               "depth": 3,
@@ -18368,10 +18567,13 @@
               "label": "Emblem · Star",
               "once": false,
               "route": "item:emblem=star",
-              "text": "gold embroidery"
+              "text": "gold embroidery",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 146,
+              "byte_start": 132,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -18379,10 +18581,13 @@
               "label": "Action · Reading",
               "once": false,
               "route": "item:action=reading",
-              "text": "holding a book"
+              "text": "holding a book",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 180,
+              "byte_start": 148,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18390,10 +18595,13 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 196,
+              "byte_start": 182,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -18401,7 +18609,8 @@
               "label": "Night market",
               "once": false,
               "route": "",
-              "text": "paper lanterns"
+              "text": "paper lanterns",
+              "truncated": false
             }
           ],
           "build_summary": "11 sources · 196 chars",
@@ -18531,6 +18740,7 @@
               "severity": "warning"
             }
           ],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -18752,6 +18962,7 @@
           "sampling_modified": true,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": true,
+          "skip_upscale_once": false,
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -20226,6 +20437,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -20233,10 +20446,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:r12",
-              "text": "harbor at dusk"
+              "text": "harbor at dusk",
+              "truncated": false
             },
             {
               "badge": "File triggers",
+              "byte_end": 28,
+              "byte_start": 16,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -20244,10 +20460,13 @@
               "label": "Adapter · r12-style.safetensors",
               "once": false,
               "route": "adapter:r12-style.safetensors",
-              "text": "harbor light"
+              "text": "harbor light",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 46,
+              "byte_start": 30,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -20255,10 +20474,13 @@
               "label": "Outfit · Rain coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "yellow rain coat"
+              "text": "yellow rain coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 68,
+              "byte_start": 48,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -20266,7 +20488,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Lanterns on the deck"
+              "text": "Lanterns on the deck",
+              "truncated": false
             }
           ],
           "build_summary": "4 sources · 68 chars",
@@ -20371,6 +20594,7 @@
           "fixed_message": null,
           "generate_label": "Generate 4",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 4,
           "modified": true,
@@ -20421,6 +20645,7 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 4 images · 28 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "4 images",
           "vary_options": [],
           "vary_targets": [
@@ -21192,6 +21417,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -21199,10 +21426,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:r12",
-              "text": "harbor at dusk"
+              "text": "harbor at dusk",
+              "truncated": false
             },
             {
               "badge": "File triggers",
+              "byte_end": 28,
+              "byte_start": 16,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -21210,10 +21440,13 @@
               "label": "Adapter · r12-style.safetensors",
               "once": false,
               "route": "adapter:r12-style.safetensors",
-              "text": "harbor light"
+              "text": "harbor light",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 46,
+              "byte_start": 30,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -21221,10 +21454,13 @@
               "label": "Outfit · Rain coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "yellow rain coat"
+              "text": "yellow rain coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 68,
+              "byte_start": 48,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -21232,7 +21468,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Lanterns on the deck"
+              "text": "Lanterns on the deck",
+              "truncated": false
             }
           ],
           "build_summary": "4 sources · 68 chars",
@@ -21342,6 +21579,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -21392,6 +21630,7 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 1 image · 28 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -23359,6 +23598,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 15,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -23366,10 +23607,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:lamp",
-              "text": "lighthouse lamp"
+              "text": "lighthouse lamp",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 40,
+              "byte_start": 17,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -23377,7 +23621,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Fog rolls past the lamp"
+              "text": "Fog rolls past the lamp",
+              "truncated": false
             }
           ],
           "build_summary": "2 sources · 40 chars",
@@ -23490,6 +23735,7 @@
           "fixed_message": null,
           "generate_label": "Generate 2",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 2,
           "modified": true,
@@ -23515,6 +23761,7 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 2 images · 28 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "2 images",
           "vary_options": [],
           "vary_targets": [
@@ -24580,6 +24827,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 14,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -24587,10 +24836,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:r12",
-              "text": "harbor at dusk"
+              "text": "harbor at dusk",
+              "truncated": false
             },
             {
               "badge": "File triggers",
+              "byte_end": 28,
+              "byte_start": 16,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -24598,10 +24850,13 @@
               "label": "Adapter · r12-style.safetensors",
               "once": false,
               "route": "adapter:r12-style.safetensors",
-              "text": "harbor light"
+              "text": "harbor light",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 46,
+              "byte_start": 30,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -24609,10 +24864,13 @@
               "label": "Outfit · Rain coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "yellow rain coat"
+              "text": "yellow rain coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 68,
+              "byte_start": 48,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -24620,7 +24878,8 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Lanterns on the deck"
+              "text": "Lanterns on the deck",
+              "truncated": false
             }
           ],
           "build_summary": "4 sources · 68 chars",
@@ -24728,6 +24987,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -24778,6 +25038,7 @@
           "sampling_modified": true,
           "sampling_summary": "Random · 1 image · 28 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [
@@ -27630,6 +27891,8 @@
           "build": [
             {
               "badge": null,
+              "byte_end": 18,
+              "byte_start": 0,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27637,10 +27900,13 @@
               "label": "Recipe",
               "once": false,
               "route": "recipe:portraits",
-              "text": "editorial portrait"
+              "text": "editorial portrait",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 37,
+              "byte_start": 20,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27648,10 +27914,13 @@
               "label": "Style · Analogue",
               "once": false,
               "route": "item:style=analogue",
-              "text": "warm colour grade"
+              "text": "warm colour grade",
+              "truncated": false
             },
             {
               "badge": "Window light",
+              "byte_end": 54,
+              "byte_start": 39,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27659,10 +27928,13 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "soft film grain"
+              "text": "soft film grain",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 67,
+              "byte_start": 56,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27670,10 +27942,13 @@
               "label": "Character · Mira",
               "once": false,
               "route": "item:character=mira",
-              "text": "silver hair"
+              "text": "silver hair",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 79,
+              "byte_start": 69,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27681,10 +27956,13 @@
               "label": "Adapter · Portrait studies",
               "once": false,
               "route": "adapter:film",
-              "text": "amber eyes"
+              "text": "amber eyes",
+              "truncated": false
             },
             {
               "badge": "Mira portrait",
+              "byte_end": 10,
+              "byte_start": 0,
               "channel": "negative",
               "deduped": false,
               "depth": 0,
@@ -27696,6 +27974,8 @@
             },
             {
               "badge": null,
+              "byte_end": 90,
+              "byte_start": 81,
               "channel": "positive",
               "deduped": false,
               "depth": 1,
@@ -27703,10 +27983,13 @@
               "label": "Outfit · Winter coat",
               "once": false,
               "route": "item:outfit=coat",
-              "text": "wool coat"
+              "text": "wool coat",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 106,
+              "byte_start": 92,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -27714,10 +27997,13 @@
               "label": "Hat · Beret",
               "once": false,
               "route": "item:hat=beret",
-              "text": "burgundy beret"
+              "text": "burgundy beret",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 123,
+              "byte_start": 108,
               "channel": "positive",
               "deduped": false,
               "depth": 3,
@@ -27725,10 +28011,13 @@
               "label": "Emblem · Star",
               "once": false,
               "route": "item:emblem=star",
-              "text": "gold embroidery"
+              "text": "gold embroidery",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 139,
+              "byte_start": 125,
               "channel": "positive",
               "deduped": false,
               "depth": 2,
@@ -27736,10 +28025,13 @@
               "label": "Action · Reading",
               "once": false,
               "route": "item:action=reading",
-              "text": "holding a book"
+              "text": "holding a book",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 173,
+              "byte_start": 141,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27747,10 +28039,13 @@
               "label": "This run",
               "once": false,
               "route": "",
-              "text": "Seated by a rain-streaked window"
+              "text": "Seated by a rain-streaked window",
+              "truncated": false
             },
             {
               "badge": null,
+              "byte_end": 189,
+              "byte_start": 175,
               "channel": "positive",
               "deduped": false,
               "depth": 0,
@@ -27758,7 +28053,8 @@
               "label": "Scene · Night market",
               "once": false,
               "route": "item:scene=market",
-              "text": "paper lanterns"
+              "text": "paper lanterns",
+              "truncated": false
             }
           ],
           "build_summary": "11 sources · 189 chars",
@@ -27864,6 +28160,7 @@
           "fixed_message": null,
           "generate_label": "Generate",
           "issues": [],
+          "kept_byte_len": null,
           "layout_note": "",
           "length": 1,
           "modified": true,
@@ -28067,6 +28364,7 @@
           "sampling_modified": false,
           "sampling_summary": "8208 · 1 image · 24 steps",
           "show_notes": false,
+          "skip_upscale_once": false,
           "summary": "1 image",
           "vary_options": [],
           "vary_targets": [

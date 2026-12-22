@@ -849,7 +849,7 @@ conversation and can load the frozen settings into Create. Create reads job
 stages directly from the host task source.
 
 Chat can call `studio.read`, `studio.save`, `studio.delete`, `studio.plan`,
-`studio.generate`, `studio.upscale` and `studio.look`. The workbench uses a separate UI-only tool.
+`studio.generate`, `studio.upscale` and `studio.look`. The workbench and indexed queries use separate UI-only tools (`studio.workbench` and `studio.query`).
 `studio.delete` with `target = "images"` requires confirmation and deletes the selected attachment
 ordinals in one transaction. If any image is kept, the whole operation is refused.
 Recipes, slots, adapter profiles and workbench drafts use SQLite user documents.

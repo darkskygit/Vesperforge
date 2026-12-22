@@ -212,6 +212,13 @@ function assetLinksProjection(data, catalog, target, row, asset) {
         parts.push({ label: value.name, route: `block:${value.id}`, note: "" })
       }
     }
+    for (const { value } of Object.values(data.slots ?? {})) {
+      for (const item of value.items ?? []) {
+        if ((item.blocks ?? []).includes(row.id)) {
+          slots.push({ label: `${value.label} / ${item.label}`, route: `item:${value.id}=${item.id}`, note: "fragment" })
+        }
+      }
+    }
   } else if (target === "adapter") {
     const file = asset?.file || row.id
     for (const { value } of Object.values(data.recipes ?? {})) {

@@ -85,6 +85,7 @@ function normalizeItem(mutation, slotId, current, input, fallbackId = null) {
   const label = text(input.label ?? current?.label ?? fallbackId, "Item name")
   const id = current?.id ?? idOf(input.id ?? fallbackId ?? slug(label))
   const item = { ...normalizedPayload(current ?? {}, input), id, label }
+  normalizeItemFragments(item, input)
   if (owns(input, "slots")) {
     if (!Array.isArray(input.slots)) fail("Child slots must be a list")
     const build = definition => inlineMount(mutation, definition, { slot_id: slotId, item_id: id }, current?.slots)

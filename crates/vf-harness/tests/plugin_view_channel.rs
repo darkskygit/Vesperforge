@@ -978,8 +978,9 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(global["manifest"]["views"].as_array().unwrap().iter().filter(|view| view["param"].is_null())
         .map(|view| view["id"].as_str().unwrap()).collect::<Vec<_>>(), ["create", "library", "gallery"]);
     let declarations = global["manifest"]["capabilities"]["tools"].as_array().unwrap();
-    assert_eq!(declarations.len(), 8);
+    assert_eq!(declarations.len(), 9);
     assert!(declarations.iter().any(|tool| tool["name"] == "studio.look" && tool["class"] == "read"));
+    assert!(declarations.iter().any(|tool| tool["name"] == "studio.query" && tool["class"] == "read" && tool["ui_only"] == true));
     assert!(declarations.iter().any(|tool| tool["name"] == "studio.workbench" && tool["ui_only"] == true));
     assert!(declarations.iter().any(|tool| tool["name"] == "studio.delete" && tool["confirm"] == true));
     assert!(!declarations.iter().any(|tool| tool["name"] == "studio.delete_images"));
@@ -1424,6 +1425,8 @@ const STUDIO_MODULES: &[(&str, &str)] = &[
     ("src/09_blocks.js", include_str!("../../../plugins/image-studio/src/09_blocks.js")),
     ("src/10_subjects.js", include_str!("../../../plugins/image-studio/src/10_subjects.js")),
     ("src/11_layout.js", include_str!("../../../plugins/image-studio/src/11_layout.js")),
+    ("src/12_index.js", include_str!("../../../plugins/image-studio/src/12_index.js")),
+    ("src/13_v2_domain.js", include_str!("../../../plugins/image-studio/src/13_v2_domain.js")),
 ];
 
 fn write_studio_plugin(dir: &Path, prefix_first: &str) {
@@ -3962,4 +3965,230 @@ async fn history_merges_chat_and_global_images_and_chats_never_reach_global_ones
     assert_eq!(remove(gone).await, json!({"deleted":1}));
     assert_eq!((stored(gone), stored(late).as_deref()), (None, Some("image/gif")));
     host.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn docs_list_byte_pagination_and_studio_query_ui_call() {
+    const CHILD: &str = "VF_TEST_STUDIO_QUERY_UI_CALL_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "docs_list_byte_pagination_and_studio_query_ui_call", "--nocapture"])
+            .env(CHILD, dir.path())
+            .env("VESPERFORGE_HOME", dir.path())
+            .env("RUST_MIN_STACK", (16 << 20).to_string())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), child.output()).await
+            .expect("studio query ui-call subprocess did not exit").unwrap();
+        assert!(output.status.success(), "{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+
+    let root = home.join("workspace");
+    let data = home.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    write_studio_plugin(&home.join("plugins").join(STUDIO), "");
+    let user_rpc_dir = home.join("plugins").join("docs-page-user");
+    std::fs::create_dir_all(&user_rpc_dir).unwrap();
+    std::fs::write(user_rpc_dir.join("plugin.toml"), r#"
+id = "docs-page-user"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "docs-page-user.rpc", class = "read", ui_only = true, description = "Proxy user docs RPC.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+user = ["items"]
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = {}
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#).unwrap();
+    std::fs::write(user_rpc_dir.join("worker.js"), BRIDGE_WORKER.replace("bridge.rpc", "docs-page-user.rpc")).unwrap();
+
+    let trust = Arc::new(TrustStore::json_file(data.join("plugin-trust.json")).unwrap());
+    let host = PluginHost::for_workspaces(trust.clone()).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+    let backend = Arc::new(Scripted { distinct_images: true, ..Scripted::default() });
+    let registry = Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess)));
+    let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
+        data_dir: data.clone(), model: backend, streams: None, log_poll: None, registry: registry.clone(),
+    }, Arc::new(host)).unwrap();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let addr = kernel.open(root, HostInjection::default()).await.unwrap();
+    studio_view(&kernel, &addr, |state| state["live_state"]["workbench"]["recipe_name"] == "Untitled").await;
+
+    // Seed 12 parts via studio.save through real /ui-call.
+    for i in 0..12 {
+        let id = format!("part-{i:02}");
+        let (status, body) = host_request(&app, "POST", "/v1/plugins/image-studio/ui-call", json!({
+            "tool": "studio.save",
+            "op_id": format!("save-{i}"),
+            "args": { "target": "block", "path": id, "block": { "name": format!("Part {i:02}"), "kind": "scene", "positive": format!("prompt_{i:02}_{}", "x".repeat(48)) } }
+        })).await;
+        assert_eq!(status, StatusCode::OK, "save {i}: {body}");
+    }
+
+    // Verify real POST /v1/plugins/image-studio/ui-call for studio.query passes structured JSON via `content` and paginates via next_cursor.
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    let mut query_pages = 0;
+    loop {
+        let mut args = json!({ "op": "collection", "category": "parts", "limit": 5 });
+        if let Some(ref c) = cursor { args["cursor"] = json!(c); }
+        let (status, reply) = host_request(&app, "POST", "/v1/plugins/image-studio/ui-call", json!({
+            "tool": "studio.query",
+            "op_id": format!("query-{query_pages}"),
+            "args": args,
+        })).await;
+        assert_eq!(status, StatusCode::OK, "studio.query page {query_pages}: {reply}");
+        assert_eq!(reply["is_error"], json!(false), "{reply}");
+        let parsed: Value = serde_json::from_str(reply["content"].as_str().expect("content JSON string")).unwrap();
+        assert_eq!(parsed["total"], json!(12), "{parsed}");
+        assert_eq!(parsed["group_counts"]["scene"], json!(12), "{parsed}");
+        let items = parsed["items"].as_array().unwrap();
+        for item in items {
+            let id = item["id"].as_str().unwrap().to_string();
+            assert!(seen_ids.insert(id), "duplicate id across pages");
+        }
+        query_pages += 1;
+        if parsed["has_more"] == json!(true) {
+            cursor = Some(parsed["next_cursor"].as_str().expect("next_cursor").to_string());
+        } else {
+            assert!(parsed["next_cursor"].is_null());
+            break;
+        }
+    }
+    assert_eq!(query_pages, 3);
+    assert_eq!(seen_ids.len(), 12);
+
+    // Verify real /ui-call strips `undo` from JSON content into result["undo"] and executes stage_undo end-to-end.
+    let (status, _) = host_request(&app, "POST", "/v1/plugins/image-studio/ui-call", json!({
+        "tool": "studio.workbench",
+        "op_id": "add-part-for-undo",
+        "args": { "op": "add_part", "value": "part-00" },
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reset_reply) = host_request(&app, "POST", "/v1/plugins/image-studio/ui-call", json!({
+        "tool": "studio.workbench",
+        "op_id": "reset-stage-undo",
+        "args": { "op": "reset_stage" },
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{reset_reply}");
+    assert_eq!(reset_reply["is_error"], json!(false), "{reset_reply}");
+    let reset_content: Value = serde_json::from_str(reset_reply["content"].as_str().unwrap()).unwrap();
+    assert!(reset_content.get("undo").is_none(), "host must strip undo from content: {reset_content}");
+    let undo = &reset_reply["undo"];
+    assert_eq!(undo["tool"], json!("studio.workbench"), "host must attach ViewUndo: {reset_reply}");
+    assert_eq!(undo["args"]["op"], json!("stage_undo"), "{undo}");
+    let (status, undo_reply) = host_request(&app, "POST", "/v1/plugins/image-studio/ui-call", json!({
+        "tool": undo["tool"],
+        "op_id": "exec-stage-undo",
+        "args": undo["args"],
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{undo_reply}");
+    assert_eq!(undo_reply["is_error"], json!(false), "{undo_reply}");
+
+    // Verify fill_apply returns structured JSON content through real /ui-call.
+    let (status, fill_reply) = host_request(&app, "POST", "/v1/plugins/image-studio/ui-call", json!({
+        "tool": "studio.workbench",
+        "op_id": "fill-apply-call",
+        "args": { "op": "fill_apply", "value": [] },
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{fill_reply}");
+    assert_eq!(fill_reply["is_error"], json!(false), "{fill_reply}");
+    let fill_json: Value = serde_json::from_str(fill_reply["content"].as_str().unwrap()).unwrap();
+    assert_eq!(fill_json["applied"], json!(0));
+    assert_eq!(fill_json["conflicts"], json!([]));
+
+    // Verify real user (SQLite) + workspace (filesystem) docs.list RPC byte pagination and strict parameter validation.
+    let rpc_rel = PathBuf::from(".vf/plugins/docs-page-ws");
+    let rpc_dir = home.join("workspace").join(&rpc_rel);
+    std::fs::create_dir_all(&rpc_dir).unwrap();
+    std::fs::write(rpc_dir.join("plugin.toml"), r#"
+id = "docs-page-ws"
+version = "1"
+entry = "worker.js"
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "docs-page-ws.rpc", class = "read", ui_only = true, description = "Proxy workspace docs RPC.", parameters = { type = "object" } },
+]
+[capabilities.docs]
+workspace = ["items"]
+[service]
+autostart = true
+[[view]]
+id = "main"
+title = "Main"
+data = {}
+[view.spec]
+sections = [{ kind = "section", title = "Main" }]
+"#).unwrap();
+    std::fs::write(rpc_dir.join("worker.js"), BRIDGE_WORKER.replace("bridge.rpc", "docs-page-ws.rpc")).unwrap();
+    let preview = PluginPreview::read(&home.join("workspace"), &rpc_rel).unwrap();
+    trust.grant(&home.join("workspace"), "docs-page-ws", &preview.content_hash).unwrap();
+    let addr2 = kernel.open(home.join("workspace"), HostInjection::default()).await.unwrap();
+    for (scope, uri, tool) in [
+        ("user", "/v1/plugins/docs-page-user/ui-call".to_string(), "docs-page-user.rpc"),
+        ("workspace", format!("/v1/sessions/{}/plugins/docs-page-ws/ui-call", addr2.session), "docs-page-ws.rpc"),
+    ] {
+        let rpc_call = |op_id: &str, method: &str, params: Value| {
+            let app = app.clone();
+            let uri = uri.clone();
+            let body = json!({"tool":tool,"op_id":op_id,"args":{"method":method,"params":params}});
+            async move { host_request(&app, "POST", &uri, body).await }
+        };
+        for i in 0..8 {
+            let (st, b) = rpc_call(&format!("put-{scope}-{i}"), "docs.put", json!({
+                "scope": scope, "collection": "items", "key": format!("k-{i:02}"),
+                "value": { "pad": "y".repeat(400) },
+            })).await;
+            assert_eq!(st, StatusCode::OK, "{b}");
+            assert_eq!(b["is_error"], json!(false), "{b}");
+        }
+        // Invalid max_bytes / after_key must return an RPC error, and null after_key returns non-paged map.
+        let (_, bad_mb) = rpc_call(&format!("bad-mb-{scope}"), "docs.list", json!({"scope":scope,"collection":"items","max_bytes":"oops"})).await;
+        let bad_mb_err: Value = serde_json::from_str(bad_mb["content"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_mb_err["code"], json!(-32000), "invalid max_bytes must fail: {bad_mb}");
+        let (_, bad_ak) = rpc_call(&format!("bad-ak-{scope}"), "docs.list", json!({"scope":scope,"collection":"items","after_key":123})).await;
+        let bad_ak_err: Value = serde_json::from_str(bad_ak["content"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_ak_err["code"], json!(-32000), "invalid after_key must fail: {bad_ak}");
+        let (_, null_ak) = rpc_call(&format!("null-ak-{scope}"), "docs.list", json!({"scope":scope,"collection":"items","after_key":null})).await;
+        assert_eq!(null_ak["is_error"], json!(false), "{null_ak}");
+        let full_map: Value = serde_json::from_str(null_ak["content"].as_str().unwrap()).unwrap();
+        assert_eq!(full_map.as_object().unwrap().len(), 8, "null after_key must return full map: {full_map}");
+        // Byte-bounded pagination across >= 3 pages with zero gaps/duplicates.
+        let mut after: Option<String> = None;
+        let mut got = Vec::new();
+        let mut pages = 0;
+        loop {
+            let mut p = json!({"scope":scope,"collection":"items","max_bytes":1024});
+            if let Some(ref a) = after { p["after_key"] = json!(a); }
+            let (_, resp) = rpc_call(&format!("pg-{scope}-{pages}"), "docs.list", p).await;
+            assert_eq!(resp["is_error"], json!(false), "{resp}");
+            let body: Value = serde_json::from_str(resp["content"].as_str().unwrap()).unwrap();
+            let items = body["items"].as_array().unwrap();
+            assert!(!items.is_empty());
+            for row in items { got.push(row["key"].as_str().unwrap().to_string()); }
+            pages += 1;
+            match body["next_key"].as_str() {
+                Some(k) => after = Some(k.to_string()),
+                None => break,
+            }
+        }
+        assert!(pages >= 3, "{scope}: expected >= 3 pages, got {pages}");
+        assert_eq!(got, (0..8).map(|i| format!("k-{i:02}")).collect::<Vec<_>>());
+    }
+
+    kernel.shutdown().await;
 }

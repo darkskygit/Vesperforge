@@ -36,6 +36,7 @@ function* lookupImageOptional(image, sessionUid = null) {
   if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
   const selector = ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() }
   if (sessionUid) selector.session_uid = sessionUid
+  else selector.include_global = true
   const reply = yield rpc("receipts.lookup", selector)
   if (!reply.found || !reply.attachment) return null
   const { meta: attached, ...attachment } = reply.attachment
@@ -101,12 +102,14 @@ function* imageCount() {
   let cursor = {}
   let images = 0
   for (;;) {
-    const page = yield rpc("receipts.list", { with_attachments: true, summary: true, limit: 64, ...cursor })
+    const page = yield rpc("receipts.list", { with_attachments: true, summary: true, include_global: true, limit: 64, ...cursor })
     const rows = page.receipts
     images += rows.reduce((total, row) => total + row.attachments.filter(item => item.mime.startsWith("image/")).length, 0)
     if (!page.next && rows.length < 64) return images
     const last = rows[rows.length - 1]
-    cursor = page.next ?? { before_ms: last.created_ms, before_node_id: last.call_node_id }
+    cursor = page.next ?? (last.task_id
+      ? { before_ms: last.created_ms, before_task_id: last.task_id }
+      : { before_ms: last.created_ms, before_node_id: last.call_node_id })
   }
 }
 
@@ -425,9 +428,9 @@ const DETAIL_FIELDS = {
 // Fields each studio.save target accepts. Any other key fails instead of being dropped.
 const SAVE_FIELDS = {
   recipe: ["id", "name", "model", "sequence", "prefix", "slots", "defaults", "params", "suffix_positive", "suppress_slots", "subject_ids"],
-  block: ["id", "name", "overlayable", "positive", "negative", "sequence", "slots", "defaults", "adapters", "loras", "layout", "subject_ids", "model_families"],
+  block: ["id", "name", "overlayable", "kind", "position", "positive", "negative", "sequence", "slots", "defaults", "adapters", "loras", "layout", "subject_ids", "model_families"],
   slot: ["id", "label", "shared", "selection", "allow_none", "none_label", "model_families", "default", "include_slots", "auto_attach", "subject_ids", "items", "move_item"],
-  item: ["id", "label", "positive", "negative", "loras", "slots", "index"],
+  item: ["id", "label", "positive", "negative", "blocks", "after_positive", "loras", "slots", "index"],
   adapter: ["id", "file", "label", "model", "default_scale", "recommended_scale", "aliases", "subject_ids", "prompt_sets", "default_sets", "acknowledge_sha256", "relink_to"],
   subject: ["id", "name", "series", "aliases"],
 }

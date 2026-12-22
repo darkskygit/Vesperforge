@@ -355,6 +355,7 @@ function checkGraph(data) {
     checkAutoAttach(slot)
     selection(slot, {}, slot.default, slot.label, data)
     for (const item of slot.items) {
+      checkItemBlocks(data, item)
       checkMounts(data, item.slots ?? [], EMPTY_RECIPE, { slot_id: id, item_id: item.id }, [id], `${id}=${item.id}`)
     }
   }
@@ -465,7 +466,7 @@ function acceptReply(id, result, error) {
 const documentRpc = (method, args) => rpc(`docs.${method}`, { scope: "user", ...args })
 function* assets(collections = COLLECTIONS) {
   const result = {}
-  for (const collection of collections) result[collection] = dict(yield documentRpc("list", { collection }))
+  for (const collection of collections) result[collection] = yield* loadCollectionPaged(collection, false)
   return result
 }
 
@@ -486,13 +487,7 @@ function* commit(mutation, change, caller, log = true) {
   // Prepare with the longest safe revision before writing. A recreated document
   // may have a tombstone revision that the read interface does not return.
   if (log) checkUndoSnapshot(mutation, change)
-  let result
-  if (change.chunked && ops.length > 64) {
-    result = []
-    for (let i = 0; i < ops.length; i += 64) result.push(...(yield documentRpc("batch", { ops: ops.slice(i, i + 64) })))
-  } else {
-    result = yield documentRpc("batch", { ops })
-  }
+  const result = yield* executeDocBatch(ops, Boolean(change.chunked), mutation)
   const lines = [...change.lines]
   if (log) {
     try {
@@ -563,9 +558,11 @@ function* undoChange(data, changeId, caller) {
       yield documentRpc("batch", { ops: ordered })
     }
   } catch (error) {
+    invalidateStudioIndex()
     if (error.message.includes("revision changed")) fail("Changed again since then. Inspect its page.")
     throw error
   }
+  invalidateStudioIndex()
   try {
     yield rpc("records.append", { records: [{
       stream: "changes", entity_id: entry.batch_id, ts_ms: Date.now(),
@@ -587,6 +584,7 @@ function* withCasRetry(run) {
       return yield* run(data)
     } catch (error) {
       if (isRevisionConflict(error)) {
+        invalidateStudioIndex()
         if (attempt < 2) continue
         fail("Another edit just saved. Try again.")
       }

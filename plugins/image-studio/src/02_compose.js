@@ -1,7 +1,8 @@
 function resolveGeneration(data, catalog, recipe, draft, options = {}) {
-  const params = { ...recipe.params, ...draft.param_overrides }
-  const modelId = params.model ?? recipe.model ?? models(catalog).find(model => model.default)?.id ?? (models(catalog).length === 1 ? models(catalog)[0].id : undefined)
+  const rawParams = { ...recipe.params, ...draft.param_overrides }
+  const modelId = rawParams.model ?? recipe.model ?? models(catalog).find(model => model.default)?.id ?? (models(catalog).length === 1 ? models(catalog)[0].id : undefined)
   const model = models(catalog).find(model => model.id === modelId)
+  const params = { ...stripFixedSamplingParams(recipe.params ?? {}, model), ...draft.param_overrides }
   const activeModel = model ?? (modelId && { id: modelId })
   const issues = []
   const rows = []
@@ -115,7 +116,11 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         can_recreate: Boolean(data.slots[orphan.slot_id]),
       })
       for (const entry of orphan.entries) {
-        for (const item of entry.items) payload(item.payload, { ...source, label: item.label })
+        for (const item of entry.items) {
+          payload(item.payload, { ...source, label: item.label })
+          if (item.payload?.frozen_after_positive) addSegment(item.payload.frozen_after_positive, { ...source, label: item.label }, "positive", { originKey: null, allowRepeat: true })
+          if (item.payload?.frozen_after_negative) addSegment(item.payload.frozen_after_negative, { ...source, label: item.label }, "negative", { originKey: null, allowRepeat: true })
+        }
       }
     }
     return out
@@ -206,10 +211,18 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     for (const entry of selectedEntries) {
       const item = entry.item
       const itemSource = { ...source, label: `${label} · ${item.label}`, route: `item:${entry.origin_slot_id}=${item.id}`, scope: section, slot_ids: [...ancestry] }
-      payload(draft.frozen_word_overrides?.[path]?.[item.id] ?? item, itemSource, {
+      const frozen = draft.frozen_word_overrides?.[path]?.[item.id]
+      const segOpts = {
         originKey: `item:${entry.origin_slot_id}:${item.id}`, allowRepeat: Boolean(mount.allow_repeat || ctx.allowRepeat),
         pendingJoin: slotPending, scope: section, slotIds: [...ancestry],
-      })
+      }
+      payload(frozen ?? item, itemSource, segOpts)
+      if (frozen?.frozen_blocks) {
+        if (frozen.frozen_after_positive) addSegment(frozen.frozen_after_positive, itemSource, "positive", { ...segOpts, originKey: null, allowRepeat: true })
+        if (frozen.frozen_after_negative) addSegment(frozen.frozen_after_negative, itemSource, "negative", { ...segOpts, originKey: null, allowRepeat: true })
+      } else if (item.blocks?.length || item.after_positive) {
+        emitItemFragments(data, item, itemSource, segOpts, addSegment)
+      }
       if (hasChildren(item) && (pinned || (mode === "multi" && selectedEntries.length > 1))) {
         rows.push({
           key: `${path}=${entry.candidate_id}`, section, owner_key: ownerKey, row_kind: "caption", label, slot_id: slot.id,
@@ -251,7 +264,12 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     const blockDefaultsHost = { defaults: block.defaults ?? {} }
     for (const inner of blockSequence(block)) {
       if (inner.kind === "block_body") {
-        payload({ positive: block.positive, negative: block.negative, adapters: block.adapters ?? block.loras ?? [] }, bodySource, {
+        const frozenBlock = draft.frozen_word_overrides?.[`block:${block.id}`]
+        payload({
+          positive: frozenBlock ? frozenBlock.positive : block.positive,
+          negative: frozenBlock ? frozenBlock.negative : block.negative,
+          adapters: block.adapters ?? block.loras ?? [],
+        }, bodySource, {
           originKey: `block:${block.id}`, allowRepeat, pendingJoin,
         })
       } else if (inner.kind === "block") {
@@ -286,7 +304,13 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
 
   const seq = recipeSequence(recipe)
   const autoMounts = autoAttachMounts(data, recipe, activeModel)
+  const autoByAnchor = anchor => autoMounts.filter(m => autoAttachAnchor(data.slots[m.slot_id]?.value) === anchor)
+  const visitAuto = anchor => autoByAnchor(anchor).forEach(m => visit(m, mountId(m), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" }))
+  const modelDefaults = modelDefaultBlocks(data, activeModel)
+  for (const b of modelDefaults) if ((b.position ?? "first") === "first") visitBlock(b.id, {}, { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 })
   const explicitMountIds = new Set([...seq.filter(n => n.kind === "slot").map(mountId), ...autoMounts.map(mountId)])
+  let beforePromptEmitted = false
+  const emitBeforePrompt = () => { if (!beforePromptEmitted) { beforePromptEmitted = true; visitAuto("before_prompt") } }
   let promptEmitted = false
   for (const node of seq) {
     if (node.kind === "inline") {
@@ -300,9 +324,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     } else if (node.kind === "slot") {
       visit(node, mountId(node), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" })
     } else if (node.kind === "overlays") {
-      for (const autoMount of autoMounts) {
-        visit(autoMount, mountId(autoMount), [], 0, 0, new Set(), { section: "recipe", ownerKey: recipe.id ?? "-untitled" })
-      }
+      emitBeforePrompt()
       const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
       const overlaysPending = { positive: node.join_before, negative: node.neg_join_before }
       for (const [idx, blockId] of overlays.entries()) {
@@ -312,7 +334,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         // The part menu lists only parts shown in Create, so a row keeps its own value as an option.
         const partRow = (tone, text) => partRows.push({
           key: partKey, value: blockId, label, depth: 0, can_remove: true, can_edit: Boolean(block),
-          current_option: block?.overlayable === true ? [] : [{ value: blockId, label }],
+          current_option: isOverlayableKind(blockKind(block)) ? [] : [{ value: blockId, label }],
           note: tone ? { tone, text, action: { op: "remove_part", path: partKey, label: "Remove" } } : null,
         })
         if (!block) {
@@ -327,7 +349,9 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
         }
       }
       partRows.push({ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false })
+      visitAuto("overlays")
     } else if (node.kind === "run_prompt") {
+      emitBeforePrompt()
       for (const orphan of draft.orphaned_picks ?? []) {
         if (orphan.path.includes("/") || explicitMountIds.has(orphan.path)) continue
         const topOrphans = takeOrphanRows(orphan.path, orphan.depth)
@@ -340,14 +364,18 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     }
   }
   if (!promptEmitted) {
+    emitBeforePrompt()
     payload({ positive: draft.run_positive, negative: draft.run_negative }, { path: "prompt", depth: 0, label: "This run", route: "", scope: "recipe" }, {
       originKey: null, allowRepeat: true, scope: "recipe",
     })
   }
+  visitAuto("tail")
+  for (const b of modelDefaults) if (b.position === "last") visitBlock(b.id, {}, { section: "recipe", ownerKey: recipe.id ?? "-untitled", baseIndent: 0 })
   const tailOrphans = takeOrphanRows(null, 0)
   rows.push(...tailOrphans.map(orph => orphanRow(orph, "recipe", recipe.id ?? "-untitled", null)))
   const layoutRes = finalizeLayout(data, { layoutBlocks, build, rows, partRows, active, overrides, model, modelId, params, issues, addSegment, binding })
   for (const [file, override] of Object.entries(adapterOverrides)) {
+    if (override?.from_source && !override.standalone && !adapterMap.has(file)) continue
     const source = { path: `adapter:${file}`, depth: 0, label: "This run", route: `adapter:${file}` }
     if (!adapterMap.has(file)) binding({ file, ...override }, source)
     else if (Array.isArray(override.use_sets)) binding({ file, use_sets: override.use_sets }, source, false)
@@ -384,7 +412,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     loras: [...adapterMap.values()].filter(row => row.enabled && row.scale !== 0).map(row => ({ path: row.file, scale: row.scale })),
     ...(layoutRes.request_regions ? { regions: layoutRes.request_regions } : {}),
   }
-  if (params.upscale) request.post_processors = [{ type: "upscale", weights: params.upscale }]
+  if (params.upscale && !draft.skip_upscale_once) request.post_processors = [{ type: "upscale", weights: params.upscale }]
   const hasRegionPrompt = Boolean(layoutRes.request_regions?.some(r => r.prompt && r.prompt.trim()))
   if (!request.prompt && !hasRegionPrompt && !options.allowEmpty) issues.push(issue(EMPTY_PROMPT_MESSAGE, "/prompt", "error"))
   return {
@@ -445,11 +473,6 @@ function choiceTree(recipe, picks) {
   })].join("\n")
 }
 // A single image is named by the selections that differ from the recipe defaults, in tree order.
-function choiceLabel(picks) {
-  const names = picks.filter(row => row.modified && !row.pinned).map(row => row.selection_label)
-  if (!names.length) return null
-  return names.slice(0, 2).join(" · ") + (names.length > 2 ? ` +${names.length - 2}` : "")
-}
 function makeImageItem(data, recipe, draft, resolved, request, label, derivation) {
   const adapters = request.loras?.map(adapter => ({
     ...adapter, name: resolved.adapters.find(row => row.file === adapter.path)?.label ?? adapter.path,
@@ -468,7 +491,7 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
       // Words a region took in stay listed, so Frozen settings and Save as recipe still see them.
       sources: [...resolved.consumed ?? [], ...resolved.build].filter(row => !row.deduped && !row.caption && row.full_text).map(row => ({
         label: row.label, text: row.full_text, route: row.route ?? "", channel: row.channel, scope: row.scope, join_before: row.join_before,
-        ...(row.region ? { region: true } : {}),
+        ...(row.path ? { path: row.path } : {}), ...(row.region ? { region: true } : {}),
       })),
       cell_label: label ?? choiceLabel(resolved.picks),
     },
@@ -552,47 +575,4 @@ function variedDraft(data, draft, target, value, sharedSeed) {
   if (["model", "sampler"].includes(target.key)) text(value, target.label)
   params[target.key] = value
   return { draft: { ...draft, param_overrides: params }, label }
-}
-function generationItems(data, catalog, recipe, draft, random = Math.random, preview = false) {
-  // For model sweeps the selected model can make conditional slots appear or disappear.
-  const resolved = resolveGeneration(data, catalog, recipe, draft)
-  const issues = [...resolved.issues]
-  let cells
-  let summary = choiceTree(recipe, resolved.picks)
-  const vary = draft.mode === "compare" ? draft.vary : null
-  if (draft.mode === "compare" && !vary?.target) fail("Choose what to vary")
-  if (vary) {
-    if (!Array.isArray(vary.values) || vary.values.length < 2 || vary.values.length > MAX_IMAGES) fail("Compare needs 2 to 16 values")
-    if (new Set(vary.values.map(value => JSON.stringify(value))).size !== vary.values.length) fail("Compare values must be distinct")
-    const target = varyTarget(resolved, vary.target)
-    const shared = target.key === "seed" ? undefined : resolved.request.seed ?? draft.compare_seed ?? (preview ? undefined : randomSeed(random))
-    cells = vary.values.map(value => {
-      const variant = variedDraft(data, draft, target, value, shared)
-      const cell = resolveGeneration(data, catalog, recipe, variant.draft)
-      return { resolved: cell, item: makeImageItem(data, recipe, variant.draft, cell, cell.request, variant.label, "compare") }
-    })
-    issues.splice(0, issues.length, ...cells.flatMap(cell => cell.resolved.issues))
-    const seedNote = target.key === "seed" ? "" : shared == null ? " (seed random)" : ` (seed ${shared})`
-    summary = `${target.label} × ${cells.length}${seedNote}\n${summary}`
-  } else {
-    const images = count(resolved.params.count)
-    cells = Array.from({ length: images }, (_, index) => {
-      const original = resolved.request.seed
-      const value = original == null
-        ? (preview ? undefined : randomSeed(random))
-        : (original + index <= Number.MAX_SAFE_INTEGER ? original + index : index - (Number.MAX_SAFE_INTEGER - original) - 1)
-      const request = { ...resolved.request, seed: value }
-      return { resolved, item: makeImageItem(data, recipe, draft, resolved, request, undefined, "single") }
-    })
-  }
-  return { resolved, cells, summary, issues }
-}
-function orphanNote(text, orph) {
-  return { tone: "warning", text, action: { op: "dismiss_orphan", path: orph.key, label: "Dismiss" }, recreate: orph.can_recreate ? orph.key : null }
-}
-function orphanRow(orph, section, ownerKey, slotId) {
-  return {
-    key: orph.key, section, owner_key: ownerKey, row_kind: "orphan_field", label: orph.label, slot_id: slotId,
-    value: orph.detail ?? "", options: [], depth: orph.depth, modified: true, note: orphanNote(orph.note, orph), edit: null,
-  }
 }

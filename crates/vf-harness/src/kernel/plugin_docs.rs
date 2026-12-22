@@ -178,6 +178,44 @@ impl PluginDocuments<'_> {
         Ok(docs)
     }
 
+    pub(super) fn list_collection_page(
+        &self,
+        collection: &str,
+        after_key: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(Vec<(String, PluginDocument)>, Option<String>), KernelError> {
+        if self.root.is_none() {
+            return self.store.doc_list_page(self.plugin, collection, after_key, max_bytes);
+        }
+        let budget = max_bytes.clamp(1024, 2 * 1024 * 1024);
+        let dir = match self.collection(collection, false) {
+            Ok(dir) => dir,
+            Err(KernelError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+            Err(err) => return Err(err),
+        };
+        let mut keys: Vec<String> = names(&dir)?.into_iter().filter_map(|file| {
+            let key = file.strip_suffix(".json")?;
+            (validate_name(key).is_ok() && after_key.is_none_or(|after| key > after)).then(|| key.to_owned())
+        }).collect();
+        keys.sort();
+        let mut items = Vec::new();
+        let mut used = 0usize;
+        let mut has_more = false;
+        for key in keys {
+            let file = format!("{key}.json");
+            let Some(doc) = read(&dir, &CString::new(file.as_str()).unwrap())? else { continue; };
+            let size = serde_json::to_string(&doc).map(|s| s.len()).unwrap_or(0) + key.len() + 32;
+            if !items.is_empty() && used + size > budget {
+                has_more = true;
+                break;
+            }
+            items.push((key, doc));
+            used += size;
+        }
+        let next_key = has_more.then(|| items.last().map(|(k, _)| k.clone())).flatten();
+        Ok((items, next_key))
+    }
+
     pub fn get(&self, collection: &str, name: &str) -> Result<Option<PluginDocument>, KernelError> {
         if self.root.is_none() {
             return self.store.doc_get(self.plugin, collection, name);

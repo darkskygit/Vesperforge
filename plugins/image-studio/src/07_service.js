@@ -118,6 +118,21 @@ function* editWorkbench(data, args, caller) {
     target: "adapter", path: args.id, adapter: args.op === "relink" ? { relink_to: args.value } : { acknowledge_sha256: true },
   }, caller)
   const mutation = new Mutation(data)
+  if (args.op === "reset_stage" || args.op === "clear_draft") {
+    return yield* resetOrClearStage(data, mutation, args.op, caller)
+  }
+  if (args.op === "stage_undo") {
+    return yield* applyStageUndo(data, mutation, args.token ?? args.value, caller)
+  }
+  if (args.op === "continue_as_it_was" || args.op === "continue_current") {
+    return yield* continueFromImage(data, yield* imageCatalog(true), mutation, args.image, args.op, caller)
+  }
+  if (args.op === "make_own_copy") {
+    return yield* makeOwnCopyOp(data, mutation, args, caller)
+  }
+  if (args.op === "fill_apply") {
+    return yield* fillApplyOp(data, yield* imageCatalog(true), mutation, args, caller)
+  }
   if (args.op === "use_settings" || args.op === "save_as_recipe") {
     const image = yield* lineageSource(yield* lookupImage(args.image))
     const draft = settingsFromImage(data, image)
@@ -177,6 +192,9 @@ function* editWorkbench(data, args, caller) {
     case "remove_part":
     case "move_part":
       applyStagePartOp(data, draft, args)
+      if (args.op === "remove_part" || args.op === "set_part") {
+        pruneExitedSourceAdapters(data, yield* imageCatalog(true), recipe, draft)
+      }
       break
     case "mode":
       if (!["single", "compare"].includes(args.value)) fail("Choose Single or Compare")
@@ -206,12 +224,14 @@ function* editWorkbench(data, args, caller) {
       if (same(draft.picks[row.key], row.defaultIds)) delete draft.picks[row.key]
       delete draft.frozen_word_overrides?.[row.key]
       delete draft.switch_notes?.[row.key]
+      pruneExitedSourceAdapters(data, catalog, recipe, draft)
       break
     }
     case "reset_pick":
       delete draft.picks[args.path]
       delete draft.frozen_word_overrides?.[args.path]
       delete draft.switch_notes?.[args.path]
+      pruneExitedSourceAdapters(data, yield* imageCatalog(true), recipe, draft)
       break
     case "set_size":
       if (args.value === "Custom") {
@@ -234,7 +254,18 @@ function* editWorkbench(data, args, caller) {
       setDraftParam(draft, "seed_policy", args.value)
       if (args.value === "random") draft.param_overrides.seed = null
       break
-    case "set_param": setDraftParam(draft, args.field, args.value); break
+    case "set_param":
+      setDraftParam(draft, args.field, args.value)
+      if (args.field === "model") {
+        const catalog = yield* imageCatalog(true)
+        const nextModel = models(catalog).find(m => m.id === (draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model))
+        draft.param_overrides = stripFixedSamplingParams(draft.param_overrides, nextModel)
+        pruneExitedSourceAdapters(data, catalog, recipe, draft)
+      }
+      break
+    case "skip_upscale_once":
+      draft.skip_upscale_once = Boolean(args.value)
+      break
     case "reset_size":
       for (const field of ["size_mode", "aspect", "width", "height"]) delete draft.param_overrides[field]
       break
@@ -242,7 +273,11 @@ function* editWorkbench(data, args, caller) {
       setDraftParam(draft, args.field, null)
       if (recipe.params?.[args.field] != null) draft.param_overrides[args.field] = null
       break
-    case "set_adapter": draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file: args.file, ...args.value }], data, draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null); break
+    case "set_adapter":
+    case "remove_adapter":
+    case "restore_adapter":
+      applyAdapterStageOp(data, yield* imageCatalog(true), recipe, draft, args)
+      break
     case "compare_adapter": {
       const catalog = yield* imageCatalog(true)
       const file = fileName(args.id ?? args.file)
@@ -447,6 +482,7 @@ function* toolCall(name, args, caller, sessionUid = null) {
     return yield* keepImages(args, caller === "agent" ? activeSession : null)
   }
   switch (name) {
+    case "studio.query": return yield* queryTool(args, caller)
     case "studio.read": return yield* readTool(yield* assets(), args, activeSession)
     case "studio.save":
       if (args.target === "undo") return yield* saveTool(yield* assets(), args, caller)
@@ -508,6 +544,7 @@ exports.service = ({ id, method, params, result, error }) => {
   if (method.startsWith("service.")) {
     emit({ id, result: { ok: true } })
     if (method === "service.init") {
+      invalidateStudioIndex()
       refreshQueued = true
       runNext()
     }

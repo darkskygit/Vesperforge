@@ -7,7 +7,7 @@ function* deleteImages(args, sessionUid = null) {
     const image = yield* lookupImage(`#${ordinal}`, sessionUid)
     if (!image.mime.startsWith("image/")) fail("Select an image")
     if (image.pinned) fail("Kept images cannot be deleted. Unkeep them first.")
-    selectors.push(sessionUid ? { ordinal, session_uid: sessionUid } : { ordinal })
+    selectors.push(sessionUid ? { ordinal, session_uid: sessionUid } : { ordinal, include_global: true })
     hashes.add(image.blob_hash)
   }
   const deletedOrdinals = new Set(ordinals)
@@ -210,17 +210,18 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   } else {
     const resolvedBase = yield* resolveBaseState(data, catalog, args)
     droppedPicks = resolvedBase.dropped_picks
-    generation = generationItems(data, catalog, resolvedBase.recipe, resolvedBase.draft, Math.random, planOnly)
+    const runDraft = caller === "ui" ? resolvedBase.draft : { ...resolvedBase.draft, skip_upscale_once: false }
+    generation = generationItems(data, catalog, resolvedBase.recipe, runDraft, Math.random, planOnly)
   }
   const report = yield* planItems(generation)
   if (planOnly) return formatPlanResult(generation, report, droppedPicks)
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
   if (caller === "ui" && args.base === "workbench" && !args.replay_of && !args.vary_of && !args.modify_of) {
     const currentStage = stageFor(data)
-    if (Object.keys(currentStage.switch_notes ?? {}).length) {
+    if (Object.keys(currentStage.switch_notes ?? {}).length || currentStage.skip_upscale_once) {
       const mutation = new Mutation(data)
-      writeStage(mutation, { ...currentStage, switch_notes: {} })
-      yield* commit(mutation, { lines: ["Cleared switch notes"] }, "ui", false)
+      writeStage(mutation, { ...currentStage, switch_notes: {}, skip_upscale_once: false })
+      yield* commit(mutation, { lines: ["Cleared run flags"] }, "ui", false)
     }
   }
   const firstLayoutNote = generation.cells[0]?.resolved?.layout_note ?? generation.resolved?.layout_note ?? ""

@@ -14,6 +14,8 @@ entries = [
   "src/09_blocks.js",
   "src/10_subjects.js",
   "src/11_layout.js",
+  "src/12_index.js",
+  "src/13_v2_domain.js",
 ]
 
 [capabilities]
@@ -28,7 +30,8 @@ tools = [
   { name = "studio.generate", class = "write", description = "Generate from a recipe, parts, prompt, sweep or prior image.", parameters = { type = "object", additionalProperties = false, properties = { base = { type = "string", description = "defaults, workbench or #N" }, lock_seed = { type = "boolean" }, recipe = { type = "string" }, overlays = { type = "array", items = { type = "string" } }, picks = { type = "object", description = "Slot or @part/path pick." }, prompt = { type = "string" }, negative_prompt = { type = "string" }, adapters = { type = "array", description = "{file, weights, scale, use_sets}", items = { type = "object" } }, params = { type = "object", description = "model, aspect, width, height, steps, cfg, sampler, upscale, seed, count" }, vary = { type = "object", additionalProperties = false, properties = { target = { type = "string" }, values = { type = "array", minItems = 2, maxItems = 16 } }, required = ["target", "values"] }, vary_of = { type = "string" }, replay_of = { type = "string" }, modify_of = { type = "string" } } }, costly = true },
   { name = "studio.upscale", class = "write", description = "Upscale 1 to 16 images by #number or hash.", parameters = { type = "object", additionalProperties = false, properties = { image = { type = "string" }, images = { type = "array", items = { type = "string" }, minItems = 1, maxItems = 16 }, model = { type = "string" }, scale = { type = "integer", enum = [2, 4] } } }, costly = true },
   { name = "studio.look", class = "read", description = "Inspect 1 to 4 images from this chat by #number.", parameters = { type = "object", additionalProperties = false, properties = { images = { type = "array", items = { type = "string" }, minItems = 1, maxItems = 4 } }, required = ["images"] } },
-  { name = "studio.workbench", class = "write", description = "Edit the Image Studio draft or select a Library asset.", parameters = { type = "object", additionalProperties = false, properties = { op = { type = "string" }, path = { type = "string" }, field = { type = "string" }, file = { type = "string" }, id = { type = "string" }, image = { type = "string" }, target = { type = "string" }, count = { type = "integer", minimum = 0, maximum = 1024 }, value = {  } }, required = ["op"] }, ui_only = true },
+  { name = "studio.workbench", class = "write", description = "Edit the Image Studio draft or select a Library asset.", parameters = { type = "object", additionalProperties = false, properties = { op = { type = "string" }, path = { type = "string" }, field = { type = "string" }, file = { type = "string" }, id = { type = "string" }, image = { type = "string" }, target = { type = "string" }, token = { type = "string" }, ids = { type = "array", items = { type = "string" } }, count = { type = "integer", minimum = 0, maximum = 1024 }, value = {  } }, required = ["op"] }, ui_only = true },
+  { name = "studio.query", class = "read", description = "Query indexed assets, pickers, look previews, details, fill previews or gallery.", parameters = { type = "object", additionalProperties = true, required = ["op"] }, ui_only = true },
 ]
 
 [capabilities.docs]

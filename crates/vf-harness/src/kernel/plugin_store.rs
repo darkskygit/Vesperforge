@@ -160,6 +160,55 @@ impl PluginStore {
         })
     }
 
+    pub(super) fn doc_list_page(
+        &self,
+        plugin: &str,
+        collection: &str,
+        after_key: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<(Vec<(String, PluginDocument)>, Option<String>), KernelError> {
+        validate_name(collection)?;
+        let budget = max_bytes.clamp(1024, 2 * 1024 * 1024);
+        let mut reader = self.reader();
+        let tx = reader.transaction()?;
+        let mut items = Vec::new();
+        let mut used = 0usize;
+        let mut has_more = false;
+        let mut collect = |mut rows: rusqlite::Rows<'_>| -> Result<(), KernelError> {
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let rev = read_revision(row, 1)?;
+                let raw: String = row.get(2)?;
+                let size = raw.len() + key.len() + 32;
+                if !items.is_empty() && used + size > budget {
+                    has_more = true;
+                    break;
+                }
+                let value = serde_json::from_str(&raw).map_err(|err| KernelError::Invalid(err.to_string()))?;
+                items.push((key, PluginDocument { rev, value }));
+                used += size;
+            }
+            Ok(())
+        };
+        if let Some(after) = after_key {
+            let mut stmt = tx.prepare_cached(
+                "SELECT doc_key,rev,value_json FROM plugin_doc \
+                 WHERE plugin_id=?1 AND collection=?2 AND deleted=0 AND doc_key>?3 \
+                 ORDER BY doc_key",
+            )?;
+            collect(stmt.query(params![plugin, collection, after])?)?;
+        } else {
+            let mut stmt = tx.prepare_cached(
+                "SELECT doc_key,rev,value_json FROM plugin_doc \
+                 WHERE plugin_id=?1 AND collection=?2 AND deleted=0 \
+                 ORDER BY doc_key",
+            )?;
+            collect(stmt.query(params![plugin, collection])?)?;
+        }
+        let next_key = has_more.then(|| items.last().map(|(k, _)| k.clone())).flatten();
+        Ok((items, next_key))
+    }
+
     pub(super) fn doc_lists(&self, plugin: &str, collections: &[String])
         -> Result<BTreeMap<String, BTreeMap<String, PluginDocument>>, KernelError>
     {

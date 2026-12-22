@@ -24,7 +24,7 @@ function saveBlock(mutation, args) {
     sequence: null, subject_ids: [], model_families: [], layout: null,
   }, input, ["name", "overlayable", "positive", "negative", "subject_ids", "model_families", "layout"])
   block.name = text(block.name, "Part name")
-  block.overlayable = Boolean(block.overlayable)
+  normalizeBlockKindAndPosition(block, current, input)
   if (owns(input, "subject_ids")) block.subject_ids = normalizeSubjectIds(input.subject_ids)
   for (const key of ["positive", "negative"]) {
     if (block[key] != null && typeof block[key] !== "string") fail(`${key} must be text`)
@@ -206,6 +206,9 @@ function checkAutoAttach(slot) {
   if (slot.auto_attach.model_families != null && !Array.isArray(slot.auto_attach.model_families)) {
     fail("auto_attach model_families must be a list")
   }
+  if (slot.auto_attach.anchor != null && !AUTO_ATTACH_ANCHORS.includes(slot.auto_attach.anchor)) {
+    fail(`Invalid auto_attach anchor '${slot.auto_attach.anchor}'`)
+  }
   if (slot.auto_attach.default_none !== true || slot.allow_none === false || (slot.default?.length ?? 0) > 0) {
     fail("A slot shown in every recipe must default to None.")
   }
@@ -308,8 +311,8 @@ function pickersProjection(data, catalog) {
       return entry
     })],
     // Parts shown in Create, then the rest. Together they are every part.
-    parts: blockDocs.filter(row => row.doc.value.overlayable === true).map(partEntry),
-    hidden_parts: blockDocs.filter(row => row.doc.value.overlayable !== true).map(partEntry),
+    parts: blockDocs.filter(row => isOverlayableKind(blockKind(row.doc.value))).map(partEntry),
+    hidden_parts: blockDocs.filter(row => !isOverlayableKind(blockKind(row.doc.value))).map(partEntry),
     shared_slots: sharedSlotDocs.map(row => {
       const entry = { value: row.id, label: row.label }
       if (row.doc.value.auto_attach) entry.badge = "every recipe"

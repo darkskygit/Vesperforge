@@ -41,9 +41,13 @@ function imageMatchesQuery(image, query, data = null) {
   return haystack.includes(q)
 }
 
+function isDismissKey(id) {
+  return (Number.isSafeInteger(id) && id >= 1)
+    || (typeof id === "string" && id.length >= 1 && id.length <= 64 && id.trim() === id && !id.includes("|"))
+}
 function dismissedIdsFrom(data) {
   const ids = data?.workbench?.gallery_dismissed?.value?.ids
-  return Array.isArray(ids) ? ids.filter(id => Number.isSafeInteger(id) && id >= 1) : []
+  return Array.isArray(ids) ? ids.filter(isDismissKey) : []
 }
 function syncDismissed(data) {
   galleryDismissed.clear()
@@ -95,7 +99,7 @@ function clipText(value, limit = 96) {
 function galleryAttachment(image, row) {
   const { ordinal, result = {}, provenance = {} } = image.meta ?? {}
   return { ...image, receipt: {
-    call_node_id: row.call_node_id, session_uid: row.session_uid, branch_id: row.branch_id,
+    call_node_id: row.call_node_id ?? null, task_id: row.task_id ?? null, session_uid: row.session_uid ?? null, branch_id: row.branch_id ?? null,
     summary: { session_title: row.summary?.session_title ?? null },
   }, meta: { ordinal, result: { seed: result?.seed, width: result?.width, height: result?.height,
     effective: { model: result?.effective?.model } }, provenance: imageDisplay(provenance ?? {}) } }
@@ -103,7 +107,7 @@ function galleryAttachment(image, row) {
 
 function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
   const limit = 16
-  if (cursor && (!Number.isSafeInteger(cursor.before_ms) || !Number.isSafeInteger(cursor.before_node_id))) {
+  if (cursor && (!Number.isSafeInteger(cursor.before_ms) || (!Number.isSafeInteger(cursor.before_node_id) && typeof cursor.before_task_id !== "string"))) {
     fail("The gallery cursor is unavailable")
   }
   const { kept, recipe, model, query, adapter } = filters
@@ -113,12 +117,14 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
   // Search a bounded window even when a filter matches no recent receipts.
   scan: for (let page = 0; page < 16; page++) {
     const { receipts, next: rest = null } = yield rpc("receipts.list", {
-      ...cursor, with_attachments: true, pinned_only: kept, limit, summary: !(recipe || model || query || adapter),
+      ...cursor, with_attachments: true, include_global: true, pinned_only: kept, limit, summary: !(recipe || model || query || adapter),
     })
     const last = !rest && receipts.length < limit
     for (const [index, row] of receipts.entries()) {
       const end = index === receipts.length - 1
-      const next = end && rest || { before_ms: row.created_ms, before_node_id: row.call_node_id }
+      const next = end && rest || (row.task_id
+        ? { before_ms: row.created_ms, before_task_id: row.task_id }
+        : { before_ms: row.created_ms, before_node_id: row.call_node_id })
       const matches = row.attachments.map(hydrateImage).filter(image => image.mime.startsWith("image/") &&
         (!recipe || image.meta?.provenance?.recipe_id === recipe) &&
         (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model) &&
@@ -148,7 +154,10 @@ function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
 
 function* editGallery(args, caller = "ui") {
   if (args.op === "gallery_dismiss") {
-    const id = integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Receipt id")
+    const raw = typeof args.value === "string" ? args.value.trim() : args.value
+    const id = typeof raw === "string"
+      ? (isDismissKey(raw) ? raw : fail("Receipt id must be a non-empty id up to 64 chars without '|'"))
+      : integer(raw, 1, Number.MAX_SAFE_INTEGER, "Receipt id")
     yield* withCasRetry(function* (data) {
       const ids = dismissedIdsFrom(data).filter(existing => existing !== id)
       ids.push(id)
@@ -269,12 +278,15 @@ function* workbenchProjection(data, catalog) {
   })
   // The page edits the words of this run in full. Next to long ones its previews get shorter.
   const preview = utf8Size(`${draft.run_positive}${draft.run_negative}`) > 8 * 1024 ? 1024 : 12 * 1024
+  const keptByteLen = annotateKeptByteLen(resolved.build, report)
   const buildRows = buildRowsFromResolved(resolved).map(row => ({ ...row, text: clipText(row.text, preview) }))
   const sourceCount = resolved.build.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
     modified, can_save_defaults: Boolean(recipe.id != null && modified),
     adapters_modified: adaptersModified,
+    kept_byte_len: keptByteLen,
+    skip_upscale_once: Boolean(draft.skip_upscale_once),
     run_positive: draft.run_positive, run_negative: draft.run_negative,
     sampling_summary: sampling.sampling_summary, sampling_modified: sampling.sampling_modified,
     parts_token: (draft.overlays ?? []).join("/"),

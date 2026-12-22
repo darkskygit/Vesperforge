@@ -192,7 +192,7 @@ function emptyStage(recipeId = null) {
     mode: "single", locked_from_image: null, source_blob: null,
     frozen_word_overrides: {}, changed_picks: {}, orphaned_picks: [],
     run_positive: "", run_negative: "", param_overrides: {}, adapter_overrides: {},
-    vary: null, compare_seed: null,
+    skip_upscale_once: false, vary: null, compare_seed: null,
   }
 }
 
@@ -301,6 +301,7 @@ function applyStagePartOp(data, stage, args) {
   const embedded = recipeEmbeddedBlockIds(data, activeRecipe(data))
   if (args.op === "add_part") {
     const block = assetPath(data, args.value, "block").doc.value
+    assertOverlayableBlock(block)
     if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
     if (overlays.includes(block.id)) return
     overlays.push(block.id)
@@ -312,6 +313,7 @@ function applyStagePartOp(data, stage, args) {
     if (idx === overlays.length || idx < 0 && args.path === "part:new") {
       if (!args.value) return
       const block = assetPath(data, args.value, "block").doc.value
+      assertOverlayableBlock(block)
       if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
       if (overlays.includes(block.id)) fail(`Part '${block.name}' is already added`)
       overlays.push(block.id)
@@ -326,6 +328,7 @@ function applyStagePartOp(data, stage, args) {
       return
     }
     const block = assetPath(data, args.value, "block").doc.value
+    assertOverlayableBlock(block)
     if (block.id === oldId) return
     if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
     if (overlays.includes(block.id)) fail(`Part '${block.name}' is already added`)
@@ -359,12 +362,15 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
   if (prevModel !== nextModel) {
     for (const key of ["steps", "cfg", "sampler"]) delete nextParams[key]
   }
+  const nextModelObj = models(catalog).find(m => m.id === nextModel)
+  const strippedParams = stripFixedSamplingParams(nextParams, nextModelObj)
   const nextStage = {
     ...clone(prevStage),
     active_recipe_id: nextRecipe.id,
     picks: {},
     switch_notes: {},
-    param_overrides: nextParams,
+    param_overrides: strippedParams,
+    skip_upscale_once: false,
     locked_from_image: null, source_blob: null,
     frozen_word_overrides: {}, changed_picks: {}, orphaned_picks: [],
   }
@@ -381,7 +387,10 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
       || Boolean(nextResolved?.active.some(s => s.key === vt))
     if (!keepVary) nextStage.vary = null
   }
-  if (!prevEntries.length || !nextRecipe.id) return nextStage
+  if (!prevEntries.length || !nextRecipe.id) {
+    pruneExitedSourceAdapters(data, catalog, nextRecipe, nextStage)
+    return nextStage
+  }
   const prevResolved = resolveGeneration(data, catalog, prevRecipe, prevStage, { allowEmpty: true })
   for (const [path, rawVal] of prevEntries) {
     if (/\/region:/.test(path)) {
@@ -427,7 +436,6 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
     for (const chosen of prevPick.items) {
       const origin = chosen.origin_slot_id ?? prevSlot.slot.id
       const match = targetItems.find(e => e.origin_slot_id === origin && e.item.id === chosen.id)
-        ?? targetItems.find(e => e.candidate_id === (chosen.candidate_id ?? chosen.id))
       if (match) kept.push(match.candidate_id)
       else dropped.push(chosen)
     }
@@ -447,6 +455,7 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
       }
     }
   }
+  pruneExitedSourceAdapters(data, catalog, nextRecipe, nextStage)
   return nextStage
 }
 
