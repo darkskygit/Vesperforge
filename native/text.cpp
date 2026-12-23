@@ -1976,7 +1976,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         } else {
             if (layer.has_ple) {
                 flush_hc();
-                x = x + ple(weights, prefix, x, tokens, model.eos, state.ple, model.ple_source(i), decoding);
+                x = ple(weights, prefix, x, tokens, model.eos, state.ple, model.ple_source(i), decoding, true);
                 if (!decoding && ple_detail::early_prefetch_enabled() &&
                     !g_ple_prefill_lookahead.empty()) {
                     const auto next = g_ple_prefill_lookahead[0];

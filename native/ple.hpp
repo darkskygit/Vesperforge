@@ -775,15 +775,482 @@ inline Step prepare(const Weights& weights, const std::string& prefix,
     return {std::move(embedded), token_history};
 }
 
+inline thread_local uint64_t prefill_fuse_calls = 0;
+
+// Set VESPERFORGE_PLE_PREFILL_FUSE=0 to select the unfused eager PLE prefill path.
+inline bool prefill_fuse_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_PLE_PREFILL_FUSE");
+    return (!flag || std::string_view(flag) != "0") &&
+           mx::default_device() == mx::Device::gpu;
+}
+
+inline bool is_fresh_contiguous_op(std::string_view op) {
+    return op == "Concatenate" || op == "CustomKernel" ||
+           op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM";
+}
+
+inline bool has_row_major_strides(const Array& a) {
+    if (!a.flags().row_contiguous) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (int d = a.ndim() - 1; d >= 0; --d) {
+        if (a.shape(d) > 1 && a.strides(d) != expected) {
+            return false;
+        }
+        expected *= a.shape(d);
+    }
+    return true;
+}
+
+inline bool is_scalar_source(const Array& x, int depth = 0) {
+    if (x.size() == 1) {
+        return true;
+    }
+    if (depth >= 4 || x.status() != Array::unscheduled || !x.has_primitive() ||
+        x.inputs().size() != 1) {
+        return false;
+    }
+    const std::string_view op = x.primitive().name();
+    if (op == "Broadcast" || op == "AsType") {
+        return is_scalar_source(x.inputs()[0], depth + 1);
+    }
+    return false;
+}
+
+inline bool is_broadcast_3d_smaller(const Array& x, const mx::Shape& out_shape) {
+    if (x.ndim() != 3) {
+        return false;
+    }
+    if (x.shape() != out_shape) {
+        return true;
+    }
+    if (x.status() == Array::unscheduled && x.has_primitive() &&
+        std::string_view(x.primitive().name()) == "Broadcast" && x.inputs().size() == 1) {
+        const auto& src = x.inputs()[0];
+        return src.ndim() == 3 && src.shape() != out_shape;
+    }
+    return false;
+}
+
+inline bool is_hc_broadcast_reshape_2d(const Array& r) {
+    if (r.ndim() != 2 || (r.shape(1) % streams) != 0 ||
+        r.status() != Array::unscheduled || !r.has_primitive() ||
+        std::string_view(r.primitive().name()) != "Reshape") {
+        return false;
+    }
+    const auto& ins = r.inputs();
+    if (ins.size() != 1 || ins[0].status() != Array::unscheduled || !ins[0].has_primitive()) {
+        return false;
+    }
+    const auto& u = ins[0];
+    const std::string_view uop = u.primitive().name();
+    if ((uop == "Multiply" || uop == "Add") && u.ndim() == 3 &&
+        u.shape(0) == r.shape(0) && u.shape(1) == streams &&
+        u.shape(2) == r.shape(1) / streams && u.inputs().size() == 2) {
+        return is_broadcast_3d_smaller(u.inputs()[0], u.shape()) &&
+               is_broadcast_3d_smaller(u.inputs()[1], u.shape());
+    }
+    return false;
+}
+
+// Verify vec4 byte alignment and reject unevaluated offset or strided views (Slice, AsStrided, etc.).
+// Recursively validates Full, Copy, SliceUpdate, Contiguous, AsType, Add, Multiply and AddMM.
+inline bool is_vec4_aligned_any(const Array& a, size_t min_align, int depth = 0) {
+    if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
+        return false;
+    }
+    const size_t align = std::max<size_t>(min_align, std::max<size_t>(8u, 4u * a.itemsize()));
+    if (a.status() != Array::unscheduled && a.data_shared_ptr() != nullptr) {
+        return has_row_major_strides(a) &&
+               (a.offset() % align) == 0u &&
+               (reinterpret_cast<uintptr_t>(a.data<void>()) % align) == 0u;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (is_fresh_contiguous_op(op)) {
+        return true;
+    }
+    const auto& ins = a.inputs();
+    if (op == "Full") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        return is_scalar_source(ins[0]) ||
+               (ins[0].shape() == a.shape() && is_vec4_aligned_any(ins[0], align, depth + 1));
+    }
+    if (op == "SliceUpdate" || op == "Contiguous" || op == "Copy") {
+        return !ins.empty() && ins[0].shape() == a.shape() &&
+               is_vec4_aligned_any(ins[0], align, depth + 1);
+    }
+    if (op == "AsType") {
+        if (ins.size() != 1 || ins[0].shape() != a.shape()) {
+            return false;
+        }
+        const size_t src_align = std::max<size_t>(8u, 4u * ins[0].itemsize());
+        return is_vec4_aligned_any(ins[0], src_align, depth + 1);
+    }
+    if (op == "Add" || op == "Multiply") {
+        if (ins.size() != 2) {
+            return false;
+        }
+        const bool ok0 = ins[0].shape() == a.shape() &&
+                         is_vec4_aligned_any(ins[0], align, depth + 1);
+        const bool ok1 = ins[1].shape() == a.shape() &&
+                         is_vec4_aligned_any(ins[1], align, depth + 1);
+        if ((ok0 && ok1) || (ok0 && ins[1].size() == 1) || (ok1 && ins[0].size() == 1)) {
+            return true;
+        }
+        if (op == "Add" && a.ndim() == 2 && a.shape(0) > 1 && a.shape(1) > 1) {
+            return (ok0 && ins[1].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[1])) ||
+                   (ok1 && ins[0].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[0]));
+        }
+        return false;
+    }
+    if (op == "AddMM") {
+        if (ins.size() < 3) {
+            return false;
+        }
+        if (ins[2].size() < a.size()) {
+            return true;
+        }
+        return ins[2].shape() == a.shape() && is_vec4_aligned_any(ins[2], align, depth + 1);
+    }
+    return false;
+}
+
+inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols) {
+    return a.ndim() == 2 && a.dtype() == mx::bfloat16 && a.shape(0) > 0 &&
+           a.shape(1) == expected_cols && expected_cols > 0 && (expected_cols % 4) == 0 &&
+           is_vec4_aligned_any(a, 8u);
+}
+
+inline bool is_vec4_aligned_1d(const Array& a, int expected_len) {
+    return a.ndim() == 1 && a.shape(0) == expected_len && expected_len > 0 &&
+           (expected_len % 4) == 0 && (a.dtype() == mx::bfloat16 || a.dtype() == mx::float32) &&
+           is_vec4_aligned_any(a, 4u * a.itemsize());
+}
+
+inline bool is_conv_weight_vec4_aligned(const Array& a, int expected_channels) {
+    return a.ndim() == 3 && a.dtype() == mx::bfloat16 &&
+           a.shape(0) == expected_channels && a.shape(1) == 4 && a.shape(2) == 1 &&
+           expected_channels > 0 && (expected_channels % 4) == 0 &&
+           is_vec4_aligned_any(a, 8u);
+}
+
+inline std::vector<Array> ple_gate_norm_fused(const Array& hidden, const Array& key_proj,
+                                              const Array& values, const Array& nk,
+                                              const Array& nq, const Array& nc,
+                                              mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ple_prefill_gate_norm",
+        {"hidden", "key_proj", "values", "nk", "nq", "nc", "constants"},
+        {"normed", "sig_gate"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.y;
+        const uint token = row / 4;
+        const uint stream = row % 4;
+        const uint lid = thread_index_in_threadgroup;
+        const uint col = lid * 4;
+        const size_t off = size_t(row) * uint(H) + col;
+        const size_t w_off = size_t(stream) * uint(H) + col;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        constexpr uint simds = H / 128;
+
+        const vec<T, 4> hv = *(const device vec<T, 4>*)(hidden + off);
+        const vec<T, 4> kv = *(const device vec<T, 4>*)(key_proj + off);
+        const vec<W, 4> nkv = *(const device vec<W, 4>*)(nk + w_off);
+        const vec<W, 4> nqv = *(const device vec<W, 4>*)(nq + w_off);
+
+        float pk = 0.0f;
+        float pq = 0.0f;
+        for (uint n = 0; n < 4; ++n) {
+            const float fk = float(kv[n]);
+            const float fq = float(hv[n]);
+            pk = fk * fk + pk;
+            pq = fq * fq + pq;
+        }
+        pk = simd_sum(pk);
+        pq = simd_sum(pq);
+        threadgroup float s_pk[simds];
+        threadgroup float s_pq[simds];
+        if (lane == 0) {
+            s_pk[sg] = pk;
+            s_pq[sg] = pq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float sum_k = simd_sum(lane < simds ? s_pk[lane] : 0.0f);
+        const float sum_q = simd_sum(lane < simds ? s_pq[lane] : 0.0f);
+        volatile float mean_k = sum_k * constants[0];
+        volatile float mean_q = sum_q * constants[0];
+        const float inv_k = metal::precise::rsqrt(mean_k + constants[1]);
+        const float inv_q = metal::precise::rsqrt(mean_q + constants[1]);
+
+        T acc = T(0);
+        for (uint n = 0; n < 4; ++n) {
+            const T kn = T((float(kv[n]) * inv_k) * (1.0f + float(nkv[n])));
+            const T qn = T((float(hv[n]) * inv_q) * (1.0f + float(nqv[n])));
+            const T p = kn * qn;
+            acc = p + acc;
+        }
+        acc = T(simd_sum(float(acc)));
+        threadgroup T s_dot[simds];
+        if (lane == 0) {
+            s_dot[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const T dot_t = T(simd_sum(lane < simds ? float(s_dot[lane]) : 0.0f));
+
+        const T g0 = dot_t / T(constants[2]);
+        const T abs_g = metal::abs(g0);
+        const T clamped = metal::max(abs_g, T(1e-6f));
+        const T sq = T(metal::sqrt(float(clamped)));
+        const T sgn = g0 > T(0) ? T(1) : (g0 < T(0) ? T(-1) : (g0 == T(0) ? T(0) : g0));
+        const T g1 = sgn * sq;
+        const T tail = T(1) / (T(1) + metal::precise::exp(metal::abs(g1)));
+        const T sig = g1 < T(0) ? tail : (T(1) - tail);
+
+        if (lid == 0) {
+            sig_gate[row] = sig;
+        }
+
+        const vec<T, 4> vv = *(const device vec<T, 4>*)(values + size_t(token) * uint(H) + col);
+        const vec<W, 4> ncv = *(const device vec<W, 4>*)(nc + w_off);
+        vec<T, 4> gv;
+        float pg = 0.0f;
+        for (uint n = 0; n < 4; ++n) {
+            gv[n] = sig * vv[n];
+            const float fg = float(gv[n]);
+            pg = fg * fg + pg;
+        }
+        pg = simd_sum(pg);
+        if (lane == 0) {
+            s_pk[sg] = pg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float sum_g = simd_sum(lane < simds ? s_pk[lane] : 0.0f);
+        volatile float mean_g = sum_g * constants[0];
+        const float inv_g = metal::precise::rsqrt(mean_g + constants[1]);
+        vec<T, 4> out_n;
+        for (uint n = 0; n < 4; ++n) {
+            out_n[n] = T((float(gv[n]) * inv_g) * (1.0f + float(ncv[n])));
+        }
+        *(device vec<T, 4>*)(normed + off) = out_n;
+        )metal", "", false);
+    const int rows = hidden.shape(0);
+    const int h = hidden.shape(1) / streams;
+    const int tg = h / 4;
+    const Array constants({1.0f / static_cast<float>(h), norm_eps, std::sqrt(static_cast<float>(h))});
+    return kernel({hidden, key_proj, values, nk, nq, nc, constants},
+                  {hidden.shape(), {rows, streams}}, {hidden.dtype(), hidden.dtype()},
+                  {tg, rows * streams, 1}, {tg, 1, 1},
+                  {{"T", hidden.dtype()}, {"W", nk.dtype()}, {"H", h}},
+                  std::nullopt, false, stream);
+}
+
+inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Array& normed,
+                                                  const Array& history, const Array& cw,
+                                                  const Array& values, const Array& sig_gate,
+                                                  bool add_residual, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ple_prefill_conv_silu_add",
+        {"hidden", "normed", "history", "cw", "values", "sig_gate", "n_rows"},
+        {"out_x", "next_tail"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint col_vec = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint c0 = col_vec * 4;
+        const uint stream = c0 / uint(H);
+        const uint h_col = c0 % uint(H);
+        const size_t off = size_t(row) * uint(C) + c0;
+
+        vec<T, 4> x_taps[4];
+        for (uint tap = 0; tap < 4; ++tap) {
+            const uint wr = row + tap * 3;
+            const device T* src = wr < 9 ? (history + size_t(wr) * uint(C) + c0)
+                                         : (normed + size_t(wr - 9) * uint(C) + c0);
+            x_taps[tap] = *(const device vec<T, 4>*)src;
+        }
+        const vec<T, 4> vv = *(const device vec<T, 4>*)(values + size_t(row) * uint(H) + h_col);
+        const T sig = sig_gate[size_t(row) * 4 + stream];
+
+        vec<T, 4> ov;
+        if constexpr (ADD_RESIDUAL == 1) {
+            const vec<T, 4> hv = *(const device vec<T, 4>*)(hidden + off);
+            for (uint i = 0; i < 4; ++i) {
+                const uint c = c0 + i;
+                const vec<T, 4> w = *(const device vec<T, 4>*)(cw + size_t(c) * 4);
+                float acc = 0.0f;
+                for (uint tap = 0; tap < 4; ++tap) {
+                    acc += float(x_taps[tap][i]) * float(w[tap]);
+                }
+                const T conv = T(acc);
+                const T tail_s = T(1) / (T(1) + metal::precise::exp(metal::abs(conv)));
+                const T s = conv < T(0) ? tail_s : (T(1) - tail_s);
+                const T silu_v = conv * s;
+                const T gated = sig * vv[i];
+                const T res = gated + silu_v;
+                ov[i] = hv[i] + res;
+            }
+        } else {
+            for (uint i = 0; i < 4; ++i) {
+                const uint c = c0 + i;
+                const vec<T, 4> w = *(const device vec<T, 4>*)(cw + size_t(c) * 4);
+                float acc = 0.0f;
+                for (uint tap = 0; tap < 4; ++tap) {
+                    acc += float(x_taps[tap][i]) * float(w[tap]);
+                }
+                const T conv = T(acc);
+                const T tail_s = T(1) / (T(1) + metal::precise::exp(metal::abs(conv)));
+                const T s = conv < T(0) ? tail_s : (T(1) - tail_s);
+                const T silu_v = conv * s;
+                const T gated = sig * vv[i];
+                ov[i] = gated + silu_v;
+            }
+        }
+        *(device vec<T, 4>*)(out_x + off) = ov;
+
+        if (row + 9 >= uint(n_rows)) {
+            const uint tail_r = row + 9 - uint(n_rows);
+            *(device vec<T, 4>*)(next_tail + size_t(tail_r) * uint(C) + c0) = x_taps[3];
+        }
+        )metal", "", false);
+    const int rows = hidden.shape(0);
+    const int c = hidden.shape(1);
+    const int h = c / streams;
+    const int vec_cols = c / 4;
+    return kernel({hidden, normed, history, cw, values, sig_gate, Array(rows)},
+                  {hidden.shape(), history.shape()}, {hidden.dtype(), hidden.dtype()},
+                  {vec_cols, rows, 1}, {std::min(vec_cols, 256), 1, 1},
+                  {{"T", hidden.dtype()}, {"H", h}, {"C", c},
+                   {"ADD_RESIDUAL", add_residual ? 1 : 0}},
+                  std::nullopt, false, stream);
+}
+
+inline bool prefill_fuse_probe(int h, mx::Dtype weight_dtype) {
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        constexpr int rows = 16;
+        const int width = h * streams;
+        auto sample = [&](const mx::Shape& shape, uint32_t seed, float scale, mx::Dtype dtype) {
+            return mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed), stream),
+                dtype, stream);
+        };
+        const auto hidden = sample({rows, width}, 6101u + h, 1.5f, mx::bfloat16);
+        const auto key_proj = sample({rows, width}, 6102u + h, 1.5f, mx::bfloat16);
+        const auto values = sample({rows, h}, 6103u + h, 1.2f, mx::bfloat16);
+        const auto nk = sample({width}, 6104u + h, 0.25f, weight_dtype);
+        const auto nq = sample({width}, 6105u + h, 0.25f, weight_dtype);
+        const auto nc = sample({width}, 6106u + h, 0.25f, weight_dtype);
+        const auto hist = sample({conv_history, width}, 6107u + h, 0.5f, mx::bfloat16);
+        const auto cw = sample({width, 4, 1}, 6108u + h, 0.25f, mx::bfloat16);
+
+        auto keys = grouped_rms_stock(key_proj, nk, stream);
+        auto queries = grouped_rms_stock(hidden, nq, stream);
+        auto sim = mx::reshape(mx::multiply(keys, queries, stream), {rows, streams, h}, stream);
+        auto gate = mx::sum(sim, -1, true, stream);
+        gate = mx::divide(gate, Array(std::sqrt(static_cast<float>(h)), gate.dtype()), stream);
+        gate = mx::multiply(mx::sign(gate, stream),
+                            mx::sqrt(mx::maximum(mx::abs(gate, stream), Array(1e-6f, gate.dtype()), stream),
+                                     stream),
+                            stream);
+        auto gated = mx::reshape(mx::multiply(mx::sigmoid(gate, stream),
+                                              mx::expand_dims(values, 1, stream), stream),
+                                 hidden.shape(), stream);
+        auto normed_ref = grouped_rms_stock(gated, nc, stream);
+        auto window = mx::concatenate({hist, normed_ref}, 0, stream);
+        auto conv = mx::reshape(
+            mx::conv1d(mx::expand_dims(window, 0, stream), cw, 1, 0, dilation, width, stream),
+            hidden.shape(), stream);
+        auto delta_ref = mx::add(gated, mx::multiply(conv, mx::sigmoid(conv, stream), stream), stream);
+        auto sum_ref = mx::add(hidden, delta_ref, stream);
+        auto tail_ref = mx::contiguous(mx::slice(window, {rows, 0}, {rows + conv_history, width}, stream),
+                                       false, stream);
+
+        auto s1 = ple_gate_norm_fused(hidden, key_proj, values, nk, nq, nc, stream);
+        auto s2_delta = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], false, stream);
+        auto s2_sum = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], true, stream);
+
+        auto same = [&](const Array& a, const Array& b) {
+            return mx::array_equal(mx::view(a, mx::uint16, stream),
+                                   mx::view(b, mx::uint16, stream), false, stream).item<bool>();
+        };
+        return same(s2_delta[0], delta_ref) && same(s2_delta[1], tail_ref) &&
+               same(s2_sum[0], sum_ref) && same(s2_sum[1], tail_ref);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool prefill_fuse_qualified(int h, mx::Dtype weight_dtype) {
+    if (h == 2048) {
+        if (weight_dtype == mx::float32) {
+            static const bool ok = prefill_fuse_probe(2048, mx::float32);
+            return ok;
+        }
+        if (weight_dtype == mx::bfloat16) {
+            static const bool ok = prefill_fuse_probe(2048, mx::bfloat16);
+            return ok;
+        }
+        return false;
+    }
+    if (h == 2560) {
+        if (weight_dtype == mx::float32) {
+            static const bool ok = prefill_fuse_probe(2560, mx::float32);
+            return ok;
+        }
+        if (weight_dtype == mx::bfloat16) {
+            static const bool ok = prefill_fuse_probe(2560, mx::bfloat16);
+            return ok;
+        }
+    }
+    return false;
+}
+
 inline Array apply(const Weights& weights, const std::string& prefix, const Array& hidden,
                    const Array& key_proj, const Array& values, PleCache& cache,
-                   const std::array<uint32_t, 2>& token_history) {
+                   const std::array<uint32_t, 2>& token_history, bool add_residual = false) {
     const int tokens = hidden.shape(0);
     const int channels = hidden.shape(1);
     const int hidden_size = channels / streams;
     const auto& norm_key = weights.get(prefix + "norm_key.weight");
     const auto& norm_query = weights.get(prefix + "norm_query.weight");
     const auto& norm_conv = weights.get(prefix + "norm_conv.weight");
+    const auto& conv_weight = weights.get(prefix + "conv1d.weight");
+
+    if (tokens >= 16 && (hidden_size == 2048 || hidden_size == 2560) &&
+        channels == hidden_size * streams && prefill_fuse_enabled() &&
+        key_proj.ndim() == 2 && key_proj.shape(0) == tokens &&
+        values.ndim() == 2 && values.shape(0) == tokens &&
+        norm_key.dtype() == norm_query.dtype() && norm_key.dtype() == norm_conv.dtype() &&
+        is_bf16_vec4_aligned_2d(hidden, channels) &&
+        is_bf16_vec4_aligned_2d(key_proj, channels) &&
+        is_bf16_vec4_aligned_2d(values, hidden_size) &&
+        is_vec4_aligned_1d(norm_key, channels) &&
+        is_vec4_aligned_1d(norm_query, channels) &&
+        is_vec4_aligned_1d(norm_conv, channels) &&
+        is_conv_weight_vec4_aligned(conv_weight, channels) &&
+        (!cache.conv_tail ||
+         (cache.conv_tail->shape() == mx::Shape{conv_history, channels} &&
+          is_bf16_vec4_aligned_2d(*cache.conv_tail, channels))) &&
+        prefill_fuse_qualified(hidden_size, norm_key.dtype())) {
+        auto history = cache.conv_tail ? *cache.conv_tail
+                                       : mx::zeros({conv_history, channels}, hidden.dtype());
+        auto s1 = ple_gate_norm_fused(hidden, key_proj, values, norm_key, norm_query, norm_conv);
+        auto s2 = ple_conv_silu_add_fused(hidden, s1[0], history, conv_weight, values, s1[1],
+                                          add_residual);
+        cache.conv_tail = std::move(s2[1]);
+        cache.token_history = token_history;
+        ++prefill_fuse_calls;
+        return std::move(s2[0]);
+    }
+
     auto [gated, normed] = [&] {
         if (flash_compile_island::enabled() &&
             flash_compile_island::supported(hidden, key_proj, values, norm_key, norm_query, norm_conv)) {
@@ -803,15 +1270,14 @@ inline Array apply(const Weights& weights, const std::string& prefix, const Arra
     auto history = cache.conv_tail ? *cache.conv_tail
                                    : mx::zeros({conv_history, channels}, normed.dtype());
     auto window = mx::concatenate({history, normed}, 0);
-    auto convolved = mx::conv1d(mx::expand_dims(window, 0),
-                                weights.get(prefix + "conv1d.weight"),
+    auto convolved = mx::conv1d(mx::expand_dims(window, 0), conv_weight,
                                 1, 0, dilation, channels);
     convolved = mx::reshape(convolved, hidden.shape());
     auto result = gated + convolved * mx::sigmoid(convolved);
     cache.conv_tail = mx::contiguous(
         mx::slice(window, {tokens, 0}, {tokens + conv_history, channels}));
     cache.token_history = token_history;
-    return result;
+    return add_residual ? hidden + result : result;
 }
 
 }  // namespace ple_detail
@@ -819,7 +1285,8 @@ inline Array apply(const Weights& weights, const std::string& prefix, const Arra
 inline Array ple(const Weights& weights, const std::string& layer_prefix,
                  const Array& hidden, std::span<const uint32_t> token_ids,
                  uint32_t eos_id, PleCache& cache,
-                 const ple_detail::MappedSource& source, bool decoding) {
+                 const ple_detail::MappedSource& source, bool decoding,
+                 bool add_residual = false) {
     using namespace ple_detail;
     if (hidden.ndim() != 2 ||
         (hidden.shape(1) != channels && hidden.shape(1) != 2048 * streams) ||
@@ -835,7 +1302,7 @@ inline Array ple(const Weights& weights, const std::string& layer_prefix,
     auto step = prepare(weights, prefix, token_ids, eos_id, cache, source, decoding);
     auto keys = weights.linear(step.embedded, prefix + "key_proj");
     auto values = weights.linear(step.embedded, prefix + "value_proj");
-    return apply(weights, prefix, hidden, keys, values, cache, step.token_history);
+    return apply(weights, prefix, hidden, keys, values, cache, step.token_history, add_residual);
 }
 
 }  // namespace vf
