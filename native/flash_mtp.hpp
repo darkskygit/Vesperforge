@@ -1388,23 +1388,42 @@ std::optional<Array> full_attention_pair_lanes(const Weights& weights, const std
             values[n] = pool->values;
         }
     }
-    auto rows = flash_batch_qsa::attention(queries, keys, values, *selected, 2,
-                                           selected->packed ? &*selected->packed : nullptr);
-    if (rows) {
+    if (auto batched = flash_batch_qsa::attention_contiguous(
+            queries, keys, values, *selected, 2, selected->packed ? &*selected->packed : nullptr)) {
         qsa_singleton::selected_rows += 2 * width;
-    } else {
-        rows.emplace();
-        for (int r = 0; r < 2 * width; ++r) {
-            const int lane = r / 2;
-            const auto& stage = stages[lane];
-            const int end = stage.past + r % 2 + 1;
-            auto k = stage.updated.paged ? keys[lane] : kv_prefix(keys[lane], end);
-            auto v = stage.updated.paged ? values[lane] : kv_prefix(values[lane], end);
-            rows->push_back(selected_attention(queries[r], k, v, (*selected)[r]));
+        if (auto gated = flash_batch_qsa::gate_output(*batched, input.q, stages.front().q_heads)) {
+            bool any_paged = false;
+            for (int n = 0; n < width; ++n) {
+                *caches[n] = std::move(stages[n].updated);
+                any_paged = any_paged || bool(caches[n]->paged);
+            }
+            ++pair_lane_layers[width];
+            if (any_paged) vf::async_eval(*gated);
+            return *gated;
         }
+        std::vector<Array> rows;
+        rows.reserve(2 * width);
+        for (int r = 0; r < 2 * width; ++r) {
+            rows.push_back(mx::slice(*batched, {r, 0, 0}, {r + 1, batched->shape(1), batched->shape(2)}));
+        }
+        for (int n = 0; n < width; ++n) {
+            outputs.push_back(rows_gate(stages[n], *caches[n], {rows[2 * n], rows[2 * n + 1]}));
+        }
+        ++pair_lane_layers[width];
+        return mx::concatenate(std::move(outputs), 0);
+    }
+    std::vector<Array> rows;
+    rows.reserve(2 * width);
+    for (int r = 0; r < 2 * width; ++r) {
+        const int lane = r / 2;
+        const auto& stage = stages[lane];
+        const int end = stage.past + r % 2 + 1;
+        auto k = stage.updated.paged ? keys[lane] : kv_prefix(keys[lane], end);
+        auto v = stage.updated.paged ? values[lane] : kv_prefix(values[lane], end);
+        rows.push_back(selected_attention(queries[r], k, v, (*selected)[r]));
     }
     for (int n = 0; n < width; ++n) {
-        outputs.push_back(rows_gate(stages[n], *caches[n], {(*rows)[2 * n], (*rows)[2 * n + 1]}));
+        outputs.push_back(rows_gate(stages[n], *caches[n], {rows[2 * n], rows[2 * n + 1]}));
     }
     ++pair_lane_layers[width];
     return mx::concatenate(std::move(outputs), 0);

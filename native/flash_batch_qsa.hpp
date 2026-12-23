@@ -587,15 +587,22 @@ inline bool launches(int heads) {
     return ok;
 }
 
-// Per-lane outputs [1, heads, 256] of the batched indexed attention, or nullopt where the
-// one-lane kernel would not run (then each lane takes `qsa_singleton`'s gathered control).
-// With `rpl` 2, q and indices hold both rows of each verify pair (2W rows) and k/v the W
-// lanes' caches. A single cache can also serve 4, 6 or 8 consecutive queries. The
-// index count of each row bounds that query's reads from the shared cache.
-inline std::optional<std::vector<array>> attention(std::span<const array> q, std::span<const array> k,
-                                                   std::span<const array> v,
-                                                   std::span<const array> indices, int rpl = 1,
-                                                   const array* packed = nullptr) {
+inline thread_local uint64_t gate_calls = 0;
+
+// Set VESPERFORGE_FLASH_BATCH_QSA_GATE=0 to select the stock per-lane sigmoid gate path.
+inline bool gate_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_FLASH_BATCH_QSA_GATE");
+    return !value || std::string_view(value) != "0";
+}
+
+// Contiguous [lanes, heads, 256] output of batched indexed attention, or nullopt when ineligible.
+inline std::optional<array> attention_contiguous(std::span<const array> q, std::span<const array> k,
+                                                 std::span<const array> v,
+                                                 std::span<const array> indices, int rpl = 1,
+                                                 const array* packed = nullptr) {
     const int lanes = static_cast<int>(q.size());
     const int kv_lanes = static_cast<int>(k.size());
     if (!enabled() || rpl < 1 || kv_lanes < 1 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
@@ -616,9 +623,74 @@ inline std::optional<std::vector<array>> attention(std::span<const array> q, std
     }
     auto all = launch(q, k, v, indices, rpl, packed);
     ++attention_calls[kv_lanes];
+    return all;
+}
+
+// Fuse sigmoid(gate) * attended across all batched rows into [rows, q_heads * 256].
+inline std::optional<array> gate_output(const array& attended, const array& q_proj, int q_heads,
+                                        mx::StreamOrDevice stream = {}) {
+    namespace qid = qsa_indexed_decode;
+    if (!gate_enabled() || !qid::supported_query_heads(q_heads) ||
+        attended.ndim() != 3 || q_proj.ndim() != 2 ||
+        attended.dtype() != mx::bfloat16 || q_proj.dtype() != mx::bfloat16 ||
+        attended.shape(0) <= 0 || attended.shape(1) != q_heads ||
+        attended.shape(2) != qid::head_dim ||
+        q_proj.shape(0) != attended.shape(0) ||
+        q_proj.shape(1) != q_heads * 2 * qid::head_dim) {
+        return std::nullopt;
+    }
+    const int rows = attended.shape(0);
+    if (static_cast<uint64_t>(rows) >
+        static_cast<uint64_t>(std::numeric_limits<int>::max()) /
+            static_cast<uint64_t>(q_heads * 2 * qid::head_dim)) {
+        return std::nullopt;
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_flash_batch_qsa_gate", {"attn", "q_proj", "rows"}, {"out"},
+        R"metal(
+        constexpr uint HD = 256u;
+        const uint d4 = thread_position_in_grid.x;
+        const uint h = thread_position_in_grid.y;
+        const uint r = threadgroup_position_in_grid.z;
+        const uint d = d4 * 4u;
+        if (d >= HD || h >= uint(QH) || r >= uint(rows)) return;
+        const size_t att_off = (size_t(r) * uint(QH) + h) * HD + d;
+        const size_t qg_off = (size_t(r) * uint(QH) + h) * (2u * HD) + HD + d;
+        for (uint i = 0u; i < 4u; ++i) {
+            const T ai = attn[att_off + i];
+            const T gi = q_proj[qg_off + i];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
+            const T s = static_cast<T>((gi < T(0)) ? sy : 1 - sy);
+            out[att_off + i] = static_cast<T>(ai * s);
+        }
+        )metal", "", true);
+    auto out = kernel({attended, q_proj, array(rows, mx::int32)},
+                      {{rows, q_heads * qid::head_dim}}, {attended.dtype()},
+                      {qid::head_dim / 4, q_heads, rows}, {qid::head_dim / 4, 1, 1},
+                      {{"T", attended.dtype()}, {"QH", q_heads}},
+                      std::nullopt, false, stream)[0];
+    ++gate_calls;
+    return out;
+}
+
+// Per-lane outputs [1, heads, 256] of the batched indexed attention, or nullopt where the
+// one-lane kernel would not run (then each lane takes `qsa_singleton`'s gathered control).
+// With `rpl` 2, q and indices hold both rows of each verify pair (2W rows) and k/v the W
+// lanes' caches. A single cache can also serve 4, 6 or 8 consecutive queries. The
+// index count of each row bounds that query's reads from the shared cache.
+inline std::optional<std::vector<array>> attention(std::span<const array> q, std::span<const array> k,
+                                                   std::span<const array> v,
+                                                   std::span<const array> indices, int rpl = 1,
+                                                   const array* packed = nullptr) {
+    auto all = attention_contiguous(q, k, v, indices, rpl, packed);
+    if (!all) {
+        return std::nullopt;
+    }
+    const int lanes = static_cast<int>(q.size());
     std::vector<array> out;
+    out.reserve(lanes);
     for (int r = 0; r < lanes; ++r) {
-        out.push_back(mx::slice(all, {r, 0, 0}, {r + 1, all.shape(1), all.shape(2)}));
+        out.push_back(mx::slice(*all, {r, 0, 0}, {r + 1, all->shape(1), all->shape(2)}));
     }
     return out;
 }

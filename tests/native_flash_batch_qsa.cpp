@@ -1,13 +1,55 @@
 #include "../native/attention.hpp"
+#include "../native/flash_batch_attention.hpp"
 #include "../native/flash_batch_qk_prep.hpp"
+#include "../native/flash_batch_qsa.hpp"
+#include "../native/flash_mtp.hpp"
 
+#include <array>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 namespace mx = mlx::core;
 using vf::Array;
 using namespace vf::attention_detail;
+
+struct EnvGuard {
+    const char* name;
+    bool had_old = false;
+    std::string old_val;
+
+    EnvGuard(const char* key, const char* value) : name(key) {
+        if (const char* prev = std::getenv(name)) {
+            had_old = true;
+            old_val = prev;
+        }
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    ~EnvGuard() {
+        if (had_old) {
+            setenv(name, old_val.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        throw std::runtime_error(msg);
+    }
+}
 
 Array bf16(const mx::Shape& shape) {
     return mx::astype(mx::random::normal(shape), mx::bfloat16);
@@ -16,6 +58,313 @@ Array bf16(const mx::Shape& shape) {
 int mismatch(const Array& a, const Array& b) {
     return mx::sum(mx::astype(mx::not_equal(mx::view(a, mx::uint16),
                                            mx::view(b, mx::uint16)), mx::int32)).item<int>();
+}
+
+bool memcmp_equal(const Array& a_in, const Array& b_in) {
+    if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+        return false;
+    }
+    auto a = mx::contiguous(a_in);
+    auto b = mx::contiguous(b_in);
+    mx::eval(a, b);
+    mx::synchronize();
+    return std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0;
+}
+
+Array stock_batch_qsa_gate(const Array& attn_all, const Array& q_proj, int q_heads) {
+    const int rows = attn_all.shape(0);
+    auto q_3d = mx::reshape(q_proj, {rows, q_heads, 2 * full_head_dim});
+    std::vector<Array> outs;
+    outs.reserve(rows);
+    for (int n = 0; n < rows; ++n) {
+        auto a = mx::slice(attn_all, {n, 0, 0}, {n + 1, q_heads, full_head_dim});
+        auto g = mx::slice(q_3d, {n, 0, full_head_dim}, {n + 1, q_heads, 2 * full_head_dim});
+        outs.push_back(mx::reshape(a * mx::sigmoid(g), {1, q_heads * full_head_dim}));
+    }
+    return mx::concatenate(std::move(outs), 0);
+}
+
+vf::AttentionCache make_sparse_cache(int past, uint32_t seed) {
+    vf::AttentionCache cache;
+    const int cap = past + 8;
+    const int blocks = past / block_size;
+    auto k = mx::astype(mx::random::normal({kv_heads, cap, full_head_dim}, mx::float32, 0.0f, 0.5f,
+                                           mx::random::key(seed)), mx::bfloat16);
+    auto v = mx::astype(mx::random::normal({kv_heads, cap, full_head_dim}, mx::float32, 0.0f, 0.5f,
+                                           mx::random::key(seed + 1u)), mx::bfloat16);
+    auto ik = mx::astype(mx::random::normal({blocks, index_head_dim}, mx::float32, 0.0f, 0.5f,
+                                            mx::random::key(seed + 2u)), mx::bfloat16);
+    mx::eval(k, v, ik);
+    cache.keys = std::move(k);
+    cache.values = std::move(v);
+    cache.kv_length = past;
+    cache.index_keys = std::move(ik);
+    cache.index_bank_rows = blocks;
+    cache.max_capacity = cap;
+    return cache;
+}
+
+vf::Weights make_qsa_norm_weights(const std::string& prefix) {
+    vf::Weights w;
+    w.tensors.emplace(prefix + ".q_norm.weight", mx::ones({full_head_dim}, mx::bfloat16));
+    w.tensors.emplace(prefix + ".k_norm.weight", mx::ones({full_head_dim}, mx::bfloat16));
+    w.tensors.emplace(prefix + ".indexer.q_layernorm.weight", mx::ones({index_head_dim}, mx::bfloat16));
+    w.tensors.emplace(prefix + ".indexer.k_layernorm.weight", mx::ones({index_head_dim}, mx::bfloat16));
+    return w;
+}
+
+void sparse_and_pair_toggle_check() {
+    constexpr int past = (block_budget + 1) * block_size;  // 2052
+    const std::string prefix = "layer.self_attn";
+    const auto w = make_qsa_norm_weights(prefix);
+    const RotaryEmbedding rotary(false);
+
+    // (a) sparse_lanes (W = 2) on vs off toggle check.
+    {
+        constexpr int qh = 16;
+        constexpr int width = 2;
+        const FullInputs proj{
+            bf16({width, qh * 2 * full_head_dim}),
+            bf16({width, kv_heads * full_head_dim}),
+            bf16({width, kv_heads * full_head_dim}),
+            bf16({width, (index_heads + 1) * index_head_dim}),
+        };
+        mx::eval(proj.q, proj.k, proj.v, proj.index);
+        const int32_t pos_vals[] = {past, past, past, past, past, past};
+        const Array positions(pos_vals, {width, 3}, mx::int32);
+        std::optional<vf::flash_qk_prep::Scales> scales;
+        auto prep = vf::flash_batch_qk_prep::run(
+            mx::reshape(proj.q, {width, qh, 2 * full_head_dim}),
+            mx::reshape(proj.k, {width, kv_heads, full_head_dim}),
+            mx::reshape(proj.index, {width, index_heads + 1, index_head_dim}),
+            positions, rotary.axes, rotary.inv_freq, rotary.yarn, rotary.attention_scale,
+            w.get(prefix + ".q_norm.weight"), w.get(prefix + ".k_norm.weight"),
+            w.get(prefix + ".indexer.q_layernorm.weight"), scales);
+        check(prep.has_value(), "sparse_lanes toggle prep failed");
+
+        auto c0_off = make_sparse_cache(past, 9001u);
+        auto c1_off = make_sparse_cache(past, 9011u);
+        std::array<vf::flash_batch_attention::Lane, 2> lanes_off{{{&c0_off, nullptr, past}, {&c1_off, nullptr, past}}};
+        auto out_off = [&] {
+            EnvGuard off("VESPERFORGE_FLASH_BATCH_QSA_GATE", "0");
+            const uint64_t before = vf::flash_batch_qsa::gate_calls;
+            auto out = vf::flash_batch_attention::sparse_lanes(
+                w, prefix, proj, lanes_off, rotary, true, *prep, qh, width);
+            check(out.has_value() && vf::flash_batch_qsa::gate_calls == before,
+                  "sparse_lanes with gate disabled must not increment gate_calls");
+            return *out;
+        }();
+
+        auto c0_on = make_sparse_cache(past, 9001u);
+        auto c1_on = make_sparse_cache(past, 9011u);
+        std::array<vf::flash_batch_attention::Lane, 2> lanes_on{{{&c0_on, nullptr, past}, {&c1_on, nullptr, past}}};
+        auto out_on = [&] {
+            EnvGuard on("VESPERFORGE_FLASH_BATCH_QSA_GATE", nullptr);
+            const uint64_t before = vf::flash_batch_qsa::gate_calls;
+            auto out = vf::flash_batch_attention::sparse_lanes(
+                w, prefix, proj, lanes_on, rotary, true, *prep, qh, width);
+            check(out.has_value() && vf::flash_batch_qsa::gate_calls == before + 1,
+                  "sparse_lanes with gate enabled must increment gate_calls by 1");
+            return *out;
+        }();
+
+        check(memcmp_equal(out_on, out_off), "sparse_lanes toggle output mismatch");
+        check(c0_on.kv_length == c0_off.kv_length && c1_on.kv_length == c1_off.kv_length,
+              "sparse_lanes toggle kv_length mismatch");
+        check(memcmp_equal(*c0_on.keys, *c0_off.keys) && memcmp_equal(*c0_on.values, *c0_off.values) &&
+              memcmp_equal(*c1_on.keys, *c1_off.keys) && memcmp_equal(*c1_on.values, *c1_off.values),
+              "sparse_lanes toggle cache mismatch");
+    }
+
+    // (b) full_attention_pair_lanes (2W = 4) on vs off toggle check.
+    {
+        constexpr int qh = 16;
+        constexpr int rows = 4;
+        const FullInputs proj{
+            bf16({rows, qh * 2 * full_head_dim}),
+            bf16({rows, kv_heads * full_head_dim}),
+            bf16({rows, kv_heads * full_head_dim}),
+            bf16({rows, (index_heads + 1) * index_head_dim}),
+        };
+        mx::eval(proj.q, proj.k, proj.v, proj.index);
+        const auto p = vf::flash_mtp::position_rows(past, 2);
+        const auto positions = mx::concatenate({p, p}, 0);
+
+        auto c0_off = make_sparse_cache(past, 9101u);
+        auto c1_off = make_sparse_cache(past, 9111u);
+        std::array<vf::AttentionCache*, 2> caches_off{&c0_off, &c1_off};
+        int marks_off = 0;
+        auto out_off = [&] {
+            EnvGuard off("VESPERFORGE_FLASH_BATCH_QSA_GATE", "0");
+            const uint64_t before = vf::flash_batch_qsa::gate_calls;
+            auto out = vf::flash_mtp::full_attention_pair_lanes(
+                w, prefix, proj, positions, caches_off, rotary, true,
+                [&](int, const vf::AttentionCache&) { ++marks_off; });
+            check(out.has_value() && marks_off == 2 && vf::flash_batch_qsa::gate_calls == before,
+                  "full_attention_pair_lanes with gate disabled must not increment gate_calls");
+            return *out;
+        }();
+
+        auto c0_on = make_sparse_cache(past, 9101u);
+        auto c1_on = make_sparse_cache(past, 9111u);
+        std::array<vf::AttentionCache*, 2> caches_on{&c0_on, &c1_on};
+        int marks_on = 0;
+        auto out_on = [&] {
+            EnvGuard on("VESPERFORGE_FLASH_BATCH_QSA_GATE", nullptr);
+            const uint64_t before = vf::flash_batch_qsa::gate_calls;
+            auto out = vf::flash_mtp::full_attention_pair_lanes(
+                w, prefix, proj, positions, caches_on, rotary, true,
+                [&](int, const vf::AttentionCache&) { ++marks_on; });
+            check(out.has_value() && marks_on == 2 && vf::flash_batch_qsa::gate_calls == before + 1,
+                  "full_attention_pair_lanes with gate enabled must increment gate_calls by 1");
+            return *out;
+        }();
+
+        check(memcmp_equal(out_on, out_off), "full_attention_pair_lanes toggle output mismatch");
+        check(c0_on.kv_length == past + 2 && c1_on.kv_length == past + 2 &&
+              c0_on.kv_length == c0_off.kv_length && c1_on.kv_length == c1_off.kv_length,
+              "full_attention_pair_lanes toggle kv_length mismatch");
+        check(memcmp_equal(*c0_on.keys, *c0_off.keys) && memcmp_equal(*c0_on.values, *c0_off.values) &&
+              memcmp_equal(*c1_on.keys, *c1_off.keys) && memcmp_equal(*c1_on.values, *c1_off.values),
+              "full_attention_pair_lanes toggle cache mismatch");
+    }
+}
+
+void gate_check() {
+    // Clear any caller-supplied override so positive tests always exercise the fused kernel.
+    EnvGuard enable("VESPERFORGE_FLASH_BATCH_QSA_GATE", nullptr);
+
+    // 1) Normal parity across supported head counts and row counts + hit counter.
+    for (int qh : {16, 24}) {
+        for (int rows : {2, 4, 8}) {
+            auto att = bf16({rows, qh, full_head_dim});
+            auto qp = bf16({rows, qh * 2 * full_head_dim});
+            mx::eval(att, qp);
+            auto ref = stock_batch_qsa_gate(att, qp, qh);
+            const uint64_t before = vf::flash_batch_qsa::gate_calls;
+            auto got = vf::flash_batch_qsa::gate_output(att, qp, qh);
+            check(got.has_value() && vf::flash_batch_qsa::gate_calls == before + 1,
+                  "batch QSA gate must launch and increment gate_calls");
+            check(memcmp_equal(*got, ref), "batch QSA gate 0-ULP mismatch");
+        }
+    }
+
+    // 2) Single-row extreme bit patterns isolated in row 0 with finite neighbor rows.
+    for (int qh : {16, 24}) {
+        constexpr int rows = 4;
+        auto att = bf16({rows, qh, full_head_dim});
+        auto qp = bf16({rows, qh * 2 * full_head_dim});
+        mx::eval(att, qp);
+        mx::synchronize();
+        std::vector<uint16_t> ab(att.size()), qb(qp.size());
+        std::memcpy(ab.data(), att.data<uint16_t>(), att.nbytes());
+        std::memcpy(qb.data(), qp.data<uint16_t>(), qp.nbytes());
+        const uint16_t pats[] = {0x7f7fu, 0xff7fu, 0x8000u, 0x0000u, 0x0001u, 0x8001u, 0x3f80u, 0xbf80u};
+        const size_t att_row = static_cast<size_t>(qh) * full_head_dim;
+        const size_t qp_row = static_cast<size_t>(qh) * 2u * full_head_dim;
+        for (size_t i = 0; i < att_row; ++i) ab[i] = pats[i % 8];
+        for (size_t i = 0; i < qp_row; ++i) qb[i] = pats[(i + 2) % 8];
+        auto att_ext = mx::view(Array(ab.data(), {rows, qh, full_head_dim}, mx::uint16), mx::bfloat16);
+        auto qp_ext = mx::view(Array(qb.data(), {rows, qh * 2 * full_head_dim}, mx::uint16), mx::bfloat16);
+        mx::eval(att_ext, qp_ext);
+        mx::synchronize();
+        const auto* ra = att_ext.data<uint16_t>();
+        check(ra[0] == 0x7f7fu && ra[2] == 0x8000u && ra[4] == 0x0001u,
+              "extreme row must retain 0x7f7f, 0x8000, and 0x0001");
+        auto neighbor = mx::astype(mx::slice(att_ext, {1, 0, 0}, {2, qh, full_head_dim}), mx::float32);
+        mx::eval(neighbor);
+        check(mx::all(mx::isfinite(neighbor)).item<bool>(), "neighbor row must stay finite");
+        auto ref = stock_batch_qsa_gate(att_ext, qp_ext, qh);
+        const uint64_t before = vf::flash_batch_qsa::gate_calls;
+        auto got = vf::flash_batch_qsa::gate_output(att_ext, qp_ext, qh);
+        check(got.has_value() && vf::flash_batch_qsa::gate_calls == before + 1,
+              "extreme batch QSA gate must increment gate_calls by 1");
+        check(memcmp_equal(*got, ref), "batch QSA gate extreme 0-ULP mismatch");
+    }
+
+    // 3) True qNaN pool poisoning without clear_cache after release.
+    {
+        constexpr int qh = 24;
+        constexpr int rows = 4;
+        auto att = bf16({rows, qh, full_head_dim});
+        auto qp = bf16({rows, qh * 2 * full_head_dim});
+        mx::eval(att, qp);
+        auto ref = stock_batch_qsa_gate(att, qp, qh);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+        std::set<const void*> poisoned;
+        {
+            std::vector<Array> pool;
+            for (int i = 0; i < 4; ++i) {
+                auto p = mx::view(mx::full({rows, qh * full_head_dim}, uint16_t(0x7fc0u), mx::uint16),
+                                  mx::bfloat16);
+                mx::eval(p);
+                poisoned.insert(p.data<void>());
+                pool.push_back(std::move(p));
+            }
+        }
+        mx::synchronize();
+        const uint64_t before = vf::flash_batch_qsa::gate_calls;
+        auto got = vf::flash_batch_qsa::gate_output(att, qp, qh);
+        check(got.has_value() && vf::flash_batch_qsa::gate_calls == before + 1,
+              "poisoned batch QSA gate must increment gate_calls by 1");
+        mx::eval(*got);
+        mx::synchronize();
+        check(poisoned.count(got->data<void>()) == 1,
+              "batch QSA gate output must reuse a poisoned pool buffer");
+        check(memcmp_equal(*got, ref), "poisoned batch QSA gate 0-ULP mismatch");
+    }
+
+    // 4) True column-strided {1, 2} lazy slice on q_proj with independent contiguous reference.
+    {
+        constexpr int qh = 16;
+        constexpr int rows = 4;
+        auto att = bf16({rows, qh, full_head_dim});
+        auto qp_wide = bf16({rows, qh * 4 * full_head_dim});
+        mx::eval(att, qp_wide);
+        auto qp_strided = mx::slice(qp_wide, {0, 0}, {rows, qh * 4 * full_head_dim}, {1, 2});
+        auto qp_ref_copy = mx::contiguous(mx::slice(qp_wide, {0, 0}, {rows, qh * 4 * full_head_dim}, {1, 2}));
+        mx::eval(qp_ref_copy);
+        check(!qp_strided.is_available(), "strided q_proj slice must be lazy before call");
+        auto ref = stock_batch_qsa_gate(att, qp_ref_copy, qh);
+        const uint64_t before = vf::flash_batch_qsa::gate_calls;
+        auto got = vf::flash_batch_qsa::gate_output(att, qp_strided, qh);
+        check(got.has_value() && vf::flash_batch_qsa::gate_calls == before + 1,
+              "strided batch QSA gate must increment gate_calls by 1");
+        mx::eval(qp_strided, *got, ref);
+        check(!qp_strided.flags().row_contiguous && qp_strided.strides()[1] == 2,
+              "strided q_proj slice must keep column stride 2");
+        check(memcmp_equal(*got, ref), "strided batch QSA gate 0-ULP mismatch");
+    }
+
+    // 5) Negative guards (disabled env, CPU device, bad head count, bad shape): gate_calls += 0.
+    {
+        auto att = bf16({4, 16, full_head_dim});
+        auto qp = bf16({4, 16 * 2 * full_head_dim});
+        mx::eval(att, qp);
+        const uint64_t before = vf::flash_batch_qsa::gate_calls;
+        {
+            EnvGuard off("VESPERFORGE_FLASH_BATCH_QSA_GATE", "0");
+            check(!vf::flash_batch_qsa::gate_output(att, qp, 16).has_value(),
+                  "disabled env must decline gate_output");
+        }
+        {
+            mx::set_default_device(mx::Device::cpu);
+            check(!vf::flash_batch_qsa::gate_output(att, qp, 16).has_value(),
+                  "CPU device must decline gate_output");
+            mx::set_default_device(mx::Device::gpu);
+        }
+        check(!vf::flash_batch_qsa::gate_output(att, qp, 12).has_value(),
+              "unsupported head count must decline gate_output");
+        check(!vf::flash_batch_qsa::gate_output(att, bf16({4, 16 * full_head_dim}), 16).has_value(),
+              "wrong q_proj width must decline gate_output");
+        check(vf::flash_batch_qsa::gate_calls == before,
+              "declined gate_output calls must not increment gate_calls");
+    }
+
+    // 6) End-to-end sparse_lanes (W) and full_attention_pair_lanes (2W) toggle checks.
+    sparse_and_pair_toggle_check();
 }
 
 int qk_check(int width, bool yarn) {
@@ -85,9 +434,11 @@ int main() {
         const auto& qsa = vf::qsa_indexed_decode::batch_lane_calls;
         const bool pass = qk_diff == 0 && indexed_diff == 0 && qk[2] == 2 && qk[4] == 2
                           && qsa[2] == 6 && qsa[4] == 12 && vf::qsa_indexed_decode::calls == 0;
+        gate_check();
         std::printf("{\"pass\":%s,\"qk_bitwise_mismatches\":%d,\"indexed_bitwise_mismatches\":%d,"
-                    "\"qk_dispatch_w2_w4\":[%llu,%llu],\"indexed_lanes_w2_w4\":[%llu,%llu]}\n",
+                    "\"gate_calls\":%llu,\"qk_dispatch_w2_w4\":[%llu,%llu],\"indexed_lanes_w2_w4\":[%llu,%llu]}\n",
                     pass ? "true" : "false", qk_diff, indexed_diff,
+                    (unsigned long long)vf::flash_batch_qsa::gate_calls,
                     (unsigned long long)qk[2], (unsigned long long)qk[4],
                     (unsigned long long)qsa[2], (unsigned long long)qsa[4]);
         return pass ? 0 : 2;

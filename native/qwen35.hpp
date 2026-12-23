@@ -91,33 +91,42 @@ inline bool qk_norm_rope_enabled() {
     return !value || std::string_view(value) != "0";
 }
 
-inline Array rms_norm_rope_fused(const Array& x, const Array& weight,
-                                 const Array& cosine, const Array& sine,
-                                 bool transpose_102, mx::StreamOrDevice stream = {}) {
+inline std::pair<Array, Array> qk_norm_rope_fused(
+    const Array& qg, const Array& k_in, const Array& q_weight, const Array& k_weight,
+    const Array& positions, const attention_detail::RotaryEmbedding& rotary,
+    bool transpose_q, mx::StreamOrDevice stream = {}) {
     static_assert(attention_detail::RotaryEmbedding::dim <= head_dim);
     static_assert(attention_detail::RotaryEmbedding::half == 32);
     static const auto kernel = vf::metal_kernel(
-        "vf_qwen35_rms_norm_rope",
-        {"x", "weight", "cosine", "sine", "norm_eps"}, {"out"}, R"metal(
+        "vf_qwen35_qk_norm_rope",
+        {"qg", "k_in", "q_weight", "k_weight", "positions", "axes", "inv_freq",
+         "rope_scale", "norm_eps"},
+        {"q_out", "k_out"}, R"metal(
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
+        constexpr uint QH = 24u, KH = 4u, D = 256u;
         const uint lid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint head = threadgroup_position_in_grid.y;
         const uint row = threadgroup_position_in_grid.z;
-        if (row >= uint(Rows) || head >= uint(H)) return;
-        const int64_t in_base = int64_t(row) * int64_t(x_strides[0]) + int64_t(head) * int64_t(x_strides[1]);
-        const int64_t col_stride = int64_t(x_strides[2]);
-        const size_t out_off = TRANSPOSE == 1
-            ? (size_t(head) * size_t(Rows) + size_t(row)) * size_t(D)
-            : (size_t(row) * size_t(H) + size_t(head)) * size_t(D);
-        device T* row_out = out + out_off;
+        if (row >= uint(Rows) || head >= QH + KH) return;
+
+        const bool is_q = head < QH;
+        const uint h = is_q ? head : (head - QH);
+        const size_t q_off = (size_t(row) * QH + h) * (2u * D);
+        const size_t k_off = (size_t(row) * KH + h) * D;
+        device T* dst = is_q
+            ? (q_out + (TRANSPOSE_Q == 1
+                        ? (size_t(h) * size_t(Rows) + size_t(row)) * D
+                        : (size_t(row) * QH + size_t(h)) * D))
+            : (k_out + (size_t(h) * size_t(Rows) + size_t(row)) * D);
+
         const uint base = lid * 4u;
         float values[4];
         float sum = 0.0f;
         for (uint i = 0u; i < 4u; ++i) {
-            const float v = float(x[in_base + int64_t(base + i) * col_stride]);
+            const float v = float(is_q ? qg[q_off + base + i] : k_in[k_off + base + i]);
             values[i] = v;
             sum += v * v;
         }
@@ -129,90 +138,95 @@ inline Array rms_norm_rope_fused(const Array& x, const Array& weight,
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float total = sg_sum[0] + sg_sum[1];
         const float inv = metal::precise::rsqrt(total * (1.0f / float(D)) + norm_eps);
+
         T normed[4];
         for (uint i = 0u; i < 4u; ++i) {
-            const uint col = base + i;
-            normed[i] = weight[col] * T(values[i] * inv);
+            const T wi = is_q ? q_weight[base + i] : k_weight[base + i];
+            normed[i] = wi * T(values[i] * inv);
         }
+
         if (sg == 0u) {
             const uint rot_col = (lane & 7u) * 4u;
-            const int64_t c_base = int64_t(row) * int64_t(cosine_strides[0]);
-            const int64_t c_stride = int64_t(cosine_strides[1]);
-            const int64_t s_base = int64_t(row) * int64_t(sine_strides[0]);
-            const int64_t s_stride = int64_t(sine_strides[1]);
+            const size_t pos_base = size_t(row) * 3u;
             for (uint i = 0u; i < 4u; ++i) {
                 const float self_f = float(normed[i]);
                 const float mate_f = simd_shuffle_xor(self_f, 8u);
                 if (lane < 16u) {
-                    const C cv = cosine[c_base + int64_t(rot_col + i) * c_stride];
-                    const C sv = sine[s_base + int64_t(rot_col + i) * s_stride];
+                    const uint rc = rot_col + i;
+                    const float angle = float(positions[pos_base + uint(axes[rc])]) * inv_freq[rc];
+                    const float cf = metal::precise::cos(angle);
+                    const float sf = metal::precise::sin(angle);
                     if (lane < 8u) {
                         if constexpr (YARN == 1) {
-                            const T a = normed[i] * cv;
-                            const T b = T(mate_f) * sv;
-                            row_out[base + i] = a - b;
+                            const T cv = T(cf * rope_scale);
+                            const T sv = T(sf * rope_scale);
+                            dst[base + i] = normed[i] * cv - T(mate_f) * sv;
                         } else {
-                            const float a = self_f * cv;
-                            const float b = mate_f * sv;
-                            row_out[base + i] = T(a - b);
+                            dst[base + i] = T(self_f * cf - mate_f * sf);
                         }
                     } else {
                         if constexpr (YARN == 1) {
-                            const T a = normed[i] * cv;
-                            const T b = T(mate_f) * sv;
-                            row_out[base + i] = a + b;
+                            const T cv = T(cf * rope_scale);
+                            const T sv = T(sf * rope_scale);
+                            dst[base + i] = normed[i] * cv + T(mate_f) * sv;
                         } else {
-                            const float a = self_f * cv;
-                            const float b = mate_f * sv;
-                            row_out[base + i] = T(a + b);
+                            dst[base + i] = T(self_f * cf + mate_f * sf);
                         }
                     }
                 } else {
-                    row_out[base + i] = normed[i];
+                    dst[base + i] = normed[i];
                 }
             }
         } else {
             for (uint i = 0u; i < 4u; ++i) {
-                row_out[base + i] = normed[i];
+                dst[base + i] = normed[i];
             }
         }
-        )metal", "", false);
-    const int rows = x.shape(0);
-    const int heads = x.shape(1);
-    const int dim = x.shape(2);
-    const int threads = dim / 4;
-    const int yarn = cosine.dtype() == x.dtype() ? 1 : 0;
-    const mx::Shape out_shape = transpose_102 ? mx::Shape{heads, rows, dim} : mx::Shape{rows, heads, dim};
-    return kernel({x, weight, cosine, sine, Array(attention_detail::eps)},
-                  {out_shape}, {x.dtype()},
-                  {threads, heads, rows}, {threads, 1, 1},
-                  {{"T", x.dtype()}, {"C", cosine.dtype()}, {"D", dim}, {"H", heads},
-                   {"Rows", rows}, {"YARN", yarn}, {"TRANSPOSE", transpose_102 ? 1 : 0}},
-                  std::nullopt, false, stream)[0];
+        )metal", "", true);
+    const int rows = qg.shape(0);
+    const int threads = head_dim / 4;
+    const mx::Shape q_shape = transpose_q
+        ? mx::Shape{query_heads, rows, head_dim}
+        : mx::Shape{rows, query_heads, head_dim};
+    const mx::Shape k_shape{kv_heads, rows, head_dim};
+    auto out = kernel(
+        {qg, k_in, q_weight, k_weight, positions, rotary.axes, rotary.inv_freq,
+         Array(rotary.yarn ? rotary.attention_scale : 1.0f), Array(attention_detail::eps)},
+        {q_shape, k_shape}, {qg.dtype(), k_in.dtype()},
+        {threads, query_heads + kv_heads, rows}, {threads, 1, 1},
+        {{"T", qg.dtype()}, {"Rows", rows},
+         {"YARN", rotary.yarn ? 1 : 0}, {"TRANSPOSE_Q", transpose_q ? 1 : 0}},
+        std::nullopt, false, stream);
+    return {std::move(out[0]), std::move(out[1])};
 }
 
 inline bool qk_norm_rope_probe(bool yarn) {
     try {
         const auto stream = vf::new_stream(mx::Device::gpu);
         constexpr int rows = 17;
-        constexpr int heads = 4;
         const attention_detail::RotaryEmbedding rot(yarn);
-        const auto raw = mx::astype(
-            mx::random::normal({rows, heads, 2 * head_dim}, mx::float32, 0.0f, 1.5f,
+        const auto qg = mx::astype(
+            mx::random::normal({rows, query_heads * 2 * head_dim}, mx::float32, 0.0f, 1.5f,
                                mx::random::key(7601u + (yarn ? 19u : 0u)), stream),
             mx::bfloat16, stream);
-        const auto x_3d = mx::slice(raw, {0, 0, 0}, {rows, heads, head_dim}, stream);
-        const auto w = mx::astype(
+        const auto k_in = mx::astype(
+            mx::random::normal({rows, kv_heads * head_dim}, mx::float32, 0.0f, 1.5f,
+                               mx::random::key(7651u + (yarn ? 19u : 0u)), stream),
+            mx::bfloat16, stream);
+        const auto qw = mx::astype(
             mx::random::normal({head_dim}, mx::float32, 1.0f, 0.25f,
                                mx::random::key(7701u), stream),
             mx::bfloat16, stream);
+        const auto kw = mx::astype(
+            mx::random::normal({head_dim}, mx::float32, 1.0f, 0.25f,
+                               mx::random::key(7702u), stream),
+            mx::bfloat16, stream);
         const auto pos = mx::reshape(
             mx::arange(1000, 1000 + rows * 3, mx::int32, stream), {rows, 3}, stream);
-        mx::eval(raw, w, pos, rot.axes, rot.inv_freq);
-        const auto [c, s] = attention_detail::rope_cos_sin(pos, rot, mx::bfloat16, stream);
-        const auto got_012 = rms_norm_rope_fused(x_3d, w, c, s, false, stream);
-        const auto got_102 = rms_norm_rope_fused(x_3d, w, c, s, true, stream);
-        const auto ref_012 = [&] {
+        mx::eval(qg, k_in, qw, kw, pos, rot.axes, rot.inv_freq);
+        const auto [got_q0, got_k0] = qk_norm_rope_fused(qg, k_in, qw, kw, pos, rot, false, stream);
+        const auto [got_q1, got_k1] = qk_norm_rope_fused(qg, k_in, qw, kw, pos, rot, true, stream);
+        const auto stock_one = [&](const Array& x_3d, const Array& w, int heads) {
             auto normed = mx::fast::rms_norm(x_3d, w, attention_detail::eps, stream);
             auto angles = mx::expand_dims(
                 mx::multiply(mx::astype(mx::take(pos, rot.axes, 1, stream), mx::float32, stream),
@@ -237,14 +251,24 @@ inline bool qk_norm_rope_probe(bool yarn) {
                  mx::astype(mx::add(mx::multiply(sc, cs, stream), mx::multiply(f, sn, stream), stream),
                             mx::bfloat16, stream),
                  p}, -1, stream);
-        }();
-        const auto ref_102 = mx::contiguous(mx::transpose(ref_012, {1, 0, 2}, stream), false, stream);
-        const auto ok1 = mx::array_equal(mx::view(got_012, mx::uint16, stream),
-                                         mx::view(ref_012, mx::uint16, stream), false, stream);
-        const auto ok2 = mx::array_equal(mx::view(got_102, mx::uint16, stream),
-                                         mx::view(ref_102, mx::uint16, stream), false, stream);
-        mx::eval(ok1, ok2);
-        return ok1.item<bool>() && ok2.item<bool>();
+        };
+        auto q_raw = mx::slice(mx::reshape(qg, {rows, query_heads, 2 * head_dim}, stream),
+                               {0, 0, 0}, {rows, query_heads, head_dim}, stream);
+        auto k_raw = mx::reshape(k_in, {rows, kv_heads, head_dim}, stream);
+        const auto ref_q0 = stock_one(q_raw, qw, query_heads);
+        const auto ref_q1 = mx::contiguous(mx::transpose(ref_q0, {1, 0, 2}, stream), false, stream);
+        const auto ref_k = mx::contiguous(mx::transpose(stock_one(k_raw, kw, kv_heads), {1, 0, 2}, stream),
+                                          false, stream);
+        const auto ok1 = mx::array_equal(mx::view(got_q0, mx::uint16, stream),
+                                         mx::view(ref_q0, mx::uint16, stream), false, stream);
+        const auto ok2 = mx::array_equal(mx::view(got_q1, mx::uint16, stream),
+                                         mx::view(ref_q1, mx::uint16, stream), false, stream);
+        const auto ok3 = mx::array_equal(mx::view(got_k0, mx::uint16, stream),
+                                         mx::view(ref_k, mx::uint16, stream), false, stream);
+        const auto ok4 = mx::array_equal(mx::view(got_k1, mx::uint16, stream),
+                                         mx::view(ref_k, mx::uint16, stream), false, stream);
+        mx::eval(ok1, ok2, ok3, ok4);
+        return ok1.item<bool>() && ok2.item<bool>() && ok3.item<bool>() && ok4.item<bool>();
     } catch (const std::exception&) {
         return false;
     }
@@ -263,17 +287,20 @@ inline std::pair<Array, Array> full_qk_norm_rope(
     const Weights& weights, const std::string& name, const Array& qg, const Array& k_in,
     const Array& positions, const attention_detail::RotaryEmbedding& rotary, bool transpose_q) {
     const int rows = qg.shape(0);
-    auto qg_3d = mx::reshape(qg, {rows, query_heads, 2 * head_dim});
-    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
-    auto k_raw = mx::reshape(k_in, {rows, kv_heads, head_dim});
     const bool safe_rows = rows > 0 &&
         static_cast<uint64_t>(rows) <=
             static_cast<uint64_t>(std::numeric_limits<int>::max()) /
                 static_cast<uint64_t>(query_heads * 2 * head_dim);
     if (safe_rows && qk_norm_rope_enabled() &&
-        q_raw.dtype() == mx::bfloat16 && k_raw.dtype() == mx::bfloat16 &&
+        qg.ndim() == 2 && qg.shape(1) == query_heads * 2 * head_dim && qg.dtype() == mx::bfloat16 &&
+        k_in.ndim() == 2 && k_in.shape(0) == rows && k_in.shape(1) == kv_heads * head_dim &&
+        k_in.dtype() == mx::bfloat16 &&
         positions.ndim() == 2 && positions.shape(0) == rows && positions.shape(1) == 3 &&
-        positions.dtype() == mx::int32) {
+        positions.dtype() == mx::int32 &&
+        rotary.axes.ndim() == 1 && rotary.axes.shape(0) == attention_detail::RotaryEmbedding::half &&
+        rotary.axes.dtype() == mx::int32 &&
+        rotary.inv_freq.ndim() == 1 && rotary.inv_freq.shape(0) == attention_detail::RotaryEmbedding::half &&
+        rotary.inv_freq.dtype() == mx::float32) {
         const auto& q_norm_w = weights.get(name + ".q_norm.weight");
         const auto& k_norm_w = weights.get(name + ".k_norm.weight");
         if (q_norm_w.ndim() == 1 && q_norm_w.shape(0) == head_dim &&
@@ -281,21 +308,14 @@ inline std::pair<Array, Array> full_qk_norm_rope(
             k_norm_w.ndim() == 1 && k_norm_w.shape(0) == head_dim &&
             k_norm_w.dtype() == mx::bfloat16 && k_norm_w.flags().row_contiguous &&
             qk_norm_rope_qualified(rotary.yarn)) {
-            auto [c, s] = attention_detail::rope_cos_sin(positions, rotary, q_raw.dtype());
-            auto q = rms_norm_rope_fused(q_raw, q_norm_w, c, s, transpose_q);
-            auto k_hm = rms_norm_rope_fused(k_raw, k_norm_w, c, s, true);
-            qk_norm_rope_kernel_calls += 2;
+            auto [q, k_hm] = qk_norm_rope_fused(qg, k_in, q_norm_w, k_norm_w, positions, rotary, transpose_q);
+            ++qk_norm_rope_kernel_calls;
             return {std::move(q), std::move(k_hm)};
         }
-        auto q = attention_detail::rope(
-            mx::fast::rms_norm(q_raw, q_norm_w, attention_detail::eps), positions, rotary);
-        if (transpose_q) {
-            q = mx::transpose(q, {1, 0, 2});
-        }
-        auto k = attention_detail::rope(
-            mx::fast::rms_norm(k_raw, k_norm_w, attention_detail::eps), positions, rotary);
-        return {std::move(q), mx::transpose(k, {1, 0, 2})};
     }
+    auto qg_3d = mx::reshape(qg, {rows, query_heads, 2 * head_dim});
+    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
+    auto k_raw = mx::reshape(k_in, {rows, kv_heads, head_dim});
     auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
                                     positions, rotary);
     if (transpose_q) {

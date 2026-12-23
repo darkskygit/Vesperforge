@@ -133,10 +133,18 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
         }
     }
     std::vector<Array> outs;
-    if (auto batched = flash_batch_qsa::attention(queries, keys, values, *selected, 1,
-                                                  selected->packed ? &*selected->packed : nullptr)) {
-        outs = std::move(*batched);
+    if (auto batched = flash_batch_qsa::attention_contiguous(
+            queries, keys, values, *selected, 1, selected->packed ? &*selected->packed : nullptr)) {
         qsa_singleton::selected_rows += width;
+        if (auto gated = flash_batch_qsa::gate_output(*batched, projections.q, q_heads)) {
+            ++sparse_lane_layers[width];
+            if (paged) vf::async_eval(*gated);
+            return *gated;
+        }
+        outs.reserve(width);
+        for (int n = 0; n < width; ++n) {
+            outs.push_back(mx::slice(*batched, {n, 0, 0}, {n + 1, batched->shape(1), batched->shape(2)}));
+        }
     } else {
         for (int n = 0; n < width; ++n) {
             outs.push_back(selected_attention(queries[n], keys[n], values[n], (*selected)[n], indexed_width));

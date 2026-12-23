@@ -169,8 +169,8 @@ void test_direct_parity_and_extremes() {
                     auto [q, k] = q35::full_qk_norm_rope(
                         weights, kAttnName, in.qg, in.k, pos, rotary, transpose_q);
                     mx::eval(q, k);
-                    check_true(q35::qk_norm_rope_kernel_calls == 2,
-                               "default GPU path must launch fused kernel twice (Q + K)");
+                    check_true(q35::qk_norm_rope_kernel_calls == 1,
+                               "default GPU path must launch fused kernel once (Q + K)");
                     assert_bit_exact(q, ref_q, "direct normal Q");
                     assert_bit_exact(k, ref_k, "direct normal K");
                 }
@@ -218,6 +218,16 @@ void test_direct_parity_and_extremes() {
                               mx::bfloat16);
         auto pos = make_positions(rows, 500000);
         mx::eval(qg_ext, k_ext, pos);
+        mx::synchronize();
+        const auto* q_raw = qg_ext.data<uint16_t>();
+        bool has_7f7f = false, has_8000 = false, has_0001 = false;
+        for (int d = 0; d < q35::head_dim; ++d) {
+            has_7f7f = has_7f7f || q_raw[d] == 0x7f7fu;
+            has_8000 = has_8000 || q_raw[d] == 0x8000u;
+            has_0001 = has_0001 || q_raw[d] == 0x0001u;
+        }
+        check_true(has_7f7f && has_8000 && has_0001,
+                   "extreme head 0 must retain 0x7f7f, 0x8000, and 0x0001");
 
         auto [ref_q, ref_k] = [&] {
             EnvGuard off("VESPERFORGE_QWEN35_FUSED_QK_ROPE", "0");
@@ -230,7 +240,7 @@ void test_direct_parity_and_extremes() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto [q, k] = q35::full_qk_norm_rope(weights, kAttnName, qg_ext, k_ext, pos, rotary, true);
             mx::eval(q, k);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "extreme GPU path must hit fused kernel");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "extreme GPU path must hit fused kernel");
             assert_bit_exact(q, ref_q, "extreme isolated-head Q");
             assert_bit_exact(k, ref_k, "extreme isolated-head K");
         }
@@ -266,7 +276,7 @@ void test_direct_parity_and_extremes() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto [q, k] = q35::full_qk_norm_rope(w, kAttnName, qg_bcast_got, k_bcast_got, pos, rotary, true);
             mx::eval(q, k);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "lazy broadcast view must hit fused kernel");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "lazy broadcast view must hit fused kernel");
             assert_bit_exact(q, ref_bq, "lazy broadcast Q");
             assert_bit_exact(k, ref_bk, "lazy broadcast K");
         }
@@ -281,8 +291,11 @@ void test_direct_parity_and_extremes() {
                                mx::random::key(892u)),
             mx::bfloat16);
         mx::eval(q_wide, k_wide);
-        auto qg_strided_ref = mx::slice(q_wide, {0, 0}, {rows, q35::query_heads * 4 * q35::head_dim}, {1, 2});
-        auto k_strided_ref = mx::slice(k_wide, {0, 0}, {rows, q35::kv_heads * 2 * q35::head_dim}, {1, 2});
+        auto qg_strided_ref = mx::contiguous(
+            mx::slice(q_wide, {0, 0}, {rows, q35::query_heads * 4 * q35::head_dim}, {1, 2}));
+        auto k_strided_ref = mx::contiguous(
+            mx::slice(k_wide, {0, 0}, {rows, q35::kv_heads * 2 * q35::head_dim}, {1, 2}));
+        mx::eval(qg_strided_ref, k_strided_ref);
         auto [ref_sq, ref_sk] = [&] {
             EnvGuard off("VESPERFORGE_QWEN35_FUSED_QK_ROPE", "0");
             auto [q, k] = q35::full_qk_norm_rope(w, kAttnName, qg_strided_ref, k_strided_ref, pos, rotary, true);
@@ -291,12 +304,17 @@ void test_direct_parity_and_extremes() {
         }();
         auto qg_strided_got = mx::slice(q_wide, {0, 0}, {rows, q35::query_heads * 4 * q35::head_dim}, {1, 2});
         auto k_strided_got = mx::slice(k_wide, {0, 0}, {rows, q35::kv_heads * 2 * q35::head_dim}, {1, 2});
+        check_true(!qg_strided_got.is_available() && !k_strided_got.is_available(),
+                   "strided slices must be lazy before call");
         {
             EnvGuard on("VESPERFORGE_QWEN35_FUSED_QK_ROPE", nullptr);
             q35::qk_norm_rope_kernel_calls = 0;
             auto [q, k] = q35::full_qk_norm_rope(w, kAttnName, qg_strided_got, k_strided_got, pos, rotary, true);
-            mx::eval(q, k);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "lazy strided slice must hit fused kernel");
+            mx::eval(qg_strided_got, k_strided_got, q, k);
+            check_true(!qg_strided_got.flags().row_contiguous && qg_strided_got.strides()[1] == 2 &&
+                       !k_strided_got.flags().row_contiguous && k_strided_got.strides()[1] == 2,
+                       "strided slices must keep column stride 2");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "lazy strided slice must hit fused kernel");
             assert_bit_exact(q, ref_sq, "lazy strided slice Q");
             assert_bit_exact(k, ref_sk, "lazy strided slice K");
         }
@@ -327,7 +345,7 @@ void test_direct_parity_and_extremes() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto [q, k] = q35::full_qk_norm_rope(w, kAttnName, qg_lazy_got, k_lazy_got, pos, rotary, true);
             mx::eval(q, k);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "lazy matmul inputs must hit fused kernel");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "lazy matmul inputs must hit fused kernel");
             assert_bit_exact(q, ref_q, "lazy matmul Q");
             assert_bit_exact(k, ref_k, "lazy matmul K");
         }
@@ -358,7 +376,7 @@ void test_all_five_entry_points() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto out = q35::full_state(weights, kAttnName, in, pos, got_cache, rotary);
             mx::eval(out, *got_cache.keys, *got_cache.values);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "full_state fused calls == 2");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "full_state fused calls == 1");
             return out;
         }();
         assert_bit_exact(got_out, ref_out, "full_state out");
@@ -383,7 +401,7 @@ void test_all_five_entry_points() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto out = q35::full_state_pair(weights, kAttnName, in, pos, got_cache, rotary);
             mx::eval(out, *got_cache.keys, *got_cache.values);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "full_state_pair fused calls == 2");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "full_state_pair fused calls == 1");
             return out;
         }();
         assert_bit_exact(got_out, ref_out, "full_state_pair out");
@@ -410,7 +428,7 @@ void test_all_five_entry_points() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto out = q35::full_state_pair_batch(weights, kAttnName, in, pos, got_lanes, rotary);
             mx::eval(out, *got_c0.keys, *got_c1.keys);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "full_state_pair_batch fused calls == 2");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "full_state_pair_batch fused calls == 1");
             return out;
         }();
         assert_bit_exact(got_out, ref_out, "full_state_pair_batch out");
@@ -438,7 +456,7 @@ void test_all_five_entry_points() {
             q35::qk_norm_rope_kernel_calls = 0;
             auto out = q35::full_state_rows_batch(weights, kAttnName, in, pos, got_lanes, 3, rotary);
             mx::eval(out, *got_c0.keys, *got_c1.keys);
-            check_true(q35::qk_norm_rope_kernel_calls == 2, "full_state_rows_batch fused calls == 2");
+            check_true(q35::qk_norm_rope_kernel_calls == 1, "full_state_rows_batch fused calls == 1");
             return out;
         }();
         assert_bit_exact(got_out, ref_out, "full_state_rows_batch out");
@@ -453,7 +471,7 @@ void test_all_five_entry_points() {
         ctx.plan = use_nax_sdpa ? vf::precision::c_verify_nax_sdpa : vf::precision::exact;
         vf::precision::Scope scope(ctx);
         const bool expect_batched = use_nax_sdpa && vf::qwen27_pair_sdpa::nax_available();
-        const uint64_t expected_calls = expect_batched ? 2u : 4u;
+        const uint64_t expected_calls = expect_batched ? 1u : 2u;
         auto x = mx::astype(
             mx::random::normal({2, 64}, mx::float32, 0.0f, 1.0f, mx::random::key(440u)),
             mx::bfloat16);
@@ -477,8 +495,8 @@ void test_all_five_entry_points() {
                                             got_lanes, rotary, /*exact_lanes=*/true);
             mx::eval(out, *got_c0.keys, *got_c1.keys);
             check_true(q35::qk_norm_rope_kernel_calls == expected_calls,
-                       expect_batched ? "batch_attention NAX batched branch must report exact 2 calls"
-                                      : "batch_attention per-lane branch must report exact 4 calls");
+                       expect_batched ? "batch_attention NAX batched branch must report exact 1 call"
+                                      : "batch_attention per-lane branch must report exact 2 calls");
             return out;
         }();
         assert_bit_exact(got_out, ref_out, "batch_attention out");
@@ -486,7 +504,7 @@ void test_all_five_entry_points() {
         assert_bit_exact(*got_c1.keys, *ref_c1.keys, "batch_attention lane1 keys");
         std::printf("    batch_attention(%s): branch=%s calls=%llu\n",
                     use_nax_sdpa ? "c_verify_nax_sdpa" : "exact",
-                    expect_batched ? "batched-2" : "per-lane-4",
+                    expect_batched ? "batched-1" : "per-lane-2",
                     static_cast<unsigned long long>(expected_calls));
     }
 
@@ -598,7 +616,7 @@ void test_qnan_pool_poisoning() {
         q35::qk_norm_rope_kernel_calls = 0;
         auto [q, k] = q35::full_qk_norm_rope(weights, kAttnName, in.qg, in.k, pos, rotary, true);
         mx::eval(q, k);
-        check_true(q35::qk_norm_rope_kernel_calls == 2, "poisoned run must hit fused kernel");
+        check_true(q35::qk_norm_rope_kernel_calls == 1, "poisoned run must hit fused kernel");
         check_true(q_ptrs.count(q.data<void>()) == 1,
                    "candidate Q output must actually reuse a poisoned pool buffer");
         check_true(k_ptrs.count(k.data<void>()) == 1,
