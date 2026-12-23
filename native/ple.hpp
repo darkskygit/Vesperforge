@@ -903,7 +903,7 @@ inline bool is_vec4_aligned_any(const Array& a, size_t min_align, int depth = 0)
         if ((ok0 && ok1) || (ok0 && ins[1].size() == 1) || (ok1 && ins[0].size() == 1)) {
             return true;
         }
-        if (op == "Add" && a.ndim() == 2 && a.shape(0) > 1 && a.shape(1) > 1) {
+        if (op == "Add" && a.ndim() == 2 && a.shape(0) >= 1 && a.shape(1) > 1) {
             return (ok0 && ins[1].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[1])) ||
                    (ok1 && ins[0].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[0]));
         }
@@ -1065,9 +1065,15 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
         const uint col_vec = thread_position_in_grid.x;
         const uint row = thread_position_in_grid.y;
         const uint c0 = col_vec * 4;
+        const uint nr = uint(n_rows);
+        if (nr < 9u && row < 9u - nr) {
+            *(device vec<T, 4>*)(next_tail + size_t(row) * size_t(uint(C)) + size_t(c0)) =
+                *(const device vec<T, 4>*)(history + size_t(row + nr) * size_t(uint(C)) + size_t(c0));
+        }
+        if (row >= nr) return;
         const uint stream = c0 / uint(H);
         const uint h_col = c0 % uint(H);
-        const size_t off = size_t(row) * uint(C) + c0;
+        const size_t off = size_t(row) * size_t(uint(C)) + size_t(c0);
 
         vec<T, 4> x_taps[4];
         for (uint tap = 0; tap < 4; ++tap) {
@@ -1115,18 +1121,19 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
         }
         *(device vec<T, 4>*)(out_x + off) = ov;
 
-        if (row + 9 >= uint(n_rows)) {
-            const uint tail_r = row + 9 - uint(n_rows);
-            *(device vec<T, 4>*)(next_tail + size_t(tail_r) * uint(C) + c0) = x_taps[3];
+        if (row + 9u >= nr) {
+            const uint tail_r = row + 9u - nr;
+            *(device vec<T, 4>*)(next_tail + size_t(tail_r) * size_t(uint(C)) + size_t(c0)) = x_taps[3];
         }
-        )metal", "", false);
+        )metal", "", true);
     const int rows = hidden.shape(0);
     const int c = hidden.shape(1);
     const int h = c / streams;
     const int vec_cols = c / 4;
+    const int grid_y = std::max(rows, conv_history);
     return kernel({hidden, normed, history, cw, values, sig_gate, Array(rows)},
                   {hidden.shape(), history.shape()}, {hidden.dtype(), hidden.dtype()},
-                  {vec_cols, rows, 1}, {std::min(vec_cols, 256), 1, 1},
+                  {vec_cols, grid_y, 1}, {std::min(vec_cols, 256), 1, 1},
                   {{"T", hidden.dtype()}, {"H", h}, {"C", c},
                    {"ADD_RESIDUAL", add_residual ? 1 : 0}},
                   std::nullopt, false, stream);
@@ -1135,54 +1142,61 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
 inline bool prefill_fuse_probe(int h, mx::Dtype weight_dtype) {
     try {
         const auto stream = vf::new_stream(mx::Device::gpu);
-        constexpr int rows = 16;
         const int width = h * streams;
         auto sample = [&](const mx::Shape& shape, uint32_t seed, float scale, mx::Dtype dtype) {
             return mx::astype(
                 mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed), stream),
                 dtype, stream);
         };
-        const auto hidden = sample({rows, width}, 6101u + h, 1.5f, mx::bfloat16);
-        const auto key_proj = sample({rows, width}, 6102u + h, 1.5f, mx::bfloat16);
-        const auto values = sample({rows, h}, 6103u + h, 1.2f, mx::bfloat16);
         const auto nk = sample({width}, 6104u + h, 0.25f, weight_dtype);
         const auto nq = sample({width}, 6105u + h, 0.25f, weight_dtype);
         const auto nc = sample({width}, 6106u + h, 0.25f, weight_dtype);
         const auto hist = sample({conv_history, width}, 6107u + h, 0.5f, mx::bfloat16);
         const auto cw = sample({width, 4, 1}, 6108u + h, 0.25f, mx::bfloat16);
 
-        auto keys = grouped_rms_stock(key_proj, nk, stream);
-        auto queries = grouped_rms_stock(hidden, nq, stream);
-        auto sim = mx::reshape(mx::multiply(keys, queries, stream), {rows, streams, h}, stream);
-        auto gate = mx::sum(sim, -1, true, stream);
-        gate = mx::divide(gate, Array(std::sqrt(static_cast<float>(h)), gate.dtype()), stream);
-        gate = mx::multiply(mx::sign(gate, stream),
-                            mx::sqrt(mx::maximum(mx::abs(gate, stream), Array(1e-6f, gate.dtype()), stream),
-                                     stream),
-                            stream);
-        auto gated = mx::reshape(mx::multiply(mx::sigmoid(gate, stream),
-                                              mx::expand_dims(values, 1, stream), stream),
-                                 hidden.shape(), stream);
-        auto normed_ref = grouped_rms_stock(gated, nc, stream);
-        auto window = mx::concatenate({hist, normed_ref}, 0, stream);
-        auto conv = mx::reshape(
-            mx::conv1d(mx::expand_dims(window, 0, stream), cw, 1, 0, dilation, width, stream),
-            hidden.shape(), stream);
-        auto delta_ref = mx::add(gated, mx::multiply(conv, mx::sigmoid(conv, stream), stream), stream);
-        auto sum_ref = mx::add(hidden, delta_ref, stream);
-        auto tail_ref = mx::contiguous(mx::slice(window, {rows, 0}, {rows + conv_history, width}, stream),
-                                       false, stream);
-
-        auto s1 = ple_gate_norm_fused(hidden, key_proj, values, nk, nq, nc, stream);
-        auto s2_delta = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], false, stream);
-        auto s2_sum = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], true, stream);
-
         auto same = [&](const Array& a, const Array& b) {
             return mx::array_equal(mx::view(a, mx::uint16, stream),
                                    mx::view(b, mx::uint16, stream), false, stream).item<bool>();
         };
-        return same(s2_delta[0], delta_ref) && same(s2_delta[1], tail_ref) &&
-               same(s2_sum[0], sum_ref) && same(s2_sum[1], tail_ref);
+
+        for (int rows : {1, 16}) {
+            const uint32_t row_seed = static_cast<uint32_t>(rows * 31);
+            const auto hidden = sample({rows, width}, 6101u + h + row_seed, 1.5f, mx::bfloat16);
+            const auto key_proj = sample({rows, width}, 6102u + h + row_seed, 1.5f, mx::bfloat16);
+            const auto values = sample({rows, h}, 6103u + h + row_seed, 1.2f, mx::bfloat16);
+
+            auto keys = grouped_rms_stock(key_proj, nk, stream);
+            auto queries = grouped_rms_stock(hidden, nq, stream);
+            auto sim = mx::reshape(mx::multiply(keys, queries, stream), {rows, streams, h}, stream);
+            auto gate = mx::sum(sim, -1, true, stream);
+            gate = mx::divide(gate, Array(std::sqrt(static_cast<float>(h)), gate.dtype()), stream);
+            gate = mx::multiply(mx::sign(gate, stream),
+                                mx::sqrt(mx::maximum(mx::abs(gate, stream), Array(1e-6f, gate.dtype()), stream),
+                                         stream),
+                                stream);
+            auto gated = mx::reshape(mx::multiply(mx::sigmoid(gate, stream),
+                                                  mx::expand_dims(values, 1, stream), stream),
+                                     hidden.shape(), stream);
+            auto normed_ref = grouped_rms_stock(gated, nc, stream);
+            auto window = mx::concatenate({hist, normed_ref}, 0, stream);
+            auto conv = mx::reshape(
+                mx::conv1d(mx::expand_dims(window, 0, stream), cw, 1, 0, dilation, width, stream),
+                hidden.shape(), stream);
+            auto delta_ref = mx::add(gated, mx::multiply(conv, mx::sigmoid(conv, stream), stream), stream);
+            auto sum_ref = mx::add(hidden, delta_ref, stream);
+            auto tail_ref = mx::contiguous(mx::slice(window, {rows, 0}, {rows + conv_history, width}, stream),
+                                           false, stream);
+
+            auto s1 = ple_gate_norm_fused(hidden, key_proj, values, nk, nq, nc, stream);
+            auto s2_delta = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], false, stream);
+            auto s2_sum = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], true, stream);
+
+            if (!same(s2_delta[0], delta_ref) || !same(s2_delta[1], tail_ref) ||
+                !same(s2_sum[0], sum_ref) || !same(s2_sum[1], tail_ref)) {
+                return false;
+            }
+        }
+        return true;
     } catch (const std::exception&) {
         return false;
     }
@@ -1224,7 +1238,7 @@ inline Array apply(const Weights& weights, const std::string& prefix, const Arra
     const auto& norm_conv = weights.get(prefix + "norm_conv.weight");
     const auto& conv_weight = weights.get(prefix + "conv1d.weight");
 
-    if (tokens >= 16 && (hidden_size == 2048 || hidden_size == 2560) &&
+    if (tokens >= 1 && (hidden_size == 2048 || hidden_size == 2560) &&
         channels == hidden_size * streams && prefill_fuse_enabled() &&
         key_proj.ndim() == 2 && key_proj.shape(0) == tokens &&
         values.ndim() == 2 && values.shape(0) == tokens &&

@@ -29,6 +29,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -1342,6 +1343,266 @@ void test_prefill_fuse_parity_and_guards() {
     unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
 }
 
+void test_short_token_fuse_parity_and_guards() {
+    std::printf("\n== PLE short-token fusion (rows 1..15, 0-ULP, extreme bits, qNaN pool, stride-2 slice) ==\n");
+    const std::string prefix = "layer.ple.";
+    const std::array<uint32_t, 2> hist_tokens{31u, 42u};
+
+    auto make_weights = [&](int h, mx::Dtype w_dtype, uint64_t seed) {
+        const int c = h * ple_detail::streams;
+        Weights w;
+        auto put = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt, uint64_t s) {
+            auto arr = mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, 0.25f, mx::random::key(s)), dt);
+            mx::eval(arr);
+            w.tensors.insert_or_assign(prefix + name, std::move(arr));
+        };
+        put("norm_key.weight", {c}, w_dtype, seed + 1);
+        put("norm_query.weight", {c}, w_dtype, seed + 2);
+        put("norm_conv.weight", {c}, w_dtype, seed + 3);
+        put("conv1d.weight", {c, 4, 1}, mx::bfloat16, seed + 4);
+        return w;
+    };
+
+    // 1. Strict 0-ULP memcmp == 0 across H in {2048, 2560}, rows in {1, 2, 4, 8, 9, 15},
+    //    weight dtypes in {bf16, f32}, add_residual in {false, true}, with and without initial tail.
+    for (int h : {2048, 2560}) {
+        const int c = h * ple_detail::streams;
+        for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+            auto w = make_weights(h, w_dtype, 8100u + uint64_t(h) + (w_dtype == mx::float32 ? 19u : 0u));
+            auto init_tail = random_bf16({ple_detail::conv_history, c}, 8200u + h, 0.4f);
+            for (int rows : {1, 2, 4, 8, 9, 15}) {
+                auto hid = random_bf16({rows, c}, 8300u + uint64_t(h) + uint64_t(rows * 7), 1.2f);
+                auto kp = random_bf16({rows, c}, 8400u + uint64_t(h) + uint64_t(rows * 7), 1.2f);
+                auto val = random_bf16({rows, h}, 8500u + uint64_t(h) + uint64_t(rows * 7), 1.0f);
+                for (bool add_res : {false, true}) {
+                    for (bool with_tail : {false, true}) {
+                        PleCache rc;
+                        PleCache gc;
+                        if (with_tail) {
+                            rc.conv_tail = init_tail;
+                            gc.conv_tail = init_tail;
+                        }
+                        setenv("VESPERFORGE_PLE_PREFILL_FUSE", "0", 1);
+                        const uint64_t off_before = ple_detail::prefill_fuse_calls;
+                        auto ref = ple_detail::apply(w, prefix, hid, kp, val, rc, hist_tokens, add_res);
+                        mx::eval(ref, *rc.conv_tail);
+                        check(ple_detail::prefill_fuse_calls == off_before,
+                              "short-token PLE fuse disabled keeps prefill_fuse_calls == 0");
+
+                        unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+                        const uint64_t on_before = ple_detail::prefill_fuse_calls;
+                        auto got = ple_detail::apply(w, prefix, hid, kp, val, gc, hist_tokens, add_res);
+                        mx::eval(got, *gc.conv_tail);
+                        check(ple_detail::prefill_fuse_calls == on_before + 1,
+                              "short-token PLE default hits fused kernel");
+                        check(exact_memcmp_equal(got, ref),
+                              "short-token PLE output matches eager at 0-ULP memcmp==0");
+                        check(gc.conv_tail && rc.conv_tail &&
+                                  exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+                              "short-token PLE conv_tail matches eager at 0-ULP memcmp==0");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. In-place uint16_t extreme bit patterns (0x7f7f, 0x8000, 0x0001) isolated in row 0.
+    for (int h : {2048, 2560}) {
+        const int c = h * ple_detail::streams;
+        auto w = make_weights(h, mx::bfloat16, 8600u + uint64_t(h));
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 8610u + h, 0.5f);
+        for (int rows : {1, 4}) {
+            auto hid = random_bf16({rows, c}, 8620u + uint64_t(h + rows), 1.0f);
+            auto kp = random_bf16({rows, c}, 8630u + uint64_t(h + rows), 1.0f);
+            auto val = random_bf16({rows, h}, 8640u + uint64_t(h + rows), 1.0f);
+            auto hid_u16 = mx::contiguous(mx::view(hid, mx::uint16));
+            mx::eval(hid_u16);
+            mx::synchronize();
+            std::vector<uint16_t> raw(hid_u16.data<uint16_t>(), hid_u16.data<uint16_t>() + hid_u16.size());
+            raw[0] = 0x7f7fu;
+            raw[1] = 0x8000u;
+            raw[2] = 0x0001u;
+            Array hid_ext = mx::view(Array(raw.data(), {rows, c}, mx::uint16), mx::bfloat16);
+            mx::eval(hid_ext);
+            mx::synchronize();
+            const auto* bits = reinterpret_cast<const uint16_t*>(hid_ext.data<void>());
+            check(bits[0] == 0x7f7fu && bits[1] == 0x8000u && bits[2] == 0x0001u,
+                  "short-token PLE extreme input bit patterns preserved after eval");
+
+            PleCache rc;
+            PleCache gc;
+            rc.conv_tail = init_tail;
+            gc.conv_tail = init_tail;
+            setenv("VESPERFORGE_PLE_PREFILL_FUSE", "0", 1);
+            auto ref = ple_detail::apply(w, prefix, hid_ext, kp, val, rc, hist_tokens, true);
+            mx::eval(ref, *rc.conv_tail);
+            unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+            const uint64_t before = ple_detail::prefill_fuse_calls;
+            auto got = ple_detail::apply(w, prefix, hid_ext, kp, val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::prefill_fuse_calls == before + 1,
+                  "short-token PLE extreme bits hit fused kernel");
+            check(exact_memcmp_equal(got, ref),
+                  "short-token PLE extreme bits output matches eager at 0-ULP memcmp==0");
+            check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+                  "short-token PLE extreme bits conv_tail matches eager at 0-ULP memcmp==0");
+        }
+    }
+
+    // 3. Physical qNaN buffer pool poisoning reuse test for rows == 1 (out and conv_tail).
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        constexpr int rows = 1;
+        auto w = make_weights(h, mx::bfloat16, 8700u);
+        auto hid = random_bf16({rows, c}, 8701u, 1.5f);
+        auto kp = random_bf16({rows, c}, 8702u, 1.5f);
+        auto val = random_bf16({rows, h}, 8703u, 1.0f);
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 8704u, 0.5f);
+
+        setenv("VESPERFORGE_PLE_PREFILL_FUSE", "0", 1);
+        PleCache rc;
+        rc.conv_tail = init_tail;
+        auto ref = ple_detail::apply(w, prefix, hid, kp, val, rc, hist_tokens, true);
+        mx::eval(ref, *rc.conv_tail);
+        mx::synchronize();
+        unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<const void*> poisoned;
+        {
+            Array qnan_scalar(uint16_t{0x7fc0u}, mx::uint16);
+            auto pa = mx::view(mx::full({rows, c}, qnan_scalar, mx::uint16), mx::bfloat16);
+            auto pb = mx::view(mx::full({rows, c}, qnan_scalar, mx::uint16), mx::bfloat16);
+            auto ta = mx::view(mx::full({ple_detail::conv_history, c}, qnan_scalar, mx::uint16),
+                               mx::bfloat16);
+            auto tb = mx::view(mx::full({ple_detail::conv_history, c}, qnan_scalar, mx::uint16),
+                               mx::bfloat16);
+            mx::eval(pa, pb, ta, tb);
+            mx::synchronize();
+            poisoned.insert(pa.data<void>());
+            poisoned.insert(pb.data<void>());
+            poisoned.insert(ta.data<void>());
+            poisoned.insert(tb.data<void>());
+        }
+        PleCache gc;
+        gc.conv_tail = init_tail;
+        const uint64_t before = ple_detail::prefill_fuse_calls;
+        auto got = ple_detail::apply(w, prefix, hid, kp, val, gc, hist_tokens, true);
+        mx::eval(got, *gc.conv_tail);
+        mx::synchronize();
+        check(ple_detail::prefill_fuse_calls == before + 1,
+              "short-token rows=1 qNaN poison run hits fused kernel");
+        check(poisoned.contains(got.data<void>()),
+              "short-token rows=1 output reused poisoned qNaN pool buffer");
+        check(gc.conv_tail && poisoned.contains(gc.conv_tail->data<void>()),
+              "short-token rows=1 conv_tail reused poisoned qNaN pool buffer");
+        check(exact_memcmp_equal(got, ref),
+              "short-token rows=1 qNaN poisoned output matches eager at 0-ULP memcmp==0");
+        check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+              "short-token rows=1 qNaN poisoned conv_tail matches eager at 0-ULP memcmp==0");
+    }
+
+    // 4. True column-stride {1, 2} lazy slice guard and independent contiguous reference parity.
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        constexpr int rows = 4;
+        auto w = make_weights(h, mx::bfloat16, 8800u);
+        auto wide = random_bf16({rows, c * 2}, 8801u, 1.0f);
+        auto kp = random_bf16({rows, c}, 8802u, 1.0f);
+        auto val = random_bf16({rows, h}, 8803u, 1.0f);
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 8804u, 0.5f);
+
+        auto lazy_strided = mx::slice(wide, {0, 0}, {rows, c * 2}, {1, 2});
+        check(!lazy_strided.is_available(), "short-token stride-2 slice is lazy before apply");
+        auto ref_contig = mx::contiguous(mx::copy(mx::slice(wide, {0, 0}, {rows, c * 2}, {1, 2})));
+        mx::eval(ref_contig);
+
+        setenv("VESPERFORGE_PLE_PREFILL_FUSE", "0", 1);
+        PleCache rc;
+        rc.conv_tail = init_tail;
+        auto ref = ple_detail::apply(w, prefix, ref_contig, kp, val, rc, hist_tokens, true);
+        mx::eval(ref, *rc.conv_tail);
+        unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+
+        PleCache gc;
+        gc.conv_tail = init_tail;
+        const uint64_t before = ple_detail::prefill_fuse_calls;
+        auto got = ple_detail::apply(w, prefix, lazy_strided, kp, val, gc, hist_tokens, true);
+        mx::eval(got, *gc.conv_tail, lazy_strided);
+        check(!lazy_strided.flags().row_contiguous && lazy_strided.strides()[1] == 2,
+              "short-token stride-2 slice keeps non-contiguous column stride 2");
+        check(ple_detail::prefill_fuse_calls == before,
+              "short-token stride-2 slice rejected by fused alignment guard");
+        check(exact_memcmp_equal(got, ref),
+              "short-token stride-2 slice fallback output matches contiguous reference at 0-ULP");
+        check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+              "short-token stride-2 slice fallback conv_tail matches contiguous reference at 0-ULP");
+    }
+
+    // 5. hc_write lazy residual graph hits fused kernel at 0-ULP for rows in {1, 4}.
+    for (int rows : {1, 4}) {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        auto w = make_weights(h, mx::bfloat16, 8850u + uint64_t(rows));
+        auto aligned_h = random_bf16({rows, c}, 8851u + uint64_t(rows), 1.0f);
+        auto hc_branch = random_bf16({rows, h}, 8852u + uint64_t(rows), 1.0f);
+        auto hc_inj = random_bf16({rows, ple_detail::streams}, 8853u + uint64_t(rows), 1.0f);
+        auto kp = random_bf16({rows, c}, 8854u + uint64_t(rows), 1.0f);
+        auto val = random_bf16({rows, h}, 8855u + uint64_t(rows), 1.0f);
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 8856u + uint64_t(rows), 0.5f);
+
+        auto build_hc = [&]() {
+            auto upd = mx::expand_dims(hc_branch, 1) * mx::expand_dims(hc_inj, 2);
+            return mx::add(aligned_h, mx::reshape(upd, {rows, c}));
+        };
+
+        auto ref_hc = build_hc();
+        setenv("VESPERFORGE_PLE_PREFILL_FUSE", "0", 1);
+        PleCache rc;
+        rc.conv_tail = init_tail;
+        auto ref = ple_detail::apply(w, prefix, ref_hc, kp, val, rc, hist_tokens, true);
+        mx::eval(ref, *rc.conv_tail);
+        unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+
+        auto lazy_hc = build_hc();
+        check(!lazy_hc.is_available(), "short-token hc_write residual graph is lazy before apply");
+        PleCache gc;
+        gc.conv_tail = init_tail;
+        const uint64_t before = ple_detail::prefill_fuse_calls;
+        auto got = ple_detail::apply(w, prefix, lazy_hc, kp, val, gc, hist_tokens, true);
+        mx::eval(got, *gc.conv_tail);
+        check(ple_detail::prefill_fuse_calls == before + 1,
+              "short-token hc_write lazy residual graph hits fused kernel");
+        check(exact_memcmp_equal(got, ref),
+              "short-token hc_write lazy residual output matches eager at 0-ULP memcmp==0");
+        check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+              "short-token hc_write lazy residual conv_tail matches eager at 0-ULP memcmp==0");
+    }
+
+    // 6. CPU device guard for rows == 1.
+    {
+        auto w = make_weights(2048, mx::bfloat16, 8900u);
+        const int c = 2048 * ple_detail::streams;
+        auto hid = random_bf16({1, c}, 8901u);
+        auto kp = random_bf16({1, c}, 8902u);
+        auto val = random_bf16({1, 2048}, 8903u);
+        unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+        mx::set_default_device(mx::Device::cpu);
+        PleCache cpu_cache;
+        const uint64_t before_cpu = ple_detail::prefill_fuse_calls;
+        auto out_cpu = ple_detail::apply(w, prefix, hid, kp, val, cpu_cache, hist_tokens, true);
+        mx::eval(out_cpu, *cpu_cache.conv_tail);
+        check(ple_detail::prefill_fuse_calls == before_cpu,
+              "short-token rows=1 on CPU keeps prefill_fuse_calls == 0");
+        mx::set_default_device(mx::Device::gpu);
+    }
+    unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1371,6 +1632,7 @@ int main(int argc, char** argv) {
     test_streamed_layers_with_mixed_group_dtypes();
     test_two_stage_prefetch_and_fallback();
     test_prefill_fuse_parity_and_guards();
+    test_short_token_fuse_parity_and_guards();
 
     if (bench) {
         run_bench();

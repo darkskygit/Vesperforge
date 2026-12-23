@@ -19,6 +19,7 @@ using mx::array;
 
 inline thread_local std::array<uint64_t, 33> calls{};
 inline thread_local uint64_t paired_four_calls = 0;
+inline thread_local uint64_t register_tile_calls = 0;
 
 // `VESPERFORGE_BATCH_ROW_EXACT_QMV` is parsed by Rust into the call's routing.
 inline bool enabled() {
@@ -329,7 +330,7 @@ array launch(const array& x, const array& w, const array& scales, const array& b
     const int rows = x.shape(0), n = w.shape(0);
     int rps = n % 8 == 0 ? 4 : (n % 4 == 0 ? 2 : 1);
     bool use_register_tile = false;
-    if constexpr (Bits == 4 || Bits == 8) {
+    if constexpr (Bits == 4 || Bits == 6 || Bits == 8) {
         use_register_tile = (rows == 4 || rows == 6 || rows == 8 || rows == 12 || rows == 16) &&
             x.dtype() == mx::bfloat16 && rps == 4 && n >= 1536;
         if constexpr (Bits == 8) {
@@ -341,7 +342,9 @@ array launch(const array& x, const array& w, const array& scales, const array& b
             // Three rows at widths six and twelve give the grid at least as many groups as before.
             rows_per_tile = rows == 6 || rows == 12 ? 3 : 4;
             if constexpr (Bits == 4) {
-                return launch_q4_blocked<Group>(x, w, scales, biases, rows_per_tile);
+                auto out = launch_q4_blocked<Group>(x, w, scales, biases, rows_per_tile);
+                ++register_tile_calls;
+                return out;
             } else {
                 rps = rows == 4 ? 2 : 4;
             }
@@ -368,11 +371,15 @@ array launch(const array& x, const array& w, const array& scales, const array& b
             omlx_row_exact_qmv::source, code, true);
     }();
     // Keep two SIMD groups. Every row reuses the same decoded weights within the tile.
-    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+    auto out = kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
         {32, 2 * (rows / rows_per_tile), n / (2 * rps)}, {32, 2, 1},
         {{"T", x.dtype()}, {"K_SIZE", x.shape(1)}, {"N_SIZE", n},
          {"ROWS", rows_per_tile}, {"RPS", rps}},
         std::nullopt, false, {})[0];
+    if (use_register_tile) {
+        ++register_tile_calls;
+    }
+    return out;
 }
 
 template<int Group>

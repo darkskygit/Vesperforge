@@ -99,13 +99,39 @@ Row make_row(int width, int kind, uint64_t seed) {
     return r;
 }
 
+struct ScopedEnv {
+    std::string name;
+    bool had_value = false;
+    std::string previous;
+
+    ScopedEnv(const char* env_name, const char* value) : name(env_name) {
+        if (const char* cur = std::getenv(env_name)) {
+            had_value = true;
+            previous = cur;
+        }
+        setenv(env_name, value, 1);
+    }
+
+    ~ScopedEnv() {
+        if (had_value) {
+            setenv(name.c_str(), previous.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
 struct Step {
     Array out;
     Array tail;
 };
 
 Step apply(const Weights& w, const Row& row, PleCache& cache, bool use_island) {
-    setenv("VESPERFORGE_FLASH_COMPILE_ISLAND", use_island ? "1" : "0", 1);
+    const ScopedEnv disable_prefill_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "0");
+    const ScopedEnv island_env("VESPERFORGE_FLASH_COMPILE_ISLAND", use_island ? "1" : "0");
     auto out = ple_detail::apply(w, prefix, row.hidden, row.key, row.values, cache, {7, 9});
     mx::eval(out, *cache.conv_tail);
     return {out, *cache.conv_tail};
@@ -198,6 +224,7 @@ double cpu_ms() {
 // verification rows does) and evaluates once.
 void run_bench() {
     using Clock = std::chrono::steady_clock;
+    const ScopedEnv disable_prefill_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "0");
     for (const int width : {8192, 10240}) {
         Weights w;
         load_weights(w, width, mx::bfloat16, 5000 + width);
@@ -208,7 +235,7 @@ void run_bench() {
             for (int rep = 0; rep < reps + 20; ++rep) {
                 for (int arm = 0; arm < 2; ++arm) {
                     const int use = (rep + arm) % 2;
-                    setenv("VESPERFORGE_FLASH_COMPILE_ISLAND", use ? "1" : "0", 1);
+                    const ScopedEnv island_env("VESPERFORGE_FLASH_COMPILE_ISLAND", use ? "1" : "0");
                     auto cache = fresh_cache(width, 5300);
                     auto x = row.hidden;
                     const auto t0 = Clock::now();

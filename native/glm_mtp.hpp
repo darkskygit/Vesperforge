@@ -833,6 +833,7 @@ inline void prewarm_pair(Weights& w) {
     const auto saved_hc_widths = glm_hc_mix::dispatches_by_width;
     const auto saved_batch = batch_counts;
     const auto saved_rows = row_exact_qmv::calls;
+    const auto saved_reg = row_exact_qmv::register_tile_calls;
     const auto saved_select = fast_select_counts;
     const auto saved_prefill_select = glm_prefill_select::calls;
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
@@ -926,6 +927,7 @@ inline void prewarm_pair(Weights& w) {
     glm_hc_mix::dispatches_by_width = saved_hc_widths;
     batch_counts = saved_batch;
     row_exact_qmv::calls = saved_rows;
+    row_exact_qmv::register_tile_calls = saved_reg;
     fast_select_counts = saved_select;
     glm_prefill_select::calls = saved_prefill_select;
     glm_mla_decode_sdpa::counts = saved_sdpa;

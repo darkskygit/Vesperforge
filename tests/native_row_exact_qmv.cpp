@@ -1,6 +1,8 @@
 #include "text_weights.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -27,6 +29,223 @@ bool verify(int rows, int n, int k, int group, int bits, mx::Dtype dtype) {
     auto expected = mx::concatenate(std::move(individual), 0);
     return mx::all(mx::equal(mx::view(*result, mx::uint16),
                              mx::view(expected, mx::uint16))).item<bool>();
+}
+
+bool memcmp_equal(const Array& a_in, const Array& b_in) {
+    if (a_in.shape() != b_in.shape() || a_in.dtype() != b_in.dtype()) {
+        return false;
+    }
+    auto a = mx::contiguous(a_in);
+    auto b = mx::contiguous(b_in);
+    mx::eval(a, b);
+    mx::synchronize();
+    return a.nbytes() == b.nbytes() &&
+           (a.nbytes() == 0 || std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0);
+}
+
+Array single_row_ref(const Array& x, const Array& w, const Array& s, const Array& b, int group, int bits) {
+    const int rows = x.shape(0);
+    const int k = x.shape(1);
+    std::vector<Array> individual;
+    individual.reserve(rows);
+    for (int row = 0; row < rows; ++row) {
+        individual.push_back(mx::quantized_matmul(
+            mx::slice(x, {row, 0}, {row + 1, k}), w, s, b, true, group, bits));
+    }
+    return mx::concatenate(std::move(individual), 0);
+}
+
+bool verify_b6_register_tiled() {
+    constexpr int n = 1536;
+    constexpr int k = 1024;
+    for (int group : {32, 64, 128}) {
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 173 + group), group, 6);
+        mx::eval(pack);
+        for (int rows : {4, 6, 8, 12, 16}) {
+            // 1. Standard register-tiled 6-bit 0-ULP memcmp == 0 with dispatch counter verification.
+            auto x = values(rows, k, mx::bfloat16, 217 + rows + group);
+            mx::eval(x);
+            const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+            const uint64_t calls_before = row_exact_qmv::calls[rows];
+            auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], group, 6);
+            if (!result ||
+                row_exact_qmv::register_tile_calls != reg_before + 1 ||
+                row_exact_qmv::calls[rows] != calls_before + 1 ||
+                !memcmp_equal(*result, single_row_ref(x, pack[0], pack[1], pack[2], group, 6))) {
+                return false;
+            }
+        }
+    }
+
+    // 1b. N = 512 stays below the register-tile threshold (register_tile_calls + 0).
+    {
+        constexpr int small_n = 512;
+        constexpr int rows = 8;
+        auto pack = mx::quantize(values(small_n, k, mx::bfloat16, 263), 64, 6);
+        auto x = values(rows, k, mx::bfloat16, 269);
+        mx::eval(pack);
+        mx::eval(x);
+        const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+        const uint64_t calls_before = row_exact_qmv::calls[rows];
+        auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], 64, 6);
+        if (!result ||
+            row_exact_qmv::register_tile_calls != reg_before ||
+            row_exact_qmv::calls[rows] != calls_before + 1 ||
+            !memcmp_equal(*result, single_row_ref(x, pack[0], pack[1], pack[2], 64, 6))) {
+            return false;
+        }
+    }
+
+    // 1c. Weights::linear(..., true) routing guards (enabled, disabled override, CPU device).
+    {
+        constexpr int rows = 8;
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 277), 64, 6);
+        auto x = values(rows, k, mx::bfloat16, 281);
+        mx::eval(pack);
+        mx::eval(x);
+        Weights weights;
+        weights.tensors.insert_or_assign("proj.weight", pack[0]);
+        weights.tensors.insert_or_assign("proj.scales", pack[1]);
+        weights.tensors.insert_or_assign("proj.biases", pack[2]);
+        weights.overrides.insert_or_assign("proj", Quant{64, 6});
+        auto expected_gpu = single_row_ref(x, pack[0], pack[1], pack[2], 64, 6);
+        mx::eval(expected_gpu);
+
+        {
+            precision::Context ctx;
+            ctx.default_row_exact_qmv = true;
+            const precision::Scope scope(ctx);
+            const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+            const uint64_t calls_before = row_exact_qmv::calls[rows];
+            auto out = weights.linear(x, "proj", true);
+            if (row_exact_qmv::register_tile_calls != reg_before + 1 ||
+                row_exact_qmv::calls[rows] != calls_before + 1 ||
+                !memcmp_equal(out, expected_gpu)) {
+                return false;
+            }
+        }
+
+        {
+            precision::Context ctx;
+            ctx.default_row_exact_qmv = true;
+            ctx.routing.row_exact_qmv = precision::Override::disabled;
+            const precision::Scope scope(ctx);
+            const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+            const uint64_t calls_before = row_exact_qmv::calls[rows];
+            auto out = weights.linear(x, "proj", true);
+            if (row_exact_qmv::register_tile_calls != reg_before ||
+                row_exact_qmv::calls[rows] != calls_before ||
+                !memcmp_equal(out, expected_gpu)) {
+                return false;
+            }
+        }
+
+        {
+            struct RestoreGpu {
+                ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+            } restore_gpu;
+            mx::set_default_device(mx::Device::cpu);
+            precision::Context ctx;
+            ctx.default_row_exact_qmv = true;
+            const precision::Scope scope(ctx);
+            const uint64_t reg_before = row_exact_qmv::register_tile_calls;
+            const uint64_t calls_before = row_exact_qmv::calls[rows];
+            auto out_cpu = weights.linear(x, "proj", true);
+            auto expected_cpu = single_row_ref(x, pack[0], pack[1], pack[2], 64, 6);
+            if (row_exact_qmv::register_tile_calls != reg_before ||
+                row_exact_qmv::calls[rows] != calls_before ||
+                !memcmp_equal(out_cpu, expected_cpu)) {
+                return false;
+            }
+        }
+    }
+
+    // 2. In-place uint16_t extreme bit patterns (0x7f7f, 0x8000, 0x0001) isolated in row 0.
+    {
+        constexpr int rows = 8;
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 307), 64, 6);
+        auto base = values(rows, k, mx::bfloat16, 311);
+        auto base_u16 = mx::contiguous(mx::view(base, mx::uint16));
+        mx::eval(pack);
+        mx::eval(base_u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw(base_u16.data<uint16_t>(), base_u16.data<uint16_t>() + base_u16.size());
+        raw[0] = 0x7f7fu;
+        raw[1] = 0x8000u;
+        raw[2] = 0x0001u;
+        Array x_ext = mx::view(Array(raw.data(), {rows, k}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        mx::synchronize();
+        const auto* bits = reinterpret_cast<const uint16_t*>(x_ext.data<void>());
+        if (bits[0] != 0x7f7fu || bits[1] != 0x8000u || bits[2] != 0x0001u) {
+            return false;
+        }
+        auto result = row_exact_qmv::project(x_ext, pack[0], pack[1], pack[2], 64, 6);
+        if (!result || !memcmp_equal(*result, single_row_ref(x_ext, pack[0], pack[1], pack[2], 64, 6))) {
+            return false;
+        }
+    }
+
+    // 3. Physical qNaN buffer pool poisoning reuse test for register-tiled 6-bit output.
+    {
+        constexpr int rows = 12;
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 409), 64, 6);
+        auto x = values(rows, k, mx::bfloat16, 419);
+        mx::eval(pack);
+        mx::eval(x);
+        auto expected = single_row_ref(x, pack[0], pack[1], pack[2], 64, 6);
+        mx::eval(expected);
+        mx::synchronize();
+
+        mx::clear_cache();
+        std::unordered_set<const void*> poisoned;
+        {
+            Array qnan_scalar(uint16_t{0x7fc0u}, mx::uint16);
+            auto pa = mx::view(mx::full({rows, n}, qnan_scalar, mx::uint16), mx::bfloat16);
+            auto pb = mx::view(mx::full({rows, n}, qnan_scalar, mx::uint16), mx::bfloat16);
+            mx::eval(pa, pb);
+            mx::synchronize();
+            poisoned.insert(pa.data<void>());
+            poisoned.insert(pb.data<void>());
+        }
+        auto result = row_exact_qmv::project(x, pack[0], pack[1], pack[2], 64, 6);
+        if (!result) {
+            return false;
+        }
+        mx::eval(*result);
+        mx::synchronize();
+        if (!poisoned.contains(result->data<void>()) || !memcmp_equal(*result, expected)) {
+            return false;
+        }
+    }
+
+    // 4. True column-stride {1, 2} lazy slice input against independent contiguous reference copy.
+    {
+        constexpr int rows = 8;
+        auto pack = mx::quantize(values(n, k, mx::bfloat16, 509), 64, 6);
+        auto wide = values(rows, k * 2, mx::bfloat16, 521);
+        mx::eval(pack);
+        mx::eval(wide);
+        auto x_strided = mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2});
+        if (x_strided.is_available()) {
+            return false;
+        }
+        auto ref_contig = mx::contiguous(mx::copy(mx::slice(wide, {0, 0}, {rows, k * 2}, {1, 2})));
+        mx::eval(ref_contig);
+        auto expected = single_row_ref(ref_contig, pack[0], pack[1], pack[2], 64, 6);
+        auto result = row_exact_qmv::project(x_strided, pack[0], pack[1], pack[2], 64, 6);
+        if (!result) {
+            return false;
+        }
+        mx::eval(*result, x_strided);
+        if (x_strided.flags().row_contiguous || x_strided.strides()[1] != 2) {
+            return false;
+        }
+        if (!memcmp_equal(*result, expected)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool unsupported() {
@@ -100,7 +319,7 @@ int main() {
             }
         }
         for (int group : {32, 64, 128}) {
-            for (int bits : {4, 8}) {
+            for (int bits : {4, 6, 8}) {
                 for (int rows : {4, 6, 8, 12, 16}) {
                     if (!verify(rows, 1536, 1024, group, bits, mx::bfloat16)) {
                         std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":%d,\"bits\":%d,\"k\":1024,\"n\":1536}\n",
@@ -110,6 +329,10 @@ int main() {
                     ++cases;
                 }
             }
+        }
+        if (!verify_b6_register_tiled()) {
+            std::printf("{\"status\":\"fail\",\"stage\":\"b6_register_tiled\"}\n");
+            return 1;
         }
         const bool fallback = unsupported();
         std::printf("{\"status\":\"%s\",\"bitwise\":true,\"layouts\":%d,\"small_fallback\":%s}\n",

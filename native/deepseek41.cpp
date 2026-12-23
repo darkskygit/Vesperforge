@@ -2641,6 +2641,7 @@ void prewarm_long_indexer(const Config& cfg) {
 struct RestorePrewarmCalls {
     uint64_t saved_affine;
     decltype(row_exact_qmv::calls) saved_row_exact;
+    uint64_t saved_row_exact_register_tile;
     uint64_t saved_shared;
     uint64_t saved_moe_fused;
     uint64_t saved_trellis_moe_nax;
@@ -2658,6 +2659,7 @@ struct RestorePrewarmCalls {
     RestorePrewarmCalls() noexcept
         : saved_affine(affine_gemv::calls),
           saved_row_exact(row_exact_qmv::calls),
+          saved_row_exact_register_tile(row_exact_qmv::register_tile_calls),
           saved_shared(shared_ffn::calls),
           saved_moe_fused(moe_fused::calls),
           saved_trellis_moe_nax(trellis_moe::nax_launches),
@@ -2675,6 +2677,7 @@ struct RestorePrewarmCalls {
     ~RestorePrewarmCalls() noexcept {
         affine_gemv::calls = saved_affine;
         row_exact_qmv::calls = saved_row_exact;
+        row_exact_qmv::register_tile_calls = saved_row_exact_register_tile;
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
         moe_fused::w2_union_calls = saved_moe_w2_union;

@@ -5868,8 +5868,8 @@ void prewarm_qwen27_decode(const Model& model) {
         return;
     }
     const RestoreWarmupCounters restore(
-        row_exact_qmv::calls, row_exact_qmv::paired_four_calls, fast_hot_weight_calls,
-        dense_stock_m4_projection_calls, verify_device_readouts);
+        row_exact_qmv::calls, row_exact_qmv::paired_four_calls, row_exact_qmv::register_tile_calls,
+        fast_hot_weight_calls, dense_stock_m4_projection_calls, verify_device_readouts);
     try {
         precision::Context context;
         context.phase = precision::Phase::decode;
@@ -5928,8 +5928,8 @@ void prewarm_flash_mtp(const Model& model) {
         return;
     }
     const RestoreWarmupCounters restore(
-        row_exact_qmv::calls, row_exact_qmv::paired_four_calls, fast_hot_weight_calls,
-        dense_stock_m4_projection_calls, flash_decode_moe::counts, flash_decode_moe::router_gemv_calls,
+        row_exact_qmv::calls, row_exact_qmv::paired_four_calls, row_exact_qmv::register_tile_calls,
+        fast_hot_weight_calls, dense_stock_m4_projection_calls, flash_decode_moe::counts, flash_decode_moe::router_gemv_calls,
         flash_decode_moe::router_select_calls, flash_decode_moe::router_softmax_calls,
         flash_hc_v2::calls, flash_hc_v2::write_calls, hc_cross_writes, hc_cross_flushes,
         flash_mtp::totals, flash_mtp::pair_lane_layers, flash_batch_qk_prep::dispatches,

@@ -391,11 +391,11 @@ METAL_FUNC void row_exact_tile(
   }
   const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;
 
-  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +
+  const device uint8_t* ws = (const device uint8_t*)w + size_t(out_row) * size_t(in_vec_size_w) +
       int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;
-  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;
-  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;
-  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;
+  SP sc = scales + size_t(out_row) * size_t(in_vec_size_g) + int(simd_lid) / SCALE_STEP_PER_THREAD;
+  SP bs = biases + size_t(out_row) * size_t(in_vec_size_g) + int(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* xp = x + size_t(row0) * size_t(K_SIZE) + int(simd_lid) * VALUES_PER_THREAD;
 
   float result[ROWS][RPS];
   ROW_EXACT_UNROLL
@@ -421,9 +421,9 @@ METAL_FUNC void row_exact_tile(
         break;
       }
       float wq[W_TERMS];
-      decode_w(ws + r * in_vec_size_w, wq);
-      float s = sc[r * in_vec_size_g];
-      float b = bs[r * in_vec_size_g];
+      decode_w(ws + size_t(r) * size_t(in_vec_size_w), wq);
+      float s = sc[size_t(r) * size_t(in_vec_size_g)];
+      float b = bs[size_t(r) * size_t(in_vec_size_g)];
       ROW_EXACT_UNROLL
       for (int i = 0; i < ROWS; i++) {
         result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;
@@ -447,9 +447,9 @@ METAL_FUNC void row_exact_tile(
           if (PARTIAL && r >= valid) {
             break;
           }
-          const device uint8_t* wl = ws + r * in_vec_size_w;
-          float s = sc[r * in_vec_size_g];
-          float b = bs[r * in_vec_size_g];
+          const device uint8_t* wl = ws + size_t(r) * size_t(in_vec_size_w);
+          float s = sc[size_t(r) * size_t(in_vec_size_g)];
+          float b = bs[size_t(r) * size_t(in_vec_size_g)];
           result[i][r] += qdot_n(wl, x_thread, s, b, sum, remaining);
         }
       }
@@ -465,7 +465,7 @@ METAL_FUNC void row_exact_tile(
       }
       float v = simd_sum(result[i][r]);
       if (simd_lid == 0) {
-        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);
+        y[size_t(row0 + i) * size_t(N_OUT) + size_t(out_row + r)] = static_cast<T>(v);
       }
     }
   }

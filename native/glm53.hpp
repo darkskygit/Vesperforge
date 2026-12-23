@@ -1345,8 +1345,10 @@ inline std::optional<KdaDecodeBinding> bind_kda_decode(const Weights& w, Paramet
                 return mx::concatenate(parts, 0);
             };
             const auto saved_rows = row_exact_qmv::calls;
+            const auto saved_reg = row_exact_qmv::register_tile_calls;
             auto input = project_kda(p, xs, linear);
             row_exact_qmv::calls = saved_rows;
+            row_exact_qmv::register_tile_calls = saved_reg;
             std::vector<Array> mixed, conv, state;
             for (int r = 0; r < xs.shape(0); ++r) {
                 auto out = glm_g6::kda(row_slice(input.combined, r, r + 1), probe_lanes[r].conv,
@@ -2316,6 +2318,7 @@ inline void prewarm_decode(const Weights& w) {
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
     const auto saved_proj = glm_proj::counts;
     const auto saved_rows = row_exact_qmv::calls;
+    const auto saved_reg = row_exact_qmv::register_tile_calls;
     const auto saved_dense = dense_stock_m4_projection_calls;
     try {
         std::vector<Array> outputs;
@@ -2380,6 +2383,7 @@ inline void prewarm_decode(const Weights& w) {
     glm_proj::counts.probes = probes;
     glm_proj::counts.probe_failures = failures;
     row_exact_qmv::calls = saved_rows;
+    row_exact_qmv::register_tile_calls = saved_reg;
     dense_stock_m4_projection_calls = saved_dense;
     prewarm_counts.ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
