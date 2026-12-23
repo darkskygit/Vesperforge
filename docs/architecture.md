@@ -465,8 +465,10 @@ Inkling-2-Mini runs 48 visits across 24 physical layers using fused
 `BlockAttnRes` and rank 64 `MessageController` projections. On Metal, multi-query
 `BlockAttnRes` shares block reads across up to four queries with 4-simdgroup
 vectorized transpose loads and writes independent contiguous outputs directly,
-`MessageController` fuses post-projection gating with weighted `RMSNorm` and
-`BF16` conversion in one pass (matching standalone FP32-to-BF16 `rms_norm_v2`),
+`MessageController` fuses prefill (`rows >= 64`) unweighted input `RMSNorm`,
+concatenation, and `BF16` conversion in one pass and fuses post-projection
+gating with weighted `RMSNorm` and `BF16` conversion in one pass (matching
+standalone FP32-to-BF16 `rms_norm_v2`),
 prefill `SConv` (`rows >= 64`) uses an 8-row sliding register window with
 4-channel vector loads, and attention gating uses 4-channel vector ops. Set
 `VESPERFORGE_INKLING2_FUSED_MIXING=0` to select the stock unfused kernels in A/B

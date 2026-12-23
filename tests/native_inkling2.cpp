@@ -3510,6 +3510,7 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
             ScopedFusedMixingEnv off("0");
             const uint64_t c_bar = block_attn_res_fused_calls;
             const uint64_t c_mc = mc_gate_mix_rms_norm_calls;
+            const uint64_t c_rc = mc_rms_scale_concat_bf16_calls;
             const uint64_t c_rn = rms_norm_v2_fused_calls;
             const uint64_t c_sc = sconv_vec_calls;
             const uint64_t c_ga = gate_attn_vec_calls;
@@ -3524,9 +3525,9 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
             mx::eval({stock_pf, stock_dec});
             mx::synchronize();
             check(block_attn_res_fused_calls == c_bar && mc_gate_mix_rms_norm_calls == c_mc &&
-                      rms_norm_v2_fused_calls == c_rn && sconv_vec_calls == c_sc &&
-                      gate_attn_vec_calls == c_ga,
-                  "full trunk stock control must not hit any fused C1/C2/C3 kernel");
+                      mc_rms_scale_concat_bf16_calls == c_rc && rms_norm_v2_fused_calls == c_rn &&
+                      sconv_vec_calls == c_sc && gate_attn_vec_calls == c_ga,
+                  "full trunk stock control must not hit any fused kernel");
         }
 
         Array fused_pf(0.0f), fused_dec(0.0f);
@@ -3534,12 +3535,14 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
             ScopedFusedMixingEnv on(nullptr);
             const uint64_t c_bar = block_attn_res_fused_calls;
             const uint64_t c_mc = mc_gate_mix_rms_norm_calls;
+            const uint64_t c_rc = mc_rms_scale_concat_bf16_calls;
             const uint64_t c_rn = rms_norm_v2_fused_calls;
             const uint64_t c_sc = sconv_vec_calls;
             const uint64_t c_ga = gate_attn_vec_calls;
 
             Inkling2Session s0(cfg), s1(cfg), s2(cfg), s3(cfg);
             fused_pf = forward_prefill(model, s0, prompt, vf::precision::exact, /*full_logits=*/true);
+            const uint64_t c_rc_after_pf = mc_rms_scale_concat_bf16_calls;
             for (auto* sp : {&s1, &s2, &s3}) {
                 forward_prefill(model, *sp, std::span<const int32_t>(prompt).subspan(0, 8), vf::precision::exact);
             }
@@ -3547,10 +3550,14 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
             fused_dec = forward_decode_batch(model, batch, dec_toks, vf::precision::exact);
             mx::eval({fused_pf, fused_dec});
             mx::synchronize();
+            check(c_rc_after_pf > c_rc,
+                  "full trunk prefill rows=72 must dispatch mc_rms_scale_concat_bf16_metal");
+            check(mc_rms_scale_concat_bf16_calls == c_rc_after_pf,
+                  "short prefill and W=4 decode must not dispatch mc_rms_scale_concat_bf16_metal");
             check(block_attn_res_fused_calls > c_bar && mc_gate_mix_rms_norm_calls > c_mc &&
                       rms_norm_v2_fused_calls > c_rn && sconv_vec_calls > c_sc &&
                       gate_attn_vec_calls > c_ga,
-                  "full trunk fused run must exercise all C1/C2/C3 kernels");
+                  "full trunk fused run must exercise all fused kernels");
         }
 
         Array pf_fin = mx::all(mx::isfinite(fused_pf));
@@ -3562,6 +3569,335 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
     }
 
     std::cout << "PASS: fused_mixing_norm_sconv_zero_ulp\n";
+}
+
+void test_mc_rms_scale_concat_bf16_zero_ulp() {
+    check(mx::default_device() == mx::Device::gpu, "test requires Metal GPU default device");
+    const float eps = 1e-6f;
+    std::mt19937 rng(20261224u);
+
+    struct ScopedFusedEnv {
+        bool had_prev = false;
+        std::string prev;
+        explicit ScopedFusedEnv(const char* val) {
+            if (const char* cur = std::getenv("VESPERFORGE_INKLING2_FUSED_MIXING")) {
+                had_prev = true;
+                prev = cur;
+            }
+            if (val == nullptr) {
+                unsetenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+            } else {
+                setenv("VESPERFORGE_INKLING2_FUSED_MIXING", val, 1);
+            }
+        }
+        ~ScopedFusedEnv() {
+            if (had_prev) {
+                setenv("VESPERFORGE_INKLING2_FUSED_MIXING", prev.c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+            }
+        }
+    };
+
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDefaultDevice() {
+            mx::set_default_device(prev);
+        }
+    };
+
+    auto check_memcmp = [](const Array& a, const Array& b, const std::string& label) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        check(ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes(),
+              label + " shape/dtype/nbytes mismatch");
+        if (ac.nbytes() == 0) return;
+        check(std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0,
+              label + " memcmp != 0");
+    };
+
+    auto stock_prep = [&](const Array& x, const Array& m) {
+        Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        Array mf = m.dtype() == mx::float32 ? m : mx::astype(m, mx::float32);
+        Array xi = unweighted_rms_inv_f32(xf, eps);
+        Array mi = unweighted_rms_inv_f32(mf, eps);
+        if (mx::default_device() == mx::Device::gpu) {
+            return mc_scale_concat_bf16_metal(xf, xi, mf, mi);
+        }
+        return mx::astype(mx::concatenate({xf * xi, mf * mi}, -1), mx::bfloat16);
+    };
+
+    // 1. Hit counters across eligible widths, env toggle off, unsupported widths, and CPU device.
+    for (int d : {128, 1028, 2304, 4096}) {
+        const std::vector<int> rows_list = (d == 2304) ? std::vector<int>{1, 17, 65}
+                                                       : std::vector<int>{1, 17};
+        for (int rows : rows_list) {
+            Array x = rand_f32({rows, d}, rng, 1.5f);
+            Array m = rand_f32({rows, d}, rng, 1.5f);
+            mx::eval({x, m});
+            {
+                ScopedFusedEnv on(nullptr);
+                const uint64_t before = mc_rms_scale_concat_bf16_calls;
+                Array got = mc_rms_scale_concat_bf16_metal(x, m, eps);
+                check(mc_rms_scale_concat_bf16_calls == before + 1,
+                      "mc_rms_scale_concat_bf16_metal must increment hit counter on GPU");
+                check_memcmp(got, stock_prep(x, m),
+                             "mc_rms_scale_concat GPU M=" + std::to_string(rows) +
+                                 " D=" + std::to_string(d));
+            }
+            {
+                ScopedFusedEnv off("0");
+                const uint64_t before = mc_rms_scale_concat_bf16_calls;
+                Array got = mc_rms_scale_concat_bf16_metal(x, m, eps);
+                check(mc_rms_scale_concat_bf16_calls == before,
+                      "env toggle 0 must not hit mc_rms_scale_concat_bf16_metal");
+                check_memcmp(got, stock_prep(x, m),
+                             "mc_rms_scale_concat env=0 M=" + std::to_string(rows) +
+                                 " D=" + std::to_string(d));
+            }
+        }
+    }
+    for (int d : {8, 64, 130, 132, 256, 512, 1024, 4100}) {
+        Array x = rand_f32({8, d}, rng, 1.0f);
+        Array m = rand_f32({8, d}, rng, 1.0f);
+        mx::eval({x, m});
+        ScopedFusedEnv on(nullptr);
+        const uint64_t before = mc_rms_scale_concat_bf16_calls;
+        Array got = mc_rms_scale_concat_bf16_metal(x, m, eps);
+        check(mc_rms_scale_concat_bf16_calls == before,
+              "unsupported width must fall back without incrementing counter");
+        check_memcmp(got, stock_prep(x, m),
+                     "mc_rms_scale_concat unsupported D=" + std::to_string(d));
+    }
+    // Critical D=256 reduction-order counterexample must stay on stock fallback at 0 ULP.
+    {
+        constexpr int rows = 64;
+        constexpr int d = 256;
+        std::vector<float> x_buf(static_cast<size_t>(rows) * d, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const size_t base = static_cast<size_t>(r) * d;
+            x_buf[base + 0] = 0x1.fffffep63f;
+            for (int c = 128; c <= 131; ++c) {
+                x_buf[base + static_cast<size_t>(c)] = 0x1.6p51f;
+            }
+        }
+        Array x_crit(x_buf.data(), {rows, d}, mx::float32);
+        Array m_ones = mx::ones({rows, d}, mx::float32);
+        mx::eval({x_crit, m_ones});
+        ScopedFusedEnv on(nullptr);
+        const uint64_t before = mc_rms_scale_concat_bf16_calls;
+        Array got = mc_rms_scale_concat_bf16_metal(x_crit, m_ones, eps);
+        check(mc_rms_scale_concat_bf16_calls == before,
+              "D=256 counterexample must fall back to stock without incrementing counter");
+        check_memcmp(got, stock_prep(x_crit, m_ones), "mc_rms_scale_concat D=256 counterexample");
+    }
+    {
+        ScopedFusedEnv on(nullptr);
+        ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+        Array x = rand_f32({16, 128}, rng, 1.0f);
+        Array m = rand_f32({16, 128}, rng, 1.0f);
+        mx::eval({x, m});
+        const uint64_t before = mc_rms_scale_concat_bf16_calls;
+        Array got = mc_rms_scale_concat_bf16_metal(x, m, eps);
+        check(mc_rms_scale_concat_bf16_calls == before,
+              "CPU device must not hit mc_rms_scale_concat_bf16_metal");
+        check_memcmp(got, stock_prep(x, m), "mc_rms_scale_concat CPU fallback");
+    }
+
+    // 2. Single-input, single-row isolated extreme values (x_f and m_f isolated separately).
+    {
+        constexpr int d = 2304;
+        const float qnan_val = std::bit_cast<float>(uint32_t{0x7fc11234u});
+        const std::vector<std::pair<std::string, float>> extremes = {
+            {"pos_zero", 0.0f},
+            {"neg_zero", -0.0f},
+            {"pos_inf", std::numeric_limits<float>::infinity()},
+            {"neg_inf", -std::numeric_limits<float>::infinity()},
+            {"qnan", qnan_val},
+            {"subnormal", 1e-40f},
+            {"max_fin", std::numeric_limits<float>::max()},
+            {"bf16_max_bits", std::bit_cast<float>(uint32_t{0x7f7f0000u})},
+            {"bf16_max_fin", 65000.0f},
+        };
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> base_a(d), base_b(d);
+        for (int i = 0; i < d; ++i) {
+            base_a[static_cast<size_t>(i)] = dist(rng);
+            base_b[static_cast<size_t>(i)] = dist(rng);
+        }
+        ScopedFusedEnv on(nullptr);
+        for (const auto& [name, val] : extremes) {
+            const bool fill_all = (name == "pos_zero" || name == "neg_zero" || name == "subnormal");
+            std::vector<float> ext_row = fill_all ? std::vector<float>(d, val) : base_a;
+            if (!fill_all) {
+                ext_row[7] = val;
+            }
+            Array ext_arr(ext_row.data(), {1, d}, mx::float32);
+            Array fin_arr(base_b.data(), {1, d}, mx::float32);
+            mx::eval({ext_arr, fin_arr});
+
+            // Isolate extreme in x_f only.
+            const uint64_t b1 = mc_rms_scale_concat_bf16_calls;
+            Array got_x = mc_rms_scale_concat_bf16_metal(ext_arr, fin_arr, eps);
+            check(mc_rms_scale_concat_bf16_calls == b1 + 1, "isolated x extreme must hit kernel");
+            check_memcmp(got_x, stock_prep(ext_arr, fin_arr), "isolated x extreme " + name);
+
+            // Isolate extreme in m_f only.
+            const uint64_t b2 = mc_rms_scale_concat_bf16_calls;
+            Array got_m = mc_rms_scale_concat_bf16_metal(fin_arr, ext_arr, eps);
+            check(mc_rms_scale_concat_bf16_calls == b2 + 1, "isolated m extreme must hit kernel");
+            check_memcmp(got_m, stock_prep(fin_arr, ext_arr), "isolated m extreme " + name);
+        }
+    }
+
+    // 3. Real qNaN buffer pool poison reuse with direct address-hit assertion.
+    {
+        constexpr int rows = 65;
+        constexpr int d = 2304;
+        Array x = rand_f32({rows, d}, rng, 1.0f);
+        Array m = rand_f32({rows, d}, rng, 1.0f);
+        mx::eval({x, m});
+        Array ref = stock_prep(x, m);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+
+        std::vector<const void*> poisoned;
+        {
+            const std::vector<mx::bfloat16_t> nan_buf(
+                static_cast<size_t>(rows) * (static_cast<size_t>(d) * 2u),
+                mx::bfloat16_t(std::numeric_limits<float>::quiet_NaN()));
+            std::vector<Array> donors;
+            donors.reserve(16);
+            for (int i = 0; i < 16; ++i) {
+                donors.emplace_back(nan_buf.data(), mx::Shape{rows, d * 2}, mx::bfloat16);
+                const void* ptr = donors.back().data<void>();
+                check(std::find(poisoned.begin(), poisoned.end(), ptr) == poisoned.end(),
+                      "poison donors must occupy distinct buffers");
+                poisoned.push_back(ptr);
+            }
+        }
+        ScopedFusedEnv on(nullptr);
+        const uint64_t before = mc_rms_scale_concat_bf16_calls;
+        Array got = mc_rms_scale_concat_bf16_metal(x, m, eps);
+        mx::eval(got);
+        mx::synchronize();
+        check(mc_rms_scale_concat_bf16_calls == before + 1,
+              "poisoned reuse must dispatch mc_rms_scale_concat_bf16_metal");
+        check(std::find(poisoned.begin(), poisoned.end(), got.data<void>()) != poisoned.end(),
+              "output must reuse poisoned qNaN buffer pool address");
+        check_memcmp(got, ref, "mc_rms_scale_concat poisoned pool reuse");
+    }
+
+    // 4. Lazy unevaluated mx::slice, raw mx::transpose, and 4-byte offset contiguous views.
+    {
+        constexpr int rows = 64;
+        constexpr int d = 2304;
+        Array big_x = rand_f32({rows + 7, d + 9}, rng, 1.25f);
+        Array big_m_t = rand_f32({d, rows}, rng, 1.25f);
+        Array big_m_t_pad = rand_f32({d + 3, rows + 5}, rng, 1.25f);
+        Array flat_x = rand_f32({rows * d + 1}, rng, 1.25f);
+        Array flat_m = rand_f32({rows * d + 1}, rng, 1.25f);
+        mx::eval({big_x, big_m_t, big_m_t_pad, flat_x, flat_m});
+
+        // Raw col-contiguous transpose matches row-contiguous stock reference (MLX col_reduce differs).
+        Array lazy_slice = mx::slice(big_x, {3, 1}, {3 + rows, 1 + d});
+        Array lazy_trans = mx::transpose(big_m_t);
+        check(!lazy_slice.is_available() && !lazy_trans.is_available(),
+              "lazy slice and transpose inputs must be unscheduled before dispatch");
+
+        ScopedFusedEnv on(nullptr);
+        const uint64_t before = mc_rms_scale_concat_bf16_calls;
+        Array got = mc_rms_scale_concat_bf16_metal(lazy_slice, lazy_trans, eps);
+        check(mc_rms_scale_concat_bf16_calls == before + 1,
+              "lazy slice and transpose inputs must hit fused kernel");
+        check_memcmp(got, stock_prep(mx::contiguous(lazy_slice), mx::contiguous(lazy_trans)),
+                     "mc_rms_scale_concat lazy slice and col-contiguous transpose");
+
+        // Raw unevaluated strided transpose graph compared directly without mx::contiguous on ref.
+        Array lazy_slice2 = mx::slice(big_x, {2, 3}, {2 + rows, 3 + d});
+        Array lazy_strided_trans = mx::transpose(mx::slice(big_m_t_pad, {1, 1}, {1 + d, 1 + rows}));
+        check(!lazy_slice2.is_available() && !lazy_strided_trans.is_available(),
+              "lazy slice and strided transpose must be unscheduled before dispatch");
+        const uint64_t before2 = mc_rms_scale_concat_bf16_calls;
+        Array got2 = mc_rms_scale_concat_bf16_metal(lazy_slice2, lazy_strided_trans, eps);
+        check(mc_rms_scale_concat_bf16_calls == before2 + 1,
+              "lazy slice and strided transpose must hit fused kernel");
+        check_memcmp(got2, stock_prep(lazy_slice2, lazy_strided_trans),
+                     "mc_rms_scale_concat raw lazy strided transpose");
+
+        Array off4_x = mx::reshape(mx::slice(flat_x, {1}, {1 + rows * d}), {rows, d});
+        Array off4_m = mx::reshape(mx::slice(flat_m, {1}, {1 + rows * d}), {rows, d});
+        check(!off4_x.is_available() && !off4_m.is_available(),
+              "4-byte offset reshaped views must be unscheduled before dispatch");
+        const uint64_t before3 = mc_rms_scale_concat_bf16_calls;
+        Array got3 = mc_rms_scale_concat_bf16_metal(off4_x, off4_m, eps);
+        check(mc_rms_scale_concat_bf16_calls == before3 + 1,
+              "4-byte offset reshaped views must hit fused kernel");
+        check_memcmp(got3, stock_prep(off4_x, off4_m),
+                     "mc_rms_scale_concat 4-byte offset contiguous view");
+    }
+
+    // 5. M=2048 3x SWA transient peak-memory reduction, hit count, and 0-ULP output assertions.
+    {
+        constexpr int rows = 2048;
+        constexpr int d = 2304;
+        Array a = rand_f32({rows, d}, rng, 0.5f);
+        Array mq = rand_f32({rows, d}, rng, 0.5f);
+        Array mk = rand_f32({rows, d}, rng, 0.5f);
+        Array mv = rand_f32({rows, d}, rng, 0.5f);
+        mx::eval({a, mq, mk, mv});
+
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t stock_active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        {
+            Array a_inv = unweighted_rms_inv_f32(a, eps);
+            Array uq = mc_scale_concat_bf16_metal(a, a_inv, mq, unweighted_rms_inv_f32(mq, eps));
+            Array uk = mc_scale_concat_bf16_metal(a, a_inv, mk, unweighted_rms_inv_f32(mk, eps));
+            Array uv = mc_scale_concat_bf16_metal(a, a_inv, mv, unweighted_rms_inv_f32(mv, eps));
+            mx::eval({uq, uk, uv});
+            mx::synchronize();
+        }
+        const size_t stock_extra = mx::get_peak_memory() - stock_active;
+
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t fused_active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        Array uq_f(0.0f), uk_f(0.0f), uv_f(0.0f);
+        const uint64_t calls_before = mc_rms_scale_concat_bf16_calls;
+        {
+            ScopedFusedEnv on(nullptr);
+            uq_f = mc_rms_scale_concat_bf16_metal(a, mq, eps);
+            uk_f = mc_rms_scale_concat_bf16_metal(a, mk, eps);
+            uv_f = mc_rms_scale_concat_bf16_metal(a, mv, eps);
+            mx::eval({uq_f, uk_f, uv_f});
+            mx::synchronize();
+        }
+        const size_t fused_extra = mx::get_peak_memory() - fused_active;
+
+        const size_t min_drop = 64ull * 1024ull * 1024ull;
+        check(stock_extra >= fused_extra && (stock_extra - fused_extra) >= min_drop,
+              "M=2048 3x SWA peak memory must drop by at least 64 MiB (stock_extra=" +
+                  std::to_string(stock_extra) + ", fused_extra=" + std::to_string(fused_extra) + ")");
+        check(mc_rms_scale_concat_bf16_calls == calls_before + 3,
+              "M=2048 3x SWA must increment mc_rms_scale_concat_bf16_calls by 3");
+        Array a_inv_ref = unweighted_rms_inv_f32(a, eps);
+        check_memcmp(uq_f, mc_scale_concat_bf16_metal(a, a_inv_ref, mq, unweighted_rms_inv_f32(mq, eps)),
+                     "M=2048 3x SWA uq output parity");
+        check_memcmp(uk_f, mc_scale_concat_bf16_metal(a, a_inv_ref, mk, unweighted_rms_inv_f32(mk, eps)),
+                     "M=2048 3x SWA uk output parity");
+        check_memcmp(uv_f, mc_scale_concat_bf16_metal(a, a_inv_ref, mv, unweighted_rms_inv_f32(mv, eps)),
+                     "M=2048 3x SWA uv output parity");
+    }
+
+    std::cout << "PASS: mc_rms_scale_concat_bf16_zero_ulp\n";
 }
 
 }  // namespace
@@ -3598,6 +3934,7 @@ int main() {
     test_multimodal_prefill_chunked_zero_ulp();
     test_snapshot_zerocopy_and_want_readout();
     test_fused_mixing_norm_sconv_zero_ulp();
+    test_mc_rms_scale_concat_bf16_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

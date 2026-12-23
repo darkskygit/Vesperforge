@@ -171,6 +171,15 @@ Array message_controller_mix_rms_norm_with_inv(const Array& x_f,
     return mc_gate_mix_rms_norm_bf16_metal(raw_gates, x_kernel, m_kernel, norm_weight, eps);
 }
 
+inline bool use_fused_mc_rms_scale_concat(const Array& x, const Array& m,
+                                          const Array& norm_weight) {
+    return fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+           x.ndim() == 2 && x.shape(0) >= 64 &&
+           mc_rms_scale_concat_supported_width(x.shape(1)) &&
+           m.shape() == x.shape() && norm_weight.dtype() == mx::bfloat16 &&
+           norm_weight.ndim() == 1 && norm_weight.shape(0) == x.shape(1);
+}
+
 Array message_controller_mix_rms_norm(const Array& x,
                                       const Array& message,
                                       const MessageControllerWeights& w,
@@ -180,6 +189,23 @@ Array message_controller_mix_rms_norm(const Array& x,
                                       bool x_contiguous,
                                       bool m_contiguous) {
     Array x_f = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    if (use_fused_mc_rms_scale_concat(x_f, message, norm_weight)) {
+        Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
+        const auto row_major = [](const Array& input, bool known_contiguous) {
+            return known_contiguous || input.shape(0) == 1 ||
+                   (input.is_available() && input.flags().row_contiguous)
+                ? input : mx::contiguous(input);
+        };
+        const Array x_kernel = row_major(x_f, x_contiguous);
+        const Array m_kernel = row_major(m_f, m_contiguous);
+        Array u_bf16 = mc_rms_scale_concat_bf16_metal(x_kernel, m_kernel, eps);
+        Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
+        Array raw_gates = w.forget_gain
+            ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
+            : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
+                               linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
+        return mc_gate_mix_rms_norm_bf16_metal(raw_gates, x_kernel, m_kernel, norm_weight, eps);
+    }
     Array x_inv = unweighted_rms_inv_f32(x_f, eps);
     return message_controller_mix_rms_norm_with_inv(
         x_f, x_inv, message, w, norm_weight, eps, exact_lanes, x_contiguous, m_contiguous);
@@ -328,17 +354,29 @@ inline void run_logical_visit(const Inkling2Model& model,
                              cfg.rms_norm_eps);
         if (messages.has_value()) {
             Array a_f = a_in.dtype() == mx::float32 ? a_in : mx::astype(a_in, mx::float32);
-            Array a_inv = unweighted_rms_inv_f32(a_f, cfg.rms_norm_eps);
             const bool a_contiguous = true;
-            h_q = message_controller_mix_rms_norm_with_inv(
-                a_f, a_inv, messages->m_q, lw.controllers->attn, *lw.attn_norm,
-                cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
-            h_k = message_controller_mix_rms_norm_with_inv(
-                a_f, a_inv, messages->m_k, lw.controllers->k, *lw.attn_norm,
-                cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
-            h_v = message_controller_mix_rms_norm_with_inv(
-                a_f, a_inv, messages->m_v, lw.controllers->v, *lw.attn_norm,
-                cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+            if (use_fused_mc_rms_scale_concat(a_f, messages->m_q, *lw.attn_norm)) {
+                h_q = message_controller_mix_rms_norm(
+                    a_f, messages->m_q, lw.controllers->attn, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+                h_k = message_controller_mix_rms_norm(
+                    a_f, messages->m_k, lw.controllers->k, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+                h_v = message_controller_mix_rms_norm(
+                    a_f, messages->m_v, lw.controllers->v, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+            } else {
+                Array a_inv = unweighted_rms_inv_f32(a_f, cfg.rms_norm_eps);
+                h_q = message_controller_mix_rms_norm_with_inv(
+                    a_f, a_inv, messages->m_q, lw.controllers->attn, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+                h_k = message_controller_mix_rms_norm_with_inv(
+                    a_f, a_inv, messages->m_k, lw.controllers->k, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+                h_v = message_controller_mix_rms_norm_with_inv(
+                    a_f, a_inv, messages->m_v, lw.controllers->v, *lw.attn_norm,
+                    cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+            }
         } else {
             Array h_shared = rms_norm_v2(a_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_q = h_shared;

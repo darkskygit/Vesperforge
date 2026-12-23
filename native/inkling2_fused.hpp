@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <span>
 
 namespace vf::inkling2 {
@@ -842,6 +843,11 @@ inline SconvBatch static_sconv_batch_add_residual(
 }
 
 inline thread_local uint64_t mc_scale_concat_bf16_calls = 0;
+inline thread_local uint64_t mc_rms_scale_concat_bf16_calls = 0;
+
+inline bool mc_rms_scale_concat_supported_width(int d) {
+    return d == 128 || (d > 1024 && d <= 4096 && (d % 4) == 0);
+}
 
 // Fused scale + concat + BF16 cast for MessageController input preparation.
 // Uses stock inverse RMS scalars and matches
@@ -902,6 +908,107 @@ inline Array mc_scale_concat_bf16_metal(
         {{rows, d * 2}}, {mx::bfloat16},
         {grid_x, rows, 1}, {tg_x, 1, 1},
         {{"VECTOR", vec}}, std::nullopt, false, {})[0];
+}
+
+// Single-pass fused unweighted RMS normalization, concatenation, and BF16 cast
+// for MessageController prefill input preparation. Keeps ensure_row_contiguous
+// enabled and matches unweighted_rms_inv_f32 plus mc_scale_concat_bf16_metal
+// at 0 ULP across finite values, signed zeros, infinities, and qNaN inputs.
+inline Array mc_rms_scale_concat_bf16_metal(
+    const Array& x_f, const Array& m_f, float eps) {
+    const Array xf = x_f.dtype() == mx::float32 ? x_f : mx::astype(x_f, mx::float32);
+    const Array mf = m_f.dtype() == mx::float32 ? m_f : mx::astype(m_f, mx::float32);
+    if (xf.ndim() != 2 || mf.shape() != xf.shape() ||
+        xf.shape(1) > std::numeric_limits<int>::max() / 2) {
+        throw std::invalid_argument("mc_rms_scale_concat_bf16_metal: invalid input shape");
+    }
+    const int rows = xf.shape(0);
+    const int d = xf.shape(1);
+    if (rows == 0 || d == 0) {
+        return mx::zeros({rows, d * 2}, mx::bfloat16);
+    }
+    const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    if (!fused_mixing_enabled() || !on_gpu || !mc_rms_scale_concat_supported_width(d)) {
+        Array x_inv = unweighted_rms_inv_f32(xf, eps);
+        Array m_inv = unweighted_rms_inv_f32(mf, eps);
+        if (on_gpu) {
+            return mc_scale_concat_bf16_metal(xf, x_inv, mf, m_inv);
+        }
+        return mx::astype(mx::concatenate({xf * x_inv, mf * m_inv}, -1), mx::bfloat16);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mc_rms_scale_concat_bf16",
+        {"x", "m", "dims", "params"}, {"out"}, R"metal(
+        const uint d = dims[0];
+        const uint row = thread_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_x[32];
+        threadgroup float local_m[32];
+        const size_t r_base = size_t(row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 xv = float4(0.0f);
+        float4 mv = float4(0.0f);
+        float ax = 0.0f;
+        float am = 0.0f;
+        if (idx < d) {
+            xv = float4(*(const device packed_float4*)(x + r_base + idx));
+            mv = float4(*(const device packed_float4*)(m + r_base + idx));
+            {
+                #pragma clang fp contract(off)
+                const float4 sqx = xv * xv;
+                const float4 sqm = mv * mv;
+                ax = (((0.0f + sqx.x) + sqx.y) + sqx.z) + sqx.w;
+                am = (((0.0f + sqm.x) + sqm.y) + sqm.z) + sqm.w;
+            }
+        }
+        ax = simd_sum(ax);
+        am = simd_sum(am);
+        if (lid == 0) {
+            local_x[sid] = ax;
+            local_m[sid] = am;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0) {
+            float sx = (lid < n_sg) ? local_x[lid] : 0.0f;
+            float sm = (lid < n_sg) ? local_m[lid] : 0.0f;
+            sx = simd_sum(sx);
+            sm = simd_sum(sm);
+            if (lid == 0) {
+                #pragma clang fp contract(off)
+                const float mx_v = sx * params[1];
+                const float mm_v = sm * params[1];
+                local_x[0] = metal::precise::rsqrt(mx_v + params[0]);
+                local_m[0] = metal::precise::rsqrt(mm_v + params[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (idx < d) {
+            #pragma clang fp contract(off)
+            const uint d4 = d >> 2u;
+            const float4 ox = xv * local_x[0];
+            const float4 om = mv * local_m[0];
+            const size_t dst_row = size_t(row) * (size_t(d4) * 2u);
+            ((device bfloat4*)out)[dst_row + size_t(tid)] =
+                bfloat4(bfloat16_t(ox.x), bfloat16_t(ox.y), bfloat16_t(ox.z), bfloat16_t(ox.w));
+            ((device bfloat4*)out)[dst_row + size_t(d4) + size_t(tid)] =
+                bfloat4(bfloat16_t(om.x), bfloat16_t(om.y), bfloat16_t(om.z), bfloat16_t(om.w));
+        }
+        )metal", "", true);
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int32_t dims_data[] = {d};
+    const float params_data[] = {eps, static_cast<float>(1.0 / static_cast<double>(d))};
+    ++mc_rms_scale_concat_bf16_calls;
+    return kernel(
+        {xf, mf, Array(dims_data, {1}, mx::int32), Array(params_data, {2}, mx::float32)},
+        {{rows, d * 2}}, {mx::bfloat16},
+        {tg_size, rows, 1}, {tg_size, 1, 1},
+        {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
 }
 
 // Fused post-projection gating for MessageController (0-ULP identical to
