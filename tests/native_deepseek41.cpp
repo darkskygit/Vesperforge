@@ -11371,6 +11371,276 @@ void test_prefill_pause_zero_ulp() {
     std::puts("[prefill-pause] resume checks, savepoint rollback and cancelled sessions passed");
 }
 
+void test_indexer_tile_eval_pipelining() {
+    struct ScopedPipeEnv {
+        std::optional<std::string> prev;
+        explicit ScopedPipeEnv(const char* val) {
+            if (const char* cur = std::getenv("VESPERFORGE_DSV41_INDEXER_PIPE")) {
+                prev = cur;
+            }
+            if (val != nullptr) {
+                setenv("VESPERFORGE_DSV41_INDEXER_PIPE", val, 1);
+            } else {
+                unsetenv("VESPERFORGE_DSV41_INDEXER_PIPE");
+            }
+        }
+        ~ScopedPipeEnv() {
+            if (prev) {
+                setenv("VESPERFORGE_DSV41_INDEXER_PIPE", prev->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_DSV41_INDEXER_PIPE");
+            }
+        }
+    };
+
+    {
+        const mx::Device saved = mx::default_device();
+        mx::set_default_device(mx::Device::cpu);
+        {
+            ScopedPipeEnv env_default(nullptr);
+            require_true(!indexer_pipe_enabled(), "CPU device must disable indexer tile pipelining by default");
+        }
+        {
+            ScopedPipeEnv env_force("1");
+            require_true(!indexer_pipe_enabled(), "CPU device must disable indexer tile pipelining even when set to 1");
+        }
+        mx::set_default_device(saved);
+    }
+
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_available()) {
+        std::puts("[indexer pipe] CPU only toggle verified, GPU pipelining skipped");
+        return;
+    }
+
+    {
+        ScopedPipeEnv env_off("0");
+        require_true(!indexer_pipe_enabled(), "VESPERFORGE_DSV41_INDEXER_PIPE=0 must disable pipelining");
+    }
+    {
+        ScopedPipeEnv env_on(nullptr);
+        require_true(indexer_pipe_enabled(), "GPU default must enable indexer tile pipelining");
+    }
+
+    const Config cfg = Config::checkpoint(40);
+    const int heads = cfg.index_n_heads;
+    const int dim = cfg.index_head_dim;
+    const int gs = cfg.index_k_group_size;
+
+    const auto require_bytes_equal = [](const Array& got_in, const Array& want_in, const char* label) {
+        auto got = mx::contiguous(got_in);
+        auto want = mx::contiguous(want_in);
+        mx::eval({got, want});
+        require_true(got.shape() == want.shape() && got.dtype() == want.dtype() && got.nbytes() == want.nbytes(),
+                     std::string(label) + " shape or dtype mismatch");
+        require_true(std::memcmp(got.data<void>(), want.data<void>(), got.nbytes()) == 0,
+                     std::string(label) + " bitwise mismatch");
+    };
+
+    const auto check_layer_case = [&](int layer, int queries, int visible, uint32_t seed_base,
+                                      uint64_t expected_lag, bool measure_peak, bool poison_pool) {
+        const int ratio = cfg.compress_ratio(layer);
+        const bool is_cand_src = (layer == cfg.candidate_source_layer);
+        const int start = visible * ratio - queries;
+        auto iq = quant::fp4_ue8m0_bf16_gpu(synth_array({queries, heads, dim}, mx::bfloat16, seed_base, 0.7f), gs);
+        auto iw = synth_array({queries, heads}, mx::bfloat16, seed_base + 1u, 0.7f);
+        auto packed = quant::pack_fp4_ue8m0_gpu(synth_array({visible, dim}, mx::bfloat16, seed_base + 2u, 0.7f), gs);
+        mx::eval({iq, iw, packed});
+
+        Session session(cfg);
+        auto& pool = session.global_pools[static_cast<size_t>(cfg.kv_source_index(layer))];
+        pool.append_gpu(mx::zeros({visible, cfg.packed_global_kv_bytes_per_row()}, mx::uint8), packed);
+        // Materialize index_view outside peak measurements so both paths see identical baseline state.
+        auto pre_view = pool.index_view(visible);
+        mx::eval(pre_view);
+        mx::synchronize();
+
+        const int full_tile_rows = visible > indexer_long_visible ? indexer_long_query_tile : 64;
+        const bool wide = indexer_nax_wide_prefill() && indexer_nax_route(iq.dtype(), heads, dim, gs);
+        const bool rank16 = wide && visible >= 256 && !stock_indexer_control() &&
+            (!is_cand_src || (cfg.candidate_block_size == 8 && indexer_block_max_enabled()));
+        const int num_blocks = (visible + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+        const size_t rank_row_bytes = (size_t(visible) + (is_cand_src ? num_blocks : 0)) * sizeof(uint16_t);
+        const int max_rank_rows = std::clamp(
+            int(std::bit_floor(indexer_rank_tile_bytes / rank_row_bytes)),
+            indexer_nax_prefill_rows, indexer_rank_tile_rows);
+        uint64_t expected_tiles = 0;
+        int first_tile_rows = 0;
+        for (int q0 = 0, qn = 0; q0 < queries; q0 += qn) {
+            const int rem = queries - q0;
+            const bool wide_tile = wide && rem >= indexer_nax_prefill_rows;
+            const bool rank_tile = rank16 && wide_tile;
+            qn = wide_tile ? indexer_nax_prefill_rows : std::min(full_tile_rows, rem);
+            if (rank_tile) {
+                const int wide_rows = rem - rem % indexer_nax_prefill_rows;
+                qn = std::min(max_rank_rows, wide_rows);
+            }
+            if (q0 == 0) first_tile_rows = qn;
+            ++expected_tiles;
+        }
+        const uint64_t expected_fences = expected_tiles > expected_lag ? expected_tiles - expected_lag : 0;
+
+        LaneSharedAttn stock_shared;
+        double stock_peak_mib = 0.0;
+        {
+            ScopedPipeEnv env_off("0");
+            const uint64_t calls_before = indexer_pipe_calls().load(std::memory_order_relaxed);
+            const uint64_t fences_before = indexer_pipe_fences().load(std::memory_order_relaxed);
+            if (measure_peak) {
+                mx::synchronize();
+                mx::clear_cache();
+                mx::reset_peak_memory();
+            }
+            const size_t base_active = mx::get_active_memory();
+            auto [g, topk, has_g] = attention_select_globals(&iq, &iw, start, queries, layer, session, stock_shared, true);
+            require_true(has_g && g.shape(0) >= visible, "stock indexer selection must produce global pool");
+            std::vector<Array> roots{topk};
+            if (stock_shared.cand_mask) roots.push_back(*stock_shared.cand_mask);
+            if (stock_shared.cand_blocks) roots.push_back(*stock_shared.cand_blocks);
+            mx::eval(roots);
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            stock_peak_mib = double(peak > base_active ? peak - base_active : 0) / (1024.0 * 1024.0);
+            const uint64_t calls_after = indexer_pipe_calls().load(std::memory_order_relaxed);
+            const uint64_t fences_after = indexer_pipe_fences().load(std::memory_order_relaxed);
+            require_true(calls_after == calls_before, "VESPERFORGE_DSV41_INDEXER_PIPE=0 must record zero pipeline hits");
+            require_true(fences_after == fences_before, "VESPERFORGE_DSV41_INDEXER_PIPE=0 must record zero pipeline fences");
+        }
+
+        std::unordered_set<const void*> tile_poisoned;
+        std::unordered_set<const void*> final_poisoned;
+        if (poison_pool) {
+            constexpr uint32_t kQuietNaN = 0x7fc00000u;
+            const int mask_words = (num_blocks + 31) / 32;
+            mx::synchronize();
+            mx::clear_cache();
+            std::vector<Array> tile_decoys;
+            std::vector<Array> final_decoys;
+            for (int i = 0; i < 4; ++i) {
+                tile_decoys.push_back(mx::full({first_tile_rows, cfg.index_topk}, kQuietNaN, mx::uint32));
+                tile_decoys.push_back(mx::full({first_tile_rows, mask_words}, kQuietNaN, mx::uint32));
+                tile_decoys.push_back(mx::full({first_tile_rows, cfg.candidate_topk_blocks}, kQuietNaN, mx::uint32));
+                final_decoys.push_back(mx::full({queries, cfg.index_topk}, kQuietNaN, mx::uint32));
+                final_decoys.push_back(mx::full({queries, mask_words}, kQuietNaN, mx::uint32));
+                final_decoys.push_back(mx::full({queries, cfg.candidate_topk_blocks}, kQuietNaN, mx::uint32));
+            }
+            mx::eval(tile_decoys);
+            mx::eval(final_decoys);
+            mx::synchronize();
+            for (const auto& d : tile_decoys) {
+                tile_poisoned.insert(d.data<void>());
+            }
+            for (const auto& d : final_decoys) {
+                final_poisoned.insert(d.data<void>());
+            }
+            tile_decoys.clear();
+            final_decoys.clear();
+        }
+
+        LaneSharedAttn pipe_shared;
+        double pipe_peak_mib = 0.0;
+        {
+            ScopedPipeEnv env_on(nullptr);
+            const uint64_t calls_before = indexer_pipe_calls().load(std::memory_order_relaxed);
+            const uint64_t fences_before = indexer_pipe_fences().load(std::memory_order_relaxed);
+            if (measure_peak) {
+                mx::synchronize();
+                mx::clear_cache();
+                mx::reset_peak_memory();
+            }
+            const size_t base_active = mx::get_active_memory();
+            static thread_local const std::unordered_set<const void*>* active_tile_poisoned = nullptr;
+            static thread_local bool active_tile_hit = false;
+            struct ScopedTileObserver {
+                void (*prev)(std::span<const Array>);
+                explicit ScopedTileObserver(const std::unordered_set<const void*>* target)
+                    : prev(indexer_pipe_tile_observer) {
+                    active_tile_poisoned = target;
+                    active_tile_hit = false;
+                    if (target != nullptr) {
+                        indexer_pipe_tile_observer = [](std::span<const Array> roots) {
+                            for (const auto& arr : roots) {
+                                if (active_tile_poisoned->count(arr.data<void>()) > 0) {
+                                    active_tile_hit = true;
+                                }
+                            }
+                        };
+                    }
+                }
+                ~ScopedTileObserver() {
+                    indexer_pipe_tile_observer = prev;
+                    active_tile_poisoned = nullptr;
+                }
+            } tile_observer(poison_pool ? &tile_poisoned : nullptr);
+
+            auto [g, topk, has_g] = attention_select_globals(&iq, &iw, start, queries, layer, session, pipe_shared, true);
+            require_true(has_g && g.shape(0) >= visible, "pipelined indexer selection must produce global pool");
+            const bool tile_hit = active_tile_hit;
+            std::vector<Array> roots{topk};
+            if (pipe_shared.cand_mask) roots.push_back(*pipe_shared.cand_mask);
+            if (pipe_shared.cand_blocks) roots.push_back(*pipe_shared.cand_blocks);
+            mx::eval(roots);
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            pipe_peak_mib = double(peak > base_active ? peak - base_active : 0) / (1024.0 * 1024.0);
+            const uint64_t calls_delta = indexer_pipe_calls().load(std::memory_order_relaxed) - calls_before;
+            const uint64_t fences_delta = indexer_pipe_fences().load(std::memory_order_relaxed) - fences_before;
+            require_true(calls_delta == expected_tiles, "pipelined indexer tile submission count mismatch");
+            require_true(fences_delta == expected_fences, "pipelined indexer backpressure fence count mismatch");
+
+            if (is_cand_src) {
+                require_true(pipe_shared.cand_mask.has_value(), "candidate source must produce cand_mask");
+                if (use_compact_cone(cfg, visible) && visible >= indexer_long_visible &&
+                    queries >= compact_cone_prefill_min_rows &&
+                    indexer_nax_route(iq.dtype(), heads, dim, gs)) {
+                    require_true(pipe_shared.cand_blocks.has_value(), "candidate source must produce cand_blocks");
+                }
+            }
+
+            if (poison_pool) {
+                require_true(tile_hit, "pipelined indexer tile output must reuse a qNaN-poisoned cached buffer");
+                bool final_hit = final_poisoned.count(topk.data<void>()) > 0;
+                if (pipe_shared.cand_mask) {
+                    final_hit = final_hit || final_poisoned.count(pipe_shared.cand_mask->data<void>()) > 0;
+                }
+                if (pipe_shared.cand_blocks) {
+                    final_hit = final_hit || final_poisoned.count(pipe_shared.cand_blocks->data<void>()) > 0;
+                }
+                require_true(final_hit, "pipelined indexer final output must reuse a qNaN-poisoned cached buffer");
+            }
+        }
+
+        require_bytes_equal(*pipe_shared.topk_idxs, *stock_shared.topk_idxs, "indexer pipe topk");
+        require_true(pipe_shared.cand_mask.has_value() == stock_shared.cand_mask.has_value(),
+                     "indexer pipe cand_mask presence mismatch");
+        if (pipe_shared.cand_mask) {
+            require_bytes_equal(*pipe_shared.cand_mask, *stock_shared.cand_mask, "indexer pipe cand_mask");
+        }
+        require_true(pipe_shared.cand_blocks.has_value() == stock_shared.cand_blocks.has_value(),
+                     "indexer pipe cand_blocks presence mismatch");
+        if (pipe_shared.cand_blocks) {
+            require_bytes_equal(*pipe_shared.cand_blocks, *stock_shared.cand_blocks, "indexer pipe cand_blocks");
+        }
+
+        if (measure_peak) {
+            const double drop_mib = stock_peak_mib - pipe_peak_mib;
+            std::printf("[indexer pipe] layer=%d M=%d vis=%d peak %.1f -> %.1f MiB (delta -%.1f MiB)\n",
+                        layer, queries, visible, stock_peak_mib, pipe_peak_mib, drop_mib);
+            require_true(drop_mib >= 128.0, "pipelined prefill indexer must reduce peak memory by at least 128 MiB");
+        }
+    };
+
+    // Non-candidate-source boundary at 65,536 visible keys (2-lag: fences = tiles - 2).
+    check_layer_case(2, 2048, 65536, 910u, 2u, false, false);
+    // Non-candidate-source above 65,536 visible keys (1-lag: fences = tiles - 1).
+    check_layer_case(2, 2048, 65537, 915u, 1u, false, false);
+    // Non-multiple tail rows (512 + 512 + 3 rows, 2-lag: fences = tiles - 2).
+    check_layer_case(2, 1027, 17408, 918u, 2u, false, false);
+    // Candidate-source 1-lag with qNaN pool poisoning and symmetric >= 128 MiB peak drop check.
+    check_layer_case(20, 2048, 202048, 920u, 1u, false, true);
+    check_layer_case(20, 2048, 202048, 930u, 1u, true, false);
+    std::puts("[indexer pipe] GPU multi-tile pipelining, 1-lag/2-lag fence counts, qNaN buffer reuse, and peak drop verified");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -11400,6 +11670,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--sharded-indexer") {
             test_sharded_indexer_topk();
             test_sharded_indexer_prefill();
+            test_indexer_tile_eval_pipelining();
             test_sharded_indexer_cone_replay();
             return 0;
         }
@@ -11449,6 +11720,10 @@ int main(int argc, char** argv) {
             test_bos_sink_guard_fingerprint_and_routing();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--indexer-pipe") {
+            test_indexer_tile_eval_pipelining();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--trellis-e2e") {
             test_snapshot_rejects_v1_payloads();
             test_dspark_batch_k_policy();
@@ -11466,6 +11741,7 @@ int main(int argc, char** argv) {
         test_woa_input_zero_ulp();
         test_sharded_indexer_topk();
         test_sharded_indexer_prefill();
+        test_indexer_tile_eval_pipelining();
         test_sharded_indexer_cone_replay();
         test_shared_indexer_scores();
         test_sliced_cone_replay();

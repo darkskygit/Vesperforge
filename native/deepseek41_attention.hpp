@@ -14,6 +14,7 @@
 
 #include "metal_kernel.hpp"
 #include "precision.hpp"
+#include "stream_sync.hpp"
 #include "deepseek41_state.hpp"
 #include "deepseek41_linear.hpp"
 #include "deepseek41_quant.hpp"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -6302,6 +6304,30 @@ inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                        sparse_split_pv_wide_enabled(), inv_freqs, rope_dim);
 }
 
+inline constexpr size_t kIndexerPipeLongInflight = 1;
+inline constexpr size_t kIndexerPipeDefaultInflight = 2;
+
+// Set VESPERFORGE_DSV41_INDEXER_PIPE=0 to evaluate all query tiles in one lazy graph.
+inline bool indexer_pipe_enabled() {
+    if (mx::default_device() != mx::Device::gpu || !mx::metal::is_available()) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_DSV41_INDEXER_PIPE");
+    return !(value && std::string_view(value) == "0");
+}
+
+inline std::atomic<uint64_t>& indexer_pipe_calls() noexcept {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<uint64_t>& indexer_pipe_fences() noexcept {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline thread_local void (*indexer_pipe_tile_observer)(std::span<const Array>) = nullptr;
+
 inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                                                                const Array* iw,
                                                                int start_pos,
@@ -6369,6 +6395,50 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                 const int block_cols = select_compact ? shared.cand_blocks->shape(1) : 0;
 
                 if (is_cand_src) shared.cand_blocks.reset();
+                const bool pipe_requested = indexer_pipe_enabled();
+                const size_t pipe_inflight_limit =
+                    (is_cand_src || max_vis_len > indexer_long_visible) ? kIndexerPipeLongInflight
+                                                                        : kIndexerPipeDefaultInflight;
+                bool pipe_active = false;
+                std::deque<std::vector<Array>> pipe_inflight;
+                struct PipeDrainGuard {
+                    std::deque<std::vector<Array>>& inflight;
+                    ~PipeDrainGuard() noexcept {
+                        while (!inflight.empty()) {
+                            try {
+                                mx::eval(inflight.front());
+                            } catch (...) {
+                            }
+                            inflight.pop_front();
+                        }
+                    }
+                } pipe_drain{pipe_inflight};
+                auto finish_tile = [&]() {
+                    if (!pipe_active) return;
+                    ProfileTimer pipe_timer(
+                        active_profile ? &active_profile->totals.phase(ProfilePhase::indexer_score_topk) : nullptr);
+                    std::vector<Array> tile_roots{topk_tiles.back()};
+                    if (is_cand_src) {
+                        tile_roots.push_back(cand_tiles.back());
+                        if (!block_tiles.empty()) tile_roots.push_back(block_tiles.back());
+                    }
+                    pipe_inflight.push_back(std::move(tile_roots));
+                    vf::async_eval(pipe_inflight.back());
+                    if (!process_counters_paused) {
+                        indexer_pipe_calls().fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (pipe_inflight.size() > pipe_inflight_limit) {
+                        mx::eval(pipe_inflight.front());
+                        if (indexer_pipe_tile_observer != nullptr) {
+                            indexer_pipe_tile_observer(pipe_inflight.front());
+                        }
+                        pipe_inflight.pop_front();
+                        if (!process_counters_paused) {
+                            indexer_pipe_fences().fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                };
+
                 for (int q0 = 0, qn = 0; q0 < seqlen; q0 += qn) {
                     const int remaining_rows = seqlen - q0;
                     const bool wide_tile = wide && remaining_rows >= indexer_nax_prefill_rows;
@@ -6378,8 +6448,12 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                         const int wide_rows = remaining_rows - remaining_rows % indexer_nax_prefill_rows;
                         qn = std::min(max_rank_rows, wide_rows);
                     }
+                    if (q0 == 0 && pipe_requested && qn < seqlen) {
+                        pipe_active = true;
+                    }
                     // Keep the old key shard boundaries so short tails still split K at the same positions.
                     const int shard_width = wide_tile ? indexer_shard_width(full_tile_rows) : 0;
+                    bool tile_done = false;
                     if (select_compact && qn != 2) {
                         const bool sharded = shard_prefill && iq->dtype() == mx::bfloat16 &&
                             use_sharded_indexer(qn, max_vis_len, cfg.index_topk);
@@ -6395,73 +6469,89 @@ inline std::tuple<Array, Array, bool> attention_select_globals(const Array* iq,
                             topk_tiles.push_back(select_cone_index_gpu(
                                 iq_sub, iw_sub, idx_k_view, blocks, mask, start_pos + q0, ratio,
                                 cfg.index_k_group_size, cfg.index_topk));
-                            continue;
+                            tile_done = true;
                         }
                     }
 
-                    auto iq_t = (q0 == 0 && qn == seqlen) ? *iq : mx::slice(*iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
-                    auto iw_t = (q0 == 0 && qn == seqlen) ? *iw : mx::slice(*iw, {q0, 0}, {q0 + qn, cfg.index_n_heads});
-                    Array cm_t = uses_cands && shared.cand_mask
-                                     ? ((q0 == 0 && qn == seqlen)
-                                            ? *shared.cand_mask
-                                            : mx::slice(*shared.cand_mask, {q0, 0}, {q0 + qn, cand_words}))
-                                     : mx::zeros({1, 1}, mx::uint32);
+                    if (!tile_done) {
+                        auto iq_t = (q0 == 0 && qn == seqlen)
+                                        ? *iq
+                                        : mx::slice(*iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
+                        auto iw_t = (q0 == 0 && qn == seqlen)
+                                        ? *iw
+                                        : mx::slice(*iw, {q0, 0}, {q0 + qn, cfg.index_n_heads});
+                        Array cm_t = uses_cands && shared.cand_mask
+                                         ? ((q0 == 0 && qn == seqlen)
+                                                ? *shared.cand_mask
+                                                : mx::slice(*shared.cand_mask, {q0, 0}, {q0 + qn, cand_words}))
+                                         : mx::zeros({1, 1}, mx::uint32);
 
-                    if (rank_tile) {
-                        // Limit how many rank buffers the lazy graph can hold at once.
-                        if (!topk_tiles.empty()) {
-                            std::vector<Array> previous{topk_tiles.back()};
-                            if (is_cand_src) previous.push_back(cand_tiles.back());
-                            if (!block_tiles.empty()) previous.push_back(block_tiles.back());
-                            iq_t = mx::depends({iq_t}, previous)[0];
-                        }
-                        if (is_cand_src) {
-                            auto selected = select_indexer_rank_tile<true>(
-                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, false, shard_width);
+                        if (rank_tile) {
+                            // Limit how many rank buffers the lazy graph can hold when pipelining is disabled.
+                            if (!pipe_active && !topk_tiles.empty()) {
+                                std::vector<Array> previous{topk_tiles.back()};
+                                if (is_cand_src) previous.push_back(cand_tiles.back());
+                                if (!block_tiles.empty()) previous.push_back(block_tiles.back());
+                                iq_t = mx::depends({iq_t}, previous)[0];
+                            }
+                            if (is_cand_src) {
+                                auto selected = select_indexer_rank_tile<true>(
+                                    iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, false, shard_width);
+                                topk_tiles.push_back(std::move(selected.topk));
+                                cand_tiles.push_back(std::move(selected.mask));
+                                if (compact) block_tiles.push_back(std::move(*selected.blocks));
+                            } else {
+                                topk_tiles.push_back(select_indexer_rank_tile<false>(
+                                    iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, uses_cands, shard_width));
+                            }
+                        } else if (!is_cand_src) {
+                            topk_tiles.push_back(select_indexer_tile(
+                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, uses_cands,
+                                pre_dequant_k ? &*pre_dequant_k : nullptr, shard_prefill, shard_width));
+                        } else if (shard_prefill && cfg.candidate_block_size == 8 && cfg.candidate_topk_blocks > 0 &&
+                                   cfg.candidate_topk_blocks < num_blocks && cfg.index_topk > 0 &&
+                                   cfg.index_topk < max_vis_len &&
+                                   max_vis_len > (shard_width > 0 ? shard_width : indexer_shard_width(qn)) &&
+                                   indexer_block_max_enabled() &&
+                                   indexer_nax_route(iq_t.dtype(), cfg.index_n_heads, cfg.index_head_dim,
+                                                     cfg.index_k_group_size)) {
+                            auto selected = select_indexer_blocks(
+                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, compact, shard_width);
                             topk_tiles.push_back(std::move(selected.topk));
                             cand_tiles.push_back(std::move(selected.mask));
-                            if (compact) block_tiles.push_back(std::move(*selected.blocks));
+                            if (selected.blocks) block_tiles.push_back(std::move(*selected.blocks));
                         } else {
-                            topk_tiles.push_back(select_indexer_rank_tile<false>(
-                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, uses_cands, shard_width));
+                            auto [sc_t, keys_t] = indexer_score_and_keys_gpu(
+                                iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio,
+                                cfg.candidate_block_size, cand_words, uses_cands, cfg.index_k_group_size,
+                                pre_dequant_k ? &(*pre_dequant_k) : nullptr, shard_width);
+
+                            auto [b_sc, b_keys] =
+                                block_scores_and_keys_gpu(sc_t, start_pos + q0, ratio, cfg.candidate_block_size);
+                            const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
+                            Array top_b =
+                                (k_blk < num_blocks)
+                                    ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}),
+                                                 mx::int32)
+                                    : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0),
+                                                       {qn, num_blocks});
+                            cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
+                            if (compact) block_tiles.push_back(mx::sort(top_b, -1));
+                            topk_tiles.push_back(select_topk_gpu(sc_t, keys_t, cfg.index_topk));
                         }
-                        continue;
                     }
-
-                    if (!is_cand_src) {
-                        topk_tiles.push_back(select_indexer_tile(
-                            iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, uses_cands,
-                            pre_dequant_k ? &*pre_dequant_k : nullptr, shard_prefill, shard_width));
-                        continue;
+                    finish_tile();
+                }
+                if (!pipe_inflight.empty()) {
+                    ProfileTimer pipe_timer(
+                        active_profile ? &active_profile->totals.phase(ProfilePhase::indexer_score_topk) : nullptr);
+                    while (!pipe_inflight.empty()) {
+                        mx::eval(pipe_inflight.front());
+                        if (indexer_pipe_tile_observer != nullptr) {
+                            indexer_pipe_tile_observer(pipe_inflight.front());
+                        }
+                        pipe_inflight.pop_front();
                     }
-
-                    if (shard_prefill && cfg.candidate_block_size == 8 && cfg.candidate_topk_blocks > 0 &&
-                        cfg.candidate_topk_blocks < num_blocks && cfg.index_topk > 0 &&
-                        cfg.index_topk < max_vis_len &&
-                        max_vis_len > (shard_width > 0 ? shard_width : indexer_shard_width(qn)) &&
-                        indexer_block_max_enabled() &&
-                        indexer_nax_route(iq_t.dtype(), cfg.index_n_heads, cfg.index_head_dim, cfg.index_k_group_size)) {
-                        auto selected = select_indexer_blocks(
-                            iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio, cfg, compact, shard_width);
-                        topk_tiles.push_back(std::move(selected.topk));
-                        cand_tiles.push_back(std::move(selected.mask));
-                        if (selected.blocks) block_tiles.push_back(std::move(*selected.blocks));
-                        continue;
-                    }
-
-                    auto [sc_t, keys_t] = indexer_score_and_keys_gpu(
-                        iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio,
-                        cfg.candidate_block_size, cand_words, uses_cands, cfg.index_k_group_size,
-                        pre_dequant_k ? &(*pre_dequant_k) : nullptr, shard_width);
-
-                    auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_t, start_pos + q0, ratio, cfg.candidate_block_size);
-                    const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
-                    Array top_b = (k_blk < num_blocks)
-                                      ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}), mx::int32)
-                                      : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {qn, num_blocks});
-                    cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
-                    if (compact) block_tiles.push_back(mx::sort(top_b, -1));
-                    topk_tiles.push_back(select_topk_gpu(sc_t, keys_t, cfg.index_topk));
                 }
                 shared.topk_idxs = (topk_tiles.size() == 1) ? topk_tiles[0] : mx::concatenate(topk_tiles, 0);
                 if (is_cand_src) {

@@ -375,8 +375,12 @@ grows, down to a 64-row tile. Each row's histogram finds the cutoff rank, then
 prefix sums write selected token IDs in ascending order. Tied scores keep the
 lowest token IDs. The candidate source also emits the rank of each eight-key
 block's maximum score, then writes the candidate mask and ordered block IDs.
-Each tile after the first depends on the prior tile's selection so the lazy
-graph can release the larger rank buffers earlier. Other full
+On GPU, multi-tile prefill selection submits each tile asynchronously and waits
+on older tiles once more than one tile is in flight at the candidate source or
+with more than 65,536 visible keys, or more than two tiles on shorter index
+layers, so intermediate rank buffers recycle before later tiles allocate. Set
+`VESPERFORGE_DSV41_INDEXER_PIPE=0` to keep all query tiles in one lazy graph
+with tile dependencies for comparison. Other full
 selectors with more than 65,536 visible keys keep the best keys in each shard
 and merge them before sorting the selected positions.
 Set `VESPERFORGE_DSV41_STOCK_INDEXER=1` to measure the full selector in an A/B
