@@ -3149,7 +3149,7 @@ title = "Mix"
 [[view.spec.sections]]
 kind = "section"
 children = [
-  { kind = "picker", trigger = "button", selected_label = "+ Add recording", query = { tool = "recordings.find" }, on_select = { kind = "set_local", key = "added", value = "$item.label" } },
+  { kind = "picker", trigger = "button", selected_label = "+ Add recording", query = { tool = "recordings.find" }, master_groups = "null", on_select = { kind = "set_local", key = "added", value = "$item.label" } },
   { kind = "notice", tone = "info", text = "Added {$local.added}", when = "$local.added != null" },
 ]
 [[view]]
@@ -3162,10 +3162,31 @@ children = [
   { kind = "notice", tone = "info", text = "Joined {$local.joined[0]}", when = "$local.joined != null" },
   { kind = "stage", images_expr = "$local.none", selection_list = "takes" },
 ]
+[[view]]
+id = "notes"
+title = "Recording notes"
+[[view.spec.sections]]
+kind = "section"
+title = "Take notes"
+collapsible = true
+open = false
+children = [
+  { kind = "input", value = "$local.note", placeholder = "Take note", on_submit = { kind = "set_local", key = "note" } },
+  { kind = "notice", tone = "info", text = "Saved note: {$local.note}", when = "$local.note != null" },
+  { kind = "image", src = "${sentBlob.content_hash}" },
+]
 `);
     await writeFile(join(installed, "recordings", "service.js"), `exports.service = ({ id, method, params }) => {
-  const rows = ["Field recorder", "Room tone"].filter(label => label.toLowerCase().includes((params?.args?.q ?? "").toLowerCase()))
-  const result = method === "tool.call" ? { content: JSON.stringify({ items: rows.map(label => ({ id: label, label, hash: "${sentBlob.content_hash}", width: 640, height: 400 })), total: rows.length }) } : { ok: true }
+  const { q = "", group } = params?.args ?? {};
+  const catalog = [
+    { id: "Field recorder", label: "Field recorder", group: "Outside" },
+    { id: "Room tone", label: "Room tone", group: "Inside" },
+  ];
+  const rows = catalog.filter(row => (!group || row.group === group) && row.label.toLowerCase().includes(q.toLowerCase()));
+  const result = method === "tool.call" ? { content: JSON.stringify({
+    items: rows.map(row => ({ ...row, hash: "${sentBlob.content_hash}", width: 640, height: 400 })),
+    total: rows.length, groups: rows.map(row => ({ group: row.group, count: 1 })),
+  }) } : { ok: true };
   host.send(JSON.stringify({ jsonrpc: "2.0", id, result }))
 }
 `);
@@ -3501,6 +3522,15 @@ children = [
     await until("room list", () => hasText("Front Door"));
     await shot("home-devices");
     await click("view:button", 's0/0/key:"lock.front_door"');
+    await until("the device detail opens", () => hit("view:button", "s0/a0"));
+    await click("view:back");
+    await until("Back restores the device list", () => hit("view:button", 's0/0/key:"lock.front_door"'));
+    await click("view:button", 's0/0/key:"lock.front_door"');
+    await click("view:button", "s0/a0");
+    await until("lock confirmation", () => hit("view:confirm"));
+    await click("view:cancel");
+    await until("Cancel closes confirmation and leaves the lock locked", async () =>
+      !await hit("view:confirm") && await hasText("Locked"));
     await click("view:button", "s0/a0");
     await until("lock confirmation", () => hasText("Unlock Front Door?"));
     check(await hasText("lock always asks") && await hasText("Locked"), "lock confirmation keeps the device state and names its policy");
@@ -3516,8 +3546,27 @@ children = [
     await click("topbar:cmdk");
     await cdp.send("Input.insertText", { text: "Mix" });
     await click("view:page", "recordings/mix");
+    await evaluate(`(() => {
+      const original = window.fetch;
+      const path = ${JSON.stringify(`${pluginPath("recordings")}/ui-call`)};
+      window.fetch = (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.url, location.href);
+        if (url.pathname === path && typeof init?.body === "string" &&
+            JSON.parse(init.body).tool === "recordings.find") {
+          window.fetch = original;
+          return Promise.resolve(new Response('{"error":{"message":"Recording query unavailable"}}', { status: 503 }));
+        }
+        return original(input, init);
+      };
+    })()`);
     await click("view:picker", "s0/0");
-    await until("the picker lists every recording", async () => await hasText("Field recorder") && await hasText("Room tone"));
+    await click("view:picker_retry", "s0/0/picker");
+    await until("Retry restores the recording options", async () =>
+      await hasText("Field recorder") && await hasText("Room tone") && !await hit("view:picker_retry"));
+    await click("view:picker_group", "Inside");
+    await until("Inside shows only indoor recordings", async () => await hasText("Room tone") && !await hasText("Field recorder"));
+    await click("view:picker_group", "");
+    await until("All restores both recording groups", async () => await hasText("Field recorder") && await hasText("Room tone"));
     await click("view:picker_search", "s0/0");
     await cdp.send("Input.insertText", { text: "room" });
     await until("the search narrows the list", async () => await hasText("Room tone") && !await hasText("Field recorder"));
@@ -3542,6 +3591,20 @@ children = [
     await click("view:query_clear", "s0/0");
     await until("Clear removes the selection and its bar", async () =>
       !await hasText("2 selected") && !await hit("view:selection_bar"));
+    await pluginTab("recordings/notes");
+    await until("Take notes starts collapsed", async () => await hit("view:fold") && !await hit("view:edit"));
+    await click("view:fold");
+    await click("view:edit", "s0/0");
+    await cdp.send("Input.insertText", { text: "Keep this take" });
+    await key("Enter", "Enter", 13);
+    await until("the edited note is shown", () => hasText("Saved note: Keep this take"));
+    await click("view:image", sentBlob.content_hash);
+    await until("the recording image opens in the viewer", () => hit("viewer:image"));
+    await key("Escape", "Escape", 27);
+    await until("the recording image viewer closes", async () => !await hit("viewer:close") && !await hit("viewer:closing"));
+    await click("view:fold");
+    await until("folding Take notes hides the editor and note", async () =>
+      !await hit("view:edit") && !await hasText("Saved note: Keep this take"));
     check(await evaluate("document.querySelectorAll('iframe').length === 0"), "reference plugins use zero iframes");
 
     const { identifier: coldStudioFixture } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {

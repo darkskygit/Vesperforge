@@ -328,6 +328,7 @@ impl VfWebApp {
                 let max = if plan.sidebar { self.page_frame.sidebar_scroll.map_or(f32::INFINITY, |(_, max)| max) }
                     else if self.global.route.is_some() { self.global.max_scroll }
                     else { self.right_stage_metrics.max_scroll_y };
+                let drawn = if plan.sidebar { drawn } else { self.page_frame.pre_clamp_scroll_y.unwrap_or(drawn) };
                 let target = (drawn + origin - previous).clamp(0.0, max);
                 corrections[usize::from(plan.sidebar)].get_or_insert(target - current);
                 // Pick the replacement anchor after the viewport has moved.
@@ -1654,4 +1655,53 @@ fn right_stage_collection_respects_the_existing_static_list_anchor() {
     let growth = y + app.page_frame.scroll_y.unwrap() - origin;
     assert!(growth > 0.0);
     assert_eq!(app.diff_scroll_y, before + growth, "the inspector applies the height change once");
+}
+
+#[test]
+fn right_stage_collection_stays_at_bottom_after_content_above_shrinks() {
+    use crate::state::PluginRegistration;
+    use vf_gpui::theme::ThemeMode;
+    use vf_harness_proto::tree::SessionMeta;
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = ConnectionStatus::Connected;
+    app.state.session = Some(SessionMeta {
+        uid:"session".into(), title:"Session".into(), active_branch:"main".into(),
+        archived:false, created_ms:0, workspace_root:".".into(),
+    });
+    let view = serde_json::from_value(json!({"id":"items","title":"Items","data":{"notice":"state.notice"},
+        "spec":{"sections":[
+            {"kind":"section","when":"$doc.notice == true","children":[{"kind":"item","title":"Temporary notice"}]},
+            {"kind":"section","children":[
+                {"kind":"list","query":{"tool":"lookup"},"template":{"kind":"item","title":"{$item.title}"}}
+            ]}
+        ]}})).unwrap();
+    app.state.register_plugin_entry(PluginRegistration {
+        plugin_id:"catalog".into(), content_hash:"test".into(), views:vec![view], ..Default::default()
+    });
+    app.right_stage = RightStageMode::PluginPanel { plugin_id:"catalog".into(), view_id:"items".into(), param:None };
+    app.plugin_views.full_stage = true;
+    app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"notice":true}}));
+
+    let draw = |app: &mut VfWebApp| app.render_frame(1200.0, 720.0, 1.0);
+    let request = draw(&mut app).intents.into_iter().find_map(|intent| match intent {
+        ClientIntent::PluginQuery { request, .. } => Some(request),
+        _ => None,
+    }).unwrap();
+    let items: Vec<_> = (0..40).map(|i| json!({"id":i,"title":format!("Row {i}")})).collect();
+    app.query_reply(&request, 200, &json!({"items":items,"total":items.len()}));
+    draw(&mut app);
+    let old_max = app.right_stage_metrics.max_scroll_y;
+    assert!(old_max > 0.0);
+    app.diff_scroll_y = old_max;
+    draw(&mut app);
+    assert!(app.page_frame.first_visible.is_none());
+
+    app.queue_plugin_patch(PluginViewPatch { plugin_id:"catalog".into(),
+        live_state:BTreeMap::from([("notice".into(), json!(false))]), ..Default::default() });
+    draw(&mut app);
+    let new_max = app.right_stage_metrics.max_scroll_y;
+    assert!(new_max > 0.0 && old_max > new_max);
+    assert_eq!(app.diff_scroll_y, new_max);
 }

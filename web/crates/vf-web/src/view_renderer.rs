@@ -251,6 +251,7 @@ pub(crate) struct PageFrame {
     pub anchor_position: Option<f32>,
     pub receipts: bool,
     pub scroll_y: Option<f32>,
+    pub pre_clamp_scroll_y: Option<f32>,
 }
 
 pub(crate) fn document(state: &ClientState, plugin: &str, view: &PluginView, param: Option<&str>) -> Value {
@@ -397,6 +398,7 @@ fn clone_page_frame(s: &PageFrame) -> PageFrame {
         actions: s.actions.clone(), busy: s.busy, choice_scroll: s.choice_scroll, live_choice: s.live_choice,
         sidebar_scroll: s.sidebar_scroll, footer: s.footer, overflow: None,
         first_visible: s.first_visible.clone(), anchor_position: s.anchor_position, receipts: s.receipts, scroll_y: s.scroll_y,
+        pre_clamp_scroll_y: None,
     }
 }
 

@@ -473,6 +473,9 @@ pub(crate) fn render_right_stage(
                 *plates = old_plates;
                 *page_frame = Default::default();
                 max_scroll_y = page.render_cached(scene, pal, measurer, body, scroll, plates, page_frame, app);
+                if scroll != old_scroll + correction {
+                    page_frame.pre_clamp_scroll_y = Some(old_scroll);
+                }
             }
             page_frame.scroll_y = Some(scroll);
             page_frame.overflow = draw_tabs(scene);
