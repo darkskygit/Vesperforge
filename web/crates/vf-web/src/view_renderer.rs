@@ -5,7 +5,7 @@ use vf_gpui::{anchor::DomAnchor, input::ControlMotion, layout::Rect, scene::{Fon
 use vf_harness_proto::{
     events::ServiceHealthView,
     expr::{EvalBudget, EvalContext, Expr, TemplateSegment, eval_parsed, parse_expr},
-    view::{ButtonVariant, ChoiceOption, FooterDetail, ItemStatus, ListLayout, PickerTrigger, PluginView, SectionEmphasis,
+    view::{ButtonVariant, ChoiceOption, FooterDetail, ItemStatus, ListLayout, PickerTrigger, PluginView, SectionEmphasis, ViewSpec,
         SurfaceStyle, TagMode, ViewAction, ViewActionItem, ViewFooter, ViewNode, ViewNotice, compile_view_text, eval_compiled_view_text, image_aspect},
 };
 
@@ -163,6 +163,35 @@ impl PageInteraction {
 /// The main button of a page footer.
 pub(crate) const PRIMARY_ACTION: &str = "footer/primary";
 
+pub(crate) fn primary_run<'a>(spec: &'a ViewSpec, context: &EvalContext<'_>) -> Option<(&'a ViewNode, bool)> {
+    let visible = |node: &ViewNode| node.when().is_none_or(|when| eval_cached_expr(when, context).as_bool() == Some(true));
+    fn marked<'a>(node: &'a ViewNode, visible: &impl Fn(&ViewNode) -> bool) -> Option<&'a ViewNode> {
+        if !visible(node) { return None; }
+        match node {
+            ViewNode::Button { primary: true, action: Some(ViewAction::Run { .. }), .. }
+            | ViewNode::Button { variant: ButtonVariant::Primary, action: Some(ViewAction::Run { .. }), .. } => Some(node),
+            ViewNode::Section { lead, actions, children, .. } =>
+                lead.iter().map(Box::as_ref).chain(actions).chain(children).find_map(|node| marked(node, visible)),
+            ViewNode::Field { control, .. } => marked(control, visible),
+            ViewNode::Item { actions, .. } => actions.iter().find_map(|node| marked(node, visible)),
+            ViewNode::Choice { footer_actions, .. } => footer_actions.iter().find_map(|node| marked(node, visible)),
+            ViewNode::Picker { preview, .. } => preview.iter().find_map(|node| marked(node, visible)),
+            _ => None,
+        }
+    }
+    spec.footer.as_ref().map(|footer| footer.primary.as_ref())
+        .filter(|node| visible(node) && matches!(node, ViewNode::Button { action: Some(ViewAction::Run { .. }), .. }))
+        .map(|button| (button, true))
+        .or_else(|| {
+            spec.footer.iter().flat_map(|footer| footer.secondary.iter().chain(footer.issue_action.as_deref())).find_map(|node| marked(node, &visible))
+                .or_else(|| spec.sidebar.iter().chain(&spec.sections).find_map(|node| marked(node, &visible)))
+                .or_else(|| match &spec.layout {
+                    vf_harness_proto::view::ViewLayout::StageRightInspector { stage_drawer, .. } => stage_drawer.as_deref().and_then(|node| marked(node, &visible)),
+                    _ => None,
+                }).map(|button| (button, false))
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageRunPhase {
     Submitting,
@@ -274,6 +303,7 @@ pub(crate) fn has_tiles(view: &PluginView) -> bool {
     view.spec.as_ref().is_some_and(|spec| spec.sections.iter().any(section_has_tiles))
 }
 
+#[derive(Clone)]
 pub(crate) struct Page<'a> {
     pub state: &'a ClientState,
     pub global: bool,
@@ -291,6 +321,7 @@ pub(crate) struct Page<'a> {
     pub anchor: Option<&'a str>,
     pub busy_action: Option<(&'a str, &'a str)>,
     pub run_action: Option<(&'a str, PageRunPhase)>,
+    pub stop_target: Option<&'a str>,
     pub obscured: bool,
     pub coarse: bool,
     pub now_ms: u64,
@@ -324,7 +355,7 @@ type InteractionSnap = (
 
 struct CachedPageScene {
     scalars: PageScalarKey, plugin_reg: Option<PluginRegistration>, service: Option<ServiceHealthView>,
-    busy_action: Option<(String, String)>, run_action: Option<(String, PageRunPhase)>,
+    busy_action: Option<(String, String)>, run_action: Option<(String, PageRunPhase)>, stop_target: Option<String>,
     anchor: Option<String>, hovered_view_hit: Option<String>,
     active_view_motions: Vec<(String, ControlMotion)>, interaction: InteractionSnap, local_value: Value,
     doc: Arc<Value>, scene: SceneFrame, frame: PageFrame, max_scroll: f32,
@@ -357,6 +388,13 @@ fn clone_page_frame(s: &PageFrame) -> PageFrame {
         actions: s.actions.clone(), busy: s.busy, choice_scroll: s.choice_scroll, live_choice: s.live_choice,
         sidebar_scroll: s.sidebar_scroll, footer: s.footer, overflow: None,
         first_visible: s.first_visible.clone(), anchor_position: s.anchor_position, receipts: s.receipts, scroll_y: s.scroll_y,
+    }
+}
+
+impl PagePaint {
+    pub(crate) fn viewport(&self, plugin: &str, view: &str, param: Option<&str>) -> Option<&Value> {
+        (self.doc.plugin_id == plugin && self.doc.view_id == view && self.doc.param.as_deref() == param)
+            .then(|| &self.doc.doc["viewport"])
     }
 }
 
@@ -402,6 +440,14 @@ impl Page<'_> {
             });
             built
         };
+        let mut page = self.clone();
+        if page.global {
+            let instance = instance(page.plugin, &page.view.id, page.param);
+            if let Some((action, phase, target)) = app.global_task_action(&instance, Some(&doc)) {
+                page.run_action = Some((action, phase));
+                page.stop_target = Some(target);
+            }
+        }
         if (matches!(self.service, Some(ServiceHealthView::Starting)) && !self.offline)
             || !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default)
             || self.interaction.scroll_target.is_some() || self.interaction.picker.is_some() || !app.plugin_views.queries.is_empty()
@@ -409,7 +455,7 @@ impl Page<'_> {
             || app.force_full_frame || self.interaction.menu.is_some() || scene.clip_depth() != 0
         {
             if let Some(entry) = slot.as_mut() { entry.paint = None; }
-            return self.render_with_doc(scene, pal, measure, body, scroll, plates, frame, Some(doc), Some(&app.plugin_views.queries));
+            return page.render_with_doc(scene, pal, measure, body, scroll, plates, frame, Some(doc), Some(&app.plugin_views.queries));
         }
         let local = self.state.local_states.get(&instance(self.plugin, &self.view.id, self.param)).unwrap_or(&Value::Null);
         let motion = app.control_motion();
@@ -426,7 +472,8 @@ impl Page<'_> {
             Arc::ptr_eq(&c.doc, &doc) && c.scalars == scalars && c.plugin_reg.as_ref() == reg
                 && c.service == self.service && interaction_matches(&c.interaction, self.interaction)
                 && c.busy_action.as_ref().map(|(a, b)| (a.as_str(), b.as_str())) == self.busy_action
-                && c.run_action.as_ref().map(|(a, p)| (a.as_str(), *p)) == self.run_action
+                && c.run_action.as_ref().map(|(a, p)| (a.as_str(), *p)) == page.run_action
+                && c.stop_target.as_deref() == page.stop_target
                 && c.anchor.as_deref() == self.anchor && c.hovered_view_hit.as_deref() == hovered
                 && &c.local_value == local && c.active_view_motions.iter().map(|(id, m)| (id.as_str(), *m))
                     .eq(motion.iter().filter(|(id, _)| is_view_hit(id)).map(|(id, m)| (id.as_str(), *m)))
@@ -441,7 +488,7 @@ impl Page<'_> {
         let active_view_motions: Vec<_> = motion.iter().filter(|(id, _)| is_view_hit(id)).map(|(id, m)| (id.clone(), *m)).collect();
         sub.set_interaction(motion);
         sub.set_palette_hover(pal.hover, pal.sel);
-        let max_scroll = self.render_with_doc(&mut sub, pal, measure, body, scroll, plates, frame, Some(Arc::clone(&doc)), Some(&app.plugin_views.queries));
+        let max_scroll = page.render_with_doc(&mut sub, pal, measure, body, scroll, plates, frame, Some(Arc::clone(&doc)), Some(&app.plugin_views.queries));
         let baked = sub.finish();
         replay_scene(scene, &baked);
         if let Some(entry) = slot.as_mut() {
@@ -450,7 +497,7 @@ impl Page<'_> {
                 scalars, plugin_reg: reg.cloned(), service: self.service.clone(),
                 hovered_view_hit: hovered.map(str::to_owned),
                 busy_action: self.busy_action.map(|(a, b)| (a.to_owned(), b.to_owned())),
-                run_action: self.run_action.map(|(a, p)| (a.to_owned(), p)),
+                run_action: page.run_action.map(|(a, p)| (a.to_owned(), p)), stop_target: page.stop_target.map(str::to_owned),
                 anchor: self.anchor.map(str::to_owned), active_view_motions, local_value: local.clone(),
                 interaction: (i.menu.clone(), i.menu_scroll.to_bits(), i.menu_query.clone(), i.menu_search_focused,
                     i.sidebar_scroll.to_bits(), i.focus.clone(), i.edit.as_ref().map(|(a, t)| (a.id.clone(), t.clone())),
@@ -496,13 +543,16 @@ impl Page<'_> {
             doc["viewport"] = json!({"split": split, "offline": offline});
             Arc::new(doc)
         });
-        let title = self.view.resolved_title(&EvalContext { doc: &doc, local, item: None }).into_owned();
+        let context = EvalContext { doc: &doc, local, item: None };
+        let title = self.view.resolved_title(&context).into_owned();
+        let primary_run = self.global.then(|| primary_run(spec, &context)).flatten();
+        let stop_payload = self.stop_target.map(|target| json!([instance_id, target]).to_string());
         let plugin_title = self.state.plugin_registrations.get(self.plugin).map_or(self.plugin, |plugin| plugin.title());
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, page_body: body, menu: None,
             in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false, compact_stage: false, solo_stage: false,
-            title, item_title: None, plugin_title,
+            title, item_title: None, plugin_title, primary_run, stop_payload, stop_drawn: false,
         };
         if !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default) {
             return draw.layout(spec, body, scroll);
@@ -788,6 +838,9 @@ struct Draw<'a, 'b> {
     title: String,
     item_title: Option<String>,
     plugin_title: &'a str,
+    primary_run: Option<(&'b ViewNode, bool)>,
+    stop_drawn: bool,
+    stop_payload: Option<String>,
     queries: Option<&'a BTreeMap<String, QueryPage>>,
     collection_row: Option<bool>,
     query_sidebar: bool,
@@ -2043,7 +2096,7 @@ impl Draw<'_, '_> {
             _ => None,
         };
         let act = action.as_ref().is_some_and(|a| self.bind(id, a, item, Value::Null, None));
-        let hit = if stop { ButtonHit::new("view:stop", &self.instance) }
+        let hit = if stop { ButtonHit::new("view:stop", self.stop_payload.as_deref().unwrap_or(&self.instance)) }
             else { ButtonHit::new(if self.collection_row.is_some() { "view:query_row" } else if act && self.frame.narrow_detail && id.starts_with("list") { "view:detail_open" } else if act { "view:button" } else { "" }, id) };
         let touch = self.touch();
         let hit = if scroll_hit_visible(touch, self.body, rect) { hit } else { ButtonHit::new("", id) };
@@ -2156,7 +2209,7 @@ impl Draw<'_, '_> {
         };
         let hit = if !details && (active || stop) { bounds } else { image };
         if (!touch || hit.w >= 44.0 && hit.h >= 44.0) && scroll_hit_visible(touch, self.body, hit) {
-            if stop { ui::hit(self.scene, hit, "view:stop", &self.instance); }
+            if stop { ui::hit(self.scene, hit, "view:stop", self.stop_payload.as_deref().unwrap_or(&self.instance)); }
             else if active { ui::hit(self.scene, hit, "view:button", id); }
             else if !hash.is_empty() { ui::hit(self.scene, hit, "view:image", hash.as_str()); }
         }
@@ -2412,10 +2465,18 @@ impl Draw<'_, '_> {
                 let Some(action) = action else { return };
                 let primary = *primary || *variant == ButtonVariant::Primary;
                 let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, _)|
-                    running == id || primary || id == PRIMARY_ACTION);
+                    if self.page.global && running == PRIMARY_ACTION {
+                        !self.stop_drawn && self.primary_run.is_some_and(|(button, footer)| button == node && (!footer || id == PRIMARY_ACTION))
+                    } else { running == id || !self.page.global && (primary || id == PRIMARY_ACTION) });
                 if stop {
-                    ui::button::page_button(self.scene, pal, rect, ButtonKind::Secondary.style(), "Stop", false,
-                        ButtonHit { target: Some(target), ..ButtonHit::new(if hittable { "view:stop" } else { "" }, &self.instance) });
+                    self.stop_drawn |= hittable;
+                    if matches!(placement, ControlPlacement::Menu) {
+                        ui::row::choice_menu_row(self.scene, pal, self.measure, rect, "Stop", None,
+                            hittable.then_some(ButtonHit::new("view:stop", self.stop_payload.as_deref().unwrap_or(&self.instance))), false);
+                    } else {
+                        ui::button::page_button(self.scene, pal, rect, ButtonKind::Secondary.style(), "Stop", false,
+                            ButtonHit { target: Some(target), ..ButtonHit::new(if hittable { "view:stop" } else { "" }, self.stop_payload.as_deref().unwrap_or(&self.instance)) });
+                    }
                     return;
                 }
                 let label = self.text(label, item);
@@ -2924,7 +2985,7 @@ mod tests {
                 state: &state, interaction: &interaction, plugin: "studio", view: &view,
                 param: None, offline: false, offline_since_ms: None, obscured: false,
                 coarse: true, now_ms: 0, stage: true, service: None,
-                local_ms: 0, anchor: None, busy_action: None, run_action: None,
+                local_ms: 0, anchor: None, busy_action: None, run_action: None, stop_target: None,
             }.render(&mut scene, &pal, &CachedTextMeasurer::new(), body, scroll,
                 &mut ui::surface::Plates::default(), &mut PageFrame::default());
             scene.finish()
@@ -2958,7 +3019,7 @@ mod tests {
             global: false, invokes_available: true, compose_new_session: false,
             state: &app.state, interaction: &app.page_interaction, plugin: "studio", view,
             param: None, offline, offline_since_ms: None, obscured: false, coarse: width < 600.0, now_ms: 0,
-            local_ms: 0, service: None, stage, anchor: None, busy_action: None, run_action: None,
+            local_ms: 0, service: None, stage, anchor: None, busy_action: None, run_action: None, stop_target: None,
         }.render(&mut scene, &Palette2026::light(), measure, body,
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
         scene.finish()
@@ -3161,7 +3222,7 @@ mod tests {
             Page { state: &state, interaction: &interaction, plugin: "studio", view: &view, param: None,
                 global: false, invokes_available: true, compose_new_session: false, offline: false,
                 offline_since_ms: None, local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
-                run_action: None, obscured: false, coarse, now_ms: 0,
+                run_action: None, stop_target: None, obscured: false, coarse, now_ms: 0,
             }.render(&mut scene, &Palette2026::light(), &measure, Rect::new(0.0, 44.0, 344.0, 500.0),
                 0.0, &mut ui::surface::Plates::default(), &mut PageFrame::default());
             let scene = scene.finish();
@@ -3438,7 +3499,7 @@ mod tests {
                     state: &state, interaction: &PageInteraction::default(), plugin: "studio", view: &view,
                     param: None, offline: false, offline_since_ms: None, obscured: false,
                     coarse: false, now_ms: 0, service: None, local_ms: 0, anchor: None, busy_action: None,
-                    run_action: phase.map(|phase| ("footer/primary", phase)), stage: true,
+                    run_action: phase.map(|phase| ("footer/primary", phase)), stop_target: None, stage: true,
                 }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 0.0, 420.0, 680.0),
                     0.0, &mut ui::surface::Plates::default(), &mut frame);
                 let scene = scene.finish();
@@ -3645,7 +3706,7 @@ mod tests {
             Page { state: &state, interaction: &interaction, plugin: "studio", view: &view, param: None,
                 global: true, invokes_available: true, compose_new_session: false, offline: false,
                 offline_since_ms: None, local_ms: 0, service: None, stage: true, anchor: None, busy_action,
-                run_action: None, obscured: false, coarse: false, now_ms: 0,
+                run_action: None, stop_target: None, obscured: false, coarse: false, now_ms: 0,
             }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), body, 0.0,
                 &mut ui::surface::Plates::default(), &mut PageFrame::default());
             scene.finish().hit_regions.into_iter().filter(|hit| hit.action == "view:button")
@@ -4450,7 +4511,7 @@ mod tests {
                 global: false, invokes_available: true, compose_new_session: false,
                 state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
                 param: None, offline: false, offline_since_ms: None, local_ms: 0, service, stage: true,
-                anchor: None, busy_action: None, run_action: None, obscured: false, coarse: false, now_ms,
+                anchor: None, busy_action: None, run_action: None, stop_target: None, obscured: false, coarse: false, now_ms,
             };
             let max = if cached {
                 page.render_cached(&mut scene, &pal, &measure, body, scroll, &mut plates, &mut frame, app)
@@ -4591,7 +4652,7 @@ mod tests {
                 global: true, invokes_available: true, compose_new_session: false,
                 state: &app.state, interaction: &app.page_interaction, plugin: "studio", view,
                 param: None, offline: false, offline_since_ms: None, local_ms: 0, service: None, stage: true,
-                anchor: None, busy_action: None, run_action: None, obscured: false, coarse: false, now_ms: 0,
+                anchor: None, busy_action: None, run_action: None, stop_target: None, obscured: false, coarse: false, now_ms: 0,
             };
             page.render(&mut scene, &pal, &measure, body, 0.0, &mut plates, &mut frame);
             (scene.finish(), pal)
@@ -5053,21 +5114,51 @@ mod tests {
     }
 
     #[test]
+    fn a_global_menu_run_stops_with_a_menu_row() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let view = serde_json::from_value(json!({"id":"image","title":"Image","spec":{"sections":[{"kind":"section"}],
+            "footer":{"summary":"","primary":{"kind":"button","label":"More","menu_actions":[
+                {"label":"Replay","action":{"kind":"run","tool":"replay","summary":"Replay","args":{}}}]}}}})).unwrap();
+        app.page_interaction.menu = Some("footer/primary/menu".into());
+        let (mut scene, mut frame) = (SceneBuilder::new(640.0, 400.0, 2.0), PageFrame::default());
+        Page {
+            global: true, invokes_available: true, compose_new_session: false, state: &app.state, interaction: &app.page_interaction,
+            plugin: "studio", view: &view, param: None, offline: false, offline_since_ms: None, obscured: false, coarse: false,
+            now_ms: 0, local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
+            run_action: Some(("footer/primary/menu/0", PageRunPhase::Running)), stop_target: Some("op-replay"),
+        }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 0.0, 640.0, 400.0), 0.0,
+            &mut ui::surface::Plates::default(), &mut frame);
+        let scene = scene.finish();
+        let row = payload_rect(&scene, "view:stop", r#"["studio/image/","op-replay"]"#);
+        assert!(scene.overlay.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
+            if text == "Stop" && (*x - row.x - 8.0).abs() <= 0.5)));
+    }
+
+    #[test]
     fn a_global_run_leaves_other_run_buttons_enabled() {
         let run = |label: &str| json!({"kind":"button","label":label,"action":{"kind":"run","tool":"studio.export","summary":"Export","args":{}}});
-        let view: PluginView = serde_json::from_value(json!({"id":"export","title":"Export","spec":{"sections":[{"kind":"section","actions":[run("Queue"), run("Print")]}],
-            "footer":{"summary":"Ready","primary":run("Export")}}})).unwrap();
-        for (global, running, enabled) in [(true, "footer/primary", vec!["s0/a0", "s0/a1"]), (true, "s0/a0", vec!["s0/a1"]), (false, "footer/primary", vec![])] {
+        let mut queue = run("Queue");
+        queue["primary"] = json!(true);
+        for (global, footer, running, enabled) in [
+            (true, true, PRIMARY_ACTION, vec!["s0/a0", "s0/a1"]),
+            (true, false, PRIMARY_ACTION, vec!["s0/a1"]),
+            (false, true, PRIMARY_ACTION, vec![]),
+        ] {
+            let mut spec = json!({"sections":[{"kind":"section","actions":[if global { queue.clone() } else { run("Queue") }, run("Print")]}]});
+            if footer { spec["footer"] = json!({"summary":"Ready","primary":run("Export")}); }
+            let view = serde_json::from_value(json!({"id":"export","title":"Export","spec":spec})).unwrap();
             let app = VfWebApp::new(ThemeMode::Light, false);
             let (mut scene, mut frame) = (SceneBuilder::new(640.0, 400.0, 2.0), PageFrame::default());
             Page {
                 global, invokes_available: true, compose_new_session: false, state: &app.state, interaction: &app.page_interaction,
                 plugin: "studio", view: &view, param: None, offline: false, offline_since_ms: None, obscured: false, coarse: false,
                 now_ms: 0, local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
-                run_action: Some((running, PageRunPhase::Running)),
+                run_action: Some((running, PageRunPhase::Running)), stop_target: None,
             }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 0.0, 640.0, 400.0), 0.0,
                 &mut ui::surface::Plates::default(), &mut frame);
             assert_eq!(frame.actions.iter().map(|action| action.id.as_str()).collect::<BTreeSet<_>>(), enabled.into_iter().collect(), "{global} {running}");
+            let scene = scene.finish();
+            assert_eq!(scene.hit_regions.iter().filter(|hit| hit.action == "view:stop").count(), 1, "{global} {running}");
         }
     }
 }

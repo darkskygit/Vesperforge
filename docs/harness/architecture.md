@@ -534,9 +534,11 @@ The action carries literal object arguments or an expression that returns an obj
 templated summary. The page of a workspace plugin sends `RunPluginTool` to the active branch or adds it to the
 branch queue during existing work. A global page submits a global task (section 7) and never opens or changes a
 session, whatever conversation it came from. While a task runs, the other `run` buttons of a global page add tasks to
-the kernel queue. The primary button turns into Stop and keeps tracking the first task. A submit without an answer is sent once more with the same operation ID.
-Stop cancels the task, and a cancel that fails can be sent again. A page that binds `tasks` can also stop a task it
-did not start, and each waiting image has its own cancel button.
+the kernel queue. Active tasks carry `op_id` so the page can claim its submissions before the reply and show one Stop
+for the first eligible task in queue order, using the primary run button when present. A page with that button
+and a `tasks` binding can also stop unclaimed tasks. Selection actions do not take over the page Stop. A submit
+without an answer is sent once more with the same operation ID unless a push already confirmed it.
+A failed cancel can be sent again. Each queued item has its own cancel button.
 Plugin patches reach the browser on the stream of the open session. Without one, a global page reads `view-state`
 each second while a task of the plugin runs. A failed read is repeated after a second.
 Without a session, the current plugin page checks starting or restarting services every 250 ms.

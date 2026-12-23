@@ -1392,8 +1392,12 @@ impl ClientIntent {
             | Self::KeepBtw { .. }
             | Self::SearchMessages { .. }
             | Self::SubmitGlobalPluginTask { .. }
-            | Self::CancelGlobalPluginTask { .. }
             | Self::RunPluginTool { .. } => return serde_json::to_value(self),
+            Self::CancelGlobalPluginTask { task_id, slot_id, .. } => {
+                let mut intent = serde_json::to_value(self)?;
+                if let Some(slot) = slot_id { intent["request"] = json!(format!("{task_id}/{slot}")); }
+                return Ok(intent);
+            }
         };
         let Some(session) = state.session.as_ref().filter(|session| {
             !session.uid.is_empty()

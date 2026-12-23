@@ -141,9 +141,9 @@ impl SessionKernel {
     fn sync_plugin_task(&self, seq: i64) -> Result<(), KernelError> {
         let key = TaskKey::Global(seq);
         let mut tasks = lock(&self.inner.active_tasks.0);
-        let (plugin, task_id, started_ms, finished, own) = self.with_db(|conn| Ok(conn.query_row(
-            "SELECT plugin_id, task_id, created_ms, finished_ms IS NOT NULL, owner=?2 FROM plugin_task WHERE seq=?1", params![seq, self.owner()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?)))?))?;
+        let (plugin, task_id, started_ms, finished, own, op_id) = self.with_db(|conn| Ok(conn.query_row(
+            "SELECT plugin_id, task_id, created_ms, finished_ms IS NOT NULL, owner=?2, op_id FROM plugin_task WHERE seq=?1", params![seq, self.owner()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?, row.get::<_, String>(5)?)))?))?;
         if finished {
             let listed = tasks.contains_key(&key);
             drop(tasks);
@@ -162,7 +162,7 @@ impl SessionKernel {
         let entry = tasks.entry(key).or_insert_with(|| ActiveTaskProgress {
             plugin: plugin.clone(), workspace: None,
             task: ActivePluginTask {
-                origin: PluginTaskOrigin::GlobalTask { task_id: task_id.clone() }, started_ms, stage: Some("queued".into()),
+                origin: PluginTaskOrigin::GlobalTask { task_id, op_id: (!op_id.is_empty()).then_some(op_id) }, started_ms, stage: Some("queued".into()),
                 completed: None, total: None, item_index: None, item_count: Some(items.len() as u32), queue_position: None, items: Vec::new(),
             },
         });

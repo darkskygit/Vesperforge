@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_harness_proto::{
     events::{KernelCommand, RunPhase},
+    expr::EvalContext,
     tree::{OpId, SessionAddr},
 };
 
@@ -22,13 +23,32 @@ pub(crate) struct PluginRunRequest {
     pub summary: String,
 }
 
-pub(super) enum PageRun {
-    /// A tool that a workspace page runs in the open conversation.
-    Chat { request: PluginRunRequest, addr: SessionAddr, id: Option<i64>, stop: bool },
-    /// A task of a global page, which belongs to no conversation. The reply brings its `id`.
-    /// `resend` repeats a submit that got no answer, once. A task that another button `queued` behind the run of
-    /// its page is kept under its own key until the reply.
-    Task { plugin: String, action: String, op: String, id: Option<String>, stop: bool, resend: Option<ClientIntent>, queued: bool },
+pub(super) struct ChatPageRun { request: PluginRunRequest, addr: SessionAddr, id: Option<i64>, stop: bool }
+
+pub(super) struct TaskRun {
+    pub(super) plugin: String,
+    instance: String,
+    action: String,
+    op: String,
+    id: Option<String>,
+    stop: bool,
+    resend: Option<ClientIntent>,
+}
+
+impl TaskRun {
+    fn stop_key(&self) -> &str {
+        if self.op.is_empty() { self.id.as_deref().unwrap_or_default() } else { &self.op }
+    }
+}
+
+pub(super) fn flush_pending_task_stops(runs: &mut [TaskRun], cancelling: &mut BTreeSet<(String, String)>, intents: &mut Vec<ClientIntent>) {
+    for run in runs {
+        if let Some(task_id) = &run.id && std::mem::take(&mut run.stop)
+            && cancelling.insert((run.plugin.clone(), task_id.clone()))
+        {
+            intents.push(ClientIntent::CancelGlobalPluginTask { plugin_id: run.plugin.clone(), task_id: task_id.clone(), slot_id: None });
+        }
+    }
 }
 
 impl VfWebApp {
@@ -49,20 +69,40 @@ impl VfWebApp {
             && self.state.permissions.is_none_or(|p| p.mode != PermissionMode::Plan)
     }
 
-    /// The plugin of the open global page when it is `instance`, with whether the page shows tasks.
-    fn global_run_page(&self, instance: &str) -> Option<(&str, bool)> {
+    fn global_run_page(&self, instance: &str, doc: Option<&Value>) -> Option<(&str, bool, bool)> {
         let Some(GlobalRoute::Page { plugin, view, param }) = &self.global.route else { return None };
         if crate::view_renderer::instance(plugin, view, param.as_deref()) != instance { return None; }
-        let shows = self.state.plugin_registrations.get(plugin).and_then(|entry| entry.views.iter().find(|v| v.id == *view))
-            .is_some_and(|view| view.data.values().any(|source| source == "tasks"));
-        Some((plugin, shows))
+        let view = self.state.plugin_registrations.get(plugin).and_then(|entry| entry.views.iter().find(|v| v.id == *view));
+        let Some(view) = view else { return Some((plugin, false, false)); };
+        let shows = view.data.values().any(|source| source == "tasks");
+        let primary = view.spec.as_ref().is_some_and(|spec| {
+            let live;
+            let doc = if let Some(doc) = doc { doc } else {
+                let mut document = crate::view_renderer::document(&self.state, plugin, view, param.as_deref());
+                if let Some(viewport) = self.page_paint.borrow().as_ref().and_then(|paint| paint.viewport(plugin, &view.id, param.as_deref())) {
+                    document["viewport"] = viewport.clone();
+                }
+                live = document;
+                &live
+            };
+            let local = self.state.local_states.get(instance).unwrap_or(&Value::Null);
+            crate::view_renderer::primary_run(spec, &EvalContext { doc, local, item: None }).is_some()
+        });
+        Some((plugin, shows, primary))
     }
 
-    /// The oldest task that no open page started, such as one from before a reload. A page that
-    /// shows tasks can stop it.
-    fn unclaimed_task(&self, plugin: &str) -> Option<&str> {
-        self.state.global_tasks(plugin).filter_map(|task| task["task_id"].as_str()).find(|task| !self.page_runs.values()
-            .any(|run| matches!(run, PageRun::Task { id: Some(id), .. } if id == task)))
+    fn task_winner(&self, instance: &str, plugin: &str, include_unclaimed: bool) -> Option<Result<usize, &str>> {
+        let eligible = |run: &TaskRun| run.instance == instance && !run.action.contains("/selection/");
+        for task in self.state.global_tasks(plugin) {
+            let id = task["task_id"].as_str()?;
+            match self.task_runs.iter().position(|r| r.plugin == plugin
+                && (r.id.as_deref() == Some(id) || task["op_id"].as_str() == Some(r.op.as_str()))) {
+                Some(i) if eligible(&self.task_runs[i]) && self.task_runs[i].id.as_deref() == Some(id) => return Some(Ok(i)),
+                None if include_unclaimed => return Some(Err(id)),
+                _ => {}
+            }
+        }
+        self.task_runs.iter().position(eligible).map(Ok)
     }
 
     fn task_phase(&self, plugin: &str, id: &str) -> PageRunPhase {
@@ -71,15 +111,24 @@ impl VfWebApp {
         if waits { PageRunPhase::Queued } else { PageRunPhase::Running }
     }
 
-    pub(crate) fn page_run_action(&self, instance: &str) -> Option<(&str, PageRunPhase)> {
-        if let Some((plugin, shows)) = self.global_run_page(instance) {
-            if let Some(PageRun::Task { action, id, .. }) = self.page_runs.get(instance) {
-                return Some((action, id.as_ref().map_or(PageRunPhase::Submitting, |id| self.task_phase(plugin, id))));
+    pub(crate) fn global_task_action(&self, instance: &str, doc: Option<&Value>) -> Option<(&str, PageRunPhase, &str)> {
+        let (plugin, shows, primary) = self.global_run_page(instance, doc)?;
+        let (action, id, target) = match self.task_winner(instance, plugin, shows && primary)? {
+            Ok(i) => {
+                let run = &self.task_runs[i];
+                (run.action.as_str(), run.id.as_deref(), run.stop_key())
             }
-            return self.unclaimed_task(plugin).filter(|_| shows).map(|id| (PRIMARY_ACTION, self.task_phase(plugin, id)));
+            Err(id) => (PRIMARY_ACTION, Some(id), id),
+        };
+        Some((if primary { PRIMARY_ACTION } else { action }, id.map_or(PageRunPhase::Submitting, |id| self.task_phase(plugin, id)), target))
+    }
+
+    pub(crate) fn page_run_action(&self, instance: &str) -> Option<(&str, PageRunPhase)> {
+        if self.global_run_page(instance, None).is_some() {
+            return self.global_task_action(instance, None).map(|(action, phase, _)| (action, phase));
         }
         let addr = self.page_run_addr()?;
-        if let Some(PageRun::Chat { addr: active, request, .. }) = self.page_runs.get(instance)
+        if let Some(ChatPageRun { addr: active, request, .. }) = self.page_runs.get(instance)
             && *active == addr
         {
             return Some((&request.action, PageRunPhase::Running));
@@ -89,20 +138,18 @@ impl VfWebApp {
     }
 
     pub(super) fn start_page_run(&mut self, run: PluginRunRequest, intents: &mut Vec<ClientIntent>) {
-        let global = self.global_run_page(&run.instance).is_some();
-        let active = self.page_run_action(&run.instance).map(|(action, _)| action.to_owned());
-        // The kernel queues the tasks of a global page, so only the primary button waits for the run in progress.
-        let queued = global && run.action != PRIMARY_ACTION && active.as_ref().is_some_and(|action| *action != run.action);
-        let key = format!("{}\n{}", run.instance, run.action);
-        if !self.page_run_allowed(&run.plugin) || active.is_some() && !queued || self.page_runs.contains_key(&key) {
-            return;
-        }
+        let global = self.global_run_page(&run.instance, None).is_some();
+        let active = self.page_run_action(&run.instance).map(|(action, _)| action);
+        if !self.page_run_allowed(&run.plugin) || if global {
+            active == Some(run.action.as_str()) || self.task_runs.iter().any(|task|
+                task.instance == run.instance && task.action == run.action && task.id.is_none())
+        } else { active.is_some() } { return; }
         self.needs_rerender = true;
         if global {
             let submit = ClientIntent::SubmitGlobalPluginTask { plugin_id: run.plugin.clone(), op_id: run.op.clone(), tool: run.tool, args: run.args };
             intents.push(submit.clone());
-            self.page_runs.insert(if queued { key } else { run.instance }, PageRun::Task { plugin: run.plugin, action: run.action,
-                op: run.op, id: None, stop: false, resend: Some(submit), queued });
+            self.task_runs.push(TaskRun { plugin: run.plugin, instance: run.instance, action: run.action,
+                op: run.op, id: None, stop: false, resend: Some(submit) });
             return;
         }
         let Some(addr) = self.page_run_addr().filter(|_| self.chat_run_allowed()) else { return };
@@ -125,12 +172,12 @@ impl VfWebApp {
             addr: addr.clone(), op: OpId(run.op.clone()), plugin: run.plugin.clone(),
             tool: run.tool.clone(), args: run.args.clone(), summary: run.summary.clone(),
         };
-        self.page_runs.insert(run.instance.clone(), PageRun::Chat { addr: addr.clone(), request: run, id: None, stop: false });
+        self.page_runs.insert(run.instance.clone(), ChatPageRun { addr: addr.clone(), request: run, id: None, stop: false });
         ClientIntent::RunPluginTool { session_uid: addr.session, branch_id: addr.branch, command }
     }
 
     pub(super) fn sending_page_run(&self, session: &str, branch: &str) -> bool {
-        self.page_runs.values().any(|run| matches!(run, PageRun::Chat { addr, id: None, .. }
+        self.page_runs.values().any(|run| matches!(run, ChatPageRun { addr, id: None, .. }
             if addr.session == session && addr.branch == branch))
     }
 
@@ -140,28 +187,27 @@ impl VfWebApp {
             .then(|| self.send_page_run(addr, run))
     }
 
-    pub(super) fn stop_page_run(&mut self, instance: &str, intents: &mut Vec<ClientIntent>) {
+    pub(super) fn stop_page_run(&mut self, payload: &str, intents: &mut Vec<ClientIntent>) {
         self.needs_rerender = true;
-        if let Some((plugin, _)) = self.global_run_page(instance) {
-            let plugin_id = plugin.to_owned();
-            if !self.page_runs.contains_key(instance) && let Some(id) = self.unclaimed_task(plugin) {
-                let run = PageRun::Task { plugin: plugin_id.clone(), action: PRIMARY_ACTION.into(), op: String::new(),
-                    id: Some(id.to_owned()), stop: false, resend: None, queued: false };
-                self.page_runs.insert(instance.to_owned(), run);
+        if let Ok((instance, target)) = serde_json::from_str::<(String, String)>(payload) {
+            let Some((plugin, shows, primary)) = self.global_run_page(&instance, None) else { return; };
+            if !self.page_run_allowed(plugin) { return; }
+            match self.task_winner(&instance, plugin, shows && primary) {
+                Some(Ok(i)) if self.task_runs[i].stop_key() == target => self.task_runs[i].stop = true,
+                Some(Err(id)) if id == target => self.task_runs.push(TaskRun { plugin: plugin.to_owned(), instance,
+                    action: PRIMARY_ACTION.into(), op: String::new(), id: Some(id.to_owned()), stop: true, resend: None }),
+                _ => return,
             }
-            if let Some(PageRun::Task { id, stop, .. }) = self.page_runs.get_mut(instance)
-                && !std::mem::replace(stop, true) && let Some(task_id) = id.clone()
-            {
-                intents.push(ClientIntent::CancelGlobalPluginTask { plugin_id, task_id, slot_id: None });
-            }
+            flush_pending_task_stops(&mut self.task_runs, &mut self.cancelling_tasks, intents);
             return;
         }
+        let instance = payload;
         let Some(current) = self.page_run_addr() else { return; };
         if let Some(queued) = self.composer.queued_plugin_run(&current.session, &current.branch, instance) {
             let id = queued.id.clone();
             self.composer.take_queued_by_id(&current.session, &current.branch, &id);
             self.queue_tray.note_deleted(&id);
-        } else if let Some(PageRun::Chat { addr, id, stop, .. }) = self.page_runs.get_mut(instance)
+        } else if let Some(ChatPageRun { addr, id, stop, .. }) = self.page_runs.get_mut(instance)
             && *addr == current && !*stop
         {
             *stop = true;
@@ -183,36 +229,37 @@ impl VfWebApp {
 
     /// Settles the reply of a submit, named by its `op_id`, or of a cancel, named by its task ID.
     pub(super) fn settle_task_reply(&mut self, plugin: &str, request: &str, status: u16, payload: &Value, intents: &mut Vec<ClientIntent>) {
-        let instance = self.page_runs.iter().find_map(|(instance, run)| matches!(run, PageRun::Task { plugin: owner, op, id, .. }
-            if owner == plugin && (op == request || id.as_deref() == Some(request))).then(|| instance.clone()));
-        let task = payload["task_id"].as_str().filter(|_| status == 200);
-        let seen = task.is_some_and(|task| self.task_has_receipt(plugin, task));
-        let ended = seen || task.is_some() && !matches!(payload["status"].as_str(), Some("queued" | "running"));
-        let run = instance.as_ref().and_then(|instance| self.page_runs.get_mut(instance));
-        let Some(task) = task else {
-            match run {
-                // A task with an ID was submitted, so the cancel failed, and Stop can send it again.
-                Some(PageRun::Task { id: Some(_), stop, .. }) => *stop = false,
-                // The host may have the task already. The same `op_id` never starts a second one.
-                Some(PageRun::Task { resend: resend @ Some(_), .. }) if status == 0 => return intents.extend(resend.take()),
-                _ => { instance.and_then(|instance| self.page_runs.remove(&instance)); }
+        let submit = self.task_runs.iter().position(|run| run.plugin == plugin && run.op == request);
+        let Some(task) = payload["task_id"].as_str().filter(|_| status == 200) else {
+            if let Some(i) = submit {
+                let run = &mut self.task_runs[i];
+                if run.id.is_some() { return; }
+                if status == 0 && let Some(resend) = run.resend.take() { return intents.push(resend); }
+                self.task_runs.remove(i);
+            } else {
+                self.cancelling_tasks.remove(&(plugin.to_owned(), request.to_owned()));
             }
             let message = ["/error/message", "/message"].iter().find_map(|path| payload.pointer(path).and_then(Value::as_str));
             return self.page_run_error(message.map(str::to_owned));
         };
-        if let Some(PageRun::Task { id, stop, resend, queued, .. }) = run {
-            *resend = None;
-            if id.replace(task.to_owned()).is_none() && *stop && !ended {
-                intents.push(ClientIntent::CancelGlobalPluginTask { plugin_id: plugin.to_owned(), task_id: task.to_owned(), slot_id: None });
-            }
-            if ended || *queued {
-                self.page_runs.remove(&instance.unwrap_or_default());
-                if ended && !seen { self.mark_plugin_done(plugin); }
-            }
+        let seen = self.task_has_receipt(plugin, task);
+        let ended = seen || !matches!(payload["status"].as_str(), Some("queued" | "running"));
+        if let Some(i) = submit {
+            let run = &mut self.task_runs[i];
+            run.id.get_or_insert_with(|| task.to_owned());
+            run.resend = None;
         }
+        let listed = self.listed_tasks(plugin).contains(task);
+        if ended && !listed {
+            let count = self.task_runs.len();
+            self.task_runs.retain(|run| run.plugin != plugin || run.id.as_deref() != Some(task));
+            self.cancelling_tasks.remove(&(plugin.to_owned(), task.to_owned()));
+            if self.task_runs.len() != count && !seen { self.mark_plugin_done(plugin); }
+        }
+        flush_pending_task_stops(&mut self.task_runs, &mut self.cancelling_tasks, intents);
         self.read_tasks_after(plugin, 0);
         // The patches of this task can come before the stream of this conversation opens.
-        if ended || !self.listed_tasks(plugin).contains(task) { self.read_missing_receipt(plugin, task); }
+        if ended || !listed { self.read_missing_receipt(plugin, task); }
     }
 
     fn task_has_receipt(&self, plugin: &str, task: &str) -> bool {
@@ -238,19 +285,22 @@ impl VfWebApp {
     /// `before` holds the tasks that the plugin listed before its state changed.
     pub(super) fn settle_ended_tasks(&mut self, plugin: &str, before: &BTreeSet<String>) {
         let listed = self.listed_tasks(plugin);
-        let ended: Vec<_> = self.page_runs.iter().filter_map(|(instance, run)| match run {
-            PageRun::Task { plugin: owner, id: Some(id), .. } if owner == plugin && !listed.contains(id)
-                && (before.contains(id) || self.task_has_receipt(plugin, id)) => Some(instance.clone()),
-            _ => None,
-        }).collect();
+        for run in self.task_runs.iter_mut().filter(|run| run.plugin == plugin && run.id.is_none()) {
+            if let Some(task) = self.state.global_tasks(plugin).find(|task| task["op_id"].as_str() == Some(run.op.as_str())) {
+                run.id = task["task_id"].as_str().map(str::to_owned);
+                run.resend = None;
+            }
+        }
+        let ended: BTreeSet<_> = self.task_runs.iter().filter(|run| run.plugin == plugin).filter_map(|run| run.id.as_deref())
+            .filter(|id| !listed.contains(*id) && (before.contains(*id) || self.task_has_receipt(plugin, id))).map(str::to_owned).collect();
         if !ended.is_empty() || !before.is_subset(&listed) { self.mark_plugin_done(plugin); }
         for task in before.difference(&listed) { self.read_missing_receipt(plugin, task); }
-        for instance in ended { self.page_runs.remove(&instance); }
+        self.cancelling_tasks.retain(|(owner, id)| owner != plugin || !ended.contains(id) && (listed.contains(id) || !before.contains(id)));
+        self.task_runs.retain(|run| run.plugin != plugin || run.id.as_ref().is_none_or(|id| !ended.contains(id)));
     }
 
     pub(super) fn has_global_task(&self, plugin: &str) -> bool {
-        self.state.global_tasks(plugin).next().is_some() || self.page_runs.values()
-            .any(|run| matches!(run, PageRun::Task { plugin: owner, id: Some(_), .. } if owner == plugin))
+        self.state.global_tasks(plugin).next().is_some() || self.task_runs.iter().any(|run| run.plugin == plugin && run.id.is_some())
     }
 
     pub(super) fn global_task_running(&self) -> bool {
@@ -261,17 +311,17 @@ impl VfWebApp {
     pub(super) fn settle_plugin_run_reply(&mut self, session: &str, op: &str, id: Option<i64>,
         message: Option<String>, intents: &mut Vec<ClientIntent>) {
         let Some(instance) = self.page_runs.iter().find_map(|(instance, run)|
-            matches!(run, PageRun::Chat { addr, request, .. } if addr.session == session && request.op == op)
+            matches!(run, ChatPageRun { addr, request, .. } if addr.session == session && request.op == op)
                 .then(|| instance.clone()))
         else { return; };
         if let Some(run_id) = id.filter(|id| !self.state.terminal_runs.contains(id)) {
-            if let Some(PageRun::Chat { addr, id: active_id, stop, .. }) = self.page_runs.get_mut(&instance) {
+            if let Some(ChatPageRun { addr, id: active_id, stop, .. }) = self.page_runs.get_mut(&instance) {
                 *active_id = Some(run_id);
                 if *stop {
                     intents.push(ClientIntent::StopRun { session_uid: addr.session.clone(), branch_id: addr.branch.clone(), run_id });
                 }
             }
-        } else if let Some(PageRun::Chat { addr, stop, .. }) = self.page_runs.remove(&instance) {
+        } else if let Some(ChatPageRun { addr, stop, .. }) = self.page_runs.remove(&instance) {
             if id.is_none() {
                 if !stop { self.page_run_error(message); }
             } else if let Some(next) = self.dispatch_next_queued(&addr.session, &addr.branch) {
@@ -282,19 +332,18 @@ impl VfWebApp {
     }
 
     pub(super) fn settle_page_run_closed(&mut self, session: &str, branch: &str, run_id: i64) {
-        self.page_runs.retain(|_, run| !matches!(run, PageRun::Chat { addr, id: Some(id), .. }
+        self.page_runs.retain(|_, run| !matches!(run, ChatPageRun { addr, id: Some(id), .. }
             if addr.session == session && addr.branch == branch && *id == run_id));
     }
 
     pub(super) fn reconcile_page_runs(&mut self) {
         let Some(session) = self.state.session.as_ref() else { return; };
         self.page_runs.retain(|_, run| match run {
-            PageRun::Task { .. } => true,
-            PageRun::Chat { addr, id: Some(id), .. } if addr.session == session.uid => {
+            ChatPageRun { addr, id: Some(id), .. } if addr.session == session.uid => {
                 self.state.active_runs.get(&addr.branch).is_some_and(|run| run.run_id == *id
                     && matches!(run.phase, RunPhase::Running | RunPhase::Parked))
             }
-            PageRun::Chat { .. } => false,
+            ChatPageRun { .. } => false,
         });
     }
 
@@ -604,6 +653,231 @@ mod tests {
         json!({"task_id":id,"tool_name":"analyze","status":"cancelled","created_ms":5,"summary":{"task":{"cancelled":true}},"attachments":[]})
     }
 
+    fn tasks_primary(app: &mut VfWebApp) {
+        app.state.plugin_registrations.get_mut("audio").unwrap().views.push(serde_json::from_value(json!({
+            "id":"review","title":"Review","data":{"jobs":"tasks"},"spec":{"sections":[{"kind":"section"}],
+            "footer":{"summary":"","primary":{"kind":"button","label":"Analyze","action":
+                {"kind":"run","tool":"analyze","summary":"Analyze","args":{}}}}}})).unwrap());
+    }
+
+    fn page(app: &mut VfWebApp, view: &str, param: Option<&str>) -> String {
+        app.global.route = Some(GlobalRoute::Page { plugin: "audio".into(), view: view.into(), param: param.map(str::to_owned) });
+        crate::view_renderer::instance("audio", view, param)
+    }
+
+    fn submit(app: &mut VfWebApp, instance: &str, action: &str, op: &str) -> Vec<ClientIntent> {
+        let mut intents = Vec::new();
+        app.start_page_run(PluginRunRequest { instance: instance.into(), action: action.into(), op: op.into(), ..run() }, &mut intents);
+        intents
+    }
+
+    fn stop(app: &mut VfWebApp, instance: &str) -> Vec<ClientIntent> {
+        let mut intents = Vec::new();
+        let (_, _, target) = app.global_task_action(instance, None).expect("global Stop target");
+        app.stop_page_run(&json!([instance, target]).to_string(), &mut intents);
+        intents
+    }
+
+    fn bound_task(id: &str, op: &str, completed: Option<u32>) -> Value {
+        let mut task = task(id, completed);
+        task["op_id"] = json!(op);
+        task
+    }
+
+    fn cancel(id: &str) -> ClientIntent {
+        ClientIntent::CancelGlobalPluginTask { plugin_id: "audio".into(), task_id: id.into(), slot_id: None }
+    }
+
+    #[test]
+    fn an_image_page_stops_its_tasks_in_kernel_order_when_reopened() {
+        let mut app = app();
+        let image = page(&mut app, "image", Some("#42"));
+        assert_eq!(submit(&mut app, &image, "side0/a1", "vary").len(), 1);
+        assert_eq!(submit(&mut app, &image, "side0/a2", "upscale").len(), 1);
+        reply(&mut app, "upscale", 200, json!({"task_id":"t2","status":"queued"}));
+        reply(&mut app, "vary", 200, json!({"task_id":"t1","status":"running"}));
+        patch(&mut app, json!([task("t1", Some(1)), task("t2", None)]), json!([]));
+        let other = page(&mut app, "image", Some("#43"));
+        assert_eq!(app.page_run_action(&other), None);
+        page(&mut app, "image", Some("#42"));
+        assert_eq!(app.page_run_action(&image), Some(("side0/a1", PageRunPhase::Running)));
+        patch(&mut app, json!([task("t2", Some(1))]), json!([receipt("t1")]));
+        assert_eq!(app.page_run_action(&image), Some(("side0/a2", PageRunPhase::Running)));
+        assert_eq!(stop(&mut app, &image), [cancel("t2")]);
+    }
+
+    #[test]
+    fn a_task_patch_binds_a_stopped_submit_before_its_reply() {
+        let mut app = app();
+        let instance = "audio/review/";
+        tasks_primary(&mut app);
+        submit(&mut app, instance, PRIMARY_ACTION, "op-new");
+        assert!(stop(&mut app, instance).is_empty());
+        patch(&mut app, json!([bound_task("t1", "op-new", Some(1))]), json!([]));
+        assert_eq!(app.task_runs[0].id.as_deref(), Some("t1"));
+        assert!(app.task_runs[0].resend.is_none());
+        app.finish_plugin_frame();
+        assert_eq!(app.frame_intents.iter().filter(|intent| **intent == cancel("t1")).count(), 1);
+        assert!(reply(&mut app, "op-new", 200, json!({"task_id":"t1","status":"running"})).is_empty());
+        assert!(stop(&mut app, instance).is_empty());
+        assert_eq!(app.task_runs.len(), 1);
+    }
+
+    #[test]
+    fn an_older_unclaimed_task_precedes_a_pending_submit() {
+        let mut app = app();
+        let instance = "audio/review/";
+        tasks_primary(&mut app);
+        assert_eq!(submit(&mut app, instance, "footer/secondary/0", "op-new").len(), 1);
+        patch(&mut app, json!([bound_task("t_old", "op-old", Some(1))]), json!([]));
+        assert_eq!(stop(&mut app, instance), [cancel("t_old")]);
+        assert!(app.task_runs[0].id.is_none());
+        assert_eq!(app.task_runs[1].id.as_deref(), Some("t_old"));
+    }
+
+    #[test]
+    fn the_primary_button_stops_each_queued_task_in_order() {
+        let mut app = app();
+        let instance = "audio/review/";
+        let queue = "footer/secondary/0";
+        tasks_primary(&mut app);
+        assert_eq!(submit(&mut app, instance, queue, "queue-2").len(), 1);
+        assert!(submit(&mut app, instance, queue, "duplicate").is_empty());
+        reply(&mut app, "queue-2", 200, json!({"task_id":"t2","status":"queued"}));
+        assert_eq!(submit(&mut app, instance, queue, "queue-3").len(), 1);
+        reply(&mut app, "queue-3", 200, json!({"task_id":"t3","status":"queued"}));
+        patch(&mut app, json!([task("t2", Some(1)), task("t3", None)]), json!([]));
+        assert_eq!(app.page_run_action(instance), Some((PRIMARY_ACTION, PageRunPhase::Running)));
+        assert_eq!(stop(&mut app, instance), [cancel("t2")]);
+        patch(&mut app, json!([task("t3", Some(1))]), json!([receipt("t2")]));
+        assert_eq!(app.page_run_action(instance), Some((PRIMARY_ACTION, PageRunPhase::Running)));
+        assert_eq!(stop(&mut app, instance), [cancel("t3")]);
+    }
+
+    #[test]
+    fn selection_submits_retry_without_taking_over_the_next_selection() {
+        let mut app = app();
+        let gallery = page(&mut app, "gallery", None);
+        let action = "s1/2/selection/1";
+        let sent = submit(&mut app, &gallery, action, "op-1");
+        assert_eq!(reply(&mut app, "op-1", 0, Value::Null), sent);
+        assert!(reply(&mut app, "op-1", 0, Value::Null).is_empty());
+        submit(&mut app, &gallery, action, "op-2");
+        patch(&mut app, json!([bound_task("t2", "op-2", Some(1))]), json!([]));
+        assert_eq!(app.page_run_action(&gallery), None);
+        assert_eq!(submit(&mut app, &gallery, action, "op-3").len(), 1);
+        app.set_global_route(None);
+        patch(&mut app, json!([]), json!([receipt("t2")]));
+        assert!(app.global.unread_plugin_done.contains("audio"));
+    }
+
+    #[test]
+    fn a_touch_on_the_previous_stop_does_not_cancel_the_next_task() {
+        use crate::app::UiEvent::{TouchEnd, TouchStart};
+
+        let mut app = app();
+        let instance = "audio/review/";
+        tasks_primary(&mut app);
+        submit(&mut app, instance, "footer/secondary/0", "op-a");
+        reply(&mut app, "op-a", 200, json!({"task_id":"a","status":"queued"}));
+        submit(&mut app, instance, "footer/secondary/0", "op-b");
+        patch(&mut app, json!([bound_task("a", "op-a", Some(1)), bound_task("b", "op-b", None)]), json!([]));
+        let find_stop = |app: &mut VfWebApp| {
+            app.render_frame(1280.0, 800.0, 1.0).scene.hit_regions.into_iter()
+                .find(|hit| hit.action == "view:stop").unwrap()
+        };
+        let first = find_stop(&mut app);
+        assert_eq!(first.payload, r#"["audio/review/","op-a"]"#);
+        let (x, y) = (first.rect.x + first.rect.w * 0.5, first.rect.y + first.rect.h * 0.5);
+        app.dispatch_ui_event(TouchStart { x, y, clicks: 1 });
+
+        patch(&mut app, json!([bound_task("b", "op-b", Some(1))]), json!([receipt("a")]));
+        let next = find_stop(&mut app);
+        assert_eq!(next.payload, r#"["audio/review/","op-b"]"#);
+        assert_ne!(first.id, next.id);
+        assert!(next.rect.contains(x, y));
+        assert!(app.dispatch_ui_event(TouchEnd { x, y, cancelled: false }).is_empty());
+        let mut intents = Vec::new();
+        app.handle_hit_action("view:stop", &first.payload, &mut intents);
+        assert!(intents.is_empty(), "the old key cannot cancel the new task");
+        app.dispatch_ui_event(TouchStart { x, y, clicks: 1 });
+        assert_eq!(app.dispatch_ui_event(TouchEnd { x, y, cancelled: false }), [cancel("b")]);
+    }
+
+    #[test]
+    fn a_receipt_clears_cancellation_even_if_the_task_was_never_listed() {
+        let mut app = app();
+        submit(&mut app, "audio/review/", PRIMARY_ACTION, "op-1");
+        reply(&mut app, "op-1", 200, json!({"task_id":"t1","status":"running"}));
+        assert_eq!(stop(&mut app, "audio/review/"), [cancel("t1")]);
+        assert!(app.listed_tasks("audio").is_empty());
+        patch(&mut app, json!([]), json!([receipt("t1")]));
+        assert!(app.task_runs.is_empty() && app.cancelling_tasks.is_empty());
+    }
+
+    #[test]
+    fn a_hidden_primary_run_leaves_stop_on_the_visible_submit_button() {
+        let mut app = app();
+        let instance = "audio/review/";
+        let run = |label| json!({"kind":"button","label":label,"action":{"kind":"run","tool":"analyze","summary":"Analyze","args":{}}});
+        let mut primary = run("Hidden");
+        primary["when"] = json!("false");
+        let view = serde_json::from_value(json!({"id":"review","title":"Review","spec":{"sections":[{"kind":"section"}],
+            "footer":{"summary":"","primary":primary,"secondary":[run("Visible")]}}})).unwrap();
+        app.state.plugin_registrations.get_mut("audio").unwrap().views.push(view);
+
+        let action = "footer/secondary/0";
+        assert_eq!(submit(&mut app, instance, action, "op-1").len(), 1);
+        assert_eq!(app.page_run_action(instance), Some((action, PageRunPhase::Submitting)));
+        let scene = app.render_frame(1280.0, 800.0, 1.0).scene;
+        let hits: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.action == "view:stop").collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].payload, r#"["audio/review/","op-1"]"#);
+    }
+
+    #[test]
+    fn stop_keys_preserve_newlines_and_reject_a_previous_page_parameter() {
+        let mut app = app();
+        tasks_primary(&mut app);
+        app.state.plugin_registrations.get_mut("audio").unwrap().views[0].param = Some("name".into());
+        let instance = page(&mut app, "review", Some("A\nB"));
+        submit(&mut app, &instance, PRIMARY_ACTION, "op-a");
+        reply(&mut app, "op-a", 200, json!({"task_id":"a","status":"running"}));
+        let scene = app.render_frame(1280.0, 800.0, 1.0).scene;
+        let hit = scene.hit_regions.iter().find(|hit| hit.action == "view:stop").unwrap();
+        assert_eq!(serde_json::from_str::<(String, String)>(&hit.payload).unwrap(), (instance, "op-a".into()));
+
+        let other = page(&mut app, "review", Some("A"));
+        submit(&mut app, &other, PRIMARY_ACTION, "op-b");
+        reply(&mut app, "op-b", 200, json!({"task_id":"b","status":"running"}));
+        let mut intents = Vec::new();
+        app.handle_hit_action("view:stop", &hit.payload, &mut intents);
+        assert!(intents.is_empty());
+        page(&mut app, "review", Some("A\nB"));
+        app.handle_hit_action("view:stop", &hit.payload, &mut intents);
+        assert_eq!(intents, [cancel("a")]);
+    }
+
+    #[test]
+    fn an_empty_list_template_cannot_take_over_the_page_stop() {
+        let mut app = app();
+        let instance = "audio/review/";
+        let run = |label, primary| json!({"kind":"button","label":label,"primary":primary,
+            "action":{"kind":"run","tool":"analyze","summary":"Analyze","args":{}}});
+        let view = serde_json::from_value(json!({"id":"review","title":"Review","spec":{"sections":[{
+            "kind":"section","actions":[run("Run",false)],
+            "children":[{"kind":"list","source":"$doc.empty","template":{"kind":"item","title":"{$item.label}",
+                "actions":[run("Run item",true)]}}]}]}})).unwrap();
+        app.state.plugin_registrations.get_mut("audio").unwrap().views.push(view);
+        let action = "s0/a0";
+        assert_eq!(submit(&mut app, instance, action, "op-row").len(), 1);
+        assert_eq!(app.page_run_action(instance), Some((action, PageRunPhase::Submitting)));
+        let scene = app.render_frame(1280.0, 800.0, 1.0).scene;
+        let hits: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.action == "view:stop").collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].payload, r#"["audio/review/","op-row"]"#);
+    }
+
     #[test]
     fn a_task_is_submitted_once_and_a_stop_waits_for_its_id() {
         let mut app = app();
@@ -613,20 +887,23 @@ mod tests {
         assert!(matches!(submit.as_slice(), [ClientIntent::SubmitGlobalPluginTask { op_id, .. }] if op_id == "analyze-1"));
         assert_eq!(reply(&mut app, "analyze-1", 0, Value::Null), submit, "a lost reply repeats the same request");
         let mut intents = Vec::new();
-        app.stop_page_run("audio/review/", &mut intents);
+        intents.extend(stop(&mut app, "audio/review/"));
         assert!(intents.is_empty());
         let cancel = [ClientIntent::CancelGlobalPluginTask { plugin_id: "audio".into(), task_id: "t1".into(), slot_id: None }];
         assert_eq!(reply(&mut app, "analyze-1", 200, json!({"task_id":"t1","status":"queued"})), cancel);
-        app.stop_page_run("audio/review/", &mut intents);
+        intents.extend(stop(&mut app, "audio/review/"));
         assert!(intents.is_empty(), "one stop sends one cancel");
         for (status, payload, toast) in [(503, json!({"message":"Busy"}), "Busy"), (0, Value::Null, "Plugin action failed")] {
             assert!(reply(&mut app, "t1", status, payload.clone()).is_empty(), "a failed cancel never repeats the submit");
             assert_eq!(app.state.toast.take().unwrap().text, toast);
-            app.stop_page_run("audio/review/", &mut intents);
+            intents.extend(stop(&mut app, "audio/review/"));
             assert_eq!(std::mem::take(&mut intents), cancel, "a failed cancel can be sent again");
             app.handle_hit_action("view:cancel_slot", r#"["t1","slot-00"]"#, &mut intents);
-            assert_eq!(std::mem::take(&mut intents).len(), 1);
-            assert!(reply(&mut app, "t1", status, payload).is_empty(), "a failed image cancel never repeats the submit");
+            let slot = intents.pop().unwrap().project(&mut app.state).unwrap();
+            let request = slot["request"].as_str().unwrap();
+            assert!(reply(&mut app, request, status, payload).is_empty(), "a failed image cancel never repeats the submit");
+            intents.extend(stop(&mut app, "audio/review/"));
+            assert!(intents.is_empty(), "a failed image cancel leaves the whole task cancellation pending");
         }
         patch(&mut app, json!([task("t1", Some(3))]), json!([]));
         assert_eq!(app.page_run_action("audio/review/"), Some(("footer/primary", PageRunPhase::Running)));
@@ -667,7 +944,7 @@ mod tests {
         assert!(reply(&mut app, "export-3", 429, json!({"message":"The queue is full"})).is_empty());
         assert_eq!(app.state.toast.take().unwrap().text, "The queue is full");
         intents.clear();
-        app.stop_page_run("audio/review/", &mut intents);
+        intents.extend(stop(&mut app, "audio/review/"));
         assert!(matches!(intents.as_slice(), [ClientIntent::CancelGlobalPluginTask { task_id, .. }] if task_id == "t1"));
 
         // A page in a conversation still runs one tool at a time.
@@ -685,7 +962,7 @@ mod tests {
         let mut app = app();
         pin(&mut app, "review", false);
         app.start_page_run(run(), &mut Vec::new());
-        app.stop_page_run("audio/review/", &mut Vec::new());
+        assert!(stop(&mut app, "audio/review/").is_empty());
         app.begin_address_load();
         app.load_snapshot(serde_json::from_value(json!({"session":{
             "uid":"fresh","title":"","workspace_root":".","active_branch":"main","created_ms":0,"archived":false
@@ -693,17 +970,17 @@ mod tests {
         app.prepare_plugin_frame();
         let cancel = reply(&mut app, "analyze-1", 200, json!({"task_id":"t1","status":"queued"}));
         assert!(matches!(cancel.as_slice(), [ClientIntent::CancelGlobalPluginTask { task_id, .. }] if task_id == "t1"));
-        assert!(matches!(&app.page_runs["audio/review/"], PageRun::Task { id: Some(id), stop: true, .. } if id == "t1"));
+        assert!(matches!(&app.task_runs[0], TaskRun { id: Some(id), .. } if id == "t1"));
         app.global.route = None;
         assert!(reply(&mut app, "t1", 200, json!({"task_id":"t1","status":"cancelled"})).is_empty());
-        assert!(app.page_runs.is_empty() && app.global.unread_plugin_done.contains("audio"), "an ended task marks the rail");
+        assert!(app.task_runs.is_empty() && app.global.unread_plugin_done.contains("audio"), "an ended task marks the rail");
         for signed_out in [false, true] {
             let mut app = self::app();
             app.start_page_run(run(), &mut Vec::new());
             reply(&mut app, "analyze-1", 200, json!({"task_id":"t1","status":"queued"}));
             if signed_out { app.clear_global_settings(); } else { app.state.plugin_registrations.get_mut("audio").unwrap().disabled = true; }
             app.prepare_plugin_frame();
-            assert!(app.page_runs.is_empty() && app.plugin_views.task_reads.is_empty(), "signed out {signed_out}");
+            assert!(app.task_runs.is_empty() && app.plugin_views.task_reads.is_empty(), "signed out {signed_out}");
         }
     }
 
@@ -712,11 +989,10 @@ mod tests {
         let mut app = app();
         patch(&mut app, json!([task("t1", Some(3)), task("t2", None)]), json!([]));
         assert_eq!(app.page_run_action("audio/review/"), None);
-        app.state.plugin_registrations.get_mut("audio").unwrap().views.push(serde_json::from_value(
-            json!({"id":"review","title":"Review","data":{"jobs":"tasks"},"spec":{"sections":[]}})).unwrap());
+        tasks_primary(&mut app);
         assert_eq!(app.page_run_action("audio/review/"), Some(("footer/primary", PageRunPhase::Running)));
         let mut intents = Vec::new();
-        app.stop_page_run("audio/review/", &mut intents);
+        intents.extend(stop(&mut app, "audio/review/"));
         app.handle_hit_action("view:cancel_slot", r#"["t2","slot-01"]"#, &mut intents);
         assert_eq!(intents, [("t1", None), ("t2", Some("slot-01"))].map(|(task_id, slot)| ClientIntent::CancelGlobalPluginTask {
             plugin_id: "audio".into(), task_id: task_id.into(), slot_id: slot.map(str::to_owned) }));
@@ -839,10 +1115,10 @@ mod tests {
         assert!(view_reply(&mut app, asked.remove(0), 200, json!({"active_tasks":[],"recent_receipts":[receipt("t1")]})).is_empty());
         assert_eq!(app.next_task_read(), None);
         // A repeated submit can answer with a task that already ended.
-        app.page_runs.insert("audio/review/".into(), PageRun::Task { plugin: "audio".into(), action: String::new(),
-            op: "again".into(), id: None, stop: false, resend: None, queued: false });
+        app.task_runs.push(TaskRun { plugin: "audio".into(), instance: "audio/review/".into(), action: String::new(),
+            op: "again".into(), id: None, stop: false, resend: None });
         reply(&mut app, "again", 200, json!({"task_id":"t9","status":"done"}));
-        assert_eq!((app.page_runs.len(), asks(&mut app).len()), (0, 1));
+        assert_eq!((app.task_runs.len(), asks(&mut app).len()), (0, 1));
 
         // Without a conversation nothing streams, so the page reads until the task ends.
         let mut app = self::app();

@@ -202,6 +202,7 @@ impl Draw<'_, '_> {
             page: self.page, pal: self.pal, measure: self.measure, doc: Arc::clone(&self.doc), local: self.local,
             instance: self.instance.clone(), body: self.body, page_body: self.page_body, menu: None, title: self.title.clone(),
             picker: None, item_title: None, plugin_title: self.plugin_title, in_scroll_column: self.in_scroll_column,
+            primary_run: self.primary_run, stop_drawn: self.stop_drawn, stop_payload: self.stop_payload.clone(),
             canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, compact_stage: self.compact_stage, solo_stage: false,
         };
         nodes.iter().enumerate().fold(0.0, |height, (i, node)|

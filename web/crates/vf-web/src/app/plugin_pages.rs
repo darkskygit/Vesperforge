@@ -271,7 +271,8 @@ impl VfWebApp {
         self.plugin_views.buffered.retain(|id, _| enabled.contains(id));
         self.plugin_views.pages.retain(|id, _| enabled.contains(id));
         self.plugin_views.task_reads.retain(|id, _| enabled.contains(id));
-        self.page_runs.retain(|_, run| !matches!(run, super::plugin_runs::PageRun::Task { plugin, .. } if !enabled.contains(plugin)));
+        self.task_runs.retain(|run| enabled.contains(&run.plugin));
+        self.cancelling_tasks.retain(|(plugin, _)| enabled.contains(plugin));
         self.global.unread_plugin_done.retain(|id| enabled.contains(id));
         if self.plugin_views.confirmation.as_ref().is_some_and(|c| !enabled.contains(&c.call.plugin)) {
             self.plugin_views.confirmation = None;
@@ -433,6 +434,7 @@ impl VfWebApp {
             }
         }
         self.plugin_views.anchor = None;
+        super::plugin_runs::flush_pending_task_stops(&mut self.task_runs, &mut self.cancelling_tasks, &mut self.frame_intents);
         if !self.page_frame.receipts { return; }
         let Some(plugin) = self.active_plugin().map(str::to_owned) else { return; };
         let global = self.global.route.is_some();

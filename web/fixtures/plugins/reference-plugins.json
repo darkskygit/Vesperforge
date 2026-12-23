@@ -55008,6 +55008,7 @@
               "width": 1024
             }
           ],
+          "op_id": "fixture-create-running",
           "session_uid": "studio-fixture",
           "stage": "denoising",
           "started_ms": 100,

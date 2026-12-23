@@ -4068,6 +4068,20 @@ async fn global_tasks_queue_in_order_without_writing_to_any_chat() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_global_task_view_carries_the_submission_operation_id() {
+    let Some(home) = Global::home("a_global_task_view_carries_the_submission_operation_id") else { return };
+    let host = Global::start(home, Arc::default());
+    host.hold_after(0);
+    let (status, task) = host.submit("op-view", 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = host.view(Some(1)).await;
+    assert_eq!(view["active_tasks"][0]["task_id"], task["task_id"]);
+    assert_eq!(view["active_tasks"][0]["op_id"], "op-view");
+    host.finish().await;
+    host.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cancelled_and_restarted_global_task_keeps_its_finished_images() {
     let Some(home) = Global::home("a_cancelled_and_restarted_global_task_keeps_its_finished_images") else { return };
     let host = Global::start(home.join("state"), Arc::default());

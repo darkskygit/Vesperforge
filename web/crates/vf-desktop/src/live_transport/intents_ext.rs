@@ -641,7 +641,9 @@ impl LiveTransport {
                 g,
                 "task",
                 plugin_id.clone(),
-                task_id.clone(),
+                slot_id
+                    .as_ref()
+                    .map_or_else(|| task_id.clone(), |slot| format!("{task_id}/{slot}")),
                 "POST",
                 &format!(
                     "{}/tasks/{}/cancel",
