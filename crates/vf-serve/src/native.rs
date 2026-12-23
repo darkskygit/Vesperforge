@@ -28,7 +28,7 @@ use tokenizers::Tokenizer;
 use vesperforge::{
     chat::{Chat, CliResult, GenerationDefaults},
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore, MemoryStore},
-    session_cache::{CacheScope, SessionCache},
+    session_cache::{BlockChain, CacheScope, Domain, SessionCache},
     dialect::{
         self, AssistantTurn, Codec, ContentPart, ControlIds, Dialect, DialectKind, HistoryItem,
         RenderOptions, ToolCallItem, ToolDef,
@@ -201,6 +201,11 @@ impl MemoryContextStore {
         Self { store: MemoryStore::process(limit_bytes), scopes: Mutex::default() }
     }
 
+    #[cfg(test)]
+    fn isolated(limit_bytes: u64) -> Self {
+        Self { store: MemoryStore::new(limit_bytes), scopes: Mutex::default() }
+    }
+
     pub fn store(&self) -> &Arc<MemoryStore> {
         &self.store
     }
@@ -368,6 +373,51 @@ const MAX_VIDEO_TOKENS_PER_PAIR_DEFAULT: usize = 256;
 const MAX_VIDEO_TOKENS_TOTAL: usize = 4_096;
 const MAX_REQUEST_VISUAL_TOKENS: usize = 16_384;
 
+fn prompt_fingerprint(tokens: &[u32]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325_u64 ^ (tokens.len() as u64);
+    let mut h2 = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul((tokens.len() as u64).wrapping_add(1));
+    for &tok in tokens {
+        let v = u64::from(tok);
+        h1 = (h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(13).wrapping_add(v.wrapping_mul(0x517c_c1b7_2722_0a95));
+    }
+    (h1, h2)
+}
+
+struct CachedProbeChains {
+    token: u64,
+    loaded_gen: u64,
+    plan: Plan,
+    mtp: bool,
+    prompt_len: usize,
+    prompt_fingerprint: (u64, u64),
+    canonical: Domain,
+    ragged: Domain,
+    canonical_chain: BlockChain,
+    ragged_chain: BlockChain,
+}
+
+#[derive(Default)]
+struct ProbeChainCache {
+    next_token: u64,
+    entries: HashMap<usize, CachedProbeChains>,
+}
+
+struct ProbeCacheGuard {
+    cache: Arc<Mutex<ProbeChainCache>>,
+    key: usize,
+    token: u64,
+}
+
+impl Drop for ProbeCacheGuard {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.entries.get(&self.key).is_some_and(|entry| entry.token == self.token) {
+            cache.entries.remove(&self.key);
+        }
+    }
+}
+
 pub struct NativeText {
     config: TextModelConfig,
     revision: u64,
@@ -383,6 +433,7 @@ pub struct NativeText {
     vision_active: Arc<AtomicBool>,
     decode_gate: Arc<ImageDecodeGate>,
     decoded_cache: Arc<Mutex<DecodedInputCache>>,
+    probe_cache: Arc<Mutex<ProbeChainCache>>,
     vocab: OnceLock<Arc<Vocabulary>>,
     vocab_size: usize,
     lane_base_bytes: u64,
@@ -1115,6 +1166,7 @@ impl NativeText {
             vision_active,
             decode_gate: Arc::new(ImageDecodeGate::new(4, 64 * 1024 * 1024)),
             decoded_cache: Arc::new(Mutex::new(DecodedInputCache::new(32))),
+            probe_cache: Arc::new(Mutex::new(ProbeChainCache::default())),
             vocab: OnceLock::new(),
             vocab_size,
             lane_base_bytes,
@@ -2304,134 +2356,7 @@ impl TextEngineBackend for NativeText {
     }
 
     fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
-        let Rendered {
-            ids,
-            count,
-            limit,
-            size,
-            tools,
-            tools_enabled,
-            strict_tools,
-            starts_in_reasoning,
-            reasoning_prefix,
-            media,
-        } = self.render(request)?;
-        let has_media = !media.is_empty();
-
-        let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
-        let generic_thinking = self.dialect.is_none()
-            && (matches!(think_ids, (Some(_), Some(_)))
-                || self.chat.template_source().is_some_and(|template| template.contains(THINK_OPEN) && template.contains(THINK_CLOSE)));
-        let generic_prefix = generic_thinking && self.chat.tokenizer.decode(&ids[ids.len().saturating_sub(32)..], false)
-            .is_ok_and(|text| text.trim_end().ends_with(THINK_OPEN));
-        let json_reasoning = if generic_thinking {
-            JsonReasoning::ThinkTags { starts_in_reasoning: generic_prefix, open: think_ids.0, close: think_ids.1 }
-        } else if starts_in_reasoning {
-            JsonReasoning::DialectPrefix
-        } else {
-            JsonReasoning::None
-        };
-
-        let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
-        let terminal = stop_rules.terminal_ids();
-        let grammar_spec = grammar_spec(request, &tools, strict_tools, starts_in_reasoning)?;
-        let grammar = grammar_spec
-            .map(|spec| {
-                Grammar::compile_with_reasoning(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal, json_reasoning)
-                    .map(Arc::new)
-            })
-            .transpose()
-            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
-        let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
-        let reasoning_prefix_tokens = reasoning_prefix.len() as u64;
-        let parser = self.dialect.as_ref().map(|dialect| {
-            StreamParser::new(ParserConfig {
-                dialect: dialect.clone(),
-                tools: if tools_enabled { tools } else { Vec::new() },
-                starts_in_reasoning,
-                reasoning_prefix,
-                parallel_tool_calls: request.parallel_tool_calls,
-                tools_enabled,
-                call_id_prefix: tool_call_prefix(),
-            })
-        });
-
-        let loaded_snapshot = self.loaded_lane();
-        let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(layout, _, _)| *layout), size);
-        if has_media
-            && let Some(spec) = self.active_vision_spec()
-        {
-            let vit_scratch = media
-                .iter()
-                .map(|m| spec.transient_vit_scratch_bytes(m.input.rows, m.input.grid_thw[0]))
-                .max()
-                .unwrap_or(0);
-            budget.base = budget.base.saturating_add(vit_scratch);
-        }
-        let (plan, mtp, snapshots) =
-            if let Some((layout, width, streaming)) = loaded_snapshot {
-                let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy, has_media)?;
-                // A changed checkpoint is an error here, never a snapshot miss.
-                streaming.verify().map_err(|error| weights_changed(&error))?;
-                let snapshots = if has_media {
-                    None
-                } else {
-                    let cache = request.context_store.session_scope(&request.scope);
-                    self.pick_snapshot(layout, &streaming, plan, mtp, &ids, cache)
-                };
-                (plan, mtp, snapshots)
-            } else {
-                // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
-                // binding to Phase C `finalize_loaded` after admission loads the model.
-                (vesperforge::precision::Plan::EXACT, false, None)
-            };
-        let constraint = grammar.map(Constraint::new);
-        let readout = Readout {
-            mask: constraint.as_ref().map(Constraint::mask),
-            spec: request.sampling.clone(),
-        };
-        let chat = self.chat.clone();
-        let decoder = Decoder::new(chat.clone(), |chat| {
-            let mut decoder = chat.tokenizer.decode_stream(true);
-            Box::new(move |id| decoder.step(id))
-        });
-        Ok(PreparedText {
-            lane: LaneSpec {
-                open: SessionOpen {
-                    prompt: ids,
-                    context: Some(budget.reserve(count) as usize),
-                    stop_ids: terminal,
-                    mode: self.precision,
-                    plan,
-                    mtp,
-                    snapshots,
-                    media,
-                },
-                readout,
-                limit,
-            },
-            budget,
-            run: Box::new(NativeRun {
-                revision: self.revision,
-                chat,
-                decoder,
-                parser,
-                think_parser: generic_thinking.then(|| (ThinkParser::new(generic_prefix), think_ids)),
-                reasoning_prefix_tokens,
-                inkling_controls: self.dialect.as_ref()
-                    .filter(|dialect| dialect.kind == DialectKind::Inkling2)
-                    .map(|dialect| dialect.ids.clone()),
-                constraint,
-                stop_rules,
-                id: request.id.clone(),
-                input_tokens: count,
-                cached_tokens: 0,
-                tip: None,
-                limit,
-                tokens: Vec::new(),
-                text: String::new(),
-            }),
-        })
+        self.prepare_inner(request)
     }
 
     fn finalize_loaded(
@@ -2441,7 +2366,7 @@ impl TextEngineBackend for NativeText {
         context_store: &dyn ContextStoreBackend,
         prepared: &mut PreparedText,
     ) -> Result<()> {
-        let (layout, width, streaming) = self.loaded_lane().ok_or_else(unavailable)?;
+        let (loaded_gen, layout, width, streaming) = self.loaded_lane_with_gen().ok_or_else(unavailable)?;
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
             && prepared.lane.readout.mask.is_none();
@@ -2449,11 +2374,30 @@ impl TextEngineBackend for NativeText {
         let (plan, mtp) = self.lane_plan(layout, width, &prepared.budget, greedy, has_media)?;
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
+        let prompt_key = prepared.lane.open.prompt.as_ptr() as usize;
+        let had_snapshots = prepared.lane.open.snapshots.is_some();
+        let cached = self.probe_cache.lock().unwrap().entries.remove(&prompt_key);
         prepared.lane.open.snapshots = if has_media {
             None
         } else {
             let cache = context_store.session_scope(scope);
-            self.pick_snapshot(layout, &streaming, plan, mtp, &prepared.lane.open.prompt, cache)
+            let reusable = cached.filter(|entry| {
+                had_snapshots
+                    && entry.loaded_gen == loaded_gen
+                    && entry.plan == plan
+                    && entry.mtp == mtp
+                    && entry.prompt_len == prepared.lane.open.prompt.len()
+                    && entry.prompt_fingerprint == prompt_fingerprint(&prepared.lane.open.prompt)
+            });
+            self.pick_snapshot_reusing(
+                layout,
+                &streaming,
+                plan,
+                mtp,
+                &prepared.lane.open.prompt,
+                cache,
+                reusable,
+            )
         };
         Ok(())
     }
@@ -2535,6 +2479,180 @@ fn grammar_spec(
 }
 
 impl NativeText {
+    fn prepare_inner(&self, request: &TextRequest) -> Result<PreparedText> {
+        let Rendered {
+            ids,
+            count,
+            limit,
+            size,
+            tools,
+            tools_enabled,
+            strict_tools,
+            starts_in_reasoning,
+            reasoning_prefix,
+            media,
+        } = self.render(request)?;
+        let has_media = !media.is_empty();
+
+        let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
+        let generic_thinking = self.dialect.is_none()
+            && (matches!(think_ids, (Some(_), Some(_)))
+                || self.chat.template_source().is_some_and(|template| template.contains(THINK_OPEN) && template.contains(THINK_CLOSE)));
+        let generic_prefix = generic_thinking && self.chat.tokenizer.decode(&ids[ids.len().saturating_sub(32)..], false)
+            .is_ok_and(|text| text.trim_end().ends_with(THINK_OPEN));
+        let json_reasoning = if generic_thinking {
+            JsonReasoning::ThinkTags { starts_in_reasoning: generic_prefix, open: think_ids.0, close: think_ids.1 }
+        } else if starts_in_reasoning {
+            JsonReasoning::DialectPrefix
+        } else {
+            JsonReasoning::None
+        };
+
+        let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
+        let terminal = stop_rules.terminal_ids();
+        let grammar_spec = grammar_spec(request, &tools, strict_tools, starts_in_reasoning)?;
+        let grammar = grammar_spec
+            .map(|spec| {
+                Grammar::compile_with_reasoning(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal, json_reasoning)
+                    .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+        let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
+        let reasoning_prefix_tokens = reasoning_prefix.len() as u64;
+        let parser = self.dialect.as_ref().map(|dialect| {
+            StreamParser::new(ParserConfig {
+                dialect: dialect.clone(),
+                tools: if tools_enabled { tools } else { Vec::new() },
+                starts_in_reasoning,
+                reasoning_prefix,
+                parallel_tool_calls: request.parallel_tool_calls,
+                tools_enabled,
+                call_id_prefix: tool_call_prefix(),
+            })
+        });
+
+        let loaded_snapshot = self.loaded_lane_with_gen();
+        let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(_, layout, _, _)| *layout), size);
+        if has_media
+            && let Some(spec) = self.active_vision_spec()
+        {
+            let vit_scratch = media
+                .iter()
+                .map(|m| spec.transient_vit_scratch_bytes(m.input.rows, m.input.grid_thw[0]))
+                .max()
+                .unwrap_or(0);
+            budget.base = budget.base.saturating_add(vit_scratch);
+        }
+        let mut probe_guard = None;
+        let (plan, mtp, snapshots) =
+            if let Some((loaded_gen, layout, width, streaming)) = loaded_snapshot {
+                let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy, has_media)?;
+                // A changed checkpoint is an error here, never a snapshot miss.
+                streaming.verify().map_err(|error| weights_changed(&error))?;
+                let snapshots = if has_media {
+                    None
+                } else {
+                    let cache = request.context_store.session_scope(&request.scope);
+                    let mut canonical_chain = BlockChain::default();
+                    let mut ragged_chain = BlockChain::default();
+                    let snapshots = self.pick_snapshot_with_chains(
+                        layout,
+                        &streaming,
+                        plan,
+                        mtp,
+                        &ids,
+                        cache,
+                        &mut canonical_chain,
+                        &mut ragged_chain,
+                    );
+                    if let Some(ref snap) = snapshots
+                        && !ids.is_empty()
+                    {
+                        let key = ids.as_ptr() as usize;
+                        let mut guard = self.probe_cache.lock().unwrap();
+                        guard.next_token = guard.next_token.wrapping_add(1);
+                        let token = guard.next_token;
+                        guard.entries.insert(
+                            key,
+                            CachedProbeChains {
+                                token,
+                                loaded_gen,
+                                plan,
+                                mtp,
+                                prompt_len: ids.len(),
+                                prompt_fingerprint: prompt_fingerprint(&ids),
+                                canonical: snap.canonical.clone(),
+                                ragged: snap.ragged.clone(),
+                                canonical_chain,
+                                ragged_chain,
+                            },
+                        );
+                        probe_guard = Some(ProbeCacheGuard {
+                            cache: Arc::clone(&self.probe_cache),
+                            key,
+                            token,
+                        });
+                    }
+                    snapshots
+                };
+                (plan, mtp, snapshots)
+            } else {
+                // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
+                // binding to Phase C `finalize_loaded` after admission loads the model.
+                (vesperforge::precision::Plan::EXACT, false, None)
+            };
+        let constraint = grammar.map(Constraint::new);
+        let readout = Readout {
+            mask: constraint.as_ref().map(Constraint::mask),
+            spec: request.sampling.clone(),
+        };
+        let chat = self.chat.clone();
+        let decoder = Decoder::new(chat.clone(), |chat| {
+            let mut decoder = chat.tokenizer.decode_stream(true);
+            Box::new(move |id| decoder.step(id))
+        });
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: ids,
+                    context: Some(budget.reserve(count) as usize),
+                    stop_ids: terminal,
+                    mode: self.precision,
+                    plan,
+                    mtp,
+                    snapshots,
+                    media,
+                },
+                readout,
+                limit,
+            },
+            budget,
+            run: Box::new(NativeRun {
+                revision: self.revision,
+                chat,
+                vocab: self.vocab.get().cloned(),
+                _probe_guard: probe_guard,
+                decoder,
+                parser,
+                think_parser: generic_thinking.then(|| (ThinkParser::new(generic_prefix), think_ids)),
+                reasoning_prefix_tokens,
+                inkling_controls: self.dialect.as_ref()
+                    .filter(|dialect| dialect.kind == DialectKind::Inkling2)
+                    .map(|dialect| dialect.ids.clone()),
+                constraint,
+                stop_rules,
+                id: request.id.clone(),
+                input_tokens: count,
+                cached_tokens: 0,
+                tip: None,
+                limit,
+                tokens: Vec::new(),
+                text: String::new(),
+            }),
+        })
+    }
+
     fn active_vision_spec(&self) -> Option<&VisionSpec> {
         self.vision_active
             .load(Ordering::Relaxed)
@@ -2773,12 +2891,15 @@ impl NativeText {
     }
 
     fn loaded_lane(&self) -> Option<(TextLayout, usize, StreamingWeights)> {
-        self.loaded
-            .read()
-            .unwrap()
+        self.loaded_lane_with_gen().map(|(_, layout, width, streaming)| (layout, width, streaming))
+    }
+
+    fn loaded_lane_with_gen(&self) -> Option<(u64, TextLayout, usize, StreamingWeights)> {
+        let guard = self.loaded.read().unwrap();
+        guard
             .1
             .as_ref()
-            .map(|meta| (meta.layout, meta.width, meta.streaming_weights.clone()))
+            .map(|meta| (guard.0, meta.layout, meta.width, meta.streaming_weights.clone()))
     }
 
     /// Memory of one lane of `size` tokens, on the loaded layout when there is one.
@@ -2832,6 +2953,65 @@ impl NativeText {
         ids: &[u32],
         cache: Option<CacheScope>,
     ) -> Option<Snapshots> {
+        let mut canonical_chain = BlockChain::default();
+        let mut ragged_chain = BlockChain::default();
+        self.pick_snapshot_with_chains(
+            layout,
+            streaming,
+            plan,
+            mtp,
+            ids,
+            cache,
+            &mut canonical_chain,
+            &mut ragged_chain,
+        )
+    }
+
+    fn pick_snapshot_reusing(
+        &self,
+        layout: TextLayout,
+        streaming: &StreamingWeights,
+        plan: Plan,
+        mtp: bool,
+        ids: &[u32],
+        cache: Option<CacheScope>,
+        cached: Option<CachedProbeChains>,
+    ) -> Option<Snapshots> {
+        let Some(weights) = layout.source_weight_fingerprint() else {
+            return None;
+        };
+        let canonical = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, false);
+        let ragged = layout.session_cache_domain_for_mode(weights, plan, self.precision, mtp, true);
+        let (mut canonical_chain, mut ragged_chain) = match cached {
+            Some(entry) if entry.canonical == canonical && entry.ragged == ragged => {
+                (entry.canonical_chain, entry.ragged_chain)
+            }
+            _ => (BlockChain::default(), BlockChain::default()),
+        };
+        self.pick_snapshot_with_chains(
+            layout,
+            streaming,
+            plan,
+            mtp,
+            ids,
+            cache,
+            &mut canonical_chain,
+            &mut ragged_chain,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_snapshot_with_chains(
+        &self,
+        layout: TextLayout,
+        streaming: &StreamingWeights,
+        plan: Plan,
+        mtp: bool,
+        ids: &[u32],
+        cache: Option<CacheScope>,
+        canonical_chain: &mut BlockChain,
+        ragged_chain: &mut BlockChain,
+    ) -> Option<Snapshots> {
         let vision_pads: Vec<u32> = self
             .active_vision_spec()
             .map_or_else(Vec::new, |spec| spec.vision_pad_tokens().to_vec());
@@ -2849,8 +3029,8 @@ impl NativeText {
                 let boundaries = layout.prefill_boundaries(ids.len());
                 let picked = text_engine::pick_snapshot(
                     self.precision,
-                    scope.probe(&canonical, ids, &boundaries),
-                    || scope.probe_ragged(&canonical, &ragged, ids, &boundaries),
+                    scope.probe_with_chain(&canonical, canonical_chain, ids, &boundaries),
+                    || scope.probe_ragged_with_chains(&canonical, &ragged, canonical_chain, ragged_chain, ids, &boundaries),
                     |plan| plan.end,
                 );
                 Snapshots {
@@ -3162,6 +3342,8 @@ self_cell::self_cell! {
 struct NativeRun {
     revision: u64,
     chat: Arc<Chat>,
+    vocab: Option<Arc<Vocabulary>>,
+    _probe_guard: Option<ProbeCacheGuard>,
     decoder: Decoder,
     parser: Option<StreamParser>,
     think_parser: Option<(ThinkParser, (Option<u32>, Option<u32>))>,
@@ -3317,8 +3499,14 @@ impl TextRun for NativeRun {
         let mut events = Vec::new();
         let mut parser_stop = None;
         if let Some(parser) = self.parser.as_mut() {
-            let raw = self.chat.tokenizer.raw_token_bytes(token).unwrap_or_default();
-            if parser.push(token, &raw) == Step::StopAfterFirstCall {
+            let owned;
+            let raw: &[u8] = if let Some(vocab) = &self.vocab {
+                vocab.token_bytes(token).unwrap_or(&[])
+            } else {
+                owned = self.chat.tokenizer.raw_token_bytes(token).unwrap_or_default();
+                &owned
+            };
+            if parser.push(token, raw) == Step::StopAfterFirstCall {
                 parser_stop = Some(StopReason::ToolCalls);
             } else if parser.hit_literal_stop() {
                 parser_stop = Some(StopReason::StopSequence);
@@ -5785,6 +5973,8 @@ fn native_requested_stop_token_ends_before_parsing_or_visible_output() {
     let mut run = NativeRun {
         revision: 0,
         chat: chat.clone(),
+        vocab: None,
+        _probe_guard: None,
         decoder,
         parser: None,
         think_parser: None,
@@ -5865,6 +6055,8 @@ async fn incomplete_tools_fail_at_eos_and_finish_at_token_or_memory_limits() {
         let mut run = NativeRun {
             revision: 0,
             chat: chat.clone(),
+            vocab: None,
+            _probe_guard: None,
             decoder,
             parser: Some(parser()),
             think_parser: None,
@@ -6209,6 +6401,8 @@ mod gguf_tests {
         let mut run = NativeRun {
             revision: 0,
             chat: model.chat.clone(),
+            vocab: None,
+            _probe_guard: None,
             decoder,
             parser: None,
             think_parser: None,
@@ -7613,6 +7807,136 @@ mod cache_probe_tests {
                 assert_eq!(ready_reuse(&native, &ContextScope::Durable, store.as_ref()), expected, "{case}");
             }
         }
+    }
+
+    #[test]
+    fn prepare_retained_protects_prefix_across_memory_reclaim_and_reuses_chains_in_finalize_loaded() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Auto);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let ctx = Arc::new(MemoryContextStore::isolated(1 << 26));
+        let store: Arc<dyn ContextStoreBackend> = ctx.clone();
+        let scope = store.session_scope(&ContextScope::Durable).unwrap();
+
+        let make_prompt = |offset: usize| {
+            (0..1100)
+                .map(|i| format!("token{}", 9 + (i + offset) % 200))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let make_req = |text: String| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: store.clone(),
+            id: "reclaim-probe".into(),
+            model: native.models().remove(0),
+            input: json!(text),
+            instructions: None,
+            reasoning: Value::Null,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            generate: true,
+        };
+
+        let req_a = make_req(make_prompt(0));
+        let req_b = make_req(make_prompt(17));
+        let prep_a = native.prepare(req_a.clone()).unwrap();
+        let prep_b = native.prepare(req_b.clone()).unwrap();
+        let ids_a = prep_a.lane.open.prompt.clone();
+        let ids_b = prep_b.lane.open.prompt.clone();
+        let canonical = prep_a.lane.open.snapshots.as_ref().unwrap().canonical.clone();
+        let (layout, _, _) = native.loaded_lane().unwrap();
+        let boundaries_a = layout.prefill_boundaries(ids_a.len());
+        let boundaries_b = layout.prefill_boundaries(ids_b.len());
+        let end_a = boundaries_a[1];
+        let end_b = boundaries_b[1];
+        drop(prep_a);
+        drop(prep_b);
+
+        // Store older session A first, then newer session B so A starts as the LRU victim.
+        assert!(scope.store(&canonical, &ids_a, end_a, export(end_a)).is_some());
+        let bytes_one = ctx.store().stats().bytes;
+        assert!(bytes_one > 0);
+        assert!(scope.store(&canonical, &ids_b, end_b, export(end_b)).is_some());
+        assert!(ctx.store().stats().bytes >= bytes_one * 2);
+
+        // Phase A refreshes A's MRU ahead of B and caches the derived BlockChain for Phase C.
+        let mut retained_a = native.prepare_retained(&req_a).unwrap();
+        assert_eq!(
+            retained_a.lane.open.snapshots.as_ref().unwrap().plan.as_ref().unwrap().0.end,
+            end_a,
+        );
+        assert_eq!(native.probe_cache.lock().unwrap().entries.len(), 1);
+
+        // Admission pressure reclaims one snapshot's worth of memory: B is evicted, A survives.
+        let reclaimed = ctx.store().reclaim(bytes_one);
+        assert!(reclaimed >= bytes_one);
+        assert!(scope.probe(&canonical, &ids_b, &boundaries_b).is_none());
+
+        // Phase C consumes the cached BlockChain without rehashing and still binds A's prefix.
+        native.finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut retained_a).unwrap();
+        assert!(native.probe_cache.lock().unwrap().entries.is_empty());
+        let final_end = retained_a.lane.open.snapshots.unwrap().plan.map_or(0, |(plan, _)| plan.end);
+        assert_eq!(final_end, end_a);
+    }
+
+    #[test]
+    fn finalize_loaded_recomputes_when_prompt_mutated_in_place() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Auto);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let ctx = Arc::new(MemoryContextStore::isolated(1 << 26));
+        let store: Arc<dyn ContextStoreBackend> = ctx.clone();
+        let scope = store.session_scope(&ContextScope::Durable).unwrap();
+
+        let make_req = |text: String| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: store.clone(),
+            id: "mutate-probe".into(),
+            model: native.models().remove(0),
+            input: json!(text),
+            instructions: None,
+            reasoning: Value::Null,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            generate: true,
+        };
+        let req_a = make_req(prompt());
+        let prep_a = native.prepare(req_a.clone()).unwrap();
+        let ids_a = prep_a.lane.open.prompt.clone();
+        let canonical = prep_a.lane.open.snapshots.as_ref().unwrap().canonical.clone();
+        let (layout, _, _) = native.loaded_lane().unwrap();
+        let boundaries = layout.prefill_boundaries(ids_a.len());
+        let end = boundaries[1];
+        drop(prep_a);
+
+        // Build an alternate prompt of identical length with distinct tokens in block 0.
+        let mut ids_b = ids_a.clone();
+        for token in ids_b.iter_mut().take(32) {
+            *token = token.wrapping_add(1);
+        }
+        assert_ne!(ids_a, ids_b);
+        let tip_a = scope.store(&canonical, &ids_a, end, export(end)).unwrap();
+        let tip_b = scope.store(&canonical, &ids_b, end, export(end)).unwrap();
+        assert_ne!(tip_a, tip_b);
+
+        let mut retained = native.prepare_retained(&req_a).unwrap();
+        let orig_ptr = retained.lane.open.prompt.as_ptr();
+        assert_eq!(retained.lane.open.snapshots.as_ref().unwrap().plan.as_ref().unwrap().0.tip, tip_a);
+
+        // Mutate prompt tokens in place without reallocating so pointer and length are unchanged.
+        retained.lane.open.prompt.copy_from_slice(&ids_b);
+        assert_eq!(retained.lane.open.prompt.as_ptr(), orig_ptr);
+
+        native.finalize_loaded("probe", &ContextScope::Durable, store.as_ref(), &mut retained).unwrap();
+        let final_plan = retained.lane.open.snapshots.unwrap().plan.unwrap().0;
+        assert_eq!(final_plan.end, end);
+        assert_eq!(final_plan.tip, tip_b);
     }
 
     #[tokio::test]

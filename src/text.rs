@@ -4527,20 +4527,29 @@ impl TextModel {
             }
         }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
-        let mut prev_seen: Vec<Option<Vec<u32>>> = Vec::new();
+        let mut prev_seen = [None::<SeenUndo>; MAX_DEEPSEEK_DECODE_LANES];
         if let Some(sampling) = sampling {
-            prev_seen.reserve(lanes.len());
-            for ((session, token), &(spec, _)) in lanes.iter_mut().zip(sampling) {
+            for (slot, ((session, token), &(spec, _))) in
+                prev_seen[..width].iter_mut().zip(lanes.iter_mut().zip(sampling))
+            {
                 if spec.presence_penalty != 0.0 {
-                    prev_seen.push(Some(session.seen_output_words.clone()));
-                    session.record_seen_output_token(*token);
-                } else {
-                    prev_seen.push(None);
+                    *slot = session.record_seen_output_token_undo(*token);
                 }
             }
             for ((session, _), &(spec, mask)) in lanes.iter().zip(sampling) {
                 let lane_seen = session.seen_output_slice(spec);
-                params.push(session.sampling_params(spec, session.consumed as u64 + 1, mask, lane_seen)?);
+                let lane_params = match session.sampling_params(spec, session.consumed as u64 + 1, mask, lane_seen) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        for ((s, _), undo) in lanes.iter_mut().zip(prev_seen[..width].iter().copied()) {
+                            if let Some(undo) = undo {
+                                s.undo_seen_output_token(undo);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+                params.push(lane_params);
                 masks.push(mask.map_or(std::ptr::null(), <[u32]>::as_ptr));
                 mask_words.push(mask.map_or(0, <[u32]>::len));
                 seen.push(lane_seen.map_or(std::ptr::null(), <[u32]>::as_ptr));
@@ -4574,9 +4583,9 @@ impl TextModel {
             }
         });
         if let Err(err) = call_result {
-            for ((session, _), prev) in lanes.iter_mut().zip(prev_seen) {
-                if let Some(prev) = prev {
-                    session.seen_output_words = prev;
+            for ((session, _), undo) in lanes.iter_mut().zip(prev_seen[..width].iter().copied()) {
+                if let Some(undo) = undo {
+                    session.undo_seen_output_token(undo);
                 }
             }
             return Err(err);
@@ -4586,8 +4595,8 @@ impl TextModel {
                 session.consumed += 1;
                 session.next_position += 1;
                 session.ready = true;
-            } else if let Some(Some(prev)) = prev_seen.get_mut(idx).map(Option::take) {
-                session.seen_output_words = prev;
+            } else if let Some(undo) = prev_seen[idx].take() {
+                session.undo_seen_output_token(undo);
             }
         }
         Ok((output, ok))
@@ -5211,6 +5220,37 @@ impl TextLayout {
     /// The start of the last chunk of a `len`-token prefill when a snapshot can end there.
     pub fn snapshot_point(&self, len: usize) -> Option<usize> {
         self.prefill_boundaries(len).last().copied().filter(|&at| self.schedule.end(at, len) == len)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeenUndo {
+    was_empty: bool,
+    word_idx: usize,
+    prev_word: u32,
+}
+
+fn record_seen_bit_undo(words_buf: &mut Vec<u32>, vocab_size: usize, token_id: u32) -> Option<SeenUndo> {
+    let id = token_id as usize;
+    if id >= vocab_size {
+        return None;
+    }
+    let was_empty = words_buf.is_empty();
+    let words = vocab_size.div_ceil(32);
+    if words_buf.len() != words {
+        words_buf.resize(words, 0);
+    }
+    let word_idx = id >> 5;
+    let prev_word = words_buf[word_idx];
+    words_buf[word_idx] = prev_word | (1u32 << (id & 31));
+    Some(SeenUndo { was_empty, word_idx, prev_word })
+}
+
+fn undo_seen_bit(words_buf: &mut Vec<u32>, undo: SeenUndo) {
+    if undo.was_empty {
+        words_buf.clear();
+    } else if let Some(slot) = words_buf.get_mut(undo.word_idx) {
+        *slot = undo.prev_word;
     }
 }
 
@@ -6736,16 +6776,12 @@ impl TextSession<'_> {
         Ok(next_token)
     }
 
-    fn record_seen_output_token(&mut self, token_id: u32) {
-        let id = token_id as usize;
-        if id >= self.model.vocab_size {
-            return;
-        }
-        let words = self.model.vocab_size.div_ceil(32);
-        if self.seen_output_words.len() != words {
-            self.seen_output_words.resize(words, 0);
-        }
-        self.seen_output_words[id >> 5] |= 1u32 << (id & 31);
+    fn record_seen_output_token_undo(&mut self, token_id: u32) -> Option<SeenUndo> {
+        record_seen_bit_undo(&mut self.seen_output_words, self.model.vocab_size, token_id)
+    }
+
+    fn undo_seen_output_token(&mut self, undo: SeenUndo) {
+        undo_seen_bit(&mut self.seen_output_words, undo);
     }
 
     fn seen_output_slice(&self, spec: &SamplingSpec) -> Option<&[u32]> {
@@ -6773,10 +6809,8 @@ impl TextSession<'_> {
         let abs_pos = self.consumed as u64 + 1;
         let expected_seen = (spec.presence_penalty != 0.0).then_some(self.model.vocab_size.div_ceil(32));
         self.validate_sampling_inputs(spec, abs_pos, mask, expected_seen)?;
-        let prev_seen = if spec.presence_penalty != 0.0 {
-            let prev = self.seen_output_words.clone();
-            self.record_seen_output_token(token_id);
-            Some(prev)
+        let undo = if spec.presence_penalty != 0.0 {
+            self.record_seen_output_token_undo(token_id)
         } else {
             None
         };
@@ -6786,8 +6820,8 @@ impl TextSession<'_> {
             session.decode_with_readout(token_id, Readout::Token(&mut next_token), health, true)?;
             Ok(next_token)
         });
-        if result.is_err() && let Some(prev) = prev_seen {
-            self.seen_output_words = prev;
+        if result.is_err() && let Some(undo) = undo {
+            self.undo_seen_output_token(undo);
         }
         result
     }
@@ -9812,6 +9846,33 @@ mod tests {
             &[(&spec_retry, None), (&spec_retry, None)],
         ).unwrap().into_iter().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(got_batch, got_clean_batch);
+    }
+
+    #[test]
+    fn seen_bit_undo_restores_empty_new_and_existing_bits() {
+        let mut words: Vec<u32> = Vec::new();
+        let undo_empty = record_seen_bit_undo(&mut words, 200, 130).unwrap();
+        assert_eq!(words.len(), 7);
+        assert_eq!(words[4], 1u32 << 2);
+        undo_seen_bit(&mut words, undo_empty);
+        assert!(words.is_empty());
+
+        let _ = record_seen_bit_undo(&mut words, 200, 5).unwrap();
+        let baseline = words.clone();
+        let undo_new = record_seen_bit_undo(&mut words, 200, 130).unwrap();
+        assert_eq!(words[0], 1u32 << 5);
+        assert_eq!(words[4], 1u32 << 2);
+        undo_seen_bit(&mut words, undo_new);
+        assert_eq!(words, baseline);
+
+        let undo_existing = record_seen_bit_undo(&mut words, 200, 5).unwrap();
+        assert_eq!(words, baseline);
+        undo_seen_bit(&mut words, undo_existing);
+        assert_eq!(words, baseline);
+
+        let undo_oob = record_seen_bit_undo(&mut words, 200, 200);
+        assert!(undo_oob.is_none());
+        assert_eq!(words, baseline);
     }
 
     #[test]

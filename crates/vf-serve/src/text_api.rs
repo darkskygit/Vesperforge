@@ -232,6 +232,29 @@ fn auto() -> Value {
     json!("auto")
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> std::result::Result<usize, serde_json::Error> {
+    let mut writer = CountingWriter(0);
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0)
+}
+
 pub(crate) fn invalid(message: impl Into<String>) -> Fault {
     Fault::new("invalid_request", message)
 }
@@ -1120,10 +1143,8 @@ async fn resolve(
     };
     let capacity = app.config.max_history_bytes;
     let already = previous_ephemeral.as_ref().map_or(0, |e| e.bytes);
-    let input = request.input.clone();
-    let input_bytes = serde_json::to_vec(&input)
-        .map_err(|_| Fault::internal())?
-        .len();
+    let input = std::mem::take(&mut request.input);
+    let input_bytes = json_byte_len(&input).map_err(|_| Fault::internal())?;
     let available = capacity
         .checked_sub(already)
         .and_then(|n| n.checked_sub(input_bytes))
@@ -1138,9 +1159,7 @@ async fn resolve(
     if let Some(last) = &previous_ephemeral {
         history.extend(last.turns.iter().cloned());
     }
-    let history_bytes = serde_json::to_vec(&history)
-        .map_err(|_| Fault::internal())?
-        .len();
+    let history_bytes = json_byte_len(&history).map_err(|_| Fault::internal())?;
     if history_bytes.saturating_add(input_bytes) > capacity {
         return Err(history_limit());
     }
@@ -1424,7 +1443,7 @@ impl Execution {
                     input, output: output.completed_items(), replay: std::mem::take(replay_segments),
                     tip: *tip_block_key,
                 };
-                let turn_bytes = serde_json::to_vec(&turn).map_or(usize::MAX, |bytes| bytes.len());
+                let turn_bytes = json_byte_len(&turn).unwrap_or(usize::MAX);
                 let result = if cancel.0.is_cancelled() {
                     Err(Fault::new("request_cancelled", "The request was cancelled"))
                 } else if turn_bytes.saturating_add(history_bytes) > app.config.max_history_bytes {
@@ -1668,7 +1687,6 @@ impl Projection {
     }
 
     fn delta(&mut self, index: u32, text: String, reasoning: bool, frames: &mut Vec<Value>) {
-        let id = self.item_id(index);
         let (key, part, added, delta, index_key) = if reasoning && self.summary {
             (
                 "summary",
@@ -1694,12 +1712,15 @@ impl Projection {
                 "content_index",
             )
         };
-        let value = if reasoning {
-            json!({"id":id,"type":"reasoning","status":"in_progress","summary":[],"content":[]})
-        } else {
-            json!({"id":id,"type":"message","status":"in_progress","role":"assistant","content":[]})
-        };
-        self.add(index, value, frames);
+        if !self.items.contains_key(&index) {
+            let id = self.item_id(index);
+            let value = if reasoning {
+                json!({"id":id,"type":"reasoning","status":"in_progress","summary":[],"content":[]})
+            } else {
+                json!({"id":id,"type":"message","status":"in_progress","role":"assistant","content":[]})
+            };
+            self.add(index, value, frames);
+        }
         let item = self.items.get_mut(&index).unwrap();
         if item.closed {
             return;
@@ -1719,6 +1740,7 @@ impl Projection {
             Value::Null
         };
         append_text(&mut item.value[key][0]["text"], &text);
+        let id = item.value["id"].clone();
         if first && let Some(added) = added {
             frames.push(self.event(
                 added,
@@ -2688,5 +2710,50 @@ mod tests {
             .reserve_text(mem)
             .ok()
             .expect("lease must be freed once final-batch stalled lane ends");
+    }
+
+    #[test]
+    fn json_byte_len_matches_serde_json_to_vec_len() {
+        let samples = [
+            json!(null),
+            json!("plain text with quotes \" and unicode 中文 and newline\n"),
+            json!([{"type":"message","role":"user","content":"hello"},{"type":"message","role":"assistant","content":"world"}]),
+            json!({"nested":{"numbers":[0, -1, 3.14159, true, false, null],"empty":{}}}),
+        ];
+        for sample in &samples {
+            assert_eq!(
+                json_byte_len(sample).unwrap(),
+                serde_json::to_vec(sample).unwrap().len(),
+            );
+        }
+    }
+
+    #[test]
+    fn projection_delta_first_and_subsequent_frames_match_wire_contract() {
+        let request: Create = serde_json::from_value(json!({"model":"test","stream":true})).unwrap();
+        let mut proj = Projection::new("resp_1".into(), &request, &SamplingSpec::default());
+        let first = proj.apply(SemanticEvent::OutputTextDelta {
+            item_index: 0,
+            text: "Hel".into(),
+        });
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0]["type"], "response.output_item.added");
+        assert_eq!(first[0]["item"]["id"], "resp_1_0");
+        assert_eq!(first[1]["type"], "response.content_part.added");
+        assert_eq!(first[1]["item_id"], "resp_1_0");
+        assert_eq!(first[2]["type"], "response.output_text.delta");
+        assert_eq!(first[2]["item_id"], "resp_1_0");
+        assert_eq!(first[2]["delta"], "Hel");
+
+        let second = proj.apply(SemanticEvent::OutputTextDelta {
+            item_index: 0,
+            text: "lo".into(),
+        });
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["type"], "response.output_text.delta");
+        assert_eq!(second[0]["item_id"], "resp_1_0");
+        assert_eq!(second[0]["delta"], "lo");
+        assert_eq!(second[0]["sequence_number"], 3);
+        assert_eq!(proj.items[&0].value["content"][0]["text"], "Hello");
     }
 }
