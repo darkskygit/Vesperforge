@@ -38,6 +38,44 @@ Array trunk(const Array& x, bool bf16) {
     return bf16 ? mx::astype(x, mx::bfloat16) : x;
 }
 
+// Set VESPERFORGE_MOSS_PIPE_STAGE=0 to disable 4-stage pipelined DiT evaluation and fall back to
+// 7-block async flushing. Read dynamically so tests and callers can toggle it without restart.
+bool dit_pipe_stage_enabled(bool async_blocks) {
+    if (!async_blocks || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_MOSS_PIPE_STAGE");
+    return !(value && std::string_view(value) == "0");
+}
+
+void pipe_stage_step(std::vector<Array>* prev_roots, std::vector<Array> cur, DenoiseStats* stats) {
+    if (!prev_roots) {
+        return;
+    }
+    vf::async_eval(cur);
+    if (stats) {
+        ++stats->async_evals;
+    }
+    if (!prev_roots->empty()) {
+        mx::eval(*prev_roots);
+    }
+    *prev_roots = std::move(cur);
+}
+
+struct ScopedCursorInvalidateOnThrow {
+    DitStepCursor& cursor;
+    bool committed = false;
+
+    ~ScopedCursorInvalidateOnThrow() {
+        if (!committed) {
+            cursor.active = false;
+            cursor.pre_norm1.reset();
+            cursor.mod.reset();
+            cursor.pending_async = 0;
+        }
+    }
+};
+
 inline constexpr auto qk_norm_rope_header = R"metal(
 #include <metal_stdlib>
 using namespace metal;
@@ -449,65 +487,133 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
 
 template <typename Attend>
 std::pair<Array, std::optional<DitNormInput>> block(
-    const Weights& w, const DitConfig& cfg, const Array& x, int layer, const Modulation& m,
+    const Weights& w, const DitConfig& cfg, Array x, int layer, const Modulation& m,
     const DenoiseOptions& options, DenoiseStats* stats, ProjectionMode projection_mode,
     Attend attend, std::optional<DitNormInput> pre_norm1 = std::nullopt,
     const std::string* next_norm1 = nullptr,
     const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
-    std::vector<Array>* proj_status_flags = nullptr) {
+    std::vector<Array>* proj_status_flags = nullptr,
+    std::vector<Array>* pipe_prev = nullptr) {
     const auto name = "layers." + std::to_string(layer);
     const bool bf16 = options.bf16_trunk;
     const auto norm_dtype = projection_mode == ProjectionMode::bf16_fused ? mx::bfloat16 : mx::float32;
-    const auto a = pre_norm1
-        ? std::move(pre_norm1->original)
-        : trunk(detach_gain(w, x, name + ".norm1", m.shift1, m.scale1, options), bf16);
     const auto project = [&](const Array& input, const char* suffix, bool is_o_proj = false,
                              const fp16_nax::PrescaledTensor* activation = nullptr) {
         return block_projection(w, input, name + suffix, projection_mode, is_o_proj,
                                 options, stats, fp16_cache, proj_status_flags, activation);
     };
-    const auto* a_prescaled = pre_norm1 && pre_norm1->prescaled ? &*pre_norm1->prescaled : nullptr;
-    const auto qkv = project(a, ".proj.qkv", false, a_prescaled);
-    const auto attn_proj = project(trunk(attend(qkv, name), bf16), ".proj.o", true);
-    const auto& norm2_w = w.get(name + ".norm2.weight");
+
+    // Stage 0: norm1, QKV projection, and self-attention.
+    Array attn_out = [&] {
+        const auto a = pre_norm1
+            ? std::move(pre_norm1->original)
+            : trunk(detach_gain(w, x, name + ".norm1", m.shift1, m.scale1, options), bf16);
+        const auto* a_prescaled = pre_norm1 && pre_norm1->prescaled ? &*pre_norm1->prescaled : nullptr;
+        const auto qkv = project(a, ".proj.qkv", false, a_prescaled);
+        return trunk(attend(qkv, name), bf16);
+    }();
+    pre_norm1.reset();
+    if (pipe_prev) {
+        pipe_stage_step(pipe_prev, {attn_out}, stats);
+    }
+
+    // Stage 1: attention output projection, residual add, and norm2.
     Array y(0.0f), b(0.0f);
     std::optional<fp16_nax::PrescaledTensor> b_prescaled;
-    if (norm_residual::enabled(options.compiled_residual, bf16, x, m.gate1, attn_proj,
-                               norm2_w, m.shift2, m.scale2)) {
-        auto fused = norm_residual::apply(
-            x, m.gate1, attn_proj, norm2_w, m.shift2, m.scale2,
-            projection_mode == ProjectionMode::fp16_nax ? &b_prescaled : nullptr, norm_dtype);
-        y = std::move(fused.y);
-        b = std::move(fused.b);
-    } else {
-        y = trunk(gated_residual(x, m.gate1, attn_proj, options), bf16);
-        b = trunk(detach_gain(w, y, name + ".norm2", m.shift2, m.scale2, options), bf16);
+    {
+        const auto attn_proj = project(attn_out, ".proj.o", true);
+        attn_out = Array(0.0f);
+        const auto& norm2_w = w.get(name + ".norm2.weight");
+        if (norm_residual::enabled(options.compiled_residual, bf16, x, m.gate1, attn_proj,
+                                   norm2_w, m.shift2, m.scale2)) {
+            auto fused = norm_residual::apply(
+                x, m.gate1, attn_proj, norm2_w, m.shift2, m.scale2,
+                projection_mode == ProjectionMode::fp16_nax ? &b_prescaled : nullptr, norm_dtype);
+            y = std::move(fused.y);
+            b = std::move(fused.b);
+        } else {
+            y = trunk(gated_residual(x, m.gate1, attn_proj, options), bf16);
+            b = trunk(detach_gain(w, y, name + ".norm2", m.shift2, m.scale2, options), bf16);
+        }
+        x = Array(0.0f);
     }
-    const auto h = trunk(project(b, ".proj.ffn_up_gate", false,
-                                 b_prescaled ? &*b_prescaled : nullptr), bf16);
-    const auto ffn_proj = [&] {
+    if (pipe_prev) {
+        std::vector<Array> roots{y, b};
+        if (b_prescaled) {
+            roots.push_back(b_prescaled->fp16);
+            roots.push_back(b_prescaled->meta);
+        }
+        pipe_stage_step(pipe_prev, std::move(roots), stats);
+    }
+
+    // Stage 2: FFN up-gate projection and SiTu activation.
+    Array s_out(0.0f);
+    std::optional<fp16_nax::PrescaledTensor> s_prescaled;
+    {
+        const auto h = trunk(project(b, ".proj.ffn_up_gate", false,
+                                     b_prescaled ? &*b_prescaled : nullptr), bf16);
+        b = Array(0.0f);
+        b_prescaled.reset();
         if (projection_mode == ProjectionMode::fp16_nax && options.compiled_situ &&
             h.dtype() == mx::float32 && cfg.ffn == stock_ffn) {
             if (stats) {
                 ++stats->fp32_inputs;
             }
-            const auto activated = fp16_nax::prescale_packed_situ(h);
-            return project(activated.original, ".proj.ffn_down", false, &activated.scaled);
-        }
-        return project(dit_situ(h, cfg, options, stats), ".proj.ffn_down");
-    }();
-    if (next_norm1) {
-        const auto& next_w = w.get(*next_norm1);
-        if (norm_residual::enabled(options.compiled_residual, bf16, y, m.gate2, ffn_proj,
-                                   next_w, m.shift1, m.scale1)) {
-            std::optional<fp16_nax::PrescaledTensor> next_scaled;
-            auto fused = norm_residual::apply(
-                y, m.gate2, ffn_proj, next_w, m.shift1, m.scale1,
-                projection_mode == ProjectionMode::fp16_nax ? &next_scaled : nullptr, norm_dtype);
-            return {std::move(fused.y), DitNormInput{std::move(fused.b), std::move(next_scaled)}};
+            auto activated = fp16_nax::prescale_packed_situ(h);
+            s_out = std::move(activated.original);
+            s_prescaled = std::move(activated.scaled);
+        } else {
+            s_out = dit_situ(h, cfg, options, stats);
         }
     }
-    return {trunk(gated_residual(y, m.gate2, ffn_proj, options), bf16), std::nullopt};
+    if (pipe_prev) {
+        std::vector<Array> roots{s_out};
+        if (s_prescaled) {
+            roots.push_back(s_prescaled->fp16);
+            roots.push_back(s_prescaled->meta);
+        }
+        pipe_stage_step(pipe_prev, std::move(roots), stats);
+    }
+
+    // Stage 3: FFN down projection, residual add, and next block norm1.
+    Array x_next(0.0f);
+    std::optional<DitNormInput> next_a;
+    {
+        const auto ffn_proj = project(s_out, ".proj.ffn_down", false,
+                                      s_prescaled ? &*s_prescaled : nullptr);
+        s_out = Array(0.0f);
+        s_prescaled.reset();
+        bool fused_next = false;
+        if (next_norm1) {
+            const auto& next_w = w.get(*next_norm1);
+            if (norm_residual::enabled(options.compiled_residual, bf16, y, m.gate2, ffn_proj,
+                                       next_w, m.shift1, m.scale1)) {
+                std::optional<fp16_nax::PrescaledTensor> next_scaled;
+                auto fused = norm_residual::apply(
+                    y, m.gate2, ffn_proj, next_w, m.shift1, m.scale1,
+                    projection_mode == ProjectionMode::fp16_nax ? &next_scaled : nullptr, norm_dtype);
+                x_next = std::move(fused.y);
+                next_a = DitNormInput{std::move(fused.b), std::move(next_scaled)};
+                fused_next = true;
+            }
+        }
+        if (!fused_next) {
+            x_next = trunk(gated_residual(y, m.gate2, ffn_proj, options), bf16);
+        }
+        y = Array(0.0f);
+    }
+    if (pipe_prev) {
+        std::vector<Array> roots{x_next};
+        if (next_a) {
+            roots.push_back(next_a->original);
+            if (next_a->prescaled) {
+                roots.push_back(next_a->prescaled->fp16);
+                roots.push_back(next_a->prescaled->meta);
+            }
+        }
+        pipe_stage_step(pipe_prev, std::move(roots), stats);
+    }
+    return {std::move(x_next), std::move(next_a)};
 }
 
 Array output_projection(const Weights& w, const DitConfig& cfg, const Array& image, const Modulation& m,
@@ -779,10 +885,14 @@ bool advance_dit_blocks(
     std::vector<Array>* sdpa_ok_flags) {
     const bool bounded = options.bound_high_resolution(pixels);
     const bool async_blocks = options.async_blocks && !bounded;
+    const bool pipe_stage = dit_pipe_stage_enabled(async_blocks);
     executed_blocks = 0;
-    if (!cursor.active) {
-        return true;
+    if (!cursor.active || !cursor.mod) {
+        throw std::runtime_error("MOSS DiT step cursor is inactive or invalidated");
     }
+    std::vector<Array> prev_async_roots;
+    std::vector<Array>* pipe_prev = pipe_stage ? &prev_async_roots : nullptr;
+    ScopedCursorInvalidateOnThrow cursor_guard{cursor};
     const int budget = std::max(0, max_blocks);
     const bool bf16_fused = cursor.projection_mode == ProjectionMode::bf16_fused;
     while (cursor.next_block < cursor.num_layers && executed_blocks < budget) {
@@ -797,7 +907,7 @@ bool advance_dit_blocks(
                 ? ("layers." + std::to_string(i + 1) + ".norm1.weight")
                 : std::string{};
             auto [x_next, next_a] = block(
-                w, cfg, cursor.x, i, *cursor.mod, options, stats, cursor.projection_mode,
+                w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
                 [&](const Array& qkv, const std::string& name) {
                     return self_attention(w, qkv, name, cos_pos, sin_pos, cfg,
                                           cursor.fp16_sdpa, sdpa_ok_flags, bf16_fused);
@@ -805,7 +915,8 @@ bool advance_dit_blocks(
                 std::move(cursor.pre_norm1),
                 next_norm1_name.empty() ? nullptr : &next_norm1_name,
                 fp16_cache,
-                proj_status_flags);
+                proj_status_flags,
+                pipe_prev);
             cursor.x = std::move(x_next);
             cursor.pre_norm1 = std::move(next_a);
             ++executed_blocks;
@@ -821,7 +932,8 @@ bool advance_dit_blocks(
                     std::nullopt,
                     nullptr,
                     fp16_cache,
-                    proj_status_flags);
+                    proj_status_flags,
+                    pipe_prev);
                 (void)unused;
                 cursor.x = mx::concatenate({positive, rows(cursor.x, cursor.split, cursor.total)}, 0);
                 if (stats) {
@@ -832,7 +944,7 @@ bool advance_dit_blocks(
                     ? ("layers." + std::to_string(i + 1) + ".norm1.weight")
                     : std::string{};
                 auto [x_next, next_a] = block(
-                    w, cfg, cursor.x, i, *cursor.mod, options, stats, cursor.projection_mode,
+                    w, cfg, std::move(cursor.x), i, *cursor.mod, options, stats, cursor.projection_mode,
                     [&](const Array& qkv, const std::string& name) {
                         const auto pos = self_attention(
                             w, rows(qkv, 0, cursor.split), name, cos_pos, sin_pos, cfg,
@@ -845,7 +957,8 @@ bool advance_dit_blocks(
                     std::move(cursor.pre_norm1),
                     next_norm1_name.empty() ? nullptr : &next_norm1_name,
                     fp16_cache,
-                    proj_status_flags);
+                    proj_status_flags,
+                    pipe_prev);
                 cursor.x = std::move(x_next);
                 cursor.pre_norm1 = std::move(next_a);
                 if (stats) {
@@ -856,7 +969,7 @@ bool advance_dit_blocks(
             ++executed_blocks;
         }
 
-        if (cursor.next_block < cursor.num_layers && executed_blocks < budget) {
+        if (!pipe_stage && cursor.next_block < cursor.num_layers && executed_blocks < budget) {
             const auto collect_eval = [&]() {
                 std::vector<Array> roots{cursor.x};
                 if (cursor.pre_norm1) {
@@ -898,6 +1011,7 @@ bool advance_dit_blocks(
         if (stats) {
             ++stats->block_syncs;
         }
+        cursor_guard.committed = true;
         return false;
     }
     if (bounded && executed_blocks > 0) {
@@ -906,6 +1020,7 @@ bool advance_dit_blocks(
             ++stats->block_syncs;
         }
     }
+    cursor_guard.committed = true;
     return true;
 }
 
@@ -916,6 +1031,9 @@ DitStepOutput finish_dit_step(
     const DenoiseOptions& options,
     DenoiseStats* stats,
     DitStepCursor& cursor) {
+    if (!cursor.active || !cursor.mod) {
+        throw std::runtime_error("MOSS DiT step cursor is inactive or invalidated");
+    }
     DitStepOutput out;
     if (!cursor.paired) {
         const auto output = rows(cursor.x, 0, pixels);
@@ -1043,6 +1161,9 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
     }
     auto x = mx::concatenate({image, trunk(text_, bf16)}, 0);
     std::optional<DitNormInput> pre_norm1;
+    const bool pipe_stage = dit_pipe_stage_enabled(options_.async_blocks);
+    std::vector<Array> prev_async_roots;
+    std::vector<Array>* pipe_prev = pipe_stage ? &prev_async_roots : nullptr;
     int pending = 0;
     for (int i = 0; i < cfg.num_layers; ++i) {
         if (i == skip_layer) {
@@ -1053,33 +1174,38 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
             ? ("layers." + std::to_string(i + 1) + ".norm1.weight")
             : std::string{};
         auto [x_next, next_a] = block(
-            w_, cfg, x, i, m, options_, stats, projection_mode,
+            w_, cfg, std::move(x), i, m, options_, stats, projection_mode,
             [&](const Array& qkv, const std::string& name) {
                 return self_attention(w_, qkv, name, cos_, sin_, cfg, options_.fp16_sdpa, nullptr,
                                           projection_mode == ProjectionMode::bf16_fused);
             },
             std::move(pre_norm1),
-            next_norm1_name.empty() ? nullptr : &next_norm1_name);
+            next_norm1_name.empty() ? nullptr : &next_norm1_name,
+            nullptr,
+            nullptr,
+            pipe_prev);
         x = std::move(x_next);
         pre_norm1 = std::move(next_a);
-        if (!options_.async_blocks) {
-            mx::eval(x);
-            if (stats) {
-                ++stats->block_syncs;
-            }
-        } else if (++pending == 7) {
-            std::vector<Array> roots{x};
-            if (pre_norm1) {
-                roots.push_back(pre_norm1->original);
-                if (pre_norm1->prescaled) {
-                    roots.push_back(pre_norm1->prescaled->fp16);
-                    roots.push_back(pre_norm1->prescaled->meta);
+        if (!pipe_stage) {
+            if (!options_.async_blocks) {
+                mx::eval(x);
+                if (stats) {
+                    ++stats->block_syncs;
                 }
-            }
-            vf::async_eval(std::move(roots));
-            pending = 0;
-            if (stats) {
-                ++stats->async_evals;
+            } else if (++pending == 7) {
+                std::vector<Array> roots{x};
+                if (pre_norm1) {
+                    roots.push_back(pre_norm1->original);
+                    if (pre_norm1->prescaled) {
+                        roots.push_back(pre_norm1->prescaled->fp16);
+                        roots.push_back(pre_norm1->prescaled->meta);
+                    }
+                }
+                vf::async_eval(std::move(roots));
+                pending = 0;
+                if (stats) {
+                    ++stats->async_evals;
+                }
             }
         }
     }
@@ -1108,6 +1234,9 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
     auto x = mx::concatenate({image, text_, image, negative.text_}, 0);
     const int total = x.shape(0);
     std::optional<DitNormInput> pre_norm1;
+    const bool pipe_stage = dit_pipe_stage_enabled(options_.async_blocks);
+    std::vector<Array> prev_async_roots;
+    std::vector<Array>* pipe_prev = pipe_stage ? &prev_async_roots : nullptr;
     int pending = 0;
     for (int i = 0; i < cfg.num_layers; ++i) {
         if (i == skip_negative) {
@@ -1117,7 +1246,12 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                 [&](const Array& qkv, const std::string& name) {
                     return self_attention(w_, qkv, name, cos_, sin_, cfg, options_.fp16_sdpa, nullptr,
                                           projection_mode == ProjectionMode::bf16_fused);
-                });
+                },
+                std::nullopt,
+                nullptr,
+                nullptr,
+                nullptr,
+                pipe_prev);
             (void)unused;
             x = mx::concatenate({positive, rows(x, split, total)}, 0);
             if (stats) {
@@ -1128,7 +1262,7 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                 ? ("layers." + std::to_string(i + 1) + ".norm1.weight")
                 : std::string{};
             auto [x_next, next_a] = block(
-                w_, cfg, x, i, m, options_, stats, projection_mode,
+                w_, cfg, std::move(x), i, m, options_, stats, projection_mode,
                 [&](const Array& qkv, const std::string& name) {
                     const auto pos = self_attention(
                         w_, rows(qkv, 0, split), name, cos_, sin_, cfg, options_.fp16_sdpa, nullptr,
@@ -1139,7 +1273,10 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                     return mx::concatenate({pos, neg}, 0);
                 },
                 std::move(pre_norm1),
-                next_norm1_name.empty() ? nullptr : &next_norm1_name);
+                next_norm1_name.empty() ? nullptr : &next_norm1_name,
+                nullptr,
+                nullptr,
+                pipe_prev);
             x = std::move(x_next);
             pre_norm1 = std::move(next_a);
             if (stats) {
@@ -1147,24 +1284,26 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                 stats->isolated_attentions += 2;
             }
         }
-        if (!options_.async_blocks) {
-            mx::eval(x);
-            if (stats) {
-                ++stats->block_syncs;
-            }
-        } else if (++pending == 7) {
-            std::vector<Array> roots{x};
-            if (pre_norm1) {
-                roots.push_back(pre_norm1->original);
-                if (pre_norm1->prescaled) {
-                    roots.push_back(pre_norm1->prescaled->fp16);
-                    roots.push_back(pre_norm1->prescaled->meta);
+        if (!pipe_stage) {
+            if (!options_.async_blocks) {
+                mx::eval(x);
+                if (stats) {
+                    ++stats->block_syncs;
                 }
-            }
-            vf::async_eval(std::move(roots));
-            pending = 0;
-            if (stats) {
-                ++stats->async_evals;
+            } else if (++pending == 7) {
+                std::vector<Array> roots{x};
+                if (pre_norm1) {
+                    roots.push_back(pre_norm1->original);
+                    if (pre_norm1->prescaled) {
+                        roots.push_back(pre_norm1->prescaled->fp16);
+                        roots.push_back(pre_norm1->prescaled->meta);
+                    }
+                }
+                vf::async_eval(std::move(roots));
+                pending = 0;
+                if (stats) {
+                    ++stats->async_evals;
+                }
             }
         }
     }

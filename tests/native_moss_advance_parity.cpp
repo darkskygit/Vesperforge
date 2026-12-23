@@ -13,9 +13,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -23,6 +25,55 @@ using namespace vf;
 using namespace vf::moss;
 
 namespace {
+
+struct ScopedEnv {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnv(const char* env_name, const char* value) : name(env_name) {
+        if (const char* cur = std::getenv(env_name)) {
+            prev = cur;
+        }
+        if (value) {
+            ::setenv(env_name, value, 1);
+        } else {
+            ::unsetenv(env_name);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (prev) {
+            ::setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            ::unsetenv(name.c_str());
+        }
+    }
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+
+    explicit ScopedDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+
+    ~ScopedDevice() {
+        mx::set_default_device(prev);
+    }
+};
+
+bool assert_all_finite(const char* label, const Array& arr) {
+    const auto f = mx::contiguous(mx::astype(arr, mx::float32));
+    mx::eval(f);
+    const float* p = f.data<float>();
+    for (size_t i = 0; i < f.size(); ++i) {
+        if (!std::isfinite(p[i])) {
+            std::fprintf(stderr, "%s non-finite value at idx=%zu: %f\n", label, i, p[i]);
+            return false;
+        }
+    }
+    return true;
+}
 
 uint16_t f32_to_bf16_bits(float v) {
     uint32_t bits = 0;
@@ -416,6 +467,347 @@ bool test_clip_decoded_image_flags_infinity_before_clip() {
     return ok;
 }
 
+bool test_pipe_stage_parity_and_chunking(const char* label, ProjectionMode mode) {
+    const bool precast_f32 = (mode == ProjectionMode::fp32);
+    constexpr int num_layers = 6;
+    constexpr int hidden = 256;
+    constexpr int head_dim = 128;
+    constexpr int ffn = 512;
+    constexpr int text_in = 128;
+    constexpr int latent_ch = 128;
+    constexpr int h_lat = 2;
+    constexpr int w_lat = 2;
+    constexpr int pixels = h_lat * w_lat;
+
+    auto dit = make_synthetic_dit_weights(
+        num_layers, hidden, head_dim, ffn, text_in, latent_ch, precast_f32, false);
+    const auto cfg = DitConfig::from_weights(dit);
+    const DenoiseOptions opts{true, true, true, false, true};
+
+    const auto pos = mx::random::normal({4, text_in}, mx::float32, mx::random::key(401)) * 0.2f;
+    const auto neg = mx::random::normal({3, text_in}, mx::float32, mx::random::key(402)) * 0.2f;
+    const auto latent = mx::random::normal({1, h_lat, w_lat, latent_ch}, mx::float32, mx::random::key(403));
+    mx::eval(pos, neg, latent);
+
+    const auto pos_ctx = build_denoiser_context(dit, cfg, pos, h_lat, w_lat);
+    const auto neg_ctx = build_denoiser_context(dit, cfg, neg, h_lat, w_lat);
+    mx::eval(pos_ctx.cos, pos_ctx.sin, pos_ctx.text, neg_ctx.cos, neg_ctx.sin, neg_ctx.text);
+
+    auto run_step = [&](const char* env_val, int max_blocks, DenoiseStats& stats, bool& step_ok) -> Array {
+        ScopedEnv env("VESPERFORGE_MOSS_PIPE_STAGE", env_val);
+        stats = DenoiseStats{};
+        step_ok = true;
+        auto cursor = begin_dit_step(
+            dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
+            0.8f, 0.4f, 3.0f, -1, mode, false, true, false, false);
+        int total_executed = 0;
+        int safety = 0;
+        while (true) {
+            int executed = 0;
+            const bool done = advance_dit_blocks(
+                dit, cfg, pos_ctx.cos, pos_ctx.sin, &neg_ctx.cos, &neg_ctx.sin,
+                pixels, opts, &stats, cursor, max_blocks, executed);
+            total_executed += executed;
+            if (done) {
+                break;
+            }
+            if (++safety > num_layers + 2) {
+                std::fprintf(stderr, "%s: advance_dit_blocks did not terminate\n", label);
+                step_ok = false;
+                break;
+            }
+        }
+        if (total_executed != num_layers) {
+            std::fprintf(stderr, "%s: executed %d blocks, expected %d\n", label, total_executed, num_layers);
+            step_ok = false;
+        }
+        auto out = finish_dit_step(dit, cfg, pixels, opts, &stats, cursor);
+        mx::eval(out.next_latent);
+        mx::synchronize();
+        return out.next_latent;
+    };
+
+    DenoiseStats stats{};
+    bool step_ok = true;
+    const Array ref_disabled = run_step("0", num_layers, stats, step_ok);
+    if (!step_ok || !assert_all_finite((std::string(label) + " [disabled]").c_str(), ref_disabled)) {
+        return false;
+    }
+    if (stats.async_evals != 0) {
+        std::fprintf(stderr, "%s [disabled]: expected async_evals=0, got %zu\n", label, stats.async_evals);
+        return false;
+    }
+
+    const Array full_default = run_step(nullptr, num_layers, stats, step_ok);
+    const size_t expected_async = static_cast<size_t>(4 * num_layers);
+    if (!step_ok
+        || stats.async_evals != expected_async
+        || !assert_all_finite((std::string(label) + " [default full]").c_str(), full_default)
+        || !assert_bitwise_equal((std::string(label) + " [default full vs env=0]").c_str(), full_default, ref_disabled)) {
+        if (stats.async_evals != expected_async) {
+            std::fprintf(stderr, "%s [default full]: expected async_evals=%zu, got %zu\n",
+                         label, expected_async, stats.async_evals);
+        }
+        return false;
+    }
+
+    for (int chunk : {1, 2, 3}) {
+        DenoiseStats chunk_stats{};
+        bool chunk_ok = true;
+        const Array chunked = run_step(nullptr, chunk, chunk_stats, chunk_ok);
+        const std::string tag = std::string(label) + " [chunk=" + std::to_string(chunk) + "]";
+        if (!chunk_ok
+            || chunk_stats.async_evals != expected_async
+            || !assert_all_finite(tag.c_str(), chunked)
+            || !assert_bitwise_equal(tag.c_str(), chunked, ref_disabled)) {
+            if (chunk_stats.async_evals != expected_async) {
+                std::fprintf(stderr, "%s: expected async_evals=%zu, got %zu\n",
+                             tag.c_str(), expected_async, chunk_stats.async_evals);
+            }
+            return false;
+        }
+    }
+    mx::clear_cache();
+    return true;
+}
+
+bool test_pipe_stage_peak_memory_drop(const char* label, ProjectionMode mode) {
+    const bool precast_f32 = (mode == ProjectionMode::fp32);
+    constexpr int num_layers = 3;
+    constexpr int hidden = 3072;
+    constexpr int head_dim = 128;
+    constexpr int ffn = 8192;
+    constexpr int text_in = 128;
+    constexpr int latent_ch = 128;
+    constexpr int h_lat = 32;
+    constexpr int w_lat = 32;
+    constexpr int pixels = h_lat * w_lat;
+
+    auto dit = make_synthetic_dit_weights(
+        num_layers, hidden, head_dim, ffn, text_in, latent_ch, precast_f32, false);
+    const auto cfg = DitConfig::from_weights(dit);
+    const DenoiseOptions opts{true, true, true, false, true};
+
+    const auto pos = mx::random::normal({32, text_in}, mx::float32, mx::random::key(501)) * 0.2f;
+    const auto neg = mx::random::normal({32, text_in}, mx::float32, mx::random::key(502)) * 0.2f;
+    const auto latent = mx::random::normal({1, h_lat, w_lat, latent_ch}, mx::float32, mx::random::key(503));
+    mx::eval(pos, neg, latent);
+
+    const auto pos_ctx = build_denoiser_context(dit, cfg, pos, h_lat, w_lat);
+    const auto neg_ctx = build_denoiser_context(dit, cfg, neg, h_lat, w_lat);
+    mx::eval(pos_ctx.cos, pos_ctx.sin, pos_ctx.text, neg_ctx.cos, neg_ctx.sin, neg_ctx.text);
+    mx::synchronize();
+
+    auto run_and_measure = [&](const char* env_val, size_t* out_net_peak, DenoiseStats* out_stats, bool& run_ok) -> Array {
+        ScopedEnv env("VESPERFORGE_MOSS_PIPE_STAGE", env_val);
+        run_ok = true;
+        DenoiseStats local_stats{};
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const size_t base_active = mx::get_active_memory();
+        Array next_latent = [&]() {
+            auto cursor = begin_dit_step(
+                dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
+                0.8f, 0.4f, 3.0f, -1, mode, false, true, false, false);
+            int executed = 0;
+            const bool done = advance_dit_blocks(
+                dit, cfg, pos_ctx.cos, pos_ctx.sin, &neg_ctx.cos, &neg_ctx.sin,
+                pixels, opts, &local_stats, cursor, num_layers, executed);
+            if (!done || executed != num_layers) {
+                std::fprintf(stderr, "%s: unexpected cursor state in peak check (done=%d executed=%d want=%d)\n",
+                             label, done ? 1 : 0, executed, num_layers);
+                run_ok = false;
+            }
+            auto out = finish_dit_step(dit, cfg, pixels, opts, &local_stats, cursor);
+            mx::eval(out.next_latent);
+            mx::synchronize();
+            return out.next_latent;
+        }();
+        const size_t peak = mx::get_peak_memory();
+        if (out_net_peak) {
+            *out_net_peak = peak > base_active ? peak - base_active : 0;
+        }
+        if (out_stats) {
+            *out_stats = local_stats;
+        }
+        return next_latent;
+    };
+
+    // Warm up kernels before measuring peak memory.
+    bool warm_ok0 = false;
+    bool warm_ok1 = false;
+    (void)run_and_measure("0", nullptr, nullptr, warm_ok0);
+    (void)run_and_measure(nullptr, nullptr, nullptr, warm_ok1);
+    if (!warm_ok0 || !warm_ok1) {
+        return false;
+    }
+
+    size_t stock_peak = 0;
+    size_t pipe_peak = 0;
+    DenoiseStats stock_stats{};
+    DenoiseStats pipe_stats{};
+    bool stock_ok = false;
+    bool pipe_ok = false;
+    const Array stock_out = run_and_measure("0", &stock_peak, &stock_stats, stock_ok);
+    const Array pipe_out = run_and_measure(nullptr, &pipe_peak, &pipe_stats, pipe_ok);
+    if (!stock_ok || !pipe_ok) {
+        return false;
+    }
+    const size_t expected_async = static_cast<size_t>(4 * num_layers);
+    if (stock_stats.async_evals != 0 || pipe_stats.async_evals != expected_async) {
+        std::fprintf(stderr, "%s: unexpected async_evals (env=0 got %zu want 0, default got %zu want %zu)\n",
+                     label, stock_stats.async_evals, pipe_stats.async_evals, expected_async);
+        return false;
+    }
+
+    const double stock_mib = static_cast<double>(stock_peak) / (1024.0 * 1024.0);
+    const double pipe_mib = static_cast<double>(pipe_peak) / (1024.0 * 1024.0);
+    std::printf("%s net_peak: env=0 %.2f MiB vs default %.2f MiB (delta %.2f MiB)\n",
+                label, stock_mib, pipe_mib, pipe_mib - stock_mib);
+
+    if (!assert_all_finite((std::string(label) + " [pipe]").c_str(), pipe_out)
+        || !assert_bitwise_equal((std::string(label) + " [peak parity]").c_str(), pipe_out, stock_out)) {
+        return false;
+    }
+    if (!(pipe_peak < stock_peak && pipe_peak * 100 < stock_peak * 90)) {
+        std::fprintf(stderr, "%s: expected pipelined net peak (%.2f MiB) to be >10%% below baseline (%.2f MiB)\n",
+                     label, pipe_mib, stock_mib);
+        return false;
+    }
+    mx::clear_cache();
+    return true;
+}
+
+bool test_pipe_stage_cpu_fallback() {
+    ScopedDevice cpu_guard(mx::Device::cpu);
+    constexpr int num_layers = 2;
+    constexpr int hidden = 128;
+    constexpr int head_dim = 64;
+    constexpr int ffn = 256;
+    constexpr int text_in = 64;
+    constexpr int latent_ch = 64;
+    constexpr int h_lat = 2;
+    constexpr int w_lat = 2;
+    constexpr int pixels = h_lat * w_lat;
+
+    auto dit = make_synthetic_dit_weights(
+        num_layers, hidden, head_dim, ffn, text_in, latent_ch, true, false);
+    const auto cfg = DitConfig::from_weights(dit);
+    const DenoiseOptions opts{true, true, true, false, true};
+
+    const auto pos = mx::random::normal({3, text_in}, mx::float32, mx::random::key(601)) * 0.2f;
+    const auto latent = mx::random::normal({1, h_lat, w_lat, latent_ch}, mx::float32, mx::random::key(602));
+    mx::eval(pos, latent);
+    const auto pos_ctx = build_denoiser_context(dit, cfg, pos, h_lat, w_lat);
+    mx::eval(pos_ctx.cos, pos_ctx.sin, pos_ctx.text);
+
+    auto run_cpu = [&](const char* env_val, DenoiseStats& stats, bool& clean) -> Array {
+        ScopedEnv env("VESPERFORGE_MOSS_PIPE_STAGE", env_val);
+        stats = DenoiseStats{};
+        auto cursor = begin_dit_step(
+            dit, cfg, pos_ctx.text, nullptr, pixels, opts, latent,
+            0.8f, 0.4f, 1.0f, -1, ProjectionMode::fp32, false, false, false, false);
+        int executed = 0;
+        const bool done = advance_dit_blocks(
+            dit, cfg, pos_ctx.cos, pos_ctx.sin, nullptr, nullptr,
+            pixels, opts, &stats, cursor, num_layers, executed);
+        clean = done && executed == num_layers && stats.async_evals == 0;
+        auto out = finish_dit_step(dit, cfg, pixels, opts, &stats, cursor);
+        mx::eval(out.next_latent);
+        return out.next_latent;
+    };
+
+    DenoiseStats stats0{};
+    DenoiseStats stats1{};
+    bool clean0 = false;
+    bool clean1 = false;
+    const Array out0 = run_cpu("0", stats0, clean0);
+    const Array out1 = run_cpu(nullptr, stats1, clean1);
+    if (!clean0 || !clean1) {
+        std::fprintf(stderr, "cpu_fallback: unexpected cursor state or async_evals (%zu / %zu)\n",
+                     stats0.async_evals, stats1.async_evals);
+        return false;
+    }
+    return assert_all_finite("cpu_fallback", out1)
+        && assert_bitwise_equal("cpu_fallback [default vs env=0]", out1, out0);
+}
+
+bool test_advance_exception_invalidates_cursor() {
+    constexpr int num_layers = 4;
+    constexpr int hidden = 128;
+    constexpr int head_dim = 64;
+    constexpr int ffn = 256;
+    constexpr int text_in = 64;
+    constexpr int latent_ch = 64;
+    constexpr int h_lat = 2;
+    constexpr int w_lat = 2;
+    constexpr int pixels = h_lat * w_lat;
+
+    auto dit = make_synthetic_dit_weights(
+        num_layers, hidden, head_dim, ffn, text_in, latent_ch, false, false);
+    const auto cfg = DitConfig::from_weights(dit);
+    const DenoiseOptions opts{true, true, true, false, true};
+
+    const auto pos = mx::random::normal({3, text_in}, mx::float32, mx::random::key(701)) * 0.2f;
+    const auto neg = mx::random::normal({3, text_in}, mx::float32, mx::random::key(702)) * 0.2f;
+    const auto latent = mx::random::normal({1, h_lat, w_lat, latent_ch}, mx::float32, mx::random::key(703));
+    mx::eval(pos, neg, latent);
+    const auto pos_ctx = build_denoiser_context(dit, cfg, pos, h_lat, w_lat);
+    const auto neg_ctx = build_denoiser_context(dit, cfg, neg, h_lat, w_lat);
+    mx::eval(pos_ctx.cos, pos_ctx.sin, pos_ctx.text, neg_ctx.cos, neg_ctx.sin, neg_ctx.text);
+
+    // Remove a mid-layer weight so block() throws after cursor.x is moved in.
+    dit.tensors.erase("layers.2.proj.qkv.weight");
+
+    auto cursor = begin_dit_step(
+        dit, cfg, pos_ctx.text, &neg_ctx.text, pixels, opts, latent,
+        0.8f, 0.4f, 3.0f, -1, ProjectionMode::bf16_fused, false, true, false, false);
+
+    bool threw_initial = false;
+    try {
+        int executed = 0;
+        (void)advance_dit_blocks(
+            dit, cfg, pos_ctx.cos, pos_ctx.sin, &neg_ctx.cos, &neg_ctx.sin,
+            pixels, opts, nullptr, cursor, num_layers, executed);
+    } catch (const std::exception&) {
+        threw_initial = true;
+    }
+    if (!threw_initial || cursor.active || cursor.mod.has_value() || cursor.pre_norm1.has_value()) {
+        std::fprintf(stderr, "exception_invalidation: initial throw=%d active=%d mod=%d pre_norm1=%d\n",
+                     threw_initial ? 1 : 0, cursor.active ? 1 : 0,
+                     cursor.mod.has_value() ? 1 : 0, cursor.pre_norm1.has_value() ? 1 : 0);
+        return false;
+    }
+
+    bool threw_retry = false;
+    try {
+        int executed = 0;
+        (void)advance_dit_blocks(
+            dit, cfg, pos_ctx.cos, pos_ctx.sin, &neg_ctx.cos, &neg_ctx.sin,
+            pixels, opts, nullptr, cursor, num_layers, executed);
+    } catch (const std::runtime_error&) {
+        threw_retry = true;
+    }
+    if (!threw_retry) {
+        std::fprintf(stderr, "exception_invalidation: retry advance_dit_blocks was not rejected\n");
+        return false;
+    }
+
+    bool threw_finish = false;
+    try {
+        (void)finish_dit_step(dit, cfg, pixels, opts, nullptr, cursor);
+    } catch (const std::runtime_error&) {
+        threw_finish = true;
+    }
+    if (!threw_finish) {
+        std::fprintf(stderr, "exception_invalidation: finish_dit_step was not rejected\n");
+        return false;
+    }
+    std::printf("advance_exception_invalidates_cursor: PASS\n");
+    mx::clear_cache();
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -432,6 +824,12 @@ int main() {
         "paired_stock3072_2layer_advance1", 2, 3072, 128, 8192, 512, 128, true, 1, {1.0f, 0.5f, 0.0f}, false);
     ok = ok && test_native_fp32_lora_fusion_and_restore();
     ok = ok && test_clip_decoded_image_flags_infinity_before_clip();
+    ok = ok && test_pipe_stage_parity_and_chunking("pipe_stage_auto_bf16", ProjectionMode::bf16_fused);
+    ok = ok && test_pipe_stage_parity_and_chunking("pipe_stage_exact_fp32", ProjectionMode::fp32);
+    ok = ok && test_pipe_stage_peak_memory_drop("pipe_stage_peak_auto_bf16", ProjectionMode::bf16_fused);
+    ok = ok && test_pipe_stage_peak_memory_drop("pipe_stage_peak_exact_fp32", ProjectionMode::fp32);
+    ok = ok && test_pipe_stage_cpu_fallback();
+    ok = ok && test_advance_exception_invalidates_cursor();
 
     if (!ok) {
         return 1;
