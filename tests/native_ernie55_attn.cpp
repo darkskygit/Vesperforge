@@ -219,7 +219,7 @@ std::vector<float> host_matmul_nt(const std::vector<float>& a, int m, int k,
 // Test 1: Config and zero preallocation
 // ---------------------------------------------------------------------------
 void test_config_and_zero_prealloc() {
-    std::cout << "[1/8] Config topology and zero-preallocation...\n";
+    std::cout << "[1/10] Config topology and zero-preallocation...\n";
     auto prod = Ernie55AttnConfig::production();
     prod.validate();
     int hca_count = 0;
@@ -255,7 +255,7 @@ void test_config_and_zero_prealloc() {
 // Test 2: RoPE (16x YaRN interleaved + inv_rope + NeoX) and Hadamard-128
 // ---------------------------------------------------------------------------
 void test_rope_and_hadamard_parity() {
-    std::cout << "[2/8] RoPE (YaRN interleaved/inv, NeoX) and Hadamard-128...\n";
+    std::cout << "[2/10] RoPE (YaRN interleaved/inv, NeoX) and Hadamard-128...\n";
     std::mt19937 rng(102);
 
     // 16x YaRN interleaved + inverse RoPE round-trip
@@ -304,7 +304,7 @@ void test_rope_and_hadamard_parity() {
 // Test 3: VHA postmix + row-invariance
 // ---------------------------------------------------------------------------
 void test_vha_and_output_inv_rope() {
-    std::cout << "[3/8] VHA postmix and W=1 vs W=4 row invariance...\n";
+    std::cout << "[3/10] VHA postmix and W=1 vs W=4 row invariance...\n";
     std::mt19937 rng(203);
     Array o = rand_bf16({4, 64, 512}, rng, 0.5f);
     Array u = rand_bf16({64, 16}, rng, 0.25f);
@@ -519,7 +519,7 @@ std::vector<float> host_hca_full_ref(const Ernie55AttnConfig& cfg,
 // Test 4: HCA C128 boundaries (127/128/129 and 255/256/257), chunked vs decode vs rollback
 // ---------------------------------------------------------------------------
 void test_hca_c128_boundaries_and_rollback() {
-    std::cout << "[4/8] HCA C128 boundaries (127/128/129, 255/256/257) and rollback...\n";
+    std::cout << "[4/10] HCA C128 boundaries (127/128/129, 255/256/257) and rollback...\n";
     auto cfg = Ernie55AttnConfig::mini_synthetic(128, 128, 2048);
     cfg.hca_global_page_rows = 2;
     cfg.validate();
@@ -642,7 +642,7 @@ void test_hca_c128_boundaries_and_rollback() {
 // Test 5: MLA-DSA Indexer top-2048, near-128 dedup, tie-break, and <=2176 bypass
 // ---------------------------------------------------------------------------
 void test_mla_dsa_indexer_top2048_and_dedup() {
-    std::cout << "[5/8] MLA-DSA Indexer top-2048, near-128 dedup, tie-break...\n";
+    std::cout << "[5/10] MLA-DSA Indexer top-2048, near-128 dedup, tie-break...\n";
     auto cfg = Ernie55AttnConfig::production();
     cfg.mla_page_rows = 64;  // 40 pages at N=2500 without page concatenation
     std::mt19937 rng(505);
@@ -1115,7 +1115,7 @@ std::vector<float> host_mla_sparse_ref(const Ernie55AttnConfig& cfg,
 // Test 6: Absorbed Sparse MLA vs Dense Reference + Straddle + Rollback
 // ---------------------------------------------------------------------------
 void test_mla_dsa_sparse_vs_dense_and_full_pipeline() {
-    std::cout << "[6/8] MLA-DSA dense bypass, straddling boundary, sparse vs dense, rollback...\n";
+    std::cout << "[6/10] MLA-DSA dense bypass, straddling boundary, sparse vs dense, rollback...\n";
     // 6a. Dense bypass (T=40 <= bypass) with FP8 kv_a tail block [576, 128] -> [5, 1] scale
     auto cfg = Ernie55AttnConfig::mini_synthetic(128, 12, 24);
     cfg.mla_num_attention_heads = 64;
@@ -1210,7 +1210,7 @@ void test_mla_dsa_sparse_vs_dense_and_full_pipeline() {
 // Test 7: W=1 vs W=4 ragged batch independence and 0-ULP parity
 // ---------------------------------------------------------------------------
 void test_batch_w4_independence_and_parity() {
-    std::cout << "[7/8] W=1 vs W=4 ragged batch state independence and 0-ULP parity...\n";
+    std::cout << "[7/10] W=1 vs W=4 ragged batch state independence and 0-ULP parity...\n";
     std::mt19937 rng(707);
 
     // 7a. HCA W=4 at ragged positions {5, 127, 128, 257}
@@ -1275,7 +1275,7 @@ void test_batch_w4_independence_and_parity() {
 // Test 8: Multi-page (>16 pages) batch handoff for both HCA and MLA-DSA
 // ---------------------------------------------------------------------------
 void test_multi_page_16_plus_boundary() {
-    std::cout << "[8/8] Multi-page (>16 pages) online-softmax handoff...\n";
+    std::cout << "[8/10] Multi-page (>16 pages) online-softmax handoff...\n";
     std::mt19937 rng(808);
 
     // 8a. HCA with 19 pages (page_rows=1, c_ratio=4, T=80 => 20 global rows = 20 pages > 16)
@@ -1459,7 +1459,7 @@ void test_multi_page_16_plus_boundary() {
 // Test 9: Reference 0-ULP parity, multi-page Split-K W=4, NaN-poisoned tail pool
 // ---------------------------------------------------------------------------
 void test_ref_parity_splitk_and_nan_pool() {
-    std::cout << "[9/9] Reference 0-ULP parity, multi-page Split-K W=4, NaN tail pool...\n";
+    std::cout << "[9/10] Reference 0-ULP parity, multi-page Split-K W=4, NaN tail pool...\n";
     std::mt19937 rng(909);
 
     // 9a. Reference per-group loop vs 3D fused grouped_o_proj_3d at 0 ULP.
@@ -1762,6 +1762,500 @@ void test_hca_q_rms_norm_bits_and_guards() {
     }
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key); cur != nullptr) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value != nullptr) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name, prev.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+        mx::set_default_device(dev);
+    }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+};
+
+bool memcmp_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval({ac, bc});
+    mx::synchronize();
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() || ac.nbytes() != bc.nbytes()) {
+        return false;
+    }
+    if (ac.nbytes() == 0) return true;
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+void test_fused_vha_q_rms_rope_and_gate_mul() {
+    std::cout << "[10/10] Fused VHA+invRoPE, HCA Q RMSNorm+RoPE, gate_sigmoid_bf16_mul...\n";
+    check(mx::default_device() == mx::Device::gpu, "fused attention tests require Metal GPU");
+    std::mt19937 rng(10701u);
+
+    const Array yarn_freqs = detail::yarn_inv_freqs_gpu(64, 160000.0f, 65536, 16.0f, 32, 1);
+    const Array u64 = rand_bf16({64, 16}, rng, 0.37f);
+    const Array v64 = rand_bf16({64, 16}, rng, 0.31f);
+    mx::eval({yarn_freqs, u64, v64});
+
+    // ------------------------------------------------------------------
+    // vha_rope: apply_vha_coalesced_opt_rope
+    // ------------------------------------------------------------------
+    {
+        // Env off -> 0 dispatches.
+        {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            const Array o = rand_bf16({4, 64, 512}, rng, 0.6f);
+            const std::vector<int> pos{1000000, 1000001, 1000002, 1000003};
+            const uint64_t before = vha_fused_dispatches;
+            Array out = apply_vha_coalesced_opt_rope(o, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+            mx::eval(out);
+            check(vha_fused_dispatches == before,
+                  "VESPERFORGE_ERNIE55_FUSED_OPS=0 must not dispatch fused VHA");
+        }
+
+        // CPU device -> 0 dispatches (GPU-only stock fallback is built lazily without CPU eval).
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const Array o = rand_bf16({2, 64, 512}, rng, 0.6f);
+            const std::vector<int> pos{1000000, 1000001};
+            const uint64_t before = vha_fused_dispatches;
+            Array out = apply_vha_coalesced_opt_rope(o, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+            check(out.shape() == o.shape(), "CPU device fused VHA fallback keeps output shape");
+            check(vha_fused_dispatches == before,
+                  "CPU device must not dispatch fused VHA");
+        }
+
+        // Signed-zero reduction parity: all-(-0.0f) o with +1.0f U and V, no RoPE.
+        {
+            const std::vector<float> neg_zero(2u * 64u * 16u, -0.0f);
+            const Array o_nz = mx::astype(Array(neg_zero.data(), {2, 64, 16}, mx::float32), mx::bfloat16);
+            const Array u_one = mx::ones({64, 16}, mx::bfloat16);
+            const Array v_one = mx::ones({64, 16}, mx::bfloat16);
+            mx::eval({o_nz, u_one, v_one});
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = vha_fused_dispatches;
+            const Array got = apply_vha_coalesced_opt_rope(o_nz, u_one, v_one);
+            check(vha_fused_dispatches == before + 1u, "vha_rope dispatches on signed-zero fixture");
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return apply_vha_coalesced_opt_rope(o_nz, u_one, v_one);
+            }();
+            check(memcmp_equal(got, ref),
+                  "vha_rope all-(-0.0f) with +1.0f U/V must match stock at 0 ULP");
+        }
+
+        // Short inv_freqs table and invalid RoPE bounds must throw std::invalid_argument under both env states.
+        for (const char* flag : {"1", "0"}) {
+            ScopedEnv env("VESPERFORGE_ERNIE55_FUSED_OPS", flag);
+            const Array o = rand_bf16({2, 64, 512}, rng, 0.5f);
+            const Array short_freqs = detail::yarn_inv_freqs_gpu(62, 160000.0f, 65536, 16.0f, 32, 1);
+            const std::vector<int> pos{10, 11};
+            auto expect_invalid = [&](auto&& fn, const std::string& label) {
+                bool threw = false;
+                try {
+                    auto y = fn();
+                    (void)y;
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                check(threw, label + " (VESPERFORGE_ERNIE55_FUSED_OPS=" + std::string(flag) + ")");
+            };
+            expect_invalid(
+                [&] { return apply_partial_rope_positions(o, short_freqs, pos, 448, 64, true, true); },
+                "apply_partial_rope_positions rejects short inv_freqs (31 < 32)");
+            expect_invalid(
+                [&] { return apply_vha_coalesced_opt_rope(o, u64, v64, &short_freqs, &pos, 448, 64, true, true); },
+                "vha_rope rejects short inv_freqs (31 < 32)");
+            expect_invalid(
+                [&] { return rms_norm_hca_q_512_rope(o, short_freqs, pos, 448, 64, true, false, 1e-6f); },
+                "hca_q_rms_rope rejects short inv_freqs (31 < 32)");
+            expect_invalid(
+                [&] { return apply_partial_rope_positions(o, yarn_freqs, pos, 500, 64, true, false); },
+                "apply_partial_rope_positions rejects out-of-bounds rope_offset");
+            expect_invalid(
+                [&] { return apply_vha_coalesced_opt_rope(o, u64, v64, &yarn_freqs, &pos, 2147483632, 64, true, true); },
+                "vha_rope rejects overflowing rope_offset (2147483632 + 64)");
+            expect_invalid(
+                [&] { return apply_vha_coalesced_opt_rope(o, u64, v64, &yarn_freqs, &pos, 448, -16, true, true); },
+                "vha_rope rejects negative rope_dim (-16)");
+        }
+
+        // Ineligible shapes -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = vha_fused_dispatches;
+            const Array u32 = rand_bf16({32, 16}, rng, 0.3f);
+            const Array v32 = rand_bf16({32, 16}, rng, 0.3f);
+            const Array o32 = rand_bf16({2, 32, 64}, rng, 0.5f);
+            const Array o24 = rand_bf16({2, 64, 24}, rng, 0.5f);
+            const Array o_empty = mx::zeros({0, 64, 512}, mx::bfloat16);
+            const Array o_non_inter = rand_bf16({2, 64, 512}, rng, 0.5f);
+            const std::vector<int> pos2{10, 11};
+            mx::eval(apply_vha_coalesced_opt_rope(o32, u32, v32));
+            mx::eval(apply_vha_coalesced_opt_rope(o24, u64, v64));
+            mx::eval(apply_vha_coalesced_opt_rope(o_empty, u64, v64));
+            mx::eval(apply_vha_coalesced_opt_rope(o_non_inter, u64, v64, &yarn_freqs, &pos2, 448, 64, false, true));
+            check(vha_fused_dispatches == before,
+                  "ineligible VHA shapes (h!=64, d%16!=0, empty, non-interleaved) must not dispatch");
+        }
+
+        // Enabled on GPU for rows in {1, 2, 3, 7, 16, 17} at start_pos = 1000000: VHA-only + VHA+invRoPE.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = vha_fused_dispatches;
+            for (int rows : {1, 2, 3, 7, 16, 17}) {
+                std::vector<int> pos(static_cast<size_t>(rows));
+                for (int i = 0; i < rows; ++i) pos[static_cast<size_t>(i)] = 1000000 + i;
+
+                const Array o_mla = rand_bf16({rows, 64, 256}, rng, 0.73f);
+                const Array got_mla = apply_vha_coalesced_opt_rope(o_mla, u64, v64);
+                const Array ref_mla = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                    return apply_vha_coalesced_opt_rope(o_mla, u64, v64);
+                }();
+                check(memcmp_equal(got_mla, ref_mla),
+                      "VHA-only MLA 0-ULP mismatch at rows=" + std::to_string(rows));
+
+                const Array o_hca = rand_bf16({rows, 64, 512}, rng, 0.73f);
+                const Array got_hca = apply_vha_coalesced_opt_rope(
+                    o_hca, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+                const Array ref_hca = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                    return apply_vha_coalesced_opt_rope(
+                        o_hca, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+                }();
+                check(memcmp_equal(got_hca, ref_hca),
+                      "VHA+invRoPE HCA 0-ULP mismatch at 1M pos rows=" + std::to_string(rows));
+            }
+            check(vha_fused_dispatches == before + 12u,
+                  "VHA dispatch counter must match explicit expected count 12");
+        }
+
+        // Extremes (+-0.0, +-Inf, qNaN, non-pow2) at start_pos = 1000000.
+        {
+            std::vector<float> buf(3u * 64u * 512u, 0.37f);
+            for (size_t i = 0; i < buf.size(); ++i) {
+                buf[i] = std::cos(static_cast<float>(i) * 0.13f + 0.07f) * 1.93f;
+            }
+            buf[0] = -0.0f;
+            buf[448] = -0.0f;
+            buf[449] = 0.0f;
+            buf[512u + 450u] = std::numeric_limits<float>::infinity();
+            buf[2u * 512u + 452u] = -std::numeric_limits<float>::infinity();
+            buf[3u * 512u + 454u] = std::numeric_limits<float>::quiet_NaN();
+            const Array o_ext = mx::astype(Array(buf.data(), {3, 64, 512}, mx::float32), mx::bfloat16);
+            const std::vector<int> pos{1000000, 1000001, 1000002};
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = apply_vha_coalesced_opt_rope(
+                o_ext, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return apply_vha_coalesced_opt_rope(
+                    o_ext, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+            }();
+            check(memcmp_equal(got, ref), "VHA+invRoPE extremes at 1M pos must match at 0 ULP");
+        }
+
+        // Actual qNaN-poisoned output buffer reuse.
+        {
+            const Array o = rand_bf16({7, 64, 512}, rng, 0.61f);
+            const std::vector<int> pos{1000000, 1000001, 1000002, 1000003, 1000004, 1000005, 1000006};
+            mx::eval(o);
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return apply_vha_coalesced_opt_rope(o, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+            }();
+            mx::eval(ref);
+            mx::synchronize();
+            mx::clear_cache();
+
+            const void* poisoned = nullptr;
+            {
+                const std::vector<uint16_t> qnan(7u * 64u * 512u, 0x7fc1u);
+                const Array buf = mx::view(Array(qnan.data(), {7, 64, 512}, mx::uint16), mx::bfloat16);
+                mx::eval(buf);
+                mx::synchronize();
+                poisoned = static_cast<const void*>(buf.data<uint16_t>());
+            }
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = apply_vha_coalesced_opt_rope(
+                o, u64, v64, &yarn_freqs, &pos, 448, 64, true, true);
+            mx::eval(got);
+            mx::synchronize();
+            check(static_cast<const void*>(got.data<uint16_t>()) == poisoned,
+                  "VHA+invRoPE reuses qNaN-poisoned output allocation");
+            check(memcmp_equal(got, ref), "VHA+invRoPE overwrites poisoned output at 0 ULP");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // hca_q_rms_rope: rms_norm_hca_q_512_rope
+    // ------------------------------------------------------------------
+    {
+        constexpr float eps = 1e-6f;
+        // Env off -> 0 dispatches.
+        {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            const Array q = rand_bf16({4, 64, 512}, rng, 0.8f);
+            const std::vector<int> pos{1000000, 1000001, 1000002, 1000003};
+            const uint64_t before = hca_q_rms_rope_dispatches;
+            Array out = rms_norm_hca_q_512_rope(q, yarn_freqs, pos, 448, 64, true, false, eps);
+            mx::eval(out);
+            check(hca_q_rms_rope_dispatches == before,
+                  "VESPERFORGE_ERNIE55_FUSED_OPS=0 must not dispatch fused HCA Q RMS+RoPE");
+        }
+
+        // CPU device -> 0 dispatches (GPU-only RoPE fallback is built lazily without CPU eval).
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const Array q = rand_bf16({2, 4, 512}, rng, 0.8f);
+            const std::vector<int> pos{1000000, 1000001};
+            const uint64_t before = hca_q_rms_rope_dispatches;
+            Array out = rms_norm_hca_q_512_rope(q, yarn_freqs, pos, 448, 64, true, false, eps);
+            check(out.shape() == q.shape(), "CPU device hca_q_rms_rope fallback keeps output shape");
+            check(hca_q_rms_rope_dispatches == before,
+                  "CPU device must not dispatch fused HCA Q RMS+RoPE");
+        }
+
+        // Ineligible shapes/flags -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = hca_q_rms_rope_dispatches;
+            const std::vector<int> pos2{10, 11};
+            const Array q256 = rand_bf16({2, 4, 256}, rng, 0.5f);
+            const Array q512 = rand_bf16({2, 4, 512}, rng, 0.5f);
+            const Array t_src = rand_bf16({512, 4, 2}, rng, 0.5f);
+            mx::eval(t_src);
+            const Array t_view = mx::transpose(t_src, {2, 1, 0});
+            mx::eval(t_view);
+            mx::eval(rms_norm_hca_q_512_rope(q256, yarn_freqs, pos2, 192, 64, true, false, eps));
+            mx::eval(rms_norm_hca_q_512_rope(q512, yarn_freqs, pos2, 448, 64, true, true, eps));
+            mx::eval(rms_norm_hca_q_512_rope(q512, yarn_freqs, pos2, 448, 64, false, false, eps));
+            mx::eval(rms_norm_hca_q_512_rope(t_view, yarn_freqs, pos2, 448, 64, true, false, eps));
+            check(hca_q_rms_rope_dispatches == before,
+                  "ineligible HCA Q RMS+RoPE shapes/flags/transposed view must not dispatch");
+        }
+
+        // Enabled on GPU for rows in {1, 2, 3, 7, 16, 17} at start_pos = 1000000.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = hca_q_rms_rope_dispatches;
+            for (int rows : {1, 2, 3, 7, 16, 17}) {
+                std::vector<int> pos(static_cast<size_t>(rows));
+                for (int i = 0; i < rows; ++i) pos[static_cast<size_t>(i)] = 1000000 + i;
+                const Array q = rand_bf16({rows, 64, 512}, rng, 1.37f);
+                const Array got = rms_norm_hca_q_512_rope(q, yarn_freqs, pos, 448, 64, true, false, eps);
+                const Array ref = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                    return rms_norm_hca_q_512_rope(q, yarn_freqs, pos, 448, 64, true, false, eps);
+                }();
+                check(memcmp_equal(got, ref),
+                      "HCA Q RMS+RoPE 0-ULP mismatch at 1M pos rows=" + std::to_string(rows));
+            }
+            check(hca_q_rms_rope_dispatches == before + 6u,
+                  "HCA Q RMS+RoPE dispatch counter must match explicit expected count 6");
+        }
+
+        // Extremes (+-0.0, +-Inf, qNaN) at start_pos = 1000000.
+        {
+            std::vector<float> buf(3u * 4u * 512u, 0.29f);
+            for (size_t i = 0; i < buf.size(); ++i) {
+                buf[i] = std::sin(static_cast<float>(i) * 0.17f + 0.03f) * 2.13f;
+            }
+            for (int c = 0; c < 512; ++c) buf[static_cast<size_t>(c)] = (c & 1) ? -0.0f : 0.0f;
+            buf[1u * 512u + 450u] = std::numeric_limits<float>::infinity();
+            buf[2u * 512u + 452u] = -std::numeric_limits<float>::infinity();
+            buf[3u * 512u + 454u] = std::numeric_limits<float>::quiet_NaN();
+            const Array q_ext = mx::astype(Array(buf.data(), {3, 4, 512}, mx::float32), mx::bfloat16);
+            const std::vector<int> pos{1000000, 1000001, 1000002};
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = rms_norm_hca_q_512_rope(q_ext, yarn_freqs, pos, 448, 64, true, false, eps);
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return rms_norm_hca_q_512_rope(q_ext, yarn_freqs, pos, 448, 64, true, false, eps);
+            }();
+            check(memcmp_equal(got, ref), "HCA Q RMS+RoPE extremes at 1M pos must match at 0 ULP");
+        }
+
+        // Actual qNaN-poisoned output buffer reuse.
+        {
+            const Array q = rand_bf16({7, 64, 512}, rng, 1.11f);
+            const std::vector<int> pos{1000000, 1000001, 1000002, 1000003, 1000004, 1000005, 1000006};
+            mx::eval(q);
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return rms_norm_hca_q_512_rope(q, yarn_freqs, pos, 448, 64, true, false, eps);
+            }();
+            mx::eval(ref);
+            mx::synchronize();
+            mx::clear_cache();
+
+            const void* poisoned = nullptr;
+            {
+                const std::vector<uint16_t> qnan(7u * 64u * 512u, 0x7fc1u);
+                const Array buf = mx::view(Array(qnan.data(), {7, 64, 512}, mx::uint16), mx::bfloat16);
+                mx::eval(buf);
+                mx::synchronize();
+                poisoned = static_cast<const void*>(buf.data<uint16_t>());
+            }
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = rms_norm_hca_q_512_rope(q, yarn_freqs, pos, 448, 64, true, false, eps);
+            mx::eval(got);
+            mx::synchronize();
+            check(static_cast<const void*>(got.data<uint16_t>()) == poisoned,
+                  "HCA Q RMS+RoPE reuses qNaN-poisoned output allocation");
+            check(memcmp_equal(got, ref), "HCA Q RMS+RoPE overwrites poisoned output at 0 ULP");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // gate_sig_mul: gate_sigmoid_bf16_mul
+    // ------------------------------------------------------------------
+    {
+        // Env off -> 0 dispatches.
+        {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            const Array wo = rand_bf16({4, 64}, rng, 1.2f);
+            const Array gl = rand_f32({4, 64}, rng, 3.5f);
+            const uint64_t before = gate_sigmoid_mul_dispatches;
+            Array out = gate_sigmoid_bf16_mul(wo, gl);
+            mx::eval(out);
+            check(gate_sigmoid_mul_dispatches == before,
+                  "VESPERFORGE_ERNIE55_FUSED_OPS=0 must not dispatch gate_sigmoid_bf16_mul");
+        }
+
+        // CPU device -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const Array wo = rand_bf16({4, 64}, rng, 1.2f);
+            const Array gl = rand_f32({4, 64}, rng, 3.5f);
+            const uint64_t before = gate_sigmoid_mul_dispatches;
+            Array out = gate_sigmoid_bf16_mul(wo, gl);
+            mx::eval(out);
+            check(gate_sigmoid_mul_dispatches == before,
+                  "CPU device must not dispatch gate_sigmoid_bf16_mul");
+        }
+
+        // Ineligible shapes/dtypes fallback -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = gate_sigmoid_mul_dispatches;
+            // total=4 (< 8)
+            const Array wo4 = rand_bf16({1, 4}, rng, 1.0f);
+            const Array gl4 = rand_f32({1, 4}, rng, 2.0f);
+            // Broadcast shape mismatch {4, 8} vs {1, 8}
+            const Array wo_b = rand_bf16({4, 8}, rng, 1.0f);
+            const Array gl_b = rand_f32({1, 8}, rng, 2.0f);
+            // Wrong dtype (bf16 gate_logits)
+            const Array gl_bf16 = rand_bf16({4, 8}, rng, 2.0f);
+            mx::eval(gate_sigmoid_bf16_mul(wo4, gl4));
+            mx::eval(gate_sigmoid_bf16_mul(wo_b, gl_b));
+            mx::eval(gate_sigmoid_bf16_mul(wo_b, gl_bf16));
+            check(gate_sigmoid_mul_dispatches == before,
+                  "ineligible gate_sigmoid_bf16_mul (<8, broadcast, dtype) must not dispatch");
+        }
+
+        // Enabled on GPU for rows in {1, 2, 3, 7, 16, 17} (aligned cols=128 and tail cols=13).
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = gate_sigmoid_mul_dispatches;
+            for (int rows : {1, 2, 3, 7, 16, 17}) {
+                for (int cols : {128, 13}) {
+                    const Array wo = rand_bf16({rows, cols}, rng, 1.73f);
+                    const Array gl = rand_f32({rows, cols}, rng, 12.0f);
+                    const Array got = gate_sigmoid_bf16_mul(wo, gl);
+                    const Array ref = [&] {
+                        ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                        return gate_sigmoid_bf16_mul(wo, gl);
+                    }();
+                    check(memcmp_equal(got, ref),
+                          "gate_sigmoid_bf16_mul 0-ULP mismatch at " +
+                              std::to_string(rows) + "x" + std::to_string(cols));
+                }
+            }
+            check(gate_sigmoid_mul_dispatches == before + 12u,
+                  "gate_sigmoid_bf16_mul dispatch counter must match explicit expected count 12");
+        }
+
+        // Extremes (+-0.0, +-Inf, qNaN, large +-logits).
+        {
+            const std::vector<float> wv{-0.0f, 0.0f, 1.37f, -2.73f,
+                                        std::numeric_limits<float>::infinity(),
+                                        -std::numeric_limits<float>::infinity(),
+                                        std::numeric_limits<float>::quiet_NaN(), 0.19f,
+                                        1.11f, -0.33f, 3.14f};
+            const std::vector<float> gv{-0.0f, 0.0f, 100.0f, -100.0f,
+                                        std::numeric_limits<float>::infinity(),
+                                        -std::numeric_limits<float>::infinity(),
+                                        std::numeric_limits<float>::quiet_NaN(), 0.77f,
+                                        -88.0f, 88.0f, -0.13f};
+            const Array wo = mx::astype(Array(wv.data(), {1, 11}, mx::float32), mx::bfloat16);
+            const Array gl(gv.data(), {1, 11}, mx::float32);
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = gate_sigmoid_bf16_mul(wo, gl);
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return gate_sigmoid_bf16_mul(wo, gl);
+            }();
+            check(memcmp_equal(got, ref), "gate_sigmoid_bf16_mul extremes must match at 0 ULP");
+        }
+
+        // Actual qNaN-poisoned output buffer reuse.
+        {
+            const Array wo = rand_bf16({17, 1024}, rng, 1.2f);
+            const Array gl = rand_f32({17, 1024}, rng, 5.0f);
+            mx::eval({wo, gl});
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return gate_sigmoid_bf16_mul(wo, gl);
+            }();
+            mx::eval(ref);
+            mx::synchronize();
+            mx::clear_cache();
+
+            const void* poisoned = nullptr;
+            {
+                const std::vector<uint16_t> qnan(17u * 1024u, 0x7fc1u);
+                const Array buf = mx::view(Array(qnan.data(), {17, 1024}, mx::uint16), mx::bfloat16);
+                mx::eval(buf);
+                mx::synchronize();
+                poisoned = static_cast<const void*>(buf.data<uint16_t>());
+            }
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = gate_sigmoid_bf16_mul(wo, gl);
+            mx::eval(got);
+            mx::synchronize();
+            check(static_cast<const void*>(got.data<uint16_t>()) == poisoned,
+                  "gate_sigmoid_bf16_mul reuses qNaN-poisoned output allocation");
+            check(memcmp_equal(got, ref), "gate_sigmoid_bf16_mul overwrites poisoned output at 0 ULP");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1780,6 +2274,7 @@ int main() {
     test_multi_page_16_plus_boundary();
     test_ref_parity_splitk_and_nan_pool();
     test_hca_q_rms_norm_bits_and_guards();
+    test_fused_vha_q_rms_rope_and_gate_mul();
 
     mx::synchronize();
 

@@ -1195,6 +1195,364 @@ void test_mhc_bf16_rinv_bits_and_guards() {
     std::cout << "PASS mHC r_inv FP32 bit parity, dispatch guards, poison and peak\n";
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key); cur != nullptr) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value != nullptr) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name, prev.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device dev) : prev(mx::default_device()) {
+        mx::set_default_device(dev);
+    }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+};
+
+bool memcmp_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() || ac.nbytes() != bc.nbytes()) {
+        return false;
+    }
+    if (ac.nbytes() == 0) return true;
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+void test_mhc_prefill_bm8_and_post_combine_add2() {
+    check(mx::default_device() == mx::Device::gpu,
+          "mHC BM=8 and post_combine_add2 tests require Metal GPU");
+
+    // ------------------------------------------------------------------
+    // mhc_bm8: mhc_compute_mixes_prefill_bm8
+    // ------------------------------------------------------------------
+    {
+        Ernie55Config cfg;
+        cfg.hidden_size = 64;
+        cfg.hc_mult = 4;
+        cfg.hc_sinkhorn_iters = 20;
+        cfg.hc_eps = 1e-6f;
+
+        const int k_dim = cfg.mhc_flat_dim();
+        const int mix_hc = cfg.mhc_proj_dim();
+        MhcWeights w;
+        w.mapping_proj = make_f32({k_dim, mix_hc}, 9101u, 0.2f);
+        w.mapping_proj_t = mx::contiguous(mx::transpose(w.mapping_proj));
+        w.alpha_pre = Array(0.31f, mx::float32);
+        w.alpha_post = Array(0.27f, mx::float32);
+        w.alpha_res = Array(0.43f, mx::float32);
+        w.bias = make_f32({mix_hc}, 9102u, 0.17f);
+        mx::eval(w.mapping_proj, *w.mapping_proj_t, w.bias);
+
+        // Env toggle off -> 0 dispatches.
+        {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            const Array x16 = make_bf16({16, 4, 64}, 9103u, 1.3f);
+            const uint64_t before = mhc_prefill_bm8_dispatches;
+            MhcMixes off_out = mhc_compute_mixes(x16, w, cfg, false);
+            mx::eval(off_out.pre, off_out.post, off_out.comb);
+            check(mhc_prefill_bm8_dispatches == before,
+                  "VESPERFORGE_ERNIE55_FUSED_OPS=0 must not dispatch mHC BM=8");
+        }
+
+        // CPU default device -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const Array x16 = make_bf16({16, 4, 64}, 9104u, 1.3f);
+            const uint64_t before = mhc_prefill_bm8_dispatches;
+            MhcMixes cpu_out = mhc_compute_mixes(x16, w, cfg, false);
+            mx::eval(cpu_out.pre, cpu_out.post, cpu_out.comb);
+            check(mhc_prefill_bm8_dispatches == before,
+                  "CPU device must not dispatch mHC BM=8");
+        }
+
+        // Strict !exact_lanes && n >= 16 guard -> 0 dispatches when exact or n < 16.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = mhc_prefill_bm8_dispatches;
+            for (int rows : {1, 2, 3, 7, 15}) {
+                const Array xr = make_bf16({rows, 4, 64}, 9110u + static_cast<uint32_t>(rows), 1.3f);
+                MhcMixes out = mhc_compute_mixes(xr, w, cfg, false);
+                mx::eval(out.pre, out.post, out.comb);
+            }
+            const Array x16 = make_bf16({16, 4, 64}, 9129u, 1.3f);
+            MhcMixes exact_out = mhc_compute_mixes(x16, w, cfg, true);
+            mx::eval(exact_out.pre, exact_out.post, exact_out.comb);
+            check(mhc_prefill_bm8_dispatches == before,
+                  "mHC BM=8 must not dispatch for exact_lanes=true or n < 16");
+        }
+
+        // Enabled on GPU for n >= 16 (including non-multiple-of-8 tails): exact counter + 0-ULP.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = mhc_prefill_bm8_dispatches;
+            for (int rows : {16, 17, 24, 33}) {
+                const Array xr = make_bf16({rows, 4, 64}, 9130u + static_cast<uint32_t>(rows), 1.37f);
+                mx::eval(xr);
+                MhcMixes fused = mhc_compute_mixes(xr, w, cfg, false);
+                MhcMixes ref = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                    return mhc_compute_mixes(xr, w, cfg, false);
+                }();
+                check(memcmp_equal(fused.pre, ref.pre) &&
+                      memcmp_equal(fused.post, ref.post) &&
+                      memcmp_equal(fused.comb, ref.comb),
+                      "mHC BM=8 0-ULP mismatch vs unfused prefill");
+            }
+            check(mhc_prefill_bm8_dispatches == before + 4u,
+                  "mHC BM=8 dispatch counter must match explicit expected count 4");
+        }
+
+        // Extremes: non-pow2 mantissas, +-0.0, +-Inf, qNaN at rows=17.
+        {
+            std::vector<float> raw(17u * 4u * 64u, 0.37f);
+            for (size_t i = 0; i < raw.size(); ++i) {
+                raw[i] = std::sin(static_cast<float>(i) * 0.19f + 0.11f) * 2.73f;
+            }
+            for (size_t c = 0; c < 4u * 64u; ++c) raw[c] = (c & 1u) ? -0.0f : 0.0f;
+            raw[1u * 256u + 3u] = std::numeric_limits<float>::infinity();
+            raw[2u * 256u + 5u] = -std::numeric_limits<float>::infinity();
+            raw[3u * 256u + 7u] = std::numeric_limits<float>::quiet_NaN();
+            const Array x_ext = mx::astype(Array(raw.data(), {17, 4, 64}, mx::float32), mx::bfloat16);
+            mx::eval(x_ext);
+
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = mhc_prefill_bm8_dispatches;
+            MhcMixes fused = mhc_compute_mixes(x_ext, w, cfg, false);
+            check(mhc_prefill_bm8_dispatches == before + 1u, "mHC BM=8 dispatches on extremes");
+            MhcMixes ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return mhc_compute_mixes(x_ext, w, cfg, false);
+            }();
+            check(memcmp_equal(fused.pre, ref.pre) &&
+                  memcmp_equal(fused.post, ref.post) &&
+                  memcmp_equal(fused.comb, ref.comb),
+                  "mHC BM=8 extremes (+-0.0, +-Inf, qNaN) must match unfused at 0 ULP");
+        }
+
+        // Different-address qNaN-poisoned pool reuse for comb output (unique size 17*16*4).
+        {
+            const Array x17 = make_bf16({17, 4, 64}, 9199u, 1.13f);
+            mx::eval(x17);
+            MhcMixes ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+                return mhc_compute_mixes(x17, w, cfg, false);
+            }();
+            mx::eval(ref.pre, ref.post, ref.comb);
+            mx::synchronize();
+            mx::clear_cache();
+
+            const void* poisoned_comb = nullptr;
+            {
+                const std::vector<float> qnan(17u * 4u * 4u, std::numeric_limits<float>::quiet_NaN());
+                const Array buf(qnan.data(), {17, 4, 4}, mx::float32);
+                mx::eval(buf);
+                mx::synchronize();
+                poisoned_comb = static_cast<const void*>(buf.data<float>());
+            }
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            MhcMixes got = mhc_compute_mixes(x17, w, cfg, false);
+            mx::eval(got.pre, got.post, got.comb);
+            mx::synchronize();
+            check(static_cast<const void*>(got.comb.data<float>()) == poisoned_comb,
+                  "mHC BM=8 reuses qNaN-poisoned comb allocation");
+            check(memcmp_equal(got.pre, ref.pre) &&
+                  memcmp_equal(got.post, ref.post) &&
+                  memcmp_equal(got.comb, ref.comb),
+                  "mHC BM=8 overwrites poisoned output at 0 ULP");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // mhc_post_add2: mhc_post_combine_add2
+    // ------------------------------------------------------------------
+    {
+        const auto run_ref = [](const Array& x, const Array& y0, const Array& y1,
+                                const Array& post, const Array& comb) {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            return mhc_post_combine_add2(x, y0, y1, post, comb);
+        };
+
+        // Env toggle off -> 0 dispatches.
+        {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+            const Array x = make_bf16({4, 4, 64}, 9201u, 1.2f);
+            const Array y0 = make_bf16({4, 64}, 9202u, 0.9f);
+            const Array y1 = make_bf16({4, 64}, 9203u, 0.8f);
+            const Array post = make_f32({4, 4}, 9204u, 0.5f);
+            const Array comb = make_f32({4, 4, 4}, 9205u, 0.5f);
+            const uint64_t before = mhc_post_combine_add2_dispatches;
+            Array out = mhc_post_combine_add2(x, y0, y1, post, comb);
+            mx::eval(out);
+            check(mhc_post_combine_add2_dispatches == before,
+                  "VESPERFORGE_ERNIE55_FUSED_OPS=0 must not dispatch mhc_post_combine_add2");
+        }
+
+        // CPU default device -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const Array x = make_bf16({4, 4, 64}, 9206u, 1.2f);
+            const Array y0 = make_bf16({4, 64}, 9207u, 0.9f);
+            const Array y1 = make_bf16({4, 64}, 9208u, 0.8f);
+            const Array post = make_f32({4, 4}, 9209u, 0.5f);
+            const Array comb = make_f32({4, 4, 4}, 9210u, 0.5f);
+            const uint64_t before = mhc_post_combine_add2_dispatches;
+            Array out = mhc_post_combine_add2(x, y0, y1, post, comb);
+            mx::eval(out);
+            check(mhc_post_combine_add2_dispatches == before,
+                  "CPU device must not dispatch mhc_post_combine_add2");
+        }
+
+        // Ineligible shapes/dtypes fallback -> 0 dispatches.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = mhc_post_combine_add2_dispatches;
+            // d=4 (< 8)
+            {
+                const Array x = make_bf16({2, 4, 4}, 9211u, 1.0f);
+                const Array y0 = make_bf16({2, 4}, 9212u, 1.0f);
+                const Array y1 = make_bf16({2, 4}, 9213u, 1.0f);
+                const Array post = make_f32({2, 4}, 9214u, 0.5f);
+                const Array comb = make_f32({2, 4, 4}, 9215u, 0.5f);
+                check(memcmp_equal(mhc_post_combine_add2(x, y0, y1, post, comb),
+                                   run_ref(x, y0, y1, post, comb)),
+                      "mhc_post_combine_add2 d=4 fallback parity");
+            }
+            // d=10 (not multiple of 4)
+            {
+                const Array x = make_bf16({2, 4, 10}, 9216u, 1.0f);
+                const Array y0 = make_bf16({2, 10}, 9217u, 1.0f);
+                const Array y1 = make_bf16({2, 10}, 9218u, 1.0f);
+                const Array post = make_f32({2, 4}, 9219u, 0.5f);
+                const Array comb = make_f32({2, 4, 4}, 9220u, 0.5f);
+                check(memcmp_equal(mhc_post_combine_add2(x, y0, y1, post, comb),
+                                   run_ref(x, y0, y1, post, comb)),
+                      "mhc_post_combine_add2 d=10 fallback parity");
+            }
+            // Broadcast y1 shape {1, 16} vs {3, 16}
+            {
+                const Array x = make_bf16({3, 4, 16}, 9221u, 1.0f);
+                const Array y0 = make_bf16({3, 16}, 9222u, 1.0f);
+                const Array y1 = make_bf16({1, 16}, 9223u, 1.0f);
+                const Array post = make_f32({3, 4}, 9224u, 0.5f);
+                const Array comb = make_f32({3, 4, 4}, 9225u, 0.5f);
+                check(memcmp_equal(mhc_post_combine_add2(x, y0, y1, post, comb),
+                                   run_ref(x, y0, y1, post, comb)),
+                      "mhc_post_combine_add2 broadcast y1 fallback parity");
+            }
+            // FP32 y0
+            {
+                const Array x = make_bf16({2, 4, 16}, 9226u, 1.0f);
+                const Array y0 = make_f32({2, 16}, 9227u, 1.0f);
+                const Array y1 = make_bf16({2, 16}, 9228u, 1.0f);
+                const Array post = make_f32({2, 4}, 9229u, 0.5f);
+                const Array comb = make_f32({2, 4, 4}, 9230u, 0.5f);
+                check(memcmp_equal(mhc_post_combine_add2(x, y0, y1, post, comb),
+                                   run_ref(x, y0, y1, post, comb)),
+                      "mhc_post_combine_add2 FP32 y0 fallback parity");
+            }
+            check(mhc_post_combine_add2_dispatches == before,
+                  "ineligible mhc_post_combine_add2 shapes/dtypes must not dispatch");
+        }
+
+        // Enabled on GPU for rows in {1, 2, 3, 7, 16, 17}: explicit expected count + 0-ULP.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const uint64_t before = mhc_post_combine_add2_dispatches;
+            for (int rows : {1, 2, 3, 7, 16, 17}) {
+                const uint32_t s = 9240u + static_cast<uint32_t>(rows) * 7u;
+                const Array x = make_bf16({rows, 4, 128}, s, 1.37f);
+                const Array y0 = make_bf16({rows, 128}, s + 1u, 1.13f);
+                const Array y1 = make_bf16({rows, 128}, s + 2u, 0.91f);
+                const Array post = make_f32({rows, 4}, s + 3u, 0.77f);
+                const Array comb = make_f32({rows, 4, 4}, s + 4u, 0.53f);
+                const Array got = mhc_post_combine_add2(x, y0, y1, post, comb);
+                const Array ref = run_ref(x, y0, y1, post, comb);
+                check(memcmp_equal(got, ref),
+                      ("mhc_post_combine_add2 0-ULP mismatch at rows=" + std::to_string(rows)).c_str());
+            }
+            check(mhc_post_combine_add2_dispatches == before + 6u,
+                  "mhc_post_combine_add2 dispatch counter must match explicit expected count 6");
+        }
+
+        // Extremes: non-pow2 mantissas, +-0.0, +-Inf, qNaN.
+        {
+            std::vector<float> y0v(7u * 64u, 0.37f), y1v(7u * 64u, -0.19f);
+            y0v[0] = -0.0f; y1v[0] = -0.0f;
+            y0v[1] = 0.0f; y1v[1] = -0.0f;
+            y0v[2] = std::numeric_limits<float>::infinity(); y1v[2] = 1.3f;
+            y0v[3] = -std::numeric_limits<float>::infinity(); y1v[3] = -2.7f;
+            y0v[4] = std::numeric_limits<float>::quiet_NaN(); y1v[4] = 0.5f;
+            const Array x = make_bf16({7, 4, 64}, 9280u, 1.7f);
+            const Array y0 = mx::astype(Array(y0v.data(), {7, 64}, mx::float32), mx::bfloat16);
+            const Array y1 = mx::astype(Array(y1v.data(), {7, 64}, mx::float32), mx::bfloat16);
+            const Array post = make_f32({7, 4}, 9281u, 0.6f);
+            const Array comb = make_f32({7, 4, 4}, 9282u, 0.4f);
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            check(memcmp_equal(mhc_post_combine_add2(x, y0, y1, post, comb),
+                               run_ref(x, y0, y1, post, comb)),
+                  "mhc_post_combine_add2 extremes must match unfused at 0 ULP");
+        }
+
+        // Actual different-address qNaN-poisoned pool reuse.
+        {
+            const Array x = make_bf16({17, 4, 256}, 9290u, 1.1f);
+            const Array y0 = make_bf16({17, 256}, 9291u, 0.9f);
+            const Array y1 = make_bf16({17, 256}, 9292u, 0.7f);
+            const Array post = make_f32({17, 4}, 9293u, 0.5f);
+            const Array comb = make_f32({17, 4, 4}, 9294u, 0.3f);
+            mx::eval(x, y0, y1, post, comb);
+            const Array ref = run_ref(x, y0, y1, post, comb);
+            mx::eval(ref);
+            mx::synchronize();
+            mx::clear_cache();
+
+            const void* poisoned = nullptr;
+            {
+                const std::vector<uint16_t> qnan(17u * 4u * 256u, 0x7fc1u);
+                const Array buf = mx::view(Array(qnan.data(), {17, 4, 256}, mx::uint16), mx::bfloat16);
+                mx::eval(buf);
+                mx::synchronize();
+                poisoned = static_cast<const void*>(buf.data<uint16_t>());
+            }
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+            const Array got = mhc_post_combine_add2(x, y0, y1, post, comb);
+            mx::eval(got);
+            mx::synchronize();
+            check(static_cast<const void*>(got.data<uint16_t>()) == poisoned,
+                  "mhc_post_combine_add2 reuses qNaN-poisoned allocation");
+            check(memcmp_equal(got, ref),
+                  "mhc_post_combine_add2 overwrites poisoned output at 0 ULP");
+        }
+    }
+
+    std::cout << "PASS mHC BM=8 and post_combine_add2 0-ULP parity, guards, and poison\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1210,6 +1568,7 @@ int main() {
     test_latent_moe_weighted_sum_bits();
     test_latent_moe_weighted_sum_poison_and_peak();
     test_mhc_bf16_rinv_bits_and_guards();
+    test_mhc_prefill_bm8_and_post_combine_add2();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

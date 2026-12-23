@@ -1183,6 +1183,157 @@ void test_finish_weights_parity() {
     std::cout << "[PASS] test_finish_weights_parity\n";
 }
 
+struct ScopedEnv {
+    const char* name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key); cur != nullptr) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (value != nullptr) {
+            setenv(key, value, 1);
+        } else {
+            unsetenv(key);
+        }
+    }
+
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name, prev.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+void test_fused_ops_dspark_e2e_parity() {
+    // Build a DSpark fixture with production attention head geometry (H=64, D=512,
+    // nope=448, rope=64) so all four DSpark fused kernels dispatch on every stage.
+    SyntheticDsparkFixture f;
+    f.cfg = make_mini_dspark_config();
+    f.cfg.hidden_size = 64;
+    f.cfg.num_attention_heads = 64;
+    f.cfg.head_dim = 512;
+    f.cfg.v_head_dim = 512;
+    f.cfg.qk_nope_head_dim = 448;
+    f.cfg.qk_rope_head_dim = 64;
+    f.cfg.q_lora_rank = 32;
+    f.cfg.vha_rank = 16;
+    f.cfg.o_groups = 8;
+    f.cfg.o_lora_rank = 8;
+    f.cfg.moe_latent_size = 64;
+    f.cfg.moe_intermediate_size = 64;
+    f.cfg.validate();
+    const auto& cfg = f.cfg;
+
+    const uint32_t seed = 202612u;
+    f.embed_tokens = make_bf16({cfg.vocab_size, cfg.hidden_size}, seed + 100, 0.4f);
+    f.lm_head = make_dense_linear(cfg.vocab_size, cfg.hidden_size, seed + 101, 0.25f);
+    const float r_vals[4] = {15.625f, 15.9375f, 8.75f, 0.3671875f};
+    const float t_vals[4] = {-0.1337890625f, 0.279296875f, -0.09765625f, -0.0301513671875f};
+    f.multimax.ranges = mx::astype(Array(r_vals, {4}, mx::float32), mx::bfloat16);
+    f.multimax.ts = mx::astype(Array(t_vals, {4}, mx::float32), mx::bfloat16);
+    const int cap_in = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+    f.dspark.feature_projection = make_dense_linear(cfg.hidden_size, cap_in, seed + 200, 0.12f);
+    f.dspark.feature_norm = make_pos_bf16({cfg.hidden_size}, seed + 201);
+    f.dspark.stages.resize(static_cast<size_t>(cfg.dspark_num_stages));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const uint32_t sb = seed + 1000u * static_cast<uint32_t>(s + 1);
+        auto& st = f.dspark.stages[static_cast<size_t>(s)];
+        st.attn_mhc = make_mhc_weights(cfg, sb + 10);
+        st.input_layernorm = make_pos_bf16({cfg.hidden_size}, sb + 20);
+        auto& sa = st.attn;
+        sa.linear_q_down_proj = make_dense_linear(cfg.q_lora_rank, cfg.hidden_size, sb + 30, 0.15f);
+        sa.q_layernorm = make_pos_bf16({cfg.q_lora_rank}, sb + 31);
+        sa.linear_q_up_proj = make_dense_linear(
+            cfg.num_attention_heads * cfg.head_dim, cfg.q_lora_rank, sb + 32, 0.08f);
+        sa.linear_kv_proj = make_dense_linear(cfg.head_dim, cfg.hidden_size, sb + 33, 0.15f);
+        sa.kv_layernorm = make_pos_bf16({cfg.head_dim}, sb + 34);
+        sa.attn_sink = make_f32({cfg.num_attention_heads}, sb + 35, 0.8f);
+        sa.vha_postmix_U = make_bf16({cfg.num_attention_heads, cfg.vha_rank}, sb + 36, 0.2f);
+        sa.vha_postmix_V = make_bf16({cfg.num_attention_heads, cfg.vha_rank}, sb + 37, 0.2f);
+        sa.linear_o_group_proj = GroupedLinearWeight::make_dense_grouped(
+            make_bf16({cfg.o_groups, cfg.o_lora_rank, cfg.hca_o_group_in_dim()}, sb + 38, 0.08f));
+        sa.gate_proj = make_dense_linear(
+            cfg.hca_o_group_total_out_dim(), cfg.q_lora_rank, sb + 39, 0.2f);
+        sa.o_proj = make_dense_linear(
+            cfg.hidden_size, cfg.hca_o_group_total_out_dim(), sb + 40, 0.12f);
+        st.mlp_mhc = make_mhc_weights(cfg, sb + 50);
+        st.post_attention_layernorm = make_pos_bf16({cfg.hidden_size}, sb + 60);
+        st.moe = make_latent_moe(cfg, sb + 70);
+    }
+    f.dspark.mhc_contract = make_mhc_contract(cfg, seed + 5000);
+    f.dspark.norm = make_pos_bf16({cfg.hidden_size}, seed + 5010);
+    f.dspark.markov_w1 = make_bf16({cfg.dspark_markov_rank, cfg.vocab_size}, seed + 5020, 0.25f);
+    f.dspark.markov_w2 = make_dense_linear(cfg.vocab_size, cfg.dspark_markov_rank, seed + 5030, 0.2f);
+    f.dspark.confidence_proj = make_dense_linear(
+        1, cfg.hidden_size + cfg.dspark_markov_rank, seed + 5040, 0.2f);
+
+    Ernie55DsparkState state(cfg);
+    auto captures = make_bf16({8, cap_in}, seed + 6000, 0.35f);
+    commit_context(cfg, f.dspark, state, captures, 0, true);
+    state.total_tokens = 1000000;
+
+    DsparkProposeOptions opts;
+    opts.return_step_logits = true;
+    opts.eval_confidence = true;
+
+    DsparkProposal unfused;
+    {
+        ScopedEnv env_off("VESPERFORGE_ERNIE55_FUSED_OPS", "0");
+        const uint64_t b_vha = vha_fused_dispatches;
+        const uint64_t b_q = hca_q_rms_rope_dispatches;
+        const uint64_t b_gate = gate_sigmoid_mul_dispatches;
+        const uint64_t b_add2 = mhc_post_combine_add2_dispatches;
+        unfused = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, 7u, opts);
+        check(vha_fused_dispatches == b_vha &&
+              hca_q_rms_rope_dispatches == b_q &&
+              gate_sigmoid_mul_dispatches == b_gate &&
+              mhc_post_combine_add2_dispatches == b_add2,
+              "DSpark with VESPERFORGE_ERNIE55_FUSED_OPS=0 must not dispatch fused ops");
+    }
+
+    DsparkProposal fused;
+    {
+        ScopedEnv env_on("VESPERFORGE_ERNIE55_FUSED_OPS", "1");
+        const uint64_t b_vha = vha_fused_dispatches;
+        const uint64_t b_q = hca_q_rms_rope_dispatches;
+        const uint64_t b_gate = gate_sigmoid_mul_dispatches;
+        const uint64_t b_add2 = mhc_post_combine_add2_dispatches;
+        fused = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, 7u, opts);
+        const uint64_t stages = static_cast<uint64_t>(cfg.dspark_num_stages);
+        check(vha_fused_dispatches == b_vha + stages,
+              "DSpark fused must dispatch VHA+invRoPE once per stage");
+        check(hca_q_rms_rope_dispatches == b_q + stages,
+              "DSpark fused must dispatch HCA Q RMS+RoPE once per stage");
+        check(gate_sigmoid_mul_dispatches == b_gate + stages,
+              "DSpark fused must dispatch gate_sigmoid_bf16_mul once per stage");
+        check(mhc_post_combine_add2_dispatches == b_add2 + stages,
+              "DSpark fused must dispatch mhc_post_combine_add2 once per stage");
+    }
+
+    check(fused.draft_tokens == unfused.draft_tokens,
+          "DSpark fused vs unfused draft tokens mismatch at 1M pos");
+    check(fused.step_logits.has_value() && unfused.step_logits.has_value(),
+          "DSpark step_logits missing");
+    const auto fused_logits = to_host_f32(*fused.step_logits);
+    const auto unfused_logits = to_host_f32(*unfused.step_logits);
+    check(fused_logits.size() == unfused_logits.size() &&
+          std::memcmp(fused_logits.data(), unfused_logits.data(),
+                      fused_logits.size() * sizeof(float)) == 0,
+          "DSpark fused vs unfused FP32 step logits must match at 0 ULP");
+    check(fused.confidence_logits.size() == unfused.confidence_logits.size() &&
+          std::memcmp(fused.confidence_logits.data(), unfused.confidence_logits.data(),
+                      fused.confidence_logits.size() * sizeof(float)) == 0,
+          "DSpark fused vs unfused confidence logits must match at 0 ULP");
+    std::cout << "[PASS] test_fused_ops_dspark_e2e_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1192,6 +1343,7 @@ int main() {
         test_ring_isolation_and_rollback();
         test_greedy_and_sampled_verify();
         test_finish_weights_parity();
+        test_fused_ops_dspark_e2e_parity();
         std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

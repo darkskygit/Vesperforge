@@ -976,8 +976,11 @@ inline Array apply_partial_rope_positions(const Array& x,
     const int heads = (ndim == 3) ? x.shape(1) : 1;
     const int dim = x.shape(-1);
     if ((dim % 2) != 0 || (rope_offset % 2) != 0 || (rope_dim % 2) != 0 ||
-        rope_offset < 0 || rope_offset + rope_dim > dim) {
+        rope_offset < 0 || rope_dim < 0 || rope_dim > dim || rope_offset > dim - rope_dim) {
         throw std::invalid_argument("invalid RoPE slice bounds");
+    }
+    if (inv_freqs.size() < static_cast<size_t>(rope_dim / 2)) {
+        throw std::invalid_argument("inv_freqs too short in apply_partial_rope_positions");
     }
     Array cont = mx::contiguous(x);
     const int total_pairs = n * heads * (dim / 2);
@@ -1036,6 +1039,125 @@ inline Array apply_partial_rope_positions(const Array& x,
                        {{"T", cont.dtype()}, {"DIM", dim}, {"HEADS", heads}},
                        std::nullopt, false, {})[0];
     return mx::reshape(std::move(out), cont.shape());
+}
+
+inline thread_local uint64_t hca_q_rms_rope_dispatches = 0;
+
+// Fuse unweighted BF16 HCA Q RMSNorm (width 512) and forward partial interleaved RoPE
+// (offset 448, dim 64) into one Metal pass at 0 ULP vs rms_norm_hca_q_512 + apply_partial_rope_positions.
+inline Array rms_norm_hca_q_512_rope(const Array& x,
+                                     const Array& inv_freqs,
+                                     const std::vector<int>& positions,
+                                     int rope_offset,
+                                     int rope_dim,
+                                     bool interleaved,
+                                     bool inverse,
+                                     float eps) {
+    auto fallback = [&]() -> Array {
+        Array q_norm = rms_norm_hca_q_512(x, eps);
+        return apply_partial_rope_positions(
+            q_norm, inv_freqs, positions, rope_offset, rope_dim, interleaved, inverse);
+    };
+    if (!ernie55_fused_ops_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        x.ndim() != 3 ||
+        x.dtype() != mx::bfloat16 ||
+        x.shape(0) <= 0 ||
+        x.shape(1) <= 0 ||
+        x.shape(2) != 512 ||
+        static_cast<int>(positions.size()) != x.shape(0) ||
+        rope_offset != 448 ||
+        rope_dim != 64 ||
+        !interleaved ||
+        inverse ||
+        inv_freqs.ndim() != 1 ||
+        inv_freqs.dtype() != mx::float32 ||
+        inv_freqs.shape(0) != 32 ||
+        x.size() / 512 > static_cast<size_t>(INT32_MAX / 32) ||
+        (!x.has_primitive() && x.strides().back() != 1)) {
+        return fallback();
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_hca_q_rms_rope_512",
+        {"x", "inv_freqs", "positions", "eps_arr"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(threadgroup_position_in_grid.x);
+        const size_t lid = size_t(thread_position_in_threadgroup.x);
+        const size_t base = row * 512u + lid * 4u;
+        float4 cached[4];
+        float total = 0.0f;
+        for (uint b = 0u; b < 4u; ++b) {
+            const size_t off = base + size_t(b) * 128u;
+            const float4 v = float4(float(x[off]), float(x[off + 1u]),
+                                    float(x[off + 2u]), float(x[off + 3u]));
+            cached[b] = v;
+            total += v.x * v.x;
+            total += v.y * v.y;
+            total += v.z * v.z;
+            total += v.w * v.w;
+        }
+        total = simd_sum(total);
+        const float inv = metal::precise::rsqrt(total * (1.0f / 512.0f) + eps_arr[0]);
+
+        for (uint b = 0u; b < 3u; ++b) {
+            const size_t off = base + size_t(b) * 128u;
+            const float4 y = cached[b] * inv;
+            const ushort4 ow(
+                as_type<ushort>(static_cast<bfloat16_t>(y.x)),
+                as_type<ushort>(static_cast<bfloat16_t>(y.y)),
+                as_type<ushort>(static_cast<bfloat16_t>(y.z)),
+                as_type<ushort>(static_cast<bfloat16_t>(y.w)));
+            *reinterpret_cast<device packed_ushort4*>(out + off) = ow;
+        }
+
+        const size_t off3 = base + 384u;
+        const float4 y3 = cached[3] * inv;
+        const bfloat16_t b0 = static_cast<bfloat16_t>(y3.x);
+        const bfloat16_t b1 = static_cast<bfloat16_t>(y3.y);
+        const bfloat16_t b2 = static_cast<bfloat16_t>(y3.z);
+        const bfloat16_t b3 = static_cast<bfloat16_t>(y3.w);
+        if (lid < 16u) {
+            *reinterpret_cast<device packed_ushort4*>(out + off3) = ushort4(
+                as_type<ushort>(b0), as_type<ushort>(b1), as_type<ushort>(b2), as_type<ushort>(b3));
+        } else {
+            const size_t t = row / size_t(HEADS);
+            const float pos_f = float(positions[t]);
+            const uint rp0 = (uint(lid) - 16u) * 2u;
+            const float a0 = pos_f * inv_freqs[rp0];
+            const float c0 = cos(a0);
+            const float s0 = sin(a0);
+            const float r0 = float(b0);
+            const float i0 = float(b1);
+            const bfloat16_t o0 = static_cast<bfloat16_t>(metal::fma(r0, c0, -(i0 * s0)));
+            const bfloat16_t o1 = static_cast<bfloat16_t>(metal::fma(r0, s0, i0 * c0));
+
+            const float a1 = pos_f * inv_freqs[rp0 + 1u];
+            const float c1 = cos(a1);
+            const float s1 = sin(a1);
+            const float r1 = float(b2);
+            const float i1 = float(b3);
+            const bfloat16_t o2 = static_cast<bfloat16_t>(metal::fma(r1, c1, -(i1 * s1)));
+            const bfloat16_t o3 = static_cast<bfloat16_t>(metal::fma(r1, s1, i1 * c1));
+
+            *reinterpret_cast<device packed_ushort4*>(out + off3) = ushort4(
+                as_type<ushort>(o0), as_type<ushort>(o1), as_type<ushort>(o2), as_type<ushort>(o3));
+        }
+        )metal", "", true);
+
+    const int n = x.shape(0);
+    const int heads = x.shape(1);
+    const int rows = static_cast<int>(x.size() / 512);
+    const Array pos_arr = detail::make_int32_array(positions.data(), {n});
+    Array out = kernel(
+        {x, mx::contiguous(inv_freqs), pos_arr, mx::reshape(Array(eps, mx::float32), {1})},
+        {x.shape()}, {mx::bfloat16},
+        {rows * 32, 1, 1}, {32, 1, 1},
+        {{"HEADS", heads}}, std::nullopt, false, {})[0];
+    ++hca_q_rms_rope_dispatches;
+    return out;
 }
 
 inline Array apply_partial_rope_range(const Array& x, const Array& inv_freqs,
@@ -1202,6 +1324,246 @@ inline Array apply_vha_postmix(const Array& o, const Array& u, const Array& v) {
                   {{"T", oc.dtype()}, {"H", h}, {"D_DIM", d}, {"R_DIM", r},
                    {"R_MAX", 32}, {"SG_COUNT", sg_count}},
                   std::nullopt, false, {})[0];
+}
+
+inline thread_local uint64_t vha_fused_dispatches = 0;
+
+// Coalesced [64, 16] threadgroup-staged VHA postmix with optional fused interleaved partial RoPE.
+// Matches apply_vha_postmix (and optional apply_partial_rope_positions) at 0 ULP.
+inline Array apply_vha_coalesced_opt_rope(const Array& o,
+                                          const Array& u,
+                                          const Array& v,
+                                          const Array* inv_freqs = nullptr,
+                                          const std::vector<int>* positions = nullptr,
+                                          int rope_offset = 0,
+                                          int rope_dim = 0,
+                                          bool interleaved = true,
+                                          bool inverse = true) {
+    if (inv_freqs != nullptr && positions != nullptr && rope_dim < 0) {
+        throw std::invalid_argument("invalid RoPE slice bounds");
+    }
+    if (o.ndim() == 3 && o.shape(0) == 0) {
+        return o;
+    }
+    auto fallback = [&]() -> Array {
+        Array mixed = apply_vha_postmix(o, u, v);
+        if (inv_freqs != nullptr && positions != nullptr && rope_dim > 0) {
+            return apply_partial_rope_positions(
+                mixed, *inv_freqs, *positions, rope_offset, rope_dim, interleaved, inverse);
+        }
+        return mixed;
+    };
+    const bool fuse_rope = (inv_freqs != nullptr && positions != nullptr && rope_dim > 0);
+    if (!ernie55_fused_ops_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        o.ndim() != 3 || u.ndim() != 2 || v.ndim() != 2 ||
+        o.dtype() != mx::bfloat16) {
+        return fallback();
+    }
+    const int seq = o.shape(0);
+    const int h = o.shape(1);
+    const int d = o.shape(2);
+    const int r = u.shape(1);
+    if (seq <= 0 || h != 64 || d < 16 || (d % 16) != 0 ||
+        r <= 0 || r > 32 ||
+        u.shape(0) != h || v.shape(0) != h || v.shape(1) != r ||
+        (d / 16) > INT32_MAX / 64) {
+        return fallback();
+    }
+    if (fuse_rope) {
+        if (!interleaved ||
+            static_cast<int>(positions->size()) != seq ||
+            inv_freqs->ndim() != 1 ||
+            inv_freqs->dtype() != mx::float32 ||
+            (rope_offset % 16) != 0 ||
+            (rope_dim % 16) != 0 ||
+            rope_offset < 0 ||
+            rope_dim > d ||
+            rope_offset > d - rope_dim ||
+            inv_freqs->shape(0) != rope_dim / 2) {
+            return fallback();
+        }
+    }
+
+    Array oc = mx::contiguous(o);
+    Array uc = mx::contiguous(u.dtype() == mx::float32 ? u : mx::astype(u, mx::float32));
+    Array vc = mx::contiguous(v.dtype() == mx::float32 ? v : mx::astype(v, mx::float32));
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_vha_coalesced_rope",
+        {"o", "u", "v", "inv_freqs", "positions", "params"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d_base = threadgroup_position_in_grid.x * 16u;
+        const size_t t = size_t(threadgroup_position_in_grid.y);
+        const uint tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        const size_t t_base = t * 64u * size_t(D_DIM);
+        threadgroup ushort tile[64][16];
+
+        const uint load_row_base = tid >> 2;
+        const uint load_vec = tid & 3u;
+        for (uint rb = 0u; rb < 64u; rb += 16u) {
+            const uint hr = rb + load_row_base;
+            const device packed_ushort4* src = reinterpret_cast<const device packed_ushort4*>(
+                o + t_base + size_t(hr) * size_t(D_DIM) + size_t(d_base) + size_t(load_vec) * 4u);
+            const ushort4 w = ushort4(*src);
+            tile[hr][load_vec * 4u + 0u] = w.x;
+            tile[hr][load_vec * 4u + 1u] = w.y;
+            tile[hr][load_vec * 4u + 2u] = w.z;
+            tile[hr][load_vec * 4u + 3u] = w.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u_reg[R_DIM];
+        float v_reg[R_DIM];
+        for (int ri = 0; ri < R_DIM; ++ri) {
+            u_reg[ri] = u[size_t(tid) * size_t(R_DIM) + size_t(ri)];
+            v_reg[ri] = v[size_t(tid) * size_t(R_DIM) + size_t(ri)];
+        }
+
+        threadgroup float sg_acc[2][2][R_DIM];
+        const int rope_off = params[0];
+        const int rope_dim = params[1];
+        const bool inv_flag = params[2] != 0;
+        const bool in_rope = FUSE_ROPE && (int(d_base) >= rope_off) && (int(d_base) < rope_off + rope_dim);
+        const float pos_f = in_rope ? float(positions[t]) : 0.0f;
+
+        for (uint p = 0u; p < 8u; ++p) {
+            const uint c0 = p * 2u;
+            const uint c1 = c0 + 1u;
+            const float o0 = as_type<float>(uint(tile[tid][c0]) << 16);
+            const float o1 = as_type<float>(uint(tile[tid][c1]) << 16);
+
+            for (int ri = 0; ri < R_DIM; ++ri) {
+                const float p0 = simd_sum(u_reg[ri] * o0);
+                const float p1 = simd_sum(u_reg[ri] * o1);
+                if (lane == 0u) {
+                    sg_acc[sg][0][ri] = p0;
+                    sg_acc[sg][1][ri] = p1;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float m0 = o0;
+            float m1 = o1;
+            for (int ri = 0; ri < R_DIM; ++ri) {
+                float dot0 = 0.0f;
+                dot0 += sg_acc[0][0][ri];
+                dot0 += sg_acc[1][0][ri];
+                m0 = metal::fma(v_reg[ri], dot0, m0);
+
+                float dot1 = 0.0f;
+                dot1 += sg_acc[0][1][ri];
+                dot1 += sg_acc[1][1][ri];
+                m1 = metal::fma(v_reg[ri], dot1, m1);
+            }
+            const bfloat16_t b0 = static_cast<bfloat16_t>(m0);
+            const bfloat16_t b1 = static_cast<bfloat16_t>(m1);
+            if (in_rope) {
+                const uint rp = (d_base + c0 - uint(rope_off)) / 2u;
+                const float angle = pos_f * inv_freqs[rp];
+                const float c = cos(angle);
+                const float s = inv_flag ? -sin(angle) : sin(angle);
+                const float re = float(b0);
+                const float im = float(b1);
+                tile[tid][c0] = as_type<ushort>(static_cast<bfloat16_t>(metal::fma(re, c, -(im * s))));
+                tile[tid][c1] = as_type<ushort>(static_cast<bfloat16_t>(metal::fma(re, s, im * c)));
+            } else {
+                tile[tid][c0] = as_type<ushort>(b0);
+                tile[tid][c1] = as_type<ushort>(b1);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint rb = 0u; rb < 64u; rb += 16u) {
+            const uint hr = rb + load_row_base;
+            const ushort4 w(tile[hr][load_vec * 4u + 0u],
+                            tile[hr][load_vec * 4u + 1u],
+                            tile[hr][load_vec * 4u + 2u],
+                            tile[hr][load_vec * 4u + 3u]);
+            *reinterpret_cast<device packed_ushort4*>(
+                out + t_base + size_t(hr) * size_t(D_DIM) + size_t(d_base) + size_t(load_vec) * 4u) = w;
+        }
+        )metal", "", true);
+
+    Array dummy_f = mx::zeros({1}, mx::float32);
+    Array dummy_i = mx::zeros({1}, mx::int32);
+    const Array pos_arr = fuse_rope ? detail::make_int32_array(positions->data(), {seq}) : dummy_i;
+    const int32_t pvals[3] = {rope_offset, rope_dim, inverse ? 1 : 0};
+    Array out = kernel(
+        {oc, uc, vc, fuse_rope ? mx::contiguous(*inv_freqs) : dummy_f, pos_arr,
+         detail::make_int32_array(pvals, {3})},
+        {{seq, h, d}}, {mx::bfloat16},
+        {(d / 16) * 64, seq, 1}, {64, 1, 1},
+        {{"D_DIM", d}, {"R_DIM", r}, {"FUSE_ROPE", fuse_rope}},
+        std::nullopt, false, {})[0];
+    ++vha_fused_dispatches;
+    return out;
+}
+
+inline thread_local uint64_t gate_sigmoid_mul_dispatches = 0;
+
+// Fuse wo_a * bf16(sigmoid(gate_logits)) into one Metal pass at 0 ULP.
+inline Array gate_sigmoid_bf16_mul(const Array& wo_a, const Array& gate_logits) {
+    auto fallback = [&]() -> Array {
+        Array gate = mx::astype(mx::sigmoid(gate_logits), mx::bfloat16);
+        return mx::multiply(wo_a, gate);
+    };
+    const size_t total = wo_a.size();
+    if (!ernie55_fused_ops_enabled() ||
+        mx::default_device() != mx::Device::gpu ||
+        wo_a.shape() != gate_logits.shape() ||
+        wo_a.dtype() != mx::bfloat16 ||
+        gate_logits.dtype() != mx::float32 ||
+        total < 8 ||
+        total > static_cast<size_t>(INT32_MAX)) {
+        return fallback();
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_gate_sig_bf16_mul",
+        {"wo", "gl", "n_elems"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t idx = size_t(thread_position_in_grid.x) * 4u;
+        const size_t n = size_t(n_elems[0]);
+        if (idx >= n) return;
+        if (idx + 4u <= n) {
+            const ushort4 w = ushort4(*reinterpret_cast<const device packed_ushort4*>(wo + idx));
+            const float4 gf = float4(*reinterpret_cast<const device packed_float4*>(gl + idx));
+            const bfloat16_t g0 = static_cast<bfloat16_t>(vf_bailing_sigmoid_f32(gf.x));
+            const bfloat16_t g1 = static_cast<bfloat16_t>(vf_bailing_sigmoid_f32(gf.y));
+            const bfloat16_t g2 = static_cast<bfloat16_t>(vf_bailing_sigmoid_f32(gf.z));
+            const bfloat16_t g3 = static_cast<bfloat16_t>(vf_bailing_sigmoid_f32(gf.w));
+            const bfloat16_t y0 = as_type<bfloat16_t>(w.x) * g0;
+            const bfloat16_t y1 = as_type<bfloat16_t>(w.y) * g1;
+            const bfloat16_t y2 = as_type<bfloat16_t>(w.z) * g2;
+            const bfloat16_t y3 = as_type<bfloat16_t>(w.w) * g3;
+            *reinterpret_cast<device packed_ushort4*>(out + idx) = ushort4(
+                as_type<ushort>(y0), as_type<ushort>(y1), as_type<ushort>(y2), as_type<ushort>(y3));
+        } else {
+            for (size_t k = idx; k < n; ++k) {
+                const bfloat16_t g = static_cast<bfloat16_t>(vf_bailing_sigmoid_f32(gl[k]));
+                out[k] = wo[k] * g;
+            }
+        }
+        )metal",
+        vf::bailing::bailing_sigmoid_source, true);
+
+    const int32_t n = static_cast<int32_t>(total);
+    const uint32_t quads = (static_cast<uint32_t>(n) + 3u) / 4u;
+    const uint32_t gx = ((quads + 255u) / 256u) * 256u;
+    Array flat = kernel(
+        {mx::contiguous(wo_a), mx::contiguous(gate_logits), Array(&n, {1}, mx::int32)},
+        {{n}}, {mx::bfloat16}, {gx, 1u, 1u}, {256u, 1u, 1u},
+        {}, std::nullopt, false, {})[0];
+    ++gate_sigmoid_mul_dispatches;
+    return mx::reshape(std::move(flat), wo_a.shape());
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,10 +2004,13 @@ inline Array hca_core_attention(const Ernie55AttnConfig& cfg,
         cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
     Array attn_out = hca_core_attention_from_proj(
         cfg, w, state, v_new, g_proj, swa_kv, q_rot, yarn_freqs, start_pos, exact_lanes);
-    Array mixed = apply_vha_postmix(attn_out, w.vha_postmix_U, w.vha_postmix_V);
-    return apply_partial_rope_range(
-        mixed, yarn_freqs, start_pos, 1,
-        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
+    std::vector<int> positions(static_cast<size_t>(seq));
+    for (int i = 0; i < seq; ++i) {
+        positions[static_cast<size_t>(i)] = start_pos + i;
+    }
+    return apply_vha_coalesced_opt_rope(
+        attn_out, w.vha_postmix_U, w.vha_postmix_V,
+        &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
 }
 
 inline Array hca_output_from_mixed(const Ernie55AttnConfig& cfg,
@@ -1673,8 +2038,7 @@ inline Array hca_output_from_mixed(const Ernie55AttnConfig& cfg,
         wo_a = mx::concatenate(group_outs, -1);
     }
     Array gate_logits = ernie55_linear(qr, w.gate_proj, exact_lanes, mx::float32);
-    Array gate = mx::astype(mx::sigmoid(gate_logits), mx::bfloat16);
-    Array gated = mx::multiply(wo_a, gate);
+    Array gated = gate_sigmoid_bf16_mul(wo_a, gate_logits);
     return ernie55_linear(gated, w.o_proj, exact_lanes, mx::bfloat16);
 }
 
@@ -1709,15 +2073,13 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
     Array qr = rms_norm(q_down, w.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
     Array q_up = ernie55_linear(qr, w.linear_q_up_proj, exact_lanes, mx::bfloat16);
     Array q_heads = mx::reshape(q_up, {rows, cfg.num_attention_heads, cfg.head_dim});
-    Array q_norm = rms_norm_hca_q_512(q_heads, cfg.rms_norm_eps);
-
     const Array yarn_freqs = detail::yarn_inv_freqs_gpu(
         cfg.qk_rope_head_dim, cfg.compress_rope_theta,
         cfg.original_max_position_embeddings, cfg.yarn_factor,
         cfg.yarn_beta_fast, cfg.yarn_beta_slow);
-    Array q_rot = apply_partial_rope_positions(
-        q_norm, yarn_freqs, positions,
-        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+    Array q_rot = rms_norm_hca_q_512_rope(
+        q_heads, yarn_freqs, positions,
+        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false, cfg.rms_norm_eps);
 
     // Hoist lane-independent KV and compressor projections out of the lane loop.
     Array v_all = ernie55_linear(x_bf16, w.compressor_linear_wkv, exact_lanes, mx::float32);
@@ -1803,10 +2165,9 @@ inline Array hca_forward_cohort(const Ernie55AttnConfig& cfg,
         }
         attn_all = lane_outs.size() == 1 ? lane_outs[0] : mx::concatenate(lane_outs, 0);
     }
-    Array mixed_all = apply_vha_postmix(attn_all, w.vha_postmix_U, w.vha_postmix_V);
-    Array o_mixed = apply_partial_rope_positions(
-        mixed_all, yarn_freqs, positions,
-        cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
+    Array o_mixed = apply_vha_coalesced_opt_rope(
+        attn_all, w.vha_postmix_U, w.vha_postmix_V,
+        &yarn_freqs, &positions, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
     return hca_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }
 
@@ -2616,7 +2977,7 @@ inline Array mla_dsa_core_attention(const Ernie55AttnConfig& cfg,
         iq_had ? &*iq_had : nullptr, u ? &*u : nullptr, start_pos, exact_lanes);
 
     Array o_exp = mla_absorb_matmul(o_lat, w_uv_t, exact_lanes);
-    return apply_vha_postmix(o_exp, w.vha_postmix_U, w.vha_postmix_V);
+    return apply_vha_coalesced_opt_rope(o_exp, w.vha_postmix_U, w.vha_postmix_V);
 }
 
 inline Array mla_dsa_output_from_mixed(const Ernie55AttnConfig& cfg,
@@ -2631,8 +2992,7 @@ inline Array mla_dsa_output_from_mixed(const Ernie55AttnConfig& cfg,
     const int out_w = cfg.mla_num_attention_heads * cfg.mla_v_head_dim;
     Array o_flat = mx::reshape(o_mixed, {seq, out_w});
     Array gate_logits = ernie55_linear(qr, w.gate_proj, exact_lanes, mx::float32);
-    Array gate = mx::astype(mx::sigmoid(gate_logits), mx::bfloat16);
-    Array gated = mx::multiply(o_flat, gate);
+    Array gated = gate_sigmoid_bf16_mul(o_flat, gate_logits);
     return ernie55_linear(gated, w.o_proj, exact_lanes, mx::bfloat16);
 }
 
@@ -2740,7 +3100,7 @@ inline Array mla_dsa_forward_cohort(const Ernie55AttnConfig& cfg,
     }
     Array o_lat_all = lane_lats.size() == 1 ? lane_lats[0] : mx::concatenate(lane_lats, 0);
     Array o_exp = mla_absorb_matmul(o_lat_all, w_uv_t, exact_lanes);
-    Array o_mixed = apply_vha_postmix(o_exp, w.vha_postmix_U, w.vha_postmix_V);
+    Array o_mixed = apply_vha_coalesced_opt_rope(o_exp, w.vha_postmix_U, w.vha_postmix_V);
     return mla_dsa_output_from_mixed(cfg, w, o_mixed, qr, exact_lanes);
 }
 

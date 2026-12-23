@@ -392,6 +392,121 @@ inline MhcMixes mhc_compute_mixes_prefill(const Array& x, const MhcWeights& w,
     return {res[0], res[1], res[2]};
 }
 
+inline thread_local uint64_t mhc_prefill_bm8_dispatches = 0;
+
+// Each threadgroup processes 8 rows while reusing the 24 projection weights.
+// Preserves the per-row accumulation order of mhc_compute_mixes_prefill at 0 ULP.
+inline MhcMixes mhc_compute_mixes_prefill_bm8(const Array& x, const MhcWeights& w,
+                                              const Ernie55Config& cfg) {
+    constexpr int kBm = 8;
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_prefill_bm8",
+        {"x", "weight", "alpha_pre", "alpha_post", "alpha_res", "bias", "eps_arr"},
+        {"pre_out", "post_out", "comb_out"},
+        std::string(R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint row0 = threadgroup_position_in_grid.x * BM;
+        const uint n_rows = uint(x_shape[0]);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const size_t width = size_t(x_shape[1]);
+        const uint active_rows = (row0 < n_rows) ? min(uint(BM), n_rows - row0) : 0u;
+        if (active_rows == 0u) return;
+
+        threadgroup float proj[BM][MIX_HC];
+        threadgroup float sum_sq[BM];
+        float acc[BM][3];
+        float sq[BM];
+        #pragma unroll
+        for (uint m = 0u; m < BM; ++m) {
+            sq[m] = 0.0f;
+            acc[m][0] = 0.0f;
+            acc[m][1] = 0.0f;
+            acc[m][2] = 0.0f;
+        }
+
+        const device bfloat16_t* inputs[BM];
+        #pragma unroll
+        for (uint m = 0u; m < BM; ++m) {
+            inputs[m] = x + size_t(min(row0 + m, n_rows - 1u)) * width;
+        }
+        const device float* w0 = weight + size_t(sg + 0u) * width;
+        const device float* w1 = weight + size_t(sg + 8u) * width;
+        const device float* w2 = weight + size_t(sg + 16u) * width;
+
+        for (size_t k = size_t(lane) * 4u; k < width; k += 128u) {
+            const float4 wv0 = vf_ernie_read_quad(w0 + k);
+            const float4 wv1 = vf_ernie_read_quad(w1 + k);
+            const float4 wv2 = vf_ernie_read_quad(w2 + k);
+            #pragma unroll
+            for (uint m = 0u; m < BM; ++m) {
+                const float4 v = vf_ernie_read_quad(inputs[m] + k);
+                if (sg == 0u) {
+                    sq[m] += v.x * v.x;
+                    sq[m] += v.y * v.y;
+                    sq[m] += v.z * v.z;
+                    sq[m] += v.w * v.w;
+                }
+                acc[m][0] += v.x * wv0.x;
+                acc[m][0] += v.y * wv0.y;
+                acc[m][0] += v.z * wv0.z;
+                acc[m][0] += v.w * wv0.w;
+
+                acc[m][1] += v.x * wv1.x;
+                acc[m][1] += v.y * wv1.y;
+                acc[m][1] += v.z * wv1.z;
+                acc[m][1] += v.w * wv1.w;
+
+                acc[m][2] += v.x * wv2.x;
+                acc[m][2] += v.y * wv2.y;
+                acc[m][2] += v.z * wv2.z;
+                acc[m][2] += v.w * wv2.w;
+            }
+        }
+        #pragma unroll
+        for (uint m = 0u; m < BM; ++m) {
+            if (m < active_rows) {
+                #pragma unroll
+                for (uint j = 0u; j < 3u; ++j) {
+                    const float total = simd_sum(acc[m][j]);
+                    if (lane == 0u) proj[m][sg + j * 8u] = total;
+                }
+                if (sg == 0u) {
+                    const float total = simd_sum(sq[m]);
+                    if (lane == 0u) sum_sq[m] = total;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane != 0u || sg >= active_rows) return;
+        const uint row = row0 + sg;
+        const float eps = eps_arr;
+        const float r = 1.0f / (sqrt(sum_sq[sg] / float(width)) + eps);
+        const float ap = alpha_pre[0];
+        const float aq = alpha_post[0];
+        const float ar = alpha_res[0];
+        const threadgroup float* m = proj[sg];
+        device float* pre_t = pre_out + size_t(row) * HC;
+        device float* post_t = post_out + size_t(row) * HC;
+        device float* comb_t = comb_out + size_t(row) * (HC * HC);
+        )metal") + kMhcSinkhornBody, kErnieQuadIoHeader, true);
+    const int n = x.shape(0);
+    const int n_tgs = (n + kBm - 1) / kBm;
+    auto res = kernel(
+        {mx::contiguous(x), mx::contiguous(*w.mapping_proj_t),
+         mx::reshape(mx::astype(w.alpha_pre, mx::float32), {1}),
+         mx::reshape(mx::astype(w.alpha_post, mx::float32), {1}),
+         mx::reshape(mx::astype(w.alpha_res, mx::float32), {1}),
+         mx::reshape(mx::astype(w.bias, mx::float32), {24}), Array(cfg.hc_eps, mx::float32)},
+        {{n, 4}, {n, 4}, {n, 4, 4}}, {mx::float32, mx::float32, mx::float32},
+        {n_tgs * 256, 1, 1}, {256, 1, 1},
+        {{"HC", 4}, {"MIX_HC", 24}, {"ITERS", cfg.hc_sinkhorn_iters}, {"BM", kBm}},
+        std::nullopt, false, {});
+    ++mhc_prefill_bm8_dispatches;
+    return {res[0], res[1], res[2]};
+}
+
 inline MhcMixes mhc_compute_mixes(const Array& x,
                                   const MhcWeights& w,
                                   const Ernie55Config& cfg,
@@ -417,6 +532,10 @@ inline MhcMixes mhc_compute_mixes(const Array& x,
         w.mapping_proj_t->dtype() == mx::float32 && cfg.hc_mult == 4 &&
         x.dtype() == mx::bfloat16 && mx::default_device() == mx::Device::gpu;
     if (bf16_fused && !exact_lanes && n >= 16) {
+        if (ernie55_fused_ops_enabled() && (k_dim % 4) == 0 && k_dim >= 8 &&
+            n <= (INT32_MAX / 256) * 8) {
+            return mhc_compute_mixes_prefill_bm8(mx::reshape(x, {n, k_dim}), w, cfg);
+        }
         return mhc_compute_mixes_prefill(mx::reshape(x, {n, k_dim}), w, cfg);
     }
 
@@ -622,6 +741,94 @@ inline Array mhc_post_combine(const Array& x_streams,
         {x_streams, branch_y, pf, cf, Array(dims_buf, {2}, mx::int32)},
         {{n, hc, d}}, {x_streams.dtype()}, {gx, static_cast<uint32_t>(n), 1u}, {tg_x, 1u, 1u},
         {{"X_T", x_streams.dtype()}, {"Y_T", branch_y.dtype()}}, std::nullopt, false, {})[0];
+}
+
+inline thread_local uint64_t mhc_post_combine_add2_dispatches = 0;
+
+// Fuse routed and shared MoE BF16 sum into mhc_post_combine at 0 ULP.
+inline Array mhc_post_combine_add2(const Array& x_streams,
+                                   const Array& y0,
+                                   const Array& y1,
+                                   const Array& post,
+                                   const Array& comb) {
+    auto fallback = [&]() -> Array {
+        Array total = mx::add(mx::astype(y0, mx::float32), mx::astype(y1, mx::float32));
+        Array branch_y = total.dtype() == x_streams.dtype()
+            ? total
+            : mx::astype(total, x_streams.dtype());
+        return mhc_post_combine(x_streams, branch_y, post, comb);
+    };
+    if (!ernie55_fused_ops_enabled() || mx::default_device() != mx::Device::gpu ||
+        x_streams.ndim() != 3 || y0.ndim() != 2 || y1.ndim() != 2 ||
+        post.ndim() != 2 || comb.ndim() != 3) {
+        return fallback();
+    }
+    const int n = x_streams.shape(0);
+    const int hc = x_streams.shape(1);
+    const int d = x_streams.shape(2);
+    if (n <= 0 || hc <= 0 || hc > 8 || d < 8 || (d % 4) != 0 ||
+        x_streams.dtype() != mx::bfloat16 ||
+        y0.dtype() != mx::bfloat16 || y1.dtype() != mx::bfloat16 ||
+        y0.shape(0) != n || y0.shape(1) != d ||
+        y1.shape(0) != n || y1.shape(1) != d ||
+        post.shape(0) != n || post.shape(1) != hc ||
+        comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
+        return fallback();
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_ernie55_mhc_post_combine_add2",
+        {"x", "y0", "y1", "post", "comb", "dims"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const size_t row = size_t(thread_position_in_grid.y);
+        const size_t col = size_t(thread_position_in_grid.x) * 4u;
+        const size_t d = size_t(dims[0]);
+        const uint hc = uint(dims[1]);
+        if (col >= d) return;
+
+        float4 xv[8];
+        const size_t x_base = row * size_t(hc) * d + col;
+        for (uint i = 0u; i < hc; ++i) {
+            xv[i] = vf_ernie_read_quad(x + x_base + size_t(i) * d);
+        }
+        const size_t y_base = row * d + col;
+        const float4 r0 = vf_ernie_read_quad(y0 + y_base);
+        const float4 r1 = vf_ernie_read_quad(y1 + y_base);
+        const float4 sum = r0 + r1;
+        const float4 yv(
+            float(static_cast<bfloat16_t>(sum.x)),
+            float(static_cast<bfloat16_t>(sum.y)),
+            float(static_cast<bfloat16_t>(sum.z)),
+            float(static_cast<bfloat16_t>(sum.w)));
+
+        const size_t c_base = row * size_t(hc) * size_t(hc);
+        const size_t p_base = row * size_t(hc);
+        for (uint j = 0u; j < hc; ++j) {
+            float4 res = float4(0.0f);
+            for (uint i = 0u; i < hc; ++i) {
+                res += comb[c_base + size_t(i) * size_t(hc) + size_t(j)] * xv[i];
+            }
+            const float pv = post[p_base + size_t(j)];
+            vf_ernie_write_quad(out + x_base + size_t(j) * d, res + pv * yv);
+        }
+        )metal",
+        kErnieQuadIoHeader, true);
+
+    Array pf = mx::contiguous(post.dtype() == mx::float32 ? post : mx::astype(post, mx::float32));
+    Array cf = mx::contiguous(comb.dtype() == mx::float32 ? comb : mx::astype(comb, mx::float32));
+    const uint32_t quads = static_cast<uint32_t>(d / 4);
+    const uint32_t tg_x = std::min(128u, ((quads + 31u) / 32u) * 32u);
+    const uint32_t gx = ((quads + tg_x - 1u) / tg_x) * tg_x;
+    const int32_t dims_buf[2] = {d, hc};
+    Array out = kernel(
+        {mx::contiguous(x_streams), mx::contiguous(y0), mx::contiguous(y1),
+         pf, cf, Array(dims_buf, {2}, mx::int32)},
+        {{n, hc, d}}, {mx::bfloat16}, {gx, static_cast<uint32_t>(n), 1u}, {tg_x, 1u, 1u},
+        {}, std::nullopt, false, {})[0];
+    ++mhc_post_combine_add2_dispatches;
+    return out;
 }
 
 // Terminal mhc_contract stream weights:
@@ -1120,15 +1327,12 @@ inline Array latent_moe_weighted_sum(Array e_flat_out, const Array& weights,
     return mx::sum(mx::multiply(mx::astype(e_out, mx::float32), mx::expand_dims(weights, -1)), 1);
 }
 
-// Full ERNIE 5.5 Latent MoE forward pass:
-//   z = W_fc1 x
-//   E_i(z) = w2_i(SiTU_GLU(w1_i(z), w3_i(z)))
-//   y = W_fc2(RMSNorm(sum_i a_i E_i(z))) + E_shared(x)
-// Sorts routes once across w1, w3, and w2 to keep adjacent reads on the same expert.
-inline Array latent_moe_forward(const Array& x,
-                                const LatentMoeWeights& w,
-                                const Ernie55Config& cfg,
-                                bool exact_lanes = true) {
+// Full ERNIE 5.5 Latent MoE forward pass returning routed and shared outputs separately
+// so callers can fuse the sum into mhc_post_combine_add2.
+inline std::pair<Array, Array> latent_moe_forward_split(const Array& x,
+                                                        const LatentMoeWeights& w,
+                                                        const Ernie55Config& cfg,
+                                                        bool exact_lanes = true) {
     const int m = x.shape(0);
     const int top_k = cfg.num_experts_per_tok;
     const int n_routes = m * top_k;
@@ -1189,7 +1393,18 @@ inline Array latent_moe_forward(const Array& x,
     // Shared expert runs on original 4096-d hidden input without latent norm.
     Array sh = situ_glu(sg, su, cfg.activation_situ_beta, cfg.activation_situ_linear_beta, x.dtype());
     Array shared_y = ernie55_linear(sh, w.shared_w2, exact_lanes, x.dtype());
+    return {routed_y, shared_y};
+}
 
+// Full ERNIE 5.5 Latent MoE forward pass:
+//   z = W_fc1 x
+//   E_i(z) = w2_i(SiTU_GLU(w1_i(z), w3_i(z)))
+//   y = W_fc2(RMSNorm(sum_i a_i E_i(z))) + E_shared(x)
+inline Array latent_moe_forward(const Array& x,
+                                const LatentMoeWeights& w,
+                                const Ernie55Config& cfg,
+                                bool exact_lanes = true) {
+    auto [routed_y, shared_y] = latent_moe_forward_split(x, w, cfg, exact_lanes);
     Array total = mx::add(mx::astype(routed_y, mx::float32), mx::astype(shared_y, mx::float32));
     return total.dtype() == x.dtype() ? total : mx::astype(total, x.dtype());
 }

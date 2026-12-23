@@ -538,6 +538,10 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
 
     const int block_start_pos = state.total_tokens;
     const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+    std::vector<int> block_positions(static_cast<size_t>(gamma));
+    for (int j = 0; j < gamma; ++j) {
+        block_positions[static_cast<size_t>(j)] = block_start_pos + j;
+    }
 
     // 2. Parallel 3-stage backbone: mHC(SWA+VHA+inv_rope+WO-A+gate+WO-B) + mHC(Latent MoE).
     for (int s = 0; s < cfg.dspark_num_stages; ++s) {
@@ -552,15 +556,14 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         Array qr = rms_norm(q_down, sa.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
         Array q_up = ernie55_linear(qr, sa.linear_q_up_proj, opts.exact_lanes, mx::bfloat16);
         Array q_heads = mx::reshape(q_up, {gamma, cfg.num_attention_heads, cfg.head_dim});
-        Array q_norm = rms_norm_hca_q_512(q_heads, cfg.rms_norm_eps);
-        Array q_rot = apply_partial_rope_range(
-            q_norm, plain_freqs, block_start_pos, 1,
-            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false);
+        Array q_rot = rms_norm_hca_q_512_rope(
+            q_heads, plain_freqs, block_positions,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false, cfg.rms_norm_eps);
 
         // Staging draft KV is never written into the committed stage ring.
         Array kv_norm = rms_norm(kv_proj, sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16);
-        Array kv_blk = apply_partial_rope_range(
-            kv_norm, plain_freqs, block_start_pos, 1,
+        Array kv_blk = apply_partial_rope_positions(
+            kv_norm, plain_freqs, block_positions,
             cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, false);
 
         Array kv_hist = state.stage_rings[static_cast<size_t>(s)].read_recent_chronological(
@@ -568,25 +571,26 @@ inline DsparkProposal propose_dspark_block(const Ernie55Config& cfg,
         Array attn_out = dspark_swa_block_attention(
             q_rot, kv_hist, kv_blk, sa.attn_sink, cfg.head_dim, opts.causal_block_for_test);
 
-        Array o_vha = cfg.use_vha_attention
-            ? apply_vha_postmix(attn_out, sa.vha_postmix_U, sa.vha_postmix_V)
-            : attn_out;
-        Array o_inv = apply_partial_rope_range(
-            o_vha, plain_freqs, block_start_pos, 1,
-            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, true);
+        Array o_inv = cfg.use_vha_attention
+            ? apply_vha_coalesced_opt_rope(
+                  attn_out, sa.vha_postmix_U, sa.vha_postmix_V,
+                  &plain_freqs, &block_positions,
+                  cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, true)
+            : apply_partial_rope_positions(
+                  attn_out, plain_freqs, block_positions,
+                  cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_interleave, true);
 
         Array wo_a = grouped_wo_a_project(o_inv, sa.linear_o_group_proj, opts.exact_lanes, mx::bfloat16);
         Array gate_logits = ernie55_linear(qr, sa.gate_proj, opts.exact_lanes, mx::float32);
-        Array gate = mx::astype(mx::sigmoid(gate_logits), mx::bfloat16);
-        Array gated = mx::multiply(wo_a, gate);
+        Array gated = gate_sigmoid_bf16_mul(wo_a, gate_logits);
         Array attn_proj = ernie55_linear(gated, sa.o_proj, opts.exact_lanes, mx::bfloat16);
 
         x = mhc_post_combine(x, attn_proj, attn_mix.post, attn_mix.comb);
 
         MhcMixes mlp_mix = mhc_compute_mixes(x, st.mlp_mhc, cfg, opts.exact_lanes);
         Array x_mlp = mhc_pre_norm(x, mlp_mix.pre, st.post_attention_layernorm, cfg.rms_norm_eps);
-        Array mlp_out = latent_moe_forward(x_mlp, st.moe, cfg, opts.exact_lanes);
-        x = mhc_post_combine(x, mlp_out, mlp_mix.post, mlp_mix.comb);
+        auto [routed_y, shared_y] = latent_moe_forward_split(x_mlp, st.moe, cfg, opts.exact_lanes);
+        x = mhc_post_combine_add2(x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb);
     }
 
     // 3. Draft contract + norm + reused target LM head.

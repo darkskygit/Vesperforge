@@ -133,7 +133,12 @@ up to 1,024 total rows. In-memory savepoints include the optional target
 captures used by speculation. Disk prompt snapshots are unavailable for this family. The 3-stage DSpark drafter loads by default and
 can be disabled with `--no-mtp` or `VESPERFORGE_MTP=0`. The ERNIE prefill
 precision plan also enables matrix routing in the drafter. The target
-verifies every proposed token with the exact decode path.
+verifies every proposed token with the exact decode path. Five fused Metal
+kernels accelerate coalesced VHA postmix with optional inverse RoPE,
+eight-row tiled mHC prefill mixing, HCA query RMSNorm with forward RoPE,
+attention output gate sigmoid multiplication, and MoE routed-plus-shared
+post-combine at 0-ULP parity with the unfused path.
+`VESPERFORGE_ERNIE55_FUSED_OPS=0` disables all five fused kernels for comparison.
 
 DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
 take up to four lanes and size their chunks by the lanes in the step:

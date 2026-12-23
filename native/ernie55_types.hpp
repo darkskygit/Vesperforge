@@ -11,9 +11,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vf::ernie55 {
@@ -22,6 +24,13 @@ namespace mx = mlx::core;
 using Array = mx::array;
 using LinearWeight = vf::bailing::LinearWeight;
 using WeightFormat = vf::bailing::WeightFormat;
+
+inline bool ernie55_fused_ops_enabled() {
+    // VESPERFORGE_ERNIE55_FUSED_OPS=0 disables fused VHA, Q RMSNorm+RoPE,
+    // gate sigmoid multiply, tiled mHC prefill, and post-combine add2 kernels.
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_FUSED_OPS");
+    return value == nullptr || std::string_view(value) != "0";
+}
 
 inline Array ernie55_linear(const Array& x, const LinearWeight& w, bool exact_lanes,
                             mx::Dtype out_dtype) {

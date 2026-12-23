@@ -442,10 +442,15 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
         x = mhc_post_combine(x, attention, mix.post, mix.comb);
         const auto mlp_mix = mhc_compute_mixes(x, block.mlp_mix, cfg, exact_mhc);
         const auto mlp_input = mhc_pre_norm(x, mlp_mix.pre, block.mlp_norm, cfg.rms_norm_eps);
-        const auto mlp = cfg.is_moe_layer(l)
-            ? latent_moe_forward(mlp_input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes)
-            : dense_situ_mlp_forward(mlp_input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
-        x = mhc_post_combine(x, mlp, mlp_mix.post, mlp_mix.comb);
+        if (cfg.is_moe_layer(l)) {
+            auto [routed_y, shared_y] = latent_moe_forward_split(
+                mlp_input, std::get<LatentMoeWeights>(block.mlp), cfg, exact_lanes);
+            x = mhc_post_combine_add2(x, routed_y, shared_y, mlp_mix.post, mlp_mix.comb);
+        } else {
+            const auto mlp = dense_situ_mlp_forward(
+                mlp_input, std::get<DenseSituMlpWeights>(block.mlp), cfg, exact_lanes);
+            x = mhc_post_combine(x, mlp, mlp_mix.post, mlp_mix.comb);
+        }
         if (capture_targets) {
             for (size_t i = 0; i < captures.size(); ++i) {
                 if (cfg.dspark_target_layer_ids[i] == static_cast<int>(l)) {
