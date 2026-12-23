@@ -90,7 +90,7 @@ inline constexpr bool valid_bits(int bits) {
 inline bool matches(const Packed& packed, int experts, int n, int k, mx::Dtype dtype,
                     int group = 64, int bits = 4) {
     if (experts <= 0 || n <= 0 || n % 32 != 0 || k <= 0 || k % 64 != 0 ||
-        !valid_group(group) || !valid_bits(bits) ||
+        !valid_group(group) || (bits != 2 && bits != 3 && !valid_bits(bits)) ||
         k % group != 0 || (k * bits) % 32 != 0) {
         return false;
     }

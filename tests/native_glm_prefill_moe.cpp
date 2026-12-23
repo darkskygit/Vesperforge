@@ -541,6 +541,65 @@ int run_quant_matrix() {
             mx::set_cache_limit(prev_limit);
         }
     }
+
+    // Shared matches() accepts 2-bit and 3-bit banks for other models, while GLM routed() and activate() still reject them.
+    if (prefill_moe::valid_bits(2) || prefill_moe::valid_bits(3)) {
+        std::cerr << "valid_bits() accepted 2-bit or 3-bit\n";
+        return 1;
+    }
+    for (int bits : {2, 3}) {
+        constexpr int experts = 8;
+        constexpr int hidden = 512;
+        constexpr int inter = 256;
+        constexpr int group = 64;
+        const auto make_bank = [&](int n, int k, uint64_t seed) {
+            auto raw = mx::astype(mx::random::normal({experts, n, k}, mx::float32, 0.0f, 0.08f, mx::random::key(seed)),
+                                  mx::bfloat16);
+            auto q = mx::quantize(raw, group, bits, "affine");
+            mx::eval(q);
+            return q;
+        };
+        const auto gate_q = make_bank(inter, hidden, 91001u + static_cast<uint64_t>(bits));
+        const auto up_q = make_bank(inter, hidden, 91011u + static_cast<uint64_t>(bits));
+        const auto down_q = make_bank(hidden, inter, 91021u + static_cast<uint64_t>(bits));
+        const prefill_moe::Packed gate{gate_q[0], gate_q[1], gate_q[2]};
+        const prefill_moe::Packed up{up_q[0], up_q[1], up_q[2]};
+        const prefill_moe::Packed down{down_q[0], down_q[1], down_q[2]};
+        if (!prefill_moe::matches(gate, experts, inter, hidden, mx::bfloat16, group, bits) ||
+            !prefill_moe::matches(down, experts, hidden, inter, mx::bfloat16, group, bits)) {
+            std::cerr << "matches() rejected " << bits << "-bit bank\n";
+            return 1;
+        }
+        auto w7 = mx::zeros({experts, inter, hidden * 7 / 32}, mx::uint32);
+        mx::eval(w7);
+        const prefill_moe::Packed bad7{w7, gate_q[1], gate_q[2]};
+        if (prefill_moe::matches(bad7, experts, inter, hidden, mx::bfloat16, group, 7)) {
+            std::cerr << "matches() accepted unsupported 7-bit bank\n";
+            return 1;
+        }
+        vf::Weights weights;
+        const std::string pfx = "layer.switch_mlp.";
+        auto put = [&](const std::string& name, const prefill_moe::Packed& p) {
+            weights.tensors.emplace(name + ".weight", p.weight);
+            weights.tensors.emplace(name + ".scales", p.scales);
+            weights.tensors.emplace(name + ".biases", p.biases);
+            weights.overrides.emplace(name, vf::Quant{group, bits});
+            weights.modes.emplace(name, vf::QuantMode::affine);
+        };
+        put(pfx + "gate_proj", gate);
+        put(pfx + "up_proj", up);
+        put(pfx + "down_proj", down);
+        auto x = mx::astype(mx::random::normal({128, hidden}, mx::float32, 0.0f, 0.25f, mx::random::key(91031u)),
+                            mx::bfloat16);
+        auto ids = mx::remainder(mx::arange(128 * 4, mx::uint32), Array(static_cast<uint32_t>(experts), mx::uint32));
+        auto row_map = mx::floor_divide(mx::arange(128 * 4, mx::uint32), Array(4u, mx::uint32));
+        mx::eval(x, ids, row_map);
+        if (prefill_moe::routed(weights, pfx, x, ids, row_map).has_value() ||
+            prefill_moe::activate(weights, pfx, x, ids, row_map).has_value()) {
+            std::cerr << "routed() or activate() accepted " << bits << "-bit bank\n";
+            return 1;
+        }
+    }
     return 0;
 }
 }  // namespace
