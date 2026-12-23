@@ -547,12 +547,15 @@ function alive(processInfo, name) {
 }
 
 export function launchChrome(chromeBin, profile, windowSize) {
+  const env = { ...process.env };
+  if (process.platform === "linux") env.DBUS_SESSION_BUS_ADDRESS = "/dev/null";
   const chrome = launch(chromeBin, [
     "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-font-subpixel-positioning",
     "--remote-debugging-port=0",
     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+    "--disable-dev-shm-usage", "--password-store=basic", "--use-mock-keychain", "--disable-hang-monitor",
     `--window-size=${windowSize}`, `--user-data-dir=${profile}`, "about:blank",
-  ], { detached: true });
+  ], { detached: true, env });
   chrome.profile = profile;
   return chrome;
 }

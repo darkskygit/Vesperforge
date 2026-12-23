@@ -712,6 +712,74 @@ fn plugin_query_retries_an_initial_failure_and_pins_a_partially_scrolled_group()
 }
 
 #[test]
+fn picker_waits_for_a_running_plugin_service_and_closes_when_offline() {
+    use crate::{app::RenderedAppFrame, global_stage::GlobalRoute, state::PluginRegistration};
+    use vf_gpui::scene::DrawCommand;
+    use vf_harness_proto::ext::Origin;
+
+    for origin in [Origin::Project, Origin::UserGlobal] {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.state.connection = ConnectionStatus::Connected;
+        app.global.catalog_loaded = true;
+        let global = origin == Origin::UserGlobal;
+        let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","spec":{
+            "sections":[{"kind":"section","children":[{"kind":"picker","selected_label":"Choose recording",
+                "trigger": if global { "dropdown" } else { "button" },
+                "query":{"tool":"lookup"},"on_select":{"kind":"set_local","key":"pick"}}]}]
+        }})).unwrap();
+        app.state.register_plugin_entry(PluginRegistration {
+            plugin_id: "catalog".into(), origin, views: vec![view], ..Default::default()
+        });
+        if global {
+            app.set_global_route(Some(GlobalRoute::Page { plugin: "catalog".into(), view: "catalog".into(), param: None }));
+        } else {
+            app.open_plugin_page("catalog", "catalog", None);
+            app.plugin_views.full_stage = true;
+        }
+        app.plugin_views.refreshed = Some("catalog".into());
+        let render = |app: &mut VfWebApp| app.render_frame(1200.0, 760.0, 1.0);
+        let trigger = |frame: &RenderedAppFrame| frame.scene.hit_regions.iter()
+            .find(|hit| hit.action == "view:picker").map(|hit| hit.rect);
+        let starting = |frame: &RenderedAppFrame| frame.scene.all_commands()
+            .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "Starting service"));
+        let publish = |app: &mut VfWebApp, health| app.queue_plugin_patch(PluginViewPatch {
+            plugin_id: "catalog".into(), service_health: Some(health), ..Default::default()
+        });
+        publish(&mut app, ServiceHealthView::Running);
+        let steady = trigger(&render(&mut app)).unwrap();
+        publish(&mut app, ServiceHealthView::Stopped);
+        let stopped = render(&mut app);
+        assert!(trigger(&stopped).is_none() && !starting(&stopped));
+        app.request_plugin_view_state(String::new(), "catalog".into());
+        let loading = render(&mut app);
+        assert!(trigger(&loading).is_none() && starting(&loading));
+        publish(&mut app, ServiceHealthView::Starting);
+        let starting_frame = render(&mut app);
+        assert!(trigger(&starting_frame).is_none() && starting(&starting_frame));
+        publish(&mut app, ServiceHealthView::Running);
+        let running = render(&mut app);
+        assert!(!starting(&running));
+        assert_eq!(trigger(&running), Some(steady));
+
+        for offline in [false, true] {
+            publish(&mut app, ServiceHealthView::Running);
+            render(&mut app);
+            assert!(app.handle_hit_action("view:picker", "s0/0", &mut Vec::new()));
+            assert!(app.page_interaction.picker.is_some());
+            if offline {
+                app.state.connection = ConnectionStatus::Reconnecting { retry_in_s: 1 };
+            } else {
+                publish(&mut app, ServiceHealthView::Restarting { crash_count: 1, reason: "crash".into(), stderr: String::new() });
+            }
+            app.prepare_plugin_frame();
+            assert!(app.page_interaction.picker.is_none());
+            assert!(!app.has_modal_overlay());
+        }
+    }
+}
+
+#[test]
 fn picker_debounces_composition_pages_and_restores_focus() {
     use crate::{global_stage::GlobalRoute, state::PluginRegistration, app::UiEvent};
     let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);

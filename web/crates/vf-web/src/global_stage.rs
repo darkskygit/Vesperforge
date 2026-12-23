@@ -622,11 +622,14 @@ pub(crate) fn render_body(
                 body.y += h;
                 body.h = (body.h - h).max(0.0);
             }
-            let service = app
+            let mut service = app
                 .state
                 .boundary
                 .record(plugin, &entry.content_hash)
                 .and_then(|r| r.service_health.clone());
+            if app.plugin_views.loading(plugin) && service == Some(ServiceHealthView::Stopped) {
+                service = Some(ServiceHealthView::Starting);
+            }
             let page = crate::view_renderer::Page {
                 state: &app.state,
                 interaction: &app.page_interaction,

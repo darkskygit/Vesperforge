@@ -269,6 +269,14 @@ impl VfWebApp {
             for (_, patch) in buffered { self.apply_plugin_patch(patch); }
             for (id, (payload, replay)) in ready { self.apply_plugin_view_state(id, payload, replay); }
         }
+        if self.page_interaction.picker.is_some() && (self.state.connection.is_offline() || self.active_plugin().is_none_or(|id| {
+            !enabled.contains(id) || self.state.plugin_registrations.get(id)
+                .and_then(|plugin| self.state.boundary.record(id, &plugin.content_hash))
+                .and_then(|record| record.service_health.as_ref())
+                .is_some_and(|health| *health != ServiceHealthView::Running)
+        })) {
+            self.close_picker();
+        }
         if let RightStageMode::PluginPanel { plugin_id, view_id, param: Some(param) } = &self.right_stage
             && !self.plugin_views.loading(plugin_id) && !self.plugin_views.ready.contains_key(plugin_id)
             && self.state.plugin_view_data.get(plugin_id).is_some_and(|data| data["plugin_id"] == *plugin_id)
