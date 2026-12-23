@@ -24,8 +24,12 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <random>
+#include <set>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -852,6 +856,171 @@ void test_srvgg_and_cugan_tile_peak() {
     }
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnvVar(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+
+    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+
+    ~ScopedDefaultDevice() {
+        mx::set_default_device(prev);
+    }
+
+    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
+    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
+};
+
+bool poison_metal_pool_qnan_f32(const mx::Shape& shape, int count = 4) {
+    mx::synchronize();
+    mx::clear_cache();
+
+    size_t nelems = 1;
+    for (int d : shape) {
+        nelems *= static_cast<size_t>(d);
+    }
+    const size_t nbytes = nelems * sizeof(uint32_t);
+
+    std::set<const void*> addrs;
+    {
+        std::vector<Array> junk;
+        junk.reserve(static_cast<size_t>(count));
+        for (int k = 0; k < count; ++k) {
+            auto buffer = mx::allocator::malloc(nbytes);
+            void* raw = buffer.buffer().raw_ptr();
+            Array a(std::move(buffer), shape, mx::float32);
+            const uint32_t pattern = 0x7fc05173U + static_cast<uint32_t>(k);
+            auto* dst = static_cast<uint32_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return false;
+            }
+            addrs.insert(raw);
+            junk.push_back(std::move(a));
+        }
+        mx::synchronize();
+    }
+    if (addrs.size() != static_cast<size_t>(count)) {
+        return false;
+    }
+
+    bool reused = false;
+    {
+        auto probe = mx::allocator::malloc(nbytes);
+        void* raw = probe.buffer().raw_ptr();
+        Array a(std::move(probe), shape, mx::float32);
+        reused = addrs.contains(raw);
+        auto* dst = static_cast<uint32_t*>(raw);
+        std::fill_n(dst, nelems, 0x7fc05173U);
+    }
+    return reused;
+}
+
+void test_rrdb_pipeline_modes() {
+    ModelDesc rrdb_desc{};
+    rrdb_desc.arch = Arch::rrdb;
+    rrdb_desc.blocks = 2;
+    rrdb_desc.unshuffle = 1;
+    rrdb_desc.scale = 4;
+    const auto rrdb_model = synthetic(rrdb_desc, mx::float16, 4040);
+
+    ModelDesc compact_desc{};
+    compact_desc.arch = Arch::compact;
+    compact_desc.blocks = 4;
+    compact_desc.scale = 4;
+    const auto compact_model = synthetic(compact_desc, mx::float16, 4041);
+
+    const auto image = mx::random::uniform(0.0f, 1.0f, {32, 32, 3}, mx::float32, mx::random::key(4042));
+    mx::eval(image);
+
+    const RunOptions opt_whole{Tiling::whole, 32, 0, true};
+    const RunOptions opt_exact{Tiling::exact, 16, 0, true};
+    const RunOptions opt_halo{Tiling::halo, 16, 4, true};
+
+    auto run_sync_ref = [&](const Model& model, const RunOptions& opt) {
+        ScopedEnvVar off("VESPERFORGE_UPSCALE_PIPE", "0");
+        auto out = mx::contiguous(run(model, image, opt, {}));
+        mx::eval(out);
+        mx::synchronize();
+        return out;
+    };
+
+    const auto ref_whole = run_sync_ref(rrdb_model, opt_whole);
+    const auto ref_exact = run_sync_ref(rrdb_model, opt_exact);
+    const auto ref_halo = run_sync_ref(rrdb_model, opt_halo);
+
+    struct Case {
+        const char* name;
+        mx::Device device;
+        const char* env_value;
+        const Model* model;
+        RunOptions opt;
+        const Array* ref;
+        uint64_t expected_steps;
+        bool poison;
+    };
+    const Case cases[] = {
+        {"gpu_rrdb_whole", mx::Device::gpu, nullptr, &rrdb_model, opt_whole, &ref_whole, 5, true},
+        {"gpu_rrdb_exact_2x2", mx::Device::gpu, nullptr, &rrdb_model, opt_exact, &ref_exact, 32, true},
+        {"gpu_rrdb_halo_2x2", mx::Device::gpu, nullptr, &rrdb_model, opt_halo, &ref_halo, 24, true},
+        {"gpu_rrdb_whole_off", mx::Device::gpu, "0", &rrdb_model, opt_whole, &ref_whole, 0, false},
+        {"gpu_rrdb_exact_off", mx::Device::gpu, "0", &rrdb_model, opt_exact, &ref_exact, 0, false},
+        {"gpu_rrdb_halo_off", mx::Device::gpu, "0", &rrdb_model, opt_halo, &ref_halo, 0, false},
+        {"cpu_rrdb_whole_default", mx::Device::cpu, nullptr, &rrdb_model, opt_whole, nullptr, 0, false},
+        {"gpu_compact_untouched", mx::Device::gpu, nullptr, &compact_model, opt_whole, nullptr, 0, false},
+    };
+
+    for (const auto& c : cases) {
+        ScopedDefaultDevice dev(c.device);
+        ScopedEnvVar env("VESPERFORGE_UPSCALE_PIPE", c.env_value);
+        if (c.poison && c.ref) {
+            check(poison_metal_pool_qnan_f32(c.ref->shape()),
+                  (std::string(c.name) + "_poison_reuse").c_str());
+        }
+        const uint64_t before = rrdb_pipe_step_count();
+        const auto out = mx::contiguous(run(*c.model, image, c.opt, {}));
+        mx::eval(out);
+        mx::synchronize();
+        const uint64_t delta = rrdb_pipe_step_count() - before;
+        check(delta == c.expected_steps, (std::string(c.name) + "_step_count").c_str());
+        check(mx::all(mx::isfinite(out)).item<bool>(), (std::string(c.name) + "_finite").c_str());
+        if (c.ref) {
+            const bool eq = out.shape() == c.ref->shape() && out.dtype() == c.ref->dtype() &&
+                            std::memcmp(out.data<void>(), c.ref->data<void>(), out.nbytes()) == 0;
+            check(eq, (std::string(c.name) + "_0ulp_memcmp").c_str());
+        }
+        std::printf("RRDB pipeline case %s: steps=%llu\n",
+                    c.name, static_cast<unsigned long long>(delta));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -868,6 +1037,7 @@ int main(int argc, char** argv) {
         mx::set_default_device(mx::Device::gpu);
         test_rrdb_fusion_dispatch();
         test_srvgg_and_cugan_fusion_dispatch();
+        test_rrdb_pipeline_modes();
         if (failures != 0) {
             return 1;
         }

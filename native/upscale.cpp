@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -24,6 +25,35 @@ namespace vf::upscale {
 namespace {
 
 constexpr int kWhole = std::numeric_limits<int>::max() / 4;
+thread_local uint64_t g_rrdb_pipe_steps = 0;
+
+// Set VESPERFORGE_UPSCALE_PIPE=0 to disable 1-lag pipelined GPU evaluation
+// for RRDB blocks, tiles and upsample head stages.
+bool upscale_pipe_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_UPSCALE_PIPE");
+    return !(value && std::string_view(value) == "0");
+}
+
+void pipe_rrdb_step(std::optional<Array>& prev_root, const Array& cur) {
+    vf::async_eval(cur);
+    ++g_rrdb_pipe_steps;
+    if (prev_root.has_value()) {
+        mx::eval(*prev_root);
+    }
+    prev_root = cur;
+}
+
+void drain_rrdb_pipe(std::optional<Array>& prev_root, const Array& tail) {
+    vf::async_eval(tail);
+    if (prev_root.has_value()) {
+        mx::eval(*prev_root);
+        prev_root.reset();
+    }
+    mx::eval(tail);
+}
 
 Array scalar(float v, mx::Dtype dtype) {
     return Array(v, dtype);
@@ -108,8 +138,9 @@ Array index_array(const std::vector<int32_t>& v) {
     return Array(v.begin(), {static_cast<int>(v.size())}, mx::int32);
 }
 
-// Each suspension follows a completed tile. Resuming and destroying the
-// coroutine both run on the calling thread.
+// Each suspension follows a completed tile, or under GPU RRDB 1-lag pipelining
+// a submitted tile whose evaluation drains on the next resume or at stage end.
+// Resuming and destroying the coroutine both run on the calling thread.
 class TileRun {
 public:
     struct promise_type {
@@ -170,7 +201,8 @@ std::vector<int> starts(int n, int tile) {
 // network's own zero padding applies) and returns its output at `scale`; only
 // the core of that output is kept. Exact whenever halo >= receptive radius.
 template <class F>
-TileRun tiled(const Array& in, int halo, int scale, int tile, F fn) {
+TileRun tiled(const Array& in, int halo, int scale, int tile, F fn,
+              std::optional<Array>* pipe_prev = nullptr) {
     const int h = rows(in);
     const int w = cols(in);
     tile = std::max(1, tile);
@@ -190,14 +222,22 @@ TileRun tiled(const Array& in, int halo, int scale, int tile, F fn) {
             }
             auto core = mx::contiguous(window(out, scale * (y0 - ey0), scale * (y1 - ey0),
                                               scale * (x0 - ex0), scale * (x1 - ex0)));
-            mx::eval(core);
+            if (pipe_prev) {
+                pipe_rrdb_step(*pipe_prev, core);
+            } else {
+                mx::eval(core);
+            }
             out_cols.push_back(std::move(core));
             co_yield nullptr;
         }
         out_rows.push_back(out_cols.size() == 1 ? out_cols[0] : mx::concatenate(out_cols, 2));
     }
     auto out = out_rows.size() == 1 ? out_rows[0] : mx::concatenate(out_rows, 1);
-    mx::eval(out);
+    if (pipe_prev) {
+        drain_rrdb_pipe(*pipe_prev, out);
+    } else {
+        mx::eval(out);
+    }
     co_return out;
 }
 
@@ -236,21 +276,35 @@ Array rrdb(const Model& m, const Array& x, int b) {
     return finite_guard(mx::add(x, mx::multiply(y, scalar(0.2f, y.dtype()))));
 }
 
-Array rrdb_head(const Model& m, const Array& trunk) {
+Array rrdb_head(const Model& m, const Array& trunk, std::optional<Array>* pipe_prev = nullptr) {
     auto y = rrdb_lrelu(conv(m, nearest(trunk, 2), "conv_up1", 1));
+    if (pipe_prev) {
+        pipe_rrdb_step(*pipe_prev, y);
+    }
     y = rrdb_lrelu(conv(m, nearest(y, 2), "conv_up2", 1));
-    return conv(m, rrdb_lrelu(conv(m, y, "conv_hr", 1)), "conv_last", 1);
+    if (pipe_prev) {
+        pipe_rrdb_step(*pipe_prev, y);
+    }
+    y = rrdb_lrelu(conv(m, y, "conv_hr", 1));
+    if (pipe_prev) {
+        pipe_rrdb_step(*pipe_prev, y);
+    }
+    return conv(m, y, "conv_last", 1);
 }
 
-Array rrdb_full(const Model& m, const Array& x) {
+Array rrdb_full(const Model& m, const Array& x, std::optional<Array>* pipe_prev = nullptr) {
     auto feat = conv(m, x, "conv_first", 1);
     auto body = feat;
     for (int b = 0; b < m.desc.blocks; ++b) {
         body = rrdb(m, body, b);
-        mx::eval(body);
+        if (pipe_prev) {
+            pipe_rrdb_step(*pipe_prev, body);
+        } else {
+            mx::eval(body);
+        }
     }
     auto trunk = finite_guard(mx::add(feat, conv(m, body, "conv_body", 1)));
-    return rrdb_head(m, trunk);
+    return rrdb_head(m, trunk, pipe_prev);
 }
 
 // Receptive radius on the RRDB feature grid: conv_first (1) + 15 per block +
@@ -269,16 +323,26 @@ TileRun run_rrdb(RunStats& stats, const Model& m, Array image, RunOptions o) {
         x = pixel_unshuffle(x, u);
     }
     const int tile = o.tiling == Tiling::whole ? kWhole : std::max(1, o.tile / u);
+    const bool use_pipe = upscale_pipe_enabled();
     Array out = x;
     if (o.tiling == Tiling::whole) {
         stats.halo = 0;
-        out = rrdb_full(m, x);
-        mx::eval(out);
+        if (use_pipe) {
+            std::optional<Array> prev;
+            out = rrdb_full(m, x, &prev);
+            drain_rrdb_pipe(prev, out);
+        } else {
+            out = rrdb_full(m, x);
+            mx::eval(out);
+        }
         co_yield nullptr;
     } else if (o.tiling == Tiling::halo) {
         const int halo = std::max(0, (o.halo + u - 1) / u);
         stats.halo = int64_t{halo} * u;
-        auto tiles = tiled(x, halo, 4, tile, [&](const Array& c, int, int) { return rrdb_full(m, c); });
+        std::optional<Array> prev;
+        std::optional<Array>* pipe_ptr = use_pipe ? &prev : nullptr;
+        auto tiles = tiled(x, halo, 4, tile,
+                           [&](const Array& c, int, int) { return rrdb_full(m, c, pipe_ptr); }, pipe_ptr);
         while (!tiles.step()) {
             co_yield nullptr;
         }
@@ -287,14 +351,18 @@ TileRun run_rrdb(RunStats& stats, const Model& m, Array image, RunOptions o) {
         // Exact: synchronise the full feature map after every stage so each
         // stage only needs its own receptive radius (1, 15 per RRDB, 1, 2).
         stats.halo = int64_t{rrdb_feature_halo(m.desc.blocks)} * u;
-        auto first = tiled(x, 1, 1, tile, [&](const Array& c, int, int) { return conv(m, c, "conv_first", 1); });
+        std::optional<Array> prev;
+        std::optional<Array>* pipe_ptr = use_pipe ? &prev : nullptr;
+        auto first = tiled(x, 1, 1, tile,
+                           [&](const Array& c, int, int) { return conv(m, c, "conv_first", 1); }, pipe_ptr);
         while (!first.step()) {
             co_yield nullptr;
         }
         auto feat = first.take();
         auto body = feat;
         for (int b = 0; b < m.desc.blocks; ++b) {
-            auto block = tiled(body, 15, 1, tile, [&](const Array& c, int, int) { return rrdb(m, c, b); });
+            auto block = tiled(body, 15, 1, tile,
+                               [&](const Array& c, int, int) { return rrdb(m, c, b); }, pipe_ptr);
             while (!block.step()) {
                 co_yield nullptr;
             }
@@ -303,12 +371,13 @@ TileRun run_rrdb(RunStats& stats, const Model& m, Array image, RunOptions o) {
         auto trunk_tiles = tiled(body, 1, 1, tile, [&](const Array& c, int y0, int x0) {
             auto skip = window(feat, y0, y0 + rows(c), x0, x0 + cols(c));
             return finite_guard(mx::add(skip, conv(m, c, "conv_body", 1)));
-        });
+        }, pipe_ptr);
         while (!trunk_tiles.step()) {
             co_yield nullptr;
         }
         auto trunk = trunk_tiles.take();
-        auto head = tiled(trunk, 2, 4, tile, [&](const Array& c, int, int) { return rrdb_head(m, c); });
+        auto head = tiled(trunk, 2, 4, tile,
+                          [&](const Array& c, int, int) { return rrdb_head(m, c, pipe_ptr); }, pipe_ptr);
         while (!head.step()) {
             co_yield nullptr;
         }
@@ -718,6 +787,10 @@ void copy_error(const char* message, char* error, size_t capacity) {
     if (error && capacity) {
         std::snprintf(error, capacity, "%s", message);
     }
+}
+
+uint64_t rrdb_pipe_step_count() noexcept {
+    return g_rrdb_pipe_steps;
 }
 
 }  // namespace

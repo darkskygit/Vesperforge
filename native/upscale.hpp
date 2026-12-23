@@ -140,7 +140,9 @@ VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor* tensors, 
                             size_t capacity) noexcept;
 void vf_upscaler_free(VfUpscaler* model) noexcept;
 // Create, step, take and free on the same device thread. A step returns 1
-// after a tile, 2 when take can return the output, or 0 on error.
+// after a tile (completed, or submitted under GPU RRDB 1-lag pipelining and
+// drained on the next resume or stage end), 2 when take can return the output,
+// or 0 on error.
 VfUpscaleRunHandle* vf_upscaler_run_new(const VfUpscaler* model, const VfFrame* input, const VfUpscaleRun* options,
                                         char* error, size_t capacity) noexcept;
 int32_t vf_upscaler_run_step(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept;
