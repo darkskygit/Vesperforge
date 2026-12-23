@@ -2694,6 +2694,7 @@ struct RestoreRequestCalls {
     uint64_t saved_mxfp8 = mxfp8_gemv::calls;
     uint64_t saved_markov = dspark_markov_fused_calls;
     uint64_t saved_compressor = affine_gemv::q8_compressor_calls;
+    uint64_t saved_compressor_gen = affine_gemv::f32_pair_gen_calls;
     uint64_t saved_taps = dspark_tap_concat_calls;
     uint64_t saved_readout = verify_bf16_readout_calls;
     uint64_t saved_route_maps = seg_route_maps_single_tg_calls;
@@ -2711,6 +2712,7 @@ struct RestoreRequestCalls {
         mxfp8_gemv::calls = saved_mxfp8;
         dspark_markov_fused_calls = saved_markov;
         affine_gemv::q8_compressor_calls = saved_compressor;
+        affine_gemv::f32_pair_gen_calls = saved_compressor_gen;
         dspark_tap_concat_calls = saved_taps;
         verify_bf16_readout_calls = saved_readout;
         seg_route_maps_single_tg_calls = saved_route_maps;

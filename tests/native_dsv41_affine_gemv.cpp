@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -381,6 +382,269 @@ void test_decode_linear_wiring() {
     std::printf("test_decode_linear_wiring: ok\n");
 }
 
+bool memcmp_equal_f32(const array& a, const array& b) {
+    if (a.shape() != b.shape() || a.dtype() != mx::float32 || b.dtype() != mx::float32) {
+        return false;
+    }
+    auto ac = mx::contiguous(a);
+    auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+array stock_f32_quant_aware(const array& x, const Weights& weights, const std::string& prefix,
+                            bool exact_lanes) {
+    const auto q = weights.quant(prefix);
+    auto deq = mx::dequantize(weights.get(prefix + ".weight"), weights.get(prefix + ".scales"),
+                              weights.get(prefix + ".biases"), q.group_size, q.bits, "affine",
+                              std::nullopt, mx::float32);
+    auto wt = mx::transpose(deq.dtype() == mx::float32 ? deq : mx::astype(deq, mx::float32));
+    auto x_f32 = mx::astype(x, mx::float32);
+    return exact_lanes
+               ? mx::squeeze(mx::matmul(mx::expand_dims(x_f32, 1), mx::expand_dims(wt, 0)), 1)
+               : mx::matmul(x_f32, wt);
+}
+
+Weights make_compressor_weights(int group_kv, int bits_kv, int group_gate, int bits_gate, int seed) {
+    constexpr int k = 5120;
+    constexpr int n = 512;
+    auto wk_f = make_values(n, k, mx::bfloat16, seed);
+    auto wg_f = make_values(n, k, mx::bfloat16, seed + 17);
+    auto qk = mx::quantize(wk_f, group_kv, bits_kv);
+    auto qg = mx::quantize(wg_f, group_gate, bits_gate);
+    mx::eval(qk);
+    mx::eval(qg);
+    Weights weights{};
+    weights.defaults = Quant{group_kv, bits_kv};
+    weights.overrides.emplace("comp.wkv", Quant{group_kv, bits_kv});
+    weights.overrides.emplace("comp.wgate", Quant{group_gate, bits_gate});
+    weights.tensors.emplace("comp.wkv.weight", mx::contiguous(qk[0]));
+    weights.tensors.emplace("comp.wkv.scales", mx::contiguous(qk[1]));
+    weights.tensors.emplace("comp.wkv.biases", mx::contiguous(qk[2]));
+    weights.tensors.emplace("comp.wgate.weight", mx::contiguous(qg[0]));
+    weights.tensors.emplace("comp.wgate.scales", mx::contiguous(qg[1]));
+    weights.tensors.emplace("comp.wgate.biases", mx::contiguous(qg[2]));
+    return weights;
+}
+
+void test_project_f32_pair() {
+    constexpr int k = 5120;
+    constexpr int n = 512;
+
+    // 1. Matrix 0-ULP parity across {4,5,6,8}-bit x {32,64,128} x W={1,4,8}
+    // and explicit dispatch checks keeping (8,64) on the original kernel.
+    for (int bits : {4, 5, 6, 8}) {
+        for (int gs : {32, 64, 128}) {
+            auto weights = make_compressor_weights(gs, bits, gs, bits, 7000 + bits * 100 + gs);
+            for (int w : {1, 4, 8}) {
+                auto x = make_values(w, k, mx::bfloat16, 7500 + bits * 10 + gs + w);
+                mx::eval(x);
+                const uint64_t q8_before = vf::dsv41::affine_gemv::q8_compressor_calls;
+                const uint64_t gen_before = vf::dsv41::affine_gemv::f32_pair_gen_calls;
+                auto got = vf::dsv41::affine_gemv::project_f32_pair(
+                    x, weights, "comp.wkv", "comp.wgate", w > 1);
+                CHECK(got.has_value(), "project_f32_pair must hit for b=%d g=%d w=%d", bits, gs, w);
+                if (bits == 8 && gs == 64) {
+                    CHECK(vf::dsv41::affine_gemv::q8_compressor_calls == q8_before + 1 &&
+                              vf::dsv41::affine_gemv::f32_pair_gen_calls == gen_before,
+                          "(8,64) must stay on original q8_compressor kernel");
+                } else {
+                    CHECK(vf::dsv41::affine_gemv::f32_pair_gen_calls == gen_before + 1 &&
+                              vf::dsv41::affine_gemv::q8_compressor_calls == q8_before,
+                          "(%d,%d) must dispatch generalized f32_pair_gen kernel", bits, gs);
+                }
+                if (got) {
+                    auto ref_kv = stock_f32_quant_aware(x, weights, "comp.wkv", w > 1);
+                    auto ref_gate = stock_f32_quant_aware(x, weights, "comp.wgate", w > 1);
+                    CHECK(memcmp_equal_f32(got->first, ref_kv),
+                          "project_f32_pair kv 0-ULP mismatch b=%d g=%d w=%d", bits, gs, w);
+                    CHECK(memcmp_equal_f32(got->second, ref_gate),
+                          "project_f32_pair gate 0-ULP mismatch b=%d g=%d w=%d", bits, gs, w);
+                }
+            }
+        }
+    }
+
+    // 2. W=4 extreme cross-row isolation (sparse 0x7f7f, -0.0, true BF16 subnormal 0x0001).
+    {
+        auto x_base = make_values(4, k, mx::bfloat16, 8099);
+        mx::eval(x_base);
+        mx::synchronize();
+        std::vector<uint16_t> host_bits(static_cast<size_t>(4) * k, 0u);
+        std::memcpy(host_bits.data(), x_base.data<void>(), host_bits.size() * sizeof(uint16_t));
+        std::fill(host_bits.begin() + static_cast<size_t>(2) * k,
+                  host_bits.begin() + static_cast<size_t>(3) * k, 0u);
+        host_bits[static_cast<size_t>(1) * k + 17] = 0x7f7fu;
+        host_bits[static_cast<size_t>(2) * k + 0] = 0x8000u;
+        host_bits[static_cast<size_t>(2) * k + 19] = 0x0001u;
+        auto x_ext = mx::contiguous(mx::view(array(host_bits.data(), {4, k}, mx::uint16), mx::bfloat16));
+        mx::eval(x_ext);
+        mx::synchronize();
+        const auto* x_bits = reinterpret_cast<const uint16_t*>(x_ext.data<mx::bfloat16_t>());
+        CHECK(x_bits[static_cast<size_t>(1) * k + 17] == 0x7f7fu &&
+                  x_bits[static_cast<size_t>(2) * k + 0] == 0x8000u &&
+                  x_bits[static_cast<size_t>(2) * k + 19] == 0x0001u,
+              "extreme input BF16 bit patterns must stay exact");
+
+        for (const auto [bits, gs] : std::vector<std::pair<int, int>>{{4, 32}, {5, 32}, {6, 32}, {8, 32}, {8, 64}}) {
+            auto weights = make_compressor_weights(gs, bits, gs, bits, 8100 + bits * 10 + gs);
+            auto got = vf::dsv41::affine_gemv::project_f32_pair(
+                x_ext, weights, "comp.wkv", "comp.wgate", true);
+            CHECK(got.has_value(), "extreme isolation must hit for b=%d g=%d", bits, gs);
+            if (got) {
+                auto ref_kv = stock_f32_quant_aware(x_ext, weights, "comp.wkv", true);
+                auto ref_gate = stock_f32_quant_aware(x_ext, weights, "comp.wgate", true);
+                CHECK(memcmp_equal_f32(got->first, ref_kv),
+                      "extreme isolation kv 0-ULP mismatch b=%d g=%d", bits, gs);
+                CHECK(memcmp_equal_f32(got->second, ref_gate),
+                      "extreme isolation gate 0-ULP mismatch b=%d g=%d", bits, gs);
+                auto kv_c = mx::contiguous(got->first);
+                auto gate_c = mx::contiguous(got->second);
+                mx::eval(kv_c, gate_c);
+                mx::synchronize();
+                const float* kv_p = kv_c.data<float>();
+                const float* gate_p = gate_c.data<float>();
+                bool adj_finite = true;
+                for (int c = 0; c < n; ++c) {
+                    if (!std::isfinite(kv_p[c]) || !std::isfinite(kv_p[3 * n + c]) ||
+                        !std::isfinite(gate_p[c]) || !std::isfinite(gate_p[3 * n + c])) {
+                        adj_finite = false;
+                        break;
+                    }
+                }
+                CHECK(adj_finite, "adjacent normal rows must remain finite for b=%d g=%d", bits, gs);
+            }
+        }
+    }
+
+    // 3. Physical qNaN poison pool reuse verification on both outputs.
+    {
+        auto weights = make_compressor_weights(32, 5, 32, 5, 8600);
+        auto x = make_values(4, k, mx::bfloat16, 8601);
+        mx::eval(x);
+        auto ref_kv = stock_f32_quant_aware(x, weights, "comp.wkv", true);
+        auto ref_gate = stock_f32_quant_aware(x, weights, "comp.wgate", true);
+        mx::eval(ref_kv, ref_gate);
+        mx::synchronize();
+        mx::clear_cache();
+        mx::synchronize();
+
+        constexpr size_t elems = static_cast<size_t>(4) * n;
+        std::vector<uint32_t> qnan_bits(elems, 0x7fc00000u);
+        std::unordered_set<const void*> poisoned;
+        {
+            std::vector<array> hold;
+            hold.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                auto raw = array(qnan_bits.data(), {4, n}, mx::uint32);
+                auto buf = mx::contiguous(mx::view(raw, mx::float32));
+                mx::eval(buf);
+                poisoned.insert(buf.data<void>());
+                hold.push_back(std::move(buf));
+            }
+            mx::synchronize();
+        }
+        mx::synchronize();
+
+        auto got = vf::dsv41::affine_gemv::project_f32_pair(
+            x, weights, "comp.wkv", "comp.wgate", true);
+        CHECK(got.has_value(), "poison pool probe must hit");
+        if (got) {
+            mx::eval(got->first, got->second);
+            mx::synchronize();
+            CHECK(poisoned.contains(got->first.data<void>()),
+                  "project_f32_pair kv output must reuse poisoned MLX cache buffer");
+            CHECK(poisoned.contains(got->second.data<void>()),
+                  "project_f32_pair gate output must reuse poisoned MLX cache buffer");
+            CHECK(memcmp_equal_f32(got->first, ref_kv), "poison pool kv 0-ULP mismatch");
+            CHECK(memcmp_equal_f32(got->second, ref_gate), "poison pool gate 0-ULP mismatch");
+        }
+    }
+
+    // 4. Column-strided non-contiguous lazy mx::slice (stride 2) vs contiguous reference copy.
+    {
+        auto weights = make_compressor_weights(32, 6, 32, 6, 8900);
+        auto src = make_values(4, 2 * k + 16, mx::bfloat16, 8901);
+        mx::eval(src);
+        auto x_cand = mx::slice(src, {0, 5}, {4, 5 + 2 * k}, {1, 2});
+        auto x_ref = mx::contiguous(mx::slice(src, {0, 5}, {4, 5 + 2 * k}, {1, 2}));
+        mx::eval(x_ref);
+        CHECK(!x_cand.is_available(), "lazy slice input must be unevaluated before dispatch");
+
+        auto got = vf::dsv41::affine_gemv::project_f32_pair(
+            x_cand, weights, "comp.wkv", "comp.wgate", true);
+        CHECK(got.has_value(), "lazy non-contiguous slice must hit project_f32_pair");
+        auto ref_kv = stock_f32_quant_aware(x_ref, weights, "comp.wkv", true);
+        auto ref_gate = stock_f32_quant_aware(x_ref, weights, "comp.wgate", true);
+        mx::eval(x_cand);
+        CHECK(!x_cand.flags().row_contiguous && x_cand.strides()[1] == 2,
+              "evaluated column slice must remain non-contiguous with stride 2");
+        if (got) {
+            CHECK(memcmp_equal_f32(got->first, ref_kv), "lazy slice kv 0-ULP mismatch");
+            CHECK(memcmp_equal_f32(got->second, ref_gate), "lazy slice gate 0-ULP mismatch");
+        }
+    }
+
+    // 5. Illegal configs, kill-switch, and CPU fallback must return nullopt with zero hits.
+    {
+        auto x4 = make_values(4, k, mx::bfloat16, 9100);
+        auto x17 = make_values(17, k, mx::bfloat16, 9101);
+        mx::eval(x4, x17);
+        const uint64_t q8_before = vf::dsv41::affine_gemv::q8_compressor_calls;
+        const uint64_t gen_before = vf::dsv41::affine_gemv::f32_pair_gen_calls;
+
+        // Mismatched bit widths and mismatched group sizes.
+        auto w_mismatch_b = make_compressor_weights(32, 4, 32, 8, 9200);
+        CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                  x4, w_mismatch_b, "comp.wkv", "comp.wgate", true).has_value(),
+              "mismatched kv/gate bits must fall back");
+        auto w_mismatch_g = make_compressor_weights(32, 4, 64, 4, 9201);
+        CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                  x4, w_mismatch_g, "comp.wkv", "comp.wgate", true).has_value(),
+              "mismatched kv/gate group_size must fall back");
+
+        // Unsupported bit width (3-bit).
+        auto w_b3 = make_compressor_weights(64, 3, 64, 3, 9202);
+        CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                  x4, w_b3, "comp.wkv", "comp.wgate", true).has_value(),
+              "3-bit compressor must fall back");
+
+        // Rows > 16 and exact_lanes=false with W > 1.
+        auto w_ok = make_compressor_weights(32, 4, 32, 4, 9203);
+        CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                  x17, w_ok, "comp.wkv", "comp.wgate", true).has_value(),
+              "W=17 must fall back");
+        CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                  x4, w_ok, "comp.wkv", "comp.wgate", false).has_value(),
+              "exact_lanes=false with W=4 must fall back");
+
+        // Kill-switch VESPERFORGE_DSV41_AFFINE_GEMV=0.
+        setenv("VESPERFORGE_DSV41_AFFINE_GEMV", "0", 1);
+        CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                  x4, w_ok, "comp.wkv", "comp.wgate", true).has_value(),
+              "env=0 must bypass project_f32_pair");
+        unsetenv("VESPERFORGE_DSV41_AFFINE_GEMV");
+
+        // CPU device fallback.
+        {
+            struct RestoreGpu {
+                ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+            } restore_gpu;
+            mx::set_default_device(mx::Device::cpu);
+            CHECK(!vf::dsv41::affine_gemv::project_f32_pair(
+                      x4, w_ok, "comp.wkv", "comp.wgate", true).has_value(),
+                  "CPU device must bypass project_f32_pair");
+        }
+
+        CHECK(vf::dsv41::affine_gemv::q8_compressor_calls == q8_before &&
+                  vf::dsv41::affine_gemv::f32_pair_gen_calls == gen_before,
+              "bypassed project_f32_pair calls must record zero hits");
+    }
+
+    std::printf("test_project_f32_pair: ok\n");
+}
+
 struct LayerW {
     array w;
     array s;
@@ -547,6 +811,7 @@ int main(int argc, char** argv) {
         test_matrix_0ulp();
         test_bypass_and_fallbacks();
         test_decode_linear_wiring();
+        test_project_f32_pair();
         if (failures > 0) {
             std::fprintf(stderr, "native_dsv41_affine_gemv: %d failure(s)\n", failures);
             return 1;

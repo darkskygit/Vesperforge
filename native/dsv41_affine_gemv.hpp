@@ -551,6 +551,7 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
 }
 
 inline thread_local uint64_t q8_compressor_calls = 0;
+inline thread_local uint64_t f32_pair_gen_calls = 0;
 
 // The 5120 -> 512 compressor uses the same 32-lane GEMV reduction for each
 // exact row. Dequantize in BF16 before the FP32 dot, just as MLX does.
@@ -559,15 +560,22 @@ inline std::optional<std::pair<Array, Array>> project_f32_pair(
     constexpr int k = 5120;
     constexpr int n = 512;
     const auto supported = [&](const std::string& key) {
+        if (!weights.has(key + ".weight") || !weights.has(key + ".scales") ||
+            !weights.has(key + ".biases") || !weights.affine(key) ||
+            weights.trellis_linear(key) || weights.global_scale(key)) {
+            return false;
+        }
         const auto q = weights.quant(key);
-        if (q.bits != 8 || q.group_size != 64 || !weights.affine(key) ||
-            weights.trellis_linear(key) || weights.global_scale(key) ||
-            !weights.has(key + ".scales") || !weights.has(key + ".biases")) return false;
+        if ((q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
+            (q.group_size != 32 && q.group_size != 64 && q.group_size != 128) ||
+            (k * q.bits) % 32 != 0 || (k % q.group_size) != 0) {
+            return false;
+        }
         const auto& w = weights.get(key + ".weight");
         const auto& sc = weights.get(key + ".scales");
         const auto& bi = weights.get(key + ".biases");
-        return w.dtype() == mx::uint32 && w.shape() == mx::Shape{n, k / 4} &&
-               sc.dtype() == mx::bfloat16 && sc.shape() == mx::Shape{n, k / 64} &&
+        return w.dtype() == mx::uint32 && w.shape() == mx::Shape{n, (k * q.bits) / 32} &&
+               sc.dtype() == mx::bfloat16 && sc.shape() == mx::Shape{n, k / q.group_size} &&
                bi.dtype() == mx::bfloat16 && bi.shape() == sc.shape() &&
                w.flags().row_contiguous && sc.flags().row_contiguous && bi.flags().row_contiguous;
     };
@@ -576,36 +584,137 @@ inline std::optional<std::pair<Array, Array>> project_f32_pair(
         !enabled() || mx::default_device() != mx::Device::gpu || !supported(kv) || !supported(gate)) {
         return std::nullopt;
     }
-    static const auto kernel = vf::metal_kernel(
-        "vf_dsv41_affine_q8_f32_gemv_pair",
+    const auto qk = weights.quant(kv);
+    const auto qg = weights.quant(gate);
+    if (qk.bits != qg.bits || qk.group_size != qg.group_size) {
+        return std::nullopt;
+    }
+    const int rows = x.shape(0);
+    if (qk.bits == 8 && qk.group_size == 64) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_dsv41_affine_q8_f32_gemv_pair",
+            {"x", "wk", "sk", "bk", "wg", "sg", "bg"}, {"kv", "scores"},
+            R"metal(
+            const bool gate = threadgroup_position_in_grid.z != 0;
+            const device uint* w = gate ? wg : wk;
+            const device bfloat* scales = gate ? sg : sk;
+            const device bfloat* biases = gate ? bg : bk;
+            device float* out = gate ? scores : kv;
+            const int lid = thread_index_in_simdgroup;
+            const int row = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 2;
+            float acc[2][ROWS] = {};
+            for (int k4 = lid; k4 < K / 4; k4 += 32) {
+                float4 xv[ROWS];
+                #pragma unroll
+                for (int l = 0; l < ROWS; ++l) {
+                    xv[l] = float4(((const device packed_bfloat4*)x)[l * (K / 4) + k4]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int i = (row + r) * (K / 4) + k4;
+                    const uchar4 q = as_type<uchar4>(w[i]);
+                    const bfloat sc = scales[i / 16];
+                    const bfloat bi = biases[i / 16];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const bfloat wb = sc * static_cast<bfloat>(q[j]) + bi;
+                        #pragma unroll
+                        for (int l = 0; l < ROWS; ++l) {
+                            acc[r][l] += float(wb) * xv[l][j];
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                #pragma unroll
+                for (int l = 0; l < ROWS; ++l) {
+                    #pragma unroll
+                    for (ushort d = 16; d >= 1; d >>= 1) {
+                        acc[r][l] += simd_shuffle_down(acc[r][l], d);
+                    }
+                    if (lid == 0) out[l * N + row + r] = acc[r][l];
+                }
+            }
+            )metal", "", true);
+        ++q8_compressor_calls;
+        auto out = kernel(
+            {x, weights.get(kv + ".weight"), weights.get(kv + ".scales"), weights.get(kv + ".biases"),
+             weights.get(gate + ".weight"), weights.get(gate + ".scales"), weights.get(gate + ".biases")},
+            {{rows, n}, {rows, n}}, {mx::float32, mx::float32},
+            {n / 8 * 128, 1, 2}, {128, 1, 1}, {{"K", k}, {"N", n}, {"ROWS", rows}},
+            std::nullopt, false, {});
+        return std::pair{std::move(out[0]), std::move(out[1])};
+    }
+
+    static const auto gen_kernel = vf::metal_kernel(
+        "vf_dsv41_affine_f32_gemv_pair_gen",
         {"x", "wk", "sk", "bk", "wg", "sg", "bg"}, {"kv", "scores"},
         R"metal(
-        const bool gate = threadgroup_position_in_grid.z != 0;
-        const device uint* w = gate ? wg : wk;
-        const device bfloat* scales = gate ? sg : sk;
-        const device bfloat* biases = gate ? bg : bk;
-        device float* out = gate ? scores : kv;
-        const int lid = thread_index_in_simdgroup;
-        const int row = threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup * 2;
+        const bool is_gate = threadgroup_position_in_grid.z != 0;
+        const device uint* w = is_gate ? wg : wk;
+        const device bfloat* scales = is_gate ? sg : sk;
+        const device bfloat* biases = is_gate ? bg : bk;
+        device float* out = is_gate ? scores : kv;
+        const int lid = int(thread_index_in_simdgroup);
+        const int row = int(threadgroup_position_in_grid.y) * 8 + int(simdgroup_index_in_threadgroup) * 2;
+        if (row >= N) return;
+        const device uint8_t* wb_all = (const device uint8_t*)w;
+        constexpr size_t K4 = size_t(K / 4);
+        constexpr size_t ROW_BYTES = (size_t(K) * size_t(BITS)) / 8;
+        constexpr size_t ROW_GROUPS = size_t(K / GS);
         float acc[2][ROWS] = {};
         for (int k4 = lid; k4 < K / 4; k4 += 32) {
             float4 xv[ROWS];
             #pragma unroll
             for (int l = 0; l < ROWS; ++l) {
-                xv[l] = float4(((const device packed_bfloat4*)x)[l * (K / 4) + k4]);
+                xv[l] = float4(((const device packed_bfloat4*)x)[size_t(l) * K4 + size_t(k4)]);
             }
+            const size_t g_col = size_t((k4 * 4) / GS);
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                const int i = (row + r) * (K / 4) + k4;
-                const uchar4 q = as_type<uchar4>(w[i]);
-                const bfloat sc = scales[i / 16];
-                const bfloat bi = biases[i / 16];
+                const size_t rr = size_t(row + r);
+                const bfloat sc = scales[rr * ROW_GROUPS + g_col];
+                const bfloat bi = biases[rr * ROW_GROUPS + g_col];
+                uint q[4];
+                if (BITS == 8) {
+                    const uchar4 u = as_type<uchar4>(w[rr * K4 + size_t(k4)]);
+                    q[0] = u[0]; q[1] = u[1]; q[2] = u[2]; q[3] = u[3];
+                } else if (BITS == 4) {
+                    const uint16_t u = ((const device uint16_t*)w)[rr * K4 + size_t(k4)];
+                    q[0] = u & 0xfu;
+                    q[1] = (u >> 4) & 0xfu;
+                    q[2] = (u >> 8) & 0xfu;
+                    q[3] = (u >> 12) & 0xfu;
+                } else if (BITS == 6) {
+                    const device uint8_t* p = wb_all + rr * ROW_BYTES + size_t(k4) * 3;
+                    const uint v = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+                    q[0] = v & 0x3fu;
+                    q[1] = (v >> 6) & 0x3fu;
+                    q[2] = (v >> 12) & 0x3fu;
+                    q[3] = (v >> 18) & 0x3fu;
+                } else {
+                    const device uint8_t* p = wb_all + rr * ROW_BYTES + size_t(k4 >> 1) * 5;
+                    if ((k4 & 1) == 0) {
+                        const uint v = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
+                        q[0] = v & 0x1fu;
+                        q[1] = (v >> 5) & 0x1fu;
+                        q[2] = (v >> 10) & 0x1fu;
+                        q[3] = (v >> 15) & 0x1fu;
+                    } else {
+                        const uint v = uint(p[2]) | (uint(p[3]) << 8) | (uint(p[4]) << 16);
+                        q[0] = (v >> 4) & 0x1fu;
+                        q[1] = (v >> 9) & 0x1fu;
+                        q[2] = (v >> 14) & 0x1fu;
+                        q[3] = (v >> 19) & 0x1fu;
+                    }
+                }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const bfloat wb = sc * static_cast<bfloat>(q[j]) + bi;
+                    const bfloat wbf = sc * static_cast<bfloat>(q[j]) + bi;
                     #pragma unroll
                     for (int l = 0; l < ROWS; ++l) {
-                        acc[r][l] += float(wb) * xv[l][j];
+                        acc[r][l] += float(wbf) * xv[l][j];
                     }
                 }
             }
@@ -618,17 +727,17 @@ inline std::optional<std::pair<Array, Array>> project_f32_pair(
                 for (ushort d = 16; d >= 1; d >>= 1) {
                     acc[r][l] += simd_shuffle_down(acc[r][l], d);
                 }
-                if (lid == 0) out[l * N + row + r] = acc[r][l];
+                if (lid == 0) out[size_t(l) * size_t(N) + size_t(row + r)] = acc[r][l];
             }
         }
         )metal", "", true);
-    const int rows = x.shape(0);
-    ++q8_compressor_calls;
-    auto out = kernel(
+    ++f32_pair_gen_calls;
+    auto out = gen_kernel(
         {x, weights.get(kv + ".weight"), weights.get(kv + ".scales"), weights.get(kv + ".biases"),
          weights.get(gate + ".weight"), weights.get(gate + ".scales"), weights.get(gate + ".biases")},
         {{rows, n}, {rows, n}}, {mx::float32, mx::float32},
-        {n / 8 * 128, 1, 2}, {128, 1, 1}, {{"K", k}, {"N", n}, {"ROWS", rows}},
+        {128, n / 8, 2}, {128, 1, 1},
+        {{"K", k}, {"N", n}, {"ROWS", rows}, {"BITS", qk.bits}, {"GS", qk.group_size}},
         std::nullopt, false, {});
     return std::pair{std::move(out[0]), std::move(out[1])};
 }
