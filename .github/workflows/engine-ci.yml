@@ -48,6 +48,7 @@ jobs:
     env:
       RUSTFLAGS: '-D warnings'
       CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
       MACOSX_DEPLOYMENT_TARGET: '26.2'
     steps:
       - uses: actions/checkout@v7
@@ -80,6 +81,7 @@ jobs:
     env:
       RUSTFLAGS: '-D warnings'
       CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
       MACOSX_DEPLOYMENT_TARGET: '26.2'
     steps:
       - uses: actions/checkout@v7
