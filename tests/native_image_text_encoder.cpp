@@ -9,6 +9,9 @@
 #include "image_text_encoder.hpp"
 #include "image_projection.hpp"
 
+#include <mlx/primitives.h>
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -20,6 +23,10 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+namespace vf::image_text {
+Array silu_mul(const Array& gate, const Array& up);
+} // namespace vf::image_text
 
 namespace {
 
@@ -512,9 +519,252 @@ void test_int8_convrot_embed_and_layers_parity() {
     check(oob_qwen_rejected, "qwen3_token_id_oob_fail_closed");
 }
 
+void check_text_compile_device(const Array& output, mx::Device device, const char* label) {
+    bool compiled = false;
+    std::vector<Array> stack{output};
+    while (!stack.empty()) {
+        auto node = std::move(stack.back());
+        stack.pop_back();
+        if (!node.has_primitive()) {
+            continue;
+        }
+        if (std::string_view(node.primitive().name()).starts_with("Compiled")) {
+            check(node.primitive().stream().device == device, label);
+            compiled = true;
+        }
+        stack.insert(stack.end(), node.inputs().begin(), node.inputs().end());
+    }
+    check(compiled == (device == mx::Device::gpu), label);
+}
+
+template <typename Bits>
+std::vector<const void*> poison_text_pool(const Array& proto, mx::Dtype uint_dtype, Bits qnan) {
+    mx::synchronize();
+    mx::clear_cache();
+    std::vector<Array> buffers;
+    std::vector<const void*> addresses;
+    for (int i = 0; i < 8; ++i) {
+        Array bits(mx::allocator::malloc(proto.nbytes()), proto.shape(), uint_dtype);
+        std::fill_n(bits.data<Bits>(), proto.size(), qnan);
+        auto raw = mx::view(mx::view(bits, proto.dtype()), uint_dtype);
+        mx::eval(raw);
+        check(raw.data<Bits>()[0] == qnan && raw.data<Bits>()[proto.size() - 1] == qnan,
+              "text encoder pool requires raw qNaN bits");
+        addresses.push_back(raw.data<Bits>());
+        buffers.push_back(std::move(raw));
+    }
+    mx::synchronize();
+    return addresses;
+}
+
+template <typename Bits>
+void check_text_fusions(mx::Dtype dtype, mx::Dtype uint_dtype, Bits negative_zero, Bits qnan,
+                        Bits positive, Bits negative) {
+    // 1. silu_mul with production [L, ffn_size] shape.
+    {
+        const mx::Shape shape{64, 512};
+        const size_t n = 64 * 512;
+        std::vector<Bits> gate_before(n), up_before(n);
+        for (size_t i = 0; i < n; ++i) {
+            gate_before[i] = i % 3 == 0 ? positive : negative;
+            up_before[i] = i % 2 == 0 ? negative : positive;
+        }
+        gate_before[0] = negative_zero;
+        up_before[0] = positive;
+        gate_before[1] = 0;
+        up_before[1] = negative_zero;
+        const Array gate = mx::view(Array(gate_before.data(), shape, uint_dtype), dtype);
+        const Array up = mx::view(Array(up_before.data(), shape, uint_dtype), dtype);
+        const Array gate_snap = mx::view(Array(gate_before.data(), shape, uint_dtype), dtype);
+        const Array up_snap = mx::view(Array(up_before.data(), shape, uint_dtype), dtype);
+        mx::eval(gate, up, gate_snap, up_snap);
+
+        for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+            mx::set_default_device(device);
+            auto ref = (gate_snap * mx::sigmoid(gate_snap)) * up_snap;
+            auto sibling_ref = mx::negative(gate_snap);
+            mx::eval(ref, sibling_ref);
+            mx::synchronize();
+            auto addresses = device == mx::Device::gpu ? poison_text_pool(gate, uint_dtype, qnan)
+                                                       : std::vector<const void*>{};
+
+            auto result = silu_mul(gate, up);
+            auto sibling = mx::negative(gate);
+            check_text_compile_device(result, device, "silu_mul must compile only on the GPU");
+            mx::eval(result, sibling);
+            mx::synchronize();
+            check(result.flags().row_contiguous && sibling.flags().row_contiguous,
+                  "silu_mul shared consumers must produce contiguous results");
+            check(std::memcmp(gate.data<Bits>(), gate_before.data(), gate.nbytes()) == 0 &&
+                      std::memcmp(up.data<Bits>(), up_before.data(), up.nbytes()) == 0,
+                  "silu_mul must preserve shared input bits");
+            check(std::memcmp(result.data<Bits>(), ref.data<Bits>(), ref.nbytes()) == 0 &&
+                      std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling_ref.nbytes()) == 0,
+                  "silu_mul must match stock bitwise");
+            if (device == mx::Device::gpu) {
+                check(std::find(addresses.begin(), addresses.end(), result.data<Bits>()) != addresses.end(),
+                      "silu_mul output must reuse a poisoned pool address");
+            }
+        }
+    }
+
+    // 2. apply_interleaved_mrope with production [L, H, head_dim] broadcast shape.
+    {
+        const int rows = 32;
+        const int heads = 16;
+        const int dim = 128;
+        const int half = dim / 2;
+        const mx::Shape shape{rows, heads, dim};
+        const mx::Shape half_shape{rows, heads, half};
+        const size_t n = static_cast<size_t>(rows) * heads * dim;
+        std::vector<Bits> x_before(n);
+        for (size_t i = 0; i < n; ++i) {
+            x_before[i] = i % 3 == 0 ? positive : negative;
+        }
+        x_before[0] = negative_zero;
+        x_before[1] = 0;
+        const Array x = mx::view(Array(x_before.data(), shape, uint_dtype), dtype);
+        const Array x_snap = mx::view(Array(x_before.data(), shape, uint_dtype), dtype);
+        const Array half_proto = mx::contiguous(mx::slice(x_snap, {0, 0, 0}, {rows, heads, half}));
+        const auto p = mx::arange(rows, mx::int32);
+        const auto pos = mx::stack({p, p, p}, 1);
+        mx::eval(x, x_snap, half_proto, pos);
+
+        const std::array<int, 3> section{24, 20, 20};
+        constexpr float theta = 1000000.0f;
+        for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+            mx::set_default_device(device);
+            auto ref = stock_1d_rope(x_snap, theta);
+            auto ref_rot1 = mx::contiguous(mx::slice(ref, {0, 0, 0}, {rows, heads, half}));
+            auto ref_rot2 = mx::contiguous(mx::slice(ref, {0, 0, half}, {rows, heads, dim}));
+            auto sibling_ref = mx::negative(x_snap);
+            mx::eval(ref, ref_rot1, ref_rot2, sibling_ref);
+            mx::synchronize();
+            auto half_addresses = device == mx::Device::gpu ? poison_text_pool(half_proto, uint_dtype, qnan)
+                                                            : std::vector<const void*>{};
+
+            auto result = apply_interleaved_mrope(x, pos, section, theta);
+            auto sibling = mx::negative(x);
+            check(result.inputs().size() == 2, "mrope concatenate must take two half-width rotated tensors");
+            auto rot1 = result.inputs()[0];
+            auto rot2 = result.inputs()[1];
+            check(rot1.shape() == half_shape && rot2.shape() == half_shape,
+                  "mrope compiled outputs must have half-width shape");
+            check_text_compile_device(result, device, "mrope rotation must compile only on the GPU");
+            mx::eval(rot1, rot2, result, sibling);
+            mx::synchronize();
+            check(rot1.flags().row_contiguous && rot2.flags().row_contiguous &&
+                      result.flags().row_contiguous && sibling.flags().row_contiguous,
+                  "mrope shared consumers must produce contiguous results");
+            check(std::memcmp(x.data<Bits>(), x_before.data(), x.nbytes()) == 0,
+                  "mrope fusion must preserve shared input bits");
+            check(std::memcmp(rot1.data<Bits>(), ref_rot1.data<Bits>(), ref_rot1.nbytes()) == 0 &&
+                      std::memcmp(rot2.data<Bits>(), ref_rot2.data<Bits>(), ref_rot2.nbytes()) == 0,
+                  "mrope half-width compiled outputs must match stock bitwise");
+            check(std::memcmp(result.data<Bits>(), ref.data<Bits>(), ref.nbytes()) == 0 &&
+                      std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling_ref.nbytes()) == 0,
+                  "mrope full-width output must match stock bitwise");
+            if (device == mx::Device::gpu) {
+                check(std::find(half_addresses.begin(), half_addresses.end(), rot1.data<Bits>()) !=
+                              half_addresses.end() &&
+                          std::find(half_addresses.begin(), half_addresses.end(), rot2.data<Bits>()) !=
+                              half_addresses.end() &&
+                          rot1.data<Bits>() != rot2.data<Bits>(),
+                      "mrope half-width compiled outputs must reuse distinct poisoned pool addresses");
+            }
+        }
+    }
+    mx::set_default_device(mx::Device::gpu);
+}
+
+void test_fusion_dispatch_and_peak() {
+    if (!mx::is_available(mx::Device::gpu)) {
+        check(false, "image text encoder fusion tests require a GPU");
+        return;
+    }
+    mx::set_default_device(mx::Device::gpu);
+    check_text_fusions<uint16_t>(mx::float16, mx::uint16, 0x8000, 0x7e05, 0x3400, 0xb400);
+    check_text_fusions<uint16_t>(mx::bfloat16, mx::uint16, 0x8000, 0x7fc5, 0x3e80, 0xbe80);
+    check_text_fusions<uint32_t>(mx::float32, mx::uint32, 0x80000000, 0x7fc51234, 0x3e800000, 0xbe800000);
+
+    // Full encoder peak and bitwise parity at production max prompt length (L=512).
+    Qwen3TextConfig cfg{};
+    cfg.num_layers = 28;
+    cfg.hidden_size = 1024;
+    cfg.num_heads = 16;
+    cfg.num_kv_heads = 8;
+    cfg.head_dim = 128;
+    cfg.ffn_size = 3072;
+    cfg.apply_final_norm = true;
+
+    constexpr int vocab = 128;
+    constexpr int seq_len = 512;
+    Weights w;
+    const std::string root = "model.";
+    w.tensors.emplace(root + "embed_tokens.weight", synth_bf16({vocab, cfg.hidden_size}, 101));
+    const int q_dim = cfg.num_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string l = root + "layers." + std::to_string(i);
+        const uint32_t s = 200u + static_cast<uint32_t>(i) * 16u;
+        w.tensors.emplace(l + ".input_layernorm.weight", synth_norm(cfg.hidden_size, s + 0));
+        w.tensors.emplace(l + ".post_attention_layernorm.weight", synth_norm(cfg.hidden_size, s + 1));
+        w.tensors.emplace(l + ".self_attn.q_proj.weight", synth_bf16({q_dim, cfg.hidden_size}, s + 2));
+        w.tensors.emplace(l + ".self_attn.k_proj.weight", synth_bf16({kv_dim, cfg.hidden_size}, s + 3));
+        w.tensors.emplace(l + ".self_attn.v_proj.weight", synth_bf16({kv_dim, cfg.hidden_size}, s + 4));
+        w.tensors.emplace(l + ".self_attn.o_proj.weight", synth_bf16({cfg.hidden_size, q_dim}, s + 5));
+        w.tensors.emplace(l + ".self_attn.q_norm.weight", synth_norm(cfg.head_dim, s + 6));
+        w.tensors.emplace(l + ".self_attn.k_norm.weight", synth_norm(cfg.head_dim, s + 7));
+        w.tensors.emplace(l + ".mlp.gate_proj.weight", synth_bf16({cfg.ffn_size, cfg.hidden_size}, s + 8));
+        w.tensors.emplace(l + ".mlp.up_proj.weight", synth_bf16({cfg.ffn_size, cfg.hidden_size}, s + 9));
+        w.tensors.emplace(l + ".mlp.down_proj.weight", synth_bf16({cfg.hidden_size, cfg.ffn_size}, s + 10));
+    }
+    w.tensors.emplace(root + "norm.weight", synth_norm(cfg.hidden_size, 999));
+    for (auto& [k, v] : w.tensors) {
+        mx::eval(v);
+    }
+    mx::synchronize();
+
+    std::vector<uint32_t> tokens(seq_len);
+    for (int i = 0; i < seq_len; ++i) {
+        tokens[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 17 + 3) % vocab);
+    }
+
+    auto run_enc = [&](bool fused) {
+        auto out = fused ? encode_qwen3_text(w, tokens, cfg) : stock_forward_ref(w, root, tokens, cfg);
+        mx::eval(out);
+        mx::synchronize();
+        return out;
+    };
+    (void)run_enc(false);
+    (void)run_enc(true);
+
+    auto measure = [&](bool fused) {
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        auto out = run_enc(fused);
+        const size_t peak = mx::get_peak_memory();
+        check(peak >= active, "text encoder MLX peak fell below active bytes");
+        return std::pair{std::move(out), peak - active};
+    };
+    const auto [stock, stock_peak] = measure(false);
+    const auto [fused, fused_peak] = measure(true);
+    auto finite = mx::all(mx::isfinite(fused));
+    mx::eval(finite);
+    check(finite.item<bool>() && stock.shape() == fused.shape() &&
+              std::memcmp(stock.data<uint16_t>(), fused.data<uint16_t>(), stock.nbytes()) == 0,
+          "full text encoder must be finite and match stock bitwise");
+    std::printf("text encoder L=512 stock peak=%zu fused peak=%zu bytes\n", stock_peak, fused_peak);
+    constexpr size_t mib = 1024 * 1024;
+    check(stock_peak >= fused_peak + 8 * mib, "full text encoder must save at least 8 MiB");
+}
+
 } // namespace
 
 int main() {
+    test_fusion_dispatch_and_peak();
     test_prefix_and_final_norm_parity();
     test_1d_and_mrope_0_ulp();
     test_sharded_index_and_traversal_guard();

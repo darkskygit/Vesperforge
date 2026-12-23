@@ -22,6 +22,56 @@ Array silu(const Array& x) {
     return x * mx::sigmoid(x);
 }
 
+struct MropeTrig {
+    Array cosine;
+    Array sine;
+};
+
+MropeTrig compute_interleaved_mrope_trig(const Array& positions, int dim,
+                                         std::array<int, 3> mrope_section, float rope_theta) {
+    const int half = dim / 2;
+    if (dim % 2 != 0 || mrope_section[0] + mrope_section[1] + mrope_section[2] != half) {
+        throw std::runtime_error("mrope_section must sum to head_dim / 2");
+    }
+    const auto axes = build_interleaved_mrope_axes(mrope_section);
+    std::vector<float> inv_freq_host(static_cast<size_t>(half));
+    for (int k = 0; k < half; ++k) {
+        const double exponent = static_cast<double>(2 * k) / static_cast<double>(dim);
+        inv_freq_host[static_cast<size_t>(k)] = static_cast<float>(
+            1.0 / std::pow(static_cast<double>(rope_theta), exponent));
+    }
+    const Array inv_freq(inv_freq_host.data(), {half}, mx::float32);
+    const auto pos_selected = mx::astype(mx::take(positions, axes, 1), mx::float32);
+    const auto angles = mx::expand_dims(pos_selected * inv_freq, 1);
+    return {mx::cos(angles), mx::sin(angles)};
+}
+
+Array apply_mrope_trig(const Array& x, const Array& cosine, const Array& sine) {
+    const int rows = x.shape(0);
+    const int heads = x.shape(1);
+    const int dim = x.shape(2);
+    const int half = dim / 2;
+    const auto x1_raw = mx::slice(x, {0, 0, 0}, {rows, heads, half});
+    const auto x2_raw = mx::slice(x, {0, 0, half}, {rows, heads, dim});
+    if (mx::default_device() != mx::Device::gpu) {
+        const auto x1 = mx::astype(x1_raw, mx::float32);
+        const auto x2 = mx::astype(x2_raw, mx::float32);
+        const auto rot1 = mx::astype(x1 * cosine - x2 * sine, x.dtype());
+        const auto rot2 = mx::astype(x2 * cosine + x1 * sine, x.dtype());
+        return mx::concatenate({rot1, rot2}, -1);
+    }
+    static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+        const auto dt = input[0].dtype();
+        const auto x1 = mx::astype(input[0], mx::float32);
+        const auto x2 = mx::astype(input[1], mx::float32);
+        const auto& c = input[2];
+        const auto& s = input[3];
+        return std::vector{mx::astype(x1 * c - x2 * s, dt), mx::astype(x2 * c + x1 * s, dt)};
+    }, true);
+    auto rots = compiled({x1_raw, x2_raw, cosine, sine});
+    return mx::concatenate({rots[0], rots[1]}, -1);
+}
+
 std::string detect_language_prefix(const Weights& w) {
     for (const char* candidate :
          {"model.language_model.", "language_model.model.", "language_model.", "model.", ""}) {
@@ -208,35 +258,20 @@ Array build_interleaved_mrope_axes(std::array<int, 3> mrope_section) {
     return Array(axes.data(), {half}, mx::int32);
 }
 
+Array silu_mul(const Array& gate, const Array& up) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return silu(gate) * up;
+    }
+    static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+        return std::vector{(input[0] * mx::sigmoid(input[0])) * input[1]};
+    }, true);
+    return compiled({gate, up})[0];
+}
+
 Array apply_interleaved_mrope(const Array& x, const Array& positions,
                               std::array<int, 3> mrope_section, float rope_theta) {
-    const int rows = x.shape(0);
-    const int heads = x.shape(1);
-    const int dim = x.shape(2);
-    const int half = dim / 2;
-    if (dim % 2 != 0 || mrope_section[0] + mrope_section[1] + mrope_section[2] != half) {
-        throw std::runtime_error("mrope_section must sum to head_dim / 2");
-    }
-
-    const auto axes = build_interleaved_mrope_axes(mrope_section);
-    std::vector<float> inv_freq_host(static_cast<size_t>(half));
-    for (int k = 0; k < half; ++k) {
-        const double exponent = static_cast<double>(2 * k) / static_cast<double>(dim);
-        inv_freq_host[static_cast<size_t>(k)] = static_cast<float>(
-            1.0 / std::pow(static_cast<double>(rope_theta), exponent));
-    }
-    const Array inv_freq(inv_freq_host.data(), {half}, mx::float32);
-
-    const auto pos_selected = mx::astype(mx::take(positions, axes, 1), mx::float32);
-    const auto angles = mx::expand_dims(pos_selected * inv_freq, 1);
-    const auto cosine = mx::cos(angles);
-    const auto sine = mx::sin(angles);
-
-    const auto x1 = mx::astype(mx::slice(x, {0, 0, 0}, {rows, heads, half}), mx::float32);
-    const auto x2 = mx::astype(mx::slice(x, {0, 0, half}, {rows, heads, dim}), mx::float32);
-    const auto rot1 = mx::astype(x1 * cosine - x2 * sine, x.dtype());
-    const auto rot2 = mx::astype(x2 * cosine + x1 * sine, x.dtype());
-    return mx::concatenate({rot1, rot2}, -1);
+    const auto trig = compute_interleaved_mrope_trig(positions, x.shape(2), mrope_section, rope_theta);
+    return apply_mrope_trig(x, trig.cosine, trig.sine);
 }
 
 std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
@@ -291,6 +326,12 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
         captured.emplace(0, x);
     }
 
+    const std::optional<MropeTrig> rope_trig =
+        cfg.num_layers > 0
+            ? std::optional<MropeTrig>(
+                  compute_interleaved_mrope_trig(positions, cfg.head_dim, cfg.mrope_section, cfg.rope_theta))
+            : std::nullopt;
+
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string layer = root + "layers." + std::to_string(i);
@@ -316,8 +357,8 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
 
         q = mx::fast::rms_norm(q, w.get(attn + ".q_norm.weight"), cfg.rms_eps);
         k = mx::fast::rms_norm(k, w.get(attn + ".k_norm.weight"), cfg.rms_eps);
-        q = apply_interleaved_mrope(q, positions, cfg.mrope_section, cfg.rope_theta);
-        k = apply_interleaved_mrope(k, positions, cfg.mrope_section, cfg.rope_theta);
+        q = apply_mrope_trig(q, rope_trig->cosine, rope_trig->sine);
+        k = apply_mrope_trig(k, rope_trig->cosine, rope_trig->sine);
 
         const auto attended = sdpa_gqa(q, k, v, attn_scale);
         x = x + vf::image_proj::linear_auto(attended, w, attn + ".o_proj");
@@ -332,9 +373,9 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
             qh_mlp.emplace(vf::image_proj::rotate_quantize_h256(h2));
         }
         const auto* mlp_shared = qh_mlp ? &*qh_mlp : nullptr;
-        const auto gate = silu(vf::image_proj::linear_auto_shared(h2, mlp_shared, w, gate_prefix));
+        const auto gate_in = vf::image_proj::linear_auto_shared(h2, mlp_shared, w, gate_prefix);
         const auto up = vf::image_proj::linear_auto_shared(h2, mlp_shared, w, up_prefix);
-        x = x + vf::image_proj::linear_auto(gate * up, w, mlp + ".down_proj");
+        x = x + vf::image_proj::linear_auto(silu_mul(gate_in, up), w, mlp + ".down_proj");
         mx::eval(x);
 
         const int tap_idx = i + 1;
