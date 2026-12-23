@@ -550,9 +550,9 @@ children = [
 kind = "section"
 when = "$doc.image.ref == $doc.ref || $doc.image.blob_hash == $doc.ref"
 children = [
-  { kind = "caption", label = "Prompt", value = "" },
+  { kind = "caption", label = "Prompt", value = "", badge = "{$doc.image.prompt_segments[0].cut_from_byte != null || $doc.image.prompt_segments[0].truncated ? \"cut\" : \"\"}" },
   { kind = "segmented_text", segments = "$doc.image.prompt_segments", max_lines = 6 },
-  { kind = "caption", label = "Negative", value = "", when = "len($doc.image.negative_segments) > 0" },
+  { kind = "caption", label = "Negative", value = "", badge = "{$doc.image.negative_segments[0].cut_from_byte != null || $doc.image.negative_segments[0].truncated ? \"cut\" : \"\"}", when = "len($doc.image.negative_segments) > 0" },
   { kind = "segmented_text", segments = "$doc.image.negative_segments", max_lines = 6 },
 ]
 

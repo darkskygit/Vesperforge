@@ -206,7 +206,7 @@ function mock(method, params) {
     return fixture.catalog
   }
   if (method === "vf.image.plan") {
-    if (fixture.planIssues) return { valid: false, issues: fixture.planIssues }
+    if (fixture.planIssues?.some(row => row.severity === "error")) return { valid: false, issues: fixture.planIssues }
     const request = params.request
     if (request.steps === 99) return { valid: false, issues: [{ severity: "error", pointer: "/steps", message: "Steps out of range" }] }
     if (request.model === "image-b" && request.loras?.length) {
@@ -214,7 +214,7 @@ function mock(method, params) {
     }
     const exact = request.size?.mode === "exact" ? request.size : { width: 1024, height: 1024 }
     return { valid: true, effective: { width: exact.width, height: exact.height, steps: 24, prompt_tokens: 3 },
-      estimated_memory: { peak_bytes: 1200000000 }, issues: [] }
+      estimated_memory: { peak_bytes: 1200000000 }, issues: fixture.planIssues ?? [] }
   }
   if (method === "receipts.lookup") {
     const receipt = fixture.media.find(row => (!params.session_uid || row.session_uid === params.session_uid)
@@ -4891,6 +4891,60 @@ test("Negative prompt segments use their own UTF-8 cut report", () => {
   eq(rows.map(row => [row.truncated, row.cut_from_byte]), [[false, null], [false, 4], [true, null]])
   eq(imagePromptSegments("雪, 山", { issues: [{ pointer: "/negative_prompt", kept_byte_len: 3 }] }, "negative", 1024)[0].cut_from_byte, 3)
   eq(imagePromptSegments("雪, 山", null, "negative", 1024)[0].cut_from_byte, null)
+})
+
+test("Viewer restores UTF-8 cuts from planning after an image job completes", () => {
+  reset()
+  const prompt = "雪".repeat(5000)
+  const negative_prompt = "山".repeat(1500)
+  const promptIssues = [
+    { pointer: "/prompt", kept_byte_len: 3003 },
+    { pointer: "/negative_prompt", kept_byte_len: 303 },
+  ]
+  fixture.planIssues = [
+    ...promptIssues.map(issue => ({ ...issue, severity: "warning", message: "Prompt truncated" })),
+    { pointer: "/steps", kept_byte_len: 3, severity: "warning" },
+    { pointer: "/prompt", kept_byte_len: -3, severity: "warning" },
+    { pointer: "/negative_prompt", kept_byte_len: 1.5, severity: "warning" },
+  ]
+  const [item] = ok("generate", { prompt, negative_prompt, params: { seed: 7 } }).backend_task.items
+  eq([item.request.prompt, item.request.negative_prompt], [prompt, negative_prompt])
+  receiptFrom(clone(item), 1)
+  const { result } = fixture.media[0].attachments[0].meta
+  eq(result.issues, undefined)
+  wb("open", { value: { target: "image", path: "#1" } })
+  const { prompt_segments, negative_segments } = fixture.state.image
+  for (const [segment, char, kept, limit] of [
+    [prompt_segments[0], "雪", 3003, 12 * 1024],
+    [negative_segments[0], "山", 303, 4 * 1024],
+  ]) {
+    const previewBytes = limit - limit % 3
+    eq(segment.byte_end, previewBytes)
+    eq(segment.cut_from_byte, kept)
+    const encoded = encodeURIComponent(segment.text)
+    const boundary = segment.cut_from_byte * 3
+    eq(decodeURIComponent(encoded.slice(0, boundary)), char.repeat(kept / 3))
+    eq(decodeURIComponent(encoded.slice(boundary)), char.repeat((previewBytes - kept) / 3 - 1) + "…")
+  }
+  eq(item.provenance.prompt_issues, promptIssues)
+  eq(gallery({}).items[0].provenance.prompt_issues, undefined)
+  result.issues = [{ pointer: "/steps", message: "clamped" }]
+  const cutsFor = ordinal => {
+    wb("open", { value: { target: "image", path: `#${ordinal}` } })
+    const { prompt_segments, negative_segments } = fixture.state.image
+    return [prompt_segments[0].cut_from_byte, negative_segments[0].cut_from_byte]
+  }
+  eq(cutsFor(1), [3003, 303])
+  result.issues.push({ pointer: "/negative_prompt", kept_byte_len: 306 })
+  eq(cutsFor(1), [3003, 306])
+  result.issues.pop()
+  fixture.planIssues = null
+  const [upscaled] = ok("upscale", { image: "#1", model: "upscale-a", scale: 2 }, "ui").backend_task.items
+  eq(upscaled.provenance.prompt_issues, promptIssues)
+  receiptFrom(clone(upscaled), 2)
+  eq(cutsFor(2), [3003, 303])
+  const [edited] = ok("generate", { modify_of: "#1", prompt: "雪山", params: { seed: 8 } }).backend_task.items
+  eq(edited.provenance.prompt_issues, undefined)
 })
 
 test("The image inspector exposes frozen words and current library differences", () => {

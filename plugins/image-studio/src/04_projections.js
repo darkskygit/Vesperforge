@@ -83,7 +83,6 @@ function galleryItem(row, image, id, date) {
     ordinal, date, source: row.session_uid && !row.task_id ? "chat" : "studio", provenance,
   }
 }
-
 function imagePromptSegments(text, report, channel, limit) {
   const display = clipText(text, limit)
   if (!display) return []
@@ -91,9 +90,7 @@ function imagePromptSegments(text, report, channel, limit) {
   annotateKeptByteLen([entry], report)
   return [{ ...entry, muted: entry.truncated }]
 }
-
 const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale"]
-// What tiles, groups and captions read of an image. Lists carry this instead of the full provenance.
 function imageDisplay(provenance) {
   const shown = {}
   for (const field of DISPLAY_FIELDS) if (provenance[field] != null) shown[field] = clipText(provenance[field])
@@ -280,7 +277,6 @@ function imageRows(data, image) {
   }
   return rows
 }
-// Read-only view tracking for Library detail redraws. Write paths never read this.
 let shownDetail = null
 let shownImage = []
 let shownImageState = null
@@ -331,6 +327,7 @@ function* detail(data, args, catalog) {
     const sessionTitle = receipt.summary?.session_title || "New session"
     const promptText = saved.prompt ?? originReq.prompt ?? ""
     const negText = saved.negative_prompt ?? originReq.negative_prompt ?? ""
+    const promptReport = { issues: [...(image.result?.issues ?? []), ...(provenance.prompt_issues ?? [])] }
     const parentAvailable = Boolean(parent)
     const settingsAvailable = Boolean(origin)
     // The page state holds what the page shows, with long texts cut. The full image stays behind `receipts.lookup`.
@@ -345,8 +342,8 @@ function* detail(data, args, catalog) {
         value: row.now == null ? ({ deleted: "Deleted", file_missing: "File missing" }[row.status] ?? "") : clipText(String(row.now), 256),
         badge: row.field.replaceAll("_", " "),
       })),
-      prompt_segments: imagePromptSegments(promptText, image.result, "positive", 12 * 1024),
-      negative_segments: imagePromptSegments(negText, image.result, "negative", 4 * 1024),
+      prompt_segments: imagePromptSegments(promptText, promptReport, "positive", 12 * 1024),
+      negative_segments: imagePromptSegments(negText, promptReport, "negative", 4 * 1024),
       replay_note: notes.join("\n"),
       ref: image.ordinal != null ? `#${image.ordinal}` : image.blob_hash,
       title: image.ordinal != null ? `#${image.ordinal}` : "",

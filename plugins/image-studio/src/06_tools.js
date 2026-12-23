@@ -26,7 +26,6 @@ function* deleteImages(args, scope) {
   }
   return { content: `Deleted ${selectors.length} ${selectors.length === 1 ? "image" : "images"}` }
 }
-
 const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "base", "overlays", "lock_seed"]
 function* historicalItems(args, catalog, preview, scope) {
   const replay = Boolean(args.replay_of)
@@ -59,7 +58,6 @@ function* historicalItems(args, catalog, preview, scope) {
       if (args.params.upscale) copy.post_processors = [{ type: "upscale", weights: args.params.upscale }]
       else delete copy.post_processors
     }
-    // A replayed upscale is another upscale of the same parent, so it keeps that lineage.
     return { item: {
       request: copy, input_blob: input,
       provenance: upscale ? { ...image.provenance, frozen_request: copy, derivation: "upscale",
@@ -96,6 +94,13 @@ function* planItems(generation) {
       reports.push(report)
       const { width, height } = report.effective ?? {}
       if (width != null && height != null) item.provenance = { ...item.provenance, width, height }
+      const promptIssues = (report.issues ?? [])
+        .filter(({ pointer, kept_byte_len }) =>
+          (pointer === "/prompt" || pointer === "/negative_prompt")
+          && Number.isSafeInteger(kept_byte_len) && kept_byte_len >= 0)
+        .map(({ pointer, kept_byte_len }) => ({ pointer, kept_byte_len }))
+      if (promptIssues.length) item.provenance.prompt_issues = promptIssues
+      else if (item.request.operation !== "upscale") delete item.provenance.prompt_issues
     }
   }
   const unique = [...new Map(issues.map(note => [JSON.stringify(note), note])).values()]
@@ -228,7 +233,6 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
     }
   }
   const firstLayoutNote = generation.cells[0]?.resolved?.layout_note ?? generation.resolved?.layout_note ?? ""
-  // Create shows these notes on its own rows, so only tool callers get them in the summary.
   const extraLines = caller === "ui" ? [] : [
     ...(firstLayoutNote ? [firstLayoutNote] : []),
     ...droppedPicks.map(drop => `Dropped: ${drop.reason}`),
@@ -308,7 +312,6 @@ function* upscaleImage(args, scope, caller) {
   if (caller === "ui" && focusedImage) yield* publishFocus(null)
   return backendTask(items, title)
 }
-
 function* keepImages(args, scope) {
   if (!Array.isArray(args.images) || !args.images.length) fail("Choose at least one image")
   if (typeof args.keep !== "boolean") fail("Keep must be true or false")

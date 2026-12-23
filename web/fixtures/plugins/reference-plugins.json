@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "b6836eca6857c5efdf48464cd562b9c320621af8b3d52df04cc6c751e868788a",
+      "content_hash": "de7605b39634caf9f3838a6e42ea4342088ed17b90052c4a322181e30feb5731",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -5930,7 +5930,7 @@
                   "children": [
                     {
                       "action": null,
-                      "badge": null,
+                      "badge": "{$doc.image.prompt_segments[0].cut_from_byte != null || $doc.image.prompt_segments[0].truncated ? \"cut\" : \"\"}",
                       "indent": null,
                       "kind": "caption",
                       "label": "Prompt",
@@ -5944,7 +5944,7 @@
                     },
                     {
                       "action": null,
-                      "badge": null,
+                      "badge": "{$doc.image.negative_segments[0].cut_from_byte != null || $doc.image.negative_segments[0].truncated ? \"cut\" : \"\"}",
                       "indent": null,
                       "kind": "caption",
                       "label": "Negative",
