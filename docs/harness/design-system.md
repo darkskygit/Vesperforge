@@ -326,9 +326,10 @@ and the required `stage_drawer_on_dismiss` clears the plugin's open state.
 
 Flat list rows can show labels, settings, compact actions and notices. Each indentation level
 adds 14 px and a guide line. A label that cannot fit beside its control moves to the line above
-it. A collapsed section can show whole summary segments 12 px apart, with a dot before each modified value.
-A modified field shows a neutral marker dot.
-The dot sits after the label without moving it or its control. When it resets the field, the
+it. On touch, adjacent fields have 8 px between them. A collapsible section can show whole summary segments 12 px
+apart, open or closed, with a dot before each modified value.
+A modified field or item shows a neutral marker dot.
+The dot sits after the label without moving it or its control. When it resets the value, the
 dot uses a 20 px desktop target or a 44 px touch target. An unset number or choice shows
 its placeholder in muted text. Short choices fit as segments or inline pills, with an Options
 button when they have badges or menu actions. A choice menu opens beside its trigger with a
@@ -343,14 +344,14 @@ the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`
 |---|---|
 | `section` | A page has one or more sections. A section may fold and can put up to three buttons, choices or toggles beside its heading. |
 | `list` | A section can contain a list of rows or tiles. The item template has a bound title. Lists can group by title and show an empty message. Tile images fit entirely in a square recess. A waiting image of a global task has a cancel button in its corner. |
-| `item` | A section or list can contain items with status, progress and one trailing toggle, number, button or choice. A row can show a leading icon, a right-aligned value and a step count. The value uses sans, and a reading such as `02:18`, `3/5` or `60%` uses monospace. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
+| `item` | A section or list can contain items with status, progress and trailing toggles, numbers, buttons or choices. The row target ends before them. A slider or two or more controls move to a second row on touch, or when they leave the title less than 120 px. That row starts at the title, sliders fill it, and trailing icon buttons and the More menu stay beside the title. A row can show a leading icon, a right-aligned value and a step count. The value uses sans, and a reading such as `02:18`, `3/5` or `60%` uses monospace. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
 | `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. Adjacent fields have 16 px between them. |
 | `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
 | `toggle` | A switch shows a Boolean value. |
-| Plugin actions | Headers retain primary actions first and put the rest in the same row’s More menu. A split button has a separate menu trigger, with left-aligned rows. A footer menu opens above its trigger. |
-| Form details | Tags wrap across rows and use a separate removal target. Number marks snap on drag before a single release commit. A slider with marks in a row keeps a track of at least 72 px. Field and item origins yield space to the main name and can appear with a modified marker. |
+| Plugin actions | Headers retain primary actions first and put the rest in the same row’s More menu. A split button has a separate menu trigger, with left-aligned rows. When a section runs out of room, buttons without a menu move to More before split buttons and choices. A button with only a menu shows one `…` target. A close icon in a notice stays at the top right beside the first line. A footer menu opens above its trigger. Menus use the height of the whole page, even from a fixed 44 px header. |
+| Form details | Tags wrap across rows and use a separate removal target. Wrapped tags align with the first tag after a group button. Number marks snap on drag before a single release commit. On touch the whole slider is their target. A slider with marks in a row keeps a track of at least 72 px. Field and item origins yield space to the main name and can appear with a modified marker. An origin without room for its first word moves to the tooltip of the name. |
 | `choice` | Up to six single select options use segments when their measured widths fit. Longer or multiple choices open a menu with a proportional trigger label. The menu aligns to the right edge of the trigger and keeps at least 8 px from the panel edge. |
-| `number` | A bounded value with at most 200 steps uses the Deck track marker. Dragging previews the value and releasing commits it. The right-aligned readout displays optional units and accepts direct entry in a native monospace field. A disabled track keeps its fill in a muted color. |
+| `number` | A bounded value with at most 200 steps uses the Deck track marker. Dragging previews the value and releasing commits it. The right-aligned readout is 40 to 56 px wide, shows the decimals of the step and optional units, and accepts direct entry in a native monospace field. A disabled track keeps its fill in a muted color. |
 | `input` | A native input handles text editing. A changed draft commits on blur, and Enter submits a single line. |
 | `button` | A page can have one primary button. Other buttons use the secondary face. |
 

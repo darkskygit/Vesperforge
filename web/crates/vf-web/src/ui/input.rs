@@ -94,8 +94,8 @@ pub(crate) fn track_marker(scene: &mut SceneBuilder, pal: &Palette2026, track: R
         if enabled { pal.fg1 } else { pal.fg3 }, crate::tokens::MARKER_RADIUS);
 }
 
-pub(crate) fn number_track(rect: Rect) -> Rect {
-    Rect::new(rect.x + 6.0, rect.y + (rect.h - 6.0) * 0.5, (rect.w - 66.0).max(1.0), 6.0)
+pub(crate) fn number_track(rect: Rect, readout_w: f32) -> Rect {
+    Rect::new(rect.x + 6.0, rect.y + (rect.h - 6.0) * 0.5, (rect.w - 10.0 - readout_w).max(1.0), 6.0)
 }
 
 pub(crate) fn slider_track(rect: Rect) -> Rect {
@@ -112,19 +112,21 @@ pub(crate) fn slider_mark(scene: &mut SceneBuilder, pal: &Palette2026, track: Re
         if emphasis { pal.accent_ink } else { pal.fg3 }, 0.0);
 }
 
-pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, fraction: f32,
+/// The type of a number readout, shared by its drawing and its width measure.
+pub(crate) fn readout_metrics() -> vf_gpui::text::TypeMetrics { TypeRole::mono_meta() }
+
+pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, track: Rect, fraction: f32,
     value: &str, id: &str, enabled: bool, focused: bool) {
-    let track = number_track(rect);
     let hovered = enabled && scene.motion(&format!("view:slide:{id}")).hover > 0.0;
     if hovered || focused {
         let (ink, width) = if focused { (pal.accent, FIELD_FOCUS_STROKE) } else { (pal.line2, HAIRLINE) };
         scene.stroke_rect(rect, ink, width, R_CHIP, false);
     }
     track_fill(scene, pal, track, fraction, enabled);
-    let tm = TypeRole::mono_meta();
+    let tm = readout_metrics();
     let x = track.right() + 8.0;
     let readout = Rect::new(x, rect.y + (rect.h - tm.line_height) * 0.5, (rect.right() - x).max(0.0), tm.line_height);
-    scene.label(readout, value, pal.fg3, tm.size, true, FontWeight::Regular, vf_gpui::scene::TextAlign::Right);
+    scene.label(readout, value, if enabled { pal.fg2 } else { pal.fg3 }, tm.size, true, FontWeight::Regular, vf_gpui::scene::TextAlign::Right);
     track_marker(scene, pal, track, track.x + track.w * fraction, enabled);
 }
 

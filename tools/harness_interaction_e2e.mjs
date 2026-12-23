@@ -3126,6 +3126,32 @@ async function main() {
     const installed = join(pluginWorkspace, ".vf", "plugins");
     await mkdir(installed, { recursive: true });
     await cp(new URL("../plugins/home-assistant", import.meta.url), join(installed, "home-assistant"), { recursive: true });
+    await mkdir(join(installed, "recordings"));
+    await writeFile(join(installed, "recordings", "plugin.toml"), `id = "recordings"
+title = "Recordings"
+version = "1.0.0"
+entry = "service.js"
+[capabilities]
+slots = ["page"]
+tools = [{ name = "recordings.find", class = "read", description = "Find recordings.", parameters = { type = "object" } }]
+[service]
+autostart = false
+[[view]]
+id = "mix"
+title = "Mix"
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "picker", trigger = "button", selected_label = "+ Add recording", query = { tool = "recordings.find" }, on_select = { kind = "set_local", key = "added", value = "$item.label" } },
+  { kind = "notice", tone = "info", text = "Added {$local.added}", when = "$local.added != null" },
+]
+`);
+    await writeFile(join(installed, "recordings", "service.js"), `exports.service = ({ id, method, params }) => {
+  const rows = ["Field recorder", "Room tone"].filter(label => label.toLowerCase().includes((params?.args?.q ?? "").toLowerCase()))
+  const result = method === "tool.call" ? { content: JSON.stringify({ items: rows.map(label => ({ id: label, label })), total: rows.length }) } : { ok: true }
+  host.send(JSON.stringify({ jsonrpc: "2.0", id, result }))
+}
+`);
     const pluginSession = await api("/v1/sessions", { cwd: pluginWorkspace });
     const pluginBranch = `/v1/sessions/${pluginSession.session}/branches/main`;
     const pluginPath = id => `/v1/sessions/${pluginSession.session}/plugins/${id}`;
@@ -3133,11 +3159,13 @@ async function main() {
       if (!await hit("view:page", page)) await click("view:overflow");
       await click("view:page", page);
     };
-    const snapshot = await api(pluginBranch);
-    const entry = snapshot.plugins.find(entry => entry.plugin_id === "home-assistant");
-    assert(entry?.needs_trust, "Missing Home Assistant");
-    await api("/v1/commands", { type: "action", addr: pluginSession, instance: "host", op: "trust-home-assistant",
-      view_revision: snapshot.view_revision, action_id: "trust_plugin", input: { plugin_id: "home-assistant", content_hash: entry.content_hash } });
+    for (const id of ["home-assistant", "recordings"]) {
+      const snapshot = await api(pluginBranch);
+      const entry = snapshot.plugins.find(entry => entry.plugin_id === id);
+      assert(entry?.needs_trust, `Missing ${id}`);
+      await api("/v1/commands", { type: "action", addr: pluginSession, instance: "host", op: `trust-${id}`,
+        view_revision: snapshot.view_revision, action_id: "trust_plugin", input: { plugin_id: id, content_hash: entry.content_hash } });
+    }
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await open(pluginSession);
     const builtinStudio = (await api("/v1/settings")).global_plugins.find(entry => entry.plugin_id === "image-studio");
@@ -3355,6 +3383,16 @@ async function main() {
     await wheelPlugin();
     await until("event list limit message", () => hasText("Showing the latest 64"));
     await shot("home-latest-events");
+    await click("topbar:cmdk");
+    await cdp.send("Input.insertText", { text: "Mix" });
+    await click("view:page", "recordings/mix");
+    await click("view:picker", "s0/0");
+    await until("the picker lists every recording", async () => await hasText("Field recorder") && await hasText("Room tone"));
+    await click("view:picker_search", "s0/0");
+    await cdp.send("Input.insertText", { text: "room" });
+    await until("the search narrows the list", async () => await hasText("Room tone") && !await hasText("Field recorder"));
+    await click("view:picker_pick", "s0/0/picker/0");
+    await until("the pick closes the picker and adds the recording", async () => await hasText("Added Room tone") && !await hit("view:picker_close"));
     check(await evaluate("document.querySelectorAll('iframe').length === 0"), "reference plugins use zero iframes");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);

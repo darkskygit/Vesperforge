@@ -159,3 +159,57 @@ detail_items = [
 issue_action = { kind = "button", label = "Reset", variant = "ghost", action = { kind = "set_local", key = "mode" } }
 primary = { kind = "button", label = "Export", primary = true, disabled = "true", action = { kind = "set_local", key = "exported", value = "true" } }
 secondary = [{ kind = "choice", value = '$local.mode == null ? "draft" : $local.mode', options = [{ value = "draft", label = "Draft" }, { value = "final", label = "Final" }], on_change = { kind = "set_local", key = "mode" } }]
+
+[[view]]
+id = "layers"
+title = "Print layers"
+data = { media = "docs.workspace.media" }
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "notice", tone = "warning", text = "Two layers use inks that this paper cannot hold at full strength.", actions = [{ kind = "button", label = "Dismiss", icon = "x", action = { kind = "set_local", key = "dismissed" } }], when = "$local.dismissed == null" },
+]
+[[view.spec.sections]]
+kind = "section"
+title = "Layers"
+collapsible = true
+summary_segments = "$doc.media.sheet.value.layer_summary"
+actions = [
+  { kind = "button", label = "Reset", action = { kind = "set_local", key = "reset" } },
+  { kind = "button", label = "Save", action = { kind = "set_local", key = "saved" }, menu_actions = [{ label = "Save as", action = { kind = "set_local", key = "copied" } }] },
+  { kind = "button", label = "More", icon = "more", menu_actions = [{ label = "Mute all", action = { kind = "set_local", key = "muted" } }] },
+]
+[[view.spec.sections.children]]
+kind = "list"
+source = "$doc.media.sheet.value.layers"
+key = "$item.id"
+[view.spec.sections.children.template]
+kind = "item"
+title = "{$item.title}"
+origin = "{$item.origin}"
+modified = "$item.modified"
+on_reset = { kind = "set_local", key = "reset" }
+action = { kind = "set_local", key = "layer", value = "$item.id" }
+actions = [
+  { kind = "toggle", value = "$item.on", on_change = { kind = "set_local", key = "on" } },
+  { kind = "number", value = "$item.strength", min = 0.0, max = 1.5, step = 0.05, marks = "$item.marks", on_change = { kind = "set_local", key = "strength" } },
+  { kind = "button", label = "Remove", icon = "x", action = { kind = "set_local", key = "removed", value = "$item.id" } },
+]
+[[view.spec.sections.children]]
+kind = "picker"
+trigger = "button"
+selected_label = "+ Add layer"
+query = { tool = "media_rows" }
+on_select = { kind = "set_local", key = "added" }
+[[view.spec.sections.children]]
+kind = "field"
+label = "Finish"
+control = { kind = "tag_group", mode = "toggle", value = "$doc.media.sheet.value.finish", options_source = "$doc.media.sheet.value.finishes", on_change = { kind = "set_local", key = "finish" }, group_action = { label = "Words", action = { kind = "set_local", key = "finish" } } }
+[[view.spec.sections.children]]
+kind = "field"
+label = "Sheet name"
+control = { kind = "input", value = '"Contact sheet"', on_submit = { kind = "set_local", key = "name" } }
+[[view.spec.sections.children]]
+kind = "field"
+label = "Copies"
+control = { kind = "number", value = "4", min = 1.0, max = 99.0, step = 1.0, on_change = { kind = "set_local", key = "copies" } }

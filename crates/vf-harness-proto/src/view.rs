@@ -160,6 +160,15 @@ pub enum ButtonVariant {
     Ghost,
 }
 
+/// How a closed picker looks: a dropdown that shows the choice, or a compact text button such as `+ Add`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickerTrigger {
+    #[default]
+    Dropdown,
+    Button,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeTone {
@@ -432,6 +441,10 @@ pub enum ViewNode {
         selected: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aspect: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modified: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_reset: Option<ViewAction>,
         action: Option<ViewAction>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         actions: Vec<ViewNode>,
@@ -493,6 +506,8 @@ pub enum ViewNode {
         preview: Vec<ViewNode>,
         #[serde(default, skip_serializing_if = "is_default")]
         multiple: bool,
+        #[serde(default, skip_serializing_if = "is_default")]
+        trigger: PickerTrigger,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         when: Option<String>,
     },
@@ -602,7 +617,8 @@ pub enum ViewNode {
         icon: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disabled: Option<String>,
-        action: ViewAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<ViewAction>,
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<String>,
     },
@@ -825,11 +841,12 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
         return Err(invalid(&format!("{path}/anchor_id"), "expected an anchor id"));
     }
     match node {
-        ViewNode::Field { muted, locked, origin, status_text, menu_actions, notice, .. }
-        | ViewNode::Item { muted, locked, origin, status_text, menu_actions, notice, .. } => {
-            for (expr, field) in [(muted, "muted"), (locked, "locked")] {
+        ViewNode::Field { muted, locked, origin, status_text, menu_actions, notice, modified, on_reset, .. }
+        | ViewNode::Item { muted, locked, origin, status_text, menu_actions, notice, modified, on_reset, .. } => {
+            for (expr, field) in [(muted, "muted"), (locked, "locked"), (modified, "modified")] {
                 if let Some(expr) = expr { binding(expr, field)?; }
             }
+            if let Some(reset) = on_reset { action(reset, "on_reset")?; }
             text(origin.as_deref(), "origin")?;
             text(status_text.as_deref(), "status_text")?;
             check_menu(menu_actions, &format!("{path}/menu_actions"), depth + 1, counts, tools)?;
@@ -935,13 +952,10 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             check_controls(actions, &format!("{path}/actions"), &["toggle", "number", "button", "choice"],
                 depth + 1, counts, tools)?;
         }
-        ViewNode::Field { label, control, modified, on_reset, indent, .. } => {
+        ViewNode::Field { label, control, indent, .. } => {
             text(Some(label), "label")?;
             child(control, "control", &["toggle", "choice", "number", "input", "picker", "button", "tag_group"], counts)?;
-            for (expr, name) in [(modified, "modified"), (indent, "indent")] {
-                if let Some(expr) = expr { binding(expr, name)?; }
-            }
-            if let Some(reset) = on_reset { action(reset, "on_reset")?; }
+            if let Some(indent) = indent { binding(indent, "indent")?; }
         }
         ViewNode::Notice(notice) => check_notice(notice, path, depth, counts, tools)?,
         ViewNode::Text { label, value, .. } => {
@@ -1047,7 +1061,13 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             if (*primary || *variant == ButtonVariant::Primary) && std::mem::replace(&mut counts.1, true) {
                 return Err(invalid(&format!("{path}/primary"), "only one primary button is allowed"));
             }
-            action(click, "action")?;
+            match click {
+                Some(click) => action(click, "action")?,
+                None if menu_actions.is_empty() => {
+                    return Err(invalid(&format!("{path}/action"), "a button needs an action or menu actions"));
+                }
+                None => {}
+            }
         }
     }
     Ok(())

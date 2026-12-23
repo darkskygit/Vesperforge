@@ -23,6 +23,10 @@ pub(crate) struct ListRow<'a> {
     pub progress_text: &'a str,
     pub inactive: bool,
     pub control_w: f32,
+    /// The target size of the modified dot after the title, or 0 without one.
+    pub mark: f32,
+    /// The height of a second row of controls, which shares the row fill.
+    pub more_h: f32,
     pub external: bool,
     pub process_count: Option<&'a str>,
     pub detail: Option<(&'a str, (bool, IconId))>,
@@ -38,13 +42,14 @@ pub(crate) struct ListRow<'a> {
 pub(crate) fn list_row(
     scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect,
     hit: ButtonHit<'_>, row: ListRow<'_>,
-) {
+) -> Rect {
     let id = hit_id(&hit);
     let hover = scene.motion(&id).hover;
+    let fill = Rect { h: rect.h + row.more_h, ..rect };
     if row.selected {
-        scene.fill_rect(rect, pal.sel, R_CHIP);
+        scene.fill_rect(fill, pal.sel, R_CHIP);
     } else if row.hovered || hover > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(if hover > 0.0 { hover } else { 1.0 }), R_CHIP);
+        scene.fill_rect(fill, pal.hover.faded(if hover > 0.0 { hover } else { 1.0 }), R_CHIP);
     }
     scene.mark_hit_styled(&id);
     let cy = rect.y + rect.h * 0.5;
@@ -121,25 +126,32 @@ pub(crate) fn list_row(
         x += 16.0;
     }
     let width = (tail - 8.0 - x).max(0.0);
-    let title_width = if external_at_title { (width - 16.0).max(0.0) } else { width };
+    let mark_w = if row.mark > 0.0 { 6.0 + row.mark * 0.5 } else { 0.0 };
+    let title_width = (width - mark_w - if external_at_title { 16.0 } else { 0.0 }).max(0.0);
     let title = truncate_end(measure, row.title, tm.size, false, FontWeight::Regular, title_width);
     let ink = if row.inactive { pal.fg3 } else if row.emphasis { pal.fg1 } else { pal.fg2 };
+    let title_w = measure.measure_width(&title, tm.size, false, FontWeight::Regular).min(title_width);
     if external_at_title && width >= 16.0 {
-        let title_w = measure.measure_width(&title, tm.size, false, FontWeight::Regular).min(title_width);
         scene.icon(IconId::External, Rect::new(x + title_w + 4.0, title_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }
-    if title != row.title && let Some(key) = row.title_tip {
+    // A touch target on the dot keeps a full target of the row to its left.
+    let split = row.mark >= crate::tokens::TOUCH_TARGET;
+    let mark = Rect::new((x + title_w + 6.0 - row.mark * 0.5).max(if split { rect.x + row.mark } else { 0.0 }),
+        title_cy - row.mark * 0.5, row.mark, row.mark);
+    let start = if row.mark > 0.0 { mark.right() + 4.0 } else { x + title_w + if external_at_title { 22.0 } else { 6.0 } };
+    let origin = Rect::new(start, title_y, (x + width - start).max(0.0), tm.line_height);
+    let shows_origin = title == row.title && origin_fits(measure, row.origin, origin.w);
+    if (title != row.title || !row.origin.is_empty() && !shows_origin) && let Some(key) = row.title_tip {
+        let tip = title_tip(row.title, row.origin);
         if hit.action.is_empty() {
             super::inert_with_tooltip(scene, Rect::new(x, title_y, title_width, tm.line_height),
-                &format!("view:tip:{key}/title"), "", row.title);
+                &format!("view:tip:{key}/title"), "", &tip);
         } else {
-            scene.tooltip(&id, row.title, None);
+            scene.tooltip(&id, tip, None);
         }
     }
-    if !row.origin.is_empty() && title == row.title {
-        let start = x + measure.measure_width(&title, tm.size, false, FontWeight::Regular)
-            + if external_at_title { 22.0 } else { 6.0 };
-        label_with_tip(scene, pal.fg3, measure, Rect::new(start, title_y, (x + width - start).max(0.0), tm.line_height),
+    if shows_origin {
+        label_with_tip(scene, pal.fg3, measure, origin,
             row.origin, TypeRole::Meta.metrics(), FontWeight::Regular, &format!("{}/origin", hit.payload));
     }
     label(scene, x, title_y, title, ink, tm, FontWeight::Regular, title_width);
@@ -163,8 +175,9 @@ pub(crate) fn list_row(
         scene.tooltip(&id, tip, key);
     }
     if !hit.action.is_empty() || hit.id.is_some() {
+        let area = Rect { w: (if split { mark.x - rect.x } else { rect.w - row.control_w }).max(0.0), ..rect };
         scene.push_hit(vf_gpui::input::HitRegion {
-            id, rect: hit.target.unwrap_or(rect), cursor: if hit.action.is_empty() {
+            id, rect: hit.target.unwrap_or(area), cursor: if hit.action.is_empty() {
                 vf_gpui::input::CursorKind::Default
             } else { vf_gpui::input::CursorKind::Pointer },
             action: hit.action.to_owned(), payload: hit.payload,
@@ -173,6 +186,20 @@ pub(crate) fn list_row(
     if let Some((hit, face, icon, tip)) = trailing {
         icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon, hit, (tip, None));
     }
+    mark
+}
+
+/// Whether an origin label has room for all its text or at least its first word. A shorter piece says nothing.
+pub(crate) fn origin_fits(measure: &dyn TextMeasurer, origin: &str, width: f32) -> bool {
+    let tm = TypeRole::Meta.metrics();
+    let text_w = |text: &str| measure.measure_width(text, tm.size, false, FontWeight::Regular);
+    let first = origin.split_whitespace().next().unwrap_or_default();
+    !origin.is_empty() && (text_w(origin) <= width || width >= text_w(&format!("{first}…")).max(36.0))
+}
+
+/// The full title with the origin that the row has no room for.
+pub(crate) fn title_tip(title: &str, origin: &str) -> String {
+    if origin.is_empty() { title.to_owned() } else { format!("{title}  {origin}") }
 }
 
 pub(crate) const FIELD_LABEL_W: f32 = 96.0;

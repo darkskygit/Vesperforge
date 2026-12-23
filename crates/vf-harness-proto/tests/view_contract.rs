@@ -53,6 +53,7 @@ fn validates_view_fields_at_their_binding_and_control_sites() {
              "children":[{"kind":"list","source":"$doc.rows","surface":"card","group_by":"$item.group","group_meta":"$item.meta",
                  "templates":[{"kind":"text","value":"$item.description"},
                      {"kind":"item","title":"{$item.name}","selected":"$item.selected","aspect":"3:2",
+                      "modified":"$item.changed","on_reset":action,
                       "action":{"kind":"open","target":{"kind":"node","id":"{$item.id}","session":"{$item.session}","branch":"main"}}}]}]},
             {"kind":"section","collapsible":true,"open":false},
             {"kind":"section","lead":button()},
@@ -76,6 +77,10 @@ fn validates_view_fields_at_their_binding_and_control_sites() {
         ("/sections/0/children/0/group_meta", json!("("), "/sections/0/children/0/group_meta"),
         ("/sections/0/children/0/layout", json!("tiles"), "/sections/0/children/0/templates/0"),
         ("/sections/0/children/0/templates/1/selected", json!("("), "/sections/0/children/0/templates/1/selected"),
+        ("/sections/0/children/0/templates/1/modified", json!("("), "/sections/0/children/0/templates/1/modified"),
+        ("/sections/0/children/0/templates/1/on_reset", json!({"kind":"run","tool":"t","summary":"Reset","args":{}}),
+            "/sections/0/children/0/templates/1/on_reset"),
+        ("/footer/primary/action", Value::Null, "/footer/primary/action"),
         ("/sections/0/children/0/templates/1/aspect", json!("$item.aspect"), "/sections/0/children/0/templates/1/aspect"),
         ("/sections/0/children/0/templates/1/aspect", json!("1:0"), "/sections/0/children/0/templates/1/aspect"),
         ("/sections/0/children/0/templates/1/action/target/id", json!("{("), "/sections/0/children/0/templates/1/action/target/id"),
@@ -109,6 +114,15 @@ fn validates_view_fields_at_their_binding_and_control_sites() {
     validate_view_spec(&spec(wide.clone())).unwrap();
     wide["footer"]["detail_items"] = json!(vec![json!({"text":"Item"}); 7]);
     assert_eq!(validate_view_spec(&spec(wide)).unwrap_err().pointer, "/footer/detail_items");
+
+    let mut menu = original.clone();
+    menu["footer"]["secondary"][0] = json!({"kind":"button","label":"More","icon":"more","menu_actions":[{"label":"Close","action":action}]});
+    menu["sections"][2]["lead"] = json!({"kind":"picker","selected_label":"+ Add","query":{"tool":"read"},"on_select":action,"trigger":"button"});
+    let menu = spec(menu);
+    validate_view_spec(&menu).unwrap();
+    let wire = serde_json::to_value(&menu).unwrap();
+    assert!(wire["footer"]["secondary"][0].get("action").is_none());
+    assert_eq!(wire["sections"][2]["lead"]["trigger"], "button");
 
     let mut missing_label = original;
     missing_label["footer"]["primary"].as_object_mut().unwrap().remove("label");

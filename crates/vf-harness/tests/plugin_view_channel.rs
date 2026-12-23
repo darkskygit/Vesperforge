@@ -392,6 +392,15 @@ done"#));
             {"id":"safe","x":0.10,"y":0.12,"w":0.32,"h":0.48,"label":"Selected region","selected":true},
             {"id":"overscan","x":0.51,"y":0.34,"w":0.39,"h":0.50,"label":"Outside guide","tone":"warning"}
         ],
+        "layers": [
+            {"id":"grain","title":"Paper grain texture","origin":"from Matte preset","on":true,"strength":0.7,"modified":true,
+                "marks":[{"value":0.8,"label":"Suggested 0.80","emphasis":true}]},
+            {"id":"gloss","title":"Spot gloss","origin":"shared","on":false,"strength":0.35},
+        ],
+        "layer_summary": [{"text":"2 layers"}, {"text":"Paper grain 0.70","modified":true}],
+        "finish": ["matte"],
+        "finishes": (["matte","deckle edge","warm white","archival","cotton rag","embossed"]
+            .map(|name| json!({"value":name,"label":name}))),
     })).unwrap();
     let (status, query) = fixture.ui("media_rows", "read-sheets", json!({"limit":50}), false).await;
     assert_eq!(status, StatusCode::OK);
@@ -404,7 +413,7 @@ done"#));
     let mut plugin = plugins.remove(0);
     plugin.as_object_mut().unwrap().remove("plugin_path");
     plugin.as_object_mut().unwrap().remove("manifest_path");
-    assert_eq!(plugin["views"].as_array().unwrap().len(), 7);
+    assert_eq!(plugin["views"].as_array().unwrap().len(), 8);
     fixture.kernel.shutdown().await;
     if let Some(dir) = std::env::var_os("VF_PLUGIN_FIXTURE_DIR") {
         std::fs::write(PathBuf::from(dir).join("media.json"),

@@ -26,8 +26,9 @@ pub(super) enum PageRun {
     /// A tool that a workspace page runs in the open conversation.
     Chat { request: PluginRunRequest, addr: SessionAddr, id: Option<i64>, stop: bool },
     /// A task of a global page, which belongs to no conversation. The reply brings its `id`.
-    /// `resend` repeats a submit that got no answer, once.
-    Task { plugin: String, action: String, op: String, id: Option<String>, stop: bool, resend: Option<ClientIntent> },
+    /// `resend` repeats a submit that got no answer, once. A task that another button `queued` behind the run of
+    /// its page is kept under its own key until the reply.
+    Task { plugin: String, action: String, op: String, id: Option<String>, stop: bool, resend: Option<ClientIntent>, queued: bool },
 }
 
 impl VfWebApp {
@@ -88,15 +89,20 @@ impl VfWebApp {
     }
 
     pub(super) fn start_page_run(&mut self, run: PluginRunRequest, intents: &mut Vec<ClientIntent>) {
-        if !self.page_run_allowed(&run.plugin) || self.page_run_action(&run.instance).is_some() {
+        let global = self.global_run_page(&run.instance).is_some();
+        let active = self.page_run_action(&run.instance).map(|(action, _)| action.to_owned());
+        // The kernel queues the tasks of a global page, so only the primary button waits for the run in progress.
+        let queued = global && run.action != PRIMARY_ACTION && active.as_ref().is_some_and(|action| *action != run.action);
+        let key = format!("{}\n{}", run.instance, run.action);
+        if !self.page_run_allowed(&run.plugin) || active.is_some() && !queued || self.page_runs.contains_key(&key) {
             return;
         }
         self.needs_rerender = true;
-        if self.global_run_page(&run.instance).is_some() {
+        if global {
             let submit = ClientIntent::SubmitGlobalPluginTask { plugin_id: run.plugin.clone(), op_id: run.op.clone(), tool: run.tool, args: run.args };
             intents.push(submit.clone());
-            self.page_runs.insert(run.instance, PageRun::Task { plugin: run.plugin, action: run.action, op: run.op,
-                id: None, stop: false, resend: Some(submit) });
+            self.page_runs.insert(if queued { key } else { run.instance }, PageRun::Task { plugin: run.plugin, action: run.action,
+                op: run.op, id: None, stop: false, resend: Some(submit), queued });
             return;
         }
         let Some(addr) = self.page_run_addr().filter(|_| self.chat_run_allowed()) else { return };
@@ -140,7 +146,7 @@ impl VfWebApp {
             let plugin_id = plugin.to_owned();
             if !self.page_runs.contains_key(instance) && let Some(id) = self.unclaimed_task(plugin) {
                 let run = PageRun::Task { plugin: plugin_id.clone(), action: PRIMARY_ACTION.into(), op: String::new(),
-                    id: Some(id.to_owned()), stop: false, resend: None };
+                    id: Some(id.to_owned()), stop: false, resend: None, queued: false };
                 self.page_runs.insert(instance.to_owned(), run);
             }
             if let Some(PageRun::Task { id, stop, .. }) = self.page_runs.get_mut(instance)
@@ -194,14 +200,14 @@ impl VfWebApp {
             let message = ["/error/message", "/message"].iter().find_map(|path| payload.pointer(path).and_then(Value::as_str));
             return self.page_run_error(message.map(str::to_owned));
         };
-        if let Some(PageRun::Task { id, stop, resend, .. }) = run {
+        if let Some(PageRun::Task { id, stop, resend, queued, .. }) = run {
             *resend = None;
             if id.replace(task.to_owned()).is_none() && *stop && !ended {
                 intents.push(ClientIntent::CancelGlobalPluginTask { plugin_id: plugin.to_owned(), task_id: task.to_owned(), slot_id: None });
             }
-            if ended {
+            if ended || *queued {
                 self.page_runs.remove(&instance.unwrap_or_default());
-                if !seen { self.mark_plugin_done(plugin); }
+                if ended && !seen { self.mark_plugin_done(plugin); }
             }
         }
         self.read_tasks_after(plugin, 0);
@@ -640,6 +646,41 @@ mod tests {
     }
 
     #[test]
+    fn a_secondary_run_joins_the_task_queue_while_the_primary_run_keeps_its_page_state() {
+        let mut app = app();
+        let secondary = |op: &str| PluginRunRequest { op: op.into(), action: "s0/0".into(), ..run() };
+        app.start_page_run(run(), &mut Vec::new());
+        reply(&mut app, "analyze-1", 200, json!({"task_id":"t1","status":"running"}));
+        let mut submit = Vec::new();
+        app.start_page_run(secondary("export-1"), &mut submit);
+        app.start_page_run(secondary("export-2"), &mut submit);
+        app.start_page_run(PluginRunRequest { op: "analyze-2".into(), ..run() }, &mut submit);
+        assert!(matches!(submit.as_slice(), [ClientIntent::SubmitGlobalPluginTask { op_id, .. }] if op_id == "export-1"),
+            "a second click before the reply and the primary button submit nothing");
+        assert_eq!(reply(&mut app, "export-1", 0, Value::Null), submit, "a lost reply repeats the same request");
+        assert!(reply(&mut app, "export-1", 200, json!({"task_id":"t2","status":"queued"})).is_empty());
+        assert!(matches!(app.page_run_action("audio/review/"), Some(("footer/primary", _))));
+        assert!(app.state.session.is_none(), "a queued task opens no conversation");
+        let mut intents = Vec::new();
+        app.start_page_run(secondary("export-3"), &mut intents);
+        assert_eq!(intents.len(), 1, "the next click queues another task after the reply");
+        assert!(reply(&mut app, "export-3", 429, json!({"message":"The queue is full"})).is_empty());
+        assert_eq!(app.state.toast.take().unwrap().text, "The queue is full");
+        intents.clear();
+        app.stop_page_run("audio/review/", &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::CancelGlobalPluginTask { task_id, .. }] if task_id == "t1"));
+
+        // A page in a conversation still runs one tool at a time.
+        pin(&mut app, "review", false);
+        app.global.route = None;
+        app.page_runs.clear();
+        let mut intents = Vec::new();
+        app.start_page_run(run(), &mut intents);
+        app.start_page_run(secondary("export-4"), &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::RunPluginTool { .. }]));
+    }
+
+    #[test]
     fn a_late_task_reply_counts_after_a_switch_until_the_plugin_is_gone() {
         let mut app = app();
         pin(&mut app, "review", false);
@@ -799,7 +840,7 @@ mod tests {
         assert_eq!(app.next_task_read(), None);
         // A repeated submit can answer with a task that already ended.
         app.page_runs.insert("audio/review/".into(), PageRun::Task { plugin: "audio".into(), action: String::new(),
-            op: "again".into(), id: None, stop: false, resend: None });
+            op: "again".into(), id: None, stop: false, resend: None, queued: false });
         reply(&mut app, "again", 200, json!({"task_id":"t9","status":"done"}));
         assert_eq!((app.page_runs.len(), asks(&mut app).len()), (0, 1));
 

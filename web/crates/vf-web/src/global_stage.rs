@@ -323,6 +323,8 @@ fn rail_row(
             progress_text: "",
             inactive,
             control_w: 0.0,
+            mark: 0.0,
+            more_h: 0.0,
             external: false,
             detail: None,
             process_count: None,

@@ -507,7 +507,7 @@ fn draw_rail_row(
             title_tip: None,
             title: &short_session_title(&row.title, &row.uid),
             leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(crate::ui::row::RowLeading::Icon(IconId::Branch)),
-            subtitle: "", progress: None, progress_text: "", inactive: false, control_w: if coarse { TOUCH_TARGET } else { 0.0 }, external: false,
+            subtitle: "", progress: None, progress_text: "", inactive: false, control_w: if coarse { TOUCH_TARGET } else { 0.0 }, mark: 0.0, more_h: 0.0, external: false,
             detail: count.as_deref().zip(team_icon), process_count: processes.as_deref(),
             value: &time, value_tm: time_tm, status, trailing, selected, hovered,
             emphasis: !row.archived && (selected || live || sessions.is_unread(row, current)),

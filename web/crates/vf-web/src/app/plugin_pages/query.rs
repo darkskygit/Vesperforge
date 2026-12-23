@@ -260,7 +260,7 @@ impl VfWebApp {
         };
         cache.apply(&plan, reply, append);
         if let Some(picker) = self.page_interaction.picker.as_mut().filter(|picker| plan.id.strip_suffix("/picker") == Some(picker.id.as_str()))
-            && plan.args["group"].is_null() && (picker.groups.is_empty() || plan.args["q"] == "")
+            && plan.args["group"].is_null() && plan.args["q"] == ""
         {
             picker.groups = cache.groups.iter().map(|group| json!(group.group)).collect();
         }
@@ -874,6 +874,14 @@ fn picker_groups_fall_back_to_the_open_query_and_survive_filtering() {
         assert_eq!(args["q"], "rec");
         reply(&mut app, &search, &["Archive"]);
         assert_eq!(rail(&mut app), ["", "Archive", "Field", "Studio"], "{master}");
+        app.page_interaction.picker = None;
+        app.handle_hit_action("view:picker", "s0/0", &mut Vec::new());
+        app.picker_input("field".into(), false);
+        app.dispatch_ui_event(UiEvent::Tick { now_ms:2_000_000 });
+        let (first, args) = query(&mut app).unwrap();
+        assert_eq!(args["q"], "field");
+        reply(&mut app, &first, &["Archive"]);
+        assert!(rail(&mut app).len() < 2, "{master}: a search never fills the group column");
     }
 }
 
@@ -1052,6 +1060,7 @@ fn media_collections_window_strip_cells_and_select_a_gallery_range() {
         let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"media":"receipts.media"},"spec":{"sections":[
             {"kind":"section","children":[{"kind":"list","query":{"tool":"lookup"},
                 "layout":{"kind":layout},"group_by":"$item.group",
+                "template":{"kind":"item","title":"{$item.id}","selected":"$item.id == 'item-3' || $item.id == 'item-0'"},
                 "selection_id":(horizontal && selectable).then_some("strip"),
                 "selection_bar":if horizontal { vec![] } else { vec![json!({"kind":"button","label":"Batch","action":{"kind":"set_local","key":"batch"}})] }},
                 {"kind":"stage","images_expr":"null","selection_list":"strip","when":if horizontal {"true"} else {"false"}}]}
@@ -1077,6 +1086,12 @@ fn media_collections_window_strip_cells_and_select_a_gallery_range() {
         let cells: Vec<_> = frame.scene.hit_regions.iter().filter(|hit| hit.action == "view:media_cell").collect();
         assert!((3..32).contains(&cells.len()));
         assert!(frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Icon { id: IconId::Star, .. })));
+        let current: Vec<_> = frame.scene.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::StrokeRect { rect, color, .. } if *color == crate::tokens::Palette2026::light().active.to_css() => Some(*rect),
+            _ => None,
+        }).collect();
+        let cell = cells.iter().find(|hit| hit.payload == "s0/0/row/item-3").unwrap().rect;
+        assert_eq!(current, [cell.inset(1.0, 1.0)], "the template marks its current image, but never a pending one");
         let cancel = frame.scene.hit_regions.iter().find(|hit| hit.action == "view:cancel_slot").unwrap();
         let hit = vf_gpui::input::hit_test(&frame.scene.hit_regions, cancel.rect.x + 10.0, cancel.rect.y + 10.0).unwrap();
         assert_eq!(hit.action, "view:cancel_slot");

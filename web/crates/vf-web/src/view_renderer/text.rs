@@ -136,8 +136,10 @@ impl Draw<'_, '_> {
         }
         let min_w = if self.touch() { 44.0 } else { 0.0 };
         for (i, part) in parts.iter().enumerate() {
+            let text = self.text(&part.text, None);
+            if text.trim().is_empty() { continue; }
             if part.action.is_some() && rect.right() - x < min_w { break; }
-            let text = crate::tokens::truncate_end(self.measure, &self.text(&part.text, None), tm.size,
+            let text = crate::tokens::truncate_end(self.measure, &text, tm.size,
                 false, FontWeight::Regular, rect.right() - x);
             if text.is_empty() { break; }
             let w = self.measure.measure_width(&text, tm.size, false, FontWeight::Regular);

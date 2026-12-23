@@ -36,18 +36,32 @@ fn bounds(view: Rect, anchor: Rect, groups: bool, preview: bool) -> Rect {
 }
 
 impl Draw<'_, '_> {
-    pub(super) fn picker_trigger(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, hittable: bool, modified: bool) {
-        let ViewNode::Picker { selected_label, selected_summary, .. } = node else { unreachable!() };
+    pub(super) fn picker_label(&self, node: &ViewNode, item: Option<&Value>) -> String {
+        let ViewNode::Picker { selected_label, selected_summary, .. } = node else { return String::new() };
         let label = self.text(selected_label, item);
         let summary = selected_summary.as_deref().map_or(String::new(), |value| self.text(value, item));
-        let label = if summary.is_empty() { label } else { format!("{label}  {summary}") };
+        if summary.is_empty() { label } else { format!("{label}  {summary}") }
+    }
+
+    pub(super) fn picker_trigger(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, hittable: bool, modified: bool) {
+        let ViewNode::Picker { trigger, .. } = node else { unreachable!() };
+        let label = self.picker_label(node, item);
         let open = self.page.interaction.picker.as_ref().is_some_and(|picker| picker.id == id);
-        let truncated = ui::chip::choice_chip(self.scene, self.pal, self.measure, rect, &label, false, open, false, modified);
+        if *trigger == PickerTrigger::Button {
+            let face = Rect { w: (rect.w - if modified { 10.0 } else { 0.0 }).max(0.0), ..rect };
+            if modified { self.scene.dot(rect.right() - 4.0, rect.y + rect.h * 0.5, 3.0, self.pal.marker, 1.0, 0.0); }
+            let style = ui::button::ButtonStyle { selected: open, ..ButtonKind::Ghost.style().link_ink() };
+            let hit = ButtonHit { target: Some(rect), ..ButtonHit::new(if hittable { "view:picker" } else { "" }, id) };
+            let hit = if self.ghost_width(&label) > face.w { hit.tip(&label, None) } else { hit };
+            ui::button::page_button(self.scene, self.pal, face, style, &label, false, hit);
+        } else {
+            let truncated = ui::chip::choice_chip(self.scene, self.pal, self.measure, rect, &label, false, open, false, modified);
+            if hittable && truncated { ui::hit_with_tooltip(self.scene, rect, "view:picker", id, label, None); }
+            else if hittable { ui::hit(self.scene, rect, "view:picker", id); }
+        }
         if self.page.interaction.focus.as_deref() == Some(id) && !open {
             ui::input::row_focus(self.scene, self.pal, rect);
         }
-        if hittable && truncated { ui::hit_with_tooltip(self.scene, rect, "view:picker", id, label, None); }
-        else if hittable { ui::hit(self.scene, rect, "view:picker", id); }
         if open && hittable && rect.intersect(self.body).h > 0.0 {
             self.picker = Some(Picker { node: node.clone(), id: id.to_owned(), anchor: rect, item: item.cloned() });
         }

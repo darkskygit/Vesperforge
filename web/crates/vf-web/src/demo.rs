@@ -4805,7 +4805,7 @@ pub(crate) fn global_demo(app: &mut crate::app::VfWebApp, name: &str) {
             "global-workbench-multiselect" => app.page_interaction.menu = Some(r#"side0/1/key:"channels""#.into()),
             "global-workbench-single-select" => app.page_interaction.menu = Some(r#"side0/1/key:"mode""#.into()),
             "global-workbench-running" => {
-                let Some(vf_harness_proto::view::ViewNode::Button { action, .. }) =
+                let Some(vf_harness_proto::view::ViewNode::Button { action: Some(action), .. }) =
                     view.spec.as_ref().and_then(|spec| spec.footer.as_ref()).map(|footer| footer.primary.as_ref())
                 else { panic!("workbench footer run"); };
                 app.state.connection = crate::state::ConnectionStatus::Connected;

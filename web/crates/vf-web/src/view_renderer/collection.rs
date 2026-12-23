@@ -153,7 +153,7 @@ impl Draw<'_, '_> {
         let mut draw = Draw {
             scene: &mut scene, frame: &mut frame, plates: &mut plates,
             page: self.page, pal: self.pal, measure: self.measure, doc: Arc::clone(&self.doc), local: self.local,
-            instance: self.instance.clone(), body: self.body, menu: None, title: self.title.clone(),
+            instance: self.instance.clone(), body: self.body, page_body: self.page_body, menu: None, title: self.title.clone(),
             picker: None, item_title: None, plugin_title: self.plugin_title, in_scroll_column: self.in_scroll_column,
             canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, compact_stage: self.compact_stage,
         };
@@ -330,11 +330,13 @@ impl Draw<'_, '_> {
     fn media_cell(&mut self, face: Rect, key: &str, item: &Value, template: Option<&ViewNode>, selectable: bool, selected: bool, enabled: bool) {
         let hash = |item: &Value| item["hash"].as_str().unwrap_or_default().to_owned();
         let pending = item["pending"] == true;
-        let image = if let Some(ViewNode::Item { image, action, .. }) = template {
+        let mut current = false;
+        let image = if let Some(ViewNode::Item { image, action, selected, .. }) = template {
+            current = !pending && self.test(selected.as_deref(), Some(item), false);
             if enabled && !pending && let Some(action) = action { self.bind(key, action, Some(item), Value::Null, None); }
             image.as_ref().map_or_else(|| hash(item), |src| self.text(src, Some(item)))
         } else { hash(item) };
-        ui::row::tile_card(self.scene, self.pal, face, &image, true, selected);
+        ui::row::tile_card(self.scene, self.pal, face, &image, true, selected || current);
         let parent = format!("view:media_cell:{key}");
         ui::hit_styled(self.scene, face, "view:media_cell", key, HitHoverStyle::None);
         if pending {

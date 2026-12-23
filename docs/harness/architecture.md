@@ -418,8 +418,9 @@ can bind their declared user document collections. Local edits and folded sectio
 memory. Sections, fields, items, buttons, notices, captions and text blocks can gate their
 layout with a boolean `when` expression. A `text` block wraps the string from its `value` binding within the
 column and can show a `label` above it. Sections can show a folded summary and a read-only modified marker.
-A field can show a notice, a modified marker with an optional reset action, and indentation up
-to three levels. Notices can also appear as rows with a tone, text, detail and buttons.
+A field or item can show a notice and a modified marker with an optional reset action. A field can indent up
+to three levels. A button needs an `action`, `menu_actions` or both. A button without an `action`, or with the
+`more` icon and a visible menu entry, only opens its menu. Notices can also appear as rows with a tone, text, detail and buttons.
 
 A list can supply `key` as an expression over each item. Nonempty string and numeric keys
 keep row actions and editing attached to the same record across reordering. When a list
@@ -441,9 +442,10 @@ The reply supplies `items` and `total` and can include `pinned_selected`, `group
 When `master_groups` yields nothing, the group column lists the `groups` of the last reply without a search or group filter.
 Preview nodes bind the highlighted item. `on_select` receives the row as `$item` and its key as `$local.value`.
 A picker with `multiple = true` stays open after selection so the action can update the current set.
+`trigger` sets how a closed picker looks: `dropdown` by default, or `button` for a compact text button such as `+ Add`.
 
 `segmented_text` binds segments with IDs, text, optional source labels, actions and UTF-8 cut offsets.
-Both text nodes support `max_lines`. Footer `detail_items` can use `scroll_to` to target an `anchor_id`.
+Both text nodes support `max_lines`. A footer skips blank `detail_items`. They can use `scroll_to` to target an `anchor_id`.
 
 A `stage` binds `images_expr` to up to four objects with `hash`, pixel `width` and `height`,
 and optional `id` and `label`. The default `images` mode shares zoom and pan across its images.
@@ -528,7 +530,8 @@ A button or item can also declare `kind = "run"` for a costly tool with `confirm
 The action carries literal object arguments or an expression that returns an object, plus a
 templated summary. The page of a workspace plugin sends `RunPluginTool` to the active branch or adds it to the
 branch queue during existing work. A global page submits a global task (section 7) and never opens or changes a
-session, whatever conversation it came from. A submit without an answer is sent once more with the same operation ID.
+session, whatever conversation it came from. While a task runs, the other `run` buttons of a global page add tasks to
+the kernel queue. The primary button turns into Stop and keeps tracking the first task. A submit without an answer is sent once more with the same operation ID.
 Stop cancels the task, and a cancel that fails can be sent again. A page that binds `tasks` can also stop a task it
 did not start, and each waiting image has its own cancel button.
 Plugin patches reach the browser on the stream of the open session. Without one, a global page reads `view-state`
