@@ -25,8 +25,8 @@ const writeJson = (path, data) => writeFileSync(path, JSON.stringify(data, null,
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "vf-benchmark-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const directory of ["docs", "site/public", "site/src"]) mkdirSync(join(root, directory), { recursive: true });
-  for (const file of ["benchmarks", "README.md", "docs/benchmarks.md", "site/public/og.png", "site/src/brand.js"]) {
+  for (const directory of ["site/public", "site/src"]) mkdirSync(join(root, directory), { recursive: true });
+  for (const file of ["benchmarks", "README.md", "site/public/og.png", "site/src/brand.js"]) {
     cpSync(join(defaultRepoRoot, file), join(root, file), { recursive: true });
   }
   return root;
@@ -113,7 +113,6 @@ test("benchmark corrections keep measured data and methods in their declared rec
   assert.deepStrictEqual(q27Four.provenance.inputTokens, [199947, 200075, 199528, 190810]);
   assert.deepStrictEqual(q27Four.provenance.outputTokens, [128, 128, 128, 128]);
   assert.doesNotMatch(panel("m5-max", "moss").methodologyNotes.join(" "), /prescaled|FP16/);
-  const readme = readFileSync(join(defaultRepoRoot, "README.md"), "utf8");
   for (const [model, stop] of [
     ["anima-base", "1024×1024"], ["anima-turbo", "1024×1024"],
     ["krea2", "1024×1024"], ["moss", "2048×2048"],
@@ -145,10 +144,6 @@ test("benchmark corrections keep measured data and methods in their declared rec
   const { summary, details } = projected("m5-max", "anima-base").scaling.note;
   const swapMemory = series("m5-max", "anima-base", "mflux").streams[1]["1024×1024"].memory;
   assert.ok([summary, ...details].join(" ").includes("swap guard at " + formatNumber(swapMemory) + " GiB"));
-  const readmeRow = readme.split("\n").find((line) =>
-    line.startsWith("| M5 Max (64 GiB) | Anima Base, 30 steps |") && line.includes("mflux"));
-  assert.ok(readmeRow?.endsWith("| n/a | " + formatNumber(swapMemory) + " (swap guard) |"));
-  assert.match(readFileSync(join(defaultRepoRoot, "docs", "benchmarks.md"), "utf8"), /\(benchmark-history\.md\)/);
 });
 
 test("format headlines use independent stops within each stream width", () => {
@@ -727,9 +722,9 @@ test("external guard receipts verify and display measured peaks for proven abort
   const machine = catalog.machines.find(({ id }) => id === "m5-max");
   const panel = machine.panels.find(({ id }) => id === "qwen4");
   const cases = [
-    ["8K", 48.5, 0.5, "swap_guard", "48.5 (swap guard)"],
-    ["32K", 53.4, 0, "memory_guard", "53.4 (aborted)"],
-    ["128K", 53.4, 1, "swap_guard", "53.4 (swap guard)"],
+    ["8K", 48.5, 0.5, "swap_guard"],
+    ["32K", 53.4, 0, "memory_guard"],
+    ["128K", 53.4, 1, "swap_guard"],
   ];
   const file = resultFile(root, machine.id, panel.id);
   for (const [stop, peakGiB, swapDeltaMib, abortReason] of cases) {
@@ -750,20 +745,16 @@ test("external guard receipts verify and display measured peaks for proven abort
   const snapshot = verifyBenchmarks(root).results.get("m5-max/qwen4");
   const view = loadBenchmarkView(root);
   const model = view.machines.find(({ id }) => id === machine.id).models.find(({ id }) => id === panel.id);
-  const guide = readFileSync(join(root, "docs", "benchmarks.md"), "utf8").split("\n");
-  for (const [stop, , , abortReason, label] of cases) {
+  for (const [stop, , , abortReason] of cases) {
     const point = model.scaling[4].omlx[model.scaling.stops.indexOf(stop)];
     assert.deepStrictEqual(point, {
       ctx: stop, aborted: true, memory: snapshot.series.omlx.streams[4][stop].memory,
       ...(abortReason === "swap_guard" ? { abortReason } : {}),
     });
-    assert.ok(guide.includes("| " + stop + " | 4 | oMLX `0.8.6rc1` | n/a | n/a | n/a | n/a | n/a | " + label + " |"));
   }
   assert.deepStrictEqual(model.runs[4].omlx, {
     aborted: true, abortReason: "swap_guard", memory: snapshot.series.omlx.streams[4]["128K"].memory, runtimeVersion: "0.8.6rc1",
   });
-  const readme = readFileSync(join(root, "README.md"), "utf8");
-  assert.ok(readme.includes("| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX `0.8.6rc1` | n/a | n/a | n/a | n/a | 53.4 (swap guard) |"));
 
   for (const [mutate, error] of [
     [(cell) => { cell.abortReason = "memory_guard"; }, /abort reason that differs/],
@@ -1048,7 +1039,7 @@ test("ingest checks evidence and scans decoded keys and values for private text"
   assert.throws(() => checkPublicData({ contextNote: "–" }, "fixture"), /disallowed punctuation/);
 });
 
-test("ingest advances a complete release curve, syncs both documents and clears scoped status", async (t) => {
+test("ingest advances a complete release curve, passes the README check and clears scoped status", async (t) => {
   const root = fixture(t);
   const result = seedLegacyTextCurve(root);
   const cli = (name, ...args) => exec(process.execPath, [join(root, "benchmarks", name + ".mjs"), ...args], { cwd: tmpdir() });
@@ -1094,10 +1085,6 @@ test("ingest advances a complete release curve, syncs both documents and clears 
   const after = note();
   assert.notDeepStrictEqual(after, before);
   assert.ok([after.summary, ...after.details].join(" ").includes("21.7 tok/s"));
-  assert.match(readFileSync(join(root, "README.md"), "utf8"),
-    /\| Qwen3\.8-27B \| SafeTensors \| 64K \| 4 \| Vesperforge \| 765\.4 \| 21\.7 \(26\.8\) \|/);
-  assert.match(readFileSync(join(root, "docs/benchmarks.md"), "utf8"),
-    /\| 64K \| 4 \| Vesperforge \(SafeTensors\) \| 8\.3 \| 8\.3 \| 12\.1 \| 26\.8 \| 21\.7 \| 31\.5 \|/);
   const verified = await cli("verify", "status", "--release", newTag, ...scope);
   assert.ok(verified.stdout.includes(newTag + " has 0 benchmark gaps"));
   assert.equal(verified.stderr, oldStatus.stderr);
@@ -1140,26 +1127,41 @@ test("release status groups successful points that lack a recorded checkpoint fo
   assert.equal(complete.stderr, "");
 });
 
-test("sync checks both document anchors before writing results", async (t) => {
+test("ingest --sync-docs refreshes the README summary and refuses stale rows or broken anchors before writing results", async (t) => {
   const root = fixture(t);
-  const result = seedLegacyTextCurve(root);
-  await ingestReceipt(receipt("64K", { streams: 4 }), { root, syncDocs: true });
-  assert.doesNotThrow(() => checkDocs(root));
-  const doc = join(root, "docs/benchmarks.md");
-  const content = readFileSync(doc, "utf8");
-  const { vf, comfy } = readJson(resultFile(root, "m5-ultra", "moss")).series;
-  const moss = vf.streams[4]["1024×1024"].metrics;
-  const rival = comfy.streams[4]["1024×1024"].metrics;
-  const row = "| 1024×1024 | " + [moss.seconds, moss.memory, rival.seconds, rival.memory].map(formatNumber).join(" | ") + " |";
-  assert.ok(content.includes(row));
-  writeFileSync(doc, content.replace(row, "| invalid generated row |"));
-  assert.throws(() => checkDocs(root), /docs\/benchmarks\.md/);
-  writeFileSync(doc, content.replace("<!-- /benchmarks:moss-image-scaling -->", ""));
+  const result = resultFile(root, "m5-ultra", "qwen4");
   const readme = join(root, "README.md");
-  const previous = [readFileSync(result), readFileSync(readme)];
-  assert.throws(() => planDocs(root), /missing paired/);
-  await assert.rejects(ingestReceipt(receipt("64K"), { root, syncDocs: true }), /missing paired/);
-  assert.deepStrictEqual([readFileSync(result), readFileSync(readme)], previous);
+  const options = { machine: "m5-ultra", model: "qwen4", streams: 4, releaseTag: "v99.0.0" };
+  const input = join(root, "receipt.json");
+  writeJson(input, receipt("1M", { ...options, prefill: 8123.4, decode: 21.7 }));
+  const { stdout } = await exec(process.execPath, [join(root, "benchmarks", "ingest.mjs"), input, "--sync-docs"]);
+  assert.equal(stdout, "Updated 1 benchmark cells\n");
+  assert.doesNotThrow(() => checkDocs(root));
+  const content = readFileSync(readme, "utf8");
+  const row = "| 4 | 8,123.4 tok/s | 21.7 tok/s | 31.5 GiB |";
+  const start = "<!-- benchmarks:hero -->";
+  const end = "<!-- /benchmarks:hero -->";
+  assert.ok(content.slice(content.indexOf(start), content.indexOf(end)).split("\n").includes(row));
+
+  writeFileSync(readme, content.replace(row, "| invalid generated row |"));
+  assert.throws(() => checkDocs(root), /README\.md/);
+  assert.deepStrictEqual(planDocs(root), [[readme, content]]);
+
+  const next = receipt("1M", { ...options, releaseTag: "v99.0.1" });
+  for (const broken of [
+    content.replace(end, ""),
+    content.replace(start, ""),
+    content.replace(start, "<!--benchmarks:hero-->"),
+    content.replace(start, "<!-- benchmarks:other -->"),
+    content.replace(start, start + "\n" + start),
+    content.replace(start, "<!-- swap -->").replace(end, start).replace("<!-- swap -->", end),
+  ]) {
+    writeFileSync(readme, broken);
+    const previous = [readFileSync(result), readFileSync(readme)];
+    assert.throws(() => planDocs(root), /missing paired/);
+    await assert.rejects(ingestReceipt(next, { root, syncDocs: true }), /missing paired/);
+    assert.deepStrictEqual([readFileSync(result), readFileSync(readme)], previous);
+  }
 });
 
 test("the PNG check detects stale figures and malformed chunks", (t) => {
@@ -1254,11 +1256,6 @@ test("a table-only queue refresh clears its single gap and keeps the row in the 
   assert.deepStrictEqual(model.runs[4].vf, { ...changed.metrics, vfVersion: changed.engineVersion });
   assert.deepStrictEqual(model.runs[4].comfy, before.series.comfy.streams[4][stop].metrics);
   assert.equal(model.scaling[4], undefined);
-  const guide = readFileSync(join(root, "docs", "benchmarks.md"), "utf8");
-  const rival = model.runs[4].comfy;
-  const row = "| " + [stop, ...[changed.metrics.seconds, changed.metrics.memory, rival.seconds, rival.memory].map(formatNumber)]
-    .join(" | ") + " |";
-  assert.ok(guide.includes(row));
 });
 
 test("verification refuses numerical methodology notes and orphan snapshots", (t) => {
@@ -1297,76 +1294,6 @@ test("online release verification checks multiple pages and fails closed on an e
   });
   assert.deepStrictEqual(pages, ["1", "2"]);
   await assert.rejects(checkReleaseTags(store, async () => Response.json([])), /no releases/);
-});
-
-test("external Markdown uses each cell's runtime version once the series records a checkpoint", () => {
-  const store = loadBenchmarkStore();
-  const machine = store.catalog.machines.find(({ id }) => id === "m5-max");
-  const panel = machine.panels.find(({ id }) => id === "q27");
-  const { series: results } = store.results.get("m5-max/q27");
-  panel.defaultStop = "64K";
-  const legacy = {
-    inferd: "Old exact label",
-    "4:inferd": "Old exact width-four label",
-    inferd_fast: "Old fast label",
-  };
-  panel.readme.readmeRuntime = legacy;
-  const provenance = { source: "legacy_imported_0065b411" };
-  const finished = (engineVersion) => ({
-    status: "ok", engineVersion, provenance,
-    metrics: { prefill: 200, decode: 40, memory: 12, tg_active: 39, e2e: 6, ttft_min: 2, ttft_max: 3 },
-  });
-  results.vf.streams = { 1: { "64K": finished("1.2.3") }, 4: { "64K": finished("1.2.3") } };
-  // Seed both rivals from scratch so the comparison starts without published checkpoint labels.
-  const exact = { display: "curve_and_table", streams: { 1: {}, 4: {} } };
-  const fast = { display: "curve_and_table", streams: { 1: {}, 4: {} } };
-  results.inferd = exact;
-  results.inferd_fast = fast;
-  const cases = [
-    { series: exact, name: "inferd exact", width: "1", stop: "8K", version: "6.1.0" },
-    { series: exact, name: "inferd exact", width: "1", stop: "64K", version: "6.1.1", readme: legacy.inferd },
-    { series: exact, name: "inferd exact", width: "4", stop: "8K", version: "6.2.1", tagged: true },
-    { series: exact, name: "inferd exact", width: "4", stop: "64K", version: "6.2.3", readme: legacy["4:inferd"] },
-    { series: fast, name: "inferd fast", width: "1", stop: "8K", version: "6.0.1", tagged: true },
-    { series: fast, name: "inferd fast", width: "1", stop: "64K", version: "6.0.2", readme: legacy.inferd_fast },
-    { series: fast, name: "inferd fast", width: "4", stop: "8K", version: "6.0.3" },
-    { series: fast, name: "inferd fast", width: "4", stop: "64K", version: null, stopped: true, readme: legacy.inferd_fast },
-  ];
-  for (const { series, width, stop, version, stopped } of cases) {
-    series.streams[width][stop] = stopped
-      ? { status: "aborted", engineVersion: version, abortReason: "memory_guard", memory: 51, provenance }
-      : finished(version);
-  }
-
-  const project = () => {
-    const changed = new Map(planDocs(defaultRepoRoot, store));
-    return new Map(["README.md", "docs/benchmarks.md"].map((name) => {
-      const file = join(defaultRepoRoot, name);
-      return [file, changed.get(file) ?? readFileSync(file, "utf8")];
-    }));
-  };
-  const original = project();
-  for (const { series, width, stop, tagged } of cases) {
-    if (tagged) series.streams[width][stop].checkpoint = "ExampleOrg/External-Weights";
-  }
-  const updated = project();
-  for (const [file, markdown] of original) {
-    const readme = file === join(defaultRepoRoot, "README.md");
-    const start = markdown.indexOf("### Apple M5 Max");
-    const end = markdown.indexOf("### Apple M5 Pro", start);
-    assert.ok(start >= 0 && end > start);
-    let section = markdown.slice(start, end);
-    for (const { name, width, stop, version, readme: oldRuntime } of cases) {
-      if (readme && !oldRuntime) continue;
-      const prefix = readme ? "| " + panel.name + " | SafeTensors | " : "| ";
-      const route = prefix + stop + " | " + width + " | ";
-      const previous = route + (readme ? oldRuntime : name) + " |";
-      const next = route + name + (version ? " `" + version + "`" : "") + " |";
-      assert.equal(section.split(previous).length, 2, previous);
-      section = section.replace(previous, next);
-    }
-    assert.equal(updated.get(file), markdown.slice(0, start) + section + markdown.slice(end));
-  }
 });
 
 test("external text engine version ranges use raw cells from every machine and family", async () => {

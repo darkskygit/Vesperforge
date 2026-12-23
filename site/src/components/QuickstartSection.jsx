@@ -55,7 +55,7 @@ export function QuickstartSection() {
               Open on GitHub
               <svg viewBox="0 0 24 24" className="icon" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10" /></svg>
             </a>
-            <a href="https://github.com/darkskygit/Vesperforge/tree/main/docs" className="btn btn-quiet">Read the docs</a>
+            <a href="https://github.com/darkskygit/Vesperforge#documentation" className="btn btn-quiet">Read the docs</a>
           </div>
         </div>
       </div>

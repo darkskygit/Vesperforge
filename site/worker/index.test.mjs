@@ -217,7 +217,7 @@ test("fullTable groups merged format variants and discloses M5 Max fallback stop
   assert.ok(table.includes("llama.cpp (GGUF)"));
 });
 
-test("DeepSeek Flash four-session 200K peak agrees with the README", () => {
+test("DeepSeek Flash four-session 200K peak agrees with the benchmark data", () => {
   const model = models.find((entry) => entry.name === "DeepSeek-V4.1-Flash");
   const snapshot = JSON.parse(readFileSync(new URL(`../../benchmarks/results/m5-ultra/${model.id}.json`, import.meta.url), "utf8"));
   const { memory } = snapshot.series.vf.streams[4]["200K"].metrics;
@@ -225,7 +225,4 @@ test("DeepSeek Flash four-session 200K peak agrees with the README", () => {
   const { summary, details } = model.scaling.note;
   assert.ok([summary, ...details].some((line) => line.includes("200K") && line.includes(num(memory) + " GiB")));
   assert.ok(model.scaling.note.details.some((detail) => detail.includes("native DSpark drafter") && detail.includes("Single-stream and concurrent runs")));
-  const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
-  const row = readme.split("\n").find((line) => line.startsWith("| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge |"));
-  assert.ok(row?.endsWith(`| ${num(memory)} |`));
 });

@@ -1104,7 +1104,7 @@ class RunnerTests(unittest.TestCase):
     def test_receipt_resumes_and_ingests_through_real_node_projector(self):
         if "promptTokenRanges" not in cli.catalog_at(cli.ROOT):
             self.skipTest("Requires the companion catalog and projector changes")
-        for file in ("benchmarks", "README.md", "docs/benchmarks.md", "site/public/og.png", "site/src/brand.js"):
+        for file in ("benchmarks", "README.md", "site/public/og.png", "site/src/brand.js"):
             source, destination = cli.ROOT / file, self.repo / file
             destination.parent.mkdir(parents=True, exist_ok=True)
             if source.is_dir():

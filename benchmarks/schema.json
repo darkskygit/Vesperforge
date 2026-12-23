@@ -171,10 +171,6 @@
           "type": "string",
           "minLength": 1
         },
-        "readmeHost": {
-          "type": "string",
-          "minLength": 1
-        },
         "memoryGiB": {
           "type": "number",
           "exclusiveMinimum": 0
@@ -218,7 +214,6 @@
         "name",
         "chip",
         "spec",
-        "readmeHost",
         "memoryGiB",
         "abortGiB",
         "hwMatch",
@@ -388,12 +383,6 @@
             "minLength": 1
           }
         },
-        "readme": {
-          "$ref": "#/$defs/readme"
-        },
-        "docs": {
-          "$ref": "#/$defs/docs"
-        },
         "seriesEngines": {
           "type": "object",
           "propertyNames": {
@@ -474,121 +463,8 @@
         "seriesFormat",
         "stops",
         "streamTargets",
-        "methodologyNotes",
-        "readme"
+        "methodologyNotes"
       ],
-      "additionalProperties": false
-    },
-    "readme": {
-      "type": "object",
-      "properties": {
-        "readmeModel": {
-          "type": "string",
-          "minLength": 1
-        },
-        "readmeFormat": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string",
-            "minLength": 1
-          },
-          "additionalProperties": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "readmeRuntime": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string",
-            "minLength": 1
-          },
-          "additionalProperties": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "omitRows": {
-          "type": "object",
-          "properties": {
-            "1": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
-              },
-              "uniqueItems": true
-            },
-            "4": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
-              },
-              "uniqueItems": true
-            }
-          },
-          "required": [],
-          "additionalProperties": false
-        },
-        "formatGroups": {
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
-            },
-            "minItems": 1,
-            "uniqueItems": true
-          }
-        },
-        "seriesOrder": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
-          },
-          "uniqueItems": true
-        },
-        "active": {
-          "type": "object",
-          "propertyNames": {
-            "type": "string",
-            "minLength": 1
-          },
-          "additionalProperties": {
-            "enum": [
-              "always",
-              "never"
-            ]
-          }
-        }
-      },
-      "required": [],
-      "additionalProperties": false
-    },
-    "docs": {
-      "type": "object",
-      "properties": {
-        "seriesOrder": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$"
-          },
-          "uniqueItems": true
-        },
-        "omitCells": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "uniqueItems": true
-        }
-      },
-      "required": [],
       "additionalProperties": false
     },
     "result": {

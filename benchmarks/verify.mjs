@@ -533,7 +533,7 @@ if (isMain(import.meta.url)) {
     }
     const store = verifyBenchmarks();
     if (online) await checkReleaseTags(store);
-    console.log("Verified " + store.results.size + " benchmark snapshots, Markdown and OG PNG");
+    console.log("Verified " + store.results.size + " benchmark snapshots, the README summary and OG PNG");
     if (release) {
       const checkpointWarnings = [];
       const collectMissingCheckpoints = (machine, model, series, stopsByWidth) => {

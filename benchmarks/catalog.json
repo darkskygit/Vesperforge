@@ -145,7 +145,6 @@
       "name": "Mac Studio",
       "chip": "Apple M5 Ultra",
       "spec": "256 GB unified memory",
-      "readmeHost": "M5 Ultra (256 GiB)",
       "memoryGiB": 256,
       "abortGiB": 218,
       "hwMatch": {
@@ -213,48 +212,6 @@
             "llama.cpp uses unified KV where supported. inferd starts a fresh server for each measurement.",
             "Dotted lines bridge unmeasured stops."
           ],
-          "readme": {
-            "formatGroups": [
-              [
-                "vf",
-                "omlx",
-                "omlx_spec",
-                "inferd",
-                "inferd_fast"
-              ],
-              [
-                "vf_gguf",
-                "llama"
-              ]
-            ],
-            "readmeRuntime": {
-              "inferd": "`inferd 0.7.3` (`exact`, BF16 KV)",
-              "inferd_fast": "`inferd 0.7.3` (`fast`, 8-bit KV)",
-              "llama": "`llama.cpp b13132` (`-kvu`)",
-              "4:llama": "`llama.cpp b13019`"
-            },
-            "omitRows": {
-              "4": [
-                "inferd",
-                "inferd_fast"
-              ]
-            }
-          },
-          "docs": {
-            "seriesOrder": [
-              "vf",
-              "vf_gguf",
-              "omlx",
-              "omlx_spec",
-              "inferd",
-              "inferd_fast",
-              "llama"
-            ],
-            "omitCells": [
-              "4:1M:inferd",
-              "4:1M:inferd_fast"
-            ]
-          },
           "seriesStops": {
             "vf_gguf": {
               "1": [
@@ -306,8 +263,7 @@
             "Retained measurements use fixed-length prompts. The extended-context points use YaRN scaling.",
             "The SafeTensors checkpoint includes a speculative head. Vesperforge can stream embedding tables from disk under memory pressure.",
             "Dotted lines bridge unmeasured stops."
-          ],
-          "readme": {}
+          ]
         },
         {
           "id": "glm",
@@ -340,8 +296,7 @@
           },
           "methodologyNotes": [
             "Prompts end at natural conversation boundaries."
-          ],
-          "readme": {}
+          ]
         },
         {
           "id": "deepseek41",
@@ -378,12 +333,7 @@
             "Prompts end at natural conversation boundaries.",
             "Single-stream and concurrent runs use the native DSpark drafter with bit-exact verification and measure the union of active decode windows.",
             "oMLX did not serve this checkpoint."
-          ],
-          "readme": {
-            "active": {
-              "4:vf": "always"
-            }
-          }
+          ]
         },
         {
           "id": "ling32",
@@ -415,16 +365,7 @@
           "methodologyNotes": [
             "Prompts end at natural conversation boundaries.",
             "Single-stream and concurrent runs use the checkpoint's native NextN speculative head."
-          ],
-          "readme": {
-            "readmeFormat": {
-              "vf": "SafeTensors (`FP8`)"
-            },
-            "active": {
-              "1:vf": "always",
-              "4:vf": "always"
-            }
-          }
+          ]
         },
         {
           "id": "inkling2",
@@ -460,16 +401,7 @@
           "methodologyNotes": [
             "Prompts end at natural conversation boundaries.",
             "Single-stream and concurrent runs use native DSpark speculative decoding when eligible and skip it on ultra-long prompts."
-          ],
-          "readme": {
-            "readmeFormat": {
-              "vf": "SafeTensors (`NVFP4`/`MXFP8`)"
-            },
-            "active": {
-              "1:vf": "always",
-              "4:vf": "always"
-            }
-          }
+          ]
         },
         {
           "id": "q27",
@@ -504,16 +436,7 @@
             "The benchmark guide lists the historical Vesperforge SafeTensors runs that used modified weights.",
             "Prompts end at natural conversation boundaries.",
             "The full table includes vllm-metal and SGLang-MLX."
-          ],
-          "readme": {
-            "active": {
-              "1:vf": "always"
-            },
-            "readmeRuntime": {
-              "vllm": "`vllm-metal 0.34.0`",
-              "sglang": "`SGLang-MLX`"
-            }
-          }
+          ]
         },
         {
           "id": "moss",
@@ -556,13 +479,7 @@
             "All measured runs execute every layer on each denoising step.",
             "Vesperforge uses native BF16 block projections, an FP32 residual trunk, the compact Diffusers VAE and staged unloading.",
             "ComfyUI is shown in the full table, including the prior multi-image queue measurement."
-          ],
-          "readme": {
-            "readmeModel": "MOSS-Image, 50 steps",
-            "readmeRuntime": {
-              "mflux": "`mflux 0.24.0` (`BF16`)"
-            }
-          }
+          ]
         },
         {
           "id": "krea2",
@@ -616,10 +533,7 @@
             "Vesperforge runs the Turbo checkpoint in rotated weights and in full precision.",
             "The stable-diffusion.cpp curve uses flash attention and CPU VAE offloading.",
             "The full table includes Diffusers on MPS."
-          ],
-          "readme": {
-            "readmeModel": "Krea 2 Turbo, 8 steps"
-          }
+          ]
         },
         {
           "id": "anima-turbo",
@@ -652,10 +566,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "Vesperforge uses tiled VAE decoding. stable-diffusion.cpp uses flash attention and CPU VAE offloading."
-          ],
-          "readme": {
-            "readmeModel": "Anima Turbo, 10 steps"
-          }
+          ]
         },
         {
           "id": "anima-base",
@@ -688,10 +599,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "stable-diffusion.cpp uses flash attention and CPU VAE offloading."
-          ],
-          "readme": {
-            "readmeModel": "Anima Base, 30 steps"
-          }
+          ]
         }
       ]
     },
@@ -700,7 +608,6 @@
       "name": "Mac Studio",
       "chip": "Apple M5 Max",
       "spec": "64 GB unified memory",
-      "readmeHost": "M5 Max (64 GiB)",
       "memoryGiB": 64,
       "abortGiB": 52,
       "hwMatch": {
@@ -768,21 +675,6 @@
             "The SafeTensors checkpoint includes a speculative head. The standard GGUF checkpoint has no speculative head.",
             "Vesperforge streams embedding tables from disk. Dotted lines bridge unmeasured stops."
           ],
-          "readme": {
-            "formatGroups": [
-              [
-                "vf",
-                "omlx",
-                "omlx_spec",
-                "inferd",
-                "inferd_fast"
-              ],
-              [
-                "vf_gguf",
-                "llama"
-              ]
-            ]
-          },
           "seriesStops": {
             "vf_gguf": {
               "1": [
@@ -839,13 +731,7 @@
           },
           "methodologyNotes": [
             "Vesperforge timings fit fixed input lengths. The prompt source is unknown."
-          ],
-          "readme": {
-            "readmeRuntime": {
-              "inferd": "`inferd 0.7.0` (`exact`)",
-              "inferd_fast": "`inferd 0.7.0` (`fast`)"
-            }
-          }
+          ]
         },
         {
           "id": "moss",
@@ -880,13 +766,7 @@
             "All measured runs execute every layer on each denoising step.",
             "Vesperforge uses native BF16 block projections, an FP32 residual trunk, sequential guidance for large latent grids and staged unloading.",
             "mflux keeps its text encoder resident."
-          ],
-          "readme": {
-            "readmeModel": "MOSS-Image, 50 steps",
-            "readmeRuntime": {
-              "mflux": "`mflux 0.24.0` (`BF16`)"
-            }
-          }
+          ]
         },
         {
           "id": "krea2",
@@ -936,15 +816,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "The benchmark uses the Turbo checkpoint. stable-diffusion.cpp uses flash attention."
-          ],
-          "readme": {
-            "readmeModel": "Krea 2 Turbo, 8 steps",
-            "omitRows": {
-              "1": [
-                "mflux"
-              ]
-            }
-          }
+          ]
         },
         {
           "id": "anima-turbo",
@@ -977,15 +849,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "Vesperforge uses tiled VAE decoding. stable-diffusion.cpp uses flash attention and CPU VAE offloading."
-          ],
-          "readme": {
-            "readmeModel": "Anima Turbo, 10 steps",
-            "omitRows": {
-              "1": [
-                "mflux"
-              ]
-            }
-          }
+          ]
         },
         {
           "id": "anima-base",
@@ -1018,10 +882,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "stable-diffusion.cpp uses flash attention. The historical comparison also records CPU VAE offloading."
-          ],
-          "readme": {
-            "readmeModel": "Anima Base, 30 steps"
-          }
+          ]
         }
       ]
     },
@@ -1030,7 +891,6 @@
       "name": "Mac mini",
       "chip": "Apple M5 Pro",
       "spec": "64 GB unified memory",
-      "readmeHost": "M5 Pro (64 GiB)",
       "memoryGiB": 64,
       "abortGiB": 52,
       "hwMatch": {
@@ -1092,31 +952,7 @@
             "Input lengths inferred from Vesperforge timings for SafeTensors and newer GGUF points fit public code-review prompts. The original prompts are unconfirmed. Older short GGUF prompt sources are unknown.",
             "The SafeTensors checkpoint includes a speculative head. The standard GGUF checkpoint has no speculative head.",
             "llama.cpp uses unified KV. The full table shows the depths measured for each width."
-          ],
-          "readme": {
-            "formatGroups": [
-              [
-                "vf",
-                "omlx",
-                "omlx_spec",
-                "inferd",
-                "inferd_fast"
-              ],
-              [
-                "vf_gguf",
-                "llama"
-              ]
-            ],
-            "readmeFormat": {
-              "vf_gguf": "GGUF (`Q4_K_M`)",
-              "llama": "GGUF (`Q4_K_M`)"
-            },
-            "readmeRuntime": {
-              "omlx": "oMLX `0.8.6rc1`",
-              "omlx_spec": "oMLX Lightning `0.8.6rc1`",
-              "llama": "`llama.cpp b13132` (`-kvu`)"
-            }
-          }
+          ]
         },
         {
           "id": "q27",
@@ -1170,25 +1006,7 @@
           "methodologyNotes": [
             "Input lengths inferred from Vesperforge SafeTensors timings fit public code-review prompts. The original prompts are unconfirmed. Vesperforge GGUF prompt sources are unknown.",
             "Vesperforge automatically uses the embedded speculative head in the Unsloth GGUF checkpoint. llama.cpp uses unified KV."
-          ],
-          "readme": {
-            "readmeFormat": {
-              "vf_gguf": "GGUF (`Q4_0`)"
-            },
-            "readmeRuntime": {
-              "omlx": "oMLX `0.8.5`"
-            },
-            "seriesOrder": [
-              "vf",
-              "omlx",
-              "vf_gguf",
-              "llama"
-            ],
-            "active": {
-              "4:vf": "always",
-              "4:vf_gguf": "always"
-            }
-          }
+          ]
         },
         {
           "id": "krea2",
@@ -1242,16 +1060,6 @@
             "The mflux curve uses rotated weights. The full table also includes its full-precision run.",
             "stable-diffusion.cpp uses flash attention with full-precision weights."
           ],
-          "readme": {
-            "readmeModel": "Krea 2 Turbo, 8 steps",
-            "seriesOrder": [
-              "vf",
-              "vf_bf16",
-              "mflux",
-              "mflux_bf16",
-              "sdcpp"
-            ]
-          },
           "seriesEngines": {
             "mflux_bf16": "mflux"
           }
@@ -1287,10 +1095,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "Vesperforge uses tiled VAE decoding. stable-diffusion.cpp uses flash attention and CPU VAE offloading."
-          ],
-          "readme": {
-            "readmeModel": "Anima Turbo, 10 steps"
-          }
+          ]
         },
         {
           "id": "anima-base",
@@ -1323,10 +1128,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "stable-diffusion.cpp uses flash attention and CPU VAE offloading."
-          ],
-          "readme": {
-            "readmeModel": "Anima Base, 30 steps"
-          }
+          ]
         },
         {
           "id": "moss",
@@ -1361,12 +1163,6 @@
             "Vesperforge uses native BF16 block projections, an FP32 residual trunk, the compact Diffusers VAE and staged unloading.",
             "mflux keeps its text encoder resident."
           ],
-          "readme": {
-            "readmeModel": "MOSS-Image, 50 steps",
-            "readmeRuntime": {
-              "mflux": "`mflux 0.24.0` (`BF16`)"
-            }
-          },
           "capExcludedStop": "2048×2048",
           "capExcludedSeconds": 1200
         }
@@ -1377,7 +1173,6 @@
       "name": "Mac mini",
       "chip": "Apple M6",
       "spec": "16 GB unified memory",
-      "readmeHost": "M6 (16 GiB)",
       "memoryGiB": 16,
       "abortGiB": 13,
       "hwMatch": {
@@ -1421,12 +1216,7 @@
           },
           "methodologyNotes": [
             "Measured with public synthetic technical prose prompts on unified memory without swap."
-          ],
-          "readme": {
-            "seriesOrder": [
-              "vf"
-            ]
-          }
+          ]
         },
         {
           "id": "krea2",
@@ -1469,16 +1259,6 @@
             "The mflux curve uses rotated weights. The full table also includes its full-precision run.",
             "stable-diffusion.cpp uses flash attention with full-precision weights."
           ],
-          "readme": {
-            "readmeModel": "Krea 2 Turbo, 8 steps",
-            "seriesOrder": [
-              "vf",
-              "vf_bf16",
-              "mflux",
-              "mflux_bf16",
-              "sdcpp"
-            ]
-          },
           "seriesEngines": {
             "mflux_bf16": "mflux"
           }
@@ -1517,10 +1297,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "Vesperforge uses tiled VAE decoding."
-          ],
-          "readme": {
-            "readmeModel": "Anima Turbo, 10 steps"
-          }
+          ]
         },
         {
           "id": "anima-base",
@@ -1556,10 +1333,7 @@
           "defaultStop": "1024×1024",
           "methodologyNotes": [
             "Vesperforge uses tiled VAE decoding."
-          ],
-          "readme": {
-            "readmeModel": "Anima Base, 30 steps"
-          }
+          ]
         },
         {
           "id": "moss",
@@ -1592,12 +1366,6 @@
             "All measured runs execute every layer on each denoising step.",
             "Vesperforge uses rotated weights, streaming text encoder layers and staged unloading without swap."
           ],
-          "readme": {
-            "readmeModel": "MOSS-Image, 50 steps",
-            "readmeRuntime": {
-              "mflux": "`mflux 0.24.0` (`BF16`)"
-            }
-          },
           "capExcludedStop": "1536×1536",
           "capExcludedSeconds": 1200
         }
