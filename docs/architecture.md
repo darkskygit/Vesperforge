@@ -145,6 +145,10 @@ Widened `BK=32` Lightning Indexer scoring (`score_pages_simd_bk32`) and
 decode attention kernels run by default on aligned GPU buffers at 0-ULP parity
 with the stock decode kernels. `VESPERFORGE_ERNIE55_VEC_DECODE=0` disables
 those vectorized decode kernels and falls back to the stock kernels for
+comparison. Multi-tile MLA-DSA prefill index selection pipelines tile
+evaluation with a one-tile lag on GPU to bound peak uint32 score memory at
+0-ULP parity with unpipelined tile scheduling.
+`VESPERFORGE_ERNIE55_INDEXER_PIPE=0` disables one-tile lag pipelining for
 comparison.
 
 DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts

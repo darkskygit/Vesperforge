@@ -3038,7 +3038,21 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
     const int page_rows = index_k_pool.page_rows();
     const int chunk_stride = indexer_detail::kIndexerMaxPages * page_rows;
 
+    const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    const bool pipeline_tiles = seq > q_tile && ernie55_indexer_pipe_enabled() && on_gpu;
     std::vector<Array> tile_outs;
+    std::optional<Array> prev_tile;
+    auto schedule_tile = [&](const Array& cur) {
+        if (seq <= q_tile || !on_gpu) return;
+        vf::async_eval(cur);
+        if (pipeline_tiles) {
+            if (prev_tile) {
+                mx::eval(*prev_tile);
+                ++indexer_detail::indexer_pipe_lag_evals;
+            }
+            prev_tile = cur;
+        }
+    };
     for (int q0 = 0; q0 < seq; q0 += q_tile) {
         const int qn = std::min(q_tile, seq - q0);
         Array iq_sub = (q0 == 0 && qn == seq)
@@ -3058,7 +3072,7 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
             std::vector<Array> dummy{mx::full({qn, 1}, uint32_t{0xFFFFFFFFu}, mx::uint32)};
             tile_outs.push_back(indexer_detail::radix_select_chunks(
                 dummy, old_arr, pos_arr, 1, topk, topk_w, near_w));
-            if (seq > q_tile) vf::async_eval(tile_outs.back());
+            schedule_tile(tile_outs.back());
             continue;
         }
 
@@ -3083,7 +3097,11 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
 
         tile_outs.push_back(indexer_detail::radix_select_chunks(
             key_chunks, old_arr, pos_arr, chunk_stride, topk, topk_w, near_w));
-        if (seq > q_tile) vf::async_eval(tile_outs.back());
+        schedule_tile(tile_outs.back());
+    }
+    if (prev_tile) {
+        mx::eval(*prev_tile);
+        prev_tile.reset();
     }
     return tile_outs.size() == 1 ? tile_outs[0] : mx::concatenate(tile_outs, 0);
 }

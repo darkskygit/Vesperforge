@@ -3077,6 +3077,341 @@ void test_vec_decode_and_indexer_bk32_0ulp() {
     }
 }
 
+void test_indexer_tile_pipeline_and_nax_guards() {
+    std::mt19937 rng(0x51a9e2u);
+
+    // ------------------------------------------------------------------
+    // 1. Multi-tile 1-lag pipeline counter, 0-ULP parity, qNaN pool reuse,
+    //    and CPU/env=0 zero-dispatch guard.
+    // ------------------------------------------------------------------
+    {
+        Ernie55AttnConfig cfg;
+        cfg.mla_sliding_window = 128;
+        cfg.index_n_heads = 64;
+        cfg.index_head_dim = 128;
+        cfg.index_topk = 2048;
+        cfg.mla_page_rows = 4096;
+
+        constexpr int seq = 512;   // q_tile=128 -> 4 tiles -> 3 lag evals
+        constexpr int start_pos = 4096;
+        constexpr int total_k = start_pos + seq;
+        const int topk_w = cfg.index_topk;
+        const int near_w = cfg.mla_sliding_window;
+        const int sel_w = topk_w + near_w;
+
+        PagedBf16Pool idx_pool(cfg.index_head_dim, cfg.mla_page_rows,
+                               ((total_k + cfg.mla_page_rows - 1) / cfg.mla_page_rows) * cfg.mla_page_rows);
+        for (int off = 0; off < total_k; off += cfg.mla_page_rows) {
+            const int take = std::min(cfg.mla_page_rows, total_k - off);
+            Array page = rand_bf16({take, cfg.index_head_dim}, rng, 0.3f);
+            mx::eval(page);
+            idx_pool.append(page);
+        }
+        std::vector<Array> pool_roots;
+        idx_pool.collect_roots(pool_roots);
+        mx::eval(pool_roots);
+
+        const Array iq = rand_bf16({seq, cfg.index_n_heads, cfg.index_head_dim}, rng, 0.3f);
+        const Array u = rand_f32({seq, cfg.index_n_heads}, rng, 0.3f);
+        mx::eval({iq, u});
+        std::vector<int> q_positions(static_cast<size_t>(seq));
+        for (int i = 0; i < seq; ++i) q_positions[static_cast<size_t>(i)] = start_pos + i;
+
+        // Default GPU path: exact 1-lag count (num_tiles - 1 = 3).
+        const uint64_t before_gpu = indexer_detail::indexer_pipe_lag_evals;
+        const Array got_gpu = select_mla_dsa_indices(cfg, iq, u, idx_pool, q_positions, false);
+        mx::eval(got_gpu);
+        mx::synchronize();
+        check(indexer_detail::indexer_pipe_lag_evals == before_gpu + 3u,
+              "select_mla_dsa_indices 1-lag must record num_tiles - 1 lag evals on GPU");
+
+        // VESPERFORGE_ERNIE55_INDEXER_PIPE=0: 0 lag evals and 0-ULP memcmp parity.
+        const uint64_t before_off = indexer_detail::indexer_pipe_lag_evals;
+        const Array ref_off = [&] {
+            ScopedEnv env_off("VESPERFORGE_ERNIE55_INDEXER_PIPE", "0");
+            Array out = select_mla_dsa_indices(cfg, iq, u, idx_pool, q_positions, false);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        }();
+        check(indexer_detail::indexer_pipe_lag_evals == before_off,
+              "VESPERFORGE_ERNIE55_INDEXER_PIPE=0 must not run 1-lag evals");
+        check(memcmp_equal(got_gpu, ref_off),
+              "select_mla_dsa_indices 1-lag must match unpipelined output at 0 ULP");
+
+        // CPU device guard: 0 lag evals and shape preserved lazily.
+        {
+            ScopedEnv env_on("VESPERFORGE_ERNIE55_INDEXER_PIPE", "1");
+            ScopedDevice cpu_dev(mx::Device::cpu);
+            const uint64_t before_cpu = indexer_detail::indexer_pipe_lag_evals;
+            const Array out_cpu = select_mla_dsa_indices(cfg, iq, u, idx_pool, q_positions, false);
+            check(out_cpu.shape() == mx::Shape({seq, sel_w}),
+                  "CPU select_mla_dsa_indices must keep expected output shape");
+            check(indexer_detail::indexer_pipe_lag_evals == before_cpu,
+                  "CPU device must not run GPU 1-lag tile evals");
+        }
+
+        // True qNaN output buffer pool poisoning: synchronize + clear_cache, poison target
+        // final output shape [seq, sel_w], verify reuse, and run candidate WITHOUT clear_cache.
+        {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t out_elems = static_cast<size_t>(seq) * static_cast<size_t>(sel_w);
+            const void* poisoned_out = nullptr;
+            {
+                const std::vector<uint32_t> qnan_u32(out_elems, 0x7fc17fc1u);
+                const Array b_out(qnan_u32.data(), {seq, sel_w}, mx::uint32);
+                mx::eval(b_out);
+                mx::synchronize();
+                poisoned_out = static_cast<const void*>(b_out.data<uint32_t>());
+            }
+            {
+                const std::vector<uint32_t> qnan_u32(out_elems, 0x7fc17fc1u);
+                const Array p_out(qnan_u32.data(), {seq, sel_w}, mx::uint32);
+                mx::eval(p_out);
+                mx::synchronize();
+                check(static_cast<const void*>(p_out.data<uint32_t>()) == poisoned_out,
+                      "select_mla_dsa_indices qNaN probe must reuse poisoned pool address");
+            }
+            // Do NOT call clear_cache() before running candidate.
+            const uint64_t before_poison = indexer_detail::indexer_pipe_lag_evals;
+            const Array got_poison = select_mla_dsa_indices(cfg, iq, u, idx_pool, q_positions, false);
+            mx::eval(got_poison);
+            mx::synchronize();
+            check(indexer_detail::indexer_pipe_lag_evals == before_poison + 3u,
+                  "qNaN pool test must exercise 1-lag pipeline");
+            check(static_cast<const void*>(got_poison.data<int32_t>()) == poisoned_out,
+                  "select_mla_dsa_indices 1-lag must reuse qNaN-poisoned output allocation");
+            check(memcmp_equal(got_poison, ref_off),
+                  "select_mla_dsa_indices 1-lag must overwrite poisoned output at 0 ULP");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Multi-tile peak memory hard assertion: 1-lag strictly bounds peak
+    //    delta well below unpipelined scheduling.
+    // ------------------------------------------------------------------
+    {
+        Ernie55AttnConfig cfg;
+        cfg.mla_sliding_window = 128;
+        cfg.index_n_heads = 64;
+        cfg.index_head_dim = 128;
+        cfg.index_topk = 2048;
+        cfg.mla_page_rows = 4096;
+
+        constexpr int seq = 1024;   // q_tile=128 -> 8 tiles
+        constexpr int start_pos = 32768;
+        constexpr int total_k = start_pos + seq;
+
+        PagedBf16Pool idx_pool(cfg.index_head_dim, cfg.mla_page_rows,
+                               ((total_k + cfg.mla_page_rows - 1) / cfg.mla_page_rows) * cfg.mla_page_rows);
+        for (int off = 0; off < total_k; off += cfg.mla_page_rows) {
+            const int take = std::min(cfg.mla_page_rows, total_k - off);
+            Array page = rand_bf16({take, cfg.index_head_dim}, rng, 0.3f);
+            mx::eval(page);
+            idx_pool.append(page);
+        }
+        std::vector<Array> pool_roots;
+        idx_pool.collect_roots(pool_roots);
+        mx::eval(pool_roots);
+
+        const Array iq = rand_bf16({seq, cfg.index_n_heads, cfg.index_head_dim}, rng, 0.3f);
+        const Array u = rand_f32({seq, cfg.index_n_heads}, rng, 0.3f);
+        mx::eval({iq, u});
+        mx::synchronize();
+        std::vector<int> q_positions(static_cast<size_t>(seq));
+        for (int i = 0; i < seq; ++i) q_positions[static_cast<size_t>(i)] = start_pos + i;
+
+        auto measure_peak_delta = [&](const char* env_val) -> size_t {
+            ScopedEnv env("VESPERFORGE_ERNIE55_INDEXER_PIPE", env_val);
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t base = mx::get_active_memory();
+            mx::reset_peak_memory();
+            Array out = select_mla_dsa_indices(cfg, iq, u, idx_pool, q_positions, false);
+            mx::eval(out);
+            mx::synchronize();
+            const size_t peak = mx::get_peak_memory();
+            return peak > base ? (peak - base) : 0u;
+        };
+
+        // Warmup once before measuring peak deltas.
+        (void)measure_peak_delta("1");
+        const size_t peak_off = measure_peak_delta("0");
+        const size_t peak_on = measure_peak_delta("1");
+        check(peak_on + (48u * 1024u * 1024u) <= peak_off,
+              "select_mla_dsa_indices 1-lag must reduce multi-tile peak delta by >= 48 MiB at 32K");
+    }
+
+    // ------------------------------------------------------------------
+    // 3. score_pages_nax_or_simd unevaluated 1-BF16 offset Slice &
+    //    mx::copy(lazy_slice) alignment guard + short-page rejection.
+    // ------------------------------------------------------------------
+    {
+        constexpr int q_len = 32;  // > 16 to enter NAX path when available
+        constexpr int h_idx = 64;
+        constexpr int d_idx = 128;
+        constexpr int page_rows = 256;
+        constexpr int batch_rows = 256;
+
+        const Array iq = rand_bf16({q_len, h_idx, d_idx}, rng, 0.3f);
+        const Array u = rand_f32({q_len, h_idx}, rng, 0.3f);
+        const std::vector<int32_t> oc_v(static_cast<size_t>(q_len), batch_rows);
+        const Array old_counts = detail::make_int32_array(oc_v.data(), {q_len});
+
+        // Build flat padded buffer and extract an independent 8B-aligned reference page.
+        const Array flat_pad = rand_bf16({page_rows * (d_idx + 2) + 4}, rng, 0.3f);
+        mx::eval({iq, u, flat_pad});
+
+        const Array ref_aligned = [&] {
+            Array c = mx::contiguous(mx::as_strided(flat_pad, {page_rows, d_idx}, {d_idx, 1}, 1));
+            mx::eval(c);
+            auto buf = mx::allocator::malloc(c.nbytes());
+            std::memcpy(buf.buffer().raw_ptr(), c.data<void>(), c.nbytes());
+            return Array(std::move(buf), c.shape(), c.dtype());
+        }();
+        check(indexer_detail::is_bf16_vec4_aligned_2d(ref_aligned, d_idx),
+              "independent reference page must be 8B aligned");
+
+        const bool expect_nax = mx::metal::is_nax_available();
+        const uint64_t nax_before_ref = indexer_detail::indexer_nax_dispatches;
+        const Array ref_keys = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {ref_aligned}, old_counts, page_rows, batch_rows, 0, true);
+        mx::eval(ref_keys);
+        if (expect_nax) {
+            check(indexer_detail::indexer_nax_dispatches == nax_before_ref + 1u,
+                  "score_pages_nax_or_simd must dispatch NAX kernel on ref_aligned");
+        }
+
+        // Intentionally DO NOT call mx::eval on lazy_slice, lazy_strided, or their
+        // independent copy sources before passing to score_pages_nax_or_simd.
+        const Array pad_2d = mx::reshape(mx::slice(flat_pad, {0}, {page_rows * (d_idx + 2)}),
+                                         {page_rows, d_idx + 2});
+        mx::eval(pad_2d);
+        const Array ref_slice_aligned = [&] {
+            Array c = mx::contiguous(mx::slice(pad_2d, {0, 1}, {page_rows, d_idx + 1}));
+            mx::eval(c);
+            auto buf = mx::allocator::malloc(c.nbytes());
+            std::memcpy(buf.buffer().raw_ptr(), c.data<void>(), c.nbytes());
+            return Array(std::move(buf), c.shape(), c.dtype());
+        }();
+        const uint64_t nax_before_sref = indexer_detail::indexer_nax_dispatches;
+        const Array ref_slice_keys = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {ref_slice_aligned}, old_counts, page_rows, batch_rows, 0, true);
+        mx::eval(ref_slice_keys);
+        if (expect_nax) {
+            check(indexer_detail::indexer_nax_dispatches == nax_before_sref + 1u,
+                  "score_pages_nax_or_simd must dispatch NAX kernel on ref_slice_aligned");
+        }
+
+        const Array lazy_slice = mx::slice(pad_2d, {0, 1}, {page_rows, d_idx + 1});
+        const Array lazy_slice_copy = mx::copy(mx::slice(pad_2d, {0, 1}, {page_rows, d_idx + 1}));
+        const Array lazy_strided = mx::as_strided(flat_pad, {page_rows, d_idx}, {d_idx, 1}, 1);
+        const Array lazy_strided_copy = mx::copy(mx::as_strided(flat_pad, {page_rows, d_idx}, {d_idx, 1}, 1));
+        check(!indexer_detail::is_bf16_vec4_aligned_2d(lazy_slice, d_idx),
+              "1-BF16 offset lazy Slice must be rejected by vec4 alignment guard");
+        check(!indexer_detail::is_bf16_vec4_aligned_2d(lazy_slice_copy, d_idx),
+              "mx::copy(lazy_slice) must be rejected by recursive Copy alignment guard");
+        check(!indexer_detail::is_bf16_vec4_aligned_2d(lazy_strided, d_idx),
+              "1-BF16 offset lazy AsStrided must be rejected by vec4 alignment guard");
+        check(!indexer_detail::is_bf16_vec4_aligned_2d(lazy_strided_copy, d_idx),
+              "mx::copy(lazy_strided) must be rejected by recursive Copy alignment guard");
+
+        const uint64_t nax_before_lazy = indexer_detail::indexer_nax_dispatches;
+        const Array got_slice = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {lazy_slice}, old_counts, page_rows, batch_rows, 0, true);
+        const Array got_slice_copy = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {lazy_slice_copy}, old_counts, page_rows, batch_rows, 0, true);
+        const Array got_strided = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {lazy_strided}, old_counts, page_rows, batch_rows, 0, true);
+        const Array got_strided_copy = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {lazy_strided_copy}, old_counts, page_rows, batch_rows, 0, true);
+        if (expect_nax) {
+            check(indexer_detail::indexer_nax_dispatches == nax_before_lazy + 4u,
+                  "score_pages_nax_or_simd must dispatch NAX kernel on all four materialized lazy views");
+        }
+        check(memcmp_equal(got_slice, ref_slice_keys),
+              "score_pages_nax_or_simd lazy 1-BF16 Slice must match independent aligned ref at 0 ULP");
+        check(memcmp_equal(got_slice_copy, ref_slice_keys),
+              "score_pages_nax_or_simd mx::copy(lazy_slice) must match independent aligned ref at 0 ULP");
+        check(memcmp_equal(got_strided, ref_keys),
+              "score_pages_nax_or_simd lazy 1-BF16 AsStrided must match independent aligned ref at 0 ULP");
+        check(memcmp_equal(got_strided_copy, ref_keys),
+              "score_pages_nax_or_simd mx::copy(lazy_strided) must match independent aligned ref at 0 ULP");
+
+        // Short page, two-page valid short-tail pass, two-page tail-1-row-short reject,
+        // and >16-page batch reject.
+        const Array short_page = rand_bf16({16, d_idx}, rng, 0.3f);
+        mx::eval(short_page);
+        bool threw = false;
+        try {
+            (void)indexer_detail::score_pages_nax_or_simd(
+                iq, u, {short_page}, old_counts, page_rows, batch_rows, 0, true);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "score_pages_nax_or_simd must reject short page with invalid_argument");
+
+        // Two-page valid short tail (page0=256, page1=44, batch_rows=300) must pass and
+        // match a full two-page reference at 0 ULP. A tail with 43 rows must throw.
+        constexpr int tail_rows = 44;
+        constexpr int two_batch = page_rows + tail_rows;
+        const std::vector<int32_t> oc_two(static_cast<size_t>(q_len), two_batch);
+        const Array old_two = detail::make_int32_array(oc_two.data(), {q_len});
+        const Array p0 = rand_bf16({page_rows, d_idx}, rng, 0.3f);
+        const Array p1_full = rand_bf16({page_rows, d_idx}, rng, 0.3f);
+        const Array p1_tail = mx::contiguous(mx::slice(p1_full, {0, 0}, {tail_rows, d_idx}));
+        const Array p1_short = mx::contiguous(mx::slice(p1_full, {0, 0}, {tail_rows - 1, d_idx}));
+        mx::eval({p0, p1_full, p1_tail, p1_short});
+
+        const Array two_ref = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {p0, p1_full}, old_two, page_rows, two_batch, 0, true);
+        const uint64_t nax_before_tail = indexer_detail::indexer_nax_dispatches;
+        const Array two_got = indexer_detail::score_pages_nax_or_simd(
+            iq, u, {p0, p1_tail}, old_two, page_rows, two_batch, 0, true);
+        if (expect_nax) {
+            check(indexer_detail::indexer_nax_dispatches == nax_before_tail + 1u,
+                  "score_pages_nax_or_simd must dispatch NAX kernel on valid two-page short tail");
+        }
+        check(memcmp_equal(two_got, two_ref),
+              "two-page valid short tail must match full two-page reference at 0 ULP");
+
+        bool threw_tail_short = false;
+        try {
+            (void)indexer_detail::score_pages_nax_or_simd(
+                iq, u, {p0, p1_short}, old_two, page_rows, two_batch, 0, true);
+        } catch (const std::invalid_argument&) {
+            threw_tail_short = true;
+        }
+        check(threw_tail_short,
+              "score_pages_nax_or_simd must reject two-page tail missing one row");
+
+        // 17-page batch (> kIndexerMaxPages) must throw on both NAX and SIMD entry points.
+        std::vector<Array> pages_17(17u, p0);
+        constexpr int batch_17 = 17 * page_rows;
+        const std::vector<int32_t> oc_17(static_cast<size_t>(q_len), batch_17);
+        const Array old_17 = detail::make_int32_array(oc_17.data(), {q_len});
+        bool threw_17_nax = false;
+        try {
+            (void)indexer_detail::score_pages_nax_or_simd(
+                iq, u, pages_17, old_17, page_rows, batch_17, 0, true);
+        } catch (const std::invalid_argument&) {
+            threw_17_nax = true;
+        }
+        check(threw_17_nax,
+              "score_pages_nax_or_simd must reject 17-page batch exceeding kIndexerMaxPages");
+        bool threw_17_simd = false;
+        try {
+            (void)indexer_detail::score_pages_simd(
+                iq, u, pages_17, old_17, page_rows, batch_17, 0);
+        } catch (const std::invalid_argument&) {
+            threw_17_simd = true;
+        }
+        check(threw_17_simd,
+              "score_pages_simd must reject 17-page batch exceeding kIndexerMaxPages");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3097,6 +3432,7 @@ int main() {
     test_hca_q_rms_norm_bits_and_guards();
     test_fused_vha_q_rms_rope_and_gate_mul();
     test_vec_decode_and_indexer_bk32_0ulp();
+    test_indexer_tile_pipeline_and_nax_guards();
 
     mx::synchronize();
 

@@ -27,6 +27,13 @@ inline bool ernie55_vec_decode_enabled() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+inline bool ernie55_indexer_pipe_enabled() {
+    // VESPERFORGE_ERNIE55_INDEXER_PIPE=0 disables one-tile lag evaluation
+    // pipelining in select_mla_dsa_indices for comparison.
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_INDEXER_PIPE");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
 }  // namespace vf::ernie55
 
 namespace vf::ernie55::indexer_detail {
@@ -38,6 +45,31 @@ inline constexpr int kIndexerMaxPages = 16;
 inline constexpr int kRadixMaxChunks = 16;
 
 inline thread_local uint64_t indexer_bk32_dispatches = 0;
+inline thread_local uint64_t indexer_nax_dispatches = 0;
+inline thread_local uint64_t indexer_pipe_lag_evals = 0;
+
+inline void validate_indexer_pages(int d_idx, const std::vector<Array>& page_rows_list,
+                                   int page_rows, int batch_rows) {
+    if ((d_idx % 8) != 0) throw std::invalid_argument("indexer d_idx must be a multiple of 8");
+    if (page_rows <= 0) throw std::invalid_argument("indexer page_rows must be positive");
+    if (page_rows_list.empty()) throw std::invalid_argument("indexer page_rows_list must not be empty");
+    const int64_t needed_pages =
+        (static_cast<int64_t>(batch_rows) + page_rows - 1) / page_rows;
+    if (needed_pages > kIndexerMaxPages) {
+        throw std::invalid_argument("indexer batch_rows exceeds kIndexerMaxPages");
+    }
+    if (static_cast<int64_t>(batch_rows) > static_cast<int64_t>(page_rows_list.size()) * page_rows) {
+        throw std::invalid_argument("indexer batch_rows exceeds page_rows_list capacity");
+    }
+    for (size_t i = 0; i < page_rows_list.size(); ++i) {
+        const int64_t rem = static_cast<int64_t>(batch_rows) - static_cast<int64_t>(i) * page_rows;
+        const int64_t min_rows = std::max<int64_t>(0, std::min<int64_t>(page_rows, rem));
+        if (page_rows_list[i].ndim() != 2 || page_rows_list[i].shape(0) < min_rows ||
+            page_rows_list[i].shape(1) != d_idx) {
+            throw std::invalid_argument("indexer page row capacity is shorter than batch_rows");
+        }
+    }
+}
 
 inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols, int depth = 0) {
     if (depth > 8 ||
@@ -111,11 +143,21 @@ inline std::vector<Array> bind_pages(std::vector<Array> args, const std::vector<
 }
 
 inline Array score_pages_simd_bk32(const Array& iq, const Array& u, const std::vector<Array>& page_rows_list,
-                                   const Array& old_counts, int page_rows, int batch_rows, int batch_base_idx) {
+                                   const Array& old_counts, int page_rows, int batch_rows, int batch_base_idx,
+                                   bool pages_verified_aligned = false) {
     const int q_len = iq.shape(0), h_idx = iq.shape(1), d_idx = iq.shape(2);
+    std::vector<Array> safe_pages;
+    const std::vector<Array>* bound_pages = &page_rows_list;
+    if (!pages_verified_aligned) {
+        safe_pages.reserve(page_rows_list.size());
+        for (const Array& p : page_rows_list) {
+            safe_pages.push_back(materialize_bf16_vec4_aligned_2d(p, d_idx));
+        }
+        bound_pages = &safe_pages;
+    }
     const std::array<int32_t, 4> pvals{q_len, batch_rows, batch_base_idx, page_rows};
     auto args = bind_pages({mx::contiguous(iq), mx::contiguous(u), old_counts, make_i32_arr(pvals.data(), {4})},
-                           page_rows_list, kIndexerMaxPages);
+                           *bound_pages, kIndexerMaxPages);
     static const auto bk32_kernel = vf::metal_kernel(
         "vf_ernie55_indexer_paged_simd_bk32",
         paged_inputs("page", 4, {"iq", "u", "old_counts", "params"}, kIndexerMaxPages), {"keys"},
@@ -214,46 +256,36 @@ inline Array score_pages_simd(const Array& iq, const Array& u, const std::vector
     const int q_len = iq.shape(0), h_idx = iq.shape(1), d_idx = iq.shape(2);
     if (q_len == 0) return mx::zeros({0, batch_rows}, mx::uint32);
     if (batch_rows == 0) return mx::zeros({q_len, 0}, mx::uint32);
-    if ((d_idx % 8) != 0) throw std::invalid_argument("indexer d_idx must be a multiple of 8");
-    if (page_rows <= 0) throw std::invalid_argument("indexer page_rows must be positive");
-    if (page_rows_list.empty()) throw std::invalid_argument("indexer page_rows_list must not be empty");
-    if (static_cast<int64_t>(batch_rows) > static_cast<int64_t>(page_rows_list.size()) * page_rows) {
-        throw std::invalid_argument("indexer batch_rows exceeds page_rows_list capacity");
-    }
-    for (size_t i = 0; i < page_rows_list.size(); ++i) {
-        const int64_t rem = static_cast<int64_t>(batch_rows) - static_cast<int64_t>(i) * page_rows;
-        const int64_t min_rows = std::max<int64_t>(0, std::min<int64_t>(page_rows, rem));
-        if (page_rows_list[i].ndim() != 2 || page_rows_list[i].shape(0) < min_rows ||
-            page_rows_list[i].shape(1) != d_idx) {
-            throw std::invalid_argument("indexer page row capacity is shorter than batch_rows");
+    validate_indexer_pages(d_idx, page_rows_list, page_rows, batch_rows);
+    bool all_aligned = true;
+    for (const Array& p : page_rows_list) {
+        if (!is_bf16_vec4_aligned_2d(p, d_idx)) {
+            all_aligned = false;
+            break;
         }
     }
-    bool use_bk32 = ernie55_vec_decode_enabled() &&
-                    mx::default_device() == mx::Device::gpu &&
-                    h_idx > 0 &&
-                    d_idx > 0 && d_idx <= 128 &&
-                    page_rows_list.size() <= static_cast<size_t>(kIndexerMaxPages) &&
-                    (static_cast<size_t>(h_idx) * 32u * sizeof(float) +
-                     32u * static_cast<size_t>(d_idx + 8) * 2u <= 28672u);
+    const bool use_bk32 = all_aligned &&
+                          ernie55_vec_decode_enabled() &&
+                          mx::default_device() == mx::Device::gpu &&
+                          h_idx > 0 &&
+                          d_idx > 0 && d_idx <= 128 &&
+                          (static_cast<size_t>(h_idx) * 32u * sizeof(float) +
+                           32u * static_cast<size_t>(d_idx + 8) * 2u <= 28672u);
     if (use_bk32) {
-        for (const Array& p : page_rows_list) {
-            if (!is_bf16_vec4_aligned_2d(p, d_idx)) {
-                use_bk32 = false;
-                break;
-            }
-        }
-    }
-    if (use_bk32) {
-        return score_pages_simd_bk32(iq, u, page_rows_list, old_counts, page_rows, batch_rows, batch_base_idx);
+        return score_pages_simd_bk32(iq, u, page_rows_list, old_counts, page_rows, batch_rows, batch_base_idx, true);
     }
     std::vector<Array> safe_pages;
-    safe_pages.reserve(page_rows_list.size());
-    for (const Array& p : page_rows_list) {
-        safe_pages.push_back(materialize_bf16_vec4_aligned_2d(p, d_idx));
+    const std::vector<Array>* bound_pages = &page_rows_list;
+    if (!all_aligned) {
+        safe_pages.reserve(page_rows_list.size());
+        for (const Array& p : page_rows_list) {
+            safe_pages.push_back(materialize_bf16_vec4_aligned_2d(p, d_idx));
+        }
+        bound_pages = &safe_pages;
     }
     const std::array<int32_t, 4> pvals{q_len, batch_rows, batch_base_idx, page_rows};
     auto args = bind_pages({mx::contiguous(iq), mx::contiguous(u), old_counts, make_i32_arr(pvals.data(), {4})},
-                           safe_pages, kIndexerMaxPages);
+                           *bound_pages, kIndexerMaxPages);
     static const auto simd_kernel = vf::metal_kernel(
         "vf_ernie55_indexer_paged_simd",
         paged_inputs("page", 4, {"iq", "u", "old_counts", "params"}, kIndexerMaxPages), {"keys"},
@@ -341,6 +373,9 @@ inline Array score_pages_nax_or_simd(const Array& iq, const Array& u, const std:
                                      const Array& old_counts, int page_rows, int batch_rows,
                                      int batch_base_idx, bool allow_nax) {
     const int q_len = iq.shape(0), h_idx = iq.shape(1), d_idx = iq.shape(2);
+    if (q_len == 0) return mx::zeros({0, batch_rows}, mx::uint32);
+    if (batch_rows == 0) return mx::zeros({q_len, 0}, mx::uint32);
+    validate_indexer_pages(d_idx, page_rows_list, page_rows, batch_rows);
     if (!allow_nax || q_len <= 16 || d_idx != 128 || iq.dtype() != mx::bfloat16 ||
         mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available()) {
         return score_pages_simd(iq, u, page_rows_list, old_counts, page_rows, batch_rows, batch_base_idx);
@@ -429,9 +464,26 @@ inline Array score_pages_nax_or_simd(const Array& iq, const Array& u, const std:
         #endif
         )metal",
         "#if __METAL_VERSION__ >= 400\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n#endif\n");
+    bool all_aligned = true;
+    for (const Array& p : page_rows_list) {
+        if (!is_bf16_vec4_aligned_2d(p, d_idx)) {
+            all_aligned = false;
+            break;
+        }
+    }
+    std::vector<Array> safe_pages;
+    const std::vector<Array>* bound_pages = &page_rows_list;
+    if (!all_aligned) {
+        safe_pages.reserve(page_rows_list.size());
+        for (const Array& p : page_rows_list) {
+            safe_pages.push_back(materialize_bf16_vec4_aligned_2d(p, d_idx));
+        }
+        bound_pages = &safe_pages;
+    }
     const std::array<int32_t, 4> pvals{q_len, batch_rows, batch_base_idx, page_rows};
     auto args = bind_pages({mx::contiguous(iq), mx::contiguous(u), old_counts, make_i32_arr(pvals.data(), {4})},
-                           page_rows_list, kIndexerMaxPages);
+                           *bound_pages, kIndexerMaxPages);
+    ++indexer_nax_dispatches;
     return nax_kernel(args, {{q_len, batch_rows}}, {mx::uint32},
                       {((batch_rows + 63) / 64) * 128, (q_len + 63) / 64, 1}, {128, 1, 1},
                       {{"H_IDX", h_idx}}, std::nullopt, false, {})[0];
