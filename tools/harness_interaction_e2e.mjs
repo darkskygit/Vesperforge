@@ -3382,9 +3382,9 @@ children = [
     const kept = async () => (await api(imageReceipts)).flatMap(row => row.attachments).find(image => image.meta.ordinal === ordinal)?.pinned;
     await click("global:tab", "image-studio/gallery");
     await openStudioImage(ordinal);
-    await until("the image of a task shows its number", () => hasText(`#${ordinal}`));
     const viewed = async () => (await api(`${studio}/view-state`)).live_state.image;
     const viewerReady = async ref => (await viewed()).ref === ref && await hasText(ref) && await hit("view:stage_image");
+    await until("the image of a task shows its number", () => viewerReady(`#${ordinal}`));
     const next = (await viewed()).navigation.next;
     check(Boolean(next) && next !== `#${ordinal}`, "Viewer has an older image in Gallery order");
     await key("ArrowRight", "ArrowRight", 39);

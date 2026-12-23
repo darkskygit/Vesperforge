@@ -402,7 +402,6 @@ function* editWorkbench(data, args, caller) {
   const undo = pushStageUndo(before, data.workbench.stage.rev, args.op === "remove_part" ? "Remove part" : "Remove adapter")
   return { ...result, content: JSON.stringify({ message: result.content, undo }), undo }
 }
-
 function* editLibrary(data, args, caller) {
   const applied = function* (target, path, value) {
     return yield* saveTool(data, { target, path, [target]: value }, caller)
@@ -492,7 +491,6 @@ function* editLibrary(data, args, caller) {
   const mountIdValue = freshId(slot.id, id => (asset.slots ?? []).some(mount => mountId(mount) === id))
   return yield* applied(target, path, { slots: [{ slot_id: slot.id, mount_id: mountIdValue }] })
 }
-
 function* toolCall(name, args, caller, sessionUid = null) {
   if (!args || typeof args !== "object" || Array.isArray(args)) fail("Expected tool arguments")
   const activeSession = typeof sessionUid === "string" && sessionUid.trim() ? sessionUid.trim() : null
@@ -535,37 +533,40 @@ function* toolCall(name, args, caller, sessionUid = null) {
     default: fail(`Unknown Image Studio tool '${name}'`)
   }
 }
-
 // Finish a document read before starting the next mutation. A batch can
 // update several collections, which the worker reads with separate RPCs.
 const queue = []
 const changedTools = new Set(["studio.save", "studio.delete", "studio.workbench"])
 let running = false
 let refreshQueued = false
-
 function runNext() {
-  if (running) return
-  if (!queue.length && !refreshQueued) return
+  if (running || (!queue.length && !refreshQueued)) return
   running = true
   if (!queue.length) {
     refreshQueued = false
-    drive(refreshViews(), () => {
+    return drive(refreshViews(), () => {
       running = false
       runNext()
     })
-    return
   }
   const task = queue.shift()
   drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
-    emit({ id: task.id, result: { is_error: false, ...result } })
-    running = false
-    if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
+    const needsRefresh = (changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
       !["open", "open_drawer", "close_drawer", "focus_image", "open_change", "show_changes", "fill_preview", "fill_dismiss",
-        "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
-    runNext()
+        "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)
+    const finish = () => {
+      emit({ id: task.id, result: { is_error: false, ...result } })
+      running = false
+      runNext()
+    }
+    if (needsRefresh && task.caller === "ui") {
+      refreshQueued = false
+      return drive(refreshViews(), finish)
+    }
+    if (needsRefresh) refreshQueued = true
+    finish()
   })
 }
-
 exports.service = ({ id, method, params, result, error }) => {
   if (!method) {
     acceptReply(id, result, error)

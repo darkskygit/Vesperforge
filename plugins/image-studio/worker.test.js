@@ -289,10 +289,10 @@ function mock(method, params) {
   throw new Error(`Unexpected RPC ${method}`)
 }
 host.send = message => fixture.frames.push(JSON.parse(message))
-function drain() {
+function drain(pauseBefore = () => false) {
   const responses = {}
   let iterations = 0
-  while (fixture.frames.length) {
+  while (fixture.frames.length && !pauseBefore(fixture.frames[0])) {
     assert(++iterations < 1000, "Host requests did not settle")
     const frame = fixture.frames.shift()
     if (!frame.method) {
@@ -809,6 +809,45 @@ test("queued writes serialize and workbench is never available to agents", () =>
   const results = drain()
   assert(!results[first].is_error && !results[second].is_error)
   eq(fixture.collections.workbench.stage.value.run_positive,"Second")
+})
+test("UI writes publish the refreshed workbench before replying while agent writes reply first", () => {
+  reset()
+  wb("prompt", { value: "Harbor at dawn" })
+  const isPlan = frame => frame.method === "vf.image.plan"
+  const publishes = entity => frame => frame.method === "state.publish" && frame.params.entity_id === entity
+  const add = start("workbench", { op: "set_adapter", file: "mix.safetensors", value: { enabled: true } }, "ui")
+  const duringPlan = drain(isPlan)
+  const plan = fixture.frames[0]
+  const beforeWorkbench = drain(publishes("workbench"))
+  const workbench = fixture.frames[0]
+  const beforeDetail = drain(publishes("detail"))
+  const afterRefresh = drain()
+  assert(isPlan(plan), "Expected a deferred image plan")
+  assert(workbench.params.state.adapter_rows.some(row => row.file === "mix.safetensors" && row.enabled))
+  assert(!duringPlan[add] && !beforeWorkbench[add] && !beforeDetail[add], "UI write replied before publishing its views")
+  eq(afterRefresh[add], { is_error: false, content: "Updated workbench" })
+
+  const edit = start("workbench", { op: "prompt", value: "Harbor under rain" }, "ui")
+  eq(drain(isPlan)[edit], undefined)
+  const failedPlan = fixture.frames.shift()
+  assert(isPlan(failedPlan))
+  const queuedRead = start("read", { section: "recipes" })
+  exports.service({ id: failedPlan.id, error: { message: "Image planning unavailable" } })
+  eq(drain(publishes("counts"))[edit], undefined)
+  assert(fixture.state.workbench.issues.some(row => row.message === "Image planning unavailable"))
+  const failedPublish = fixture.frames.shift()
+  assert(publishes("counts")(failedPublish))
+  exports.service({ id: failedPublish.id, error: { message: "View publication unavailable" } })
+  const recovered = drain()
+  eq(recovered[edit], { is_error: false, content: "Updated workbench" })
+  eq(recovered[queuedRead].is_error, false)
+
+  const agent = start("save", { target: "recipe", recipe: { name: "Harbor study" } }, "agent")
+  const beforePlan = drain(isPlan)
+  const agentPlan = fixture.frames[0]
+  drain()
+  assert(isPlan(agentPlan))
+  eq(beforePlan[agent].is_error, false)
 })
 test("Gallery pages older image receipts without mutating the live first page", () => {
   reset()
