@@ -314,6 +314,161 @@ fn a_local_batch_control_keeps_both_images_in_comparison() {
     assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::SubmitGlobalPluginTask { tool, args, .. }
         if tool == "export" && args["keys"] == json!(["r1", "r2"]))));
     assert!(selected(&app).is_empty(), "running a batch consumes the selected rows");
+    assert_eq!(local(&app, "compare"), false);
+}
+
+#[test]
+fn a_local_batch_stage_scrolls_once_and_returns_only_from_its_landing() {
+    for (size, touch, start) in [((1440.0, 900.0), false, 1800.0),
+        ((390.0, 844.0), true, 1688.0), ((1440.0, 350.0), false, 60.0)]
+    {
+        let mut sections = list(json!({"layout":{"kind":"justified_rows","target_height_px":180},
+            "group_by":"$item.group","selection_id":"picks","selection_bar":[{
+                "kind":"button","label":"Compare","variant":"ghost","selected":"$local.show == true && len($item.keys) >= 2",
+                "disabled":"len($item.keys) < 2",
+                "action":{"kind":"set_local","key":"show","value":"!$local.show","scroll_to":"picks"}
+            }]}));
+        sections.as_array_mut().unwrap().insert(0, json!({"kind":"section","when":"$local.show == true","children":[
+            {"kind":"stage","images_expr":"null","selection_list":"picks","anchor_id":"picks"}
+        ]}));
+        sections.as_array_mut().unwrap().insert(0, json!({"kind":"section","title":"Filter","children":[
+            {"kind":"input","value":"$local.filters.q","placeholder":"Search","on_submit":set("search")}
+        ]}));
+        let mut app = catalog(sections, touch);
+        let mut items = rows(0..120);
+        for row in &mut items { row["group"] = json!("Current"); }
+        answer(&mut app, size, json!({"items":items,"total":120}));
+        frame(&mut app, size);
+        let pick = |app: &mut VfWebApp, key| app.toggle_query_selection(&format!("s2/0/row/r{key}"));
+        let compare = |app: &mut VfWebApp| click(app, size, "view:button", "s2/0/selection/0");
+        let tint = |scene: SceneFrame| scene.commands.into_iter().chain(scene.overlay).find_map(|cmd| match cmd {
+            DrawCommand::Text { text, color, .. } if text == "Compare" => Some(color),
+            _ => None,
+        });
+        pick(&mut app, 0);
+        pick(&mut app, 1);
+        app.global.scroll = start;
+        let off = tint(frame(&mut app, size).0).unwrap_or_else(|| panic!("{size:?}: batch button before opening"));
+        compare(&mut app);
+        frame(&mut app, size);
+        let open = frame(&mut app, size).0;
+        if size.1 > 350.0 {
+            assert_ne!(tint(open).unwrap_or_else(|| panic!("{size:?}: batch button at landing")), off, "{size:?}: selected ink");
+        }
+        let landed = app.global.scroll;
+        assert!((landed - start).abs() > 2.0, "{size:?}: scroll remained at {start}");
+        assert!(app.page_interaction.scroll_target.is_none());
+        let stage = app.page_frame.stages.values().next().unwrap().rect;
+        let viewport = app.scroll_router_regions.iter().find(|region| region.id.as_str() == "global_stage").unwrap().rect;
+        let toolbar = if touch { 44.0 } else { 32.0 };
+        assert!(stage.y - toolbar >= viewport.y && stage.bottom() <= viewport.bottom(), "{size:?}: {stage:?} {viewport:?}");
+
+        if size.1 > 350.0 {
+            compare(&mut app);
+        } else {
+            assert!(app.escape_query_layer(&mut Vec::new()));
+        }
+        assert_eq!(app.global.scroll, start);
+        compare(&mut app);
+        frame(&mut app, size);
+        frame(&mut app, size);
+        app.global.scroll = 12.0;
+        assert!(app.escape_query_layer(&mut Vec::new()));
+        assert_eq!(app.global.scroll, 12.0);
+        assert_eq!(app.plugin_views.queries["s2/0"].selected.len(), 2);
+        assert_eq!(local(&app, "show"), false);
+        assert!(app.escape_query_layer(&mut Vec::new()));
+        assert!(app.plugin_views.queries["s2/0"].selected.is_empty());
+
+        pick(&mut app, 0);
+        pick(&mut app, 1);
+        compare(&mut app);
+        frame(&mut app, size);
+        frame(&mut app, size);
+        pick(&mut app, 1);
+        let hidden = frame(&mut app, size).0;
+        let y = app.page_frame.collection_viewports["s2/0"].1;
+        assert!(app.page_frame.stages.is_empty() && !shows(&hidden, "Wipe"));
+        assert_eq!(local(&app, "show"), true);
+        app.state.set_local_value(ADDRESS, "show", json!(false));
+        frame(&mut app, size);
+        assert_eq!(app.page_frame.collection_viewports["s2/0"].1, y, "hidden stage occupies zero height");
+        app.state.set_local_value(ADDRESS, "show", json!(true));
+        let scroll = app.global.scroll;
+        pick(&mut app, 1);
+        frame(&mut app, size);
+        assert!(!app.page_frame.stages.is_empty());
+        assert_eq!(app.global.scroll, scroll);
+        pick(&mut app, 0);
+        pick(&mut app, 1);
+        assert_eq!(local(&app, "show"), false);
+        assert!(app.page_interaction.local_scroll.is_none());
+        pick(&mut app, 0);
+        pick(&mut app, 1);
+        compare(&mut app);
+        frame(&mut app, size);
+        pick(&mut app, 1);
+        frame(&mut app, size);
+        let scroll = app.global.scroll;
+        assert!(app.escape_query_layer(&mut Vec::new()));
+        assert!(app.plugin_views.queries["s2/0"].selected.is_empty());
+        assert_eq!(local(&app, "show"), false);
+        assert_eq!(app.global.scroll, scroll);
+        assert!(app.page_interaction.local_scroll.is_none());
+
+        pick(&mut app, 0);
+        pick(&mut app, 1);
+        compare(&mut app);
+        app.state.set_local_value(ADDRESS, "filters", json!({"q":"new"}));
+        frame(&mut app, size);
+        assert_eq!(local(&app, "show"), false);
+        assert!(app.plugin_views.queries["s2/0"].selected.is_empty());
+    }
+}
+
+#[test]
+fn escape_clears_selection_when_refresh_leaves_one_available_image() {
+    let mut app = loaded(json!({"selection_bar":[{
+        "kind":"button","label":"Batch","selected":"$local.show == true && len($item.hashes) >= 2",
+        "action":{"kind":"set_local","key":"show","value":"!$local.show"}
+    }]}), false, SIZE, rows([0, 1]));
+    for key in ["r0", "r1"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
+    click(&mut app, SIZE, "view:button", "s0/0/selection/0");
+    assert_eq!(local(&app, "show"), true);
+    refresh(&mut app);
+    answer(&mut app, SIZE, json!({"items":rows([0]),"total":2,"next_cursor":"next"}));
+    frame(&mut app, SIZE);
+    assert_eq!(selected(&app), ["r0", "r1"]);
+    app.global.scroll = 12.0;
+    app.page_interaction.local_scroll = Some(crate::view_renderer::LocalScroll {
+        instance: ADDRESS.into(), key:"show".into(), before: [80.0, 0.0], landed: Some((false, 12.0)),
+    });
+    assert!(app.escape_query_layer(&mut Vec::new()));
+    assert!(selected(&app).is_empty());
+    assert_eq!(local(&app, "show"), false);
+    assert_eq!(app.global.scroll, 12.0);
+    assert!(app.page_interaction.local_scroll.is_none());
+}
+
+#[test]
+fn leaving_a_collection_drops_its_selection_and_batch_switch() {
+    let mut app = loaded(json!({"selection_bar":[
+        {"kind":"button","label":"Batch","action":{"kind":"set_local","key":"show","value":"!$local.show"}}
+    ]}), false, SIZE, rows(0..5));
+    let route = app.global.route.clone();
+    for key in ["r0", "r1"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
+    click(&mut app, SIZE, "view:button", "s0/0/selection/0");
+    assert_eq!(local(&app, "show"), true);
+    app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:Some("r0".into()) }));
+    assert!(app.plugin_views.queries.is_empty());
+    assert_eq!(local(&app, "show"), false);
+    app.set_global_route(route);
+    answer(&mut app, SIZE, json!({"items":rows(0..5),"total":5}));
+    frame(&mut app, SIZE);
+    for key in ["r0", "r1"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
+    assert_eq!(local(&app, "show"), false);
+    assert!(app.escape_query_layer(&mut Vec::new()));
+    assert!(selected(&app).is_empty());
 }
 
 #[test]

@@ -1885,7 +1885,7 @@ impl VfWebApp {
         self.discard_pending_tree_write();
         self.close_tree();
         self.global.pending_compose = None;
-        self.plugin_views.queries.clear();
+        self.clear_plugin_queries();
         self.state.fence_stream(status);
     }
 
@@ -2036,6 +2036,7 @@ impl VfWebApp {
         if self.state.session.as_ref().is_none_or(|session| {
             session.uid != snap.session.uid || session.workspace_root != snap.session.workspace_root
         }) {
+            self.clear_plugin_queries();
             self.plugin_views.change_scope(&self.state);
             self.reset_page_interaction_for_address();
         }
@@ -2501,6 +2502,7 @@ impl VfWebApp {
         if self.state.session.as_ref().is_none_or(|session| {
             session.uid != snap.addr.session || snap.workspace.as_ref().is_some_and(|workspace| workspace != &session.workspace_root)
         }) {
+            self.clear_plugin_queries();
             self.plugin_views = Default::default();
             self.page_interaction = PageInteraction::default();
             self.page_frame = PageFrame::default();
@@ -3465,6 +3467,7 @@ impl VfWebApp {
         self.panels.drawer_left_open = false;
         self.peek_stream = None;
         self.reset_viewer();
+        self.clear_plugin_queries();
         self.plugin_views.address_loading();
         self.reset_page_interaction_for_address();
         self.snap_motion();

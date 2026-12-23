@@ -286,7 +286,12 @@ pub enum ViewAction {
         then_open: Option<OpenTarget>,
     },
     Run { tool: String, args: RunArgs, summary: String },
-    SetLocal { key: String, value: Option<String> },
+    SetLocal {
+        key: String,
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_to: Option<String>,
+    },
     Open { target: OpenTarget },
     ScrollTo { target: String },
     Compose {
@@ -512,6 +517,8 @@ pub enum ViewNode {
         when: Option<String>,
     },
     Stage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
         images_expr: String,
         selection_list: Option<String>,
         #[serde(default)]
@@ -622,6 +629,8 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disabled: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<ViewAction>,
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<String>,
@@ -635,7 +644,8 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default(
 impl ViewNode {
     pub fn anchor_id(&self) -> Option<&str> {
         match self {
-            Self::Section { anchor_id, .. } | Self::Field { anchor_id, .. } | Self::Item { anchor_id, .. } => anchor_id.as_deref(),
+            Self::Section { anchor_id, .. } | Self::Field { anchor_id, .. } | Self::Item { anchor_id, .. }
+            | Self::Stage { anchor_id, .. } => anchor_id.as_deref(),
             _ => None,
         }
     }
@@ -1058,7 +1068,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             action(on_submit, "on_submit")?;
             if let Some(change) = on_change { action(change, "on_change")?; }
         }
-        ViewNode::Button { label, primary, variant, icon, disabled, action: click, menu_actions, .. } => {
+        ViewNode::Button { label, primary, variant, icon, disabled, selected, action: click, menu_actions, .. } => {
             check_menu(menu_actions, &format!("{path}/menu_actions"), depth + 1, counts, tools)?;
             text(Some(label), "label")?;
             if *primary && *variant == ButtonVariant::Ghost {
@@ -1067,6 +1077,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             if icon.as_deref().is_some_and(|name| !BUTTON_ICONS.contains(&name)) {
                 return Err(invalid(&format!("{path}/icon"), "unknown button icon"));
             }
+            if let Some(expr) = selected { binding(expr, "selected")?; }
             if let Some(expr) = disabled { binding(expr, "disabled")?; }
             if (*primary || *variant == ButtonVariant::Primary) && std::mem::replace(&mut counts.1, true) {
                 return Err(invalid(&format!("{path}/primary"), "only one primary button is allowed"));
@@ -1131,8 +1142,12 @@ fn check_action(action: &ViewAction, path: &str, tools: &impl Fn(&str) -> (bool,
             if target.trim().is_empty() { return Err(invalid(&format!("{path}/target"), "expected an anchor id")); }
             text(target, "target")
         }
-        ViewAction::SetLocal { key, value } => {
+        ViewAction::SetLocal { key, value, scroll_to } => {
             if key.trim().is_empty() { return Err(invalid(&format!("{path}/key"), "expected a local key")); }
+            if let Some(target) = scroll_to {
+                if target.trim().is_empty() { return Err(invalid(&format!("{path}/scroll_to"), "expected an anchor id")); }
+                text(target, "scroll_to")?;
+            }
             value.as_deref().map_or(Ok(()), |s| expr(s, "value"))
         }
         ViewAction::Compose { text: value, attachments } => {

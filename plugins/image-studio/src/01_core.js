@@ -5,7 +5,6 @@ const MAX_IMAGES = 16
 const NONE = ""
 const COLLECTIONS = ["slots", "adapters", "blocks", "recipes", "subjects", "workbench"]
 const EMPTY_RECIPE = { id: null, name: "Untitled", slots: [], defaults: {}, params: {} }
-
 function fail(message) { throw new Error(message) }
 function clone(value) { return JSON.parse(JSON.stringify(value)) }
 function owns(value, key) { return Object.prototype.hasOwnProperty.call(value, key) }
@@ -26,7 +25,6 @@ function utf8Size(value) {
   }
   return size
 }
-
 function draftKey(id) { return `draft-${id ?? "-untitled"}` }
 function activeRecipe(data) {
   const id = data.workbench?.stage ? data.workbench.stage.value?.active_recipe_id : data.workbench?.active?.value?.recipe_id
@@ -206,7 +204,6 @@ function imageSize(params, model) {
   }
   return undefined
 }
-
 function assignFields(current, patch, fields) {
   for (const key of fields) if (owns(patch, key)) current[key] = patch[key]
   return current
@@ -321,7 +318,6 @@ function findOrCreate(data, input, collection, name) {
   const id = freshId(/^[a-z0-9][a-z0-9_-]{0,57}$/.test(path) ? path : slug(name), id => owns(data[collection], id))
   return { id, path: name, doc: null }
 }
-
 function checkMounts(data, mounts, recipe, owner = null, ancestors = [], parent = "") {
   if (!Array.isArray(mounts)) fail("Slots must be a list")
   const ids = new Set()
@@ -429,13 +425,11 @@ function checkUndoSnapshot(mutation, change) {
   const records = changeRecords(reservedId, change.path, change.lines, "agent", mutation.undoOps(), Number.MAX_SAFE_INTEGER)
   if (!records) fail(UNDO_TOO_LARGE)
 }
-
 function randomSeed(random = Math.random) {
   return Math.floor(random() * 0x200000) * 0x100000000 + Math.floor(random() * 0x100000000)
 }
 
 const RPC = { next: 0, pending: new Map() }
-
 function emit(frame) { host.send(JSON.stringify({ jsonrpc: "2.0", ...frame })) }
 function rpc(method, params) { return { method, params } }
 function drive(iterator, done, value, error) {

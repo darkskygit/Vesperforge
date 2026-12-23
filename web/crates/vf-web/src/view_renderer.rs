@@ -109,6 +109,13 @@ impl InputKind {
     }
 }
 
+pub(crate) struct LocalScroll {
+    pub instance: String,
+    pub key: String,
+    pub before: [f32; 2],
+    pub landed: Option<(bool, f32)>,
+}
+
 #[derive(Default)]
 pub(crate) struct PageInteraction {
     pub stages: BTreeMap<String, StageState>,
@@ -117,6 +124,7 @@ pub(crate) struct PageInteraction {
     pub strip_offsets: BTreeMap<String, f32>,
     pub picker: Option<PickerState>,
     pub scroll_target: Option<(String, Option<u64>)>,
+    pub local_scroll: Option<LocalScroll>,
     pub menu: Option<String>,
     pub menu_scroll: f32,
     pub menu_query: String,
@@ -219,7 +227,7 @@ pub(crate) struct PageFrame {
     pub picker_scroll: Option<(Rect, f32)>,
     pub picker_group_scroll: Option<(Rect, f32)>,
     pub picker_multiple: bool,
-    pub scroll_target: Option<(f32, bool)>,
+    pub scroll_target: Option<(f32, bool, bool)>,
     pub scroll_expand: Option<(String, String)>,
     pub actions: Vec<ViewButtonAction>,
     pub queries: Vec<QueryPlan>,
@@ -228,6 +236,7 @@ pub(crate) struct PageFrame {
     pub drawer_scroll: Option<(Rect, f32)>,
     pub category_scroll: Option<(Rect, f32, bool)>,
     pub batch_lists: BTreeSet<String>,
+    pub inactive_batch_switches: BTreeMap<String, BTreeSet<String>>,
     pub drawer_open: bool,
     pub narrow_detail: bool,
     pub collection_viewports: BTreeMap<String, (Rect, f32, f32, Option<usize>, f32)>,
@@ -384,7 +393,7 @@ fn clone_page_frame(s: &PageFrame) -> PageFrame {
         scroll_target: None, scroll_expand: None,
         queries: Vec::new(), collection_viewports: BTreeMap::new(),
         inspector_resize: None, drawer_key: None, drawer_scroll: None, category_scroll: None,
-        batch_lists: BTreeSet::new(), drawer_open: false, narrow_detail: false,
+        batch_lists: BTreeSet::new(), inactive_batch_switches: BTreeMap::new(), drawer_open: false, narrow_detail: false,
         actions: s.actions.clone(), busy: s.busy, choice_scroll: s.choice_scroll, live_choice: s.live_choice,
         sidebar_scroll: s.sidebar_scroll, footer: s.footer, overflow: None,
         first_visible: s.first_visible.clone(), anchor_position: s.anchor_position, receipts: s.receipts, scroll_y: s.scroll_y,
@@ -1604,16 +1613,22 @@ impl Draw<'_, '_> {
     fn mark_scroll_target(&mut self, node: &ViewNode, rect: Rect, item: Option<&Value>) {
         let Some((target, until)) = &self.page.interaction.scroll_target else { return; };
         if !node.anchor_id().is_some_and(|id| self.text(id, item) == *target) { return; }
+        let stage = matches!(node, ViewNode::Stage { .. });
         if until.is_some() {
-            ui::menu::menu_row(self.scene, self.pal, rect, "", true, 0.0);
+            if !stage { ui::menu::menu_row(self.scene, self.pal, rect, "", true, 0.0); }
         } else if self.frame.scroll_target.is_none() {
-            self.frame.scroll_target = Some((rect.y + rect.h * 0.5 - self.body.y - self.body.h * 0.5, self.query_sidebar));
+            let delta = if rect.h + 16.0 > self.body.h {
+                rect.y - self.body.y - 8.0
+            } else {
+                rect.y + rect.h * 0.5 - self.body.y - self.body.h * 0.5
+            };
+            self.frame.scroll_target = Some((delta, self.query_sidebar, stage));
         }
     }
 
     fn node(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, metrics: RowMetrics) -> f32 {
         if !self.visible(node, item) { return 0.0; }
-        self.mark_scroll_target(node, rect, item);
+        if !matches!(node, ViewNode::Stage { .. }) { self.mark_scroll_target(node, rect, item); }
         match node {
             ViewNode::List { query: Some(_), .. } => self.collection(node, rect, id, metrics),
             ViewNode::List { source, layout, key, empty, group_by, group_meta, surface, template, templates, .. } => {
@@ -2354,7 +2369,7 @@ impl Draw<'_, '_> {
             self.menu = Some(ChoiceMenu {
                 rect: Rect { x: rect.right() - width, y, w: width, ..rect },
                 id: id.into(), rows: Vec::new(), controls,
-                action: ViewAction::SetLocal { key: String::new(), value: None },
+                action: ViewAction::SetLocal { key: String::new(), value: None, scroll_to: None },
                 value: Value::Null, multiple: false, clearable: false, enabled: true,
                 footer: Vec::new(), item: item.cloned(), search: false,
             });
@@ -2364,7 +2379,7 @@ impl Draw<'_, '_> {
     fn action_controls(&self, actions: &[ViewActionItem], id: &str, item: Option<&Value>) -> Vec<(String, ViewNode)> {
         actions.iter().enumerate().filter(|(_, entry)| self.test(entry.when.as_deref(), item, true))
             .map(|(i, entry)| (format!("{id}/{i}"), ViewNode::Button {
-                label: entry.label.clone(), disabled: entry.disabled.clone(), action: Some(entry.action.clone()),
+                label: entry.label.clone(), disabled: entry.disabled.clone(), selected: None, action: Some(entry.action.clone()),
                 primary: false, variant: ButtonVariant::Ghost, icon: None, when: None, menu_actions: Vec::new(),
             })).collect()
     }
@@ -2461,7 +2476,7 @@ impl Draw<'_, '_> {
                 let icon = (!matches!(placement, ControlPlacement::Menu)).then_some(IconId::More);
                 if enabled { self.control_menu(rect, &id, controls, item, icon, false); }
             }
-            ViewNode::Button { label, action, primary, variant, icon, disabled, menu_actions, .. } => {
+            ViewNode::Button { label, action, primary, variant, icon, disabled, selected, menu_actions, .. } => {
                 let Some(action) = action else { return };
                 let primary = *primary || *variant == ButtonVariant::Primary;
                 let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, _)|
@@ -2492,6 +2507,7 @@ impl Draw<'_, '_> {
                     else if icon.is_some() || *variant == ButtonVariant::Ghost { ButtonKind::Ghost }
                     else { ButtonKind::Secondary };
                 let mut style = kind.style().disabled(!enabled);
+                style.selected = self.test(selected.as_deref(), item, false);
                 let dismiss = matches!(placement, ControlPlacement::Notice)
                     && matches!(label.trim().to_ascii_lowercase().as_str(), "dismiss" | "close" | "hide" | "cancel");
                 if kind == ButtonKind::Ghost && icon.is_none() && !primary && !id.starts_with("footer/secondary/") && !dismiss {
@@ -2503,7 +2519,7 @@ impl Draw<'_, '_> {
                 if matches!(placement, ControlPlacement::Menu) {
                     let w = if controls.is_empty() { 0.0 } else { ui::row::options_width(touch) };
                     ui::row::choice_menu_row(self.scene, pal, self.measure, Rect { w: rect.w - w, ..rect },
-                        &label, None, (enabled && hittable).then_some(ButtonHit::new("view:button", id)), false);
+                        &label, None, (enabled && hittable).then_some(ButtonHit::new("view:button", id)), style.selected);
                     self.control_menu(Rect { x: rect.right() - w, w, ..rect }, &menu_id, controls, item, Some(IconId::ChevDown), false);
                     return;
                 }

@@ -106,7 +106,6 @@ function* lineageSource(image, scope) {
 function receiptPosition(row) {
   return { before_ms: row.created_ms, before_node_id: row.call_node_id ?? 0, before_task_id: row.task_id }
 }
-
 function* imageCount(scope) {
   let cursor = {}
   let count = 0
@@ -198,7 +197,6 @@ function adapterFiles(data, catalog) {
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
 }
-
 function upscaleWeights(catalog, params) {
   const entries = models(catalog, "upscale")
   const legacy = entries.find(model => model.id === params.upscale)
@@ -482,7 +480,6 @@ function* editDetailField(data, args, caller) {
   if (target === "adapter") Object.assign(patch, { file: asset.file }, asset.id == null && asset.model ? { model: asset.model } : {})
   return yield* saveTool(data, { target, path: saveAt, [target]: patch }, caller)
 }
-
 function detailExtras(data, catalog, value) {
   const groups = value.target === "subject"
     ? [["Recipes", "recipes"], ["Parts", "parts"], ["Shared slots", "slots"], ["Adapters", "adapters"]]
@@ -550,3 +547,23 @@ function pruneBlockDefaults(mutation) {
     if (!same(defaults, block.defaults)) mutation.set("blocks", block.id, { ...block, defaults })
   }
 }
+function galleryImageKey(row, image, index) {
+  if (image.meta?.ordinal != null) return `#${image.meta.ordinal}`
+  return `${row.task_id ?? `node:${row.call_node_id}`}:${index}:${image.blob_hash}`
+}
+function imageDimensions(image) {
+  const meta = image.meta ?? image
+  const effective = meta.result?.effective ?? {}
+  const width = image.width ?? effective.width ?? meta.result?.width ?? meta.provenance?.width
+  const height = image.height ?? effective.height ?? meta.result?.height ?? meta.provenance?.height
+  return Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0
+    ? { width, height } : { width: 4, height: 3 }
+}
+function imagePromptSegments(text, report, channel, limit) {
+  const display = clipText(text, limit)
+  if (!display) return []
+  const entry = { id: channel, text: display, channel, byte_start: 0, byte_end: utf8Size(display) }
+  annotateKeptByteLen([entry], report)
+  return [{ ...entry, muted: entry.truncated }]
+}
+const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale"]

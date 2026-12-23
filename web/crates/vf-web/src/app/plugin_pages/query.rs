@@ -44,6 +44,7 @@ pub(crate) struct QueryPage {
     pub collapsed: BTreeSet<String>,
     pub focused: Option<String>,
     pub selected: Selected,
+    pub(crate) selection_locals: BTreeSet<(String, String)>,
     pub total: Option<usize>,
     /// Names the list and filters that the rows belong to. The number is never used again.
     pub(crate) generation: u64,
@@ -276,14 +277,15 @@ impl VfWebApp {
 
     pub(super) fn finish_queries(&mut self) {
         let Some(address) = self.query_address() else {
-            self.plugin_views.queries.clear();
+            self.clear_plugin_queries();
             return;
         };
         if self.plugin_views.query_address.as_ref() != Some(&address) {
-            self.plugin_views.queries.clear();
+            self.clear_plugin_queries();
             self.plugin_views.query_address = Some(address.clone());
         }
         let Some(plugin_id) = self.active_plugin().map(str::to_owned) else { return; };
+        let mut reset_locals = BTreeSet::new();
         for plan in std::mem::take(&mut self.page_frame.queries) {
             let cache = self.plugin_views.queries.entry(plan.id.clone()).or_default();
             let changed = cache.plan.as_ref().is_none_or(|old| old.args != plan.args || old.tool != plan.tool
@@ -294,6 +296,7 @@ impl VfWebApp {
             {
                 // The picker keeps its rows on screen while a search is on its way.
                 if !plan.id.ends_with("/picker") && cache.plan.is_some() {
+                    reset_locals.append(&mut cache.selection_locals);
                     cache.restart();
                     self.page_interaction.strip_offsets.remove(&plan.id);
                     if let Some((clip, origin, ..)) = self.page_frame.collection_viewports.get(&plan.id) {
@@ -326,6 +329,7 @@ impl VfWebApp {
             }
             cache.plan = Some(plan);
         }
+        self.reset_selection_locals(reset_locals);
     }
 
     pub(super) fn query_reply(&mut self, request: &str, status: u16, payload: &Value) {
@@ -333,7 +337,7 @@ impl VfWebApp {
         let Some(cache) = self.plugin_views.queries.values_mut().find(|page|
             page.pending.as_ref().is_some_and(|(id, _)| id == request)) else { return; };
         if status == 401 {
-            self.plugin_views.queries.clear();
+            self.clear_plugin_queries();
             return;
         }
         let (_, append) = cache.pending.take().unwrap();
@@ -504,17 +508,51 @@ impl VfWebApp {
             self.activate_view_action(action, intents);
             return true;
         }
-        if self.plugin_views.queries.values_mut().any(|page| !page.selected.is_empty()) {
-            for page in self.plugin_views.queries.values_mut() { page.selected.clear(); }
+        let active = self.plugin_views.queries.iter().filter(|(_, page)| !page.selected.is_empty())
+            .find_map(|(id, page)| page.selection_locals.iter().find(|(instance, key)| {
+                self.state.local_states.get(instance).is_some_and(|local| local[key] == true)
+                    && !self.page_frame.inactive_batch_switches.get(id).is_some_and(|keys| keys.contains(key))
+            })).cloned();
+        if let Some((instance, key)) = active {
+            self.state.set_local_value(&instance, &key, Value::Bool(false));
+            self.finish_local_scroll(&instance, &key, true);
+            return true;
+        }
+        let lists: Vec<_> = self.plugin_views.queries.iter().filter(|(_, page)| !page.selected.is_empty())
+            .map(|(id, _)| id.clone()).collect();
+        if !lists.is_empty() {
+            for id in lists { self.clear_query_selection(&id); }
             return true;
         }
         self.close_collection_detail() || self.page_interaction.query_focus.take().is_some()
+    }
+
+    pub(in crate::app) fn clear_plugin_queries(&mut self) {
+        let locals = std::mem::take(&mut self.plugin_views.queries).into_values()
+            .flat_map(|page| page.selection_locals).collect();
+        self.reset_selection_locals(locals);
     }
 
     pub(crate) fn clear_query_selection(&mut self, id: &str) {
         if let Some(page) = self.plugin_views.queries.get_mut(id) {
             page.selected.clear();
             page.selection_anchor = None;
+            self.reset_empty_selection(id);
+        }
+    }
+
+    fn reset_empty_selection(&mut self, id: &str) {
+        if let Some(page) = self.plugin_views.queries.get_mut(id).filter(|page| page.selected.is_empty()) {
+            let locals = std::mem::take(&mut page.selection_locals);
+            self.reset_selection_locals(locals);
+        }
+    }
+
+    fn reset_selection_locals(&mut self, locals: BTreeSet<(String, String)>) {
+        for (instance, key) in locals {
+            self.state.set_local_value(&instance, &key, Value::Bool(false));
+            self.finish_local_scroll(&instance, &key, false);
+            self.needs_rerender = true;
         }
     }
 
@@ -527,6 +565,7 @@ impl VfWebApp {
             let handled: HashSet<&str> = keys.iter().map(String::as_str).collect();
             page.selected.retain(|key| !handled.contains(key));
             page.selection_anchor = None;
+            self.reset_empty_selection(list);
         }
     }
 
@@ -555,6 +594,7 @@ impl VfWebApp {
             page.selection_anchor = Some(key.into());
         }
         page.focused = Some(key.into());
+        self.reset_empty_selection(id);
         self.page_interaction.query_focus = Some(id.into());
         self.page_interaction.focus = None;
         self.needs_rerender = true;

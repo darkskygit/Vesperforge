@@ -114,7 +114,6 @@ impl PluginViewStore {
     }
 
     pub(super) fn address_loading(&mut self) {
-        self.queries.clear();
         self.loading.clear();
         self.ready.clear();
         self.buffered.clear();
@@ -177,7 +176,7 @@ impl VfWebApp {
         if let RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
             self.plugin_views.scrolls.insert(instance(plugin_id, view_id, param.as_deref()), self.diff_scroll_y);
         }
-        self.plugin_views.queries.clear();
+        self.clear_plugin_queries();
         self.page_interaction = Default::default();
         self.plugin_views.anchor = None;
         self.plugin_views.run_after_edit = None;
@@ -410,6 +409,24 @@ impl VfWebApp {
         ClientIntent::PluginViewState { session_uid, plugin_id, request }
     }
 
+    pub(super) fn plugin_scroll(&mut self, sidebar: bool) -> &mut f32 {
+        if sidebar { &mut self.page_interaction.sidebar_scroll }
+        else if self.global.route.is_some() { &mut self.global.scroll }
+        else { &mut self.diff_scroll_y }
+    }
+
+    pub(super) fn finish_local_scroll(&mut self, instance: &str, key: &str, restore: bool) {
+        if !self.page_interaction.local_scroll.as_ref().is_some_and(|scroll| scroll.instance == instance && scroll.key == key) {
+            return;
+        }
+        let saved = self.page_interaction.local_scroll.take().unwrap();
+        self.page_interaction.scroll_target = None;
+        if restore && let Some((sidebar, landed)) = saved.landed {
+            let offset = self.plugin_scroll(sidebar);
+            if (*offset - landed).abs() <= 2.0 { *offset = saved.before[usize::from(sidebar)]; }
+        }
+    }
+
     pub(super) fn finish_plugin_frame(&mut self) {
         if self.page_frame.drawer_key.is_none() { self.page_interaction.drawer_closed = None; }
         if !self.page_frame.narrow_detail && self.close_collection_detail() { self.needs_rerender = true; }
@@ -419,18 +436,22 @@ impl VfWebApp {
             if let Some((instance, section)) = self.page_frame.scroll_expand.take() {
                 self.state.set_local_value(&instance, &section, Value::Bool(true));
                 self.needs_rerender = true;
-            } else if let Some((delta, sidebar)) = self.page_frame.scroll_target {
+            } else if let Some((delta, sidebar, stage)) = self.page_frame.scroll_target {
                 let region = if sidebar { "plugin_sidebar" } else if self.global.route.is_some() { "global_stage" } else { "right_stage" };
                 if let Some(scroll) = self.scroll_router_regions.iter().find(|scroll| scroll.id.as_str() == region) {
                     let y = (scroll.offset_y + delta).clamp(0.0, scroll.max_y);
-                    if sidebar { self.page_interaction.sidebar_scroll = y; }
-                    else if self.global.route.is_some() { self.global.scroll = y; }
-                    else { self.diff_scroll_y = y; }
+                    *self.plugin_scroll(sidebar) = y;
+                    if let Some(local) = &mut self.page_interaction.local_scroll { local.landed = Some((sidebar, y)); }
                 }
-                if let Some((_, until)) = &mut self.page_interaction.scroll_target { *until = Some(self.now_ms.saturating_add(1_200)); }
+                if stage {
+                    self.page_interaction.scroll_target = None;
+                } else if let Some((_, until)) = &mut self.page_interaction.scroll_target {
+                    *until = Some(self.now_ms.saturating_add(1_200));
+                }
                 self.needs_rerender = true;
             } else {
                 self.page_interaction.scroll_target = None;
+                self.page_interaction.local_scroll = None;
             }
         }
         self.plugin_views.anchor = None;
@@ -682,7 +703,7 @@ impl VfWebApp {
         self.plugin_views.last_update.insert(plugin.clone(), self.local_clock_ms);
         self.state.apply_plugin_view_patch(replay);
         if current && was_waking && self.plugin_service_health(&plugin) == Some(&ServiceHealthView::Running) {
-            self.plugin_views.queries.clear();
+            self.clear_plugin_queries();
         }
         self.schedule_health_read(&plugin);
         self.settle_ended_tasks(&plugin, &before);

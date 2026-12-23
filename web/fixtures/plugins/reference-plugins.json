@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "5f72dacf69fbd51bf9dfaa9fd10d8ea227ca10de6c9bdb6ac4331d9e40792885",
+      "content_hash": "a9a1f6bdbb7189f555cff2df8f6f89fc3858d32815b69f08710e6b6e2aa89141",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -5191,22 +5191,10 @@
                   "title": null
                 },
                 {
-                  "actions": [
-                    {
-                      "action": {
-                        "key": "compare_gallery",
-                        "kind": "set_local",
-                        "value": "false"
-                      },
-                      "icon": "x",
-                      "kind": "button",
-                      "label": "Close comparison",
-                      "primary": false,
-                      "variant": "ghost"
-                    }
-                  ],
+                  "actions": [],
                   "children": [
                     {
+                      "anchor_id": "compare",
                       "images_expr": "null",
                       "kind": "stage",
                       "mode": "images",
@@ -5244,12 +5232,14 @@
                           "action": {
                             "key": "compare_gallery",
                             "kind": "set_local",
+                            "scroll_to": "compare",
                             "value": "!$local.compare_gallery"
                           },
-                          "disabled": "$item.keys == null || len($item.keys) < 2 || len($item.keys) > 4",
+                          "disabled": "$item.hashes == null || len($item.hashes) < 2 || ($local.compare_gallery != true && len($item.hashes) > 4)",
                           "kind": "button",
                           "label": "Compare",
                           "primary": false,
+                          "selected": "$local.compare_gallery == true && $item.hashes != null && len($item.hashes) >= 2",
                           "variant": "ghost"
                         },
                         {

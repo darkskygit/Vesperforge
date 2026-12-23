@@ -438,7 +438,7 @@ mod tests {
         use vf_harness_proto::view::ViewAction;
         let mut app = app();
         pin(&mut app, "review", false);
-        let (field, run) = editor_actions(ViewAction::SetLocal { key: "mix".into(), value: None }, "$local.mix");
+        let (field, run) = editor_actions(ViewAction::SetLocal { key: "mix".into(), value: None, scroll_to: None }, "$local.mix");
         app.page_frame.actions = vec![field, run];
         app.handle_hit_action("view:edit", "field", &mut Vec::new());
         app.dispatch_ui_event(UiEvent::EphemeralInput {

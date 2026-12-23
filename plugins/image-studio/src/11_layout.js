@@ -1,11 +1,9 @@
 function formatRegionPercent(value) {
   return `${Math.round(value * 1000) / 10}%`
 }
-
 function formatRegionArea(rect) {
   return `x ${formatRegionPercent(rect[0])} to ${formatRegionPercent(rect[2])}, y ${formatRegionPercent(rect[1])} to ${formatRegionPercent(rect[3])}`
 }
-
 function normalizeLayout(layout) {
   if (!layout || typeof layout !== "object" || Array.isArray(layout)) fail("Part layout must be an object")
   let aspect = null
@@ -45,7 +43,6 @@ function normalizeLayout(layout) {
   })
   return { aspect, background, regions }
 }
-
 function checkBlockLayout(data, block) {
   const layout = normalizeLayout(block.layout)
   for (const region of layout.regions) {
@@ -55,7 +52,6 @@ function checkBlockLayout(data, block) {
     }
   }
 }
-
 function regionBindOptions(data, activeSlots = [], model = null, includeUnmounted = false, currentBind = null) {
   const options = [{ value: "recipe", label: "This recipe" }]
   const seen = new Set()
@@ -84,7 +80,6 @@ function regionBindOptions(data, activeSlots = [], model = null, includeUnmounte
   options.push({ value: "self", label: "Its own words" })
   return options
 }
-
 function regionBindLabel(data, bind, activeSlots = []) {
   if (bind === "recipe") return "This recipe"
   if (typeof bind === "string" && bind.startsWith("slot:")) {
@@ -94,7 +89,6 @@ function regionBindLabel(data, bind, activeSlots = []) {
   }
   return "Its own words"
 }
-
 function resolveRegionBindInput(data, raw, options) {
   if (raw == null || raw === "" || raw === NONE) return "self"
   const val = Array.isArray(raw) ? raw[0] : raw
@@ -114,12 +108,10 @@ function resolveRegionBindInput(data, raw, options) {
   if (bySlotId) return bySlotId.value
   fail(`Unknown region binding '${val}'`)
 }
-
 function layoutNoteFor(layoutExecution, model, modelId) {
   if (layoutExecution !== "unsupported_by_model") return ""
   return `${modelLabel(model) ?? modelId ?? "This model"} does not place regions. Region words are added in order.`
 }
-
 function effectiveAspectRatio(params, model) {
   const sz = imageSize(params ?? {}, model)
   if (sz?.mode === "exact" && sz.width > 0 && sz.height > 0) return sz.width / sz.height
@@ -128,7 +120,6 @@ function effectiveAspectRatio(params, model) {
   const h = model?.defaults?.height ?? 1024
   return w > 0 && h > 0 ? w / h : 1
 }
-
 function isValidRegionBind(data, bind, model) {
   if (bind === "self" || bind === "recipe") return true
   if (typeof bind === "string" && bind.startsWith("slot:")) {

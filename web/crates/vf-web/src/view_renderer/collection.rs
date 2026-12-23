@@ -2,6 +2,10 @@ use super::*;
 
 const NOTE_H: f32 = 44.0;
 
+pub(super) fn selection_bar_reserve(touch: bool) -> f32 {
+    crate::tokens::pointer_size(40.0, touch) + 8.0
+}
+
 /// The line and button under the rows when the next page needs a click.
 fn collection_note(cache: &QueryPage) -> Option<(&'static str, &'static str)> {
     if cache.failed.is_some() {
@@ -50,9 +54,16 @@ impl Draw<'_, '_> {
         let note = collection_note(cache);
         let gutter = if selection_bar.is_empty() { 0.0 } else if self.touch() { 44.0 } else { 30.0 };
         let expanded_rect = Rect { x: rect.x + gutter + 8.0, w: (rect.w - gutter - 8.0).max(0.0), ..rect };
+        for node in selection_bar {
+            if let ViewNode::Button { selected: Some(selected), action: Some(ViewAction::SetLocal { key, .. }), .. } = node
+                && (!self.visible(node, batch.as_ref()) || !self.test(Some(selected), batch.as_ref(), false))
+            {
+                self.frame.inactive_batch_switches.entry(id.to_owned()).or_default().insert(key.clone());
+            }
+        }
         let controls: Vec<_> = selection_bar.iter().enumerate()
             .filter(|(_, node)| batch.is_some() && self.visible(node, batch.as_ref())).collect();
-        let batch_height = if batch.is_none() { 0.0 } else { crate::tokens::pointer_size(40.0, self.touch()) + 8.0 };
+        let batch_height = if batch.is_none() { 0.0 } else { selection_bar_reserve(self.touch()) };
         let note_height = if note.is_some() { NOTE_H } else { 0.0 };
         let reserve = batch_height + note_height;
         if selectable { self.frame.batch_lists.insert(id.to_owned()); }

@@ -74,7 +74,6 @@ function recipeSequence(recipe) {
   }
   return nodes
 }
-
 function blockSequence(block) {
   if (Array.isArray(block.sequence)) return block.sequence.map(node => ({ ...node }))
   const nodes = []
@@ -85,7 +84,6 @@ function blockSequence(block) {
   for (const mount of block.slots ?? []) nodes.push({ kind: "slot", ...mount })
   return nodes
 }
-
 function effectiveSlotItems(data, slot) {
   const entries = []
   const used = new Set()
@@ -104,7 +102,6 @@ function effectiveSlotItems(data, slot) {
   }
   return entries
 }
-
 function selectSlotEntries(slot, mount, raw, title, data = null) {
   const entries = effectiveSlotItems(data, slot)
   const name = typeof raw === "string" ? raw.trim().toLowerCase() : null
@@ -125,19 +122,16 @@ function selectSlotEntries(slot, mount, raw, title, data = null) {
   const picked = new Set(values.map(value => choose(value, candidates, "item").id))
   return entries.filter(e => picked.has(e.candidate_id))
 }
-
 function blockMatchesModel(block, model) {
   return !block.model_families?.length || !model
     || block.model_families.includes(model.family) || block.model_families.includes(model.id)
 }
-
 function autoAttachMatchesModel(slot, model) {
   if (!slot.auto_attach) return false
   const families = slot.auto_attach.model_families
   if (families?.length && model && !families.includes(model.family) && !families.includes(model.id)) return false
   return slotMatchesModel(slot, model)
 }
-
 function collectRecipeSlotIds(data, recipe) {
   const explicit = new Set()
   const absorbed = new Set()
@@ -158,7 +152,6 @@ function collectRecipeSlotIds(data, recipe) {
   walkSeq(recipeSequence(recipe))
   return { explicit, absorbed }
 }
-
 function autoAttachMounts(data, recipe, model) {
   const { explicit, absorbed } = collectRecipeSlotIds(data, recipe)
   const suppressed = new Set(recipe.suppress_slots ?? [])
@@ -172,7 +165,6 @@ function autoAttachMounts(data, recipe, model) {
   }
   return mounts
 }
-
 function emptyStage(recipeId = null) {
   return {
     schema: 2, active_recipe_id: recipeId,

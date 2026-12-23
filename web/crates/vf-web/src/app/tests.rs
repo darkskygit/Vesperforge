@@ -10018,7 +10018,7 @@ fn plugin_fields_submit_only_changed_text_or_numbers() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     let action = ViewButtonAction {
         id: "field".into(), plugin_id: "studio".into(), instance_id: "studio/recipe/".into(),
-        action: ViewAction::SetLocal { key: "draft".into(), value: None },
+        action: ViewAction::SetLocal { key: "draft".into(), value: None, scroll_to: None },
         doc: std::sync::Arc::new(Value::Null), item: None, value: Value::Null,
         input: Some(InputKind::Text { multiline: false }),
         plugin_title: "Image Studio".into(), target_title: "Recipe".into(), button_label: None, disabled: None, on_change: None, keep_menu_open: false,

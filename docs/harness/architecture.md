@@ -435,7 +435,7 @@ level, appends objects and skips null. It enforces the same operation and collec
 as other expressions.
 
 A collection `query` runs a read tool without confirmation and keeps its cursor pages
-in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. A change of the query arguments starts over at the first page without the old rows, focus or selection. Empty pages that carry a `next_cursor` continue on their own up to eight in a row, then the list shows a Load more button. A refresh starts the count again. Batch keys follow the order of the list. A batch tool call clears the selection when it succeeds and keeps it when it is cancelled or fails. A `set_local` batch action keeps the selection. The remaining batch actions clear it on activation.
+in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. A change of the query arguments starts over at the first page without the old rows, focus or selection. Empty pages that carry a `next_cursor` continue on their own up to eight in a row, then the list shows a Load more button. A refresh starts the count again. Batch keys follow the order of the list. A batch `invoke` clears the selection when it succeeds and keeps it when it is cancelled or fails. A `set_local` batch action keeps the selection. Its key resets to false when the list loses its last selected row or when navigation discards the list. Escape turns the active batch local switch off before it clears the selection. If the button declares `selected`, the expression must be true for Escape to treat the switch as active. The remaining batch actions, including `run`, clear it on activation.
 
 A `picker` queries only while open and sends `q`, `limit: 50`, optional `group` and `cursor`.
 The reply supplies `items` and `total` and can include `pinned_selected`, `groups` with counts and `next_cursor`.
@@ -445,7 +445,7 @@ A picker with `multiple = true` stays open after selection so the action can upd
 `trigger` sets how a closed picker looks: `dropdown` by default, or `button` for a compact text button such as `+ Add`.
 
 `segmented_text` binds segments with IDs, text, optional source labels, actions and UTF-8 cut offsets.
-Both text nodes support `max_lines`. A footer skips blank `detail_items`. They can use `scroll_to` to target an `anchor_id`.
+Both text nodes support `max_lines`. A footer skips blank `detail_items`. A `scroll_to` action can target an `anchor_id` on a section, field, item or stage. A button can bind `selected` to show its pressed state. A `set_local` action can set `scroll_to` to scroll to the anchor when the key turns true. Turning it off restores the previous offset if the scroll remains within two pixels of its landing. Clearing the selection discards the saved offset.
 
 A `stage` binds `images_expr` to up to four objects with `hash`, pixel `width` and `height`,
 and optional `id` and `label`. The default `images` mode shares zoom and pan across its images.
@@ -454,7 +454,7 @@ When the image fits, touch drags scroll the page and the wheel scrolls any scrol
 The divider takes its own drag, and a double tap switches between Fit and 100%.
 In `samples` mode each labelled cell can dispatch `on_select` with its row as `$item` and its ID as
 `$local.value`. A stage can name a collection's `selection_id` in `selection_list` to compare up to
-four selected images in collection order whenever the collection has at least two.
+four selected images in collection order whenever the collection has at least two. The stage uses `images_expr` when fewer rows are selected and occupies no height when `images_expr` is null. Its anchor spans the full stage.
 `on_prev` and `on_next` run on `←` and `→` while the stage has the keys, shows an image and does not compare a selection. At 100% one image pixel covers one device pixel at any image size, and the wheel zooms on from there.
 
 An `aspect_box` evaluates `width_expr` and `height_expr` and fits their aspect ratio into its frame.

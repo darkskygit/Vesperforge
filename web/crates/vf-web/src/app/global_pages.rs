@@ -187,7 +187,7 @@ impl VfWebApp {
         if self.global.route == route {
             return;
         }
-        self.plugin_views.queries.clear();
+        self.clear_plugin_queries();
         self.plugin_views.run_after_edit = None;
         // Leaving the page drops images that wait for a new conversation.
         self.global.pending_compose = None;

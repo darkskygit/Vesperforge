@@ -129,8 +129,8 @@ fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: Butt
     let (fill, fg) = match style.kind {
         ButtonKind::Primary => (Some(pal.accent_bg), Color::rgb(255, 255, 255)),
         ButtonKind::Reversed => (Some(pal.fg1), pal.bg1),
+        ButtonKind::Secondary | ButtonKind::Ghost if style.selected && !style.disabled => (Some(pal.sel), pal.fg1),
         ButtonKind::Secondary => (None, pal.fg1),
-        ButtonKind::Ghost if style.selected => (Some(pal.sel), pal.fg1),
         ButtonKind::Ghost if style.link_ink && !style.disabled => (None, pal.link),
         ButtonKind::Ghost if style.tinted => (Some(pal.hover), pal.fg2),
         ButtonKind::Ghost => (None, pal.fg2),

@@ -241,8 +241,9 @@ function diffLines(mutation, change) {
   ]
   const emit = (caption, before, after) => {
     if (same(before, after)) return
-    if (before != null && before !== "") result.push(`- ${caption} · ${clipText(String(before), 256)}`)
-    if (after != null && after !== "") result.push(`+ ${caption} · ${clipText(String(after), 256)}`)
+    const [was, now] = clipDiffPair(String(before ?? ""), String(after ?? ""))
+    if (was) result.push(`- ${caption} · ${was}`)
+    if (now) result.push(`+ ${caption} · ${now}`)
   }
   const changed = (before, after, prefix = "") => {
     for (const [key, caption, format = value => value] of fields) {

@@ -5059,6 +5059,39 @@ test("The image inspector exposes frozen words and current library differences",
   assert(fixture.state.image.changed_since.some(row => row.previous_value === "0.8" && row.value === "0.7"))
 })
 
+test("Recent changes and the image inspector show the same window around edited words", () => {
+  reset()
+  const common = "雪".repeat(103) + "\r\n峰"
+  const tail = "谷".repeat(100)
+  const before = common + "😀" + tail
+  const after = common + "😃\n" + tail
+  const save = positive => ok("save", { target: "block", block: {
+    id: "coat", name: "Coat", kind: "fragment", positive,
+  } })
+  save(before)
+  ok("save", { target: "recipe", recipe: { name: "Harbor", sequence: [{ kind: "block", block_id: "coat" }] } })
+  receiptFrom(ok("generate", { recipe: "harbor" }).backend_task.items[0], 128)
+  save(after)
+  wb("open", { value: { target: "image", path: "#128" } })
+  const { previous_value, value } = fixture.state.image.changed_since.find(row => row.badge === "positive")
+  const recent = ok("read", { section: "changes" }).content
+  for (const [line, marker] of [[previous_value, "😀"], [value, "😃↵"]]) {
+    assert(line.startsWith("…") && line.endsWith("…"))
+    assert(line.includes("↵峰" + marker) && !/[\r\n]/.test(line))
+    assert(utf8Size(line) <= 256 && recent.includes(line))
+  }
+  const head = "…" + "雪".repeat(14) + "↵峰"
+  const foot = "谷".repeat(16) + "…"
+  eq([previous_value, value], [head + "😀" + foot, head + "😃↵" + foot])
+  eq(clipDiffPair("blue", "red"), ["blue", "red"])
+  const p = "a".repeat(253) + "\n"
+  eq(clipDiffPair(p + "x", p + "y"), [p + "x", p + "y"])
+  const [empty, only] = clipDiffPair("", "x\r\n".repeat(90))
+  eq(empty, "")
+  eq(only, "x↵".repeat(63) + "x…")
+  eq(utf8Size(only), 256)
+})
+
 test("Continue as it was freezes recipe text while continuing with the current recipe uses its edit", () => {
   reset()
   ok("save", { target: "recipe", recipe: { name: "Harbor", prefix: { positive: "blue harbor" } } })

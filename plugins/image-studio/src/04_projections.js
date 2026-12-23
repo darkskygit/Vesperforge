@@ -35,7 +35,6 @@ function imageMatchesQuery(image, query, data = null) {
   ].filter(Boolean).join("\n").toLowerCase()
   return queryWords(q).every(hit => hit(haystack))
 }
-
 function isDismissKey(id) {
   return (Number.isSafeInteger(id) && id >= 1)
     || (typeof id === "string" && id.length >= 1 && id.length <= 64 && id.trim() === id && !id.includes("|"))
@@ -48,7 +47,6 @@ function* publishDismissed(data) {
   const ids = dismissedIdsFrom(data)
   yield rpc("state.publish", { entity_id: "dismissed", state: { keys: `|${ids.join("|")}|` } })
 }
-
 function* dismissGalleryFailure(data, value, caller) {
   if (!isDismissKey(value)) fail("Receipt id must be a non-empty id up to 64 chars without '|'")
   const ids = dismissedIdsFrom(data).filter(id => id !== value)
@@ -58,21 +56,6 @@ function* dismissGalleryFailure(data, value, caller) {
   yield* publishDismissed(data)
   return { content: "Dismissed" }
 }
-
-function galleryImageKey(row, image, index) {
-  if (image.meta?.ordinal != null) return `#${image.meta.ordinal}`
-  return `${row.task_id ?? `node:${row.call_node_id}`}:${index}:${image.blob_hash}`
-}
-
-function imageDimensions(image) {
-  const meta = image.meta ?? image
-  const effective = meta.result?.effective ?? {}
-  const width = image.width ?? effective.width ?? meta.result?.width ?? meta.provenance?.width
-  const height = image.height ?? effective.height ?? meta.result?.height ?? meta.provenance?.height
-  return Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0
-    ? { width, height } : { width: 4, height: 3 }
-}
-
 function galleryItem(row, image, id, date) {
   const ordinal = image.meta?.ordinal ?? null
   const provenance = imageDisplay(image.meta?.provenance ?? {})
@@ -83,14 +66,6 @@ function galleryItem(row, image, id, date) {
     ordinal, date, source: row.session_uid && !row.task_id ? "chat" : "studio", provenance,
   }
 }
-function imagePromptSegments(text, report, channel, limit) {
-  const display = clipText(text, limit)
-  if (!display) return []
-  const entry = { id: channel, text: display, channel, byte_start: 0, byte_end: utf8Size(display) }
-  annotateKeptByteLen([entry], report)
-  return [{ ...entry, muted: entry.truncated }]
-}
-const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale"]
 function imageDisplay(provenance) {
   const shown = {}
   for (const field of DISPLAY_FIELDS) if (provenance[field] != null) shown[field] = clipText(provenance[field])
@@ -99,7 +74,7 @@ function imageDisplay(provenance) {
   return shown
 }
 function clipText(value, limit = 96) {
-  if (typeof value !== "string" || utf8Size(value) <= limit) return value
+  if (typeof value !== "string" || (value.length <= limit && utf8Size(value) <= limit)) return value
   let size = 3
   let end = 0
   for (const char of value) {
@@ -108,6 +83,40 @@ function clipText(value, limit = 96) {
     end += char.length
   }
   return `${value.slice(0, end)}…`
+}
+function clipDiffPair(before, after, limit = 256) {
+  const fits = text => text.length <= limit && utf8Size(text) <= limit
+  if (fits(before) && fits(after)) return [before, after]
+  const display = text => text.replace(/\r\n|\r|\n/g, "↵")
+  const pair = [display(before), display(after)]
+  if (!before || !after) return pair.map(text => clipText(text, limit))
+  const [left, right] = pair
+  const low = (text, index) => (text.charCodeAt(index) & 0xfc00) === 0xdc00
+  let first = 0
+  let tail = 0
+  const shared = Math.min(left.length, right.length)
+  while (first < shared && left[first] === right[first]) first++
+  if (first > 0 && (low(left, first) || low(right, first))) first--
+  while (tail < shared - first && left.at(-tail - 1) === right.at(-tail - 1)) tail++
+  if (tail && low(left, left.length - tail)) tail--
+  const context = chars => {
+    const kept = []
+    let bytes = 0
+    for (const char of chars) {
+      bytes += utf8Size(char)
+      if (bytes > 48) break
+      kept.push(char)
+    }
+    return kept
+  }
+  const head = context([...left.slice(Math.max(0, first - 49), first)].reverse()).reverse().join("")
+  const end = left.length - tail
+  const foot = context(left.slice(end, end + 49)).join("")
+  const prefix = head.length < first ? "…" : ""
+  return pair.map(text => {
+    const changed = text.slice(first, Math.min(text.length - tail, first + limit + 1))
+    return prefix + clipText(head + changed + foot + (foot.length < tail ? "…" : ""), limit - utf8Size(prefix))
+  })
 }
 function* workbenchProjection(data, catalog) {
   const recipe = activeRecipe(data)
@@ -259,7 +268,6 @@ function* selectDefault(data, changes, catalog) {
   yield rpc("state.publish", { entity_id: "detail", state: {} })
   yield rpc("state.publish", { entity_id: "change", state: selectedChange ? { recent: true, auto: true } : {} })
 }
-
 function imageRows(data, image) {
   const rows = []
   for (const entry of image.provenance?.picks ?? []) {
@@ -337,11 +345,12 @@ function* detail(data, args, catalog) {
       rows: imageRows(data, image), frozen: frozenProjection(data, image),
       stage: [{ id: path, hash: image.blob_hash, label: image.label, ...imageDimensions(image) }],
       navigation: args.filters ? yield* galleryNeighbors(data, args.filters, path) : null,
-      changed_since: computeChangedSince(data, catalog, image).map((row, index) => ({
-        key: String(index), label: row.label, previous_value: row.was == null ? "" : clipText(String(row.was), 256),
-        value: row.now == null ? ({ deleted: "Deleted", file_missing: "File missing" }[row.status] ?? "") : clipText(String(row.now), 256),
-        badge: row.field.replaceAll("_", " "),
-      })),
+      changed_since: computeChangedSince(data, catalog, image).map((row, index) => {
+        const [previous_value, value] = clipDiffPair(String(row.was ?? ""), String(row.now ?? ""))
+        const missing = { deleted: "Deleted", file_missing: "File missing" }[row.status] ?? ""
+        return { key: String(index), label: row.label, previous_value,
+          value: row.now == null ? missing : value, badge: row.field.replaceAll("_", " ") }
+      }),
       prompt_segments: imagePromptSegments(promptText, promptReport, "positive", 12 * 1024),
       negative_segments: imagePromptSegments(negText, promptReport, "negative", 4 * 1024),
       replay_note: notes.join("\n"),
@@ -486,7 +495,6 @@ function* detail(data, args, catalog) {
   yield rpc("state.publish", { entity_id: target === "image" ? "image" : "detail", state: value })
   return { content: value.label }
 }
-
 function* galleryNeighbors(data, filters, ref) {
   let prev = null
   let cursor = null
@@ -502,7 +510,6 @@ function* galleryNeighbors(data, filters, ref) {
   } while (cursor)
   return reached ? { prev, filters } : null
 }
-
 function decodeGalleryCursor(raw, expectedCond) {
   let c
   try { c = typeof raw === "string" ? JSON.parse(raw) : raw } catch { fail("Invalid gallery cursor") }
@@ -515,7 +522,6 @@ function decodeGalleryCursor(raw, expectedCond) {
   }
   return c
 }
-
 function* queryGallery(data, args) {
   const limit = integer(args.limit ?? 50, 1, 200, "Gallery limit")
   const q = queryText(args)

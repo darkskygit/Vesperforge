@@ -2488,15 +2488,33 @@ impl VfWebApp {
         let session = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         match act.action {
             ViewAction::ScrollTo { target } => if let Some(target) = view_text(&target, &ctx) {
+                self.page_interaction.local_scroll = None;
                 self.page_interaction.scroll_target = Some((target, None));
                 self.needs_rerender = true;
             },
-            ViewAction::SetLocal { key, value } => {
+            ViewAction::SetLocal { key, value, scroll_to } => {
                 let value = match value {
                     Some(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),
                     None => Some(act.value),
                 };
-                if let Some(value) = value { self.state.set_local_value(&act.instance_id, &key, value); }
+                let Some(value) = value else { return; };
+                if let Some((list, _)) = act.id.split_once("/selection/")
+                    && let Some(page) = self.plugin_views.queries.get_mut(list)
+                {
+                    page.selection_locals.insert((act.instance_id.clone(), key.clone()));
+                }
+                let was_on = local[&key] == true;
+                if !was_on && value == true && let Some(target) = scroll_to.and_then(|target| view_text(&target, &ctx)) {
+                    self.page_interaction.local_scroll = Some(crate::view_renderer::LocalScroll {
+                        instance: act.instance_id.clone(), key: key.clone(),
+                        before: [*self.plugin_scroll(false), *self.plugin_scroll(true)], landed: None,
+                    });
+                    self.page_interaction.scroll_target = Some((target, None));
+                    self.needs_rerender = true;
+                } else if was_on && value == false {
+                    self.finish_local_scroll(&act.instance_id, &key, true);
+                }
+                self.state.set_local_value(&act.instance_id, &key, value);
             }
             ViewAction::Invoke { tool, args, then_open } if (self.global.catalog_loaded && self.global.route.is_some()
                 || !session.is_empty() && !self.state.is_read_only_member())

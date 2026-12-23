@@ -168,7 +168,14 @@ impl Draw<'_, '_> {
         let state = self.page.interaction.stages.get(&stage_id).unwrap_or(&default);
         let bar = if self.touch() { 44.0 } else { 32.0 };
         let toolbar = !samples && count > 0;
-        let available = (self.body.h - bar - 24.0).max(1.0);
+        // A centered stage needs room below it for the list's batch bar and both adjoining gaps.
+        let batch_space = 2.0 * (super::collection::selection_bar_reserve(self.touch()) + 16.0);
+        let margin = if compares && node.anchor_id().is_some() && self.body.h - bar - batch_space >= COMPACT_STAGE_H {
+            batch_space
+        } else {
+            24.0
+        };
+        let available = (self.body.h - bar - margin).max(1.0);
         let height = match (self.solo_stage, self.compact_stage) {
             (true, false) => available,
             (true, true) => (rect.w * 0.78).clamp(1.0, 300.0).min(available),
@@ -179,6 +186,7 @@ impl Draw<'_, '_> {
         let wipe = !samples && count == 2 && state.wipe;
         let clips = wipe_clips(area, state.split);
         let mut cells = Vec::new();
+        if count > 0 { self.mark_scroll_target(node, Rect { h: area.bottom() - rect.y, ..rect }, item); }
         image_canvas::stage_background(self.scene, self.pal, area);
         self.scene.push_clip(area);
         for (i, &row) in images.iter().enumerate() {
