@@ -282,6 +282,41 @@ fn a_batch_call_sends_rows_in_list_order_and_keeps_them_until_it_succeeds() {
 }
 
 #[test]
+fn a_local_batch_control_keeps_both_images_in_comparison() {
+    let size = (1000.0, 1600.0);
+    let mut sections = list(json!({"layout":{"kind":"justified_rows"},"selection_id":"picks","selection_bar":[
+        {"kind":"button","label":"Compare","action":{"kind":"set_local","key":"compare","value":"!$local.compare"}},
+        {"kind":"button","label":"Export","action":{"kind":"run","tool":"export","summary":"Export images",
+            "args":"object(\"keys\", $item.keys)"}}
+    ]}));
+    sections[0]["children"].as_array_mut().unwrap().push(json!({
+        "kind":"stage","images_expr":"null","selection_list":"picks","when":"$local.compare == true"
+    }));
+    let mut app = catalog(sections, true);
+    let items = rows([1, 2, 3]);
+    answer(&mut app, size, json!({"items":items,"total":3}));
+    for row in ["r1", "r2"] {
+        click(&mut app, size, "view:query_select", &format!("s0/0/row/{row}"));
+    }
+    let images = |scene: SceneFrame| scene.commands.into_iter().filter_map(|cmd| match cmd {
+        DrawCommand::Image { hash, cover:false, .. } => Some(hash),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(selected(&app), ["r1", "r2"]);
+    assert!(images(frame(&mut app, size).0).is_empty());
+
+    click(&mut app, size, "view:button", "s0/0/selection/0");
+    assert_eq!(local(&app, "compare"), true);
+    assert_eq!(selected(&app), ["r1", "r2"], "opening comparison keeps the selected rows");
+    assert_eq!(images(frame(&mut app, size).0), [format!("{:064x}", 1), format!("{:064x}", 2)]);
+
+    let intents = click(&mut app, size, "view:button", "s0/0/selection/1");
+    assert!(intents.iter().any(|intent| matches!(intent, ClientIntent::SubmitGlobalPluginTask { tool, args, .. }
+        if tool == "export" && args["keys"] == json!(["r1", "r2"]))));
+    assert!(selected(&app).is_empty(), "running a batch consumes the selected rows");
+}
+
+#[test]
 fn a_picker_opens_from_a_narrow_section_overflow() {
     let mut actions = vec![json!({"kind":"button","label":"Choose a long description","action":set("opened")}); 3];
     actions.push(json!({"kind":"picker","trigger":"button","selected_label":"Browse","query":{"tool":"lookup"},"on_select":set("opened")}));

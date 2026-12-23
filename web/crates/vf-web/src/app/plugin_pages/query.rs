@@ -756,8 +756,7 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     let batch = app.page_frame.actions.iter().find(|action| action.id.starts_with("s0/0/selection/")).unwrap();
     assert_eq!(batch.item.as_ref().unwrap()["keys"], json!(["item-0", "item-1"]));
     app.handle_hit_action("view:button", "s0/0/selection/0", &mut Vec::new());
-    assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
-    app.toggle_query_selection("s0/0/row/item-0");
+    assert_eq!(&app.plugin_views.queries["s0/0"].selected[..], ["item-0", "item-1"]);
     assert!(app.escape_query_layer(&mut Vec::new()));
     assert!(app.plugin_views.queries["s0/0"].selected.is_empty());
     app.toggle_query_selection("s0/0/row/item-0");

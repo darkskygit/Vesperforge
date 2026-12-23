@@ -410,7 +410,7 @@ function changeRecords(batchId, path, lines, caller, undoOps, now) {
   const chunks = []
   let start = 0
   while (start < serialized.length && chunks.length < 63) {
-    let end = Math.min(start + 15000, serialized.length)
+    let end = Math.min(start + 10000, serialized.length)
     const last = serialized.charCodeAt(end - 1)
     if (end < serialized.length && last >= 0xd800 && last <= 0xdbff) end--
     const payload = { type: "undo_chunk", batch_id: batchId, index: chunks.length, data: serialized.slice(start, end) }

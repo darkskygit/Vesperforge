@@ -3537,8 +3537,11 @@ children = [
     await click("view:stage_button", wipe.payload);
     await until("Wipe offers the grid", () => hasText("Grid"));
     await click("view:button", "s0/0/selection/0");
-    await until("Join receives the rows in list order and clears them", async () =>
-      await hasText("Joined Field recorder") && !await hit("view:selection_bar"));
+    await until("Join receives the rows in list order and keeps them selected", async () =>
+      await hasText("Joined Field recorder") && await hasText("2 selected"));
+    await click("view:query_clear", "s0/0");
+    await until("Clear removes the selection and its bar", async () =>
+      !await hasText("2 selected") && !await hit("view:selection_bar"));
     check(await evaluate("document.querySelectorAll('iframe').length === 0"), "reference plugins use zero iframes");
 
     const { identifier: coldStudioFixture } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {

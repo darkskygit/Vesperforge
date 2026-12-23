@@ -867,8 +867,8 @@ impl VfWebApp {
                     self.page_interaction.escape();
                 }
                 if let Some(button) = button {
-                    // A call keeps its rows selected until it succeeds.
-                    let batch = payload.split_once("/selection/").filter(|_| !button.action.is_invoke());
+                    // Calls clear selection on success. Local controls may use it in the current view.
+                    let batch = payload.split_once("/selection/").filter(|_| !button.action.is_invoke() && !matches!(button.action, ViewAction::SetLocal { .. }));
                     let edit_pending = self.plugin_views.pending.as_ref().is_some_and(|(call, _)| call.instance == button.instance_id)
                         || self.plugin_views.coalesced_next.as_ref().is_some_and(|call| call.instance == button.instance_id);
                     if matches!(button.action, ViewAction::Run { .. }) && edit_pending {

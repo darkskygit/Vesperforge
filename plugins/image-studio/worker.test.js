@@ -681,6 +681,29 @@ test("deletion previews history, resets defaults, cascades private slots and und
   ok("save",{target:"item",path:"character=pip",item:{positive:"updated again"}})
   bad("save",{target:"undo",change_id:stale.id},/Changed again/)
 })
+test("editing long recipe words bounds the change preview and undoes without losing text", () => {
+  reset()
+  const positive = '海"湾\n'.repeat(15500)
+  eq(utf8Size(positive), 124000)
+  const save = recipe => ok("save", { target: "recipe", path: "harbor", recipe })
+  const words = () => fixture.collections.recipes.harbor.value.prefix.positive
+  save({ name: "Harbor", prefix: { positive } })
+  assert(words() === positive, "Initial save changed the prompt")
+
+  save({ prefix: { positive: "short harbor" } })
+  eq(words(), "short harbor")
+  const change = fixture.records.at(-1)
+  assert(change.payload.chunk_count > 1, "Expected a chunked undo snapshot")
+  const lines = change.payload.diff_lines
+  const removed = lines.find(line => line.startsWith("- Prefix · Positive words · "))
+  assert(removed?.endsWith("…") && utf8Size(removed) <= 256 + utf8Size("- Prefix · Positive words · "))
+  assert(lines.includes("+ Prefix · Positive words · short harbor"))
+  const recent = ok("read", { section: "changes" }).content
+  assert(recent.includes(removed) && utf8Size(recent) < 1024, "Expected a bounded Recent changes preview")
+
+  ok("save", { target: "undo", change_id: change.id })
+  assert(words() === positive, "Undo did not restore the original prompt byte for byte")
+})
 test("large inverse documents fragment and a failed journal append does not roll back data", () => {
   composition()
   fixture.collections.slots["mira-outfit"].value.items[0].positive = "🍂".repeat(18000)

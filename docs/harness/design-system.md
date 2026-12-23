@@ -1023,7 +1023,7 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 In a focused collection, `↑` and `↓` move focus, `Enter` opens the row, and `/` focuses search.
 `/` works before a collection has focus. It prefers the search field in the section of the focused collection, then one in the section or column of any collection. `↑` and `↓` skip headings and waiting rows. A click on a stage gives it the arrow keys.
 The row checkbox, Space and `Mod+Click` toggle batch selection. `Shift+Click` selects a range without headings and waiting rows, and a plain click opens the row. The batch bar shows the selection count and a clear button, and moves actions that do not fit into a More menu.
-Changing filters or completing a batch action clears it. A cancelled or failed action, group folds and refreshes preserve it.
+Changing filters or completing a batch action that runs a tool clears it. Local actions such as `Compare`, cancelled or failed tool calls, group folds and refreshes preserve it. The remaining batch actions clear it on activation.
 Batch actions receive the selected keys in `$item.keys`.
 In a picker, `/` focuses search, `↑` and `↓` move the highlight, and Enter picks the highlighted row.
 Escape closes the picker and returns focus to its trigger. Composition suspends search and selection.

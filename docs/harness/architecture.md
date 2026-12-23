@@ -435,7 +435,7 @@ level, appends objects and skips null. It enforces the same operation and collec
 as other expressions.
 
 A collection `query` runs a read tool without confirmation and keeps its cursor pages
-in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. A change of the query arguments starts over at the first page without the old rows, focus or selection. Empty pages that carry a `next_cursor` continue on their own up to eight in a row, then the list shows a Load more button. A refresh starts the count again. Batch keys follow the order of the list. A batch tool call clears the selection when it succeeds and keeps it when it is cancelled or fails. Other batch actions clear it at once.
+in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. A change of the query arguments starts over at the first page without the old rows, focus or selection. Empty pages that carry a `next_cursor` continue on their own up to eight in a row, then the list shows a Load more button. A refresh starts the count again. Batch keys follow the order of the list. A batch tool call clears the selection when it succeeds and keeps it when it is cancelled or fails. A `set_local` batch action keeps the selection. The remaining batch actions clear it on activation.
 
 A `picker` queries only while open and sends `q`, `limit: 50`, optional `group` and `cursor`.
 The reply supplies `items` and `total` and can include `pinned_selected`, `groups` with counts and `next_cursor`.
