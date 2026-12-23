@@ -48,6 +48,14 @@ Array gated_residual_fused(const Array& x,
                            const Array& gate_f32,
                            mx::Dtype trunk_dtype);
 Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+Array rms_adaln_cast_fused(const Array& x,
+                           const Array& norm_weight_f32,
+                           const Array& gain_f32,
+                           const Array& shift_f32,
+                           float eps,
+                           mx::Dtype trunk_dtype);
+uint64_t rms_adaln_cast_fused_hit_count() noexcept;
+void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
 } // namespace vf::krea2
 
@@ -3235,7 +3243,8 @@ void test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak() {
         }
     }
 
-    // 2. GPU BF16 dense path must never trigger stage pipelining (0 hits).
+    // 2. GPU BF16 dense path enables fused RMSNorm adaLN and stage pipelining by default,
+    //    and reverts cleanly to 0 hits when either toggle is disabled or on CPU.
     {
         DitConfig cfg = make_synth_dit_cfg();
         cfg.num_layers = 2;
@@ -3248,13 +3257,52 @@ void test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak() {
         const auto tm = compute_timestep_mod(w, 0.65f, cfg);
         mx::eval(lat, txt, rope.cos, rope.sin, tm.temb, tm.temb_mod);
 
-        ScopedEnvVar enable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
-        const uint64_t c0 = dit_pipe_stage_step_count();
-        const Array out = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
-        mx::eval(out);
-        const uint64_t bf16_hits = dit_pipe_stage_step_count() - c0;
-        check(bf16_hits == 0 && all_finite(out),
-              "krea2_bf16_dense_pipe_stage_zero_hits");
+        Array out_pipe(0.0f);
+        uint64_t pipe_hits = 0;
+        uint64_t k1_hits = 0;
+        {
+            ScopedEnvVar en_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
+            ScopedEnvVar en_act("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
+            const uint64_t p0 = dit_pipe_stage_step_count();
+            const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            out_pipe = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            mx::eval(out_pipe);
+            pipe_hits = dit_pipe_stage_step_count() - p0;
+            k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+        }
+        Array out_nopipe(0.0f);
+        uint64_t nopipe_hits = 0;
+        uint64_t nopipe_k1_hits = 0;
+        {
+            ScopedEnvVar dis_pipe("VESPERFORGE_KREA2_PIPE_STAGE", "0");
+            const uint64_t p0 = dit_pipe_stage_step_count();
+            const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            out_nopipe = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            mx::eval(out_nopipe);
+            nopipe_hits = dit_pipe_stage_step_count() - p0;
+            nopipe_k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+        }
+        Array out_noact(0.0f);
+        uint64_t noact_pipe_hits = 0;
+        uint64_t noact_k1_hits = 0;
+        {
+            ScopedEnvVar en_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
+            ScopedEnvVar dis_act("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+            const uint64_t p0 = dit_pipe_stage_step_count();
+            const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            out_noact = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            mx::eval(out_noact);
+            noact_pipe_hits = dit_pipe_stage_step_count() - p0;
+            noact_k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+        }
+        check(pipe_hits == static_cast<uint64_t>(4 * cfg.num_layers) &&
+                  k1_hits == static_cast<uint64_t>(2 * cfg.num_layers) &&
+                  nopipe_hits == 0 && nopipe_k1_hits == 0 &&
+                  noact_pipe_hits == 0 && noact_k1_hits == 0 &&
+                  all_finite(out_pipe) &&
+                  bit_equal_f32(out_pipe, out_nopipe) &&
+                  bit_equal_f32(out_pipe, out_noact),
+              "krea2_bf16_dense_pipe_stage_hits_and_0_ulp");
     }
 
     // 3. Same-scope IIFE net peak memory reduction gate on 4-layer W8A8 int8_convrot DiT.
@@ -3343,6 +3391,459 @@ void test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak() {
     }
 }
 
+void test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak() {
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDefaultDevice() {
+            mx::set_default_device(prev);
+        }
+    };
+
+    auto stock_rms_adaln = [](const Array& x, const Array& nw, const Array& gain,
+                              const Array& shift, float eps, mx::Dtype dt) {
+        const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        const auto norm = mx::fast::rms_norm(x32, nw, eps);
+        const auto h32 = gain * norm + shift;
+        return h32.dtype() == dt ? h32 : mx::astype(h32, dt);
+    };
+
+    auto bit_equal_raw = [](const Array& a_in, const Array& b_in) {
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        if (a.shape() != b.shape() || a.dtype() != b.dtype() || a.nbytes() != b.nbytes()) {
+            return false;
+        }
+        return std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+
+    auto all_finite = [](const Array& a) {
+        const auto f = mx::all(mx::isfinite(a));
+        mx::eval(f);
+        return f.item<bool>();
+    };
+
+    uint32_t seed = 10700;
+    constexpr float eps = 1e-5f;
+
+    // 1. Hit count coverage across default GPU, disabled env, CPU, unsupported widths and dtypes.
+    {
+        bool ok = true;
+        for (int d : {256, 6144}) {
+            const Array x = synth_typed({4, d}, seed, mx::bfloat16, 0.4f);
+            const Array nw = Array(1.0f, mx::float32) + synth_f32({d}, seed, 0.1f);
+            const Array gain = Array(1.0f, mx::float32) + synth_f32({1, d}, seed, 0.2f);
+            const Array shift = synth_f32({1, d}, seed, 0.2f);
+            mx::eval(x, nw, gain, shift);
+
+            ScopedEnvVar en("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", nullptr);
+            const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+            const Array got = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t h_gpu = rms_adaln_cast_fused_hit_count() - h0;
+            const Array ref = stock_rms_adaln(x, nw, gain, shift, eps, mx::bfloat16);
+            ok = ok && (h_gpu == 1) && bit_equal_raw(got, ref);
+
+            {
+                ScopedEnvVar dis("VESPERFORGE_KREA2_FUSED_ACTIVATIONS", "0");
+                const uint64_t hd0 = rms_adaln_cast_fused_hit_count();
+                const Array got_dis = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+                const uint64_t h_dis = rms_adaln_cast_fused_hit_count() - hd0;
+                ok = ok && (h_dis == 0) && bit_equal_raw(got_dis, ref);
+            }
+
+            {
+                ScopedDefaultDevice cpu(mx::Device::cpu);
+                const uint64_t hc0 = rms_adaln_cast_fused_hit_count();
+                const Array got_cpu = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+                const uint64_t h_cpu = rms_adaln_cast_fused_hit_count() - hc0;
+                const Array ref_cpu = stock_rms_adaln(x, nw, gain, shift, eps, mx::bfloat16);
+                ok = ok && (h_cpu == 0) && bit_equal_raw(got_cpu, ref_cpu);
+            }
+        }
+
+        // Unsupported widths (not a multiple of 128 or above 8192) must record 0 hits.
+        for (int bad_d : {96, 192, 9216}) {
+            const Array x = synth_typed({2, bad_d}, seed, mx::bfloat16, 0.3f);
+            const Array nw = Array(1.0f, mx::float32) + synth_f32({bad_d}, seed, 0.1f);
+            const Array gain = Array(1.0f, mx::float32) + synth_f32({1, bad_d}, seed, 0.1f);
+            const Array shift = synth_f32({1, bad_d}, seed, 0.1f);
+            mx::eval(x, nw, gain, shift);
+            const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+            const Array got = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+            const Array ref = stock_rms_adaln(x, nw, gain, shift, eps, mx::bfloat16);
+            ok = ok && (hits == 0) && bit_equal_raw(got, ref);
+        }
+
+        // Non-BF16 dtypes must record 0 hits and match stock.
+        for (mx::Dtype dt : {mx::float16, mx::float32}) {
+            const int d = 256;
+            const Array x = synth_typed({2, d}, seed, dt, 0.3f);
+            const Array nw = Array(1.0f, mx::float32) + synth_f32({d}, seed, 0.1f);
+            const Array gain = Array(1.0f, mx::float32) + synth_f32({1, d}, seed, 0.1f);
+            const Array shift = synth_f32({1, d}, seed, 0.1f);
+            mx::eval(x, nw, gain, shift);
+            const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+            const Array got = rms_adaln_cast_fused(x, nw, gain, shift, eps, dt);
+            const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+            const Array ref = stock_rms_adaln(x, nw, gain, shift, eps, dt);
+            ok = ok && (hits == 0) && bit_equal_raw(got, ref);
+        }
+        check(ok, "krea2_rms_adaln_cast_fused_hit_counts_and_fallback_0_ulp");
+    }
+
+    // 2. Single-row extreme isolation (+0, -0, +inf, -inf, qNaN, subnormal, BF16 max 0x7f7f0000).
+    {
+        float max_bf16 = 0.0f;
+        const uint32_t max_bf16_bits = 0x7f7f0000u;
+        std::memcpy(&max_bf16, &max_bf16_bits, sizeof(float));
+        float sub_bf16 = 0.0f;
+        const uint32_t sub_bf16_bits = 0x00010000u;
+        std::memcpy(&sub_bf16, &sub_bf16_bits, sizeof(float));
+        const float extremes[] = {
+            0.0f,
+            -0.0f,
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+            sub_bf16,
+            -sub_bf16,
+            max_bf16,
+            -max_bf16,
+        };
+        bool ext_ok = true;
+        for (int d : {256, 6144}) {
+            const Array nw = Array(1.0f, mx::float32) + synth_f32({d}, seed, 0.1f);
+            const Array gain = Array(1.0f, mx::float32) + synth_f32({1, d}, seed, 0.2f);
+            const Array shift = synth_f32({1, d}, seed, 0.2f);
+            const Array zero_shift = mx::zeros({1, d}, mx::float32);
+            mx::eval(nw, gain, shift, zero_shift);
+            for (float v : extremes) {
+                std::vector<float> row(static_cast<size_t>(d), 0.25f);
+                row[0] = v;
+                row[static_cast<size_t>(d - 1)] = v;
+                const Array x1 = mx::astype(Array(row.data(), {1, d}, mx::float32), mx::bfloat16);
+                mx::eval(x1);
+                const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+                const Array got = rms_adaln_cast_fused(x1, nw, gain, shift, eps, mx::bfloat16);
+                const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+                const Array ref = stock_rms_adaln(x1, nw, gain, shift, eps, mx::bfloat16);
+                ext_ok = ext_ok && (hits == 1) && bit_equal_raw(got, ref);
+            }
+            // Verify signed zero preservation under unit norm weight, unit gain and -0.0f shift.
+            const Array unit_nw = mx::ones({d}, mx::float32);
+            const Array unit_gain = mx::ones({1, d}, mx::float32);
+            float neg_zero_f = 0.0f;
+            const uint32_t neg_zero_bits = 0x80000000u;
+            std::memcpy(&neg_zero_f, &neg_zero_bits, sizeof(float));
+            const Array neg_zero_shift = mx::full({1, d}, neg_zero_f, mx::float32);
+            mx::eval(unit_nw, unit_gain, neg_zero_shift);
+            {
+                std::vector<float> row(static_cast<size_t>(d), neg_zero_f);
+                const Array x1 = mx::astype(Array(row.data(), {1, d}, mx::float32), mx::bfloat16);
+                mx::eval(x1);
+                const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+                const Array got = rms_adaln_cast_fused(x1, unit_nw, unit_gain, neg_zero_shift, eps, mx::bfloat16);
+                const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+                const Array ref = stock_rms_adaln(x1, unit_nw, unit_gain, neg_zero_shift, eps, mx::bfloat16);
+                const Array got_c = mx::contiguous(got);
+                mx::eval(got_c);
+                mx::synchronize();
+                const auto* got_bits = reinterpret_cast<const uint16_t*>(got_c.data<mx::bfloat16_t>());
+                bool all_neg_zero = true;
+                for (size_t idx = 0; idx < got_c.size(); ++idx) {
+                    if (got_bits[idx] != 0x8000u) {
+                        all_neg_zero = false;
+                        break;
+                    }
+                }
+                ext_ok = ext_ok && (hits == 1) && all_neg_zero && bit_equal_raw(got, ref);
+            }
+            {
+                std::vector<float> row(static_cast<size_t>(d), 0.0f);
+                const Array x1 = mx::astype(Array(row.data(), {1, d}, mx::float32), mx::bfloat16);
+                mx::eval(x1);
+                const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+                const Array got = rms_adaln_cast_fused(x1, unit_nw, unit_gain, zero_shift, eps, mx::bfloat16);
+                const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+                const Array ref = stock_rms_adaln(x1, unit_nw, unit_gain, zero_shift, eps, mx::bfloat16);
+                ext_ok = ext_ok && (hits == 1) && bit_equal_raw(got, ref);
+            }
+        }
+        check(ext_ok, "krea2_rms_adaln_cast_fused_single_row_extremes_0_ulp");
+    }
+
+    // 2b. Wide boundary parity (4096, 4224, 6144, 8192) including cancelling shift amplification.
+    {
+        bool wide_ok = true;
+        for (int d : {4096, 4224, 6144, 8192}) {
+            std::vector<float> x_vals(static_cast<size_t>(d), 0.0f);
+            x_vals[0] = 4096.0f;
+            for (int j = 3584; j < 3588; ++j) {
+                x_vals[static_cast<size_t>(j)] = 1.0f;
+            }
+            for (int j = d - 4; j < d; ++j) {
+                x_vals[static_cast<size_t>(j)] = 1.0f;
+            }
+            const Array x1 = mx::astype(Array(x_vals.data(), {1, d}, mx::float32), mx::bfloat16);
+            const Array nw = mx::ones({d}, mx::float32);
+            const Array ref_norm = mx::fast::rms_norm(mx::astype(x1, mx::float32), nw, eps);
+            mx::eval(ref_norm);
+            mx::synchronize();
+            std::vector<float> gain_vals(static_cast<size_t>(d), 1.0f);
+            std::vector<float> shift_vals(static_cast<size_t>(d), 0.0f);
+            gain_vals[0] = 65536.0f;
+            shift_vals[0] = -65536.0f * ref_norm.data<float>()[0];
+            const Array gain = Array(gain_vals.data(), {1, d}, mx::float32);
+            const Array shift = Array(shift_vals.data(), {1, d}, mx::float32);
+            mx::eval(x1, nw, gain, shift);
+
+            const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+            const Array got = rms_adaln_cast_fused(x1, nw, gain, shift, eps, mx::bfloat16);
+            const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+            const Array ref = stock_rms_adaln(x1, nw, gain, shift, eps, mx::bfloat16);
+            wide_ok = wide_ok && (hits == 1) && bit_equal_raw(got, ref);
+        }
+        check(wide_ok, "krea2_rms_adaln_cast_fused_wide_boundary_cancelling_shift_0_ulp");
+    }
+
+    // 2c. Wide probe override=false at d=6144 must force both direct and DiT paths to fallback.
+    {
+        struct ScopedWideOverride {
+            explicit ScopedWideOverride(std::optional<bool> v) {
+                set_rms_adaln_wide_qualified_override_for_test(v);
+            }
+            ~ScopedWideOverride() {
+                set_rms_adaln_wide_qualified_override_for_test(std::nullopt);
+            }
+        };
+
+        const int d = 6144;
+        const Array x = synth_typed({2, d}, seed, mx::bfloat16, 0.3f);
+        const Array nw = Array(1.0f, mx::float32) + synth_f32({d}, seed, 0.1f);
+        const Array gain = Array(1.0f, mx::float32) + synth_f32({1, d}, seed, 0.2f);
+        const Array shift = synth_f32({1, d}, seed, 0.2f);
+        mx::eval(x, nw, gain, shift);
+        const Array ref = stock_rms_adaln(x, nw, gain, shift, eps, mx::bfloat16);
+
+        uint64_t direct_hits = 1;
+        Array direct_got(0.0f);
+        {
+            ScopedWideOverride dis(false);
+            const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+            direct_got = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+            direct_hits = rms_adaln_cast_fused_hit_count() - h0;
+        }
+
+        DitConfig cfg{};
+        cfg.num_layers = 1;
+        cfg.hidden_size = 6144;
+        cfg.num_heads = 48;
+        cfg.num_kv_heads = 12;
+        cfg.head_dim = 128;
+        cfg.ffn_size = 256;
+        cfg.text_hidden_size = 256;
+        cfg.text_fusion_num_heads = 4;
+        cfg.text_fusion_num_kv_heads = 4;
+        cfg.text_fusion_head_dim = 64;
+        cfg.text_fusion_ffn_size = 256;
+        cfg.num_layerwise_blocks = 1;
+        cfg.num_refiner_blocks = 1;
+        cfg.num_taps = 4;
+        cfg.timestep_embed_dim = 128;
+        cfg.rope_axes_dim = {32, 48, 48};
+
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 10750);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        unload_text_fusion(w);
+        const auto tm = compute_timestep_mod(w, 0.5f, cfg);
+        mx::eval(tm.temb, tm.temb_mod);
+        unload_timestep_mlp(w);
+        const Array lat = synth_f32({1, 16, 2, 2}, seed, 0.3f);
+        const Array txt = synth_typed({1, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const auto rope = build_3d_interleaved_rope(1, 1, cfg);
+        mx::eval(lat, txt, rope.cos, rope.sin);
+
+        Array dit_default(0.0f), dit_dis(0.0f);
+        uint64_t p_def = 0, k_def = 0, p_dis = 1, k_dis = 1;
+        {
+            const uint64_t p0 = dit_pipe_stage_step_count();
+            const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            dit_default = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            mx::eval(dit_default);
+            p_def = dit_pipe_stage_step_count() - p0;
+            k_def = rms_adaln_cast_fused_hit_count() - k0;
+        }
+        {
+            ScopedWideOverride dis(false);
+            const uint64_t p0 = dit_pipe_stage_step_count();
+            const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            dit_dis = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            mx::eval(dit_dis);
+            p_dis = dit_pipe_stage_step_count() - p0;
+            k_dis = rms_adaln_cast_fused_hit_count() - k0;
+        }
+        check(direct_hits == 0 && bit_equal_raw(direct_got, ref) &&
+                  p_def == 4 && k_def == 2 &&
+                  p_dis == 0 && k_dis == 0 &&
+                  all_finite(dit_dis) && bit_equal_f32(dit_dis, dit_default),
+              "krea2_rms_adaln_cast_wide_probe_false_fallback_0_ulp");
+    }
+
+    // 3. Unevaluated lazy mx::slice input (!is_available()) must stay 0-ULP vs stock graph.
+    {
+        const int d = 6144;
+        const Array big_x = synth_typed({10, d + 64}, seed, mx::bfloat16, 0.3f);
+        const Array nw = Array(1.0f, mx::float32) + synth_f32({d}, seed, 0.1f);
+        const Array mod_big = synth_f32({6, d}, seed, 0.2f);
+        mx::eval(big_x, nw, mod_big);
+
+        const Array lazy_x = mx::slice(big_x, {2, 32}, {7, 32 + d});
+        const Array lazy_gain = Array(1.0f, mx::float32) + mx::slice(mod_big, {0, 0}, {1, d});
+        const Array lazy_shift = mx::slice(mod_big, {1, 0}, {2, d});
+        const bool was_lazy = !lazy_x.is_available() && !lazy_gain.is_available() && !lazy_shift.is_available();
+        const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+        const Array got = rms_adaln_cast_fused(lazy_x, nw, lazy_gain, lazy_shift, eps, mx::bfloat16);
+        const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+        const Array ref = stock_rms_adaln(lazy_x, nw, lazy_gain, lazy_shift, eps, mx::bfloat16);
+        check(was_lazy && hits == 1 && all_finite(got) && bit_equal_raw(got, ref),
+              "krea2_rms_adaln_cast_fused_lazy_slice_0_ulp");
+    }
+
+    // 4. True qNaN buffer pool poisoning with direct pointer reuse.
+    {
+        const int rows = 4;
+        const int d = 6144;
+        const Array x = synth_typed({rows, d}, seed, mx::bfloat16, 0.3f);
+        const Array nw = Array(1.0f, mx::float32) + synth_f32({d}, seed, 0.1f);
+        const Array gain = Array(1.0f, mx::float32) + synth_f32({1, d}, seed, 0.2f);
+        const Array shift = synth_f32({1, d}, seed, 0.2f);
+        const Array ref = stock_rms_adaln(x, nw, gain, shift, eps, mx::bfloat16);
+        mx::eval(x, nw, gain, shift, ref);
+        mx::synchronize();
+
+        // Warmup kernel pipeline before poisoning the allocator pool.
+        {
+            const Array warm = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+            mx::eval(warm);
+            mx::synchronize();
+        }
+
+        mx::synchronize();
+        mx::clear_cache();
+        uintptr_t poison_addr = 0;
+        {
+            const Array poison = mx::full({rows, d}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            mx::eval(poison);
+            mx::synchronize();
+            poison_addr = reinterpret_cast<uintptr_t>(poison.data<void>());
+        }
+        mx::synchronize();
+
+        const uint64_t h0 = rms_adaln_cast_fused_hit_count();
+        const Array got = rms_adaln_cast_fused(x, nw, gain, shift, eps, mx::bfloat16);
+        const uint64_t hits = rms_adaln_cast_fused_hit_count() - h0;
+        mx::eval(got);
+        mx::synchronize();
+        const uintptr_t got_addr = reinterpret_cast<uintptr_t>(got.data<void>());
+        check(hits == 1 && poison_addr != 0 && got_addr == poison_addr && all_finite(got) && bit_equal_raw(got, ref),
+              "krea2_rms_adaln_cast_fused_qnan_pool_reuse_0_ulp");
+    }
+
+    // 5. Same-scope 4-layer BF16 dense DiT end-to-end 0-ULP and net peak memory reduction gate.
+    {
+        DitConfig cfg{};
+        cfg.num_layers = 4;
+        cfg.hidden_size = 2048;
+        cfg.num_heads = 16;
+        cfg.num_kv_heads = 4;
+        cfg.head_dim = 128;
+        cfg.ffn_size = 8192;
+        cfg.text_hidden_size = 256;
+        cfg.text_fusion_num_heads = 4;
+        cfg.text_fusion_num_kv_heads = 4;
+        cfg.text_fusion_head_dim = 64;
+        cfg.text_fusion_ffn_size = 512;
+        cfg.num_layerwise_blocks = 1;
+        cfg.num_refiner_blocks = 1;
+        cfg.num_taps = 4;
+        cfg.timestep_embed_dim = 128;
+        cfg.rope_axes_dim = {32, 48, 48};
+
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 10800);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        unload_text_fusion(w);
+        const auto tm = compute_timestep_mod(w, 0.5f, cfg);
+        mx::eval(tm.temb, tm.temb_mod);
+        unload_timestep_mlp(w);
+        std::vector<Array> eval_w;
+        eval_w.reserve(w.tensors.size());
+        for (const auto& [_, v] : w.tensors) {
+            eval_w.push_back(v);
+        }
+        mx::eval(eval_w);
+        eval_w.clear();
+
+        // 512x512 latent (lat=64x64 -> l_img=1024, l_txt=64 -> seq=1088)
+        const Array lat = synth_f32({1, 16, 64, 64}, seed, 0.3f);
+        const Array txt = synth_typed({64, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const auto rope = build_3d_interleaved_rope(32, 32, cfg);
+        mx::eval(lat, txt, rope.cos, rope.sin);
+        mx::synchronize();
+
+        auto measure_net_peak = [&](const char* env_val, Array& out_arr,
+                                    uint64_t& pipe_hits, uint64_t& k1_hits) -> size_t {
+            ScopedEnvVar toggle("VESPERFORGE_KREA2_PIPE_STAGE", env_val);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t base = mx::get_active_memory();
+            const uint64_t p0 = dit_pipe_stage_step_count();
+            const uint64_t k0 = rms_adaln_cast_fused_hit_count();
+            out_arr = [&]() {
+                return dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            }();
+            mx::eval(out_arr);
+            mx::synchronize();
+            pipe_hits = dit_pipe_stage_step_count() - p0;
+            k1_hits = rms_adaln_cast_fused_hit_count() - k0;
+            const size_t peak = mx::get_peak_memory();
+            return peak > base ? (peak - base) : 0;
+        };
+
+        {
+            Array warm_a(0.0f), warm_b(0.0f);
+            uint64_t pa = 0, ka = 0, pb = 0, kb = 0;
+            (void)measure_net_peak("0", warm_a, pa, ka);
+            (void)measure_net_peak(nullptr, warm_b, pb, kb);
+        }
+
+        Array out_stock(0.0f), out_pipe(0.0f);
+        uint64_t p_stock = 0, k_stock = 0, p_pipe = 0, k_pipe = 0;
+        const size_t net_stock = measure_net_peak("0", out_stock, p_stock, k_stock);
+        const size_t net_pipe = measure_net_peak(nullptr, out_pipe, p_pipe, k_pipe);
+        std::printf("  krea2_bf16_pipe_stage net_peak: stock=%.1f MiB pipe=%.1f MiB delta=%.1f MiB\n",
+                    static_cast<double>(net_stock) / (1024.0 * 1024.0),
+                    static_cast<double>(net_pipe) / (1024.0 * 1024.0),
+                    static_cast<double>(net_pipe) / (1024.0 * 1024.0) -
+                        static_cast<double>(net_stock) / (1024.0 * 1024.0));
+        constexpr size_t kMinBf16PipeSave = 16ULL * 1024ULL * 1024ULL;
+        check(p_stock == 0 && k_stock == 0 &&
+                  p_pipe == static_cast<uint64_t>(4 * cfg.num_layers) &&
+                  k_pipe == static_cast<uint64_t>(2 * cfg.num_layers) &&
+                  all_finite(out_pipe) &&
+                  bit_equal_f32(out_pipe, out_stock) &&
+                  net_pipe + kMinBf16PipeSave <= net_stock,
+              "krea2_bf16_pipe_stage_reduces_net_peak_memory_0_ulp");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3360,6 +3861,7 @@ int main() {
     test_krea2_fused_qk_norm_rope_0_ulp();
     test_krea2_fused_activations_0_ulp();
     test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak();
+    test_krea2_bf16_rms_adaln_cast_and_pipe_stage_0_ulp_and_peak();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();

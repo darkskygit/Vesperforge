@@ -29,6 +29,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -55,6 +56,14 @@ Array gated_residual_fused(const Array& x,
                            const Array& gate_f32,
                            mx::Dtype trunk_dtype);
 Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+Array rms_adaln_cast_fused(const Array& x,
+                           const Array& norm_weight_f32,
+                           const Array& gain_f32,
+                           const Array& shift_f32,
+                           float eps,
+                           mx::Dtype trunk_dtype);
+uint64_t rms_adaln_cast_fused_hit_count() noexcept;
+void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
 uint64_t dit_pipe_stage_step_count() noexcept;
 
 namespace {
@@ -944,7 +953,8 @@ void validate_dit_config_json(const std::filesystem::path& path, DitConfig& cfg)
 }
 
 // Set VESPERFORGE_KREA2_FUSED_ACTIVATIONS=0 to disable compiled elementwise
-// SwiGLU, adaLN modulation, gated residual and attention gate fusion for A/B runs.
+// SwiGLU, adaLN modulation, gated residual, attention gate and BF16 RMSNorm
+// adaLN fusion for A/B runs.
 bool krea2_fused_activations_enabled() {
     const char* v = std::getenv("VESPERFORGE_KREA2_FUSED_ACTIVATIONS");
     return !(v && v[0] == '0' && v[1] == '\0');
@@ -958,8 +968,8 @@ bool krea2_fused_quant_enabled() {
 }
 
 // Set VESPERFORGE_KREA2_PIPE_STAGE=0 to disable 4-stage 1-lag pipelined GPU
-// evaluation for resident int8_convrot DiT blocks and revert to 4-block
-// async_eval flushing.
+// evaluation for resident int8_convrot and resident dense bfloat16 DiT blocks
+// and revert to 4-block async_eval flushing.
 bool krea2_pipe_stage_enabled() {
     if (mx::default_device() != mx::Device::gpu) {
         return false;
@@ -969,6 +979,187 @@ bool krea2_pipe_stage_enabled() {
 }
 
 thread_local uint64_t g_dit_pipe_stage_steps = 0;
+thread_local uint64_t g_rms_adaln_cast_fused_hits = 0;
+thread_local std::optional<bool> g_rms_adaln_wide_qualified_override;
+
+bool rms_adaln_cast_width_supported(int d) noexcept {
+    return d >= 128 && d <= 8192 && (d % 128 == 0);
+}
+
+inline constexpr auto krea2_rms_adaln_cast_source = R"metal(
+    #pragma clang fp contract(off)
+    const size_t row = size_t(threadgroup_position_in_grid.y);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t row_base = row * size_t(D);
+    const size_t stride = size_t(TG_SIZE) * 4ul;
+
+    float squares = 0.0f;
+    for (size_t base = size_t(tid) * 4ul; base < size_t(D); base += stride) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            const float xi = float(x[row_base + base + size_t(i)]);
+            squares = metal::fma(xi, xi, squares);
+        }
+    }
+    const float sg_squares = simd_sum(squares);
+    threadgroup float sums[32];
+    if (lane == 0u) {
+        sums[sg] = sg_squares;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float v = (lane < uint(SG_COUNT)) ? sums[lane] : 0.0f;
+    const float sum = simd_sum(v);
+    const float inv_rms = metal::precise::rsqrt(sum / float(D) + eps[0]);
+
+    for (size_t base = size_t(tid) * 4ul; base < size_t(D); base += stride) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            const size_t col = base + size_t(i);
+            const float xi = float(x[row_base + col]);
+            const float normed = (xi * inv_rms) * norm_w[col];
+            const float mod = gain[col] * normed + shift[col];
+            out[row_base + col] = OUT_T(mod);
+        }
+    }
+)metal";
+
+Array rms_adaln_cast_launch(const Array& x,
+                            const Array& norm_weight_f32,
+                            const Array& gain_f32,
+                            const Array& shift_f32,
+                            float eps,
+                            mx::Dtype trunk_dtype) {
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg_size = (d >= 4096) ? 1024 : (d / 4);
+    const int sg_count = tg_size / 32;
+    static const auto kernel = vf::metal_kernel(
+        "vf_krea2_rms_adaln_cast",
+        {"x", "norm_w", "gain", "shift", "eps"},
+        {"out"},
+        krea2_rms_adaln_cast_source,
+        "",
+        true);
+    return kernel(
+        {x, norm_weight_f32, gain_f32, shift_f32, Array({eps}, mx::float32)},
+        {{rows, d}},
+        {trunk_dtype},
+        {tg_size, rows, 1},
+        {tg_size, 1, 1},
+        {{"D", d}, {"TG_SIZE", tg_size}, {"SG_COUNT", sg_count}, {"OUT_T", trunk_dtype}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+// Verify once per width above 4096 that the active GPU matches stock MLX
+// looped RMSNorm reduction order bit for bit across all 31 sub-1024 SIMD
+// threadgroup caps before admitting wide fused paths.
+bool rms_adaln_cast_wide_qualified(int d) {
+    if (!rms_adaln_cast_width_supported(d)) {
+        return false;
+    }
+    if (d <= 4096) {
+        return true;
+    }
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if (g_rms_adaln_wide_qualified_override.has_value()) {
+        return *g_rms_adaln_wide_qualified_override;
+    }
+    static std::mutex cache_mu;
+    static std::unordered_map<int, bool> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (const auto it = cache.find(d); it != cache.end()) {
+            return it->second;
+        }
+    }
+    bool ok = false;
+    try {
+        constexpr int kCapRows = 31;
+        constexpr int kRowA = 31;
+        constexpr int kRowB = 32;
+        constexpr int kProbeRows = 33;
+        constexpr float kProbeEps = 1e-5f;
+        constexpr float kBigCandidates[] = {
+            4128.0f, 4160.0f, 4192.0f, 4224.0f, 4256.0f, 4288.0f, 4320.0f, 4352.0f,
+        };
+        auto f32_bits = [](float v) -> uint32_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            return u;
+        };
+        const Array nw = mx::ones({d}, mx::float32);
+        const size_t stride_d = static_cast<size_t>(d);
+        for (float big : kBigCandidates) {
+            std::vector<float> x_vals(static_cast<size_t>(kProbeRows) * stride_d, 0.0f);
+            for (int k = 0; k < kCapRows; ++k) {
+                const int cap_threads = 32 * (k + 1);
+                const size_t row_off = static_cast<size_t>(k) * stride_d;
+                x_vals[row_off] = big;
+                const size_t stride_col = static_cast<size_t>(4 * cap_threads);
+                for (size_t j = 0; j < 4; ++j) {
+                    x_vals[row_off + stride_col + j] = 1.0f;
+                }
+            }
+            x_vals[static_cast<size_t>(kRowA) * stride_d] = big;
+            x_vals[static_cast<size_t>(kRowB) * stride_d] = big;
+            x_vals[static_cast<size_t>(kRowB) * stride_d + 4] = 2.0f;
+
+            const Array x_probe = mx::astype(
+                Array(x_vals.data(), {kProbeRows, d}, mx::float32), mx::bfloat16);
+            const Array ref_norm = mx::contiguous(
+                mx::fast::rms_norm(mx::astype(x_probe, mx::float32), nw, kProbeEps));
+            mx::eval(ref_norm);
+            mx::synchronize();
+
+            const float* ref_ptr = ref_norm.data<float>();
+            const uint32_t bits_a = f32_bits(ref_ptr[static_cast<size_t>(kRowA) * stride_d]);
+            const uint32_t bits_b = f32_bits(ref_ptr[static_cast<size_t>(kRowB) * stride_d]);
+            if (bits_a == bits_b) {
+                continue;
+            }
+
+            bool all_caps_full = true;
+            for (int k = 0; k < kCapRows; ++k) {
+                if (f32_bits(ref_ptr[static_cast<size_t>(k) * stride_d]) != bits_b) {
+                    all_caps_full = false;
+                    break;
+                }
+            }
+            if (!all_caps_full) {
+                ok = false;
+                break;
+            }
+
+            std::vector<float> gain_vals(stride_d, 1.0f);
+            std::vector<float> shift_vals(stride_d, 0.0f);
+            gain_vals[0] = 65536.0f;
+            shift_vals[0] = -65536.0f * ref_ptr[static_cast<size_t>(kRowB) * stride_d];
+            const Array gain = Array(gain_vals.data(), {1, d}, mx::float32);
+            const Array shift = Array(shift_vals.data(), {1, d}, mx::float32);
+            const Array ref_out = mx::contiguous(mx::astype(gain * ref_norm + shift, mx::bfloat16));
+            const Array got_out = mx::contiguous(
+                rms_adaln_cast_launch(x_probe, nw, gain, shift, kProbeEps, mx::bfloat16));
+            mx::eval(ref_out, got_out);
+            mx::synchronize();
+            ok = ref_out.shape() == got_out.shape() &&
+                 ref_out.dtype() == got_out.dtype() &&
+                 ref_out.nbytes() == got_out.nbytes() &&
+                 std::memcmp(ref_out.data<void>(), got_out.data<void>(), ref_out.nbytes()) == 0;
+            break;
+        }
+    } catch (...) {
+        ok = false;
+    }
+    std::lock_guard<std::mutex> lock(cache_mu);
+    cache[d] = ok;
+    return ok;
+}
 
 void pipe_stage_step(std::vector<Array>& prev_roots, std::vector<Array> cur) {
     vf::async_eval(cur);
@@ -1324,6 +1515,14 @@ void async_eval_weights(const Weights& w) {
 
 } // namespace
 
+uint64_t rms_adaln_cast_fused_hit_count() noexcept {
+    return g_rms_adaln_cast_fused_hits;
+}
+
+void set_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept {
+    g_rms_adaln_wide_qualified_override = value;
+}
+
 uint64_t dit_pipe_stage_step_count() noexcept {
     return g_dit_pipe_stage_steps;
 }
@@ -1430,7 +1629,7 @@ Array dit_forward_with_mod(const Weights& w,
         const std::string fgk = blk + ".mlp.gate";
         const std::string fuk = blk + ".mlp.up";
         const std::string fdk = blk + ".mlp.down";
-        const bool block_pipe = pipe_stage_enabled && !is_streamed(i) &&
+        const bool all_i8_block =
             vf::image_proj::is_int8_convrot_layer(bw, wqk) &&
             vf::image_proj::is_int8_convrot_layer(bw, wkk) &&
             vf::image_proj::is_int8_convrot_layer(bw, wvk) &&
@@ -1439,6 +1638,23 @@ Array dit_forward_with_mod(const Weights& w,
             vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
             vf::image_proj::is_int8_convrot_layer(bw, fuk) &&
             vf::image_proj::is_int8_convrot_layer(bw, fdk);
+        const auto is_quant_layer = [&](const std::string& key) {
+            return vf::image_proj::is_int8_convrot_layer(bw, key) ||
+                   vf::image_proj::is_fp8_layer(bw, key) ||
+                   vf::image_proj::is_fp4_layer(bw, key);
+        };
+        const bool dense_bf16_block =
+            pipe_stage_enabled && !is_streamed(i) &&
+            trunk_dtype == mx::bfloat16 &&
+            krea2_fused_activations_enabled() &&
+            rms_adaln_cast_width_supported(d) &&
+            !is_quant_layer(wqk) && !is_quant_layer(wkk) &&
+            !is_quant_layer(wvk) && !is_quant_layer(wgk) &&
+            !is_quant_layer(wok) && !is_quant_layer(fgk) &&
+            !is_quant_layer(fuk) && !is_quant_layer(fdk) &&
+            rms_adaln_cast_wide_qualified(d);
+        const bool block_pipe = pipe_stage_enabled && !is_streamed(i) &&
+            (all_i8_block || dense_bf16_block);
         if (!block_pipe && !prev_pipe_roots.empty()) {
             prev_pipe_roots.clear();
         }
@@ -1464,27 +1680,32 @@ Array dit_forward_with_mod(const Weights& w,
                 const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
                 const auto gain1 = Array(1.0f, mx::float32) + scale1;
 
-                const bool any_lora = !find_loras(loras, wqk).empty() ||
-                    !find_loras(loras, wkk).empty() ||
-                    !find_loras(loras, wvk).empty() ||
-                    !find_loras(loras, wgk).empty();
-                const bool skip_h1 = !any_lora &&
-                    x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
-                    x.dtype() == trunk_dtype &&
-                    norm_weight1.shape() == mx::Shape{d};
-
                 Array h1 = x;
-                if (!skip_h1) {
-                    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-                    const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
-                    h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
+                std::optional<vf::image_proj::RotatedQuantActivation> qh;
+                if (all_i8_block) {
+                    const bool any_lora = !find_loras(loras, wqk).empty() ||
+                        !find_loras(loras, wkk).empty() ||
+                        !find_loras(loras, wvk).empty() ||
+                        !find_loras(loras, wgk).empty();
+                    const bool skip_h1 = !any_lora &&
+                        x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                        x.dtype() == trunk_dtype &&
+                        norm_weight1.shape() == mx::Shape{d};
+                    if (!skip_h1) {
+                        const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                        const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
+                        h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
+                    }
+                    qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                        x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
+                } else {
+                    h1 = rms_adaln_cast_fused(x, norm_weight1, gain1, shift1, cfg.norm_eps, trunk_dtype);
                 }
-                const auto qh = vf::image_proj::rms_modulate_rotate_quantize_h256(
-                    x, norm_weight1, gain1, shift1, cfg.norm_eps, h1);
-                auto q = mx::reshape(linear_typed_shared(h1, &qh, bw, wqk, loras), {seq, hq, dh});
-                auto k = mx::reshape(linear_typed_shared(h1, &qh, bw, wkk, loras), {seq, hkv, dh});
-                const auto v = mx::reshape(linear_typed_shared(h1, &qh, bw, wvk, loras), {seq, hkv, dh});
-                const auto gate_raw = linear_typed_shared(h1, &qh, bw, wgk, loras);
+                const auto* shared = qh ? &*qh : nullptr;
+                auto q = mx::reshape(linear_typed_shared(h1, shared, bw, wqk, loras), {seq, hq, dh});
+                auto k = mx::reshape(linear_typed_shared(h1, shared, bw, wkk, loras), {seq, hkv, dh});
+                const auto v = mx::reshape(linear_typed_shared(h1, shared, bw, wvk, loras), {seq, hkv, dh});
+                const auto gate_raw = linear_typed_shared(h1, shared, bw, wgk, loras);
 
                 const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
                 const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
@@ -1516,7 +1737,7 @@ Array dit_forward_with_mod(const Weights& w,
                 const auto attn = mx::fast::scaled_dot_product_attention(
                     q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
                 const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
-                if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty()) {
+                if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, wok).empty()) {
                     qwo_stage.emplace(vf::image_proj::mul_gate_rotate_quantize_h256(
                         attn_flat, mx::sigmoid(gate_raw), trunk_dtype));
                 } else {
@@ -1631,24 +1852,29 @@ Array dit_forward_with_mod(const Weights& w,
                 const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
                 const auto gain2 = Array(1.0f, mx::float32) + scale2;
 
-                const bool any_lora = !find_loras(loras, fgk).empty() ||
-                    !find_loras(loras, fuk).empty();
-                const bool skip_h2 = !any_lora &&
-                    x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
-                    x.dtype() == trunk_dtype &&
-                    norm_weight2.shape() == mx::Shape{d};
-
                 Array h2 = x;
-                if (!skip_h2) {
-                    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-                    const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
-                    h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
+                std::optional<vf::image_proj::RotatedQuantActivation> qh;
+                if (all_i8_block) {
+                    const bool any_lora = !find_loras(loras, fgk).empty() ||
+                        !find_loras(loras, fuk).empty();
+                    const bool skip_h2 = !any_lora &&
+                        x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                        x.dtype() == trunk_dtype &&
+                        norm_weight2.shape() == mx::Shape{d};
+                    if (!skip_h2) {
+                        const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                        const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
+                        h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
+                    }
+                    qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                        x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
+                } else {
+                    h2 = rms_adaln_cast_fused(x, norm_weight2, gain2, shift2, cfg.norm_eps, trunk_dtype);
                 }
-                const auto qh = vf::image_proj::rms_modulate_rotate_quantize_h256(
-                    x, norm_weight2, gain2, shift2, cfg.norm_eps, h2);
-                const auto gate_raw = linear_typed_shared(h2, &qh, bw, fgk, loras);
-                const auto up = linear_typed_shared(h2, &qh, bw, fuk, loras);
-                if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty()) {
+                const auto* shared = qh ? &*qh : nullptr;
+                const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
+                const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
+                if (all_i8_block && krea2_fused_quant_enabled() && find_loras(loras, fdk).empty()) {
                     qff_stage.emplace(vf::image_proj::swiglu_rotate_quantize_h256(
                         gate_raw, up, trunk_dtype));
                 } else {
@@ -2307,6 +2533,42 @@ Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw) {
         return std::vector<Array>{inputs[0] * mx::sigmoid(inputs[1])};
     }, true);
     return compiled({attn_flat, gate_raw})[0];
+}
+
+Array rms_adaln_cast_fused(const Array& x,
+                           const Array& norm_weight_f32,
+                           const Array& gain_f32,
+                           const Array& shift_f32,
+                           float eps,
+                           mx::Dtype trunk_dtype) {
+    auto fallback = [&]() {
+        const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        const auto norm = mx::fast::rms_norm(x_f32, norm_weight_f32, eps);
+        return adaln_mod_cast_fused(norm, gain_f32, shift_f32, trunk_dtype);
+    };
+    const bool supported =
+        mx::default_device() == mx::Device::gpu &&
+        krea2_fused_activations_enabled() &&
+        x.ndim() == 2 &&
+        x.shape(0) > 0 &&
+        rms_adaln_cast_width_supported(x.shape(1)) &&
+        x.dtype() == mx::bfloat16 &&
+        trunk_dtype == mx::bfloat16 &&
+        norm_weight_f32.dtype() == mx::float32 &&
+        norm_weight_f32.ndim() == 1 &&
+        norm_weight_f32.shape(0) == x.shape(1) &&
+        gain_f32.dtype() == mx::float32 &&
+        gain_f32.size() == static_cast<size_t>(x.shape(1)) &&
+        gain_f32.shape(gain_f32.ndim() - 1) == x.shape(1) &&
+        shift_f32.dtype() == mx::float32 &&
+        shift_f32.size() == static_cast<size_t>(x.shape(1)) &&
+        shift_f32.shape(shift_f32.ndim() - 1) == x.shape(1) &&
+        rms_adaln_cast_wide_qualified(x.shape(1));
+    if (!supported) {
+        return fallback();
+    }
+    ++g_rms_adaln_cast_fused_hits;
+    return rms_adaln_cast_launch(x, norm_weight_f32, gain_f32, shift_f32, eps, trunk_dtype);
 }
 
 Array patchify_symmetric(const Array& latent_nchw, int patch_h, int patch_w) {
