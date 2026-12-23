@@ -11,9 +11,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <set>
 
 const mlx::core::array& vf_vision_embedding_array(const void*) {
     throw std::logic_error("image embeddings are outside this test");
@@ -679,6 +682,260 @@ void check_shortlist() {
     std::puts("PASS: qwen27_shortlist");
 }
 
+struct ScopedEnvVar {
+    std::string key;
+    std::optional<std::string> prev;
+    ScopedEnvVar(const char* name, const char* value) : key(name) {
+        if (const char* old = std::getenv(name)) prev = old;
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+    ~ScopedEnvVar() {
+        if (prev) {
+            setenv(key.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+};
+
+bool memcmp_same(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+           std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+Array bf16_bits(const std::vector<uint16_t>& raw, const mx::Shape& shape) {
+    Array out = mx::view(Array(raw.data(), shape, mx::uint16), mx::bfloat16);
+    mx::eval(out);
+    mx::synchronize();
+    return out;
+}
+
+void check_fuse_norms_kernel() {
+    using namespace vf::qwen27_mtp;
+    const float eps = vf::attention_detail::eps;
+    const std::array<uint16_t, 12> ext{
+        0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x0080u, 0x3f80u,
+        0xbf80u, 0x42c8u, 0xc2c8u, 0x7f7fu, 0xff7fu, 0x7fc0u};
+
+    // (a) Extreme uint16_t patterns (0x7f7f, -0.0, 0x0001, qNaN), narrow deterministic hit (D=256),
+    // and wide rows (D=4096, D=5120) with pure-finite row 1 isolated from row 0 qNaN.
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+        const std::array<uint16_t, 11> finite_ext{
+            0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x0080u, 0x3f80u,
+            0xbf80u, 0x42c8u, 0xc2c8u, 0x7f7fu, 0xff7fu};
+        for (int d : {256, 4096, 5120}) {
+            const int rows = 3;
+            std::vector<uint16_t> eb(static_cast<size_t>(rows * d), 0x3f80u);
+            std::vector<uint16_t> hb(static_cast<size_t>(rows * d), 0xbf80u);
+            std::vector<uint16_t> web(static_cast<size_t>(d), 0x3f80u);
+            std::vector<uint16_t> whb(static_cast<size_t>(d), 0x3f80u);
+            for (int c = 0; c < d; ++c) {
+                eb[size_t(d) + size_t(c)] = static_cast<uint16_t>(0x3d00u + ((c * 13) % 48));
+                hb[size_t(d) + size_t(c)] = static_cast<uint16_t>(0xbd00u + ((c * 17) % 48));
+                web[size_t(c)] = static_cast<uint16_t>(0x3f00u + ((c * 7) % 32));
+                whb[size_t(c)] = static_cast<uint16_t>(0x3f00u + ((c * 11) % 32));
+            }
+            for (size_t i = 0; i < ext.size(); ++i) {
+                eb[i] = ext[i];
+                hb[i] = ext[(i + 4) % ext.size()];
+            }
+            for (size_t i = 0; i < finite_ext.size(); ++i) {
+                eb[size_t(d) + i] = finite_ext[i];
+                hb[size_t(d) + i] = finite_ext[(i + 3) % finite_ext.size()];
+                web[i] = finite_ext[i % 9];
+                whb[i] = finite_ext[(i + 3) % 9];
+            }
+            const size_t slots[] = {8, 15, 24, 31, 48, 63, 79, 96, 127};
+            for (size_t s = 0; s < 9; ++s) {
+                eb[size_t(d) + slots[s]] = finite_ext[s % 10];
+                hb[size_t(d) + slots[s]] = finite_ext[(s + 2) % 10];
+            }
+            if (d > 4096) {
+                const size_t wide_slots[] = {4096, 4097, 4103, 4352, 4607, 5119};
+                for (size_t s = 0; s < 6; ++s) {
+                    if (wide_slots[s] < static_cast<size_t>(d)) {
+                        eb[size_t(d) + wide_slots[s]] = finite_ext[(s + 5) % 10];
+                        hb[size_t(d) + wide_slots[s]] = finite_ext[(s + 7) % 10];
+                    }
+                }
+            }
+            // Row 2: bounded finite values without BF16_MAX so wide tail sums affect prefix norms.
+            const size_t r2 = size_t(2) * size_t(d);
+            std::fill(eb.begin() + static_cast<std::ptrdiff_t>(r2),
+                      eb.begin() + static_cast<std::ptrdiff_t>(r2 + size_t(d)), 0x3f80u);
+            std::fill(hb.begin() + static_cast<std::ptrdiff_t>(r2),
+                      hb.begin() + static_cast<std::ptrdiff_t>(r2 + size_t(d)), 0x3f80u);
+            if (d > 4096) {
+                std::fill(eb.begin() + static_cast<std::ptrdiff_t>(r2 + 4096u),
+                          eb.begin() + static_cast<std::ptrdiff_t>(r2 + size_t(d)), 0x4000u);
+                std::fill(hb.begin() + static_cast<std::ptrdiff_t>(r2 + 4096u),
+                          hb.begin() + static_cast<std::ptrdiff_t>(r2 + size_t(d)), 0x4080u);
+            } else {
+                std::fill(hb.begin() + static_cast<std::ptrdiff_t>(r2 + size_t(d / 2)),
+                          hb.begin() + static_cast<std::ptrdiff_t>(r2 + size_t(d)), 0x4000u);
+            }
+            web[16] = 0x3f80u;
+            whb[16] = 0x3f80u;
+
+            Array e = bf16_bits(eb, {rows, d});
+            Array h = bf16_bits(hb, {rows, d});
+            Array we = bf16_bits(web, {d});
+            Array wh = bf16_bits(whb, {d});
+            const auto* ep = reinterpret_cast<const uint16_t*>(e.data<void>());
+            require(ep[1] == 0x8000u && ep[2] == 0x0001u && ep[9] == 0x7f7fu && ep[11] == 0x7fc0u,
+                    "fuse_norms extreme bit readback");
+            const uint64_t before = fuse_norms_dispatch_count();
+            Array got = fuse_norms_bf16(e, h, we, wh, eps);
+            Array ref = fuse_norms_stock(e, h, we, wh, eps);
+            require(memcmp_same(got, ref), "fuse_norms extreme parity");
+            Array ref_f32 = mx::contiguous(mx::astype(ref, mx::float32));
+            mx::eval(ref_f32);
+            mx::synchronize();
+            const float* rp = ref_f32.data<float>();
+            const float r2_e = rp[size_t(2) * size_t(2 * d) + 16u];
+            const float r2_h = rp[size_t(2) * size_t(2 * d) + size_t(d) + 16u];
+            require(std::isfinite(r2_e) && std::isfinite(r2_h) &&
+                        r2_e != 0.0f && r2_h != 0.0f && r2_e != r2_h,
+                    "fuse_norms bounded row 2 halves must be finite, nonzero, and distinct");
+            const uint64_t delta = fuse_norms_dispatch_count() - before;
+            const int tg = vf::qwen35::residual_rms_norm_tg(d);
+            const bool qualified = (tg <= 512 || fuse_norms_1024_launches()) &&
+                (d <= 4096 || vf::qwen35::residual_rms_norm_wide_qualified(d));
+            require(delta == (qualified ? 1u : 0u), "fuse_norms dispatch count mismatch");
+        }
+    }
+
+    // (b) 8-block qNaN poisoned pool physical address reuse + memcmp == 0.
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+        mx::synchronize();
+        mx::clear_cache();
+        const int rows = 4, d = 256;
+        std::set<const void*> poisoned;
+        {
+            std::vector<Array> blocks;
+            blocks.reserve(8);
+            const std::vector<uint16_t> qnan(static_cast<size_t>(rows * 2 * d), 0x7fc0u);
+            for (int i = 0; i < 8; ++i) {
+                blocks.push_back(bf16_bits(qnan, {rows, 2 * d}));
+            }
+            for (const auto& blk : blocks) poisoned.insert(blk.data<void>());
+        }
+        mx::synchronize();
+        Array e = mx::astype(mx::random::normal({rows, d}, mx::float32, 0.f, 1.2f, mx::random::key(411)), mx::bfloat16);
+        Array h = mx::astype(mx::random::normal({rows, d}, mx::float32, 0.f, 1.5f, mx::random::key(412)), mx::bfloat16);
+        Array we = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(413)), mx::bfloat16);
+        Array wh = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(414)), mx::bfloat16);
+        mx::eval(e, h, we, wh);
+        mx::synchronize();
+        Array got = fuse_norms_bf16(e, h, we, wh, eps);
+        mx::eval(got);
+        mx::synchronize();
+        require(poisoned.count(got.data<void>()) > 0, "fuse_norms did not reuse poisoned buffer");
+        require(memcmp_same(got, fuse_norms_stock(e, h, we, wh, eps)), "fuse_norms poisoned pool parity");
+    }
+
+    // (c) Lazy non-contiguous slices (stride 2 and offset-1 stride-1).
+    {
+        ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+        const int rows = 3, d = 128;
+        Array big_e = mx::astype(mx::random::normal({rows, 2 * d + 2}, mx::float32, 0.f, 1.0f, mx::random::key(421)), mx::bfloat16);
+        Array big_h = mx::astype(mx::random::normal({rows, 2 * d + 2}, mx::float32, 0.f, 1.0f, mx::random::key(422)), mx::bfloat16);
+        Array we = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(423)), mx::bfloat16);
+        Array wh = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(424)), mx::bfloat16);
+        mx::eval(big_e, big_h, we, wh);
+
+        Array e_s2 = mx::slice(big_e, {0, 0}, {rows, 2 * d}, {1, 2});
+        Array h_s2 = mx::slice(big_h, {0, 0}, {rows, 2 * d}, {1, 2});
+        require(!e_s2.is_available() && !h_s2.is_available(), "stride-2 slices must be lazy");
+        Array got_s2 = fuse_norms_bf16(e_s2, h_s2, we, wh, eps);
+        mx::eval(e_s2, h_s2, got_s2);
+        require(!e_s2.flags().row_contiguous && !h_s2.flags().row_contiguous,
+                "stride-2 slices must stay non-contiguous");
+        require(memcmp_same(got_s2, fuse_norms_stock(e_s2, h_s2, we, wh, eps)), "fuse_norms stride-2 parity");
+
+        Array e_off = mx::slice(big_e, {0, 1}, {rows, d + 1});
+        Array h_off = mx::slice(big_h, {0, 1}, {rows, d + 1});
+        require(!e_off.is_available() && !h_off.is_available(), "offset-1 slices must be lazy");
+        Array got_off = fuse_norms_bf16(e_off, h_off, we, wh, eps);
+        mx::eval(e_off, h_off, got_off);
+        require(!e_off.flags().row_contiguous && !h_off.flags().row_contiguous,
+                "offset-1 slices must stay non-contiguous");
+        require(memcmp_same(got_off, fuse_norms_stock(e_off, h_off, we, wh, eps)), "fuse_norms offset-1 parity");
+
+        // Contiguous 1D offset-1 reshaped views with 2-byte alignment (ptr % 8 == 2).
+        const int flat_n = rows * d;
+        Array e_flat = mx::astype(mx::random::normal({1 + flat_n}, mx::float32, 0.f, 1.0f, mx::random::key(425)), mx::bfloat16);
+        Array h_flat = mx::astype(mx::random::normal({1 + flat_n}, mx::float32, 0.f, 1.0f, mx::random::key(426)), mx::bfloat16);
+        Array e_1d = mx::reshape(mx::slice(e_flat, {1}, {1 + flat_n}), {rows, d});
+        Array h_1d = mx::reshape(mx::slice(h_flat, {1}, {1 + flat_n}), {rows, d});
+        mx::eval(e_1d, h_1d);
+        require(e_1d.flags().row_contiguous && h_1d.flags().row_contiguous,
+                "1D offset-1 reshaped views must be row_contiguous");
+        require((reinterpret_cast<uintptr_t>(e_1d.data<void>()) % 8u) == 2u &&
+                (reinterpret_cast<uintptr_t>(h_1d.data<void>()) % 8u) == 2u,
+                "1D offset-1 reshaped views must have ptr % 8 == 2");
+        const uint64_t b1d = fuse_norms_dispatch_count();
+        Array got_1d = fuse_norms_bf16(e_1d, h_1d, we, wh, eps);
+        require(fuse_norms_dispatch_count() == b1d + 1, "1D offset-1 fuse_norms must dispatch fused kernel");
+        require(memcmp_same(got_1d, fuse_norms_stock(e_1d, h_1d, we, wh, eps)), "fuse_norms 1D offset-1 parity");
+    }
+
+    // (d) Env=0, CPU same-device parity, and single-factor negative guards (0 hits).
+    {
+        const int rows = 2, d = 128;
+        Array e = mx::astype(mx::random::normal({rows, d}, mx::float32, 0.f, 1.0f, mx::random::key(431)), mx::bfloat16);
+        Array h = mx::astype(mx::random::normal({rows, d}, mx::float32, 0.f, 1.0f, mx::random::key(432)), mx::bfloat16);
+        Array we = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(433)), mx::bfloat16);
+        Array wh = mx::astype(mx::random::normal({d}, mx::float32, 0.f, 0.5f, mx::random::key(434)), mx::bfloat16);
+        mx::eval(e, h, we, wh);
+
+        {
+            ScopedEnvVar off("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "0");
+            const uint64_t before = fuse_norms_dispatch_count();
+            Array got = fuse_norms_bf16(e, h, we, wh, eps);
+            require(fuse_norms_dispatch_count() == before, "env=0 must not dispatch fuse_norms");
+            require(memcmp_same(got, fuse_norms_stock(e, h, we, wh, eps)), "env=0 fuse_norms parity");
+        }
+        {
+            ScopedEnvVar on("VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS", "1");
+            const uint64_t before = fuse_norms_dispatch_count();
+            // Negative guards: D < 8, non-4-aligned D=10, FP32 dtype.
+            Array e4 = mx::zeros({1, 4}, mx::bfloat16);
+            Array w4 = mx::ones({4}, mx::bfloat16);
+            require(memcmp_same(fuse_norms_bf16(e4, e4, w4, w4, eps),
+                                fuse_norms_stock(e4, e4, w4, w4, eps)), "D=4 fallback parity");
+            Array e10 = mx::ones({1, 10}, mx::bfloat16);
+            Array w10 = mx::ones({10}, mx::bfloat16);
+            require(memcmp_same(fuse_norms_bf16(e10, e10, w10, w10, eps),
+                                fuse_norms_stock(e10, e10, w10, w10, eps)), "D=10 fallback parity");
+            Array ef = mx::astype(e, mx::float32);
+            Array hf = mx::astype(h, mx::float32);
+            Array wef = mx::astype(we, mx::float32);
+            Array whf = mx::astype(wh, mx::float32);
+            require(memcmp_same(fuse_norms_bf16(ef, hf, wef, whf, eps),
+                                fuse_norms_stock(ef, hf, wef, whf, eps)), "FP32 fallback parity");
+            require(fuse_norms_dispatch_count() == before, "negative guards must record zero hits");
+
+            mx::set_default_device(mx::Device::cpu);
+            require(memcmp_same(fuse_norms_bf16(e, h, we, wh, eps),
+                                fuse_norms_stock(e, h, we, wh, eps)), "CPU fallback parity");
+            mx::set_default_device(mx::Device::gpu);
+            require(fuse_norms_dispatch_count() == before, "CPU path must record zero hits");
+        }
+    }
+    std::puts("PASS: qwen27_mtp_fuse_norms");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -708,6 +965,7 @@ int main(int argc, char** argv) {
             check_context_growth(fixture.model);
         } else {
             check_shortlist();
+            check_fuse_norms_kernel();
             {
                 Fixture growth(4);
                 check_context_growth(growth.model);

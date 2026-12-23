@@ -17,14 +17,17 @@
 #include "sampling_readout.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -783,7 +786,216 @@ inline const char* absorb_source() {
     }
     )metal";
 }
+
+// One or two simdgroups per (row, head) across Q and K heads: fuses BF16 RMSNorm and precise NeoX RoPE.
+inline const char* prep_qk_rope_source() {
+    return R"metal(
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    const int Hq = dims[0], Hkv = dims[1];
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int tg = int(threads_per_threadgroup.x);
+    const int h_idx = int(threadgroup_position_in_grid.y);
+    const int row = int(threadgroup_position_in_grid.z);
+    const bool is_k = h_idx >= Hq;
+    const int head = is_k ? (h_idx - Hq) : h_idx;
+    const int H = is_k ? Hkv : Hq;
+    const device T* inp = is_k ? k_in : q_in;
+    const device T* nw = is_k ? kn : qn;
+    device T* out = is_k ? k_out : q_out;
+    const size_t base = (size_t(row) * size_t(H) + size_t(head)) * size_t(D);
+    const int col = tid * 4;
+    float ss = 0.0f;
+    float4 xv = float4(0.0f);
+    if (col < D) {
+        const packed_bfloat4 raw = *(const device packed_bfloat4*)(inp + base + size_t(col));
+        xv = float4(raw);
+        ss = metal::fma(xv.x, xv.x, ss);
+        ss = metal::fma(xv.y, xv.y, ss);
+        ss = metal::fma(xv.z, xv.z, ss);
+        ss = metal::fma(xv.w, xv.w, ss);
+    }
+    ss = simd_sum(ss);
+    float total = ss;
+    if constexpr (D > 128) {
+        threadgroup float sg_sum[2];
+        if (lane == 0u) {
+            sg_sum[sg] = ss;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total = sg_sum[0] + sg_sum[1];
+    }
+    const float inv = metal::precise::rsqrt(total / float(D) + fs[0]);
+    threadgroup float yb[D];
+    if (col < D) {
+        const packed_bfloat4 wv = *(const device packed_bfloat4*)(nw + size_t(col));
+        yb[col + 0] = float(wv[0] * T(xv.x * inv));
+        yb[col + 1] = float(wv[1] * T(xv.y * inv));
+        yb[col + 2] = float(wv[2] * T(xv.z * inv));
+        yb[col + 3] = float(wv[3] * T(xv.w * inv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int HALF = D / 2;
+    const float p = float(pos[row]);
+    for (int idx = tid; idx < HALF; idx += tg) {
+        const float ih = inv_hi[idx], il = inv_lo[idx];
+        const float p_hi = p * ih, p_lo = metal::fma(p, ih, -p_hi) + p * il;
+        const float turns = metal::rint(p_hi * 0.15915494309189535f);
+        const float angle = metal::fma(-turns, 6.2831854820251465f, p_hi) + (p_lo - turns * -1.7484555314695377e-7f);
+        const float c = metal::precise::cos(angle), sn = metal::precise::sin(angle);
+        const float x0 = yb[idx], x1 = yb[idx + HALF];
+        out[base + size_t(idx)] = T(x0 * c - x1 * sn);
+        out[base + size_t(idx + HALF)] = T(x0 * sn + x1 * c);
+    }
+    )metal";
+}
+
+// Fused FP32-compute SwiGLU on BF16 gate and up activations, matching stock MLX at 0 ULP.
+inline const char* swiglu_f32_bf16_source() {
+    return R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const size_t n = (size_t(dims[1]) << 32) | size_t(dims[0]);
+    const size_t gid = size_t(thread_position_in_grid.x);
+    const size_t base = gid * 4u;
+    if (base + 4u <= n) {
+        const packed_bfloat4 g_in = *(const device packed_bfloat4*)(gate + base);
+        const packed_bfloat4 u_in = *(const device packed_bfloat4*)(up + base);
+        packed_bfloat4 res;
+        for (uint i = 0; i < 4u; ++i) {
+            const float g = float(g_in[i]);
+            const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            const float s = (g < 0.0f) ? sy : (1.0f - sy);
+            res[i] = bfloat16_t((g * s) * float(u_in[i]));
+        }
+        *(device packed_bfloat4*)(out + base) = res;
+    } else {
+        for (size_t i = 0; i < 4u && base + i < n; ++i) {
+            const size_t idx = base + i;
+            const float g = float(gate[idx]);
+            const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            const float s = (g < 0.0f) ? sy : (1.0f - sy);
+            out[idx] = bfloat16_t((g * s) * float(up[idx]));
+        }
+    }
+    )metal";
+}
 } // namespace detail
+
+inline std::atomic<uint64_t>& prep_qk_rope_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t prep_qk_rope_dispatch_count() {
+    return prep_qk_rope_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::atomic<uint64_t>& swiglu_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t swiglu_dispatch_count() {
+    return swiglu_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_DFLASH2_FUSED_DRAFT=0 to select the stock Q/K norm, RoPE, and SwiGLU path.
+inline bool fused_draft_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_DFLASH2_FUSED_DRAFT");
+    return !value || std::string_view(value) != "0";
+}
+
+inline std::pair<Array, Array> prep_qk_rope_stock(const Array& q_proj, const Array& k_proj,
+                                                  const Array& q_norm, const Array& k_norm,
+                                                  const Array& blk_pos, const NeoXRoPE& rope,
+                                                  int B, int H_q, int H_kv, int d_h, float eps) {
+    Array q = apply_neox_rope_precise(
+        mx::fast::rms_norm(mx::reshape(q_proj, {B, H_q, d_h}), q_norm, eps), blk_pos, rope);
+    Array k = apply_neox_rope_precise(
+        mx::fast::rms_norm(mx::reshape(k_proj, {B, H_kv, d_h}), k_norm, eps), blk_pos, rope);
+    return {std::move(q), std::move(k)};
+}
+
+inline std::pair<Array, Array> prep_qk_rope(const Array& q_proj, const Array& k_proj,
+                                            const Array& q_norm, const Array& k_norm,
+                                            const Array& blk_pos, const NeoXRoPE& rope,
+                                            int B, int H_q, int H_kv, int d_h, float eps) {
+    const int64_t q_cols = static_cast<int64_t>(H_q) * static_cast<int64_t>(d_h);
+    const int64_t kv_cols = static_cast<int64_t>(H_kv) * static_cast<int64_t>(d_h);
+    const int64_t total_heads = static_cast<int64_t>(H_q) + static_cast<int64_t>(H_kv);
+    if (fused_draft_enabled() &&
+        B >= 1 && H_q >= 1 && H_kv >= 1 &&
+        d_h >= 16 && (d_h % 4) == 0 && d_h <= 256 &&
+        q_cols <= std::numeric_limits<int>::max() &&
+        kv_cols <= std::numeric_limits<int>::max() &&
+        total_heads <= std::numeric_limits<int>::max() &&
+        q_proj.ndim() == 2 && k_proj.ndim() == 2 &&
+        q_proj.shape(0) == B && k_proj.shape(0) == B &&
+        q_proj.shape(1) == static_cast<int>(q_cols) &&
+        k_proj.shape(1) == static_cast<int>(kv_cols) &&
+        q_norm.ndim() == 1 && q_norm.shape(0) == d_h &&
+        k_norm.ndim() == 1 && k_norm.shape(0) == d_h &&
+        blk_pos.ndim() == 1 && blk_pos.shape(0) == B && blk_pos.dtype() == mx::int32 &&
+        rope.inv_hi.ndim() == 1 && rope.inv_hi.shape(0) == d_h / 2 &&
+        rope.inv_hi.dtype() == mx::float32 &&
+        rope.inv_lo.ndim() == 1 && rope.inv_lo.shape(0) == d_h / 2 &&
+        rope.inv_lo.dtype() == mx::float32 &&
+        q_proj.dtype() == mx::bfloat16 && k_proj.dtype() == mx::bfloat16 &&
+        q_norm.dtype() == mx::bfloat16 && k_norm.dtype() == mx::bfloat16) {
+        static const auto kernel = vf::metal_kernel(
+            "vf_dflash2_prep_qk_rope",
+            {"q_in", "k_in", "qn", "kn", "pos", "inv_hi", "inv_lo", "dims", "fs"},
+            {"q_out", "k_out"}, detail::prep_qk_rope_source(), "", true);
+        const int tg = (d_h > 128) ? 64 : 32;
+        const int32_t dims[8] = {H_q, H_kv, 0, 0, 0, 0, 0, 0};
+        const float fs[8] = {eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        prep_qk_rope_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        auto out = kernel({q_proj, k_proj, q_norm, k_norm, blk_pos, rope.inv_hi, rope.inv_lo,
+                           Array(dims, {8}, mx::int32), Array(fs, {8}, mx::float32)},
+                          {{B, H_q, d_h}, {B, H_kv, d_h}}, {mx::bfloat16, mx::bfloat16},
+                          {tg, static_cast<int>(total_heads), B}, {tg, 1, 1},
+                          {{"T", mx::bfloat16}, {"D", d_h}}, std::nullopt, false, {});
+        return {std::move(out[0]), std::move(out[1])};
+    }
+    return prep_qk_rope_stock(q_proj, k_proj, q_norm, k_norm, blk_pos, rope, B, H_q, H_kv, d_h, eps);
+}
+
+inline Array swiglu_f32_bf16_stock(const Array& gate, const Array& up) {
+    Array gf = mx::astype(gate, mx::float32);
+    Array uf = mx::astype(up, mx::float32);
+    return mx::astype(mx::multiply(mx::multiply(gf, mx::sigmoid(gf)), uf), mx::bfloat16);
+}
+
+inline Array swiglu_f32_bf16(const Array& gate, const Array& up) {
+    const size_t total = gate.size();
+    if (fused_draft_enabled() &&
+        gate.dtype() == mx::bfloat16 && up.dtype() == mx::bfloat16 &&
+        gate.shape() == up.shape() && total >= 8) {
+        const size_t groups = (total + 3u) / 4u;
+        const size_t tg = std::min<size_t>(groups, 256u);
+        const size_t grid = ((groups + tg - 1u) / tg) * tg;
+        if (grid <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            static const auto kernel = vf::metal_kernel(
+                "vf_dflash2_swiglu_f32_bf16", {"gate", "up", "dims"}, {"out"},
+                detail::swiglu_f32_bf16_source(), "", true);
+            const uint32_t dims[8] = {
+                static_cast<uint32_t>(total & 0xffffffffu),
+                static_cast<uint32_t>((total >> 32) & 0xffffffffu),
+                0u, 0u, 0u, 0u, 0u, 0u};
+            swiglu_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+            return kernel({gate, up, Array(dims, {8}, mx::uint32)},
+                          {gate.shape()}, {mx::bfloat16},
+                          {static_cast<int>(grid), 1, 1}, {static_cast<int>(tg), 1, 1},
+                          {}, std::nullopt, false, {})[0];
+        }
+    }
+    return swiglu_f32_bf16_stock(gate, up);
+}
 
 // GPU top-k over BF16, FP16 or FP32 logits without an FP32 copy of the vocabulary. The
 // result is the k best under (larger value, lower token ID), best first, with the FP32
@@ -1054,17 +1266,14 @@ public:
             : std::nullopt;
 
         const int H_q = config.num_attention_heads, H_kv = config.num_key_value_heads, d_h = config.head_dim;
-        auto prep_qk = [&](const Array& proj, const Array& norm_w, int heads) {
-            return apply_neox_rope_precise(mx::fast::rms_norm(mx::reshape(proj, {B, heads, d_h}), norm_w, config.rms_norm_eps),
-                                           blk_pos, rope_);
-        };
         for (int l = 0; l < config.num_hidden_layers; ++l) {
             const auto& lw = weights.layers[static_cast<size_t>(l)];
             Array u_attn = mx::fast::rms_norm(x, lw.input_layernorm, config.rms_norm_eps);
             Array d_attn = grouped_conv_delta(u_attn, lw.attn_conv_kproj, config);
             Array u_t = grouped_conv_apply(u_attn, lw.attn_conv_base, d_attn, 0, config);
-            Array q = prep_qk(lw.q_proj.project(u_t), lw.q_norm, H_q);
-            Array k_blk = prep_qk(lw.k_proj.project(u_t), lw.k_norm, H_kv);
+            auto [q, k_blk] = prep_qk_rope(lw.q_proj.project(u_t), lw.k_proj.project(u_t),
+                                           lw.q_norm, lw.k_norm, blk_pos, rope_, B, H_q, H_kv, d_h,
+                                           config.rms_norm_eps);
             Array v_blk = mx::reshape(lw.v_proj.project(u_t), {B, H_kv, d_h});
             Array attn_flat = gpu ? attend_ring_swa(q, k_blk, v_blk, state, *ring_pos, l, P, hist_len, config)
                                   : attend_ring_reference(q, k_blk, v_blk, state, l, P, hist_len, config);
@@ -1073,9 +1282,7 @@ public:
             Array u_mlp = mx::fast::rms_norm(x, lw.post_attention_layernorm, config.rms_norm_eps);
             Array d_mlp = grouped_conv_delta(u_mlp, lw.mlp_conv_kproj, config);
             Array m_in = grouped_conv_apply(u_mlp, lw.mlp_conv_base, d_mlp, 0, config);
-            Array gf = mx::astype(lw.gate_proj.project(m_in), mx::float32);
-            Array uf = mx::astype(lw.up_proj.project(m_in), mx::float32);
-            Array mlp_in = mx::astype(mx::multiply(mx::multiply(gf, mx::sigmoid(gf)), uf), mx::bfloat16);
+            Array mlp_in = swiglu_f32_bf16(lw.gate_proj.project(m_in), lw.up_proj.project(m_in));
             x = grouped_conv_apply(lw.down_proj.project(mlp_in), lw.mlp_conv_base, d_mlp, 1, config, x);
         }
 

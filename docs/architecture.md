@@ -64,8 +64,11 @@ operators preserve the same within-segment ordering as a standalone run.
 - **Flash external DFlash2**: A noncausal Flash-Next draft reads the FP32 mean of the four HC
   streams after each configured layer and stores the feature in BF16. A causal Qwen4-35B-A3B
   draft reads the learned attention mix at the next layer. If a draft declares
-  `dflash_config.target_hidden_reduction`, it must match the target capture.
-- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass:
+  `dflash_config.target_hidden_reduction`, it must match the target capture. On GPU, the
+  five-layer DFlash2 block proposal fuses Q and K RMSNorm with precise NeoX RoPE in
+  `vf_dflash2_prep_qk_rope` and fuses FP32-compute BF16 SwiGLU in `vf_dflash2_swiglu_f32_bf16`
+  at `0 ULP` (`VESPERFORGE_DFLASH2_FUSED_DRAFT=0` selects the stock path).
+- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass. On GPU, `native/qwen27_mtp.hpp` fuses embedding and hidden RMSNorm concatenation in `vf_qwen27_mtp_fuse_norms_bf16` (`VESPERFORGE_QWEN27_MTP_FUSED_FUSE_NORMS=0` selects the stock path) and reuses `qwen35::residual_rms_norm_bf16` and `qwen35::swiglu_exact` at `0 ULP`. Flash-Next, Qwen4-35B-A3B, and Qwen3.8-27B shortlist drafting share a two-pass GPU argmax kernel (`vf_mtp_shortlist_argmax_p1` and `vf_mtp_shortlist_argmax_p2`) at `0 ULP` (`VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX=0` selects the stock path):
   - Flash-Next and Qwen4 can load a standalone GGUF MTP head. Its layer,
     required weights and geometry must match the trunk. The converted weight
     cache and disk snapshots bind the external head's path and file digest.

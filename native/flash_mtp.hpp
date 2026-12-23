@@ -36,9 +36,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -377,15 +379,236 @@ inline Array shortlist_logits(const Array& x, const AffineProjection& head, int 
     return mx::squeeze(lanes, 1);
 }
 
-inline Array shortlist_argmax_rows(const Array& prefix, const Array& tail) {
+inline std::atomic<uint64_t>& shortlist_argmax_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t shortlist_argmax_dispatch_count() {
+    return shortlist_argmax_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX=0 to select the stock shortlist argmax path.
+inline bool shortlist_argmax_fused_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array shortlist_argmax_rows_stock(const Array& prefix, const Array& tail,
+                                         uint32_t tail_offset) {
     const auto a = mx::argmax(prefix, 1, true);
     const auto b = mx::argmax(tail, 1, true);
     const auto a_max = mx::take_along_axis(prefix, a, 1);
     const auto b_max = mx::take_along_axis(tail, b, 1);
     // All prefix IDs precede the retained tail IDs, including on equal scores.
     return mx::squeeze(mx::where(mx::greater(b_max, a_max),
-                                 mx::add(b, Array(uint32_t(shortlist_tail))), a),
+                                 mx::add(b, Array(tail_offset)), a),
                        1);
+}
+
+inline Array shortlist_argmax_rows_with_offset(const Array& prefix, const Array& tail,
+                                               uint32_t tail_offset) {
+    const bool dtype_ok = prefix.dtype() == tail.dtype() &&
+        (prefix.dtype() == mx::bfloat16 || prefix.dtype() == mx::float16 ||
+         prefix.dtype() == mx::float32);
+    if (shortlist_argmax_fused_enabled() && dtype_ok &&
+        prefix.ndim() == 2 && tail.ndim() == 2 &&
+        prefix.shape(0) == tail.shape(0) && prefix.shape(0) >= 1 &&
+        prefix.shape(1) >= 8 && tail.shape(1) >= 8) {
+        const uint64_t rows = static_cast<uint64_t>(prefix.shape(0));
+        const uint64_t pref_v = static_cast<uint64_t>(prefix.shape(1));
+        const uint64_t tail_v = static_cast<uint64_t>(tail.shape(1));
+        const uint64_t tiles = (pref_v + 2047u) / 2048u;
+        constexpr uint64_t max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+        constexpr uint64_t max_u32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+        if (pref_v <= max_i32 && tail_v <= max_i32 &&
+            static_cast<uint64_t>(tail_offset) + tail_v <= max_u32 &&
+            tiles * 256u <= max_i32 && rows * 256u <= max_i32) {
+            static const auto pass1 = vf::metal_kernel(
+                "vf_mtp_shortlist_argmax_p1", {"prefix", "dims"}, {"part_val", "part_idx"},
+                R"metal(
+                #pragma clang fp reassociate(off) contract(off)
+                const uint tile = threadgroup_position_in_grid.x;
+                const uint row = threadgroup_position_in_grid.y;
+                const uint tid = thread_index_in_threadgroup;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint V = dims[0];
+                const uint tiles = dims[1];
+                const uint start = tile * 2048u;
+                const uint end = metal::min(start + 2048u, V);
+                const size_t base = size_t(row) * size_t(V);
+                float best = -INFINITY;
+                uint id = 0xffffffffu;
+                uint nan_id = 0xffffffffu;
+                bool has_val = false;
+                for (uint i = start + tid; i < end; i += 256u) {
+                    const float v = float(prefix[base + size_t(i)]);
+                    if (metal::isnan(v)) {
+                        nan_id = metal::min(nan_id, i);
+                        continue;
+                    }
+                    if (!has_val || v > best || (v == best && i < id)) {
+                        best = v;
+                        id = i;
+                        has_val = true;
+                    }
+                }
+                const float smax = simd_max(best);
+                const uint sid = simd_min((has_val && best == smax) ? id : 0xffffffffu);
+                const uint snan = simd_min(nan_id);
+                threadgroup float tm[8];
+                threadgroup uint ti[8];
+                threadgroup uint tn[8];
+                if (lane == 0u) {
+                    tm[sg] = smax;
+                    ti[sg] = sid;
+                    tn[sg] = snan;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const float bv = lane < 8u ? tm[lane] : -INFINITY;
+                    const uint bi = lane < 8u ? ti[lane] : 0xffffffffu;
+                    const uint bn = lane < 8u ? tn[lane] : 0xffffffffu;
+                    const float top = simd_max(bv);
+                    const uint win = simd_min((bi != 0xffffffffu && bv == top) ? bi : 0xffffffffu);
+                    const uint nwin = simd_min(bn);
+                    if (lane == 0u) {
+                        const size_t dst = size_t(row) * size_t(tiles) + size_t(tile);
+                        if (nwin != 0xffffffffu) {
+                            part_val[dst] = NAN;
+                            part_idx[dst] = nwin;
+                        } else {
+                            part_val[dst] = top;
+                            part_idx[dst] = win;
+                        }
+                    }
+                }
+                )metal", "", true);
+            static const auto pass2 = vf::metal_kernel(
+                "vf_mtp_shortlist_argmax_p2",
+                {"part_val", "part_idx", "prefix", "tail", "dims"}, {"out"},
+                R"metal(
+                #pragma clang fp reassociate(off) contract(off)
+                const uint row = threadgroup_position_in_grid.x;
+                const uint tid = thread_index_in_threadgroup;
+                const uint lane = thread_index_in_simdgroup;
+                const uint sg = simdgroup_index_in_threadgroup;
+                const uint V = dims[0];
+                const uint tiles = dims[1];
+                const uint tlen = dims[2];
+                const uint toff = dims[3];
+                const size_t pbase = size_t(row) * size_t(tiles);
+                const size_t tbase = size_t(row) * size_t(tlen);
+                float p_best = -INFINITY;
+                uint p_id = 0xffffffffu;
+                uint p_nan = 0xffffffffu;
+                bool p_has = false;
+                for (uint i = tid; i < tiles; i += 256u) {
+                    const uint idx = part_idx[pbase + size_t(i)];
+                    if (idx == 0xffffffffu) {
+                        continue;
+                    }
+                    const float v = part_val[pbase + size_t(i)];
+                    if (metal::isnan(v)) {
+                        p_nan = metal::min(p_nan, idx);
+                        continue;
+                    }
+                    if (!p_has || v > p_best || (v == p_best && idx < p_id)) {
+                        p_best = v;
+                        p_id = idx;
+                        p_has = true;
+                    }
+                }
+                float t_best = -INFINITY;
+                uint t_id = 0xffffffffu;
+                uint t_nan = 0xffffffffu;
+                bool t_has = false;
+                for (uint i = tid; i < tlen; i += 256u) {
+                    const float v = float(tail[tbase + size_t(i)]);
+                    if (metal::isnan(v)) {
+                        t_nan = metal::min(t_nan, i);
+                        continue;
+                    }
+                    if (!t_has || v > t_best || (v == t_best && i < t_id)) {
+                        t_best = v;
+                        t_id = i;
+                        t_has = true;
+                    }
+                }
+                const float psmax = simd_max(p_best);
+                const uint psid = simd_min((p_has && p_best == psmax) ? p_id : 0xffffffffu);
+                const uint psnan = simd_min(p_nan);
+                const float tsmax = simd_max(t_best);
+                const uint tsid = simd_min((t_has && t_best == tsmax) ? t_id : 0xffffffffu);
+                const uint tsnan = simd_min(t_nan);
+                threadgroup float ptm[8];
+                threadgroup uint pti[8];
+                threadgroup uint ptn[8];
+                threadgroup float ttm[8];
+                threadgroup uint tti[8];
+                threadgroup uint ttn[8];
+                if (lane == 0u) {
+                    ptm[sg] = psmax;
+                    pti[sg] = psid;
+                    ptn[sg] = psnan;
+                    ttm[sg] = tsmax;
+                    tti[sg] = tsid;
+                    ttn[sg] = tsnan;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    const float pbv = lane < 8u ? ptm[lane] : -INFINITY;
+                    const uint pbi = lane < 8u ? pti[lane] : 0xffffffffu;
+                    const uint pbn = lane < 8u ? ptn[lane] : 0xffffffffu;
+                    const float ptop = simd_max(pbv);
+                    const uint pwin = simd_min((pbi != 0xffffffffu && pbv == ptop) ? pbi : 0xffffffffu);
+                    const uint pnwin = simd_min(pbn);
+                    const float tbv = lane < 8u ? ttm[lane] : -INFINITY;
+                    const uint tbi = lane < 8u ? tti[lane] : 0xffffffffu;
+                    const uint tbn = lane < 8u ? ttn[lane] : 0xffffffffu;
+                    const float ttop = simd_max(tbv);
+                    const uint twin = simd_min((tbi != 0xffffffffu && tbv == ttop) ? tbi : 0xffffffffu);
+                    const uint tnwin = simd_min(tbn);
+                    if (lane == 0u) {
+                        const bool p_is_nan = pnwin != 0xffffffffu;
+                        const bool t_is_nan = tnwin != 0xffffffffu;
+                        const uint a_idx = p_is_nan ? pnwin : (pwin == 0xffffffffu ? 0u : pwin);
+                        const float a_val = p_is_nan ? NAN
+                            : (pwin == 0xffffffffu ? float(prefix[size_t(row) * size_t(V)]) : ptop);
+                        const uint b_idx = t_is_nan ? tnwin : (twin == 0xffffffffu ? 0u : twin);
+                        const float b_val = t_is_nan ? NAN
+                            : (twin == 0xffffffffu ? float(tail[tbase]) : ttop);
+                        out[row] = (b_val > a_val) ? (toff + b_idx) : a_idx;
+                    }
+                }
+                )metal", "", true);
+            const uint32_t d1[8] = {static_cast<uint32_t>(pref_v), static_cast<uint32_t>(tiles),
+                                    0u, 0u, 0u, 0u, 0u, 0u};
+            const uint32_t d2[8] = {static_cast<uint32_t>(pref_v), static_cast<uint32_t>(tiles),
+                                    static_cast<uint32_t>(tail_v), tail_offset,
+                                    0u, 0u, 0u, 0u};
+            shortlist_argmax_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+            auto p1 = pass1({prefix, Array(d1, {8}, mx::uint32)},
+                            {{static_cast<int>(rows), static_cast<int>(tiles)},
+                             {static_cast<int>(rows), static_cast<int>(tiles)}},
+                            {mx::float32, mx::uint32},
+                            {static_cast<int>(tiles * 256u), static_cast<int>(rows), 1},
+                            {256, 1, 1}, {{"T", prefix.dtype()}}, std::nullopt, false, {});
+            return pass2({p1[0], p1[1], prefix, tail, Array(d2, {8}, mx::uint32)},
+                         {{static_cast<int>(rows)}}, {mx::uint32},
+                         {static_cast<int>(rows * 256u), 1, 1}, {256, 1, 1},
+                         {{"T", tail.dtype()}}, std::nullopt, false, {})[0];
+        }
+    }
+    return shortlist_argmax_rows_stock(prefix, tail, tail_offset);
+}
+
+inline Array shortlist_argmax_rows(const Array& prefix, const Array& tail) {
+    return shortlist_argmax_rows_with_offset(prefix, tail, static_cast<uint32_t>(shortlist_tail));
 }
 
 inline Array shortlist_argmax(const Array& prefix, const Array& tail) {

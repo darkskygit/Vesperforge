@@ -16,7 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -951,6 +953,263 @@ void test_draft_head_policy_and_zero_ulp() {
                 (unsigned long long)early_ple.fallback_reads);
 }
 
+struct ScopedShortlistEnv {
+    std::string key;
+    std::optional<std::string> prev;
+    ScopedShortlistEnv(const char* name, const char* value) : key(name) {
+        if (const char* old = std::getenv(name)) prev = old;
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+    ~ScopedShortlistEnv() {
+        if (prev) {
+            setenv(key.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(key.c_str());
+        }
+    }
+};
+
+bool bytes_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes() &&
+           std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+}
+
+Array bf16_from_u16(const std::vector<uint16_t>& bits, const mx::Shape& shape) {
+    Array out = mx::view(Array(bits.data(), shape, mx::uint16), mx::bfloat16);
+    mx::eval(out);
+    mx::synchronize();
+    return out;
+}
+
+void test_shortlist_argmax_fused_kernel() {
+    using namespace vf::flash_mtp;
+    const uint32_t toff = static_cast<uint32_t>(shortlist_tail);
+
+    // (a) Extreme raw uint16_t values (0x7f7f, -0.0, 0x0001, +Inf, -Inf, qNaN), tie-break,
+    // multi-iteration tail loop (tv=384 > 256), float16/float32 fused hits, and <8 fallback.
+    {
+        ScopedShortlistEnv on("VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX", "1");
+        // Row 0: qNaN at 0 + 0x7f7f tie with tail -> lowest qNaN index (0) wins.
+        // Row 1: -0.0 vs +0.0 tie -> lower prefix index (0) wins.
+        // Row 2: all-qNaN prefix vs finite tail -> lowest qNaN prefix index (0) wins.
+        // Row 3: finite prefix (0x0001) vs all-qNaN tail -> prefix index (9) wins.
+        // Row 4: 0x0001 subnormal beaten by tail 0x3f80 -> tail index (toff + 11) wins.
+        // Row 5: finite 0x7f7f at 17 + qNaN at 100 -> qNaN index (100) wins.
+        // Row 6: finite 0x7f7f tie across tiles (17, 2050) and tail (5) -> lowest index (17) wins.
+        // Row 7: +Inf tie across prefix (33, 2049) and tail (270) -> lowest prefix index (33) wins.
+        // Row 8: finite prefix beaten by +Inf in tail second iteration (300) -> toff + 300 wins.
+        // Row 9: all -Inf prefix and all -Inf tail -> lowest prefix index (0) wins.
+        // Row 10: all -Inf prefix vs -Inf tail with one -1e30 at tail 280 -> toff + 280 wins.
+        // Row 11: multi-iteration tail tie (19 vs 275) beating prefix -> lowest tail index (toff + 19) wins.
+        const int rows = 12, pv = 2051, tv = 384;
+        std::vector<uint16_t> pb(static_cast<size_t>(rows * pv), 0xc000u);
+        std::vector<uint16_t> tb(static_cast<size_t>(rows * tv), 0xc000u);
+        pb[0] = 0x7fc0u; pb[17] = 0x7f7fu; pb[2050] = 0x7f7fu; tb[5] = 0x7f7fu;
+        std::fill(pb.begin() + pv, pb.begin() + 2 * pv, 0x8000u);
+        pb[pv + 7] = 0x0000u;
+        std::fill(tb.begin() + tv, tb.begin() + 2 * tv, 0x0000u);
+        std::fill(pb.begin() + 2 * pv, pb.begin() + 3 * pv, 0x7fc0u);
+        tb[2 * tv + 3] = 0x3f80u;
+        pb[3 * pv + 9] = 0x0001u;
+        std::fill(tb.begin() + 3 * tv, tb.begin() + 4 * tv, 0x7fc0u);
+        std::fill(pb.begin() + 4 * pv, pb.begin() + 5 * pv, 0x0001u);
+        tb[4 * tv + 11] = 0x3f80u;
+        pb[5 * pv + 17] = 0x7f7fu; pb[5 * pv + 100] = 0x7fc0u;
+        pb[6 * pv + 17] = 0x7f7fu; pb[6 * pv + 2050] = 0x7f7fu; tb[6 * tv + 5] = 0x7f7fu;
+        pb[7 * pv + 33] = 0x7f80u; pb[7 * pv + 2049] = 0x7f80u; tb[7 * tv + 270] = 0x7f80u;
+        pb[8 * pv + 4] = 0x7f7fu; tb[8 * tv + 300] = 0x7f80u;
+        std::fill(pb.begin() + 9 * pv, pb.begin() + 10 * pv, 0xff80u);
+        std::fill(tb.begin() + 9 * tv, tb.begin() + 10 * tv, 0xff80u);
+        std::fill(pb.begin() + 10 * pv, pb.begin() + 11 * pv, 0xff80u);
+        std::fill(tb.begin() + 10 * tv, tb.begin() + 11 * tv, 0xff80u);
+        tb[10 * tv + 280] = 0xff7fu;
+        pb[11 * pv + 12] = 0x4000u; tb[11 * tv + 19] = 0x4100u; tb[11 * tv + 275] = 0x4100u;
+
+        const std::array<uint32_t, 12> expected_ids{
+            0u, 0u, 0u, 9u, toff + 11u, 100u, 17u, 33u, toff + 300u, 0u, toff + 280u, toff + 19u};
+
+        Array pref = bf16_from_u16(pb, {rows, pv});
+        Array tail = bf16_from_u16(tb, {rows, tv});
+        const auto* pp = reinterpret_cast<const uint16_t*>(pref.data<void>());
+        CHECK(pp[0] == 0x7fc0u && pp[17] == 0x7f7fu && pp[pv] == 0x8000u &&
+                  pp[3 * pv + 9] == 0x0001u && pp[7 * pv + 33] == 0x7f80u &&
+                  pp[9 * pv] == 0xff80u,
+              "shortlist extreme bit readback failed");
+
+        const uint64_t before = shortlist_argmax_dispatch_count();
+        Array got = shortlist_argmax_rows(pref, tail);
+        Array ref = shortlist_argmax_rows_stock(pref, tail, toff);
+        CHECK(shortlist_argmax_dispatch_count() == before + 1,
+              "shortlist_argmax_rows did not dispatch fused kernel");
+        CHECK(bytes_equal(got, ref), "shortlist_argmax_rows extreme parity failed");
+        Array got_c = mx::contiguous(got);
+        mx::eval(got_c);
+        mx::synchronize();
+        const uint32_t* got_ids = got_c.data<uint32_t>();
+        for (int r = 0; r < rows; ++r) {
+            CHECK(got_ids[r] == expected_ids[static_cast<size_t>(r)],
+                  "shortlist_argmax_rows explicit expected ID mismatch");
+        }
+
+        // float16 and float32 fused dispatch hits + 0-ULP parity.
+        for (mx::Dtype dt : {mx::float16, mx::float32}) {
+            Array pd = mx::astype(
+                mx::random::normal({3, 2060}, mx::float32, 0.f, 2.5f, mx::random::key(601)), dt);
+            Array td = mx::astype(
+                mx::random::normal({3, 300}, mx::float32, 0.f, 2.5f, mx::random::key(602)), dt);
+            mx::eval(pd, td);
+            const uint64_t dt_before = shortlist_argmax_dispatch_count();
+            Array dt_got = shortlist_argmax_rows(pd, td);
+            Array dt_ref = shortlist_argmax_rows_stock(pd, td, toff);
+            CHECK(shortlist_argmax_dispatch_count() == dt_before + 1,
+                  "float16/float32 shortlist did not dispatch fused kernel");
+            CHECK(bytes_equal(dt_got, dt_ref), "float16/float32 shortlist parity failed");
+        }
+
+        // Shared path via qwen27_mtp::shortlist_argmax_rows.
+        const uint64_t q_before = shortlist_argmax_dispatch_count();
+        Array q_got = vf::qwen27_mtp::shortlist_argmax_rows(pref, tail);
+        Array q_ref = shortlist_argmax_rows_stock(pref, tail, static_cast<uint32_t>(vf::qwen27_mtp::shortlist_tail));
+        CHECK(shortlist_argmax_dispatch_count() == q_before + 1,
+              "qwen27_mtp::shortlist_argmax_rows did not share fused kernel");
+        CHECK(bytes_equal(q_got, q_ref), "qwen27_mtp::shortlist_argmax_rows extreme parity failed");
+
+        // Small (<8) fallback.
+        const uint64_t s_before = shortlist_argmax_dispatch_count();
+        Array p5 = bf16_from_u16({0x3f80u, 0x4000u, 0x3f80u, 0x4000u, 0x0000u}, {1, 5});
+        Array t5 = bf16_from_u16({0x4000u, 0x4040u, 0x0000u, 0x8000u, 0x0001u}, {1, 5});
+        CHECK(bytes_equal(shortlist_argmax_rows(p5, t5), shortlist_argmax_rows_stock(p5, t5, toff)),
+              "small (<8) shortlist fallback parity failed");
+        CHECK(shortlist_argmax_dispatch_count() == s_before,
+              "small (<8) shortlist must not dispatch fused kernel");
+    }
+
+    // (b) 8-block qNaN poisoned pool physical address reuse + memcmp == 0.
+    {
+        ScopedShortlistEnv on("VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX", "1");
+        mx::synchronize();
+        mx::clear_cache();
+        const int rows = 4, pv = 4096, tv = 32;
+        std::set<const void*> poisoned;
+        {
+            std::vector<Array> blocks;
+            blocks.reserve(8);
+            const std::vector<uint32_t> qnan(static_cast<size_t>(rows), 0x7fc00000u);
+            for (int i = 0; i < 8; ++i) {
+                Array a(qnan.data(), {rows}, mx::uint32);
+                mx::eval(a);
+                blocks.push_back(std::move(a));
+            }
+            mx::synchronize();
+            for (const auto& blk : blocks) poisoned.insert(blk.data<void>());
+        }
+        mx::synchronize();
+        Array pref = mx::astype(mx::random::normal({rows, pv}, mx::float32, 0.f, 3.0f, mx::random::key(611)), mx::bfloat16);
+        Array tail = mx::astype(mx::random::normal({rows, tv}, mx::float32, 0.f, 3.0f, mx::random::key(612)), mx::bfloat16);
+        mx::eval(pref, tail);
+        mx::synchronize();
+        Array got = shortlist_argmax_rows(pref, tail);
+        mx::eval(got);
+        mx::synchronize();
+        CHECK(poisoned.count(got.data<void>()) > 0, "shortlist_argmax_rows did not reuse poisoned buffer");
+        CHECK(bytes_equal(got, shortlist_argmax_rows_stock(pref, tail, toff)),
+              "shortlist_argmax_rows poisoned pool parity failed");
+    }
+
+    // (c) Lazy non-contiguous slices (stride 2 and offset-1 stride-1).
+    {
+        ScopedShortlistEnv on("VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX", "1");
+        Array p_big = mx::astype(mx::random::normal({2, 64}, mx::float32, 0.f, 2.0f, mx::random::key(621)), mx::bfloat16);
+        Array t_big = mx::astype(mx::random::normal({2, 32}, mx::float32, 0.f, 2.0f, mx::random::key(622)), mx::bfloat16);
+        mx::eval(p_big, t_big);
+
+        Array p_s2 = mx::slice(p_big, {0, 0}, {2, 64}, {1, 2});
+        Array t_s2 = mx::slice(t_big, {0, 0}, {2, 32}, {1, 2});
+        CHECK(!p_s2.is_available() && !t_s2.is_available(), "shortlist stride-2 slices must be lazy");
+        Array got_s2 = shortlist_argmax_rows(p_s2, t_s2);
+        mx::eval(p_s2, t_s2, got_s2);
+        CHECK(!p_s2.flags().row_contiguous && !t_s2.flags().row_contiguous,
+              "shortlist stride-2 slices must stay non-contiguous");
+        CHECK(bytes_equal(got_s2, shortlist_argmax_rows_stock(p_s2, t_s2, toff)),
+              "shortlist stride-2 parity failed");
+
+        Array p_off = mx::slice(p_big, {0, 1}, {2, 35});
+        Array t_off = mx::slice(t_big, {0, 1}, {2, 18});
+        CHECK(!p_off.is_available() && !t_off.is_available(), "shortlist offset-1 slices must be lazy");
+        Array got_off = shortlist_argmax_rows(p_off, t_off);
+        mx::eval(p_off, t_off, got_off);
+        CHECK(!p_off.flags().row_contiguous && !t_off.flags().row_contiguous,
+              "shortlist offset-1 slices must stay non-contiguous");
+        CHECK(bytes_equal(got_off, shortlist_argmax_rows_stock(p_off, t_off, toff)),
+              "shortlist offset-1 parity failed");
+
+        // Contiguous 1D offset-1 reshaped views with 2-byte alignment (ptr % 8 == 2).
+        Array p_flat = mx::astype(mx::random::normal({1 + 2 * 64}, mx::float32, 0.f, 2.0f, mx::random::key(623)), mx::bfloat16);
+        Array t_flat = mx::astype(mx::random::normal({1 + 2 * 24}, mx::float32, 0.f, 2.0f, mx::random::key(624)), mx::bfloat16);
+        Array p_1d = mx::reshape(mx::slice(p_flat, {1}, {1 + 2 * 64}), {2, 64});
+        Array t_1d = mx::reshape(mx::slice(t_flat, {1}, {1 + 2 * 24}), {2, 24});
+        mx::eval(p_1d, t_1d);
+        CHECK(p_1d.flags().row_contiguous && t_1d.flags().row_contiguous,
+              "shortlist 1D offset-1 reshaped views must be row_contiguous");
+        CHECK((reinterpret_cast<uintptr_t>(p_1d.data<void>()) % 8u) == 2u &&
+              (reinterpret_cast<uintptr_t>(t_1d.data<void>()) % 8u) == 2u,
+              "shortlist 1D offset-1 reshaped views must have ptr mod 8 == 2");
+        const uint64_t b1d = shortlist_argmax_dispatch_count();
+        Array got_1d = shortlist_argmax_rows(p_1d, t_1d);
+        CHECK(shortlist_argmax_dispatch_count() == b1d + 1,
+              "shortlist 1D offset-1 must dispatch fused kernel");
+        CHECK(bytes_equal(got_1d, shortlist_argmax_rows_stock(p_1d, t_1d, toff)),
+              "shortlist 1D offset-1 parity failed");
+    }
+
+    // (d) Env=0, CPU same-device parity, and single-factor negative guards (0 hits).
+    {
+        Array pref = mx::astype(mx::random::normal({2, 64}, mx::float32, 0.f, 2.0f, mx::random::key(631)), mx::bfloat16);
+        Array tail = mx::astype(mx::random::normal({2, 16}, mx::float32, 0.f, 2.0f, mx::random::key(632)), mx::bfloat16);
+        mx::eval(pref, tail);
+        {
+            ScopedShortlistEnv off("VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX", "0");
+            const uint64_t before = shortlist_argmax_dispatch_count();
+            Array got = shortlist_argmax_rows(pref, tail);
+            CHECK(shortlist_argmax_dispatch_count() == before, "env=0 must record zero shortlist dispatches");
+            CHECK(bytes_equal(got, shortlist_argmax_rows_stock(pref, tail, toff)), "env=0 shortlist parity failed");
+        }
+        {
+            ScopedShortlistEnv on("VESPERFORGE_MTP_FUSED_SHORTLIST_ARGMAX", "1");
+            const uint64_t before = shortlist_argmax_dispatch_count();
+            // Mismatched dtypes and int32 dtype must fall back with 0 hits.
+            Array tail_f32 = mx::astype(tail, mx::float32);
+            CHECK(bytes_equal(shortlist_argmax_rows(pref, tail_f32),
+                              shortlist_argmax_rows_stock(pref, tail_f32, toff)),
+                  "mixed dtype shortlist fallback failed");
+            Array pref_i32 = mx::arange(16, mx::int32);
+            pref_i32 = mx::reshape(pref_i32, {2, 8});
+            CHECK(bytes_equal(shortlist_argmax_rows(pref_i32, pref_i32),
+                              shortlist_argmax_rows_stock(pref_i32, pref_i32, toff)),
+                  "int32 shortlist fallback failed");
+            CHECK(shortlist_argmax_dispatch_count() == before,
+                  "negative guards must record zero shortlist dispatches");
+
+            mx::set_default_device(mx::Device::cpu);
+            CHECK(bytes_equal(shortlist_argmax_rows(pref, tail),
+                              shortlist_argmax_rows_stock(pref, tail, toff)),
+                  "CPU shortlist fallback parity failed");
+            mx::set_default_device(mx::Device::gpu);
+            CHECK(shortlist_argmax_dispatch_count() == before,
+                  "CPU path must record zero shortlist dispatches");
+        }
+    }
+    std::puts("PASS: shortlist_argmax_fused_kernel");
+}
+
 } // namespace
 
 int main() {
@@ -960,6 +1219,7 @@ int main() {
         mx::set_cache_limit(size_t{128} << 20);
         test_draft_shortlist_state();
         test_draft_head_policy_and_zero_ulp();
+        test_shortlist_argmax_fused_kernel();
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;
