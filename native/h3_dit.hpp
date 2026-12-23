@@ -8,10 +8,35 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace vf::h3 {
+
+struct H3DitFusedHitCounts {
+    uint64_t rms_adaln = 0;
+    uint64_t gated_residual = 0;
+    uint64_t qk_norm_partial_rope = 0;
+    uint64_t packed_swiglu = 0;
+};
+
+H3DitFusedHitCounts h3_dit_fused_hit_counts() noexcept;
+void reset_h3_dit_fused_hit_counts() noexcept;
+void set_h3_rms_adaln_wide_qualified_override_for_test(std::optional<bool> value) noexcept;
+bool h3_rms_adaln_wide_qualified_for_test(int d);
+
+// Fused 0-ULP H3 DiT helpers (fall back to stock MLX when VESPERFORGE_H3_DIT_FUSED=0,
+// on CPU, or on unsupported dtypes and shapes).
+Array h3_rms_adaln_dual(const Array& x, const Array& norm_w,
+                        const Array& g_txt, const Array& b_txt,
+                        const Array& g_img, const Array& b_img,
+                        int n_txt, float eps);
+Array h3_gated_residual_dual(const Array& x, const Array& delta,
+                             const Array& a_txt, const Array& a_img, int n_txt);
+Array h3_qk_norm_partial_rope_pack(const Array& x, const Array& norm_w,
+                                   const Array& cos_t, const Array& sin_t, float eps);
+Array h3_packed_swiglu(const Array& uv, int ffn_size);
 
 struct H3DitConfig {
     int num_layers = 50;

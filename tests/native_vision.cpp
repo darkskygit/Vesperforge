@@ -1092,6 +1092,11 @@ void test_glm_deepseek_fusion_dispatch() {
         check_vision_elementwise(label, {g, u},
             [](const auto& x) { return GlmVision::apply_swiglu(x[0], x[1]); },
             [](const auto& x) { return stock_glm_swiglu(x[0], x[1]); });
+        const auto ds_label = "DeepSeek SwiGLU rank " + std::to_string(shape.size()) +
+                              " width " + std::to_string(shape.back());
+        check_vision_elementwise(ds_label, {g, u},
+            [](const auto& x) { return DeepSeekV41Vision::Block::apply_swiglu(x[0], x[1]); },
+            [](const auto& x) { return (x[0] * mx::sigmoid(x[0])) * x[1]; });
     }
 }
 
@@ -1356,12 +1361,62 @@ void test_glm_deepseek_four_block_peak() {
             return x;
         });
         check_vision_block_peak("DeepSeek", seq, [&](bool fused) {
+            if (fused) {
+                return DeepSeekV41Vision::forward_blocks(blocks, input, ds_cos, ds_sin);
+            }
             auto x = input;
             for (const auto& block : blocks) {
-                x = fused ? block(x, ds_cos, ds_sin) : stock_deepseek_block(block, x, ds_cos, ds_sin);
+                x = stock_deepseek_block(block, x, ds_cos, ds_sin);
             }
             return x;
         });
+    }
+
+    // Verify DeepSeekV41Vision::forward_blocks eval schedule: no mid-loop sync below 2048 rows,
+    // and 2-block sync cadence at 2048+ rows with 0-ULP parity against stock.
+    struct DsScheduleCase {
+        int rows;
+        std::array<size_t, 3> lazy_blocks;
+    };
+    const std::array ds_cases{DsScheduleCase{1024, {2, 3, 4}}, DsScheduleCase{2048, {2, 1, 2}}};
+    for (const auto& [rows, lazy_blocks] : ds_cases) {
+        const auto input = synth_bf16({rows, 1024}, 1.f, 2048);
+        const auto phase = mx::astype(synth_bf16({rows, 32}, 3.0f, 71), mx::float32);
+        const auto ds_phase = mx::reshape(phase, {1, 1, rows, 32});
+        const auto ds_cos = mx::cos(ds_phase), ds_sin = mx::sin(ds_phase);
+        mx::eval(ds_cos, ds_sin);
+        mx::synchronize();
+
+        const auto label = "DeepSeek rows " + std::to_string(rows);
+        std::vector<DeepSeekV41Vision::Block> prefix;
+        mx::array fused = input;
+        for (const auto& block : blocks) {
+            prefix.push_back(block);
+            if (prefix.size() < 2) {
+                continue;
+            }
+            fused = DeepSeekV41Vision::forward_blocks(prefix, input, ds_cos, ds_sin);
+            auto state = fused;
+            for (size_t i = 0; i < lazy_blocks[prefix.size() - 2]; ++i) {
+                require(state.has_primitive() && state.inputs().size() == 2,
+                        label + " expected a lazy block");
+                auto residual = state.inputs()[0];
+                require(residual.has_primitive() && residual.inputs().size() == 2,
+                        label + " expected a lazy attention residual");
+                state = residual.inputs()[0];
+            }
+            require(state.is_available(), label + " missing sync after the expected block");
+        }
+
+        auto stock = input;
+        for (const auto& block : blocks) {
+            stock = stock_deepseek_block(block, stock, ds_cos, ds_sin);
+        }
+        mx::eval(stock, fused);
+        mx::synchronize();
+        require_vision_bits(stock, fused, label);
+        std::printf("DeepSeek rows=%d lazy blocks after 2/3/4 layers=%zu/%zu/%zu memcmp=0\n",
+                    rows, lazy_blocks[0], lazy_blocks[1], lazy_blocks[2]);
     }
 }
 

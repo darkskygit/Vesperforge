@@ -1211,6 +1211,16 @@ struct DeepSeekV41Vision final : VfVision {
                               t.dtype());
         }
 
+        static mx::array apply_swiglu(const mx::array& gate, const mx::array& up) {
+            if (mx::default_device() != mx::Device::gpu) {
+                return (gate * mx::sigmoid(gate)) * up;
+            }
+            static const auto compiled = mx::compile([](const std::vector<mx::array>& input) {
+                return std::vector{(input[0] * mx::sigmoid(input[0])) * input[1]};
+            }, true);
+            return compiled({gate, up})[0];
+        }
+
         mx::array operator()(
             const mx::array& x, const mx::array& cos_r, const mx::array& sin_r) const {
             const int n_seq = x.shape(0);
@@ -1228,7 +1238,7 @@ struct DeepSeekV41Vision final : VfVision {
             auto h2 = mx::fast::rms_norm(res, norm2, kRmsEps);
             auto gu = mx::matmul(h2, mx::transpose(w1_w));
             auto parts = mx::split(gu, 2, -1);
-            auto act = (parts[0] * mx::sigmoid(parts[0])) * parts[1];
+            auto act = apply_swiglu(parts[0], parts[1]);
             return res + mx::matmul(act, mx::transpose(w2_w));
         }
     };
@@ -1300,6 +1310,22 @@ struct DeepSeekV41Vision final : VfVision {
         throw std::runtime_error("DeepSeek-V4.1 vision requires vf_deepseek41_vision_encode");
     }
 
+    static mx::array forward_blocks(
+        const std::vector<Block>& blocks, mx::array hidden,
+        const mx::array& cos_r, const mx::array& sin_r) {
+        const size_t rows = static_cast<size_t>(hidden.shape(0));
+        const size_t interval =
+            rows >= 2048 && mx::default_device() == mx::Device::gpu ? 2 : 0;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            hidden = blocks[i](hidden, cos_r, sin_r);
+            const size_t completed = i + 1;
+            if (interval && completed < blocks.size() && completed % interval == 0) {
+                mx::eval(hidden);
+            }
+        }
+        return hidden;
+    }
+
     mx::array encode_deepseek41(const mx::array& input, int n_vit_h, int n_vit_w) const override {
         const int n_seq = n_vit_h * n_vit_w;
         auto x = patch_embed(mx::astype(input, patch_embed.transposed_weight.dtype()));
@@ -1325,9 +1351,7 @@ struct DeepSeekV41Vision final : VfVision {
         auto cos_r = mx::reshape(mx::cos(freqs), {1, 1, n_seq, half_dim});
         auto sin_r = mx::reshape(mx::sin(freqs), {1, 1, n_seq, half_dim});
 
-        for (const auto& blk : blocks) {
-            x = blk(x, cos_r, sin_r);
-        }
+        x = forward_blocks(blocks, std::move(x), cos_r, sin_r);
         x = mx::fast::rms_norm(x, norm_w, kRmsEps);
 
         // Aligner: zero-pad right/bottom to multiple of 3, channel-major reshape -> w1 -> erf GELU -> w2.
