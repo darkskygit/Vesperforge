@@ -539,6 +539,10 @@ Stop cancels the task, and a cancel that fails can be sent again. A page that bi
 did not start, and each waiting image has its own cancel button.
 Plugin patches reach the browser on the stream of the open session. Without one, a global page reads `view-state`
 each second while a task of the plugin runs. A failed read is repeated after a second.
+Without a session, the current plugin page checks starting or restarting services every 250 ms.
+The host returns the durable `live_state_seq` in `view-state`, patches that carry live state,
+and successful non-task UI replies for plugins with state. UI writes publish their views before
+replying, so `then_open` reads them immediately and older patches cannot replace them.
 Offline pages keep local actions available. Host actions carry the branch address, view revision and
 operation ID to `POST /v1/commands`. The kernel checks for a prior receipt before rejecting a
 stale revision as `stale_view`. Stage layout settings refer to built in layouts. Older stored

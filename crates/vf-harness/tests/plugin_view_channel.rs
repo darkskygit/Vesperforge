@@ -457,7 +457,7 @@ async fn workbench_snapshot_and_direct_run_share_the_manifest() {
         ]
     })).unwrap();
     let mut events = fixture.kernel.subscribe(&fixture.addr, Cursor::Live).unwrap();
-    let view_state = loop {
+    let mut view_state = loop {
         let (status, state) = fixture.request("GET", "view-state", Value::Null).await;
         assert_eq!(status, StatusCode::OK);
         if state["service_health"]["state"] == "running" { break state; }
@@ -485,6 +485,7 @@ async fn workbench_snapshot_and_direct_run_share_the_manifest() {
     assert!(fixture.kernel.snapshot(&fixture.addr).unwrap().nodes.iter().any(|node|
         node.body.contains("Audio review completed")));
     fixture.kernel.shutdown().await;
+    view_state.as_object_mut().unwrap().remove("live_state_seq");
     let rendered = format!("{}\n", serde_json::to_string_pretty(&json!({
         "plugin": plugins.remove(0), "view_state": view_state,
     })).unwrap());
@@ -570,6 +571,33 @@ async fn ui_call_exposes_undo_only_for_successful_writes_and_excludes_it_from_au
 }
 
 #[tokio::test(start_paused = true)]
+async fn ui_call_returns_published_state_without_storing_it_in_audit() {
+    let service = SERVICE.replace(r#""name":"publish""#, r#""name":"generate""#);
+    let fx = Fixture::with_service(Scripted::default(), false, MANIFEST, &service).await;
+    let (_, initial) = fx.request("GET", "view-state", Value::Null).await;
+    assert_eq!(initial["live_state"], json!({}));
+    let mut seq = initial["live_state_seq"].as_u64().unwrap();
+    let args = json!({});
+    for (op, value) in [("publish-first", 100), ("publish-second", 199)] {
+        let (status, reply) = fx.ui("generate", op, args.clone(), false).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["content"], "published");
+        assert_eq!(reply["live_state"]["e1"], value);
+        let published = reply["live_state_seq"].as_u64().unwrap();
+        assert!(published > seq);
+        seq = published;
+        let (_, view) = fx.request("GET", "view-state", Value::Null).await;
+        assert_eq!(view["live_state"], reply["live_state"]);
+        assert_eq!(view["live_state_seq"], seq);
+        assert_eq!(fx.ui("generate", op, args.clone(), false).await, (status, reply));
+    }
+    assert_eq!(fx.count("plugin_store.sqlite", "SELECT count(*) FROM plugin_ui_audit"), 2);
+    assert_eq!(fx.count("plugin_store.sqlite", "SELECT count(*) FROM plugin_ui_audit
+        WHERE json_type(summary_json, '$.live_state') IS NOT NULL OR json_type(summary_json, '$.live_state_seq') IS NOT NULL"), 0);
+    fx.kernel.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn coalescer_20hz_ui_call_d1_guard_and_m4_actuate_gates() {
     let (clock, held) = std::sync::mpsc::channel::<()>();
     let clock_guard = tokio::task::spawn_blocking(move || held.recv());
@@ -585,7 +613,8 @@ async fn coalescer_20hz_ui_call_d1_guard_and_m4_actuate_gates() {
 
     let mut events = fx.kernel.subscribe(&fx.addr, Cursor::Live).unwrap();
     let started = tokio::time::Instant::now();
-    assert_eq!(fx.ui("publish", "unused", json!({}), false).await.0, StatusCode::OK);
+    let (status, published) = fx.ui("publish", "unused", json!({}), false).await;
+    assert_eq!(status, StatusCode::OK);
     assert!(started.elapsed() <= Duration::from_millis(10));
     tokio::time::advance(Duration::from_millis(50)).await;
     let mut observed = 0;
@@ -597,6 +626,7 @@ async fn coalescer_20hz_ui_call_d1_guard_and_m4_actuate_gates() {
             assert_eq!(event.seq, None);
             if !patch.live_state.is_empty() {
                 assert_eq!(json!(patch.live_state), json!({"e0":198,"e1":199,"e2":200}));
+                assert_eq!(patch.live_state_seq, published["live_state_seq"].as_u64());
                 break;
             }
         }
@@ -1400,7 +1430,10 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     kernel.shutdown().await;
     let real_scale = Box::pin(real_scale_studio(home.clone())).await;
 
-    let view_state = json!({"home-assistant":ha, "image-studio":canonical_studio_state(kept, None, demo_color)});
+    let mut view_state = json!({"home-assistant":ha, "image-studio":canonical_studio_state(kept, None, demo_color)});
+    for state in view_state.as_object_mut().unwrap().values_mut() {
+        state.as_object_mut().unwrap().remove("live_state_seq");
+    }
     let mut overlays = json!({
         "gallery": studio_overlay(compare.clone(), Some(&hash), &[], true),
         "gallery_empty": studio_overlay(gallery_empty, None, &["workbench", "counts", "changes"], true),

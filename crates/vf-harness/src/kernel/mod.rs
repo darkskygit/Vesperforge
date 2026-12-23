@@ -420,6 +420,7 @@ struct Inner {
     model: Arc<dyn Model>,
     bus: ShardedBus,
     plugin_views: plugin_views::PendingViews,
+    plugin_live_publish: Mutex<()>,
     active_tasks: jobs::ActiveTasks,
     /// Plugins whose global task queue this process runs now.
     task_lanes: Mutex<std::collections::HashSet<String>>,
@@ -976,6 +977,7 @@ impl SessionKernel {
                 model: cfg.model,
                 bus: ShardedBus::default(),
                 plugin_views: plugin_views::PendingViews::default(),
+                plugin_live_publish: Mutex::default(),
                 active_tasks: jobs::ActiveTasks::default(),
                 task_lanes: Mutex::default(),
                 builtin_plugins: AtomicBool::new(false),

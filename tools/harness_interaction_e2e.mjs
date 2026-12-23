@@ -3383,8 +3383,8 @@ children = [
     await click("global:tab", "image-studio/gallery");
     await openStudioImage(ordinal);
     const viewed = async () => (await api(`${studio}/view-state`)).live_state.image;
+    await until("the image of a task shows its number", () => hasText(`#${ordinal}`));
     const viewerReady = async ref => (await viewed()).ref === ref && await hasText(ref) && await hit("view:stage_image");
-    await until("the image of a task shows its number", () => viewerReady(`#${ordinal}`));
     const next = (await viewed()).navigation.next;
     check(Boolean(next) && next !== `#${ordinal}`, "Viewer has an older image in Gallery order");
     await key("ArrowRight", "ArrowRight", 39);
@@ -3540,6 +3540,37 @@ children = [
     await until("Join receives the rows in list order and clears them", async () =>
       await hasText("Joined Field recorder") && !await hit("view:selection_bar"));
     check(await evaluate("document.querySelectorAll('iframe').length === 0"), "reference plugins use zero iframes");
+
+    const { identifier: coldStudioFixture } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const original = window.fetch;
+        const ready = Promise.withResolvers();
+        const viewState = ${JSON.stringify(studio + "/view-state")};
+        const uiCall = ${JSON.stringify(studio + "/ui-call")};
+        window.vfColdStudio = { reads: 0, running: false, onlineQuery: false, ready: ready.resolve };
+        window.fetch = async (input, options) => {
+          const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
+          if (path === uiCall && vfColdStudio.running) vfColdStudio.onlineQuery = true;
+          const response = await original(input, options);
+          if (path !== viewState || !response.ok) return response;
+          if (++vfColdStudio.reads === 1) {
+            const state = await response.json();
+            return Response.json({ ...state, service_health: { state: "starting" }, active_tasks: [] });
+          }
+          await ready.promise;
+          vfColdStudio.running = (await response.clone().json()).service_health.state === "running";
+          return response;
+        };
+      })()`,
+    });
+    await navigate("/?page=image-studio%2Fgallery");
+    await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: coldStudioFixture });
+    await until("the Gallery deep link shows its starting service", () => hasText("Starting service"));
+    await evaluate("vfColdStudio.ready()");
+    await until("the Gallery deep link rereads health and comes online", async () =>
+      await evaluate("vfColdStudio.onlineQuery && vfObserved.snapshotLoads === 0") && !await hasText("Starting service"));
+    await galleryCell(1);
+    log("PASS the sessionless Gallery deep link recovers from starting service and shows its images");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

@@ -17,6 +17,7 @@ mod query;
 pub(crate) use query::{QueryPage, QueryPlan};
 
 const RECEIPT_PAGE: usize = 64;
+const HEALTH_READ_MS: u64 = 250;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +82,7 @@ pub(crate) struct PluginViewStore {
     check_tasks: bool,
     /// When to read a plugin's tasks again, because no conversation streams them or a result is missing.
     pub(super) task_reads: BTreeMap<String, u64>,
+    health_reads: BTreeMap<String, u64>,
     ready: BTreeMap<String, (Value, PluginViewPatch)>,
     buffered: BTreeMap<String, PluginViewPatch>,
     pages: BTreeMap<String, ReceiptPage>,
@@ -133,7 +135,10 @@ impl PluginViewStore {
 
     fn merge_patch(slot: &mut PluginViewPatch, patch: PluginViewPatch) {
         slot.plugin_id = patch.plugin_id;
-        slot.live_state.extend(patch.live_state);
+        if patch.live_state_seq.is_none() || patch.live_state_seq >= slot.live_state_seq {
+            slot.live_state.extend(patch.live_state);
+            slot.live_state_seq = slot.live_state_seq.max(patch.live_state_seq);
+        }
         slot.records.extend(patch.records);
         for (stored, collections) in [(&mut slot.docs, patch.docs), (&mut slot.user_docs, patch.user_docs)] {
             for (collection, entries) in collections {
@@ -196,6 +201,28 @@ impl VfWebApp {
         }
     }
 
+    fn plugin_service_health(&self, plugin: &str) -> Option<&ServiceHealthView> {
+        let registration = self.state.plugin_registrations.get(plugin)?;
+        self.state.boundary.record(plugin, &registration.content_hash)?.service_health.as_ref()
+    }
+
+    fn plugin_service_waking(&self, plugin: &str) -> bool {
+        matches!(self.plugin_service_health(plugin), Some(ServiceHealthView::Starting | ServiceHealthView::Restarting { .. }))
+    }
+
+    fn health_read_plugin(&self) -> Option<&str> {
+        if self.state.session.is_some() { return None; }
+        self.active_plugin().filter(|id| self.state.plugin_enabled(id) && self.plugin_service_waking(id))
+    }
+
+    fn schedule_health_read(&mut self, plugin: &str) {
+        if self.health_read_plugin() == Some(plugin) {
+            self.plugin_views.health_reads.insert(plugin.to_owned(), self.now_ms.saturating_add(HEALTH_READ_MS));
+        } else {
+            self.plugin_views.health_reads.remove(plugin);
+        }
+    }
+
     fn plugin_patch_blocked(&self) -> bool {
         self.page_interaction.edit.is_some() && self.page_interaction.edit_composing
             || self.page_interaction.drag.is_some()
@@ -203,8 +230,12 @@ impl VfWebApp {
             || self.plugin_views.overflow || self.plugin_views.confirmation.is_some()
     }
 
-    pub(super) fn queue_plugin_patch(&mut self, patch: PluginViewPatch) {
+    pub(super) fn queue_plugin_patch(&mut self, mut patch: PluginViewPatch) {
         if !self.state.plugin_enabled(&patch.plugin_id) { return; }
+        if !self.state.plugin_live_state_is_current(&patch.plugin_id, patch.live_state_seq) {
+            patch.live_state.clear();
+            patch.live_state_seq = None;
+        }
         if let Some((_, replay, _)) = self.plugin_views.loading.get_mut(&patch.plugin_id) {
             PluginViewStore::merge_patch(replay, patch.clone());
         }
@@ -234,7 +265,7 @@ impl VfWebApp {
         let enabled: BTreeSet<_> = self.state.plugin_pages().map(|(plugin, _)| plugin.plugin_id.clone())
             .chain(self.state.global_plugins().filter(|p| self.state.plugin_enabled(&p.plugin_id)).map(|p| p.plugin_id.clone()))
             .collect();
-        self.state.plugin_view_data.retain(|id, _| enabled.contains(id));
+        self.state.retain_plugin_view_data(&enabled);
         self.plugin_views.loading.retain(|id, _| enabled.contains(id));
         self.plugin_views.ready.retain(|id, _| enabled.contains(id));
         self.plugin_views.buffered.retain(|id, _| enabled.contains(id));
@@ -276,6 +307,8 @@ impl VfWebApp {
             for (_, patch) in buffered { self.apply_plugin_patch(patch); }
             for (id, (payload, replay)) in ready { self.apply_plugin_view_state(id, payload, replay); }
         }
+        let waking = self.health_read_plugin().map(str::to_owned);
+        self.plugin_views.health_reads.retain(|id, _| waking.as_ref() == Some(id));
         if self.page_interaction.picker.is_some() && (self.state.connection.is_offline() || self.active_plugin().is_none_or(|id| {
             !enabled.contains(id) || self.state.plugin_registrations.get(id)
                 .and_then(|plugin| self.state.boundary.record(id, &plugin.content_hash))
@@ -322,6 +355,14 @@ impl VfWebApp {
                 self.plugin_views.loading.entry(id).and_modify(|read| read.2 = true);
                 self.frame_intents.push(intent);
             }
+            if let Some(id) = waking
+                && self.plugin_views.health_reads.get(&id).is_some_and(|due| *due <= self.now_ms)
+                && !self.plugin_views.loading(&id) && !self.plugin_views.ready.contains_key(&id)
+            {
+                self.plugin_views.health_reads.remove(&id);
+                let intent = self.request_plugin_view_state(String::new(), id);
+                self.frame_intents.push(intent);
+            }
         }
         if matches!(self.global.route, Some(crate::global_stage::GlobalRoute::Settings { .. })) { return; }
         let active = self.active_plugin().filter(|plugin| self.state.plugin_enabled(plugin)).map(str::to_owned);
@@ -347,8 +388,12 @@ impl VfWebApp {
     /// The next read that a frame can start. A blocked read needs no timer.
     pub(super) fn next_task_read(&self) -> Option<u64> {
         if self.state.connection != ConnectionStatus::Connected || self.address_loading || !self.global.catalog_loaded { return None; }
-        self.plugin_views.task_reads.iter().filter(|(id, _)| self.state.plugin_enabled(id) && !self.plugin_views.loading(id))
-            .map(|(_, due)| *due).min()
+        let tasks = self.plugin_views.task_reads.iter().filter(|(id, _)| self.state.plugin_enabled(id) && !self.plugin_views.loading(id))
+            .map(|(_, due)| *due);
+        let health = self.health_read_plugin()
+            .filter(|id| !self.plugin_views.loading(id) && !self.plugin_views.ready.contains_key(*id))
+            .and_then(|id| self.plugin_views.health_reads.get(id).copied());
+        tasks.chain(health).min()
     }
 
     /// Only a conversation streams task progress. Without one the page reads it until its tasks end.
@@ -421,8 +466,10 @@ impl VfWebApp {
                     }
                     if status == 401 {
                         self.plugin_views.task_reads.remove(&plugin);
+                        self.plugin_views.health_reads.remove(&plugin);
                         return;
                     }
+                    self.schedule_health_read(&plugin);
                     let active = replay.active_tasks.as_ref().map_or_else(|| self.has_global_task(&plugin), |tasks| !tasks.is_empty());
                     if !replay.task_receipts.is_empty() && !active { return; }
                     if tasks { self.plugin_views.task_reads.insert(plugin, self.now_ms.saturating_add(1_000)); }
@@ -471,6 +518,7 @@ impl VfWebApp {
                     };
                     self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
                 } else {
+                    self.apply_ui_live_state(&call, &payload);
                     self.arm_plugin_undo(&call, &payload);
                     self.settle_batch(&call);
                     if !confirmed && (call.action.starts_with("nav") || call.action.contains("/selection/")) {
@@ -565,10 +613,52 @@ impl VfWebApp {
         }
     }
 
+    fn apply_ui_live_state(&mut self, call: &Invocation, payload: &Value) {
+        let plugin = &call.plugin;
+        if !self.state.plugin_enabled(plugin)
+            || (!call.session.is_empty() && !self.state.session.as_ref().is_some_and(|s| s.uid == call.session))
+        {
+            return;
+        }
+        let Some(live) = payload["live_state"].as_object() else { return; };
+        let seq = payload["live_state_seq"].as_u64();
+        if self.plugin_patch_blocked() && call.then_open.is_none() {
+            if self.state.plugin_live_state_is_current(plugin, seq) {
+                let patch = PluginViewPatch {
+                    plugin_id: plugin.clone(), live_state_seq: seq,
+                    live_state: live.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+                    ..Default::default()
+                };
+                PluginViewStore::merge_patch(self.plugin_views.buffered.entry(plugin.clone()).or_default(), patch);
+            }
+            return;
+        }
+        if !self.state.accept_plugin_live_state(plugin, seq) { return; }
+        self.state.plugin_view_data.entry(plugin.clone()).or_insert_with(|| json!({}))["live_state"] = payload["live_state"].clone();
+        // A buffered delta can span the snapshot. Future merges must start at its sequence.
+        if let Some(seq) = seq {
+            let pending = self.plugin_views.buffered.get_mut(plugin).into_iter()
+                .chain(self.plugin_views.loading.get_mut(plugin).map(|(_, patch, _)| patch))
+                .chain(self.plugin_views.ready.get_mut(plugin).map(|(_, patch)| patch));
+            for patch in pending {
+                if patch.live_state_seq.is_some_and(|old| old <= seq) {
+                    patch.live_state.clear();
+                    patch.live_state_seq = None;
+                }
+            }
+        }
+    }
+
     fn apply_plugin_view_state(&mut self, plugin: String, mut payload: Value, replay: PluginViewPatch) {
+        let was_waking = self.plugin_service_waking(&plugin);
         let before = self.listed_tasks(&plugin);
         let current = self.active_plugin() == Some(plugin.as_str());
+        let seq = payload.as_object_mut().and_then(|object| object.remove("live_state_seq")).and_then(|seq| seq.as_u64());
+        let accept_live = self.state.accept_plugin_live_state(&plugin, seq);
         let data = self.state.plugin_view_data.entry(plugin.clone()).or_insert_with(|| json!({}));
+        if !accept_live {
+            payload["live_state"] = std::mem::take(&mut data["live_state"]);
+        }
         if current && self.state.session.is_none() && (payload["recent_media_receipts"] != data["recent_media_receipts"]
             || payload["recent_receipts"].as_array().is_some_and(|fresh| fresh.iter().any(|receipt|
                 !data["recent_receipts"].as_array().is_some_and(|saved| saved.contains(receipt)))))
@@ -589,6 +679,10 @@ impl VfWebApp {
         *data = payload;
         self.plugin_views.last_update.insert(plugin.clone(), self.local_clock_ms);
         self.state.apply_plugin_view_patch(replay);
+        if current && was_waking && self.plugin_service_health(&plugin) == Some(&ServiceHealthView::Running) {
+            self.plugin_views.queries.clear();
+        }
+        self.schedule_health_read(&plugin);
         self.settle_ended_tasks(&plugin, &before);
         self.read_tasks_after(&plugin, 1_000);
         if self.plugin_views.pending.is_none() && self.plugin_views.confirmation.is_none()
@@ -634,7 +728,234 @@ impl VfWebApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::PluginRegistration;
+    use crate::{app::RenderedAppFrame, global_stage::GlobalRoute, state::PluginRegistration};
+    use vf_gpui::scene::DrawCommand;
+    use vf_harness_proto::{ext::Origin, tree::SessionMeta};
+
+    fn catalog_app() -> VfWebApp {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.state.connection = ConnectionStatus::Connected;
+        app.global.catalog_loaded = true;
+        app.now_ms = 100;
+        let view = serde_json::from_value(json!({"id":"items","title":"Items","spec":{"sections":[
+            {"kind":"section","children":[{"kind":"list","query":{"tool":"catalog.list"},
+                "template":{"kind":"item","title":"{$item.name}"}}]}
+        ]}})).unwrap();
+        app.state.register_plugin_entry(PluginRegistration {
+            plugin_id: "catalog".into(), origin: Origin::UserGlobal, views: vec![view], ..Default::default()
+        });
+        app.set_global_route(Some(GlobalRoute::Page { plugin: "catalog".into(), view: "items".into(), param: None }));
+        app
+    }
+
+    fn catalog_read(frame: &RenderedAppFrame) -> String {
+        frame.intents.iter().find_map(|intent| match intent {
+            ClientIntent::PluginViewState { session_uid, plugin_id, request }
+                if session_uid.is_empty() && plugin_id == "catalog" => Some(request.clone()),
+            _ => None,
+        }).expect("a global view state read")
+    }
+
+    fn reply_catalog(app: &mut VfWebApp, request: String, status: u16, health: Option<ServiceHealthView>) {
+        let payload = json!({"plugin_id":"catalog","service_health":health,"active_tasks":[]});
+        app.plugin_reply(PluginRequest::ViewState, "catalog".into(), request, status, payload, &mut Vec::new());
+    }
+
+    #[test]
+    fn sessionless_plugin_rechecks_service_until_queries_can_run() {
+        let mut app = catalog_app();
+        let first = app.render_frame(1200.0, 760.0, 1.0);
+        let read = catalog_read(&first);
+        let early_query = first.intents.iter().find_map(|intent| match intent {
+            ClientIntent::PluginQuery { request, .. } => Some(request.clone()),
+            _ => None,
+        }).expect("a query before the first health snapshot");
+        app.query_reply(&early_query, 503, &Value::Null);
+        reply_catalog(&mut app, read, 200, Some(ServiceHealthView::Starting));
+        let starting = |frame: &RenderedAppFrame| frame.scene.all_commands()
+            .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "Starting service"));
+        assert!(starting(&app.render_frame(1200.0, 760.0, 1.0)));
+        assert!(app.plugin_views.task_reads.is_empty());
+        assert_eq!(app.next_task_read(), Some(350));
+        assert_eq!(app.compute_next_timer_ms(), Some(250));
+
+        app.now_ms = 349;
+        assert!(!app.render_frame(1200.0, 760.0, 1.0).intents.iter()
+            .any(|intent| matches!(intent, ClientIntent::PluginViewState { .. } | ClientIntent::PluginQuery { .. })));
+        app.now_ms += 1;
+        let retry = catalog_read(&app.render_frame(1200.0, 760.0, 1.0));
+        assert_eq!(app.next_task_read(), None);
+        reply_catalog(&mut app, retry, 503, None);
+        assert_eq!(app.compute_next_timer_ms(), Some(250));
+
+        app.now_ms += 250;
+        let retry = catalog_read(&app.render_frame(1200.0, 760.0, 1.0));
+        reply_catalog(&mut app, retry, 200, Some(ServiceHealthView::Restarting {
+            crash_count: 1, reason: String::new(), stderr: String::new(),
+        }));
+        app.render_frame(1200.0, 760.0, 1.0);
+        assert_eq!(app.compute_next_timer_ms(), Some(250));
+
+        app.now_ms += 250;
+        let retry = catalog_read(&app.render_frame(1200.0, 760.0, 1.0));
+        reply_catalog(&mut app, retry, 200, Some(ServiceHealthView::Running));
+        let running = app.render_frame(1200.0, 760.0, 1.0);
+        assert!(!starting(&running));
+        assert!(running.intents.iter().any(|intent| matches!(intent,
+            ClientIntent::PluginQuery { session_uid, plugin_id, tool, request, .. }
+                if session_uid.is_empty() && plugin_id == "catalog" && tool == "catalog.list" && request != &early_query)));
+        assert_eq!(app.next_task_read(), None);
+        assert_eq!(app.compute_next_timer_ms(), None);
+    }
+
+    #[test]
+    fn sessionless_plugin_stops_health_reads_on_scope_or_terminal_health_changes() {
+        for reason in ["route", "session", "disabled", "stopped", "quarantined", "unauthorized"] {
+            let mut app = catalog_app();
+            let read = catalog_read(&app.render_frame(1200.0, 760.0, 1.0));
+            reply_catalog(&mut app, read, 200, Some(ServiceHealthView::Starting));
+            app.render_frame(1200.0, 760.0, 1.0);
+            assert_eq!(app.compute_next_timer_ms(), Some(250));
+            match reason {
+                "route" => app.set_global_route(None),
+                "session" => app.state.session = Some(SessionMeta {
+                    uid: "session".into(), title: "Session".into(), active_branch: "main".into(),
+                    archived: false, created_ms: 0, workspace_root: ".".into(),
+                }),
+                "disabled" => app.state.plugin_registrations.get_mut("catalog").unwrap().disabled = true,
+                "stopped" => app.state.boundary.service_health("catalog", ServiceHealthView::Stopped),
+                "quarantined" => app.state.boundary.service_health("catalog", ServiceHealthView::Quarantined {
+                    crash_count: 3, span_s: 10, reason: String::new(), stderr: String::new(),
+                }),
+                "unauthorized" => {
+                    // A refresh may overlap a scheduled check.
+                    let ClientIntent::PluginViewState { request, .. } =
+                        app.request_plugin_view_state(String::new(), "catalog".into()) else { unreachable!() };
+                    reply_catalog(&mut app, request, 401, None);
+                    assert!(app.plugin_views.health_reads.is_empty());
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(app.next_task_read(), None, "{reason}");
+            for elapsed in [0, 250] {
+                app.now_ms += elapsed;
+                let frame = app.render_frame(1200.0, 760.0, 1.0);
+                assert_eq!(app.compute_next_timer_ms(), None, "{reason}");
+                assert!(!frame.intents.iter().any(|intent| matches!(intent, ClientIntent::PluginViewState { .. })), "{reason}");
+                assert!(app.plugin_views.health_reads.is_empty(), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn then_open_uses_published_state_before_the_stream_and_ignores_older_live_state() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.state.connection = ConnectionStatus::Connected;
+        app.state.session = Some(SessionMeta {
+            uid: "session".into(), title: "Session".into(), active_branch: "main".into(),
+            archived: false, created_ms: 0, workspace_root: ".".into(),
+        });
+        let views = serde_json::from_value(json!([
+            {"id":"items","title":"Items","spec":{"sections":[
+                {"kind":"section","children":[{"kind":"text","value":"'Items'"}]}
+            ]}},
+            {"id":"detail","title":"Item {$doc.ref}","param":"ref","data":{"image":"state.image"},"spec":{
+                "sections":[
+                    {"kind":"section","when":"$doc.image.ref != $doc.ref","children":[
+                        {"kind":"text","value":"'Load details'"}
+                    ]},
+                    {"kind":"section","when":"$doc.image.ref == $doc.ref","children":[
+                        {"kind":"stage","images_expr":"$doc.image.items",
+                            "on_next":{"kind":"set_local","key":"step","value":"$doc.image.next"}}
+                    ]}
+                ]
+            }}
+        ])).unwrap();
+        app.state.register_plugin_entry(PluginRegistration {
+            plugin_id: "catalog".into(), origin: Origin::Project, views, ..Default::default()
+        });
+        app.open_plugin_page("catalog", "items", None);
+        app.plugin_views.full_stage = true;
+        let initial = app.render_frame(1200.0, 760.0, 1.0);
+        let read = initial.intents.iter().find_map(|intent| match intent {
+            ClientIntent::PluginViewState { request, .. } => Some(request.clone()),
+            _ => None,
+        }).unwrap();
+        app.plugin_views.pending = Some((Invocation {
+            session: "session".into(), plugin: "catalog".into(), op: "open".into(), tool: "catalog.open".into(),
+            args: json!({}), title: "Open".into(), label: "Open".into(), plugin_title: "Catalog".into(),
+            action: "open".into(), instance: instance("catalog", "items", None),
+            then_open: Some(("detail".into(), Some("#3".into()))), selection: Default::default(),
+        }, false));
+        let image = |reference: &str, next: &str| json!({
+            "ref":reference,"next":next,"items":[{"hash":"ab".repeat(32),"width":40,"height":30}],
+        });
+        let reply = json!({"is_error":false,"live_state_seq":5,"live_state":{"image":image("#3", "#4")}});
+        app.plugin_reply(PluginRequest::UiCall, "catalog".into(), "open".into(), 200, reply, &mut Vec::new());
+        let frame = app.render_frame(1200.0, 760.0, 1.0);
+        assert!(!frame.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == "Load details")));
+        assert!(app.page_frame.stage_steps.iter().any(|(_, steps)| steps[1].is_some()));
+        let (handled, _) = app.route_key_down(false, false, false, false, "ArrowRight".into(), "session", "main");
+        assert!(handled);
+        assert_eq!(app.state.local_states[&instance("catalog", "detail", Some("#3"))]["step"], "#4");
+
+        let stale = || PluginViewPatch { plugin_id: "catalog".into(), live_state_seq: Some(4),
+            live_state: BTreeMap::from([("image".into(), image("#2", "#3"))]), ..Default::default() };
+        app.queue_plugin_patch(stale());
+        app.plugin_reply(PluginRequest::ViewState, "catalog".into(), read, 200,
+            json!({"plugin_id":"catalog","live_state_seq":4,"live_state":{"image":image("#2", "#3")}}), &mut Vec::new());
+        app.render_frame(1200.0, 760.0, 1.0);
+        assert_eq!(app.state.plugin_view_data["catalog"]["live_state"]["image"], image("#3", "#4"));
+
+        app.queue_plugin_patch(PluginViewPatch { plugin_id: "catalog".into(), live_state_seq: Some(6),
+            live_state: BTreeMap::from([("image".into(), image("#3", "#5"))]), ..Default::default() });
+        app.render_frame(1200.0, 760.0, 1.0);
+        assert_eq!(app.state.plugin_view_data["catalog"]["live_state"]["image"], image("#3", "#5"));
+    }
+
+    #[test]
+    fn fenced_stream_accepts_a_fresh_store_snapshot() {
+        let mut app = catalog_app();
+        app.state.apply_plugin_view_patch(PluginViewPatch {
+            plugin_id: "catalog".into(), live_state_seq: Some(5),
+            live_state: BTreeMap::from([("item".into(), json!("previous"))]), ..Default::default()
+        });
+        assert!(!app.state.plugin_live_state_is_current("catalog", Some(0)));
+        app.state.fence_stream(ConnectionStatus::Reconnecting { retry_in_s: 1 });
+        app.state.connection = ConnectionStatus::Connected;
+        let read = catalog_read(&app.render_frame(1200.0, 760.0, 1.0));
+        app.plugin_reply(PluginRequest::ViewState, "catalog".into(), read, 200,
+            json!({"plugin_id":"catalog","live_state_seq":0,"live_state":{"item":"fresh"}}), &mut Vec::new());
+        app.render_frame(1200.0, 760.0, 1.0);
+        assert_eq!(app.state.plugin_view_data["catalog"]["live_state"]["item"], "fresh");
+    }
+
+    #[test]
+    fn an_edit_reply_waits_for_the_open_menu_before_applying_live_state() {
+        let mut app = catalog_app();
+        app.state.apply_plugin_view_patch(PluginViewPatch {
+            plugin_id: "catalog".into(), live_state_seq: Some(4),
+            live_state: BTreeMap::from([("item".into(), json!("before"))]), ..Default::default()
+        });
+        app.plugin_views.pending = Some((Invocation {
+            session: String::new(), plugin: "catalog".into(), op: "edit".into(), tool: "catalog.edit".into(),
+            args: json!({}), title: "Edit".into(), label: "Edit".into(), plugin_title: "Catalog".into(),
+            action: "edit".into(), instance: instance("catalog", "items", None),
+            then_open: None, selection: Default::default(),
+        }, false));
+        app.page_interaction.menu = Some("menu".into());
+        app.plugin_reply(PluginRequest::UiCall, "catalog".into(), "edit".into(), 200,
+            json!({"is_error":false,"live_state_seq":5,"live_state":{"item":"after"}}), &mut Vec::new());
+        app.prepare_plugin_frame();
+        assert_eq!(app.state.plugin_view_data["catalog"]["live_state"]["item"], "before");
+        assert_eq!(app.plugin_views.buffered["catalog"].live_state_seq, Some(5));
+        app.page_interaction.menu = None;
+        app.prepare_plugin_frame();
+        assert_eq!(app.state.plugin_view_data["catalog"]["live_state"]["item"], "after");
+        assert!(!app.state.plugin_live_state_is_current("catalog", Some(4)));
+    }
 
     #[test]
     fn plugin_undo_uses_the_reply_scope_and_expires_without_a_timer() {

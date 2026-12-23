@@ -124,6 +124,8 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
     env:
       RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       REPEAT: ${{ needs.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7
@@ -158,6 +160,8 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
     env:
       RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       REPEAT: ${{ needs.changes.outputs.repeat }}
       RUN_BROWSER: ${{ needs.changes.outputs.web_browser == 'true' && (inputs.suite == '' || inputs.suite == 'all' || inputs.suite == 'browser') }}
     steps:
@@ -464,6 +468,8 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
     env:
       RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       REPEAT: ${{ needs.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7
@@ -498,6 +504,8 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 45 || 15 }}
     env:
       RUSTFLAGS: '-D warnings'
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       REPEAT: ${{ needs.changes.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7

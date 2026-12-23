@@ -78,6 +78,8 @@ pub struct PluginViewPatch {
     pub plugin_id: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub live_state: std::collections::BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_state_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub records: std::collections::BTreeMap<String, Vec<crate::ext::Record>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

@@ -18,7 +18,7 @@ use crate::ext::{BoxFuture, ToolCtx};
 use crate::sandbox::RunPolicy;
 
 use super::plugin_receipts::{Detail, Page, Receipt, ReceiptSelector};
-use super::plugin_store::RecordQuota;
+use super::plugin_store::{PluginStoreScope, RecordQuota};
 use super::{Inner, KernelError, SessionKernel, actions, db, lock, tree};
 
 const FRAME: Duration = Duration::from_millis(50);
@@ -114,8 +114,14 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                 "state.publish" => {
                     let entity: &str = decode(&params["entity_id"])?;
                     let state = params.get("state").ok_or_else(|| rpc("missing state"))?;
-                    store.upsert_live(entity, db::now_ms(), state).map_err(rpc)?;
-                    kernel.patch_view(root, &key.plugin_id, |patch| { patch.live_state.insert(entity.into(), state.clone()); });
+                    // Dispatch patches in the same order as the committed state.
+                    let _publish = lock(&kernel.inner.plugin_live_publish);
+                    if let Some(seq) = store.upsert_live(entity, db::now_ms(), state).map_err(rpc)? {
+                        kernel.patch_view(root, &key.plugin_id, |patch| {
+                            patch.live_state.insert(entity.into(), state.clone());
+                            patch.live_state_seq = Some(seq);
+                        });
+                    }
                     Ok(Value::Null)
                 }
                 "records.query" => Ok(json!(store.records(&decode(&params)?).map_err(rpc)?)),
@@ -309,6 +315,13 @@ fn recent_records(stream: &str) -> RecordQuery {
 }
 
 impl SessionKernel {
+    fn attach_plugin_live_state(store: &PluginStoreScope<'_>, result: &mut Value) -> Result<(), KernelError> {
+        let (seq, live) = store.all_live_with_seq()?;
+        result["live_state"] = json!(live);
+        result["live_state_seq"] = json!(seq);
+        Ok(())
+    }
+
     pub(super) fn patch_view(&self, root: Option<&Path>, plugin: &str, update: impl FnOnce(&mut PluginViewPatch)) {
         if !self.inner.bus.has_plugin_subscribers(root) { return; }
         let mut slot = lock(&self.inner.plugin_views);
@@ -447,9 +460,10 @@ impl SessionKernel {
         let addr = SessionAddr { session: session.unwrap_or_default().into(), branch: "main".into() };
         let field = if root.is_some() { "workspace_docs" } else { "user_docs" };
         let mut view = json!({"plugin_id":id,"rev":self.inner.registry.pin(&addr).rev,"service_health":service_health,
-            "live_state":store.all_live()?,"recent_records":records,
+            "recent_records":records,
             "active_tasks":active_tasks,"recent_receipts":receipts,
             "recent_ui_calls":store.recent_ui(session.unwrap_or_default())?});
+        Self::attach_plugin_live_state(&store, &mut view)?;
         if let Some(documents) = documents { view[field] = json!(documents); }
         if let Some(media) = media { view["recent_media_receipts"] = json!(media); }
         Ok(view)
@@ -521,8 +535,14 @@ impl SessionKernel {
             if audit {
                 if call.op_id.is_empty() || call.op_id.len() > 128 { return Err(KernelError::Invalid("op_id must be 1 to 128 bytes".into())); }
                 let fingerprint = format!("{:x}", Sha256::digest(json!([id, call.tool, call.args]).to_string()));
-                if let Some(result) = store.claim_ui(&session, &call.op_id, &fingerprint, &call.tool,
-                    &json!(domain.domains).to_string())? { return Ok(result); }
+                if let Some(mut result) = store.claim_ui(&session, &call.op_id, &fingerprint, &call.tool,
+                    &json!(domain.domains).to_string())?
+                {
+                    if doc.manifest.capabilities.state && result["is_error"] == false {
+                        Self::attach_plugin_live_state(&store, &mut result)?;
+                    }
+                    return Ok(result);
+                }
             }
             let (mut content, is_error, needs_run, undo) = if let Some(service) = service {
                 match service.call_tool(&call.tool, call.args, Caller::Ui, None).await {
@@ -543,6 +563,9 @@ impl SessionKernel {
             if audit {
                 let receipt = store.finish_ui(&session, &call.op_id, &result)?;
                 kernel.patch_view(root.as_deref(), &id, |patch| patch.receipt_appended.push(receipt));
+            }
+            if !is_error && !needs_run && doc.manifest.capabilities.state {
+                Self::attach_plugin_live_state(&store, &mut result)?;
             }
             if reversible && !needs_run && !is_error
                 && let Some(value) = undo.or(embedded).filter(|value| value.to_string().len() <= 64 * 1024)

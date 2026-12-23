@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1449,6 +1449,7 @@ pub struct ClientState {
     pub handoff: Option<HandoffRequest>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
     pub plugin_view_data: BTreeMap<String, Value>,
+    plugin_live_state_seq: HashMap<String, u64>,
     pub local_states: BTreeMap<String, Value>,
     pub raw_toggles: BTreeSet<i64>,
     pub card_expand_overrides: BTreeMap<i64, bool>,
@@ -1591,6 +1592,7 @@ impl ClientState {
             handoff: None,
             plugin_docs: BTreeMap::new(),
             plugin_view_data: BTreeMap::new(),
+            plugin_live_state_seq: HashMap::new(),
             local_states: BTreeMap::new(),
             raw_toggles: BTreeSet::new(),
             card_expand_overrides: BTreeMap::new(),
@@ -1827,6 +1829,7 @@ impl ClientState {
                 if let Some(object) = data.as_object_mut() { object.remove("recent_ui_calls"); }
                 true
             });
+            self.plugin_live_state_seq.retain(|plugin, _| globals.contains(plugin));
             self.plugin_registration_order.clear();
             self.local_states.retain(|instance, _|
                 instance.split_once('/').is_some_and(|(plugin, _)| globals.contains(plugin)));
@@ -1929,6 +1932,7 @@ impl ClientState {
             .is_some_and(|old| old.content_hash != plugin.content_hash)
         {
             self.plugin_view_data.remove(&plugin.plugin_id);
+            self.plugin_live_state_seq.remove(&plugin.plugin_id);
         }
         self.boundary.register_plugin_with_path(
             &plugin.plugin_id,
@@ -2016,12 +2020,32 @@ impl ClientState {
         })
     }
 
+    pub(crate) fn retain_plugin_view_data(&mut self, enabled: &BTreeSet<String>) {
+        self.plugin_view_data.retain(|plugin, _| enabled.contains(plugin));
+        self.plugin_live_state_seq.retain(|plugin, _| enabled.contains(plugin));
+    }
+
+    pub(crate) fn plugin_live_state_is_current(&self, plugin: &str, incoming: Option<u64>) -> bool {
+        incoming.is_none_or(|seq| self.plugin_live_state_seq.get(plugin).is_none_or(|applied| seq >= *applied))
+    }
+
+    pub(crate) fn accept_plugin_live_state(&mut self, plugin: &str, incoming: Option<u64>) -> bool {
+        if !self.plugin_live_state_is_current(plugin, incoming) { return false; }
+        if let Some(seq) = incoming {
+            self.plugin_live_state_seq.insert(plugin.to_owned(), seq);
+        }
+        true
+    }
+
     pub(crate) fn apply_plugin_view_patch(&mut self, patch: vf_harness_proto::events::PluginViewPatch) {
         if !self.plugin_enabled(&patch.plugin_id) { return; }
         if let Some(health) = patch.service_health { self.boundary.service_health(&patch.plugin_id, health); }
+        let live = !patch.live_state.is_empty() && self.accept_plugin_live_state(&patch.plugin_id, patch.live_state_seq);
         let data = self.plugin_view_data.entry(patch.plugin_id).or_insert_with(|| json!({}));
         if let Some(tasks) = patch.active_tasks { data["active_tasks"] = json!(tasks); }
-        for (key, value) in patch.live_state { data["live_state"][key] = value; }
+        if live {
+            for (key, value) in patch.live_state { data["live_state"][key] = value; }
+        }
         for (key, value) in patch.records { data["recent_records"][key] = json!(value); }
         for (scope, collections) in [("workspace_docs", patch.docs), ("user_docs", patch.user_docs)] {
             for (collection, entries) in collections {
@@ -2066,6 +2090,7 @@ impl ClientState {
         self.plugin_registrations.remove(plugin_id);
         self.plugin_registration_order.retain(|id| id != plugin_id);
         self.plugin_view_data.remove(plugin_id);
+        self.plugin_live_state_seq.remove(plugin_id);
         self.plugin_docs
             .retain(|(_, pid, _, _), _| pid != plugin_id);
         self.pending_trust_requests.remove(plugin_id);
@@ -3341,6 +3366,7 @@ impl ClientState {
     pub fn fence_stream(&mut self, status: ConnectionStatus) {
         self.stream_fenced = true;
         self.context_probe = None;
+        self.plugin_live_state_seq.clear();
         self.connection = status;
     }
 

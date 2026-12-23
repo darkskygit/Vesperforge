@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS plugin_live_state (
     updated_ms INTEGER NOT NULL, state_json TEXT NOT NULL,
     PRIMARY KEY (plugin_id, scope_key, entity_id)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS plugin_live_state_seq (
+    plugin_id TEXT NOT NULL, scope_key TEXT NOT NULL, seq INTEGER NOT NULL,
+    PRIMARY KEY (plugin_id, scope_key)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS plugin_record (
     id INTEGER PRIMARY KEY AUTOINCREMENT, plugin_id TEXT NOT NULL, scope_key TEXT NOT NULL,
     stream TEXT NOT NULL, entity_id TEXT NOT NULL DEFAULT '', ts_ms INTEGER NOT NULL,
@@ -380,16 +384,28 @@ fn decode(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Value> {
 }
 
 impl PluginStoreScope<'_> {
-    pub fn upsert_live(&self, entity: &str, updated_ms: i64, value: &Value) -> Result<(), KernelError> {
+    pub fn upsert_live(&self, entity: &str, updated_ms: i64, value: &Value) -> Result<Option<u64>, KernelError> {
         key_size(entity, 1..=128)?;
-        lock(&self.store.writer).execute(
+        let value = payload(value, MAX_PLUGIN_LIVE_STATE_BYTES, "plugin live state")?;
+        let mut writer = lock(&self.store.writer);
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "INSERT INTO plugin_live_state VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT DO UPDATE SET updated_ms=excluded.updated_ms, state_json=excluded.state_json
              WHERE excluded.updated_ms >= updated_ms",
-            params![self.plugin, self.scope, entity, updated_ms,
-                payload(value, MAX_PLUGIN_LIVE_STATE_BYTES, "plugin live state")?],
+            params![self.plugin, self.scope, entity, updated_ms, value],
         )?;
-        Ok(())
+        let seq = if changed == 0 {
+            None
+        } else {
+            Some(tx.query_row(
+                "INSERT INTO plugin_live_state_seq VALUES (?1, ?2, 1)
+                 ON CONFLICT DO UPDATE SET seq = seq + 1 RETURNING seq",
+                params![self.plugin, self.scope], |row| read_revision(row, 0),
+            )?)
+        };
+        tx.commit()?;
+        Ok(seq)
     }
 
     pub fn live(&self, entity: &str) -> Result<Option<(i64, Value)>, KernelError> {
@@ -471,8 +487,23 @@ impl PluginStoreScope<'_> {
 }
 
 impl PluginStoreScope<'_> {
-    pub(super) fn all_live(&self) -> Result<std::collections::BTreeMap<String, Value>, KernelError> {
-        let reader = self.store.reader();
+    pub(super) fn all_live(&self) -> Result<BTreeMap<String, Value>, KernelError> {
+        self.read_live(&self.store.reader())
+    }
+
+    pub(super) fn all_live_with_seq(&self) -> Result<(u64, BTreeMap<String, Value>), KernelError> {
+        let mut reader = self.store.reader();
+        let tx = reader.transaction()?;
+        let seq = tx.query_row(
+            "SELECT seq FROM plugin_live_state_seq WHERE plugin_id=?1 AND scope_key=?2",
+            params![self.plugin, self.scope], |row| read_revision(row, 0),
+        ).optional()?.unwrap_or_default();
+        let state = self.read_live(&tx)?;
+        tx.commit()?;
+        Ok((seq, state))
+    }
+
+    fn read_live(&self, reader: &Connection) -> Result<BTreeMap<String, Value>, KernelError> {
         let mut stmt = reader.prepare_cached("SELECT entity_id, state_json FROM plugin_live_state WHERE plugin_id=?1 AND scope_key=?2")?;
         Ok(stmt.query_map(params![self.plugin, self.scope], |row| Ok((row.get(0)?, decode(row, 1)?)))?
             .collect::<rusqlite::Result<_>>()?)
@@ -571,11 +602,30 @@ mod tests {
     }
 
     #[test]
+    fn live_state_sequence_survives_reopening_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin_store.sqlite");
+        let store = PluginStore::open(&path).unwrap();
+        let scope = store.scope("catalog", None).unwrap();
+        assert_eq!(scope.all_live_with_seq().unwrap(), (0, BTreeMap::new()));
+        assert_eq!(scope.upsert_live("item", 1, &json!("first")).unwrap(), Some(1));
+        assert_eq!(scope.upsert_live("item", 2, &json!("second")).unwrap(), Some(2));
+        drop(store);
+
+        let store = PluginStore::open(&path).unwrap();
+        let scope = store.scope("catalog", None).unwrap();
+        assert_eq!(scope.all_live_with_seq().unwrap(), (2, BTreeMap::from([("item".into(), json!("second"))])));
+        assert_eq!(scope.upsert_live("item", 1, &json!("stale")).unwrap(), None);
+        assert_eq!(scope.upsert_live("item", 3, &json!("third")).unwrap(), Some(3));
+        assert_eq!(scope.all_live_with_seq().unwrap(), (3, BTreeMap::from([("item".into(), json!("third"))])));
+    }
+
+    #[test]
     fn legacy_home_database_moves_with_its_wal_state() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("plugin_store.sqlite");
         let old = PluginStore::open(&path).unwrap();
-        old.scope("studio", None).unwrap().upsert_live("fixture", 5, &json!("previous")).unwrap();
+        assert_eq!(old.scope("studio", None).unwrap().upsert_live("fixture", 5, &json!("previous")).unwrap(), Some(1));
         let data = home.path().join("state/harness");
         std::fs::create_dir_all(&data).unwrap();
         let target = data.join("plugin_store.sqlite");
