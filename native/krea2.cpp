@@ -55,6 +55,7 @@ Array gated_residual_fused(const Array& x,
                            const Array& gate_f32,
                            mx::Dtype trunk_dtype);
 Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+uint64_t dit_pipe_stage_step_count() noexcept;
 
 namespace {
 
@@ -956,6 +957,28 @@ bool krea2_fused_quant_enabled() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// Set VESPERFORGE_KREA2_PIPE_STAGE=0 to disable 4-stage 1-lag pipelined GPU
+// evaluation for resident int8_convrot DiT blocks and revert to 4-block
+// async_eval flushing.
+bool krea2_pipe_stage_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* v = std::getenv("VESPERFORGE_KREA2_PIPE_STAGE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+thread_local uint64_t g_dit_pipe_stage_steps = 0;
+
+void pipe_stage_step(std::vector<Array>& prev_roots, std::vector<Array> cur) {
+    vf::async_eval(cur);
+    ++g_dit_pipe_stage_steps;
+    if (!prev_roots.empty()) {
+        mx::eval(prev_roots);
+    }
+    prev_roots = std::move(cur);
+}
+
 inline constexpr auto krea2_qk_norm_rope_header = R"metal(
 #include <metal_stdlib>
 using namespace metal;
@@ -1301,6 +1324,10 @@ void async_eval_weights(const Weights& w) {
 
 } // namespace
 
+uint64_t dit_pipe_stage_step_count() noexcept {
+    return g_dit_pipe_stage_steps;
+}
+
 TimestepMod compute_timestep_mod(const Weights& w,
                                  float sigma,
                                  const DitConfig& cfg,
@@ -1372,6 +1399,8 @@ Array dit_forward_with_mod(const Weights& w,
 
     // Streamed blocks run one at a time: the previous block finishes and drops its
     // weights before the next block starts to read, so at most two streamed blocks are live.
+    const bool pipe_stage_enabled = krea2_pipe_stage_enabled();
+    std::vector<Array> prev_pipe_roots;
     std::optional<Weights> next_block;
     for (int i = 0; i < cfg.num_layers; ++i) {
         if (is_streamed(i)) {
@@ -1393,6 +1422,26 @@ Array dit_forward_with_mod(const Weights& w,
         }
         const Weights& bw = streamed_block ? *streamed_block : w;
         const std::string blk = "blocks." + std::to_string(i);
+        const std::string wqk = blk + ".attn.wq";
+        const std::string wkk = blk + ".attn.wk";
+        const std::string wvk = blk + ".attn.wv";
+        const std::string wgk = blk + ".attn.gate";
+        const std::string wok = blk + ".attn.wo";
+        const std::string fgk = blk + ".mlp.gate";
+        const std::string fuk = blk + ".mlp.up";
+        const std::string fdk = blk + ".mlp.down";
+        const bool block_pipe = pipe_stage_enabled && !is_streamed(i) &&
+            vf::image_proj::is_int8_convrot_layer(bw, wqk) &&
+            vf::image_proj::is_int8_convrot_layer(bw, wkk) &&
+            vf::image_proj::is_int8_convrot_layer(bw, wvk) &&
+            vf::image_proj::is_int8_convrot_layer(bw, wgk) &&
+            vf::image_proj::is_int8_convrot_layer(bw, wok) &&
+            vf::image_proj::is_int8_convrot_layer(bw, fgk) &&
+            vf::image_proj::is_int8_convrot_layer(bw, fuk) &&
+            vf::image_proj::is_int8_convrot_layer(bw, fdk);
+        if (!block_pipe && !prev_pipe_roots.empty()) {
+            prev_pipe_roots.clear();
+        }
         const auto& mod_lin_raw = bw.get(blk + ".mod.lin");
         const auto mod_lin_f32 = mx::reshape(
             mod_lin_raw.dtype() == mx::float32 ? mod_lin_raw : mx::astype(mod_lin_raw, mx::float32),
@@ -1407,15 +1456,95 @@ Array dit_forward_with_mod(const Weights& w,
         const auto gate2 = mx::slice(mod, {5, 0}, {6, d});
 
         // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
-        {
+        if (block_pipe) {
+            Array attn_gated(0.0f);
+            std::optional<vf::image_proj::RotatedQuantActivation> qwo_stage;
+            {
+                const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
+                const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
+                const auto gain1 = Array(1.0f, mx::float32) + scale1;
+
+                const bool any_lora = !find_loras(loras, wqk).empty() ||
+                    !find_loras(loras, wkk).empty() ||
+                    !find_loras(loras, wvk).empty() ||
+                    !find_loras(loras, wgk).empty();
+                const bool skip_h1 = !any_lora &&
+                    x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                    x.dtype() == trunk_dtype &&
+                    norm_weight1.shape() == mx::Shape{d};
+
+                Array h1 = x;
+                if (!skip_h1) {
+                    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                    const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
+                    h1 = adaln_mod_cast_fused(norm1, gain1, shift1, trunk_dtype);
+                }
+                const auto qh = vf::image_proj::rms_modulate_rotate_quantize_h256(
+                    x, norm_weight1, gain1, shift1, cfg.norm_eps, h1);
+                auto q = mx::reshape(linear_typed_shared(h1, &qh, bw, wqk, loras), {seq, hq, dh});
+                auto k = mx::reshape(linear_typed_shared(h1, &qh, bw, wkk, loras), {seq, hkv, dh});
+                const auto v = mx::reshape(linear_typed_shared(h1, &qh, bw, wvk, loras), {seq, hkv, dh});
+                const auto gate_raw = linear_typed_shared(h1, &qh, bw, wgk, loras);
+
+                const auto& qnorm_scale = bw.get(blk + ".attn.qnorm.scale");
+                const auto& knorm_scale = bw.get(blk + ".attn.knorm.scale");
+                Array q_packed(0.0f);
+                Array k_packed(0.0f);
+                if (krea2_fused_rope_enabled() &&
+                    qk_zero_center_norm_3d_interleaved_rope_supported(
+                        q, k, qnorm_scale, knorm_scale, rope, l_txt)) {
+                    std::tie(q_packed, k_packed) = qk_zero_center_norm_3d_interleaved_rope_fused(
+                        q, k, qnorm_scale, knorm_scale, rope, l_txt, cfg.norm_eps, true);
+                } else {
+                    q = zero_center_rms_norm(q, qnorm_scale, cfg.norm_eps);
+                    k = zero_center_rms_norm(k, knorm_scale, cfg.norm_eps);
+
+                    const auto q_txt = mx::slice(q, {0, 0, 0}, {l_txt, hq, dh});
+                    const auto q_img = apply_3d_interleaved_rope_fp32(
+                        mx::slice(q, {l_txt, 0, 0}, {seq, hq, dh}), rope);
+                    q = mx::concatenate({q_txt, q_img}, 0);
+
+                    const auto k_txt = mx::slice(k, {0, 0, 0}, {l_txt, hkv, dh});
+                    const auto k_img = apply_3d_interleaved_rope_fp32(
+                        mx::slice(k, {l_txt, 0, 0}, {seq, hkv, dh}), rope);
+                    k = mx::concatenate({k_txt, k_img}, 0);
+
+                    q_packed = pack(q);
+                    k_packed = pack(k);
+                }
+
+                const auto attn = mx::fast::scaled_dot_product_attention(
+                    q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
+                const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
+                if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty()) {
+                    qwo_stage.emplace(vf::image_proj::mul_gate_rotate_quantize_h256(
+                        attn_flat, mx::sigmoid(gate_raw), trunk_dtype));
+                } else {
+                    attn_gated = attn_sig_gate_fused(attn_flat, gate_raw);
+                }
+            }
+            if (qwo_stage) {
+                pipe_stage_step(prev_pipe_roots, {qwo_stage->x_q, qwo_stage->x_scale});
+            } else {
+                pipe_stage_step(prev_pipe_roots, {attn_gated});
+            }
+            {
+                Array wo_out(0.0f);
+                if (qwo_stage) {
+                    wo_out = vf::image_proj::linear_w8a8(*qwo_stage, bw, wok, trunk_dtype);
+                    qwo_stage.reset();
+                } else {
+                    wo_out = linear_typed(attn_gated, bw, wok, loras);
+                    attn_gated = Array(0.0f);
+                }
+                x = gated_residual_fused(x, wo_out, gate1, trunk_dtype);
+            }
+            pipe_stage_step(prev_pipe_roots, {x});
+        } else {
             const auto& norm_scale1 = bw.get(blk + ".prenorm.scale");
             const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
             const auto gain1 = Array(1.0f, mx::float32) + scale1;
 
-            const std::string wqk = blk + ".attn.wq";
-            const std::string wkk = blk + ".attn.wk";
-            const std::string wvk = blk + ".attn.wv";
-            const std::string wgk = blk + ".attn.gate";
             const bool q_i8 = vf::image_proj::is_int8_convrot_layer(bw, wqk);
             const bool k_i8 = vf::image_proj::is_int8_convrot_layer(bw, wkk);
             const bool v_i8 = vf::image_proj::is_int8_convrot_layer(bw, wvk);
@@ -1481,7 +1610,6 @@ Array dit_forward_with_mod(const Weights& w,
             const auto attn = mx::fast::scaled_dot_product_attention(
                 q_packed, k_packed, pack(v), attn_scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {seq, hq * dh});
-            const std::string wok = blk + ".attn.wo";
             Array wo_out(0.0f);
             if (krea2_fused_quant_enabled() && find_loras(loras, wok).empty() &&
                 vf::image_proj::is_int8_convrot_layer(bw, wok)) {
@@ -1495,13 +1623,60 @@ Array dit_forward_with_mod(const Weights& w,
         }
 
         // 2. SwiGLU FFN
-        {
+        if (block_pipe) {
+            Array ff_act(0.0f);
+            std::optional<vf::image_proj::RotatedQuantActivation> qff_stage;
+            {
+                const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
+                const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+                const auto gain2 = Array(1.0f, mx::float32) + scale2;
+
+                const bool any_lora = !find_loras(loras, fgk).empty() ||
+                    !find_loras(loras, fuk).empty();
+                const bool skip_h2 = !any_lora &&
+                    x.ndim() == 2 && x.size() > 0 && d % 256 == 0 && d <= 8192 &&
+                    x.dtype() == trunk_dtype &&
+                    norm_weight2.shape() == mx::Shape{d};
+
+                Array h2 = x;
+                if (!skip_h2) {
+                    const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+                    const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
+                    h2 = adaln_mod_cast_fused(norm2, gain2, shift2, trunk_dtype);
+                }
+                const auto qh = vf::image_proj::rms_modulate_rotate_quantize_h256(
+                    x, norm_weight2, gain2, shift2, cfg.norm_eps, h2);
+                const auto gate_raw = linear_typed_shared(h2, &qh, bw, fgk, loras);
+                const auto up = linear_typed_shared(h2, &qh, bw, fuk, loras);
+                if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty()) {
+                    qff_stage.emplace(vf::image_proj::swiglu_rotate_quantize_h256(
+                        gate_raw, up, trunk_dtype));
+                } else {
+                    ff_act = swiglu_fused(gate_raw, up);
+                }
+            }
+            if (qff_stage) {
+                pipe_stage_step(prev_pipe_roots, {qff_stage->x_q, qff_stage->x_scale});
+            } else {
+                pipe_stage_step(prev_pipe_roots, {ff_act});
+            }
+            {
+                Array ff_out(0.0f);
+                if (qff_stage) {
+                    ff_out = vf::image_proj::linear_w8a8(*qff_stage, bw, fdk, trunk_dtype);
+                    qff_stage.reset();
+                } else {
+                    ff_out = linear_typed(ff_act, bw, fdk, loras);
+                    ff_act = Array(0.0f);
+                }
+                x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
+            }
+            pipe_stage_step(prev_pipe_roots, {x});
+        } else {
             const auto& norm_scale2 = bw.get(blk + ".postnorm.scale");
             const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
             const auto gain2 = Array(1.0f, mx::float32) + scale2;
 
-            const std::string fgk = blk + ".mlp.gate";
-            const std::string fuk = blk + ".mlp.up";
             const bool fg_i8 = vf::image_proj::is_int8_convrot_layer(bw, fgk);
             const bool fu_i8 = vf::image_proj::is_int8_convrot_layer(bw, fuk);
             const bool any_i8 = fg_i8 || fu_i8;
@@ -1528,7 +1703,6 @@ Array dit_forward_with_mod(const Weights& w,
             const auto* shared = qh ? &*qh : nullptr;
             const auto gate_raw = linear_typed_shared(h2, shared, bw, fgk, loras);
             const auto up = linear_typed_shared(h2, shared, bw, fuk, loras);
-            const std::string fdk = blk + ".mlp.down";
             Array ff_out(0.0f);
             if (krea2_fused_quant_enabled() && find_loras(loras, fdk).empty() &&
                 vf::image_proj::is_int8_convrot_layer(bw, fdk)) {
@@ -1541,7 +1715,7 @@ Array dit_forward_with_mod(const Weights& w,
             x = gated_residual_fused(x, ff_out, gate2, trunk_dtype);
         }
 
-        if ((is_streamed(i) || (i + 1) % 4 == 0) && (i + 1) < cfg.num_layers) {
+        if (!block_pipe && (is_streamed(i) || (i + 1) % 4 == 0) && (i + 1) < cfg.num_layers) {
             vf::async_eval(x);
         }
     }

@@ -48,6 +48,7 @@ Array gated_residual_fused(const Array& x,
                            const Array& gate_f32,
                            mx::Dtype trunk_dtype);
 Array attn_sig_gate_fused(const Array& attn_flat, const Array& gate_raw);
+uint64_t dit_pipe_stage_step_count() noexcept;
 } // namespace vf::krea2
 
 namespace {
@@ -3136,6 +3137,212 @@ void test_krea2_fused_activations_0_ulp() {
     }
 }
 
+void test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak() {
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDefaultDevice() {
+            mx::set_default_device(prev);
+        }
+    };
+
+    auto all_finite = [](const Array& a) {
+        const auto f = mx::all(mx::isfinite(a));
+        mx::eval(f);
+        return f.item<bool>();
+    };
+
+    uint32_t seed = 10400;
+
+    // 1. GPU W8A8 int8_convrot: single-stream and paired CFG must hit exact 4 * n_layers
+    //    and 8 * n_layers pipe steps under default (=1), 0 under =0, and match bit-for-bit.
+    {
+        DitConfig cfg = make_synth_dit_cfg();
+        cfg.num_layers = 2;
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, true, 10410);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+        const Array pos_txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const Array neg_txt = synth_typed({4, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+        const auto tm = compute_timestep_mod(w, 0.65f, cfg);
+        mx::eval(lat, pos_txt, neg_txt, rope.cos, rope.sin, tm.temb, tm.temb_mod);
+
+        Array single_pipe(0.0f);
+        uint64_t single_pipe_hits = 0;
+        {
+            ScopedEnvVar enable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
+            const uint64_t c0 = dit_pipe_stage_step_count();
+            single_pipe = dit_forward_with_mod(w, lat, pos_txt, rope, tm, cfg);
+            mx::eval(single_pipe);
+            single_pipe_hits = dit_pipe_stage_step_count() - c0;
+        }
+        Array single_stock(0.0f);
+        uint64_t single_stock_hits = 0;
+        {
+            ScopedEnvVar disable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", "0");
+            const uint64_t c0 = dit_pipe_stage_step_count();
+            single_stock = dit_forward_with_mod(w, lat, pos_txt, rope, tm, cfg);
+            mx::eval(single_stock);
+            single_stock_hits = dit_pipe_stage_step_count() - c0;
+        }
+        check(single_pipe_hits == static_cast<uint64_t>(4 * cfg.num_layers) &&
+                  single_stock_hits == 0 &&
+                  all_finite(single_pipe) &&
+                  bit_equal_f32(single_pipe, single_stock),
+              "krea2_i8_pipe_stage_single_stream_hits_and_0_ulp");
+
+        Array cfg_pos_pipe(0.0f), cfg_neg_pipe(0.0f);
+        uint64_t cfg_pipe_hits = 0;
+        {
+            ScopedEnvVar enable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
+            const uint64_t c0 = dit_pipe_stage_step_count();
+            std::tie(cfg_pos_pipe, cfg_neg_pipe) =
+                dit_forward_pair(w, lat, pos_txt, neg_txt, rope, tm, cfg);
+            mx::eval(cfg_pos_pipe, cfg_neg_pipe);
+            cfg_pipe_hits = dit_pipe_stage_step_count() - c0;
+        }
+        Array cfg_pos_stock(0.0f), cfg_neg_stock(0.0f);
+        uint64_t cfg_stock_hits = 0;
+        {
+            ScopedEnvVar disable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", "0");
+            const uint64_t c0 = dit_pipe_stage_step_count();
+            std::tie(cfg_pos_stock, cfg_neg_stock) =
+                dit_forward_pair(w, lat, pos_txt, neg_txt, rope, tm, cfg);
+            mx::eval(cfg_pos_stock, cfg_neg_stock);
+            cfg_stock_hits = dit_pipe_stage_step_count() - c0;
+        }
+        check(cfg_pipe_hits == static_cast<uint64_t>(8 * cfg.num_layers) &&
+                  cfg_stock_hits == 0 &&
+                  all_finite(cfg_pos_pipe) && all_finite(cfg_neg_pipe) &&
+                  bit_equal_f32(cfg_pos_pipe, cfg_pos_stock) &&
+                  bit_equal_f32(cfg_neg_pipe, cfg_neg_stock),
+              "krea2_i8_pipe_stage_cfg_pair_hits_and_0_ulp");
+
+        // CPU default device must bypass GPU stage pipelining (0 hits).
+        {
+            ScopedEnvVar enable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            const uint64_t c0 = dit_pipe_stage_step_count();
+            const Array cpu_out = dit_forward_with_mod(w, lat, pos_txt, rope, tm, cfg);
+            mx::eval(cpu_out);
+            const uint64_t cpu_hits = dit_pipe_stage_step_count() - c0;
+            check(cpu_hits == 0 && all_finite(cpu_out),
+                  "krea2_i8_pipe_stage_cpu_device_zero_hits");
+        }
+    }
+
+    // 2. GPU BF16 dense path must never trigger stage pipelining (0 hits).
+    {
+        DitConfig cfg = make_synth_dit_cfg();
+        cfg.num_layers = 2;
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 10460);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+        const Array txt = synth_typed({5, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const auto rope = build_3d_interleaved_rope(2, 3, cfg);
+        const auto tm = compute_timestep_mod(w, 0.65f, cfg);
+        mx::eval(lat, txt, rope.cos, rope.sin, tm.temb, tm.temb_mod);
+
+        ScopedEnvVar enable_pipe("VESPERFORGE_KREA2_PIPE_STAGE", nullptr);
+        const uint64_t c0 = dit_pipe_stage_step_count();
+        const Array out = dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+        mx::eval(out);
+        const uint64_t bf16_hits = dit_pipe_stage_step_count() - c0;
+        check(bf16_hits == 0 && all_finite(out),
+              "krea2_bf16_dense_pipe_stage_zero_hits");
+    }
+
+    // 3. Same-scope IIFE net peak memory reduction gate on 4-layer W8A8 int8_convrot DiT.
+    {
+        DitConfig cfg{};
+        cfg.num_layers = 4;
+        cfg.hidden_size = 2048;
+        cfg.num_heads = 16;
+        cfg.num_kv_heads = 4;
+        cfg.head_dim = 128;
+        cfg.ffn_size = 8192;
+        cfg.text_hidden_size = 256;
+        cfg.text_fusion_num_heads = 4;
+        cfg.text_fusion_num_kv_heads = 4;
+        cfg.text_fusion_head_dim = 64;
+        cfg.text_fusion_ffn_size = 512;
+        cfg.num_layerwise_blocks = 1;
+        cfg.num_refiner_blocks = 1;
+        cfg.num_taps = 4;
+        cfg.timestep_embed_dim = 128;
+        cfg.rope_axes_dim = {32, 48, 48};
+
+        auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, true, 10500);
+        Weights w;
+        normalize_krea2_tensors(raw, w, &cfg);
+        unload_text_fusion(w);
+        const auto tm = compute_timestep_mod(w, 0.5f, cfg);
+        mx::eval(tm.temb, tm.temb_mod);
+        unload_timestep_mlp(w);
+        std::vector<Array> eval_w;
+        eval_w.reserve(w.tensors.size());
+        for (const auto& [_, v] : w.tensors) {
+            eval_w.push_back(v);
+        }
+        mx::eval(eval_w);
+        eval_w.clear();
+
+        // 512x512 latent (lat=64x64 -> l_img=1024, l_txt=64 -> seq=1088)
+        const Array lat = synth_f32({1, 16, 64, 64}, seed, 0.3f);
+        const Array txt = synth_typed({64, cfg.hidden_size}, seed, mx::bfloat16, 0.2f);
+        const auto rope = build_3d_interleaved_rope(32, 32, cfg);
+        mx::eval(lat, txt, rope.cos, rope.sin);
+        mx::synchronize();
+
+        auto measure_net_peak = [&](const char* env_val, Array& out_arr, uint64_t& hits) -> size_t {
+            ScopedEnvVar toggle("VESPERFORGE_KREA2_PIPE_STAGE", env_val);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::reset_peak_memory();
+            const size_t base = mx::get_active_memory();
+            const uint64_t c0 = dit_pipe_stage_step_count();
+            out_arr = [&]() {
+                return dit_forward_with_mod(w, lat, txt, rope, tm, cfg);
+            }();
+            mx::eval(out_arr);
+            mx::synchronize();
+            hits = dit_pipe_stage_step_count() - c0;
+            const size_t peak = mx::get_peak_memory();
+            return peak > base ? (peak - base) : 0;
+        };
+
+        // Warmup both paths so Metal pipelines are compiled before peak measurement.
+        {
+            Array warm_a(0.0f), warm_b(0.0f);
+            uint64_t ha = 0, hb = 0;
+            (void)measure_net_peak("0", warm_a, ha);
+            (void)measure_net_peak(nullptr, warm_b, hb);
+        }
+
+        Array out_stock(0.0f), out_pipe(0.0f);
+        uint64_t hits_stock = 0, hits_pipe = 0;
+        const size_t net_stock = measure_net_peak("0", out_stock, hits_stock);
+        const size_t net_pipe = measure_net_peak(nullptr, out_pipe, hits_pipe);
+        std::printf("  krea2_i8_pipe_stage net_peak: stock=%.1f MiB pipe=%.1f MiB delta=%.1f MiB\n",
+                    static_cast<double>(net_stock) / (1024.0 * 1024.0),
+                    static_cast<double>(net_pipe) / (1024.0 * 1024.0),
+                    static_cast<double>(net_pipe) / (1024.0 * 1024.0) -
+                        static_cast<double>(net_stock) / (1024.0 * 1024.0));
+        constexpr size_t kMinPipePeakSave = 16ULL * 1024ULL * 1024ULL;
+        check(hits_stock == 0 &&
+                  hits_pipe == static_cast<uint64_t>(4 * cfg.num_layers) &&
+                  all_finite(out_pipe) &&
+                  bit_equal_f32(out_pipe, out_stock) &&
+                  net_pipe + kMinPipePeakSave <= net_stock,
+              "krea2_i8_pipe_stage_reduces_net_peak_memory_0_ulp");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3152,6 +3359,7 @@ int main() {
     test_krea2_fused_quant_vs_unfused_0_ulp();
     test_krea2_fused_qk_norm_rope_0_ulp();
     test_krea2_fused_activations_0_ulp();
+    test_krea2_quantized_dit_pipe_stage_0_ulp_and_peak();
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
