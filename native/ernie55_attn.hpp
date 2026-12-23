@@ -1572,6 +1572,20 @@ inline Array gate_sigmoid_bf16_mul(const Array& wo_a, const Array& gate_logits) 
 
 namespace detail {
 
+inline thread_local uint64_t hca_global_vec_dispatches = 0;
+inline thread_local uint64_t hca_swa_vec_dispatches = 0;
+inline thread_local uint64_t mla_sparse_vec_dispatches = 0;
+
+inline bool all_bf16_vec4_aligned_2d(const std::vector<Array>& arrays, int expected_cols, int min_rows = 1) {
+    if (arrays.empty()) return false;
+    for (const Array& a : arrays) {
+        if (!indexer_detail::is_bf16_vec4_aligned_2d(a, expected_cols) || a.shape(0) < min_rows) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Array& positions,
                                    const Array& lane_of_q, const Array& lane_page_off,
                                    const std::vector<Array>& page_arrays,
@@ -1583,6 +1597,80 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
     const int seq = q.shape(0), num_heads = q.shape(1), head_groups = (num_heads + 7) / 8;
     const bool has_prev = (m_in != nullptr);
     const int32_t pvals[7] = {seq, num_heads, compress_ratio, page_rows, n_splits, row_offset, row_limit};
+    const bool use_vec = ernie55_vec_decode_enabled() &&
+                         mx::default_device() == mx::Device::gpu &&
+                         seq > 0 && num_heads > 0 && n_splits > 0 &&
+                         page_rows > 0 && compress_ratio > 0 &&
+                         head_dim > 0 && (head_dim % 32) == 0 &&
+                         all_bf16_vec4_aligned_2d(page_arrays, head_dim, page_rows);
+    static const auto vec_kernel = vf::metal_kernel(
+        "vf_ernie55_hca_global_splitk_vec",
+        indexer_detail::paged_inputs("page", 9,
+            {"q", "sink", "positions", "lane_of_q", "lane_page_off", "params", "m_in", "l_in", "acc_in"},
+            kMaxSplitPages),
+        {"m_out", "l_out", "acc_out"},
+        R"metal(
+        constexpr int EPT = HEAD_DIM / 32, BK = 128, HD4 = HEAD_DIM / 4;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y, s = threadgroup_position_in_grid.z;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint h = hg * 8u + sg;
+        const int seq = params[0], num_heads = params[1], compress_ratio = params[2];
+        const int page_rows = params[3], n_splits = params[4], row_off = params[5], row_lim = params[6];
+        if (int(t) >= seq || int(s) >= n_splits) return;
+        const int n_global = min((positions[t] + 1) / compress_ratio, row_lim);
+        const int r0 = HAS_PREV ? row_off : (row_off + int(s) * BK);
+        const int r1 = HAS_PREV ? n_global : min(r0 + BK, n_global);
+        const float sm_scale = rsqrt(float(HEAD_DIM));
+        const size_t part_idx = (size_t(t) * uint(num_heads) + h) * uint(n_splits) + s;
+
+        float q_reg[EPT], acc[EPT], m_run = -INFINITY, l_run = 0.0f;
+        if (int(h) < num_heads) {
+            if (HAS_PREV) {
+                const size_t si = size_t(t) * uint(num_heads) + h;
+                m_run = m_in[si]; l_run = l_in[si];
+                const device float* ap = acc_in + si * uint(HEAD_DIM) + lane * uint(EPT);
+                for (int j = 0; j < EPT; ++j) acc[j] = ap[j];
+            } else {
+                for (int j = 0; j < EPT; ++j) acc[j] = 0.0f;
+            }
+            if (r0 < r1) {
+                const device T* qp = q + (size_t(t) * uint(num_heads) + h) * uint(HEAD_DIM) + lane * uint(EPT);
+                for (int j = 0; j < EPT; ++j) q_reg[j] = float(qp[j]);
+            }
+        }
+        if (r0 < r1) {
+            const int pg_base = lane_page_off[lane_of_q[t]];
+            const device bfloat* pp[12] = { page0, page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11 };
+            threadgroup bfloat kv_tile[8][HEAD_DIM];
+            for (int base = r0; base < r1; base += 8) {
+                const int take = min(8, r1 - base);
+                for (int idx = int(tid); idx < take * HD4; idx += 256) {
+                    const int r = idx / HD4, d = (idx % HD4) * 4, gr = base + r - row_off;
+                    *(threadgroup vec<bfloat, 4>*)(&kv_tile[r][d]) =
+                        *(const device vec<bfloat, 4>*)(pp[pg_base + gr / page_rows] + size_t(gr % page_rows) * uint(HEAD_DIM) + uint(d));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (int(h) < num_heads) {
+                    for (int r = 0; r < take; ++r) {
+                        float dot = 0.0f;
+                        const threadgroup bfloat* kp = &kv_tile[r][lane * uint(EPT)];
+                        for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
+                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                        const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                        const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                        m_run = m_next; l_run = l_run * keep + w;
+                        for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (int(h) < num_heads) {
+            if (lane == 0u) { m_out[part_idx] = m_run; l_out[part_idx] = l_run; }
+            device float* dst = acc_out + part_idx * uint(HEAD_DIM) + lane * uint(EPT);
+            for (int j = 0; j < EPT; ++j) dst[j] = acc[j];
+        }
+        )metal");
     static const auto kernel = vf::metal_kernel(
         "vf_ernie55_hca_global_splitk",
         indexer_detail::paged_inputs("page", 9,
@@ -1650,15 +1738,20 @@ inline Array run_hca_global_splitk(const Array& q, const Array& sink, const Arra
             for (int j = 0; j < EPT; ++j) dst[j] = acc[j];
         }
         )metal");
+    if (page_arrays.empty()) {
+        throw std::invalid_argument("run_hca_global_splitk requires non-empty page_arrays");
+    }
     Array dummy_f32 = mx::zeros({64}, mx::float32);
     auto args = indexer_detail::bind_pages(
         {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, lane_page_off,
          make_int32_array(pvals, {7}), has_prev ? *m_in : dummy_f32,
          has_prev ? *l_in : dummy_f32, has_prev ? *acc_in : dummy_f32},
         page_arrays, kMaxSplitPages);
-    auto res = kernel(args, {{seq, num_heads, n_splits}, {seq, num_heads, n_splits}, {seq, num_heads, n_splits, head_dim}},
-                      {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
-                      {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}}, std::nullopt, false, {});
+    auto res = (use_vec ? vec_kernel : kernel)(
+        args, {{seq, num_heads, n_splits}, {seq, num_heads, n_splits}, {seq, num_heads, n_splits, head_dim}},
+        {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, n_splits}, {256, 1, 1},
+        {{"T", q.dtype()}, {"HEAD_DIM", head_dim}, {"HAS_PREV", has_prev}}, std::nullopt, false, {});
+    if (use_vec) ++hca_global_vec_dispatches;
     m_out = std::move(res[0]); l_out = std::move(res[1]);
     return std::move(res[2]);
 }
@@ -1672,6 +1765,80 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
     const int seq = q.shape(0), num_heads = q.shape(1), head_groups = (num_heads + 7) / 8;
     const bool has_splits = (m_part != nullptr && n_splits > 0);
     const int32_t pvals[5] = {seq, num_heads, sliding_window, ring_size, has_splits ? n_splits : 0};
+    const bool use_vec = ernie55_vec_decode_enabled() &&
+                         mx::default_device() == mx::Device::gpu &&
+                         seq > 0 && num_heads > 0 &&
+                         ring_size > 0 &&
+                         head_dim > 0 && (head_dim % 32) == 0 &&
+                         all_bf16_vec4_aligned_2d(swa_arrays, head_dim, ring_size);
+    static const auto vec_kernel = vf::metal_kernel(
+        "vf_ernie55_hca_swa_merge_vec",
+        indexer_detail::paged_inputs("swa", 9,
+            {"q", "sink", "positions", "lane_of_q", "swa_meta", "params", "m_part", "l_part", "acc_part"},
+            kMaxSwaLanes),
+        {"out"},
+        R"metal(
+        constexpr int EPT = HEAD_DIM / 32, HD4 = HEAD_DIM / 4;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint h = hg * 8u + sg;
+        const int seq = params[0], num_heads = params[1], swa_window = params[2], ring_size = params[3], n_splits = params[4];
+        if (int(t) >= seq) return;
+        const int pos = positions[t], ln = lane_of_q[t];
+        const bool use_ring = swa_meta[ln * 2] != 0;
+        const int swa_base = swa_meta[ln * 2 + 1], k_begin = max(0, pos - swa_window + 1), k_count = pos - k_begin + 1;
+        const float sm_scale = rsqrt(float(HEAD_DIM));
+        const size_t state_idx = size_t(t) * uint(num_heads) + h;
+        float q_reg[EPT], acc[EPT], m_run = -INFINITY, l_run = 0.0f;
+        if (int(h) < num_heads) {
+            const device T* qp = q + state_idx * uint(HEAD_DIM) + lane * uint(EPT);
+            for (int j = 0; j < EPT; ++j) q_reg[j] = float(qp[j]);
+            m_run = sink[h]; l_run = 1.0f;
+            for (int j = 0; j < EPT; ++j) acc[j] = 0.0f;
+            for (int s = 0; s < n_splits; ++s) {
+                const size_t pi = state_idx * uint(n_splits) + uint(s);
+                const float ls = l_part[pi];
+                if (ls > 0.0f) {
+                    const float ms = m_part[pi], m_next = max(m_run, ms);
+                    const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                    const float take = isfinite(m_next) ? exp(ms - m_next) : 0.0f;
+                    m_run = m_next; l_run = l_run * keep + ls * take;
+                    const device float* ap = acc_part + pi * uint(HEAD_DIM) + lane * uint(EPT);
+                    for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + ap[j] * take;
+                }
+            }
+        }
+        const device bfloat* swa_ptrs[4] = {swa0, swa1, swa2, swa3};
+        const device bfloat* swa_src = swa_ptrs[ln];
+        threadgroup bfloat kv_tile[8][HEAD_DIM];
+        for (int base = 0; base < k_count; base += 8) {
+            const int take = min(8, k_count - base);
+            for (int idx = int(tid); idx < take * HD4; idx += 256) {
+                const int r = idx / HD4, d = (idx % HD4) * 4, kp = k_begin + base + r;
+                const int slot = use_ring ? (kp % ring_size) : (kp - swa_base);
+                *(threadgroup vec<bfloat, 4>*)(&kv_tile[r][d]) =
+                    *(const device vec<bfloat, 4>*)(swa_src + size_t(slot) * uint(HEAD_DIM) + uint(d));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (int(h) < num_heads) {
+                for (int r = 0; r < take; ++r) {
+                    float dot = 0.0f;
+                    const threadgroup bfloat* kp = &kv_tile[r][lane * uint(EPT)];
+                    for (int j = 0; j < EPT; ++j) dot += q_reg[j] * float(kp[j]);
+                    const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                    const float keep = exp(m_run - m_next), w = exp(score - m_next);
+                    m_run = m_next; l_run = l_run * keep + w;
+                    for (int j = 0; j < EPT; ++j) acc[j] = acc[j] * keep + w * float(kp[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (int(h) < num_heads) {
+            device T* op = out + state_idx * uint(HEAD_DIM) + lane * uint(EPT);
+            const float inv_l = 1.0f / l_run;
+            for (int j = 0; j < EPT; ++j) op[j] = static_cast<T>(acc[j] * inv_l);
+        }
+        )metal");
     static const auto kernel = vf::metal_kernel(
         "vf_ernie55_hca_swa_merge",
         indexer_detail::paged_inputs("swa", 9,
@@ -1739,13 +1906,18 @@ inline Array run_hca_swa_merge(const Array& q, const Array& sink, const Array& p
             for (int j = 0; j < EPT; ++j) op[j] = static_cast<T>(acc[j] * inv_l);
         }
         )metal");
+    if (swa_arrays.empty()) {
+        throw std::invalid_argument("run_hca_swa_merge requires non-empty swa_arrays");
+    }
     Array dummy_f32 = mx::zeros({64}, mx::float32);
     auto args = indexer_detail::bind_pages(
         {mx::contiguous(q), mx::contiguous(sink), positions, lane_of_q, swa_meta, make_int32_array(pvals, {5}),
          has_splits ? *m_part : dummy_f32, has_splits ? *l_part : dummy_f32, has_splits ? *acc_part : dummy_f32},
         swa_arrays, kMaxSwaLanes);
-    return kernel(args, {{seq, num_heads, head_dim}}, {q.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
-                  {{"T", q.dtype()}, {"HEAD_DIM", head_dim}}, std::nullopt, false, {})[0];
+    if (use_vec) ++hca_swa_vec_dispatches;
+    return (use_vec ? vec_kernel : kernel)(
+        args, {{seq, num_heads, head_dim}}, {q.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},
+        {{"T", q.dtype()}, {"HEAD_DIM", head_dim}}, std::nullopt, false, {})[0];
 }
 
 }  // namespace detail
@@ -2517,7 +2689,10 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                                           const Array& positions,
                                           const std::vector<const PagedBf16Page*>& pages,
                                           int page_rows, int max_vis, int topk_w,
-                                          int r_kv, int rope_dim, float sm_scale) {
+                                          int r_kv, int rope_dim, float sm_scale,
+                                          Array* m_out_debug = nullptr,
+                                          Array* l_out_debug = nullptr,
+                                          Array* acc_out_debug = nullptr) {
     constexpr int kMaxSplitPages = 14, kCandBlock = 256;
     const int seq = q_abs.shape(0), num_heads = q_abs.shape(1), m_sel = selected_ids.shape(1);
     const int head_groups = (num_heads + 7) / 8;
@@ -2537,6 +2712,97 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         }
         return mx::concatenate(parts, 0);
     }
+
+    static const auto splitk_vec_kernel = vf::metal_kernel(
+        "vf_ernie55_mla_sparse_splitk_vec",
+        indexer_detail::paged_inputs("page", 6,
+            {"q_abs", "q_rope", "selected_ids", "positions", "params", "scale"}, kMaxSplitPages),
+        {"m_out", "l_out", "acc_out"},
+        R"metal(
+        constexpr int EPT_KV = R_KV / 32, EPT_ROPE = ROPE_DIM / 32, STRIDE = R_KV + ROPE_DIM, STRIDE4 = STRIDE / 4;
+        const uint t = threadgroup_position_in_grid.x, hg = threadgroup_position_in_grid.y, sp = threadgroup_position_in_grid.z;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint h = hg * 8u + sg;
+        const int seq = params[0], num_heads = params[1], batch_rows = params[2];
+        const int batch_start = params[3], m_sel = params[4], topk_w = params[5], n_sp = params[6];
+        if (int(t) >= seq || int(sp) >= n_sp) return;
+        const int pos = positions[t], batch_end = batch_start + batch_rows;
+        const float sm_scale = scale[0];
+        const size_t part_idx = (size_t(t) * uint(num_heads) + h) * uint(n_sp) + sp, row_ids_base = size_t(t) * uint(m_sel);
+        auto bsearch = [&](int target) -> int {
+            int l = 0, r = topk_w;
+            while (l < r) {
+                const int mid = (l + r) >> 1, v = selected_ids[row_ids_base + uint(mid)];
+                if (v >= 0 && v < target) l = mid + 1; else r = mid;
+            }
+            return l;
+        };
+        const int lo0 = (topk_w > 0 && topk_w <= m_sel) ? bsearch(batch_start) : 0;
+        const int hi0 = (topk_w > 0 && topk_w <= m_sel) ? bsearch(batch_end) : m_sel;
+        const int cnt0 = hi0 - lo0;
+        const int near_lo = (topk_w > 0 && topk_w <= m_sel && pos >= batch_start && (pos - (m_sel - topk_w)) < batch_end) ? topk_w : m_sel;
+        const int total_cand = cnt0 + (m_sel - near_lo);
+        const int c_begin = int(sp) * 256, c_end = min(c_begin + 256, total_cand);
+
+        float qa_reg[EPT_KV], qr_reg[EPT_ROPE], acc[EPT_KV], m_run = -INFINITY, l_run = 0.0f;
+        if (int(h) < num_heads) {
+            for (int j = 0; j < EPT_KV; ++j) acc[j] = 0.0f;
+            if (c_begin < c_end) {
+                const device T* qap = q_abs + (size_t(t) * uint(num_heads) + h) * uint(R_KV) + lane * uint(EPT_KV);
+                const device T* qrp = q_rope + (size_t(t) * uint(num_heads) + h) * uint(ROPE_DIM) + lane * uint(EPT_ROPE);
+                for (int j = 0; j < EPT_KV; ++j) qa_reg[j] = float(qap[j]);
+                for (int j = 0; j < EPT_ROPE; ++j) qr_reg[j] = float(qrp[j]);
+            }
+        }
+        if (c_begin < c_end) {
+            const device bfloat* pp[14] = { page0, page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11, page12, page13 };
+            threadgroup bfloat kv_tile[8][STRIDE];
+            threadgroup int slot_loc[8]; threadgroup uchar slot_ok[8];
+            for (int base = c_begin; base < c_end; base += 8) {
+                if (tid < 8u) {
+                    const int c = base + int(tid); int loc = -1; uchar ok = 0u;
+                    if (c < c_end) {
+                        const int gid = selected_ids[row_ids_base + uint((c < cnt0) ? (lo0 + c) : (near_lo + c - cnt0))];
+                        if (gid >= batch_start && gid < batch_end && gid <= pos) { loc = gid - batch_start; ok = 1u; }
+                    }
+                    slot_loc[tid] = loc; slot_ok[tid] = ok;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                bool any_ok = false;
+                for (int r = 0; r < 8; ++r) if (slot_ok[r]) { any_ok = true; break; }
+                if (!any_ok) { threadgroup_barrier(mem_flags::mem_threadgroup); continue; }
+                for (int idx = int(tid); idx < 8 * STRIDE4; idx += 256) {
+                    const int r = idx / STRIDE4;
+                    if (!slot_ok[r]) continue;
+                    const int d = (idx % STRIDE4) * 4, rb = slot_loc[r];
+                    *(threadgroup vec<bfloat, 4>*)(&kv_tile[r][d]) =
+                        *(const device vec<bfloat, 4>*)(pp[rb / PAGE_ROWS] + size_t(rb % PAGE_ROWS) * uint(STRIDE) + uint(d));
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (int(h) < num_heads) {
+                    for (int r = 0; r < 8; ++r) {
+                        if (!slot_ok[r]) continue;
+                        float dot = 0.0f;
+                        const threadgroup bfloat* cp = &kv_tile[r][lane * uint(EPT_KV)];
+                        const threadgroup bfloat* kp = &kv_tile[r][uint(R_KV) + lane * uint(EPT_ROPE)];
+                        for (int j = 0; j < EPT_KV; ++j) dot += qa_reg[j] * float(cp[j]);
+                        for (int j = 0; j < EPT_ROPE; ++j) dot += qr_reg[j] * float(kp[j]);
+                        const float score = simd_sum(dot) * sm_scale, m_next = max(m_run, score);
+                        const float keep = isfinite(m_next) ? exp(m_run - m_next) : 0.0f;
+                        const float w = isfinite(m_next) ? exp(score - m_next) : 0.0f;
+                        m_run = m_next; l_run = l_run * keep + w;
+                        for (int j = 0; j < EPT_KV; ++j) acc[j] = acc[j] * keep + w * float(cp[j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        if (int(h) < num_heads) {
+            if (lane == 0u) { m_out[part_idx] = m_run; l_out[part_idx] = l_run; }
+            device float* dst = acc_out + part_idx * uint(R_KV) + lane * uint(EPT_KV);
+            for (int j = 0; j < EPT_KV; ++j) dst[j] = acc[j];
+        }
+        )metal");
 
     static const auto splitk_kernel = vf::metal_kernel(
         "vf_ernie55_mla_sparse_splitk",
@@ -2654,6 +2920,12 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         for (int j = 0; j < EPT_KV; ++j) op[j] = static_cast<T>(acc[j] * inv_l);
         )metal");
 
+    if (pages.empty()) {
+        throw std::invalid_argument("run_mla_sparse_splitk_decode requires non-empty pages");
+    }
+    if (page_rows <= 0) {
+        throw std::invalid_argument("run_mla_sparse_splitk_decode requires positive page_rows");
+    }
     Array qa_c = mx::contiguous(q_abs), qr_c = mx::contiguous(q_rope), sel_c = mx::contiguous(selected_ids);
     Array scale_arr = make_float32_array(&sm_scale, {1});
     std::vector<Array> m_parts, l_parts, a_parts;
@@ -2664,23 +2936,47 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
         std::vector<Array> bp;
         bp.reserve(p_end - p0);
         for (size_t p = p0; p < p_end; ++p) {
-            b_rows += std::max(0, std::min(max_vis - static_cast<int>(p) * page_rows, pages[p]->capacity_rows));
+            const int need_rows = std::max(0, std::min(max_vis - static_cast<int>(p) * page_rows, page_rows));
+            if (pages[p]->capacity_rows < need_rows ||
+                pages[p]->rows.ndim() != 2 || pages[p]->rows.shape(0) < need_rows ||
+                pages[p]->rows.shape(1) != (r_kv + rope_dim)) {
+                throw std::invalid_argument("run_mla_sparse_splitk_decode page row capacity is shorter than max_vis");
+            }
+            b_rows += need_rows;
             bp.push_back(pages[p]->rows);
         }
         const int32_t pvals[7] = {seq, num_heads, b_rows, b_start, m_sel, topk_w, splits_per_batch};
         auto args = indexer_detail::bind_pages(
             {qa_c, qr_c, sel_c, positions, make_int32_array(pvals, {7}), scale_arr}, bp, kMaxSplitPages);
-        auto res = splitk_kernel(
+        bool use_vec = ernie55_vec_decode_enabled() &&
+                       mx::default_device() == mx::Device::gpu &&
+                       seq > 0 && num_heads > 0 &&
+                       r_kv > 0 && (r_kv % 32) == 0 &&
+                       rope_dim > 0 && (rope_dim % 32) == 0 &&
+                       !bp.empty();
+        if (use_vec) {
+            for (const Array& p : bp) {
+                if (!indexer_detail::is_bf16_vec4_aligned_2d(p, r_kv + rope_dim)) {
+                    use_vec = false;
+                    break;
+                }
+            }
+        }
+        auto res = (use_vec ? splitk_vec_kernel : splitk_kernel)(
             args, {{seq, num_heads, splits_per_batch}, {seq, num_heads, splits_per_batch},
                    {seq, num_heads, splits_per_batch, r_kv}},
             {mx::float32, mx::float32, mx::float32}, {seq * 256, head_groups, splits_per_batch}, {256, 1, 1},
             {{"T", q_abs.dtype()}, {"R_KV", r_kv}, {"ROPE_DIM", rope_dim}, {"PAGE_ROWS", page_rows}},
             std::nullopt, false, {});
+        if (use_vec) ++mla_sparse_vec_dispatches;
         m_parts.push_back(std::move(res[0])); l_parts.push_back(std::move(res[1])); a_parts.push_back(std::move(res[2]));
     }
     Array m_all = m_parts.size() == 1 ? m_parts[0] : mx::concatenate(m_parts, 2);
     Array l_all = l_parts.size() == 1 ? l_parts[0] : mx::concatenate(l_parts, 2);
     Array a_all = a_parts.size() == 1 ? a_parts[0] : mx::concatenate(a_parts, 2);
+    if (m_out_debug) *m_out_debug = m_all;
+    if (l_out_debug) *l_out_debug = l_all;
+    if (acc_out_debug) *acc_out_debug = a_all;
     const int32_t rvals[3] = {seq, num_heads, m_all.shape(2)};
     return reduce_kernel({mx::contiguous(sink_f32), m_all, l_all, a_all, make_int32_array(rvals, {3})},
                          {{seq, num_heads, r_kv}}, {q_abs.dtype()}, {seq * 256, head_groups, 1}, {256, 1, 1},

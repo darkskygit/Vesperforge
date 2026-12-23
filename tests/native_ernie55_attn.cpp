@@ -2256,6 +2256,827 @@ void test_fused_vha_q_rms_rope_and_gate_mul() {
     }
 }
 
+void test_vec_decode_and_indexer_bk32_0ulp() {
+    std::cout << "[12/12] Vectorized decode attention and BK=32 indexer 0-ULP parity...\n";
+    std::mt19937 rng(1212);
+
+    // Build a 4-query BF16 tensor with isolated extreme categories per query row so
+    // qNaN in query 3 never masks +-0, +-subnormal / +-max_bf16, or +-inf in queries 0..2.
+    auto make_isolated_extreme_q_bf16 = [](int heads, int dim, std::mt19937& g) {
+        constexpr int seq = 4;
+        const size_t row_elems = static_cast<size_t>(heads) * static_cast<size_t>(dim);
+        std::vector<uint16_t> raw(static_cast<size_t>(seq) * row_elems, 0x3f80u);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        auto f2bf = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            return static_cast<uint16_t>(u >> 16);
+        };
+        // Query 0: pure +-0.0 (first half of heads all -0.0 to test -0.0f -> +0.0f).
+        for (int h = 0; h < heads; ++h) {
+            const uint16_t z = (h < heads / 2) ? 0x8000u : 0x0000u;
+            for (int d = 0; d < dim; ++d) {
+                raw[static_cast<size_t>(h) * dim + d] = z;
+            }
+        }
+        // Query 1: +-subnormal (0x0001 / 0x8001) and +-max finite bf16 (0x7f7f / 0xff7f, ~+-3.3895e38).
+        for (size_t i = 0; i < row_elems; ++i) {
+            raw[row_elems + i] = f2bf(dist(g));
+        }
+        for (int h = 0; h < heads; ++h) {
+            const size_t base = row_elems + static_cast<size_t>(h) * dim;
+            raw[base + 0] = 0x0001u;  // +min subnormal bf16
+            raw[base + 1] = 0x8001u;  // -min subnormal bf16
+            raw[base + 2] = 0x7f7fu;  // +max finite bf16 (~3.3895e38)
+            raw[base + 3] = 0xff7fu;  // -max finite bf16 (~-3.3895e38)
+        }
+        // Query 2: pure +-inf with finite non-zero counterparts (no qNaN).
+        for (size_t i = 0; i < row_elems; ++i) {
+            raw[2u * row_elems + i] = f2bf(dist(g));
+        }
+        for (int h = 0; h < heads; ++h) {
+            const size_t base = 2u * row_elems + static_cast<size_t>(h) * dim;
+            raw[base + 0] = (h & 1) ? 0xff80u : 0x7f80u;  // -inf / +inf
+        }
+        // Query 3: qNaN injected on every head.
+        for (size_t i = 0; i < row_elems; ++i) {
+            raw[3u * row_elems + i] = f2bf(dist(g));
+        }
+        for (int h = 0; h < heads; ++h) {
+            const size_t base = 3u * row_elems + static_cast<size_t>(h) * dim;
+            raw[base + 0] = 0x7fc1u;  // qNaN
+        }
+        Array out = mx::view(Array(raw.data(), {seq, heads, dim}, mx::uint16), mx::bfloat16);
+        mx::eval(out);
+        return out;
+    };
+
+    // ------------------------------------------------------------------
+    // 1. Lightning Indexer score_pages_simd_bk32
+    // ------------------------------------------------------------------
+    {
+        constexpr int page_rows = 512;
+        constexpr int tail_rows = 1013;  // non-32-multiple tail across 2 pages
+        constexpr int h_idx = 64;
+        constexpr int d_idx = 128;
+
+        const Array p0 = rand_bf16({page_rows, d_idx}, rng, 0.7f);
+        const Array p1 = rand_bf16({page_rows, d_idx}, rng, 0.7f);
+        mx::eval({p0, p1});
+        const std::vector<Array> pages{p0, p1};
+
+        // Boundary: q_len == 0 and batch_rows == 0 -> 0 dispatches.
+        {
+            const uint64_t before = indexer_detail::indexer_bk32_dispatches;
+            const Array iq0 = mx::zeros({0, h_idx, d_idx}, mx::bfloat16);
+            const Array u0 = mx::zeros({0, h_idx}, mx::float32);
+            const Array oc0 = mx::zeros({0}, mx::int32);
+            const Array out_q0 = indexer_detail::score_pages_simd(iq0, u0, pages, oc0, page_rows, tail_rows, 0);
+            check(out_q0.shape() == mx::Shape({0, tail_rows}), "indexer q_len==0 shape");
+
+            const Array iq1 = rand_bf16({1, h_idx, d_idx}, rng, 0.5f);
+            const Array u1 = rand_f32({1, h_idx}, rng, 0.5f);
+            const int32_t oc1_v[1] = {100};
+            const Array oc1 = indexer_detail::make_i32_arr(oc1_v, {1});
+            const Array out_b0 = indexer_detail::score_pages_simd(iq1, u1, pages, oc1, page_rows, 0, 0);
+            check(out_b0.shape() == mx::Shape({1, 0}), "indexer batch_rows==0 shape");
+            check(indexer_detail::indexer_bk32_dispatches == before,
+                  "indexer q_len==0 and batch_rows==0 must not dispatch bk32");
+        }
+
+        // Unevaluated lazy views (1-BF16 offset slice, mx::copy(lazy_slice), transpose, broadcast)
+        // -> 0 bk32 dispatches + 0-ULP parity against an independently allocated aligned page.
+        {
+            const Array iq = rand_bf16({2, h_idx, d_idx}, rng, 0.5f);
+            const Array u = rand_f32({2, h_idx}, rng, 0.5f);
+            const int32_t oc_v[2] = {64, 37};
+            const Array oc = indexer_detail::make_i32_arr(oc_v, {2});
+            const Array flat_pad = rand_bf16({64 * d_idx + 4}, rng, 0.5f);
+            const Array pt_src = rand_bf16({d_idx, 64}, rng, 0.5f);
+            const Array row1 = rand_bf16({1, d_idx}, rng, 0.5f);
+            mx::eval({iq, u, oc, flat_pad, pt_src, row1});
+
+            // Build independent freshly-allocated aligned reference pages via host memcpy.
+            auto make_aligned_ref = [&](const Array& src) {
+                Array c = mx::contiguous(src);
+                mx::eval(c);
+                auto buf = mx::allocator::malloc(c.nbytes());
+                std::memcpy(buf.buffer().raw_ptr(), c.data<void>(), c.nbytes());
+                return Array(std::move(buf), c.shape(), c.dtype());
+            };
+            const Array ref_slice_pg = make_aligned_ref(mx::as_strided(flat_pad, {64, d_idx}, {d_idx, 1}, 1));
+            const Array ref_trans_pg = make_aligned_ref(mx::transpose(pt_src, {1, 0}));
+            const Array ref_bcast_pg = make_aligned_ref(mx::broadcast_to(row1, {64, d_idx}));
+
+            // Intentionally DO NOT call mx::eval on lazy views (including mx::copy(lazy_slice)) before passing.
+            const Array lazy_slice = mx::as_strided(flat_pad, {64, d_idx}, {d_idx, 1}, 1);
+            const Array lazy_copy = mx::copy(mx::as_strided(flat_pad, {64, d_idx}, {d_idx, 1}, 1));
+            const Array lazy_trans = mx::transpose(pt_src, {1, 0});
+            const Array lazy_bcast = mx::broadcast_to(row1, {64, d_idx});
+            const std::pair<Array, Array> cases[] = {
+                {lazy_slice, ref_slice_pg},
+                {lazy_copy, ref_slice_pg},
+                {lazy_trans, ref_trans_pg},
+                {lazy_bcast, ref_bcast_pg},
+            };
+            const uint64_t before = indexer_detail::indexer_bk32_dispatches;
+            for (const auto& [view, aligned_ref_pg] : cases) {
+                const Array got = indexer_detail::score_pages_simd(iq, u, {view}, oc, 64, 64, 0);
+                const Array ref = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                    return indexer_detail::score_pages_simd(iq, u, {aligned_ref_pg}, oc, 64, 64, 0);
+                }();
+                check(memcmp_equal(got, ref),
+                      "indexer lazy-view fallback must match independently aligned reference at 0 ULP");
+            }
+            check(indexer_detail::indexer_bk32_dispatches == before,
+                  "unevaluated lazy indexer views (slice/copy/transpose/broadcast) must not dispatch bk32");
+        }
+
+        // Short page must throw std::invalid_argument on BOTH default and =0 paths.
+        {
+            const Array iq = rand_bf16({1, h_idx, d_idx}, rng, 0.5f);
+            const Array u = rand_f32({1, h_idx}, rng, 0.5f);
+            const int32_t oc_v[1] = {64};
+            const Array oc = indexer_detail::make_i32_arr(oc_v, {1});
+            const Array short_pg = rand_bf16({32, d_idx}, rng, 0.5f);
+            mx::eval({iq, u, oc, short_pg});
+            auto expect_short_throws = [&](const char* env_val, const std::string& label) {
+                ScopedEnv env("VESPERFORGE_ERNIE55_VEC_DECODE", env_val);
+                bool threw = false;
+                try {
+                    (void)indexer_detail::score_pages_simd(iq, u, {short_pg}, oc, 64, 64, 0);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                check(threw, label);
+            };
+            expect_short_throws("1", "indexer short page must throw invalid_argument when enabled");
+            expect_short_throws("0", "indexer short page must throw invalid_argument when disabled");
+        }
+
+        // Default GPU path vs VESPERFORGE_ERNIE55_VEC_DECODE=0 across tail_rows=1013 and q_len={1,3,4,7}.
+        {
+            const uint64_t before_on = indexer_detail::indexer_bk32_dispatches;
+            for (int q_len : {1, 3, 4, 7}) {
+                const Array iq = rand_bf16({q_len, h_idx, d_idx}, rng, 0.85f);
+                const Array u = rand_f32({q_len, h_idx}, rng, 0.6f);
+                std::vector<int32_t> oc_v(static_cast<size_t>(q_len));
+                for (int i = 0; i < q_len; ++i) {
+                    oc_v[static_cast<size_t>(i)] = (i == 0) ? 0 : ((i == 1) ? 17 : tail_rows);
+                }
+                const Array oc = indexer_detail::make_i32_arr(oc_v.data(), {q_len});
+                const Array got = indexer_detail::score_pages_simd(iq, u, pages, oc, page_rows, tail_rows, 0);
+                const uint64_t mid = indexer_detail::indexer_bk32_dispatches;
+                const Array ref = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                    return indexer_detail::score_pages_simd(iq, u, pages, oc, page_rows, tail_rows, 0);
+                }();
+                check(indexer_detail::indexer_bk32_dispatches == mid,
+                      "VESPERFORGE_ERNIE55_VEC_DECODE=0 must not dispatch indexer bk32");
+                check(memcmp_equal(got, ref),
+                      "indexer bk32 0-ULP mismatch at tail_rows=1013 q_len=" + std::to_string(q_len));
+            }
+            check(indexer_detail::indexer_bk32_dispatches == before_on + 4u,
+                  "indexer bk32 dispatch counter must equal 4");
+        }
+
+        // Isolated extremes per query: q0=+-0.0, q1=subnormal+max_bf16, q2=+-inf, q3=qNaN (finite KV pages).
+        {
+            const uint64_t before = indexer_detail::indexer_bk32_dispatches;
+            const Array iq_ext = make_isolated_extreme_q_bf16(h_idx, d_idx, rng);
+            std::vector<float> u_v(4u * static_cast<size_t>(h_idx), 0.5f);
+            for (int h = 0; h < h_idx; ++h) {
+                u_v[3u * static_cast<size_t>(h_idx) + static_cast<size_t>(h)] =
+                    std::numeric_limits<float>::quiet_NaN();
+            }
+            const Array u_ext(u_v.data(), {4, h_idx}, mx::float32);
+            const int32_t oc_v[4] = {1013, 1013, 1013, 1013};
+            const Array oc = indexer_detail::make_i32_arr(oc_v, {4});
+            const Array got = indexer_detail::score_pages_simd(iq_ext, u_ext, pages, oc, page_rows, tail_rows, 0);
+            check(indexer_detail::indexer_bk32_dispatches == before + 1u,
+                  "indexer bk32 isolated extremes must dispatch bk32");
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                return indexer_detail::score_pages_simd(iq_ext, u_ext, pages, oc, page_rows, tail_rows, 0);
+            }();
+            check(memcmp_equal(got, ref), "indexer bk32 isolated extremes must match at 0 ULP");
+            // Verify q0 (+-0.0) produced canonical +0.0 sortable key (0x7FFFFFFFu), not NaN sentinel (0xFFFFFFFFu).
+            Array got_c = mx::contiguous(got);
+            mx::eval(got_c);
+            check(got_c.data<uint32_t>()[0] == 0x7FFFFFFFu,
+                  "indexer bk32 query 0 (-0.0) must canonicalize to +0.0 key");
+            check(got_c.data<uint32_t>()[3u * tail_rows] == 0xFFFFFFFFu,
+                  "indexer bk32 query 3 (qNaN) must produce NaN sentinel key");
+        }
+
+        // True qNaN output buffer pool poisoning with probe reuse verification.
+        {
+            const Array iq = rand_bf16({4, h_idx, d_idx}, rng, 0.7f);
+            const Array u = rand_f32({4, h_idx}, rng, 0.5f);
+            const int32_t oc_v[4] = {1013, 500, 33, 0};
+            const Array oc = indexer_detail::make_i32_arr(oc_v, {4});
+            mx::eval({iq, u, oc});
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                return indexer_detail::score_pages_simd(iq, u, pages, oc, page_rows, tail_rows, 0);
+            }();
+            mx::eval(ref);
+            mx::synchronize();
+            mx::clear_cache();
+
+            const void* poisoned = nullptr;
+            {
+                const std::vector<uint32_t> qnan(4u * static_cast<size_t>(tail_rows), 0x7fc17fc1u);
+                const Array buf(qnan.data(), {4, tail_rows}, mx::uint32);
+                mx::eval(buf);
+                mx::synchronize();
+                poisoned = static_cast<const void*>(buf.data<uint32_t>());
+            }
+            {
+                const std::vector<uint32_t> qnan(4u * static_cast<size_t>(tail_rows), 0x7fc17fc1u);
+                const Array probe(qnan.data(), {4, tail_rows}, mx::uint32);
+                mx::eval(probe);
+                mx::synchronize();
+                check(static_cast<const void*>(probe.data<uint32_t>()) == poisoned,
+                      "indexer bk32 probe reuses poisoned pool address");
+            }
+            const Array got = indexer_detail::score_pages_simd(iq, u, pages, oc, page_rows, tail_rows, 0);
+            mx::eval(got);
+            mx::synchronize();
+            check(static_cast<const void*>(got.data<uint32_t>()) == poisoned,
+                  "indexer bk32 reuses qNaN-poisoned output allocation");
+            check(memcmp_equal(got, ref), "indexer bk32 overwrites poisoned output at 0 ULP");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2. HCA Split-K + SWA Merge vec<bfloat, 4>
+    // ------------------------------------------------------------------
+    {
+        constexpr int seq = 4;
+        constexpr int num_heads = 64;
+        constexpr int head_dim = 512;
+        constexpr int page_rows = 256;
+        constexpr int compress_ratio = 128;
+        constexpr int swa_window = 128;
+        constexpr int ring_size = 144;
+        constexpr int n_splits = 3;
+
+        const Array q = rand_bf16({seq, num_heads, head_dim}, rng, 0.4f);
+        const Array sink = rand_f32({num_heads}, rng, 0.5f);
+        const int32_t pos_v[seq] = {45000, 32000, 128, 3};
+        const int32_t lane_v[seq] = {0, 1, 2, 3};
+        const int32_t lane_pg_off_v[seq] = {0, 2, 4, 6};
+        const int32_t swa_meta_v[seq * 2] = {1, 0, 1, 0, 0, 0, 0, 0};
+        const Array pos = detail::make_int32_array(pos_v, {seq});
+        const Array lane_of_q = detail::make_int32_array(lane_v, {seq});
+        const Array lane_pg_off = detail::make_int32_array(lane_pg_off_v, {seq});
+        const Array swa_meta = detail::make_int32_array(swa_meta_v, {seq, 2});
+
+        std::vector<Array> hca_pages;
+        for (int i = 0; i < 8; ++i) {
+            hca_pages.push_back(rand_bf16({page_rows, head_dim}, rng, 0.35f));
+            mx::eval(hca_pages.back());
+        }
+        std::vector<Array> swa_arrs;
+        for (int i = 0; i < 4; ++i) {
+            swa_arrs.push_back(rand_bf16({ring_size, head_dim}, rng, 0.35f));
+            mx::eval(swa_arrs.back());
+        }
+        mx::eval({q, sink});
+
+        // Default GPU path vs VESPERFORGE_ERNIE55_VEC_DECODE=0 (global split-K + SWA merge).
+        {
+            const uint64_t g_before = detail::hca_global_vec_dispatches;
+            const uint64_t s_before = detail::hca_swa_vec_dispatches;
+
+            Array m_got(0.0f), l_got(0.0f);
+            const Array acc_got = detail::run_hca_global_splitk(
+                q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                page_rows, compress_ratio, head_dim, n_splits, 0, 384,
+                nullptr, nullptr, nullptr, m_got, l_got);
+            const Array out_got = detail::run_hca_swa_merge(
+                q, sink, pos, lane_of_q, swa_meta, swa_arrs,
+                swa_window, ring_size, head_dim, n_splits, &m_got, &l_got, &acc_got);
+
+            check(detail::hca_global_vec_dispatches == g_before + 1u,
+                  "HCA global splitk vec must dispatch on default GPU path");
+            check(detail::hca_swa_vec_dispatches == s_before + 1u,
+                  "HCA SWA merge vec must dispatch on default GPU path");
+
+            const uint64_t g_mid = detail::hca_global_vec_dispatches;
+            const uint64_t s_mid = detail::hca_swa_vec_dispatches;
+            Array m_ref(0.0f), l_ref(0.0f);
+            Array acc_ref(0.0f), out_ref(0.0f);
+            {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                acc_ref = detail::run_hca_global_splitk(
+                    q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                    page_rows, compress_ratio, head_dim, n_splits, 0, 384,
+                    nullptr, nullptr, nullptr, m_ref, l_ref);
+                out_ref = detail::run_hca_swa_merge(
+                    q, sink, pos, lane_of_q, swa_meta, swa_arrs,
+                    swa_window, ring_size, head_dim, n_splits, &m_ref, &l_ref, &acc_ref);
+            }
+            check(detail::hca_global_vec_dispatches == g_mid,
+                  "VESPERFORGE_ERNIE55_VEC_DECODE=0 must not dispatch HCA global vec");
+            check(detail::hca_swa_vec_dispatches == s_mid,
+                  "VESPERFORGE_ERNIE55_VEC_DECODE=0 must not dispatch HCA SWA vec");
+            check(memcmp_equal(m_got, m_ref), "HCA global splitk vec m_out 0-ULP mismatch");
+            check(memcmp_equal(l_got, l_ref), "HCA global splitk vec l_out 0-ULP mismatch");
+            check(memcmp_equal(acc_got, acc_ref), "HCA global splitk vec acc_out 0-ULP mismatch");
+            check(memcmp_equal(out_got, out_ref), "HCA SWA merge vec out 0-ULP mismatch");
+        }
+
+        // HAS_PREV=true chained HCA Split-K + SWA merge 0-ULP + dispatch count check.
+        {
+            const uint64_t g_before = detail::hca_global_vec_dispatches;
+            const uint64_t s_before = detail::hca_swa_vec_dispatches;
+
+            Array m1(0.0f), l1(0.0f);
+            const Array a1 = detail::run_hca_global_splitk(
+                q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                page_rows, compress_ratio, head_dim, 1, 0, 128,
+                nullptr, nullptr, nullptr, m1, l1);
+            const Array m1_sq = mx::squeeze(m1, 2);
+            const Array l1_sq = mx::squeeze(l1, 2);
+            const Array a1_sq = mx::squeeze(a1, 2);
+            Array m2_got(0.0f), l2_got(0.0f);
+            const Array a2_got = detail::run_hca_global_splitk(
+                q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                page_rows, compress_ratio, head_dim, 1, 128, 384,
+                &m1_sq, &l1_sq, &a1_sq, m2_got, l2_got);
+            const Array out_got = detail::run_hca_swa_merge(
+                q, sink, pos, lane_of_q, swa_meta, swa_arrs,
+                swa_window, ring_size, head_dim, 1, &m2_got, &l2_got, &a2_got);
+            check(detail::hca_global_vec_dispatches == g_before + 2u,
+                  "HCA HAS_PREV=true chain must dispatch global vec twice");
+            check(detail::hca_swa_vec_dispatches == s_before + 1u,
+                  "HCA HAS_PREV=true chain must dispatch SWA vec once");
+
+            Array m2_ref(0.0f), l2_ref(0.0f), a2_ref(0.0f), out_ref(0.0f);
+            {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                Array m1r(0.0f), l1r(0.0f);
+                const Array a1r = detail::run_hca_global_splitk(
+                    q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                    page_rows, compress_ratio, head_dim, 1, 0, 128,
+                    nullptr, nullptr, nullptr, m1r, l1r);
+                const Array m1r_sq = mx::squeeze(m1r, 2);
+                const Array l1r_sq = mx::squeeze(l1r, 2);
+                const Array a1r_sq = mx::squeeze(a1r, 2);
+                a2_ref = detail::run_hca_global_splitk(
+                    q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                    page_rows, compress_ratio, head_dim, 1, 128, 384,
+                    &m1r_sq, &l1r_sq, &a1r_sq, m2_ref, l2_ref);
+                out_ref = detail::run_hca_swa_merge(
+                    q, sink, pos, lane_of_q, swa_meta, swa_arrs,
+                    swa_window, ring_size, head_dim, 1, &m2_ref, &l2_ref, &a2_ref);
+            }
+            check(memcmp_equal(m2_got, m2_ref), "HCA HAS_PREV=true m_out 0-ULP mismatch");
+            check(memcmp_equal(l2_got, l2_ref), "HCA HAS_PREV=true l_out 0-ULP mismatch");
+            check(memcmp_equal(a2_got, a2_ref), "HCA HAS_PREV=true acc_out 0-ULP mismatch");
+            check(memcmp_equal(out_got, out_ref), "HCA HAS_PREV=true out 0-ULP mismatch");
+        }
+
+        // Unevaluated lazy views (1-BF16 offset slice, transpose, broadcast) -> 0 vec dispatches + 0-ULP parity.
+        {
+            const Array flat_pad = rand_bf16({ring_size * head_dim + 4}, rng, 0.3f);
+            const Array st_src = rand_bf16({head_dim, ring_size}, rng, 0.3f);
+            const Array srow1 = rand_bf16({1, head_dim}, rng, 0.3f);
+            mx::eval({flat_pad, st_src, srow1});
+
+            // Intentionally DO NOT call mx::eval on lazy views before passing.
+            const Array lazy_slice = mx::as_strided(flat_pad, {ring_size, head_dim}, {head_dim, 1}, 1);
+            const Array lazy_trans = mx::transpose(st_src, {1, 0});
+            const Array lazy_bcast = mx::broadcast_to(srow1, {ring_size, head_dim});
+            const uint64_t s_before = detail::hca_swa_vec_dispatches;
+            for (const Array& view : {lazy_slice, lazy_trans, lazy_bcast}) {
+                std::vector<Array> view_swa{view, swa_arrs[1], swa_arrs[2], swa_arrs[3]};
+                const Array got = detail::run_hca_swa_merge(
+                    q, sink, pos, lane_of_q, swa_meta, view_swa,
+                    swa_window, ring_size, head_dim, 0, nullptr, nullptr, nullptr);
+                const Array ref = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                    return detail::run_hca_swa_merge(
+                        q, sink, pos, lane_of_q, swa_meta, view_swa,
+                        swa_window, ring_size, head_dim, 0, nullptr, nullptr, nullptr);
+                }();
+                check(memcmp_equal(got, ref), "HCA SWA lazy-view fallback must match stock at 0 ULP");
+            }
+            check(detail::hca_swa_vec_dispatches == s_before,
+                  "unevaluated lazy SWA views (slice/transpose/broadcast) must fall back to stock");
+        }
+
+        // Isolated extremes per query: q0=+-0.0, q1=subnormal+max_bf16, q2=+-inf, q3=qNaN (finite KV).
+        // Use valid SWA metadata for pos=45000 on all 4 lanes (lanes 0..1 ring, lanes 2..3 linear base=44873).
+        {
+            const uint64_t g_before = detail::hca_global_vec_dispatches;
+            const uint64_t s_before = detail::hca_swa_vec_dispatches;
+            const Array q_ext = make_isolated_extreme_q_bf16(num_heads, head_dim, rng);
+            const int32_t vis_pos_v[seq] = {45000, 45000, 45000, 45000};
+            const Array vis_pos = detail::make_int32_array(vis_pos_v, {seq});
+            const int32_t ext_swa_meta_v[seq * 2] = {1, 0, 1, 0, 0, 44873, 0, 44873};
+            const Array ext_swa_meta = detail::make_int32_array(ext_swa_meta_v, {seq, 2});
+
+            Array m_g(0.0f), l_g(0.0f), m_r(0.0f), l_r(0.0f);
+            const Array a_g = detail::run_hca_global_splitk(
+                q_ext, sink, vis_pos, lane_of_q, lane_pg_off, hca_pages,
+                page_rows, compress_ratio, head_dim, n_splits, 0, 384,
+                nullptr, nullptr, nullptr, m_g, l_g);
+            const Array o_g = detail::run_hca_swa_merge(
+                q_ext, sink, vis_pos, lane_of_q, ext_swa_meta, swa_arrs,
+                swa_window, ring_size, head_dim, n_splits, &m_g, &l_g, &a_g);
+            check(detail::hca_global_vec_dispatches == g_before + 1u,
+                  "HCA isolated extremes must dispatch global vec");
+            check(detail::hca_swa_vec_dispatches == s_before + 1u,
+                  "HCA isolated extremes must dispatch SWA vec");
+
+            Array a_r(0.0f), o_r(0.0f);
+            {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                a_r = detail::run_hca_global_splitk(
+                    q_ext, sink, vis_pos, lane_of_q, lane_pg_off, hca_pages,
+                    page_rows, compress_ratio, head_dim, n_splits, 0, 384,
+                    nullptr, nullptr, nullptr, m_r, l_r);
+                o_r = detail::run_hca_swa_merge(
+                    q_ext, sink, vis_pos, lane_of_q, ext_swa_meta, swa_arrs,
+                    swa_window, ring_size, head_dim, n_splits, &m_r, &l_r, &a_r);
+            }
+            check(memcmp_equal(m_g, m_r), "HCA vec isolated extremes m_out 0-ULP mismatch");
+            check(memcmp_equal(l_g, l_r), "HCA vec isolated extremes l_out 0-ULP mismatch");
+            check(memcmp_equal(a_g, a_r), "HCA vec isolated extremes acc_out 0-ULP mismatch");
+            check(memcmp_equal(o_g, o_r), "HCA vec isolated extremes out 0-ULP mismatch");
+            // Verify q0 (+-0.0) produced finite non-NaN output (not contaminated by q3 qNaN).
+            const auto o_f = to_f32_vec(o_g);
+            check(std::isfinite(o_f[0]), "HCA query 0 (+-0.0) must remain finite");
+            check(std::isnan(o_f[3u * num_heads * head_dim]), "HCA query 3 (qNaN) must propagate NaN");
+        }
+
+        // True qNaN output buffer pool poisoning for Split-K f32 (m, l, acc) AND SWA bf16 out.
+        {
+            Array m_ref(0.0f), l_ref(0.0f), a_ref(0.0f), out_ref(0.0f);
+            {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                a_ref = detail::run_hca_global_splitk(
+                    q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                    page_rows, compress_ratio, head_dim, n_splits, 0, 384,
+                    nullptr, nullptr, nullptr, m_ref, l_ref);
+                out_ref = detail::run_hca_swa_merge(
+                    q, sink, pos, lane_of_q, swa_meta, swa_arrs,
+                    swa_window, ring_size, head_dim, n_splits, &m_ref, &l_ref, &a_ref);
+            }
+            mx::eval({m_ref, l_ref, a_ref, out_ref});
+            mx::synchronize();
+            mx::clear_cache();
+
+            const size_t ml_elems = static_cast<size_t>(seq) * num_heads * n_splits;
+            const size_t acc_elems = ml_elems * head_dim;
+            const size_t out_elems = static_cast<size_t>(seq) * num_heads * head_dim;
+            std::set<const void*> poisoned_ml;
+            const void* poisoned_acc = nullptr;
+            const void* poisoned_out = nullptr;
+            {
+                const std::vector<uint32_t> qnan_ml(ml_elems, 0x7fc17fc1u);
+                const std::vector<uint32_t> qnan_acc(acc_elems, 0x7fc17fc1u);
+                const std::vector<uint16_t> qnan_out(out_elems, 0x7fc1u);
+                const Array b_ml0 = mx::view(Array(qnan_ml.data(), {seq, num_heads, n_splits}, mx::uint32), mx::float32);
+                const Array b_ml1 = mx::view(Array(qnan_ml.data(), {seq, num_heads, n_splits}, mx::uint32), mx::float32);
+                const Array b_acc = mx::view(Array(qnan_acc.data(), {seq, num_heads, n_splits, head_dim}, mx::uint32), mx::float32);
+                const Array b_out = mx::view(Array(qnan_out.data(), {seq, num_heads, head_dim}, mx::uint16), mx::bfloat16);
+                mx::eval({b_ml0, b_ml1, b_acc, b_out});
+                mx::synchronize();
+                poisoned_ml.insert(static_cast<const void*>(b_ml0.data<float>()));
+                poisoned_ml.insert(static_cast<const void*>(b_ml1.data<float>()));
+                poisoned_acc = static_cast<const void*>(b_acc.data<float>());
+                poisoned_out = static_cast<const void*>(b_out.data<uint16_t>());
+            }
+            {
+                const std::vector<uint32_t> qnan_ml(ml_elems, 0x7fc17fc1u);
+                const std::vector<uint32_t> qnan_acc(acc_elems, 0x7fc17fc1u);
+                const std::vector<uint16_t> qnan_out(out_elems, 0x7fc1u);
+                const Array p_ml0 = mx::view(Array(qnan_ml.data(), {seq, num_heads, n_splits}, mx::uint32), mx::float32);
+                const Array p_ml1 = mx::view(Array(qnan_ml.data(), {seq, num_heads, n_splits}, mx::uint32), mx::float32);
+                const Array p_acc = mx::view(Array(qnan_acc.data(), {seq, num_heads, n_splits, head_dim}, mx::uint32), mx::float32);
+                const Array p_out = mx::view(Array(qnan_out.data(), {seq, num_heads, head_dim}, mx::uint16), mx::bfloat16);
+                mx::eval({p_ml0, p_ml1, p_acc, p_out});
+                mx::synchronize();
+                std::set<const void*> probe_ml{
+                    static_cast<const void*>(p_ml0.data<float>()),
+                    static_cast<const void*>(p_ml1.data<float>())};
+                check(probe_ml == poisoned_ml && probe_ml.size() == 2u,
+                      "HCA splitk f32 m/l probes reuse poisoned pool addresses");
+                check(static_cast<const void*>(p_acc.data<float>()) == poisoned_acc,
+                      "HCA splitk f32 acc probe reuses poisoned pool address");
+                check(static_cast<const void*>(p_out.data<uint16_t>()) == poisoned_out,
+                      "HCA SWA bf16 out probe reuses poisoned pool address");
+            }
+            // Do NOT call clear_cache() before running candidate Split-K + SWA merge.
+            const uint64_t g_before = detail::hca_global_vec_dispatches;
+            const uint64_t s_before = detail::hca_swa_vec_dispatches;
+            Array m_got(0.0f), l_got(0.0f);
+            const Array a_got = detail::run_hca_global_splitk(
+                q, sink, pos, lane_of_q, lane_pg_off, hca_pages,
+                page_rows, compress_ratio, head_dim, n_splits, 0, 384,
+                nullptr, nullptr, nullptr, m_got, l_got);
+            const Array out_got = detail::run_hca_swa_merge(
+                q, sink, pos, lane_of_q, swa_meta, swa_arrs,
+                swa_window, ring_size, head_dim, n_splits, &m_got, &l_got, &a_got);
+            mx::eval({m_got, l_got, a_got, out_got});
+            mx::synchronize();
+            check(detail::hca_global_vec_dispatches == g_before + 1u,
+                  "HCA qNaN pool test must dispatch global splitk vec");
+            check(detail::hca_swa_vec_dispatches == s_before + 1u,
+                  "HCA qNaN pool test must dispatch SWA merge vec");
+            std::set<const void*> got_ml{
+                static_cast<const void*>(m_got.data<float>()),
+                static_cast<const void*>(l_got.data<float>())};
+            check(got_ml == poisoned_ml,
+                  "HCA global splitk vec reuses qNaN-poisoned f32 m/l allocations");
+            check(static_cast<const void*>(a_got.data<float>()) == poisoned_acc,
+                  "HCA global splitk vec reuses qNaN-poisoned f32 acc allocation");
+            check(static_cast<const void*>(out_got.data<uint16_t>()) == poisoned_out,
+                  "HCA SWA vec reuses qNaN-poisoned bf16 output allocation");
+            check(memcmp_equal(m_got, m_ref), "HCA global splitk vec overwrites poisoned m_out at 0 ULP");
+            check(memcmp_equal(l_got, l_ref), "HCA global splitk vec overwrites poisoned l_out at 0 ULP");
+            check(memcmp_equal(a_got, a_ref), "HCA global splitk vec overwrites poisoned acc_out at 0 ULP");
+            check(memcmp_equal(out_got, out_ref), "HCA SWA vec overwrites poisoned out at 0 ULP");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 3. MLA Sparse Split-K Decode vec<bfloat, 4>
+    // ------------------------------------------------------------------
+    {
+        constexpr int seq = 4;
+        constexpr int num_heads = 64;
+        constexpr int r_kv = 512;
+        constexpr int rope_dim = 64;
+        constexpr int stride = r_kv + rope_dim;
+        constexpr int page_rows = 256;
+        constexpr int max_vis = 1013;  // non-page-multiple tail
+        constexpr int topk_w = 256;
+        constexpr int near_w = 64;
+        constexpr int m_sel = topk_w + near_w;
+        constexpr int splits_per_batch = (m_sel + 255) / 256;
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(r_kv + rope_dim));
+
+        const Array q_abs = rand_bf16({seq, num_heads, r_kv}, rng, 0.35f);
+        const Array q_rope = rand_bf16({seq, num_heads, rope_dim}, rng, 0.35f);
+        const Array sink_f32 = rand_f32({num_heads}, rng, 0.4f);
+        const int32_t pos_v[seq] = {1012, 777, 300, 19};
+        const Array positions = detail::make_int32_array(pos_v, {seq});
+
+        std::vector<int32_t> sel_v(static_cast<size_t>(seq) * m_sel, -1);
+        for (int t = 0; t < seq; ++t) {
+            const int p = pos_v[t];
+            const int old_cnt = std::max(0, p + 1 - near_w);
+            const int take_top = std::min(topk_w, old_cnt);
+            for (int k = 0; k < take_top; ++k) {
+                sel_v[static_cast<size_t>(t) * m_sel + k] = (k * old_cnt) / std::max(1, take_top);
+            }
+            for (int k = 0; k < near_w && old_cnt + k <= p; ++k) {
+                sel_v[static_cast<size_t>(t) * m_sel + topk_w + k] = old_cnt + k;
+            }
+        }
+        const Array selected_ids = detail::make_int32_array(sel_v.data(), {seq, m_sel});
+
+        std::vector<PagedBf16Page> page_objs;
+        page_objs.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            PagedBf16Page pg(page_rows, stride);
+            pg.rows = rand_bf16({page_rows, stride}, rng, 0.3f);
+            mx::eval(pg.rows);
+            page_objs.push_back(std::move(pg));
+        }
+        std::vector<const PagedBf16Page*> page_ptrs;
+        for (const auto& pg : page_objs) page_ptrs.push_back(&pg);
+        mx::eval({q_abs, q_rope, sink_f32});
+
+        // Default GPU path vs VESPERFORGE_ERNIE55_VEC_DECODE=0.
+        {
+            const uint64_t before = detail::mla_sparse_vec_dispatches;
+            const Array got = detail::run_mla_sparse_splitk_decode(
+                q_abs, q_rope, sink_f32, selected_ids, positions,
+                page_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+            check(detail::mla_sparse_vec_dispatches == before + 1u,
+                  "MLA sparse splitk vec must dispatch on default GPU path");
+            const uint64_t mid = detail::mla_sparse_vec_dispatches;
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                return detail::run_mla_sparse_splitk_decode(
+                    q_abs, q_rope, sink_f32, selected_ids, positions,
+                    page_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+            }();
+            check(detail::mla_sparse_vec_dispatches == mid,
+                  "VESPERFORGE_ERNIE55_VEC_DECODE=0 must not dispatch MLA sparse vec");
+            check(memcmp_equal(got, ref), "MLA sparse splitk vec 0-ULP mismatch at max_vis=1013");
+        }
+
+        // Unevaluated lazy views (1-BF16 offset slice, transpose, broadcast) -> 0 vec dispatches + 0-ULP parity.
+        {
+            const Array flat_pad = rand_bf16({page_rows * stride + 4}, rng, 0.3f);
+            const Array mt_src = rand_bf16({stride, page_rows}, rng, 0.3f);
+            const Array mrow1 = rand_bf16({1, stride}, rng, 0.3f);
+            mx::eval({flat_pad, mt_src, mrow1});
+
+            // Intentionally DO NOT call mx::eval on lazy views before passing.
+            const Array lazy_slice = mx::as_strided(flat_pad, {page_rows, stride}, {stride, 1}, 1);
+            const Array lazy_trans = mx::transpose(mt_src, {1, 0});
+            const Array lazy_bcast = mx::broadcast_to(mrow1, {page_rows, stride});
+            const uint64_t before = detail::mla_sparse_vec_dispatches;
+            for (const Array& view : {lazy_slice, lazy_trans, lazy_bcast}) {
+                PagedBf16Page pg_view = page_objs[0];
+                pg_view.rows = view;
+                std::vector<const PagedBf16Page*> v_ptrs{&pg_view, &page_objs[1], &page_objs[2], &page_objs[3]};
+                const Array got = detail::run_mla_sparse_splitk_decode(
+                    q_abs, q_rope, sink_f32, selected_ids, positions,
+                    v_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+                const Array ref = [&] {
+                    ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                    return detail::run_mla_sparse_splitk_decode(
+                        q_abs, q_rope, sink_f32, selected_ids, positions,
+                        v_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+                }();
+                check(memcmp_equal(got, ref), "MLA sparse lazy-view fallback must match stock at 0 ULP");
+            }
+            check(detail::mla_sparse_vec_dispatches == before,
+                  "unevaluated lazy MLA page views (slice/transpose/broadcast) must fall back to stock");
+        }
+
+        // Isolated extremes per query: q0=+-0.0 (pos=19), q1=subnormal+max_bf16 (pos=300),
+        // q2=+-inf (pos=777), q3=qNaN (pos=1012, exclusive qNaN KV row 1012).
+        {
+            const uint64_t before = detail::mla_sparse_vec_dispatches;
+            const Array qa_ext = make_isolated_extreme_q_bf16(num_heads, r_kv, rng);
+            const Array qr_ext = make_isolated_extreme_q_bf16(num_heads, rope_dim, rng);
+            const int32_t ext_pos_v[seq] = {19, 300, 777, 1012};
+            const Array ext_positions = detail::make_int32_array(ext_pos_v, {seq});
+            std::vector<int32_t> ext_sel_v(static_cast<size_t>(seq) * m_sel, -1);
+            for (int t = 0; t < seq; ++t) {
+                const int p = ext_pos_v[t];
+                const int old_cnt = std::max(0, p + 1 - near_w);
+                const int take_top = std::min(topk_w, old_cnt);
+                for (int k = 0; k < take_top; ++k) {
+                    ext_sel_v[static_cast<size_t>(t) * m_sel + k] = (k * old_cnt) / std::max(1, take_top);
+                }
+                for (int k = 0; k < near_w && old_cnt + k <= p; ++k) {
+                    ext_sel_v[static_cast<size_t>(t) * m_sel + topk_w + k] = old_cnt + k;
+                }
+            }
+            const Array ext_sel = detail::make_int32_array(ext_sel_v.data(), {seq, m_sel});
+            // Put qNaN only in KV row 1012 (page 3, local row 244), visible exclusively to query 3.
+            PagedBf16Page pg3_ext = page_objs[3];
+            Array pg3_u16 = mx::contiguous(mx::view(page_objs[3].rows, mx::uint16));
+            mx::eval(pg3_u16);
+            std::vector<uint16_t> pg3_raw(pg3_u16.data<uint16_t>(), pg3_u16.data<uint16_t>() + pg3_u16.size());
+            const int local_1012 = 1012 - 3 * page_rows;
+            for (int d = 0; d < r_kv; ++d) {
+                pg3_raw[static_cast<size_t>(local_1012) * stride + d] = 0x7fc1u;
+            }
+            pg3_ext.rows = mx::view(Array(pg3_raw.data(), {page_rows, stride}, mx::uint16), mx::bfloat16);
+            mx::eval(pg3_ext.rows);
+            std::vector<const PagedBf16Page*> ext_ptrs{&page_objs[0], &page_objs[1], &page_objs[2], &pg3_ext};
+
+            // Give query 3 finite q so score(1012) is finite and w * qNaN propagates into acc_out.
+            Array qa_q3_fin = rand_bf16({1, num_heads, r_kv}, rng, 0.35f);
+            Array qr_q3_fin = rand_bf16({1, num_heads, rope_dim}, rng, 0.35f);
+            Array qa_iso = mx::concatenate({mx::slice(qa_ext, {0, 0, 0}, {3, num_heads, r_kv}), qa_q3_fin}, 0);
+            Array qr_iso = mx::concatenate({mx::slice(qr_ext, {0, 0, 0}, {3, num_heads, rope_dim}), qr_q3_fin}, 0);
+            mx::eval({qa_iso, qr_iso});
+
+            const Array got = detail::run_mla_sparse_splitk_decode(
+                qa_iso, qr_iso, sink_f32, ext_sel, ext_positions,
+                ext_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+            check(detail::mla_sparse_vec_dispatches == before + 1u,
+                  "MLA sparse isolated extremes must dispatch vec");
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                return detail::run_mla_sparse_splitk_decode(
+                    qa_iso, qr_iso, sink_f32, ext_sel, ext_positions,
+                    ext_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+            }();
+            check(memcmp_equal(got, ref), "MLA sparse splitk vec isolated extremes must match at 0 ULP");
+            const auto o_f = to_f32_vec(got);
+            check(std::isfinite(o_f[0]), "MLA query 0 (+-0.0) must remain finite");
+            check(std::isfinite(o_f[3u * num_heads * r_kv]),
+                  "MLA query 3 must skip NaN split 1 and keep finite split 0 matching stock");
+        }
+
+        // Short MLA page (both mismatched rows and genuine short first page capacity_rows=16)
+        // must throw std::invalid_argument on BOTH default and =0 paths.
+        {
+            PagedBf16Page short_rows_pg(page_rows, stride);
+            short_rows_pg.rows = rand_bf16({16, stride}, rng, 0.3f);
+            mx::eval(short_rows_pg.rows);
+            PagedBf16Page short_cap_pg(16, stride);
+            short_cap_pg.rows = rand_bf16({16, stride}, rng, 0.3f);
+            mx::eval(short_cap_pg.rows);
+            std::vector<const PagedBf16Page*> short_rows_ptrs{&short_rows_pg, &page_objs[1], &page_objs[2], &page_objs[3]};
+            std::vector<const PagedBf16Page*> short_cap_ptrs{&short_cap_pg, &page_objs[1], &page_objs[2], &page_objs[3]};
+            auto expect_short_throws = [&](const std::vector<const PagedBf16Page*>& ptrs,
+                                           const char* env_val, const std::string& label) {
+                ScopedEnv env("VESPERFORGE_ERNIE55_VEC_DECODE", env_val);
+                bool threw = false;
+                try {
+                    (void)detail::run_mla_sparse_splitk_decode(
+                        q_abs, q_rope, sink_f32, selected_ids, positions,
+                        ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                check(threw, label);
+            };
+            expect_short_throws(short_rows_ptrs, "1", "MLA short rows page must throw invalid_argument when enabled");
+            expect_short_throws(short_rows_ptrs, "0", "MLA short rows page must throw invalid_argument when disabled");
+            expect_short_throws(short_cap_ptrs, "1", "MLA short first page (cap=16) must throw invalid_argument when enabled");
+            expect_short_throws(short_cap_ptrs, "0", "MLA short first page (cap=16) must throw invalid_argument when disabled");
+        }
+
+        // True qNaN output buffer pool poisoning for Split-K f32 (m, l, acc) AND final bf16 out.
+        {
+            Array m_ref(0.0f), l_ref(0.0f), a_ref(0.0f);
+            const Array ref = [&] {
+                ScopedEnv env_off("VESPERFORGE_ERNIE55_VEC_DECODE", "0");
+                return detail::run_mla_sparse_splitk_decode(
+                    q_abs, q_rope, sink_f32, selected_ids, positions,
+                    page_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale,
+                    &m_ref, &l_ref, &a_ref);
+            }();
+            mx::eval({m_ref, l_ref, a_ref, ref});
+            mx::synchronize();
+            mx::clear_cache();
+
+            const size_t ml_elems = static_cast<size_t>(seq) * num_heads * splits_per_batch;
+            const size_t acc_elems = ml_elems * r_kv;
+            const size_t out_elems = static_cast<size_t>(seq) * num_heads * r_kv;
+            std::set<const void*> poisoned_ml;
+            const void* poisoned_acc = nullptr;
+            const void* poisoned_out = nullptr;
+            {
+                const std::vector<uint32_t> qnan_ml(ml_elems, 0x7fc17fc1u);
+                const std::vector<uint32_t> qnan_acc(acc_elems, 0x7fc17fc1u);
+                const std::vector<uint16_t> qnan_out(out_elems, 0x7fc1u);
+                const Array b_ml0 = mx::view(Array(qnan_ml.data(), {seq, num_heads, splits_per_batch}, mx::uint32), mx::float32);
+                const Array b_ml1 = mx::view(Array(qnan_ml.data(), {seq, num_heads, splits_per_batch}, mx::uint32), mx::float32);
+                const Array b_acc = mx::view(Array(qnan_acc.data(), {seq, num_heads, splits_per_batch, r_kv}, mx::uint32), mx::float32);
+                const Array b_out = mx::view(Array(qnan_out.data(), {seq, num_heads, r_kv}, mx::uint16), mx::bfloat16);
+                mx::eval({b_ml0, b_ml1, b_acc, b_out});
+                mx::synchronize();
+                poisoned_ml.insert(static_cast<const void*>(b_ml0.data<float>()));
+                poisoned_ml.insert(static_cast<const void*>(b_ml1.data<float>()));
+                poisoned_acc = static_cast<const void*>(b_acc.data<float>());
+                poisoned_out = static_cast<const void*>(b_out.data<uint16_t>());
+            }
+            {
+                const std::vector<uint32_t> qnan_ml(ml_elems, 0x7fc17fc1u);
+                const std::vector<uint32_t> qnan_acc(acc_elems, 0x7fc17fc1u);
+                const std::vector<uint16_t> qnan_out(out_elems, 0x7fc1u);
+                const Array p_ml0 = mx::view(Array(qnan_ml.data(), {seq, num_heads, splits_per_batch}, mx::uint32), mx::float32);
+                const Array p_ml1 = mx::view(Array(qnan_ml.data(), {seq, num_heads, splits_per_batch}, mx::uint32), mx::float32);
+                const Array p_acc = mx::view(Array(qnan_acc.data(), {seq, num_heads, splits_per_batch, r_kv}, mx::uint32), mx::float32);
+                const Array p_out = mx::view(Array(qnan_out.data(), {seq, num_heads, r_kv}, mx::uint16), mx::bfloat16);
+                mx::eval({p_ml0, p_ml1, p_acc, p_out});
+                mx::synchronize();
+                std::set<const void*> probe_ml{
+                    static_cast<const void*>(p_ml0.data<float>()),
+                    static_cast<const void*>(p_ml1.data<float>())};
+                check(probe_ml == poisoned_ml && probe_ml.size() == 2u,
+                      "MLA splitk f32 m/l probes reuse poisoned pool addresses");
+                check(static_cast<const void*>(p_acc.data<float>()) == poisoned_acc,
+                      "MLA splitk f32 acc probe reuses poisoned pool address");
+                check(static_cast<const void*>(p_out.data<uint16_t>()) == poisoned_out,
+                      "MLA sparse bf16 out probe reuses poisoned pool address");
+            }
+            // Do NOT call clear_cache() before running candidate.
+            const uint64_t before = detail::mla_sparse_vec_dispatches;
+            Array m_got(0.0f), l_got(0.0f), a_got(0.0f);
+            const Array got = detail::run_mla_sparse_splitk_decode(
+                q_abs, q_rope, sink_f32, selected_ids, positions,
+                page_ptrs, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale,
+                &m_got, &l_got, &a_got);
+            mx::eval({m_got, l_got, a_got, got});
+            mx::synchronize();
+            check(detail::mla_sparse_vec_dispatches == before + 1u,
+                  "MLA qNaN pool test must dispatch sparse splitk vec");
+            std::set<const void*> got_ml{
+                static_cast<const void*>(m_got.data<float>()),
+                static_cast<const void*>(l_got.data<float>())};
+            check(got_ml == poisoned_ml,
+                  "MLA sparse splitk vec reuses qNaN-poisoned f32 m/l allocations");
+            check(static_cast<const void*>(a_got.data<float>()) == poisoned_acc,
+                  "MLA sparse splitk vec reuses qNaN-poisoned f32 acc allocation");
+            check(static_cast<const void*>(got.data<uint16_t>()) == poisoned_out,
+                  "MLA sparse vec reuses qNaN-poisoned bf16 output allocation");
+            check(memcmp_equal(m_got, m_ref), "MLA sparse splitk vec overwrites poisoned m_out at 0 ULP");
+            check(memcmp_equal(l_got, l_ref), "MLA sparse splitk vec overwrites poisoned l_out at 0 ULP");
+            check(memcmp_equal(a_got, a_ref), "MLA sparse splitk vec overwrites poisoned acc_out at 0 ULP");
+            check(memcmp_equal(got, ref), "MLA sparse vec overwrites poisoned bf16 output at 0 ULP");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2275,6 +3096,7 @@ int main() {
     test_ref_parity_splitk_and_nan_pool();
     test_hca_q_rms_norm_bits_and_guards();
     test_fused_vha_q_rms_rope_and_gate_mul();
+    test_vec_decode_and_indexer_bk32_0ulp();
 
     mx::synchronize();
 

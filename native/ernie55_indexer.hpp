@@ -7,13 +7,27 @@
 
 #include "metal_kernel.hpp"
 #include <mlx/mlx.h>
+#include <mlx/primitives.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace vf::ernie55 {
+
+inline bool ernie55_vec_decode_enabled() {
+    // VESPERFORGE_ERNIE55_VEC_DECODE=0 disables widened BK=32 Lightning Indexer
+    // scoring and vectorized HCA/MLA decode attention kernels for comparison.
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_VEC_DECODE");
+    return value == nullptr || std::string_view(value) != "0";
+}
+
+}  // namespace vf::ernie55
 
 namespace vf::ernie55::indexer_detail {
 
@@ -22,6 +36,57 @@ using Array = mx::array;
 
 inline constexpr int kIndexerMaxPages = 16;
 inline constexpr int kRadixMaxChunks = 16;
+
+inline thread_local uint64_t indexer_bk32_dispatches = 0;
+
+inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols, int depth = 0) {
+    if (depth > 8 ||
+        a.dtype() != mx::bfloat16 ||
+        a.ndim() != 2 ||
+        a.shape(0) <= 0 ||
+        a.shape(1) != expected_cols ||
+        expected_cols <= 0 ||
+        (expected_cols % 4) != 0) {
+        return false;
+    }
+    if (a.status() != Array::unscheduled && a.data_shared_ptr() != nullptr) {
+        return a.flags().row_contiguous &&
+               a.strides(1) == 1 &&
+               (a.shape(0) == 1 || a.strides(0) == expected_cols) &&
+               (a.offset() % 8) == 0 &&
+               (reinterpret_cast<uintptr_t>(a.data<void>()) % 8u) == 0u;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Full" || op == "Concatenate" ||
+        op == "CustomKernel" || op == "AsType") {
+        return true;
+    }
+    if (op == "SliceUpdate" || op == "Contiguous" || op == "Copy") {
+        const auto& ins = a.inputs();
+        return !ins.empty() && is_bf16_vec4_aligned_2d(ins[0], expected_cols, depth + 1);
+    }
+    return false;
+}
+
+inline Array materialize_bf16_vec4_aligned_2d(const Array& p, int expected_cols) {
+    if (is_bf16_vec4_aligned_2d(p, expected_cols)) {
+        return p;
+    }
+    Array c = mx::contiguous(p);
+    mx::eval(c);
+    if (is_bf16_vec4_aligned_2d(c, expected_cols)) {
+        return c;
+    }
+    const size_t nbytes = c.nbytes();
+    auto buf = mx::allocator::malloc(nbytes);
+    if (nbytes > 0) {
+        std::memcpy(buf.buffer().raw_ptr(), c.data<void>(), nbytes);
+    }
+    return Array(std::move(buf), c.shape(), c.dtype());
+}
 
 inline Array make_i32_arr(const int32_t* data, const mx::Shape& shape) {
     size_t n = 1;
@@ -45,14 +110,150 @@ inline std::vector<Array> bind_pages(std::vector<Array> args, const std::vector<
     return args;
 }
 
+inline Array score_pages_simd_bk32(const Array& iq, const Array& u, const std::vector<Array>& page_rows_list,
+                                   const Array& old_counts, int page_rows, int batch_rows, int batch_base_idx) {
+    const int q_len = iq.shape(0), h_idx = iq.shape(1), d_idx = iq.shape(2);
+    const std::array<int32_t, 4> pvals{q_len, batch_rows, batch_base_idx, page_rows};
+    auto args = bind_pages({mx::contiguous(iq), mx::contiguous(u), old_counts, make_i32_arr(pvals.data(), {4})},
+                           page_rows_list, kIndexerMaxPages);
+    static const auto bk32_kernel = vf::metal_kernel(
+        "vf_ernie55_indexer_paged_simd_bk32",
+        paged_inputs("page", 4, {"iq", "u", "old_counts", "params"}, kIndexerMaxPages), {"keys"},
+        R"metal(
+        #include <metal_simdgroup_matrix>
+        constexpr int BK = 32, KPAD = D_IDX + 8, K_TILES = D_IDX / 8;
+        const int k_tile = int(threadgroup_position_in_grid.x) * BK, q_tile = int(threadgroup_position_in_grid.y) * BQ;
+        const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const int q_len = params[0], batch_rows = params[1], batch_base = params[2], page_rows = params[3];
+        if (k_tile >= batch_rows || q_tile >= q_len) return;
+        const int q_take = min(BQ, q_len - q_tile), k_take = min(BK, batch_rows - k_tile);
+        int max_old = 0;
+        for (int qi = 0; qi < q_take; ++qi) max_old = max(max_old, old_counts[q_tile + qi]);
+        if (batch_base + k_tile >= max_old) {
+            for (uint idx = tid; idx < uint(q_take * k_take); idx += 256u)
+                keys[size_t(q_tile + int(idx) / k_take) * uint(batch_rows) + uint(k_tile + int(idx) % k_take)] = 0xFFFFFFFFu;
+            return;
+        }
+        const device bfloat* pp[16] = {page0,page1,page2,page3,page4,page5,page6,page7,page8,page9,page10,page11,page12,page13,page14,page15};
+        threadgroup bfloat k_shared[BK * KPAD];
+        for (int idx = int(tid); idx < BK * (D_IDX / 4); idx += 256) {
+            const int r = idx / (D_IDX / 4), d = (idx % (D_IDX / 4)) * 4;
+            vec<bfloat, 4> v = vec<bfloat, 4>(bfloat(0.0f));
+            if (r < k_take) {
+                const int rb = k_tile + r;
+                v = *(const device vec<bfloat, 4>*)(pp[rb / page_rows] + size_t(rb % page_rows) * uint(D_IDX) + uint(d));
+            }
+            *(threadgroup vec<bfloat, 4>*)(&k_shared[r * KPAD + d]) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint fr = ((lane >> 2) & 4u) + ((lane >> 1) & 3u), fc = (((lane >> 2) & 2u) | (lane & 1u)) * 2u;
+        threadgroup float hw[H_IDX][BK];
+        for (int qi = 0; qi < q_take; ++qi) {
+            const int t = q_tile + qi, old_cnt = old_counts[t];
+            if (batch_base + k_tile >= old_cnt) {
+                if (tid < uint(k_take)) keys[size_t(t) * uint(batch_rows) + uint(k_tile + int(tid))] = 0xFFFFFFFFu;
+                continue;
+            }
+            for (int hb = int(sg) * 8; hb < H_IDX; hb += 64) {
+                const int h = hb + int(fr);
+                const bool valid_h = h < H_IDX;
+                const device T* qr = iq + (size_t(t) * uint(H_IDX) + uint(valid_h ? h : 0)) * uint(D_IDX);
+                float2 q_reg[K_TILES];
+                for (int tile = 0; tile < K_TILES; ++tile) {
+                    const int kd_q = tile * 8 + int(fc);
+                    q_reg[tile] = valid_h ? float2(float(qr[kd_q]), float(qr[kd_q + 1])) : float2(0.0f);
+                }
+                const float uw = valid_h ? u[size_t(t) * uint(H_IDX) + uint(h)] : 0.0f;
+                for (int kb = 0; kb < 4; ++kb) {
+                    const int k0 = kb * 8;
+                    if (k0 >= k_take) break;
+                    simdgroup_matrix<float, 8, 8> acc(0.0f);
+                    for (int tile = 0; tile < K_TILES; ++tile) {
+                        const int kd_k = tile * 8 + int(fr);
+                        const float2 kv = float2(float(k_shared[(k0 + int(fc)) * KPAD + kd_k]),
+                                                 float(k_shared[(k0 + int(fc) + 1) * KPAD + kd_k]));
+                        simdgroup_matrix<float, 8, 8> km, qm;
+                        reinterpret_cast<thread float2&>(km.thread_elements()) = kv;
+                        reinterpret_cast<thread float2&>(qm.thread_elements()) = q_reg[tile];
+                        simdgroup_multiply_accumulate(acc, qm, km, acc);
+                    }
+                    if (valid_h) {
+                        const float2 d0 = reinterpret_cast<thread float2&>(acc.thread_elements());
+                        hw[h][k0 + int(fc)] = max(0.0f, d0[0]) * uw;
+                        hw[h][k0 + int(fc) + 1] = max(0.0f, d0[1]) * uw;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < uint(k_take)) {
+                const int col = k_tile + int(tid);
+                uint ok = 0xFFFFFFFFu;
+                if (batch_base + col < old_cnt) {
+                    float sum = 0.0f;
+                    for (int h = 0; h < H_IDX; ++h) sum += hw[h][tid];
+                    if (!metal::isnan(sum)) {
+                        if (sum == 0.0f) sum = 0.0f;
+                        const uint bits = as_type<uint>(sum);
+                        ok = ~((bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u));
+                    }
+                }
+                keys[size_t(t) * uint(batch_rows) + uint(col)] = ok;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        )metal");
+    const int bq = (q_len >= 4) ? 4 : q_len;
+    ++indexer_bk32_dispatches;
+    return bk32_kernel(args, {{q_len, batch_rows}}, {mx::uint32},
+                       {((batch_rows + 31) / 32) * 256, (q_len + bq - 1) / bq, 1}, {256, 1, 1},
+                       {{"T", iq.dtype()}, {"H_IDX", h_idx}, {"D_IDX", d_idx}, {"BQ", bq}}, std::nullopt, false, {})[0];
+}
+
 inline Array score_pages_simd(const Array& iq, const Array& u, const std::vector<Array>& page_rows_list,
                               const Array& old_counts, int page_rows, int batch_rows, int batch_base_idx) {
     const int q_len = iq.shape(0), h_idx = iq.shape(1), d_idx = iq.shape(2);
     if (q_len == 0) return mx::zeros({0, batch_rows}, mx::uint32);
+    if (batch_rows == 0) return mx::zeros({q_len, 0}, mx::uint32);
     if ((d_idx % 8) != 0) throw std::invalid_argument("indexer d_idx must be a multiple of 8");
+    if (page_rows <= 0) throw std::invalid_argument("indexer page_rows must be positive");
+    if (page_rows_list.empty()) throw std::invalid_argument("indexer page_rows_list must not be empty");
+    if (static_cast<int64_t>(batch_rows) > static_cast<int64_t>(page_rows_list.size()) * page_rows) {
+        throw std::invalid_argument("indexer batch_rows exceeds page_rows_list capacity");
+    }
+    for (size_t i = 0; i < page_rows_list.size(); ++i) {
+        const int64_t rem = static_cast<int64_t>(batch_rows) - static_cast<int64_t>(i) * page_rows;
+        const int64_t min_rows = std::max<int64_t>(0, std::min<int64_t>(page_rows, rem));
+        if (page_rows_list[i].ndim() != 2 || page_rows_list[i].shape(0) < min_rows ||
+            page_rows_list[i].shape(1) != d_idx) {
+            throw std::invalid_argument("indexer page row capacity is shorter than batch_rows");
+        }
+    }
+    bool use_bk32 = ernie55_vec_decode_enabled() &&
+                    mx::default_device() == mx::Device::gpu &&
+                    h_idx > 0 &&
+                    d_idx > 0 && d_idx <= 128 &&
+                    page_rows_list.size() <= static_cast<size_t>(kIndexerMaxPages) &&
+                    (static_cast<size_t>(h_idx) * 32u * sizeof(float) +
+                     32u * static_cast<size_t>(d_idx + 8) * 2u <= 28672u);
+    if (use_bk32) {
+        for (const Array& p : page_rows_list) {
+            if (!is_bf16_vec4_aligned_2d(p, d_idx)) {
+                use_bk32 = false;
+                break;
+            }
+        }
+    }
+    if (use_bk32) {
+        return score_pages_simd_bk32(iq, u, page_rows_list, old_counts, page_rows, batch_rows, batch_base_idx);
+    }
+    std::vector<Array> safe_pages;
+    safe_pages.reserve(page_rows_list.size());
+    for (const Array& p : page_rows_list) {
+        safe_pages.push_back(materialize_bf16_vec4_aligned_2d(p, d_idx));
+    }
     const std::array<int32_t, 4> pvals{q_len, batch_rows, batch_base_idx, page_rows};
     auto args = bind_pages({mx::contiguous(iq), mx::contiguous(u), old_counts, make_i32_arr(pvals.data(), {4})},
-                           page_rows_list, kIndexerMaxPages);
+                           safe_pages, kIndexerMaxPages);
     static const auto simd_kernel = vf::metal_kernel(
         "vf_ernie55_indexer_paged_simd",
         paged_inputs("page", 4, {"iq", "u", "old_counts", "params"}, kIndexerMaxPages), {"keys"},

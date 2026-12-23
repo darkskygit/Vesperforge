@@ -140,6 +140,12 @@ eight-row tiled mHC prefill mixing, HCA query RMSNorm with forward RoPE,
 attention output gate sigmoid multiplication, and MoE routed-plus-shared
 post-combine at 0-ULP parity with the unfused path.
 `VESPERFORGE_ERNIE55_FUSED_OPS=0` disables all five fused kernels for comparison.
+Widened `BK=32` Lightning Indexer scoring (`score_pages_simd_bk32`) and
+`vec<bfloat, 4>` tile-loaded HCA Split-K, HCA SWA merge, and MLA sparse Split-K
+decode attention kernels run by default on aligned GPU buffers at 0-ULP parity
+with the stock decode kernels. `VESPERFORGE_ERNIE55_VEC_DECODE=0` disables
+those vectorized decode kernels and falls back to the stock kernels for
+comparison.
 
 DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
 take up to four lanes and size their chunks by the lanes in the step:
