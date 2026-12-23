@@ -1171,13 +1171,13 @@ pub(crate) async fn start(
 ) -> Result<Execution> {
     let (model_id, stops) = select_model(&app, &mut request)?;
     let guard = CancelOnDrop(token.clone());
-    let admission = app.acquire_preparation(&token).await?;
     let revision = app.text.checkpoint_revision(&model_id);
     if revision.is_some() {
         app.device
-            .validate_model_request(model_id.clone(), Memory::default())
+            .validate_model_request(model_id.clone(), Memory::default(), &token)
             .await?;
     }
+    let admission = app.acquire_preparation(&token).await?;
     let sampled_revision = app.text.checkpoint_revision(&model_id);
     let Resolved { text: mut core_request, weights_digest, previous_ephemeral, history_bytes, input_bytes } =
         resolve(&app, &mut request, &model_id, last, HistoryAccess::Use).await?;

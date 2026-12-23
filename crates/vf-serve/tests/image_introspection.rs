@@ -163,7 +163,7 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
     }
     let config = Config::parse_toml(&settings).unwrap_or_else(|fault| panic!("{}", fault.message));
     let registry = ModelRegistry::from_config(&config).unwrap();
-    let mut images = NativeImages::load(None, Default::default()).unwrap();
+    let mut images = NativeImages::load(None, [("up".into(), up.clone())].into()).unwrap();
     for spec in registry.specs() {
         if spec.family == "moss-image" {
             images
@@ -366,6 +366,60 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
     .await;
     assert_eq!(invalid_key["valid"], false);
     assert_eq!(invalid_key["issues"][0]["pointer"], "/idempotency_key");
+
+    // A plan reads a checkpoint that changed on disk and leaves the served model as it is.
+    let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let requests = [
+        json!({"model": "anima", "prompt": "test test test", "negative_prompt": "test", "size": "32x32", "cfg": 1}),
+        json!({"model": "moss-image", "prompt": "test test test", "size": "256x256"}),
+        json!({"model": "up", "operation": "upscale", "input": pixel}),
+    ];
+    let served = get(&client, &base, "/v1/models").await;
+    let mut before = Vec::new();
+    for request in &requests {
+        before.push(plan(&client, &base, request.clone()).await);
+    }
+    fs::write(
+        &tokenizer,
+        json!({
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": {"[UNK]":0,"test":1}, "unk_token":"[UNK]"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    File::options().write(true).open(&up).unwrap().set_len(128 << 20).unwrap();
+    for (request, before) in requests.iter().zip(&before) {
+        let after = plan(&client, &base, request.clone()).await;
+        assert_eq!(before["valid"], true, "{before}");
+        assert_eq!(after["valid"], true, "{after}");
+        assert_ne!(before["effective"]["weights_digest"], after["effective"]["weights_digest"]);
+        if request["model"] == "up" {
+            assert_eq!(before["estimated_memory"]["wired_bytes"], 128 << 20);
+            assert_eq!(after["estimated_memory"]["wired_bytes"], 256 << 20);
+        } else {
+            let tokens = |report: &Value| report["effective"]["prompt_tokens"].as_u64().unwrap();
+            assert!(tokens(&after) < tokens(before), "{before} {after}");
+        }
+    }
+    assert_eq!(get(&client, &base, "/v1/models").await, served);
+
+    // The upscale stage of a pipeline is charged for the lane of the new checkpoint. The lane
+    // of the served one would fit the budget.
+    let grown = 32 * GIB - (128 << 20);
+    File::options().write(true).open(&up).unwrap().set_len(grown).unwrap();
+    assert!(2 * grown + (128 << 20) <= budget().policy_cap_bytes);
+    assert!(2 * grown + (512 << 20) > budget().policy_cap_bytes);
+    let mut request = requests[1].clone();
+    assert_eq!(plan(&client, &base, request.clone()).await["valid"], true);
+    request["post_processors"] = json!([{"type": "upscale", "weights": "up"}]);
+    let report = plan(&client, &base, request.clone()).await;
+    assert_eq!(report["valid"], false, "{report}");
+    assert_eq!(report["issues"][0]["code"], "request_too_large_for_model", "{report}");
+    assert_eq!(report["issues"][0]["pointer"], "/model");
+    let refused = client.post(format!("{base}{JOBS}")).json(&request).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.json::<Value>().await.unwrap()["error"]["code"], "request_too_large_for_model");
     assert_eq!(job_count(&db), 0);
     assert_eq!(app.device.active_lanes(), 0);
     assert!(

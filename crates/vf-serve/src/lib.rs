@@ -223,6 +223,8 @@ impl App {
         }
     }
 
+    /// Take a permit for host preparation. Never hold it while waiting for the device thread,
+    /// or a long device step delays requests that need only host work.
     pub(crate) async fn acquire_preparation(
         &self,
         cancel: &CancellationToken,

@@ -155,6 +155,18 @@ impl ModelSlot {
         self.active_lanes == 0 && self.admitted_inflight == 0
     }
 
+    /// Whether the slot can take over a checkpoint that changed on disk: no device state
+    /// depends on the old one, or only an idle staged device that reloads per request.
+    pub(crate) fn checkpoint_refreshable(&self) -> bool {
+        match self.state {
+            SlotState::Cold | SlotState::FailedPermanent { .. } | SlotState::FailedTransient { .. } => true,
+            SlotState::Loaded { draining_for_evict: false, .. } => {
+                self.effective_residency == ResidencyMode::StagedStreaming && self.is_idle()
+            }
+            _ => false,
+        }
+    }
+
     pub fn reserved_memory(&self) -> Memory {
         match self.state {
             SlotState::Loading {
@@ -350,6 +362,163 @@ impl HostMemory for Snapshots {
 
     fn pause_snapshots(&mut self, paused: bool) {
         vesperforge::context_store::memory::set_paused_all(paused);
+    }
+}
+
+/// The request envelope check and its inputs. The engine checks with its own state. The
+/// coordinator publishes a copy after each change, so a plan can check without the device thread.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestEnvelopes {
+    pub(crate) budget: DualGateBudget,
+    models: BTreeMap<String, ModelEnvelope>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelEnvelope {
+    pub(crate) spec: Arc<ModelSpec>,
+    residency: ResidencyMode,
+    load: Memory,
+    /// Why this checkpoint can never load under the budget.
+    rejected: Option<String>,
+    refreshable: bool,
+}
+
+impl ModelEnvelope {
+    pub(crate) fn staged(&self) -> bool {
+        self.residency == ResidencyMode::StagedStreaming
+    }
+}
+
+pub(crate) struct EnvelopeDenied {
+    pub(crate) fault: Fault,
+    /// The checkpoint can never load under the budget, whatever the request.
+    permanent: bool,
+}
+
+impl From<Fault> for EnvelopeDenied {
+    fn from(fault: Fault) -> Self {
+        Self { fault, permanent: false }
+    }
+}
+
+impl RequestEnvelopes {
+    pub(crate) fn get(&self, model_id: &str) -> Option<&ModelEnvelope> {
+        self.models.get(model_id)
+    }
+
+    /// Take over a checkpoint that changed on disk in this copy only. Returns whether it changed.
+    pub(crate) fn refresh_from_disk(&mut self, registry: &ModelRegistry, model_id: &str) -> Result<bool> {
+        let Some(model) = self.models.get_mut(model_id).filter(|model| model.refreshable) else {
+            return Ok(false);
+        };
+        let Some(spec) = registry.inspect_checkpoint_change(&model.spec)? else {
+            return Ok(false);
+        };
+        let residency = spec.effective_residency_mode(&self.budget);
+        let same_weights = spec.weights_digest == model.spec.weights_digest;
+        *model = ModelEnvelope {
+            residency,
+            // Calibration and a permanent rejection belong to one weights digest.
+            load: match residency {
+                ResidencyMode::StagedStreaming => Memory::default(),
+                _ if same_weights => model.load.max(spec.load_peak_memory()),
+                _ => spec.load_peak_memory(),
+            },
+            rejected: model.rejected.take().filter(|_| same_weights),
+            refreshable: true,
+            spec: Arc::new(spec),
+        };
+        Ok(true)
+    }
+
+    pub(crate) fn check(&self, model_id: &str, lane_memory: Memory) -> std::result::Result<(), EnvelopeDenied> {
+        let Some(model) = self.models.get(model_id) else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Model `{model_id}` is not configured"),
+            ).into());
+        };
+        let spec = &model.spec;
+        if !spec.estimate_available {
+            return Err(Fault::new(
+                "estimate_unavailable",
+                format!("Memory estimate is unavailable for model `{model_id}`"),
+            ).into());
+        }
+        let too_large = |message| EnvelopeDenied {
+            fault: Fault::new("model_too_large", message),
+            permanent: true,
+        };
+        if let Some(reason) = &model.rejected {
+            return Err(too_large(reason.clone()));
+        }
+        let cap_wired = self.budget.metal_cap_bytes;
+        let cap_peak = self.budget.policy_cap_bytes;
+        let staged = model.staged();
+        // 1. Model lower bound or cold load envelope alone exceeds hardware or policy cap:
+        //    negative-cache per digest so Cold models never hang until queue_timeout.
+        let (min, floor) = if staged {
+            let run = spec.image_lane_memory(ResidencyMode::StagedStreaming);
+            (run, run)
+        } else {
+            (spec.min_memory(), spec.min_memory().max(model.load))
+        };
+        if floor.wired > cap_wired || floor.peak > cap_peak {
+            return Err(too_large(format!(
+                "Model `{model_id}` load footprint exceeds configured memory budget"
+            )));
+        }
+        // Check static pinned floor so an unusable staged model cannot report loadable.
+        let mut pinned_wired = 0u64;
+        let mut pinned_peak = 0u64;
+        let mut pinned_ids = Vec::new();
+        for (id, other) in &self.models {
+            if id != model_id && other.spec.pinned && !other.staged() {
+                pinned_wired = pinned_wired.saturating_add(other.spec.min_wired_bytes);
+                pinned_peak = pinned_peak.saturating_add(other.spec.min_peak_bytes);
+                pinned_ids.push(id.as_str());
+            }
+        }
+        if staged
+            && (pinned_wired.saturating_add(floor.wired) > cap_wired
+                || pinned_peak.saturating_add(floor.peak) > cap_peak)
+        {
+            return Err(too_large(format!(
+                "Model `{model_id}` staged footprint cannot fit alongside pinned models: {}",
+                pinned_ids.join(", ")
+            )));
+        }
+        // 2. Request lane increment makes `min_model + req_lane > cap`: reject only this request
+        //    without poisoning the model slot or evicting any resident model.
+        let combined = if staged {
+            min.max(lane_memory)
+        } else {
+            Memory {
+                wired: min.wired.saturating_add(lane_memory.wired),
+                peak: min.peak.saturating_add(lane_memory.peak),
+            }
+        };
+        if combined.wired > cap_wired || combined.peak > cap_peak {
+            return Err(Fault::new(
+                "request_too_large_for_model",
+                format!(
+                    "Request context for `{model_id}` exceeds remaining budget above model minimum"
+                ),
+            ).into());
+        }
+        // 3. Pinned models reserve a non-evictable floor.
+        if pinned_wired.saturating_add(combined.wired) > cap_wired
+            || pinned_peak.saturating_add(combined.peak) > cap_peak
+        {
+            return Err(Fault::new(
+                "pinned_budget_exceeded",
+                format!(
+                    "Request for `{model_id}` cannot fit alongside pinned models: {}",
+                    pinned_ids.join(", ")
+                ),
+            ).into());
+        }
+        Ok(())
     }
 }
 
@@ -640,7 +809,11 @@ impl AdmissionEngine {
 
     /// Validate that a model's envelope and request lane increment can fit in the budget.
     pub fn validate_envelope(&mut self, model_id: &str, lane_memory: Memory) -> Result<()> {
-        self.validate_request_envelope(model_id, lane_memory)
+        self.validate_request_envelope(model_id, self.request_lane_memory(model_id, lane_memory))
+    }
+
+    fn request_lane_memory(&self, model_id: &str, requested: Memory) -> Memory {
+        self.slots.get(model_id).map_or(requested, |slot| slot.spec.request_lane_memory(requested))
     }
 
     pub fn slot(&self, model_id: &str) -> Option<&ModelSlot> {
@@ -739,7 +912,8 @@ impl AdmissionEngine {
             .collect()
     }
 
-    /// Replace a model spec and report whether to drop its idle staged device.
+    /// Replace a model spec, charge its queued requests by it and report whether to drop its idle
+    /// staged device.
     pub fn update_spec(&mut self, spec: Arc<ModelSpec>) -> bool {
         let mut drop_staged_device = false;
         if let Some(slot) = self.slots.get_mut(&spec.id) {
@@ -753,6 +927,9 @@ impl AdmissionEngine {
             }
             slot.effective_residency = spec.effective_residency_mode(&self.config.budget);
             slot.spec = spec.clone();
+        }
+        for entry in self.queues.get_mut(&spec.id).into_iter().flatten() {
+            entry.lane_memory = spec.request_lane_memory(entry.lane_memory);
         }
         self.registry.insert_or_replace((*spec).clone());
         drop_staged_device
@@ -794,121 +971,36 @@ impl AdmissionEngine {
 
     /// Static fast-fail check before queuing or evicting any warm model.
     fn validate_request_envelope(&mut self, model_id: &str, lane_memory: Memory) -> Result<()> {
-        let Some(slot) = self.slots.get(model_id) else {
-            return Err(Fault::new(
-                "model_not_found",
-                format!("Model `{model_id}` is not configured"),
-            ));
-        };
-        let spec = slot.spec.clone();
-        let effective_residency = slot.effective_residency;
-        if !spec.estimate_available {
-            return Err(Fault::new(
-                "estimate_unavailable",
-                format!("Memory estimate is unavailable for model `{model_id}`"),
-            ));
-        }
-        if let SlotState::FailedPermanent {
-            weights_digest,
-            reason,
-        } = &slot.state
-            && weights_digest == &spec.weights_digest
-        {
-            return Err(Fault::new("model_too_large", reason.clone()));
-        }
-        let cap_wired = self.config.budget.metal_cap_bytes;
-        let cap_peak = self.config.budget.policy_cap_bytes;
-        let staged = effective_residency == ResidencyMode::StagedStreaming;
-        // 1. Model lower bound or cold load envelope alone exceeds hardware or policy cap:
-        //    negative-cache per digest so Cold models never hang until queue_timeout.
-        let (model_floor_wired, model_floor_peak, model_min_wired, model_min_peak) = if staged {
-            let min_run = spec.image_lane_memory(ResidencyMode::StagedStreaming);
-            (min_run.wired, min_run.peak, min_run.wired, min_run.peak)
-        } else {
-            let env = self.load_envelope(&spec);
-            (
-                spec.min_wired_bytes.max(env.wired),
-                spec.min_peak_bytes.max(env.peak),
-                spec.min_wired_bytes,
-                spec.min_peak_bytes,
-            )
-        };
-        if model_floor_wired > cap_wired || model_floor_peak > cap_peak {
-            let msg = format!(
-                "Model `{model_id}` load footprint exceeds configured memory budget"
-            );
-            if let Some(slot) = self.slots.get_mut(model_id) {
-                slot.state = SlotState::FailedPermanent {
-                    weights_digest: spec.weights_digest.clone(),
-                    reason: msg.clone(),
-                };
-            }
-            return Err(Fault::new("model_too_large", msg));
-        }
-        // Check static pinned floor so an unusable staged model cannot report loadable.
-        let mut pinned_wired = 0u64;
-        let mut pinned_peak = 0u64;
-        let mut pinned_ids = Vec::new();
-        for (id, other) in &self.slots {
-            if id != model_id
-                && other.spec.pinned
-                && other.effective_residency != ResidencyMode::StagedStreaming
+        self.request_envelopes().check(model_id, lane_memory).map_err(|denied| {
+            if denied.permanent
+                && let Some(slot) = self.slots.get_mut(model_id)
             {
-                pinned_wired = pinned_wired.saturating_add(other.spec.min_wired_bytes);
-                pinned_peak = pinned_peak.saturating_add(other.spec.min_peak_bytes);
-                pinned_ids.push(id.clone());
-            }
-        }
-        if staged
-            && (pinned_wired.saturating_add(model_floor_wired) > cap_wired
-                || pinned_peak.saturating_add(model_floor_peak) > cap_peak)
-        {
-            let msg = format!(
-                "Model `{model_id}` staged footprint cannot fit alongside pinned models: {}",
-                pinned_ids.join(", ")
-            );
-            if let Some(slot) = self.slots.get_mut(model_id) {
                 slot.state = SlotState::FailedPermanent {
-                    weights_digest: spec.weights_digest.clone(),
-                    reason: msg.clone(),
+                    weights_digest: slot.spec.weights_digest.clone(),
+                    reason: denied.fault.message.clone(),
                 };
             }
-            return Err(Fault::new("model_too_large", msg));
-        }
-        // 2. Request lane increment makes `min_model + req_lane > cap`: reject only this request
-        //    without poisoning the model slot or evicting any resident model.
-        let (combined_wired, combined_peak) = if staged {
-            (
-                model_min_wired.max(lane_memory.wired),
-                model_min_peak.max(lane_memory.peak),
-            )
-        } else {
-            (
-                model_min_wired.saturating_add(lane_memory.wired),
-                model_min_peak.saturating_add(lane_memory.peak),
-            )
-        };
-        if combined_wired > cap_wired || combined_peak > cap_peak {
-            return Err(Fault::new(
-                "request_too_large_for_model",
-                format!(
-                    "Request context for `{model_id}` exceeds remaining budget above model minimum"
-                ),
-            ));
-        }
-        // 3. Pinned models reserve a non-evictable floor.
-        if pinned_wired.saturating_add(combined_wired) > cap_wired
-            || pinned_peak.saturating_add(combined_peak) > cap_peak
-        {
-            return Err(Fault::new(
-                "pinned_budget_exceeded",
-                format!(
-                    "Request for `{model_id}` cannot fit alongside pinned models: {}",
-                    pinned_ids.join(", ")
-                ),
-            ));
-        }
-        Ok(())
+            denied.fault
+        })
+    }
+
+    /// Copy what the request envelope check reads, so a caller can run it off the device thread.
+    pub(crate) fn request_envelopes(&self) -> RequestEnvelopes {
+        let models = self.slots.iter().map(|(id, slot)| {
+            let rejected = match &slot.state {
+                SlotState::FailedPermanent { weights_digest, reason }
+                    if weights_digest == &slot.spec.weights_digest => Some(reason.clone()),
+                _ => None,
+            };
+            (id.clone(), ModelEnvelope {
+                spec: slot.spec.clone(),
+                residency: slot.effective_residency,
+                load: self.load_envelope(&slot.spec),
+                rejected,
+                refreshable: slot.checkpoint_refreshable(),
+            })
+        }).collect();
+        RequestEnvelopes { budget: self.config.budget, models }
     }
 
     /// Enqueue a request after Phase A preparation has completed and released its permit.
@@ -932,7 +1024,8 @@ impl AdmissionEngine {
         now_ms: u64,
         mut os_available_bytes: u64,
     ) -> Result<(u64, Vec<Action>)> {
-        self.validate_request_envelope(&request.model_id, request.lane_memory)?;
+        let lane_memory = self.request_lane_memory(&request.model_id, request.lane_memory);
+        self.validate_request_envelope(&request.model_id, lane_memory)?;
         if self.queued_count >= self.config.max_queued
             || self.queued_bytes.saturating_add(request.payload_bytes) > self.config.max_queue_bytes
         {
@@ -947,7 +1040,7 @@ impl AdmissionEngine {
         let entry = QueueEntry {
             ticket_id,
             model_id: request.model_id.clone(),
-            lane_memory: request.lane_memory,
+            lane_memory,
             payload_bytes: request.payload_bytes,
             enqueued_at_ms: request.enqueued_at_ms,
             aging_at_ms,
@@ -1209,6 +1302,48 @@ impl AdmissionEngine {
     fn expire_deadlines(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
         self.expire_timeouts(now_ms, actions);
         self.expire_orphan_loads(now_ms, actions);
+    }
+
+    /// Reject the queued requests that can never run on a checkpoint that changed after they
+    /// entered the queue. A load that no request waits for ends too. An error means that the model
+    /// itself does not fit.
+    pub(crate) fn reject_unfit_requests(
+        &mut self,
+        model_id: &str,
+        now_ms: u64,
+        mut os_available_bytes: u64,
+    ) -> Result<Vec<Action>> {
+        let envelopes = self.request_envelopes();
+        let mut actions = Vec::new();
+        let queue = self.queues.entry(model_id.to_owned()).or_default();
+        let mut i = 0;
+        while i < queue.len() {
+            match envelopes.check(model_id, queue[i].lane_memory) {
+                Ok(()) => i += 1,
+                Err(denied) if denied.permanent => return Err(denied.fault),
+                Err(denied) => {
+                    let entry = queue.remove(i).unwrap();
+                    self.queued_count -= 1;
+                    self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                    actions.push(Action::Reject {
+                        ticket_id: entry.ticket_id,
+                        code: denied.fault.code,
+                        message: denied.fault.message,
+                        retryable: false,
+                        retry_after_seconds: None,
+                        stage: FaultStage::QueueWait,
+                    });
+                }
+            }
+        }
+        if !actions.is_empty() {
+            if queue.is_empty() {
+                self.os_unsolvable_watch.remove(model_id);
+            }
+            self.check_orphan_load(model_id, now_ms, &mut actions);
+            self.schedule(now_ms, &mut os_available_bytes, &mut actions);
+        }
+        Ok(actions)
     }
 
     /// Preserve the reservation when a checkpoint changes after scheduling.
@@ -3506,6 +3641,121 @@ mod tests {
         let loaded = &engine.snapshots()[0];
         assert_eq!(loaded.load_progress_pct, None);
         assert!(serde_json::to_value(loaded).unwrap().get("load_progress_pct").is_none());
+    }
+
+    fn upscale_engine(available: u64) -> AdmissionEngine {
+        let config = crate::config::Config::parse_toml(
+            "[models.up]\npath = \"/example/up\"\nkind = \"upscale\"\nlane_wired_bytes = 67108864\n",
+        ).unwrap();
+        AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: available,
+                    policy_cap_bytes: available,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 4,
+                max_queue_bytes: 1024,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        ).unwrap()
+    }
+
+    fn upscale_request(engine: &AdmissionEngine) -> QueueRequest {
+        QueueRequest {
+            model_id: "up".into(),
+            lane_memory: engine.slots["up"].spec.image_lane_memory(ResidencyMode::ResidentDit),
+            payload_bytes: 1,
+            enqueued_at_ms: 0,
+        }
+    }
+
+    /// Replace the checkpoint and return the lane memory of the new one.
+    fn replace_upscale_checkpoint(engine: &mut AdmissionEngine, lane_wired: u64) -> Memory {
+        let mut spec = (*engine.slots["up"].spec).clone();
+        spec.weights_digest = "replaced".into();
+        spec.lane_base_bytes = lane_wired;
+        let lane = spec.image_lane_memory(ResidencyMode::ResidentDit);
+        engine.update_spec(Arc::new(spec));
+        lane
+    }
+
+    #[test]
+    fn an_upscale_grant_charges_the_lane_of_the_current_checkpoint() {
+        let available = 4 << 30;
+        let mut engine = upscale_engine(available);
+        let request = upscale_request(&engine);
+        let stale = request.lane_memory;
+        let current = replace_upscale_checkpoint(&mut engine, 128 << 20);
+
+        let (_, load) = engine.enqueue(request, 0, available).unwrap();
+        let [Action::StartLoad { generation, op_id, .. }] = load.as_slice() else {
+            panic!("expected model load");
+        };
+        let (_, admitted) = engine.on_load_complete("up", *generation, *op_id, 1024, 1024, 1, 1, available);
+        let [Action::Admit(grant)] = admitted.as_slice() else {
+            panic!("expected admission");
+        };
+        assert_ne!(stale, current);
+        assert_eq!(grant.lane_memory, current);
+        assert_eq!(engine.stats().reserved_lane_wired, current.wired);
+        assert_eq!(engine.stats().reserved_lane_peak, current.peak);
+    }
+
+    #[test]
+    fn queued_upscale_requests_follow_a_checkpoint_that_changes_before_the_load() {
+        let available = 4 << 30;
+        for (lane_wired, fits, manual) in [(128 << 20, true, false), (2 << 30, false, false), (2 << 30, false, true)] {
+            let mut engine = upscale_engine(available);
+            let request = upscale_request(&engine);
+            let mut started = Vec::new();
+            if manual {
+                started = engine.request_manual_load("up", 0, available).unwrap();
+            }
+            let mut tickets = Vec::new();
+            for _ in 0..2 {
+                let (ticket, actions) = engine.enqueue(request.clone(), 0, available).unwrap();
+                tickets.push(ticket);
+                started.extend(actions);
+            }
+            let [Action::StartLoad { generation, op_id, .. }] = started.as_slice() else {
+                panic!("expected one model load, got {started:?}");
+            };
+            let (generation, op_id) = (*generation, *op_id);
+
+            let current = replace_upscale_checkpoint(&mut engine, lane_wired);
+            assert_ne!(request.lane_memory, current);
+            let actions = engine.reject_unfit_requests("up", 1, available).unwrap();
+            let rejected: Vec<_> = actions.iter().filter_map(|action| match action {
+                Action::Reject { ticket_id, code: "request_too_large_for_model", retryable: false, .. } => Some(*ticket_id),
+                _ => None,
+            }).collect();
+            assert_eq!(rejected, if fits { Vec::new() } else { tickets });
+            let aborted = matches!(actions.last(), Some(Action::AbortLoad { .. }));
+            assert_eq!(actions.len(), rejected.len() + usize::from(aborted), "{actions:?}");
+            assert_eq!(aborted, !fits && !manual, "a manual load needs no request");
+            assert_eq!(engine.is_current_load("up", generation, op_id), !aborted);
+            let queued = if fits { 2 } else { 0 };
+            assert_eq!((engine.stats().queued_requests, engine.stats().queued_bytes), (queued, queued));
+            if aborted {
+                assert_eq!(engine.stats().reserved_model_wired, 0);
+                continue;
+            }
+
+            engine.refresh_load_reservation("up", 1, available).unwrap();
+            let (_, admitted) = engine.on_load_complete("up", generation, op_id, 1024, 1024, 2, 2, available);
+            assert_eq!(admitted.len(), queued);
+            for action in &admitted {
+                let Action::Admit(grant) = action else {
+                    panic!("expected admission, got {action:?}");
+                };
+                assert_eq!(grant.lane_memory, current);
+            }
+            assert_eq!(engine.stats().reserved_lane_wired, current.wired * queued as u64);
+            assert_eq!(engine.stats().reserved_lane_peak, current.peak * queued as u64);
+        }
     }
 
     #[test]

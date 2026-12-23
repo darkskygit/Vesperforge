@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use vesperforge::text_engine::Device;
 
 use crate::admission::{
-    Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, HostMemory, QueueRequest, Shortfall, SlotState,
+    Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, HostMemory, ModelSlot, QueueRequest,
+    RequestEnvelopes, Shortfall,
 };
 use crate::backend::{Fault, ImageDevice, Memory, Result};
 use crate::governor::{DualGateBudget, WorkClass};
@@ -93,11 +94,13 @@ enum Submission {
     },
     RefreshCheckpoint {
         model_id: String,
+        permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Result<()>>,
     },
     ValidateEnvelope {
         model_id: String,
         lane_memory: Memory,
+        permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Result<()>>,
     },
     CancelTicket {
@@ -225,6 +228,8 @@ struct Shared {
     device_failed: AtomicBool,
     multi_model: bool,
     snapshots: RwLock<Vec<ModelSnapshot>>,
+    /// `None` without an admission engine.
+    envelopes: RwLock<Option<Arc<RequestEnvelopes>>>,
     pub ticks: [AtomicUsize; 4],
 }
 
@@ -595,6 +600,9 @@ pub struct Coordinator {
     tx: Option<Outbox>,
     handle: Option<std::thread::JoinHandle<()>>,
     clock: MonotonicMsFn,
+    /// Bounds the checkpoint and envelope checks sent to the device thread. A message keeps its
+    /// permit until the device takes or drops it, so clients that leave cannot grow the queue.
+    checks: Arc<Semaphore>,
 }
 
 impl Drop for Coordinator {
@@ -676,11 +684,13 @@ impl Coordinator {
         clock: MonotonicMsFn,
     ) -> std::io::Result<Self> {
         let budget = admission_config.budget;
+        let checks = Arc::new(Semaphore::new(admission_config.max_queued.clamp(1, Semaphore::MAX_PERMITS)));
         let mut engine = AdmissionEngine::new(admission_config, registry)
             .map_err(|fault| std::io::Error::other(format!("{}: {}", fault.code, fault.message)))?;
         let available: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(available);
         engine.set_host_memory(Box::new(DeviceHostMemory { available: available.clone() }));
         let initial_snapshots = engine.snapshots();
+        let initial_envelopes = Arc::new(engine.request_envelopes());
         let preload_models = engine.registry().specs().filter(|spec| spec.preload)
             .map(|spec| spec.id.clone()).collect();
         let shared = Arc::new(Shared {
@@ -692,6 +702,7 @@ impl Coordinator {
             device_failed: AtomicBool::new(false),
             multi_model: true,
             snapshots: RwLock::new(initial_snapshots),
+            envelopes: RwLock::new(Some(initial_envelopes)),
             ticks: Default::default(),
         });
         let (tx, rx) = mailbox();
@@ -720,6 +731,7 @@ impl Coordinator {
             tx: Some(tx),
             handle: Some(handle),
             clock,
+            checks,
         })
     }
 
@@ -750,6 +762,7 @@ impl Coordinator {
             device_failed: AtomicBool::new(false),
             multi_model: false,
             snapshots: RwLock::new(Vec::new()),
+            envelopes: RwLock::new(None),
             ticks: Default::default(),
         });
         let (tx, rx) = mailbox();
@@ -832,6 +845,8 @@ impl Coordinator {
                     tx: Some(tx),
                     handle: Some(handle),
                     clock: Arc::new(move || started_at.elapsed().as_millis() as u64),
+                    // A single-model device takes no checks.
+                    checks: Arc::new(Semaphore::new(0)),
                 })
             }
             Ok(Err(fault)) => {
@@ -853,6 +868,15 @@ impl Coordinator {
 
     pub fn model_snapshots(&self) -> Vec<ModelSnapshot> {
         self.shared.snapshots.read().unwrap().clone()
+    }
+
+    /// The published request envelopes, or `None` in single-model mode. Reading them never waits
+    /// for the device thread. Admission checks the envelope again with its own state.
+    pub(crate) fn request_envelopes(&self) -> Result<Option<Arc<RequestEnvelopes>>> {
+        if self.shared.multi_model && !self.ready() {
+            return Err(device_unavailable());
+        }
+        Ok(self.shared.envelopes.read().unwrap().clone())
     }
 
     pub(crate) fn models_ready(&self) -> bool {
@@ -926,26 +950,54 @@ impl Coordinator {
         self.send(Submission::Work(Box::new(factory), lease))
     }
 
-    pub(crate) async fn refresh_image_checkpoint(&self, model_id: String) -> Result<()> {
+    /// Send a check to the device thread and wait for its answer. Cancellation ends every wait.
+    async fn check_on_device(
+        &self,
+        cancel: &CancellationToken,
+        submission: impl FnOnce(OwnedSemaphorePermit, oneshot::Sender<Result<()>>) -> Submission,
+    ) -> Result<()> {
         if !self.shared.multi_model {
             return Ok(());
         }
-        let (reply, result) = oneshot::channel();
-        self.send(Submission::RefreshCheckpoint { model_id, reply })?;
-        result.await.map_err(|_| device_unavailable())?
+        let answer = async {
+            let permit = self.checks.clone().acquire_owned().await.map_err(|_| device_unavailable())?;
+            let (reply, result) = oneshot::channel();
+            self.send(submission(permit, reply))?;
+            result.await.map_err(|_| device_unavailable())?
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(request_cancelled()),
+            answer = answer => answer,
+        }
     }
 
-    pub(crate) async fn validate_model_request(&self, model_id: String, memory: Memory) -> Result<()> {
-        if !self.shared.multi_model {
-            return Ok(());
-        }
-        let (tx, rx) = oneshot::channel();
-        self.send(Submission::ValidateEnvelope {
-            model_id,
-            lane_memory: memory,
-            reply: tx,
-        })?;
-        rx.await.map_err(|_| device_unavailable())?
+    pub(crate) async fn refresh_image_checkpoint(
+        &self,
+        model_id: String,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.check_on_device(cancel, |permit, reply| Submission::RefreshCheckpoint {
+            model_id, permit, reply,
+        }).await
+    }
+
+    pub(crate) async fn validate_model_request(
+        &self,
+        model_id: String,
+        lane_memory: Memory,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.check_on_device(cancel, |permit, reply| Submission::ValidateEnvelope {
+            model_id, lane_memory, permit, reply,
+        }).await
+    }
+
+    /// Awaited submissions that the device has not taken, and free check permits.
+    #[cfg(test)]
+    pub(crate) fn device_queue(&self) -> (usize, usize) {
+        let queued = self.tx.as_ref().unwrap().awaited.load(Ordering::Relaxed);
+        (queued, self.checks.available_permits())
     }
 
     /// Reserve a text lane slot and initial memory budget in single-model mode.
@@ -1541,6 +1593,7 @@ fn run_multi(
     let refresh_shared = |engine: &AdmissionEngine| {
         shared.sync_multi_model_totals(&engine.stats());
         *shared.snapshots.write().unwrap() = engine.snapshots();
+        *shared.envelopes.write().unwrap() = Some(Arc::new(engine.request_envelopes()));
     };
 
     let refresh_checkpoint = |engine: &mut AdmissionEngine, state: &mut DeviceState, id: &str| -> Result<Arc<ModelSpec>> {
@@ -1561,16 +1614,7 @@ fn run_multi(
     };
 
     let refresh_unloaded = |engine: &mut AdmissionEngine, state: &mut DeviceState, id: &str| -> Result<()> {
-        if engine.slot(id).is_some_and(|slot| {
-            matches!(
-                slot.state,
-                SlotState::Cold
-                    | SlotState::FailedPermanent { .. }
-                    | SlotState::FailedTransient { .. }
-            ) || matches!(slot.state, SlotState::Loaded { draining_for_evict: false, .. })
-                && slot.effective_residency == crate::registry::ResidencyMode::StagedStreaming
-                && slot.is_idle()
-        }) {
+        if engine.slot(id).is_some_and(ModelSlot::checkpoint_refreshable) {
             refresh_checkpoint(engine, state, id)?;
         }
         Ok(())
@@ -1632,6 +1676,14 @@ fn run_multi(
                     }
                     let load_now_ms = (clock)();
                     let load = refresh_checkpoint(engine, state, &model_id).and_then(|spec| {
+                        queue.extend(engine.reject_unfit_requests(
+                            &model_id,
+                            load_now_ms,
+                            (shared.available)(),
+                        )?);
+                        if !engine.is_current_load(&model_id, generation, op_id) {
+                            return Ok(None);
+                        }
                         engine.refresh_load_reservation(
                             &model_id,
                             load_now_ms,
@@ -1639,10 +1691,11 @@ fn run_multi(
                         )?;
                         let loader =
                             model_loader.start_load_with_budget(&spec, &engine.budget())?;
-                        Ok((spec, loader))
+                        Ok(Some((spec, loader)))
                     });
                     match load {
-                        Ok((spec, loader)) => {
+                        Ok(None) => {}
+                        Ok(Some((spec, loader))) => {
                             let now = Instant::now();
                             state.loads.insert(
                                 model_id.clone(),
@@ -1885,14 +1938,21 @@ fn run_multi(
                     }
                 }
             }
-            Submission::RefreshCheckpoint { model_id, reply } => {
+            Submission::RefreshCheckpoint { model_id, permit: _permit, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let _ = reply.send(refresh_unloaded(engine, state, &model_id));
             }
             Submission::ValidateEnvelope {
                 model_id,
                 lane_memory,
+                permit: _permit,
                 reply,
             } => {
+                if reply.is_closed() {
+                    return;
+                }
                 let res = refresh_unloaded(engine, state, &model_id)
                     .and_then(|()| engine.validate_envelope(&model_id, lane_memory));
                 refresh_shared(engine);
@@ -2635,11 +2695,11 @@ mod tests {
         let replacement = directory.path().join("replacement");
         std::fs::File::create(&replacement).unwrap().set_len(64 << 20).unwrap();
         std::fs::rename(replacement, weights).unwrap();
-        device.refresh_image_checkpoint("moss".into()).await.unwrap();
+        device.refresh_image_checkpoint("moss".into(), &CancellationToken::new()).await.unwrap();
         assert_eq!(device.model_snapshots()[0].state, "cold");
         assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-        let error = device.validate_model_request("moss".into(), Memory { wired: capacity, peak: capacity })
+        let error = device.validate_model_request("moss".into(), Memory { wired: capacity, peak: capacity }, &CancellationToken::new())
             .await.unwrap_err();
         assert_eq!(error.code, "request_too_large_for_model");
         assert_eq!(device.model_snapshots()[0].load_count, 1);
@@ -2647,6 +2707,88 @@ mod tests {
         let refreshed = &device.model_snapshots()[0];
         assert_eq!(refreshed.resident_wired_bytes, 64 << 20);
         assert_eq!(refreshed.load_count, 2);
+    }
+
+    #[tokio::test]
+    async fn an_upscale_checkpoint_that_changes_before_the_load_recharges_the_queued_request() {
+        const GROWN: u64 = 256 << 20;
+
+        #[derive(Default)]
+        struct UpscaleLoader {
+            refreshes: AtomicUsize,
+            loads: AtomicUsize,
+        }
+
+        fn resize(weights: &std::path::Path, bytes: u64) {
+            std::fs::OpenOptions::new().write(true).open(weights).unwrap().set_len(bytes).unwrap();
+        }
+
+        impl ModelLoader for UpscaleLoader {
+            fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(IdleUpscale))
+            }
+
+            // The request enters the queue with the checkpoint of the first refresh. The weights
+            // change again before the load reads them.
+            fn refresh_spec(&self, spec: &mut ModelSpec, _: &DualGateBudget) -> Result<()> {
+                if self.refreshes.fetch_add(1, Ordering::Relaxed) == 0 {
+                    resize(&spec.path, GROWN);
+                }
+                Ok(())
+            }
+        }
+
+        struct IdleUpscale;
+
+        impl ShardLoader for IdleUpscale {
+            fn advance(&mut self) -> Result<LoadStep> {
+                Ok(LoadStep::ReadyImage { device: Box::new(IdleUpscale), resident_wired: 0, resident_peak: 0 })
+            }
+        }
+
+        impl ImageDevice for IdleUpscale {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        // The new model needs 512 MiB at its peak and its lane needs as much again.
+        for (capacity, fits) in [(1 << 30, true), ((1 << 30) - 1, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let weights = directory.path().join("up.safetensors");
+            std::fs::File::create(&weights).unwrap().set_len(64 << 20).unwrap();
+            let config = crate::config::Config::parse_toml(&format!(
+                "[models.up]\nkind = \"upscale\"\npath = {weights:?}",
+            )).unwrap();
+            let registry = ModelRegistry::from_config(&config).unwrap();
+            let stale = registry.get("up").unwrap().request_lane_memory(Memory::default());
+            let loader = Arc::new(UpscaleLoader::default());
+            let device = Coordinator::with_multi_model(
+                AdmissionConfig {
+                    budget: DualGateBudget {
+                        metal_cap_bytes: capacity, policy_cap_bytes: capacity,
+                        os_reserve_bytes: 0, max_active_lanes: 1,
+                    },
+                    max_queued: 1, max_queue_bytes: 1024, max_stall_ms: 1000,
+                },
+                Duration::from_secs(1),
+                move || capacity * 2,
+                TextOptions { stall_limit: Duration::from_secs(1) },
+                registry, loader.clone(),
+            ).unwrap();
+            resize(&weights, 65 << 20);
+            let admitted = device.admit_model("up".into(), stale, 1, None, CancellationToken::new()).await;
+            assert_eq!(loader.refreshes.load(Ordering::Relaxed), 2);
+            if fits {
+                let current = Memory { wired: GROWN, peak: 2 * GROWN };
+                assert_ne!(stale, current);
+                assert_eq!(admitted.unwrap().memory, current);
+            } else {
+                assert_eq!(admitted.err().unwrap().code, "request_too_large_for_model");
+            }
+            assert_eq!(loader.loads.load(Ordering::Relaxed), usize::from(fits));
+        }
     }
 
     #[test]
@@ -2673,6 +2815,7 @@ mod tests {
             device_failed: AtomicBool::new(false),
             multi_model: false,
             snapshots: RwLock::new(Vec::new()),
+            envelopes: RwLock::new(None),
             ticks: Default::default(),
         });
         let memory = Memory {
@@ -2754,6 +2897,7 @@ mod tests {
             device_failed: AtomicBool::new(false),
             multi_model: false,
             snapshots: RwLock::new(Vec::new()),
+            envelopes: RwLock::new(None),
             ticks: Default::default(),
         };
         assert!(shared.reserve(Memory { wired: 10, peak: 10 }, 0, true).is_ok());

@@ -3452,6 +3452,12 @@ pub struct NativeImages {
     live_specs: RwLock<BTreeMap<String, (ResidencyMode, Memory)>>,
 }
 
+/// The host state of one image model checkpoint.
+enum OpenedImage {
+    Staged(Arc<StagedImage>),
+    Moss(Arc<ConfiguredMoss>),
+}
+
 /// Unified multi-model loader dispatching text, image, and upscale loads on `vf-device`.
 pub struct NativeModelLoader {
     text: Option<Arc<NativeMultiText>>,
@@ -3620,27 +3626,25 @@ impl NativeImages {
         budget: &DualGateBudget,
     ) -> Result<()> {
         let config = entry.to_image_model_config(&spec.id)?;
-        self.replace_moss_model(spec, budget, config)?;
+        let model = Self::open_moss_model(spec, budget, config)?;
+        self.moss_models.write().unwrap().insert(spec.id.clone(), Arc::new(model));
         self.moss_entries.insert(spec.id.clone(), entry.clone());
         Ok(())
     }
 
-    fn replace_moss_model(
-        &self,
+    fn open_moss_model(
         spec: &ModelSpec,
         budget: &DualGateBudget,
         mut config: ImageModelConfig,
-    ) -> Result<()> {
+    ) -> Result<ConfiguredMoss> {
         let residency = spec.effective_residency_mode(budget);
         let lane_memory = spec.image_lane_memory(residency);
         config.lane_wired_bytes = spec.full_wired_bytes;
         config.lane_peak_bytes = spec.full_peak_bytes;
-        let model = ConfiguredMoss::open(
+        ConfiguredMoss::open(
             CatalogImageEntry { config, precision: spec.precision, residency, lane_memory },
             spec.disk_fingerprint.clone(),
-        )?;
-        self.moss_models.write().unwrap().insert(spec.id.clone(), Arc::new(model));
-        Ok(())
+        )
     }
 
     pub fn add_staged_model(
@@ -3667,16 +3671,26 @@ impl NativeImages {
         StagedImage::new(paths, entry.lora_dir.as_deref(), lane_memory, spec.disk_fingerprint.clone())
     }
 
-    fn refresh_image_spec(&self, spec: &ModelSpec, budget: &DualGateBudget) -> Result<()> {
+    /// Open the checkpoint that `spec` describes without publishing it.
+    fn open_image_model(&self, spec: &ModelSpec, budget: &DualGateBudget) -> Result<OpenedImage> {
         if let Some(entry) = self.staged_entries.get(&spec.id) {
-            let model = Self::open_staged_model(spec, entry, budget)?;
-            self.staged_models.write().unwrap().insert(spec.id.clone(), Arc::new(model));
-        } else {
-            let config = match self.moss_entries.get(&spec.id) {
-                Some(entry) => entry.to_image_model_config(&spec.id)?,
-                None => self.resolve_moss(&spec.id)?.1.config.clone(),
-            };
-            self.replace_moss_model(spec, budget, config)?;
+            return Ok(OpenedImage::Staged(Arc::new(Self::open_staged_model(spec, entry, budget)?)));
+        }
+        let config = match self.moss_entries.get(&spec.id) {
+            Some(entry) => entry.to_image_model_config(&spec.id)?,
+            None => self.resolve_moss(&spec.id)?.1.config.clone(),
+        };
+        Ok(OpenedImage::Moss(Arc::new(Self::open_moss_model(spec, budget, config)?)))
+    }
+
+    fn refresh_image_spec(&self, spec: &ModelSpec, budget: &DualGateBudget) -> Result<()> {
+        match self.open_image_model(spec, budget)? {
+            OpenedImage::Staged(model) => {
+                self.staged_models.write().unwrap().insert(spec.id.clone(), model);
+            }
+            OpenedImage::Moss(model) => {
+                self.moss_models.write().unwrap().insert(spec.id.clone(), model);
+            }
         }
         Ok(())
     }
@@ -4966,6 +4980,28 @@ impl ImageEngineBackend for NativeImages {
     }
 
     fn prepare_with_details(&self, request: ImageJob) -> Result<(PreparedImage, ImageDetails)> {
+        self.prepare_opened(request, None)
+    }
+
+    fn plan(
+        &self,
+        request: ImageJob,
+        changed: Option<(&ModelSpec, &DualGateBudget)>,
+    ) -> Result<(PreparedImage, ImageDetails)> {
+        // An upscale job opens its weights by path.
+        let opened = changed.filter(|(spec, _)| spec.kind == ModelKind::Image)
+            .map(|(spec, budget)| self.open_image_model(spec, budget)).transpose()?;
+        self.prepare_opened(request, opened)
+    }
+}
+
+impl NativeImages {
+    /// Prepare `request` against `opened`, or against the published checkpoint without it.
+    fn prepare_opened(
+        &self,
+        request: ImageJob,
+        opened: Option<OpenedImage>,
+    ) -> Result<(PreparedImage, ImageDetails)> {
         match request {
             ImageJob::Upscale {
                 model,
@@ -5119,8 +5155,11 @@ impl ImageEngineBackend for NativeImages {
                     pre_processors: Vec::new(),
                     post_processors,
                 };
-                let staged = self.staged_models.read().unwrap().get(&model).cloned();
-                if let Some(staged) = staged {
+                let opened = match opened {
+                    Some(opened) => Some(opened),
+                    None => self.staged_models.read().unwrap().get(&model).cloned().map(OpenedImage::Staged),
+                };
+                if let Some(OpenedImage::Staged(staged)) = opened {
                     let staged_images::Preparation {
                         width, height, prepared, mut details,
                         loras,
@@ -5143,7 +5182,10 @@ impl ImageEngineBackend for NativeImages {
                     ).map(|prepared| (prepared, details));
                 }
 
-                let (model_id, moss) = self.resolve_moss(&model).map_err(|fault| fault.at("/model"))?;
+                let (model_id, moss) = match opened {
+                    Some(OpenedImage::Moss(moss)) => (model, moss),
+                    _ => self.resolve_moss(&model).map_err(|fault| fault.at("/model"))?,
+                };
                 if options.steps.is_some_and(|steps| steps != MOSS_STEPS) {
                     return Err(crate::text_api::invalid("MOSS-Image requires exactly 50 steps").at("/steps"));
                 }

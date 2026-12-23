@@ -44,7 +44,11 @@ severity, code and message. For example, an unsupported adapter produces an
 error at `/loras`. Prompt truncation and an ineffective negative prompt
 produce warnings. A valid JSON request that fails validation returns HTTP
 200 with `valid: false` and the first validation error. Planning uses CPU
-preparation and creates no job.
+preparation and creates no job. It never waits for the device thread, so it
+answers while an image step runs. It checks the request against the last
+published model state. When the checkpoint of a model that can reload changed
+on disk, the plan reads the new files but leaves the served model as it is
+until a job or a load takes them over. Admission checks the memory budget again.
 
 ## Retries and progress
 

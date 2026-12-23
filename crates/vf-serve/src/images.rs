@@ -389,27 +389,9 @@ async fn run_pipeline(
     Err(Fault::internal())
 }
 
-async fn prepare(
-    app: &Arc<App>,
-    job: ImageJob,
-    cancel: &CancellationToken,
-) -> Result<(PreparedImage, ImageDetails, Memory)> {
-    let model = job_model(&job);
-    let admission = app.acquire_preparation(cancel).await?;
-    if app.registry.as_ref().is_some_and(|registry| registry.get(model).is_some()) {
-        app.device.refresh_image_checkpoint(model.to_owned()).await?;
-    }
-    let backend = app.images.clone();
-    let tracked = app.tasks.token();
-    let seed_omitted = matches!(job, ImageJob::Generate { seed: None, .. });
-    let (prepared, mut details) = tokio::task::spawn_blocking(move || {
-        let _tracked = tracked;
-        let _admission = admission;
-        backend.prepare_with_details(job)
-    })
-    .await
-    .map_err(|_| Fault::internal())??;
-    let stages = match &prepared {
+/// The model and lane memory of each device stage. A standalone run has no model.
+fn stages<'a>(app: &App, prepared: &'a PreparedImage) -> Result<Vec<(Option<&'a str>, Memory)>> {
+    Ok(match prepared {
         PreparedImage::Standalone(prepared) => vec![(None, prepared.memory)],
         PreparedImage::Device(stage) => vec![(Some(stage.model_id.as_str()), stage.memory)],
         PreparedImage::GenThenUpscale(pipeline) => {
@@ -423,46 +405,134 @@ async fn prepare(
                 .chain(pipeline.upscale_stages.iter().map(|up| (Some(up.model_id.as_str()), up.memory)))
                 .collect()
         }
-    };
-    if seed_omitted && let Some(effective) = details.effective.as_object_mut() {
-        effective.remove("seed");
+    })
+}
+
+/// Check a stage that no admission engine owns against the configured budget.
+fn check_configured_budget(app: &App, memory: Memory) -> Result<()> {
+    if app.config.metal_cap_bytes.is_some_and(|cap| memory.wired > cap)
+        || app.config.policy_cap_bytes.is_some_and(|cap| memory.peak > cap)
+    {
+        return Err(Fault::new(
+            "request_too_large_for_model", "The image job exceeds the configured memory budget",
+        ).at("/model"));
     }
-    let mut estimate = Memory::default();
-    for (id, memory) in stages {
-        let mut envelope = memory;
-        if let Some(spec) = id.and_then(|id| app.registry.as_ref()?.get(id)) {
-            if app.device.is_multi_model() {
-                app.device.validate_model_request(spec.id.clone(), memory).await
-                    .map_err(|fault| fault.at("/model"))?;
-            }
-            let snapshot = app.device.model_snapshots().into_iter().find(|snap| snap.id == spec.id);
-            let staged = snapshot.as_ref().is_some_and(|snap| snap.residency_tier == "staged")
-                || (spec.kind == crate::registry::ModelKind::Image
-                    && memory == spec.image_lane_memory(crate::registry::ResidencyMode::StagedStreaming))
-                || matches!(spec.residency_mode, crate::registry::ResidencyMode::StagedStreaming);
-            if !staged {
-                envelope.wired = spec.full_wired_bytes.saturating_add(memory.wired).max(spec.load_peak_wired_bytes);
-                envelope.peak = spec.full_peak_bytes.saturating_add(memory.peak).max(spec.load_peak_bytes);
-            }
-        } else if app.config.metal_cap_bytes.is_some_and(|cap| memory.wired > cap)
-            || app.config.policy_cap_bytes.is_some_and(|cap| memory.peak > cap)
-        {
-            return Err(Fault::new(
-                "request_too_large_for_model", "The image job exceeds the configured memory budget",
-            ).at("/model"));
+    Ok(())
+}
+
+fn check_not_cancelled(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(Fault::new("request_cancelled", "The image job was cancelled"));
+    }
+    Ok(())
+}
+
+/// Prepare a job for admission. The device thread takes over a changed checkpoint first and
+/// then checks each stage, so both calls wait for the running device step.
+async fn prepare(
+    app: &Arc<App>,
+    job: ImageJob,
+    cancel: &CancellationToken,
+) -> Result<(PreparedImage, ImageDetails)> {
+    let registered = |id: &str| app.registry.as_ref().is_some_and(|registry| registry.get(id).is_some());
+    let model = job_model(&job);
+    if registered(model) {
+        app.device.refresh_image_checkpoint(model.to_owned(), cancel).await?;
+    }
+    let admission = app.acquire_preparation(cancel).await?;
+    let backend = app.images.clone();
+    let tracked = app.tasks.token();
+    let (prepared, mut details) = tokio::task::spawn_blocking(move || {
+        let _tracked = tracked;
+        let _admission = admission;
+        backend.prepare_with_details(job)
+    })
+    .await
+    .map_err(|_| Fault::internal())??;
+    for (id, memory) in stages(app, &prepared)? {
+        match id.filter(|id| registered(id)) {
+            Some(id) => app.device.validate_model_request(id.to_owned(), memory, cancel).await
+                .map_err(|fault| fault.at("/model"))?,
+            None => check_configured_budget(app, memory)?,
         }
-        estimate.wired = estimate.wired.max(envelope.wired);
-        estimate.peak = estimate.peak.max(envelope.peak);
     }
     if details.effective["weights_digest"].is_null()
         && let Some(digest) = details.effective["model"].as_str().and_then(|model| app.device.weights_digest(model))
     {
         details.effective["weights_digest"] = json!(digest);
     }
-    if cancel.is_cancelled() {
-        return Err(Fault::new("request_cancelled", "The image job was cancelled"));
+    check_not_cancelled(cancel)?;
+    Ok((prepared, details))
+}
+
+/// Validate a job and estimate its memory without the device thread, so a running device step
+/// never delays the answer. It reads the published request envelopes and the files on disk and
+/// changes no model state.
+async fn preview(
+    app: &Arc<App>,
+    job: ImageJob,
+    cancel: &CancellationToken,
+) -> Result<(ImageDetails, Memory)> {
+    let admission = app.acquire_preparation(cancel).await?;
+    let tracked = app.tasks.token();
+    let worker = app.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let _tracked = tracked;
+        let _admission = admission;
+        preview_blocking(&worker, job)
+    })
+    .await
+    .map_err(|_| Fault::internal())??;
+    check_not_cancelled(cancel)?;
+    Ok(report)
+}
+
+fn preview_blocking(app: &App, job: ImageJob) -> Result<(ImageDetails, Memory)> {
+    let mut catalog = app.registry.as_deref().zip(app.device.request_envelopes()?)
+        .map(|(registry, envelopes)| (registry, envelopes.as_ref().clone()));
+    let model = job_model(&job).to_owned();
+    let seed_omitted = matches!(job, ImageJob::Generate { seed: None, .. });
+    let changed = match &mut catalog {
+        Some((registry, envelopes)) => envelopes.refresh_from_disk(registry, &model)?,
+        None => false,
+    };
+    let changed = catalog.as_ref().filter(|_| changed)
+        .and_then(|(_, envelopes)| Some((envelopes.get(&model)?.spec.as_ref(), &envelopes.budget)));
+    let (prepared, mut details) = app.images.plan(job, changed)?;
+    if seed_omitted && let Some(effective) = details.effective.as_object_mut() {
+        effective.remove("seed");
     }
-    Ok((prepared, details, estimate))
+    let mut estimate = Memory::default();
+    for (id, memory) in stages(app, &prepared)? {
+        let mut total = memory;
+        if let Some((registry, envelopes)) = &mut catalog
+            && let Some(id) = id.filter(|id| envelopes.get(id).is_some())
+        {
+            if id != model {
+                envelopes.refresh_from_disk(registry, id).map_err(|fault| fault.at("/model"))?;
+            }
+            let envelope = envelopes.get(id).unwrap();
+            let spec = &envelope.spec;
+            total = spec.request_lane_memory(memory);
+            envelopes.check(id, total).map_err(|denied| denied.fault.at("/model"))?;
+            if !envelope.staged() {
+                total = Memory {
+                    wired: spec.full_wired_bytes.saturating_add(total.wired),
+                    peak: spec.full_peak_bytes.saturating_add(total.peak),
+                }.max(spec.load_peak_memory());
+            }
+        } else {
+            check_configured_budget(app, memory)?;
+        }
+        estimate = estimate.max(total);
+    }
+    if details.effective["weights_digest"].is_null()
+        && let Some((_, envelopes)) = &catalog
+        && let Some(envelope) = details.effective["model"].as_str().and_then(|id| envelopes.get(id))
+    {
+        details.effective["weights_digest"] = json!(envelope.spec.weights_digest);
+    }
+    Ok((details, estimate))
 }
 
 fn job_model(job: &ImageJob) -> &str {
@@ -514,7 +584,7 @@ async fn submit(
     if let ImageJob::Generate { seed, .. } = &mut job {
         seed.get_or_insert_with(crate::random_seed);
     }
-    let (prepared, details, _) = match prepare(&app, job.clone(), &cancel).await {
+    let (prepared, details) = match prepare(&app, job.clone(), &cancel).await {
         Ok(prepared) => prepared,
         Err(fault) => {
             if let Some(key) = key
@@ -956,11 +1026,11 @@ fn job_request(app: &App, value: Value) -> Result<(ImageJob, Option<Idempotency>
 
 pub(crate) async fn plan(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>> {
     let report = match job_request(&app, read_payload(&app, req, Route::Job).await?) {
-        Ok((job, _)) => prepare(&app, job, &app.abort_inflight.child_token()).await,
+        Ok((job, _)) => preview(&app, job, &app.abort_inflight.child_token()).await,
         Err(fault) => Err(fault),
     };
     Ok(Json(match report {
-        Ok((_, details, memory)) => json!({
+        Ok((details, memory)) => json!({
             "valid": true,
             "effective": details.effective,
             "estimated_memory": {"wired_bytes": memory.wired, "peak_bytes": memory.peak},
@@ -1122,5 +1192,302 @@ impl Jobs {
             "total_steps": job.total_steps.load(Relaxed),
             "queue_position": queue_position,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::Path as FilePath,
+        sync::{atomic::AtomicUsize, mpsc},
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::{
+        admission::AdmissionConfig,
+        backend::NoContextStore,
+        config::Config,
+        coordinator::{Coordinator, LoadStep, ModelLoader, ShardLoader, TextOptions},
+        governor::DualGateBudget,
+        registry::{ModelRegistry, ModelSpec},
+    };
+
+    const CAP: u64 = 1 << 30;
+
+    struct GatedImages {
+        loads: Arc<AtomicUsize>,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    struct GatedRun {
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl ImageRun for GatedRun {
+        fn advance(&mut self) -> Result<Option<Asset>> {
+            let _ = self.entered.send(());
+            self.release.lock().unwrap().recv()
+                .map_err(|_| Fault::new("request_cancelled", "The test stopped the image job"))?;
+            Ok(None)
+        }
+    }
+
+    struct IdleImage;
+
+    impl ImageDevice for IdleImage {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    impl ShardLoader for IdleImage {
+        fn advance(&mut self) -> Result<LoadStep> {
+            Ok(LoadStep::ReadyImage { device: Box::new(IdleImage), resident_wired: 0, resident_peak: 0 })
+        }
+    }
+
+    impl ModelLoader for GatedImages {
+        fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            self.loads.fetch_add(1, Relaxed);
+            Ok(Box::new(IdleImage))
+        }
+    }
+
+    impl crate::backend::ImageEngineBackend for GatedImages {
+        fn prepare(&self, _: ImageJob) -> Result<crate::backend::Prepared<dyn ImageRun>> {
+            unreachable!("every job runs on a registered model")
+        }
+
+        fn prepare_on_device(&self, job: ImageJob) -> Result<PreparedImage> {
+            let ImageJob::Generate { model, prompt, .. } = job else { unreachable!() };
+            let bytes = if prompt == "large" { CAP + 1 } else { 1 << 20 };
+            let (entered, release) = (self.entered.clone(), self.release.clone());
+            Ok(PreparedImage::Device(PreparedStage {
+                model_id: model,
+                memory: Memory { wired: bytes, peak: bytes },
+                load_if_single: None,
+                start: Box::new(move |_| Ok(Box::new(GatedRun { entered, release }))),
+            }))
+        }
+    }
+
+    fn request(model: &str, prompt: &str) -> Request {
+        Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model": model, "prompt": prompt}).to_string()))
+            .unwrap()
+    }
+
+    fn write_weights(path: &FilePath, bytes: u64) {
+        let next = path.with_extension("next");
+        std::fs::File::create(&next).unwrap().set_len(bytes).unwrap();
+        std::fs::rename(next, path).unwrap();
+    }
+
+    struct IdleText;
+
+    impl crate::backend::TextEngineBackend for IdleText {
+        fn models(&self) -> Vec<crate::backend::Model> {
+            vec![crate::backend::Model { id: "text".into(), max_position_embeddings: 1024 }]
+        }
+
+        fn checkpoint_revision(&self, _: &str) -> Option<u64> {
+            Some(1)
+        }
+
+        fn prepare(&self, _: crate::backend::TextRequest) -> Result<crate::backend::PreparedText> {
+            unreachable!("the test cancels every text request first")
+        }
+    }
+
+    /// The paused clock advances only when every task waits and no blocking worker runs. A call
+    /// that waits for the blocked device thread therefore reaches this limit at once.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// A server whose job on `busy` holds the device thread inside one image step.
+    struct BlockedDevice {
+        /// Ends one step per message and every step once dropped. It drops before `app`, which
+        /// joins the device thread.
+        release: mpsc::Sender<()>,
+        app: Arc<App>,
+        loads: Arc<AtomicUsize>,
+        steps: tokio::sync::mpsc::UnboundedReceiver<()>,
+        root: std::path::PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    impl BlockedDevice {
+        async fn start(max_queued: usize) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let text = root.join("text");
+            std::fs::create_dir(&text).unwrap();
+            std::fs::write(text.join("config.json"), "{}").unwrap();
+            let mut settings = format!(
+                "database = {:?}\nmax_preparations = 2\n[models.text]\nkind = 'text'\npath = {text:?}\n",
+                root.join("jobs.sqlite"),
+            );
+            for id in ["busy", "cold"] {
+                let weights = root.join(format!("{id}.safetensors"));
+                write_weights(&weights, 64 << 20);
+                settings.push_str(&format!(
+                    "[models.{id}]\nkind = 'moss-image'\nresidency_mode = 'staged'\npath = {weights:?}\ntransformer = {weights:?}\n",
+                ));
+            }
+            let config = Config::parse_toml(&settings).unwrap_or_else(|fault| panic!("{}", fault.message));
+            let registry = ModelRegistry::from_config(&config).unwrap();
+            let (entered, mut steps) = tokio::sync::mpsc::unbounded_channel();
+            let (release, gate) = mpsc::channel();
+            let loads = Arc::new(AtomicUsize::new(0));
+            let images = Arc::new(GatedImages {
+                loads: loads.clone(), entered, release: Arc::new(Mutex::new(gate)),
+            });
+            let device = Coordinator::with_multi_model(
+                AdmissionConfig {
+                    budget: DualGateBudget {
+                        metal_cap_bytes: CAP, policy_cap_bytes: CAP, os_reserve_bytes: 0, max_active_lanes: 1,
+                    },
+                    max_queued, max_queue_bytes: 1024, max_stall_ms: 1000,
+                },
+                Duration::from_secs(1), || CAP * 2,
+                TextOptions { stall_limit: Duration::from_secs(1) },
+                registry.clone(), images.clone(),
+            ).unwrap();
+            let app = App::with_context_and_registry(
+                config, None, Arc::new(IdleText), images, device, Arc::new(NoContextStore), Some(Arc::new(registry)),
+            ).await.unwrap();
+            let running = create(State(app.clone()), request("busy", "test")).await.unwrap();
+            assert_eq!(running.status(), StatusCode::ACCEPTED);
+            steps.recv().await.unwrap();
+            assert_eq!(app.device.device_queue(), (0, max_queued));
+            Self { app, loads, steps, release, root, _directory: directory }
+        }
+
+        fn replace_weights(&self, id: &str) {
+            write_weights(&self.root.join(format!("{id}.safetensors")), 128 << 20);
+        }
+
+        fn digest(&self, id: &str) -> String {
+            self.app.device.weights_digest(id).unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plans_answer_while_a_running_image_step_blocks_the_device_thread() {
+        let mut server = BlockedDevice::start(8).await;
+        let app = server.app.clone();
+        let cancel = CancellationToken::new();
+        assert!(tokio::time::timeout(LIMIT, app.device.refresh_image_checkpoint("cold".into(), &cancel)).await.is_err());
+        let mut submissions: Vec<_> = (0..=app.config.max_preparations)
+            .map(|_| Box::pin(create(State(app.clone()), request("cold", "test"))))
+            .collect();
+        for submission in &mut submissions {
+            assert!(futures_util::poll!(submission).is_pending());
+        }
+        // The abandoned refresh and three submissions wait for the device, not for a permit.
+        assert_eq!(app.device.device_queue(), (4, 4));
+        assert_eq!(app.preparations.available_permits(), app.config.max_preparations);
+
+        let served = ["busy", "cold"].map(|id| server.digest(id));
+        for changed in [false, true] {
+            if changed {
+                server.replace_weights("busy");
+                server.replace_weights("cold");
+            }
+            for (id, served) in ["busy", "cold"].iter().zip(&served) {
+                let plan = |prompt| tokio::time::timeout(LIMIT, plan(State(app.clone()), request(id, prompt)));
+                let Json(report) = plan("test").await.expect("a plan waited for the device thread").unwrap();
+                assert_eq!(report["valid"], true, "{report}");
+                assert!(report["effective"].get("seed").is_none(), "{report}");
+                // A running model keeps its checkpoint. A cold model plans with the files on disk.
+                assert_eq!(report["effective"]["weights_digest"] == json!(served), !changed || *id == "busy");
+                let Json(report) = plan("large").await.expect("a plan waited for the device thread").unwrap();
+                assert_eq!(report["valid"], false, "{report}");
+                assert_eq!(report["issues"][0]["code"], "request_too_large_for_model");
+                assert_eq!(report["issues"][0]["pointer"], "/model");
+                assert_eq!(&server.digest(id), served);
+            }
+        }
+        assert!(server.steps.try_recv().is_err(), "the first step still holds the device thread");
+        assert_eq!(server.loads.load(Relaxed), 1);
+        assert_eq!(app.device.device_queue(), (4, 4));
+        let Json(planned) = plan(State(app.clone()), request("cold", "test")).await.unwrap();
+
+        drop(server.release);
+        for submission in submissions {
+            assert_eq!(submission.await.unwrap().status(), StatusCode::ACCEPTED);
+        }
+        assert_eq!(json!(app.device.weights_digest("cold")), planned["effective"]["weights_digest"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_device_checks_return_at_once_and_the_device_skips_them() {
+        let mut server = BlockedDevice::start(2).await;
+        let app = server.app.clone();
+        let job = || job_request(&app, json!({"model": "cold", "prompt": "test"})).unwrap().0;
+        let text = |cancel: &CancellationToken| {
+            let request = serde_json::from_value(json!({"model": "text", "input": "test"})).unwrap();
+            crate::text_api::start(app.clone(), request, None, cancel.clone(), None)
+        };
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let image = tokio::time::timeout(LIMIT, prepare(&app, job(), &cancelled)).await;
+        assert_eq!(image.expect("a cancelled job waited").err().unwrap().code, "request_cancelled");
+        let chat = tokio::time::timeout(LIMIT, text(&cancelled)).await;
+        assert_eq!(chat.expect("a cancelled response waited").err().unwrap().code, "request_cancelled");
+        assert_eq!(app.device.device_queue(), (0, 2), "a cancelled request sends nothing");
+
+        let cancel = CancellationToken::new();
+        let mut image = Box::pin(prepare(&app, job(), &cancel));
+        let mut chat = Box::pin(text(&cancel));
+        let mut late_image = Box::pin(prepare(&app, job(), &cancel));
+        let mut late_chat = Box::pin(text(&cancel));
+        assert!(futures_util::poll!(&mut image).is_pending());
+        assert!(futures_util::poll!(&mut chat).is_pending());
+        assert!(futures_util::poll!(&mut late_image).is_pending());
+        assert!(futures_util::poll!(&mut late_chat).is_pending());
+        assert_eq!(app.device.device_queue(), (2, 0), "later checks wait outside the device queue");
+        assert_eq!(app.preparations.available_permits(), app.config.max_preparations);
+
+        cancel.cancel();
+        for image in [image, late_image] {
+            let fault = tokio::time::timeout(LIMIT, image).await.expect("a cancelled job waited").err().unwrap();
+            assert_eq!(fault.code, "request_cancelled");
+        }
+        for chat in [chat, late_chat] {
+            let fault = tokio::time::timeout(LIMIT, chat).await.expect("a cancelled response waited").err().unwrap();
+            assert_eq!(fault.code, "request_cancelled");
+        }
+        // The abandoned messages keep their permits, so new clients cannot grow the queue.
+        assert_eq!(app.device.device_queue(), (2, 0));
+        let live = CancellationToken::new();
+        let mut refresh = Box::pin(app.device.refresh_image_checkpoint("cold".into(), &live));
+        assert!(futures_util::poll!(&mut refresh).is_pending());
+        assert_eq!(app.device.device_queue(), (2, 0));
+        let Json(report) = tokio::time::timeout(LIMIT, plan(State(app.clone()), request("cold", "test")))
+            .await.expect("a plan waited for a check permit").unwrap();
+        assert_eq!(report["valid"], true, "{report}");
+
+        let served = ["cold", "text"].map(|id| server.digest(id));
+        server.replace_weights("cold");
+        std::fs::write(server.root.join("text/config.json"), r#"{"replaced": true}"#).unwrap();
+        // The device empties its queue between two steps. A processed check would publish a new digest.
+        server.release.send(()).unwrap();
+        server.steps.recv().await.unwrap();
+        assert_eq!(app.device.device_queue(), (0, 1), "the live refresh took one of the two permits");
+        assert_eq!(["cold", "text"].map(|id| server.digest(id)), served);
+
+        assert!(futures_util::poll!(&mut refresh).is_pending());
+        assert_eq!(app.device.device_queue(), (1, 1));
+        server.release.send(()).unwrap();
+        server.steps.recv().await.unwrap();
+        refresh.await.unwrap();
+        assert_ne!(server.digest("cold"), served[0]);
+        assert_eq!(server.digest("text"), served[1]);
+        assert_eq!(app.device.device_queue(), (0, 2));
     }
 }

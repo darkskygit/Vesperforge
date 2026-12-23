@@ -1,4 +1,6 @@
+use crate::governor::DualGateBudget;
 use crate::protocol::{ImageSizeSpec, MossLoraLayer, ReplaySeg, ReplaySegKind, SamplingSpec, SemanticEvent};
+use crate::registry::ModelSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -84,6 +86,13 @@ pub type Result<T> = std::result::Result<T, Fault>;
 pub struct Memory {
     pub wired: u64,
     pub peak: u64,
+}
+
+impl Memory {
+    /// The smallest budget that covers either of two amounts.
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self { wired: self.wired.max(other.wired), peak: self.peak.max(other.peak) }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -454,6 +463,17 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
         let effective = serde_json::json!({"model": model, "seed": seed});
         Ok((self.prepare_on_device(request)?, ImageDetails { effective, ..Default::default() },
         ))
+    }
+
+    /// Validate and prepare `request` for a plan that never runs. `changed` describes the
+    /// requested model when its checkpoint changed on disk and the device has not taken it over.
+    /// Prepare against that checkpoint without publishing it.
+    fn plan(
+        &self,
+        request: ImageJob,
+        _changed: Option<(&ModelSpec, &DualGateBudget)>,
+    ) -> Result<(PreparedImage, ImageDetails)> {
+        self.prepare_with_details(request)
     }
 
     fn image_capabilities(&self, _id: &str, family: &str, digest: &str) -> Value {

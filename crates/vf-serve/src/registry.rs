@@ -446,6 +446,16 @@ impl ModelSpec {
         }
     }
 
+    /// Lane memory to charge for a request that asks for `requested`. An upscale lane depends on
+    /// the checkpoint alone. A job prepares its later stages before their checkpoints refresh, so
+    /// this spec replaces the memory such a stage asks for.
+    pub(crate) fn request_lane_memory(&self, requested: Memory) -> Memory {
+        match self.kind {
+            ModelKind::Upscale => self.image_lane_memory(ResidencyMode::ResidentDit),
+            ModelKind::Image | ModelKind::Text => requested,
+        }
+    }
+
     /// Per-request GPU working memory beyond persistent model weights.
     pub fn image_lane_memory(&self, effective: ResidencyMode) -> Memory {
         match self.kind {
@@ -1116,6 +1126,12 @@ impl ModelRegistry {
                 format!("Model `{id}` is not configured"),
             ));
         };
+        self.inspect_checkpoint_change(&current)
+    }
+
+    /// Return a replacement for `current` when its tracked files changed on disk.
+    pub(crate) fn inspect_checkpoint_change(&self, current: &ModelSpec) -> Result<Option<ModelSpec>> {
+        let id = current.id.as_str();
         let Some(fp) = &current.disk_fingerprint else {
             return Ok(None);
         };
@@ -1139,7 +1155,7 @@ impl ModelRegistry {
                         "device_unavailable",
                         format!("Failed to inspect checkpoint `{id}` on disk: {err}"),
                     ))?;
-                let mut updated = (*current).clone();
+                let mut updated = current.clone();
                 updated.weights_digest = refreshed.weights_digest.clone();
                 updated.disk_fingerprint = Some(refreshed);
                 updated

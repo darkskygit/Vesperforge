@@ -218,7 +218,9 @@ Transport and queue limits include `max_request_bytes` (`32 MiB`),
 `max_history_bytes` (`64 MiB`), `max_asset_bytes` (`32 MiB`),
 `max_event_count`, `max_event_bytes`, `max_preparations` (`8`),
 `max_connections` (`128`), `max_queued` (`128`), `max_queue_bytes` (`64 MiB`)
-and `handoff_max_bytes` (`256 MiB`). Disk prompt snapshots and encrypted cold
+and `handoff_max_bytes` (`256 MiB`). `max_queued` also bounds the checkpoint
+and memory checks that wait for the device thread before or after preparation.
+Further requests wait for a free place. Disk prompt snapshots and encrypted cold
 spill require `context_store_dir` (unset by default, with
 `ephemeral_cold_encrypted = true` by default). Set `context_store_max_bytes`
 to enable durable cache collection (minimum 512 MiB). Once the cache exceeds
