@@ -1553,6 +1553,161 @@ void test_mhc_prefill_bm8_and_post_combine_add2() {
     std::cout << "PASS mHC BM=8 and post_combine_add2 0-ULP parity, guards, and poison\n";
 }
 
+void test_grouped_o_proj_3d_wide_16_isolation_and_poison() {
+    // g_out = 1024 triggers SG = 8 (>= 8 * 128) across W_LANES = 4..16.
+    constexpr int o_groups = 2;
+    constexpr int g_out = 1024;
+    constexpr int g_in = 256;
+    const int total_out = o_groups * g_out;
+
+    std::mt19937 rng(9301u);
+    std::uniform_int_distribution<int> byte_dist(0, 253);
+    std::vector<uint8_t> w_bytes(static_cast<size_t>(total_out) * g_in);
+    for (auto& b : w_bytes) {
+        const int code = byte_dist(rng);
+        b = static_cast<uint8_t>(code >= 127 ? code + 1 : code);
+    }
+    const Array w_u8(w_bytes.data(), {total_out, g_in}, mx::uint8);
+    const Array scales = mx::abs(make_f32({total_out / 128, g_in / 128}, 9302u, 0.02f)) + Array(0.002f);
+    mx::eval(w_u8, scales);
+    const LinearWeight stacked = LinearWeight::make_fp8_block(w_u8, scales);
+    std::vector<LinearWeight> groups;
+    groups.reserve(o_groups);
+    for (int g = 0; g < o_groups; ++g) {
+        groups.push_back(vf::bailing::fp8_part_view(stacked, g * g_out, (g + 1) * g_out));
+    }
+
+    const Array x_big = make_bf16({22, o_groups, g_in}, 9303u, 0.7f);
+    mx::eval(x_big);
+
+    const auto slice_rows = [](const Array& a, int begin, int end) {
+        mx::Shape start(a.ndim(), 0);
+        mx::Shape stop = a.shape();
+        start[0] = begin;
+        stop[0] = end;
+        return mx::slice(a, start, stop);
+    };
+
+    // Exact 0-ULP parity across M = 1, 4, 8, 9, 12, 15, 16, 17 against M = 1 baseline.
+    for (int m : {1, 4, 8, 9, 12, 15, 16, 17}) {
+        const Array xm = slice_rows(x_big, 0, m);
+        const Array got = detail::grouped_o_proj_3d(xm, stacked, groups, o_groups, g_out, g_in, true);
+        mx::eval(got);
+        for (int r = 0; r < m; ++r) {
+            const Array xr = slice_rows(x_big, r, r + 1);
+            const Array ref = detail::grouped_o_proj_3d(xr, stacked, groups, o_groups, g_out, g_in, true);
+            check(memcmp_equal(slice_rows(got, r, r + 1), ref),
+                  "grouped_o_proj_3d 16-row parity against single row");
+        }
+    }
+
+    // Unevaluated lazy mx::slice input parity at M = 12 and M = 17.
+    for (int m : {12, 17}) {
+        const Array lazy_x = mx::slice(x_big, {3, 0, 0}, {3 + m, o_groups, g_in});
+        check(!lazy_x.is_available(), "grouped_o_proj_3d lazy slice must remain unevaluated before call");
+        const Array got = detail::grouped_o_proj_3d(lazy_x, stacked, groups, o_groups, g_out, g_in, true);
+        mx::eval(got);
+        for (int r = 0; r < m; ++r) {
+            const Array xr = slice_rows(x_big, 3 + r, 4 + r);
+            const Array ref = detail::grouped_o_proj_3d(xr, stacked, groups, o_groups, g_out, g_in, true);
+            check(memcmp_equal(slice_rows(got, r, r + 1), ref),
+                  "grouped_o_proj_3d lazy slice parity");
+        }
+    }
+
+    // IEEE extreme values and qNaN single-row isolation at M = 12, 15, and 18.
+    const float qnan = std::bit_cast<float>(0x7fc01234u);
+    const float pos_inf = std::bit_cast<float>(0x7f800000u);
+    const float neg_inf = std::bit_cast<float>(0xff800000u);
+    const float bf16_max = std::bit_cast<float>(0x7f7f0000u);
+    const float subnorm = std::bit_cast<float>(0x00010000u);
+    const std::array<float, 7> extremes{0.0f, -0.0f, pos_inf, neg_inf, qnan, subnorm, bf16_max};
+    const int row_elems = o_groups * g_in;
+    for (int m : {12, 15, 18}) {
+        std::vector<uint16_t> ext_u16(static_cast<size_t>(m) * row_elems);
+        for (int r = 0; r < m; ++r) {
+            for (int k = 0; k < row_elems; ++k) {
+                const float v = (r < static_cast<int>(extremes.size()) && k < 8)
+                    ? extremes[static_cast<size_t>(r)]
+                    : 0.125f * static_cast<float>((r + k) % 7 - 3);
+                ext_u16[static_cast<size_t>(r) * row_elems + k] =
+                    static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+            }
+        }
+        const Array x_ext = mx::view(Array(ext_u16.data(), {m, o_groups, g_in}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        check(x_ext.data<uint16_t>()[static_cast<size_t>(5) * row_elems] == 0x0001u,
+              "grouped_o_proj_3d BF16 subnormal input must remain non-zero");
+        const Array got_ext = detail::grouped_o_proj_3d(x_ext, stacked, groups, o_groups, g_out, g_in, true);
+        mx::eval(got_ext);
+        for (int r = 0; r < m; ++r) {
+            const Array xr = slice_rows(x_ext, r, r + 1);
+            const Array ref = detail::grouped_o_proj_3d(xr, stacked, groups, o_groups, g_out, g_in, true);
+            check(memcmp_equal(slice_rows(got_ext, r, r + 1), ref),
+                  "grouped_o_proj_3d extreme row parity");
+        }
+
+        for (int poison_row : {5, m - 1}) {
+            std::vector<float> clean_v(static_cast<size_t>(m) * row_elems, 0.25f);
+            for (size_t i = 0; i < clean_v.size(); ++i) {
+                clean_v[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 11) - 5);
+            }
+            std::vector<float> poison_v = clean_v;
+            for (int k = 0; k < row_elems; ++k) {
+                poison_v[static_cast<size_t>(poison_row) * row_elems + k] = qnan;
+            }
+            const Array xc = mx::astype(Array(clean_v.data(), {m, o_groups, g_in}, mx::float32), mx::bfloat16);
+            const Array xp = mx::astype(Array(poison_v.data(), {m, o_groups, g_in}, mx::float32), mx::bfloat16);
+            const Array yc = detail::grouped_o_proj_3d(xc, stacked, groups, o_groups, g_out, g_in, true);
+            const Array yp = detail::grouped_o_proj_3d(xp, stacked, groups, o_groups, g_out, g_in, true);
+            const Array yp_poison = mx::astype(slice_rows(yp, poison_row, poison_row + 1), mx::float32);
+            mx::eval(yc, yp, yp_poison);
+            for (int c = 0; c < total_out; ++c) {
+                check(std::isnan(yp_poison.data<float>()[c]),
+                      "grouped_o_proj_3d poison row must produce NaN");
+            }
+            for (int r = 0; r < m; ++r) {
+                if (r == poison_row) continue;
+                check(memcmp_equal(slice_rows(yc, r, r + 1), slice_rows(yp, r, r + 1)),
+                      "grouped_o_proj_3d qNaN injection must not contaminate other rows");
+            }
+        }
+    }
+
+    // Real qNaN buffer pool poisoning reuse for M = 15 and M = 17.
+    for (int m : {15, 17}) {
+        const Array xm = mx::contiguous(slice_rows(x_big, 0, m));
+        mx::eval(xm);
+        std::vector<Array> ref_rows;
+        for (int r = 0; r < m; ++r) {
+            ref_rows.push_back(detail::grouped_o_proj_3d(
+                slice_rows(xm, r, r + 1), stacked, groups, o_groups, g_out, g_in, true));
+        }
+        const Array ref = mx::concatenate(ref_rows, 0);
+        mx::eval(ref);
+        mx::synchronize();
+        mx::clear_cache();
+
+        const void* poisoned = nullptr;
+        {
+            const std::vector<uint16_t> qnan_u16(static_cast<size_t>(m) * total_out, 0x7fc1u);
+            const Array buf = mx::view(Array(qnan_u16.data(), {m, total_out}, mx::uint16), mx::bfloat16);
+            mx::eval(buf);
+            mx::synchronize();
+            poisoned = static_cast<const void*>(buf.data<uint16_t>());
+        }
+        const Array got = detail::grouped_o_proj_3d(xm, stacked, groups, o_groups, g_out, g_in, true);
+        mx::eval(got);
+        mx::synchronize();
+        check(static_cast<const void*>(got.data<uint16_t>()) == poisoned,
+              "grouped_o_proj_3d reuses qNaN-poisoned output buffer");
+        check(memcmp_equal(got, ref),
+              "grouped_o_proj_3d overwrites poisoned output at 0 ULP");
+    }
+
+    std::cout << "PASS grouped_o_proj_3d 16-row parity, isolation, lazy slice, and qNaN pool poison\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1569,6 +1724,7 @@ int main() {
     test_latent_moe_weighted_sum_poison_and_peak();
     test_mhc_bf16_rinv_bits_and_guards();
     test_mhc_prefill_bm8_and_post_combine_add2();
+    test_grouped_o_proj_3d_wide_16_isolation_and_poison();
     mx::synchronize();
     std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
     return 0;

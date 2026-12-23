@@ -253,24 +253,26 @@ inline constexpr char fp8_projection_body[] = R"metal(
         if (!staged && !valid_row) return;
         const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - first);
         const int safe_row = min(row, n_out - 1);
-        device const uint8_t* w_row = w + size_t(safe_row) * k_in;
-        const size_t s_base = size_t(safe_row / 128) * kb;
+        const size_t s_base = size_t(safe_row / 128) * size_t(kb);
+        device const uint8_t* w_row = w + size_t(safe_row) * size_t(k_in);
         threadgroup ushort4 tile[staged ? 2 * W_LANES * 32 : 1];
 
         float acc[W_LANES] = {};
-        for (int b = 0; b < kb; ++b) {
-            const int block = b * 128;
-            const int end = min(block + 128, k_in);
+        const size_t k_in_sz = size_t(k_in);
+        for (size_t b = 0; b < size_t(kb); ++b) {
+            const size_t block = b * size_t(128);
+            const size_t end = min(block + size_t(128), k_in_sz);
             const float scale = scales[s_base + b];
             if constexpr (VECTOR) {
-                const int k = block + lid * 4;
+                const size_t k = block + size_t(lid) * 4;
                 // Double-buffer raw BF16 so adjacent blocks use different storage.
                 // A single barrier publishes this block and retires the previous one.
-                const int slot = (b & 1) * W_LANES * 32 + lid;
+                const int slot = int(b & 1) * W_LANES * 32 + lid;
                 if constexpr (staged) {
-                    for (int m = int(simdgroup_index_in_threadgroup); m < count; m += SG) {
+                    for (int m = int(simdgroup_index_in_threadgroup); m < W_LANES; m += SG) {
                         if (FULL_BLOCKS || k < end) {
-                            const auto src = x + size_t(first + m) * k_in + k;
+                            const int rm = FULL_ROWS ? (first + m) : min(first + m, m_rows - 1);
+                            const auto src = x + size_t(rm) * k_in_sz + k;
                             tile[slot + m * 32] = ushort4(*reinterpret_cast<device const packed_ushort4*>(src));
                         }
                     }
@@ -281,34 +283,35 @@ inline constexpr char fp8_projection_body[] = R"metal(
                     const float s256 = scale * 256.0f;
                     #pragma unroll
                     for (int m = 0; m < W_LANES; ++m) {
-                        if (m >= count) break;
+                        const int rm = FULL_ROWS ? (first + m) : min(first + m, m_rows - 1);
                         const float4 input = staged
                             ? as_type<float4>(uint4(tile[slot + m * 32]) << 16)
-                            : read_quad(x + size_t(first + m) * k_in + k);
+                            : read_quad(x + size_t(rm) * k_in_sz + k);
                         acc[m] += accumulate_quad(0.0f, input, weight) * s256;
                     }
                 }
             } else {
                 float blk[W_LANES] = {};
-                for (int k = block + lid; k < end; k += 32) {
+                for (size_t k = block + size_t(lid); k < end; k += 32) {
                     const float weight = decode_e4m3_f(w_row[k]);
                     #pragma unroll
                     for (int m = 0; m < W_LANES; ++m) {
-                        if (m < count) blk[m] += float(x[size_t(first + m) * k_in + k]) * weight;
+                        const int rm = FULL_ROWS ? (first + m) : min(first + m, m_rows - 1);
+                        blk[m] += float(x[size_t(rm) * k_in_sz + k]) * weight;
                     }
                 }
                 #pragma unroll
                 for (int m = 0; m < W_LANES; ++m) {
-                    if (m < count) acc[m] += blk[m] * scale;
+                    acc[m] += blk[m] * scale;
                 }
             }
         }
         if (!valid_row) return;
         #pragma unroll
         for (int m = 0; m < W_LANES; ++m) {
-            if (m >= count) break;
-            const float total = simd_sum(acc[m]);
-            if (lid == 0) {
+            if (m < count) {
+                const float total = simd_sum(acc[m]);
+                if (lid == 0) {
         )metal";
 
 inline std::vector<Array> fp8_block_project_metal(const Array& x, const Array& w_u8,
@@ -317,21 +320,23 @@ inline std::vector<Array> fp8_block_project_metal(const Array& x, const Array& w
     static const auto kernel = vf::metal_kernel(
         "vf_bailing_fp8_block_linear", {"x", "w", "scales", "dims"}, {"y"},
         std::string(fp8_projection_body) + R"metal(
-                const size_t offset = PACKED
-                    ? (size_t(row / width) * m_rows + first + m) * width + row % width
-                    : size_t(first + m) * n_out + row;
-                y[offset] = static_cast<OUT_T>(total);
+                    const size_t offset = PACKED
+                        ? (size_t(row / width) * size_t(m_rows) + size_t(first + m)) * size_t(width) + size_t(row % width)
+                        : size_t(first + m) * size_t(n_out) + size_t(row);
+                    y[offset] = static_cast<OUT_T>(total);
+                }
             }
         }
         )metal", fp8_projection_header, true);
     static const auto split_kernel = vf::metal_kernel(
         "vf_bailing_fp8_block_split2", {"x", "w", "scales", "dims"}, {"y0", "y1"},
         std::string(fp8_projection_body) + R"metal(
-                const size_t m_idx = size_t(first + m);
-                if (row < width) {
-                    y0[m_idx * width + row] = static_cast<OUT_T>(total);
-                } else {
-                    y1[m_idx * (n_out - width) + row - width] = static_cast<OUT_T>(total);
+                    const size_t m_idx = size_t(first + m);
+                    if (row < width) {
+                        y0[m_idx * size_t(width) + size_t(row)] = static_cast<OUT_T>(total);
+                    } else {
+                        y1[m_idx * size_t(n_out - width) + size_t(row - width)] = static_cast<OUT_T>(total);
+                    }
                 }
             }
         }
@@ -341,27 +346,44 @@ inline std::vector<Array> fp8_block_project_metal(const Array& x, const Array& w
     const int k_in = x.shape(1);
     const int n_out = w_u8.shape(0);
     const int kb = scale_inv.shape(1);
+    if (m_rows < 0 || k_in <= 0 || n_out <= 0) {
+        throw std::invalid_argument("invalid FP8 linear shape");
+    }
     if (w_u8.shape(1) != k_in) {
         throw std::invalid_argument("FP8 linear K dimension mismatch");
     }
-    if (scale_inv.shape(0) != (n_out + 127) / 128 || kb != (k_in + 127) / 128) {
+    const int64_t expected_scale_rows = (static_cast<int64_t>(n_out) + 127) / 128;
+    const int64_t expected_scale_cols = (static_cast<int64_t>(k_in) + 127) / 128;
+    if (scale_inv.shape(0) != expected_scale_rows || kb != expected_scale_cols) {
         throw std::invalid_argument("FP8 scale_inv shape does not match [ceil(M/128), ceil(K/128)]");
     }
 
-    const int lanes = std::clamp(m_rows, 1, 8);
-    const bool vector = k_in % 4 == 0;
-    // Wider groups reuse each loaded tile across eight output rows on large projections.
-    const int sg = lanes >= 4 && vector && x.dtype() == mx::bfloat16 && n_out >= 8 * kFp8BlockSize ? 8 : 4;
     const int width = split != 0 ? split : n_out / parts;
-    const int32_t dims[] = {m_rows, n_out, k_in, kb, width};
     const std::vector<mx::Shape> shapes = split != 0
         ? std::vector<mx::Shape>{{m_rows, width}, {m_rows, n_out - width}}
         : std::vector<mx::Shape>{parts == 1 ? mx::Shape{m_rows, n_out}
                                            : mx::Shape{parts, m_rows, width}};
+    if (m_rows == 0) {
+        std::vector<Array> empty;
+        empty.reserve(shapes.size());
+        for (const auto& s : shapes) empty.push_back(mx::zeros(s, out_dtype));
+        return empty;
+    }
+
+    const int lanes = std::clamp(m_rows, 1, 16);
+    const bool vector = k_in % 4 == 0;
+    // Wider groups reuse each loaded tile across eight output rows on large projections.
+    const int sg = lanes >= 4 && vector && x.dtype() == mx::bfloat16 && n_out >= 8 * kFp8BlockSize ? 8 : 4;
+    const int64_t grid_x = 32LL * ((static_cast<int64_t>(m_rows) + lanes - 1) / lanes);
+    const int64_t grid_y = ((static_cast<int64_t>(n_out) + sg - 1) / sg) * sg;
+    if (grid_x > INT32_MAX || grid_y > INT32_MAX) {
+        throw std::invalid_argument("FP8 linear grid exceeds int32 range");
+    }
+    const int32_t dims[] = {m_rows, n_out, k_in, kb, width};
     const auto& project = split != 0 ? split_kernel : kernel;
     return project({x, w_u8, scale_inv, Array(dims, {5}, mx::int32)}, shapes,
                    std::vector<mx::Dtype>(shapes.size(), out_dtype),
-                   {32 * ((m_rows + lanes - 1) / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                   {static_cast<int>(grid_x), static_cast<int>(grid_y), 1}, {32, sg, 1},
                    {{"T", x.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}, {"W_LANES", lanes},
                     {"VECTOR", vector}, {"FULL_BLOCKS", k_in % 128 == 0},
                     {"FULL_ROWS", m_rows % lanes == 0}, {"PACKED", parts != 1 && m_rows > 1}},
@@ -963,8 +985,8 @@ struct LinearWeight {
     }
 };
 
-// Row-exact dense spine linear projection: guarantees 0-ULP parity across W = 1..8
-// by using identical per-row FP32 reduction order for every lane m_idx.
+// Row-exact dense spine linear projection with 0-ULP parity across row counts
+// by keeping identical per-row FP32 reduction order for every lane m_idx.
 inline Array dense_linear_exact_metal(const Array& x, const Array& w,
                                       mx::Dtype out_dtype = mx::bfloat16) {
     static const auto kernel = vf::metal_kernel(
@@ -972,35 +994,42 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
         R"metal(
         const int n_out = dims[0];
         const int k_in = dims[1];
+        const int m_rows = dims[2];
         const int lid = int(thread_index_in_simdgroup);
         const int m_idx = int(threadgroup_position_in_grid.x) * W_LANES;
         const int row = int(threadgroup_position_in_grid.y) * SG +
                         int(simdgroup_index_in_threadgroup);
         if (row >= n_out) return;
+        const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - m_idx);
 
-        device const WT* w_row = w + size_t(row) * k_in;
+        const size_t k_in_sz = size_t(k_in);
+        device const WT* w_row = w + size_t(row) * k_in_sz;
         float acc[W_LANES] = {};
         if constexpr (VECTOR) {
-            for (int k = lid * 4; k < k_in; k += 128) {
+            for (size_t k = size_t(lid) * 4; k < k_in_sz; k += 128) {
                 const float4 weight = read_quad(w_row + k);
                 #pragma unroll
                 for (int m = 0; m < W_LANES; ++m) {
-                    acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(m_idx + m) * k_in + k), weight);
+                    const int rm = FULL_ROWS ? (m_idx + m) : min(m_idx + m, m_rows - 1);
+                    acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(rm) * k_in_sz + k), weight);
                 }
             }
         } else {
-            for (int k = lid; k < k_in; k += 32) {
+            for (size_t k = size_t(lid); k < k_in_sz; k += 32) {
                 const float weight = float(w_row[k]);
                 #pragma unroll
                 for (int m = 0; m < W_LANES; ++m) {
-                    acc[m] += float(x[size_t(m_idx + m) * k_in + k]) * weight;
+                    const int rm = FULL_ROWS ? (m_idx + m) : min(m_idx + m, m_rows - 1);
+                    acc[m] += float(x[size_t(rm) * k_in_sz + k]) * weight;
                 }
             }
         }
         #pragma unroll
         for (int m = 0; m < W_LANES; ++m) {
-            const float total = simd_sum(acc[m]);
-            if (lid == 0) y[size_t(m_idx + m) * n_out + row] = static_cast<OUT_T>(total);
+            if (m < count) {
+                const float total = simd_sum(acc[m]);
+                if (lid == 0) y[size_t(m_idx + m) * size_t(n_out) + size_t(row)] = static_cast<OUT_T>(total);
+            }
         }
         )metal", fp8_projection_header, true);
 
@@ -1008,18 +1037,30 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
     const int m_rows = x.shape(0);
     const int k_in = x.shape(1);
     const int n_out = wc.shape(0);
+    if (m_rows < 0 || k_in <= 0 || n_out <= 0) {
+        throw std::invalid_argument("invalid dense linear shape");
+    }
     if (wc.shape(1) != k_in) {
         throw std::invalid_argument("dense linear K dimension mismatch");
     }
+    if (m_rows == 0) {
+        return mx::zeros({0, n_out}, out_dtype);
+    }
     constexpr int sg = 4;
-    const int lanes = m_rows >= 1 && m_rows <= 8 ? m_rows : 1;
+    const int lanes = std::clamp(m_rows, 1, 16);
+    const int64_t grid_x = 32LL * ((static_cast<int64_t>(m_rows) + lanes - 1) / lanes);
+    const int64_t grid_y = ((static_cast<int64_t>(n_out) + sg - 1) / sg) * sg;
+    if (grid_x > INT32_MAX || grid_y > INT32_MAX) {
+        throw std::invalid_argument("dense linear grid exceeds int32 range");
+    }
     const bool vector = (wc.dtype() == mx::bfloat16 || wc.dtype() == mx::float32) && k_in % 4 == 0;
-    const int32_t dims_buf[] = {n_out, k_in};
-    Array dims(dims_buf, {2}, mx::int32);
+    const int32_t dims_buf[] = {n_out, k_in, m_rows};
+    Array dims(dims_buf, {3}, mx::int32);
     return kernel({x, wc, dims}, {{m_rows, n_out}}, {out_dtype},
-                  {32 * (m_rows / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                  {static_cast<int>(grid_x), static_cast<int>(grid_y), 1}, {32, sg, 1},
                   {{"T", x.dtype()}, {"WT", wc.dtype()}, {"OUT_T", out_dtype},
-                   {"SG", sg}, {"W_LANES", lanes}, {"VECTOR", vector}},
+                   {"SG", sg}, {"W_LANES", lanes}, {"VECTOR", vector},
+                   {"FULL_ROWS", m_rows % lanes == 0}},
                   std::nullopt, false, {})[0];
 }
 
@@ -1047,12 +1088,12 @@ inline Array linear_project(const Array& x, const LinearWeight& w,
                                    true, w.group_size, w.bits, "affine");
         return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
     }
-    if (x.shape(0) <= 8) {
-        return dense_linear_exact_metal(x, w.weight, out_dtype);
-    }
     if (!exact_lanes && x.shape(0) >= 16 && out_dtype == mx::bfloat16 &&
         w.weight.dtype() == mx::bfloat16) {
         return mx::matmul(mx::astype(x, mx::bfloat16), mx::transpose(w.weight));
+    }
+    if (mx::default_device() == mx::Device::gpu && (exact_lanes || x.shape(0) <= 16)) {
+        return dense_linear_exact_metal(x, w.weight, out_dtype);
     }
     Array xf = mx::astype(x, mx::float32);
     Array wf_t = mx::transpose(mx::astype(w.weight, mx::float32));

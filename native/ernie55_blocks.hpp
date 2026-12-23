@@ -1420,12 +1420,15 @@ inline Array grouped_o_proj_3d(const Array& o_mixed,
                                int g_in,
                                bool exact_lanes) {
     const int seq = o_mixed.shape(0);
-    if (seq == 0 || o_groups <= 0 || static_cast<int>(groups.size()) != o_groups ||
+    const int64_t total_out_64 = static_cast<int64_t>(o_groups) * static_cast<int64_t>(g_out);
+    if (seq == 0 || o_groups <= 0 || g_out <= 0 || g_in <= 0 || total_out_64 > INT32_MAX ||
+        static_cast<int>(groups.size()) != o_groups ||
         stacked.format != WeightFormat::fp8_block_128 ||
-        stacked.out_dim != o_groups * g_out || stacked.in_dim != g_in ||
+        stacked.out_dim != total_out_64 || stacked.in_dim != g_in ||
         mx::default_device() != mx::Device::gpu || g_out % kFp8BlockSize != 0) {
         return Array(0.0f);
     }
+    const int total_out = static_cast<int>(total_out_64);
     Array xc = mx::contiguous(o_mixed);
     if (!exact_lanes && seq >= 16 &&
         size_t(o_groups) * size_t(g_out) * size_t(g_in) * sizeof(uint16_t) <= vf::bailing::fp8_prefill_budget) {
@@ -1437,7 +1440,7 @@ inline Array grouped_o_proj_3d(const Array& o_mixed,
         }
         Array w3 = mx::transpose(mx::stack(w_deq, 0), {0, 2, 1});
         Array x3 = mx::transpose(mx::reshape(mx::astype(xc, mx::bfloat16), {seq, o_groups, g_in}), {1, 0, 2});
-        return mx::reshape(mx::transpose(mx::matmul(x3, w3), {1, 0, 2}), {seq, o_groups * g_out});
+        return mx::reshape(mx::transpose(mx::matmul(x3, w3), {1, 0, 2}), {seq, total_out});
     }
 
     static const auto fp8_3d = vf::metal_kernel(
@@ -1455,20 +1458,24 @@ inline Array grouped_o_proj_3d(const Array& o_mixed,
         if (!staged && !valid_row) return;
         const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - first);
         const int safe_row = min(row, g_out - 1);
-        const int weight_row = grp * g_out + safe_row;
-        device const uint8_t* w_row = w + size_t(weight_row) * g_in;
-        const size_t s_base = size_t(weight_row / 128) * kb;
+        const size_t weight_row = size_t(grp) * size_t(g_out) + size_t(safe_row);
+        device const uint8_t* w_row = w + weight_row * size_t(g_in);
+        const size_t s_base = (weight_row / 128) * size_t(kb);
         threadgroup ushort4 tile[staged ? 2 * W_LANES * 32 : 1];
 
         float acc[W_LANES] = {};
-        for (int b = 0; b < kb; ++b) {
-            const int block = b * 128, end = min(block + 128, g_in);
+        const size_t g_in_sz = size_t(g_in);
+        for (size_t b = 0; b < size_t(kb); ++b) {
+            const size_t block = b * size_t(128);
+            const size_t end = min(block + size_t(128), g_in_sz);
             const float s256 = scales[s_base + b] * 256.0f;
-            const int k = block + lid * 4, slot = (b & 1) * W_LANES * 32 + lid;
+            const size_t k = block + size_t(lid) * 4;
+            const int slot = int(b & 1) * W_LANES * 32 + lid;
             if constexpr (staged) {
-                for (int m = int(simdgroup_index_in_threadgroup); m < count; m += SG) {
+                for (int m = int(simdgroup_index_in_threadgroup); m < W_LANES; m += SG) {
                     if (FULL_BLOCKS || k < end) {
-                        const auto src = x + (size_t(first + m) * o_groups + grp) * g_in + k;
+                        const int rm = FULL_ROWS ? (first + m) : min(first + m, m_rows - 1);
+                        const auto src = x + (size_t(rm) * size_t(o_groups) + size_t(grp)) * g_in_sz + k;
                         tile[slot + m * 32] = ushort4(*reinterpret_cast<device const packed_ushort4*>(src));
                     }
                 }
@@ -1478,30 +1485,39 @@ inline Array grouped_o_proj_3d(const Array& o_mixed,
                 const float4 weight = fp8_quad(w_row + k);
                 #pragma unroll
                 for (int m = 0; m < W_LANES; ++m) {
-                    if (m >= count) break;
+                    const int rm = FULL_ROWS ? (first + m) : min(first + m, m_rows - 1);
                     const float4 input = staged
                         ? as_type<float4>(uint4(tile[slot + m * 32]) << 16)
-                        : read_quad(x + (size_t(first + m) * o_groups + grp) * g_in + k);
+                        : read_quad(x + (size_t(rm) * size_t(o_groups) + size_t(grp)) * g_in_sz + k);
                     acc[m] += accumulate_quad(0.0f, input, weight) * s256;
                 }
             }
         }
         if (!valid_row) return;
-        const int total_out = o_groups * g_out;
+        const size_t total_out = size_t(o_groups) * size_t(g_out);
         #pragma unroll
         for (int m = 0; m < W_LANES; ++m) {
-            if (m >= count) break;
-            const float total = simd_sum(acc[m]);
-            if (lid == 0) y[size_t(first + m) * total_out + grp * g_out + row] = static_cast<bfloat16_t>(total);
+            if (m < count) {
+                const float total = simd_sum(acc[m]);
+                if (lid == 0) {
+                    y[size_t(first + m) * total_out + size_t(grp) * size_t(g_out) + size_t(row)] =
+                        static_cast<bfloat16_t>(total);
+                }
+            }
         }
         )metal", vf::bailing::fp8_projection_header, true);
 
     if ((g_in % 4) != 0) return Array(0.0f);
-    const int lanes = std::clamp(seq, 1, 8);
+    const int lanes = std::clamp(seq, 1, 16);
     const int sg = lanes >= 4 && xc.dtype() == mx::bfloat16 && g_out >= 8 * vf::bailing::kFp8BlockSize ? 8 : 4;
+    const int64_t grid_x = 32LL * ((static_cast<int64_t>(seq) + lanes - 1) / lanes);
+    const int64_t grid_y = ((static_cast<int64_t>(g_out) + sg - 1) / sg) * sg;
+    if (grid_x > INT32_MAX || grid_y > INT32_MAX) {
+        throw std::invalid_argument("grouped FP8 output grid exceeds int32 range");
+    }
     const int32_t dims[] = {seq, g_out, g_in, stacked.scales.shape(1), o_groups};
-    return fp8_3d({xc, stacked.weight, stacked.scales, Array(dims, {5}, mx::int32)}, {{seq, o_groups * g_out}}, {mx::bfloat16},
-                  {32 * ((seq + lanes - 1) / lanes), ((g_out + sg - 1) / sg) * sg, o_groups},
+    return fp8_3d({xc, stacked.weight, stacked.scales, Array(dims, {5}, mx::int32)}, {{seq, total_out}}, {mx::bfloat16},
+                  {static_cast<int>(grid_x), static_cast<int>(grid_y), o_groups},
                   {32, sg, 1},
                   {{"T", xc.dtype()}, {"SG", sg}, {"W_LANES", lanes},
                    {"FULL_BLOCKS", (g_in % 128) == 0}, {"FULL_ROWS", (seq % lanes) == 0}},

@@ -875,6 +875,54 @@ void test_copy_cap_keeps_a_cohort_within_eight_rows() {
     }
 }
 
+void test_wide_cohort_exact_verify_parity() {
+    const auto model = fixture(false);
+    const std::vector<int32_t> prompt = copy_prompt(model, 18, 9);
+    const auto bit_same = [](const Array& a, const Array& b) {
+        if (a.shape() != b.shape() || a.dtype() != b.dtype()) return false;
+        auto ac = mx::contiguous(a);
+        auto bc = mx::contiguous(b);
+        mx::eval(ac, bc);
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    for (const auto [width, rows_per_lane] : std::array<std::pair<int, int>, 5>{
+             {{3, 3}, {4, 3}, {3, 5}, {4, 4}, {1, 17}}}) {
+        std::vector<Ernie55Session> cohort_sessions;
+        std::vector<std::vector<int32_t>> step_tokens(static_cast<size_t>(width));
+        std::vector<Array> single_refs;
+        cohort_sessions.reserve(static_cast<size_t>(width));
+        for (int w = 0; w < width; ++w) {
+            cohort_sessions.emplace_back(model, false);
+            Ernie55Session single(model, false);
+            std::vector<int32_t> p = prompt;
+            for (auto& tok : p) tok = (tok + w * 5) % model.config.vocab_size;
+            mx::eval(forward_prefill(model, cohort_sessions.back(), p, vf::precision::exact, false, true));
+            mx::eval(forward_prefill(model, single, p, vf::precision::exact, false, true));
+            step_tokens[static_cast<size_t>(w)].resize(static_cast<size_t>(rows_per_lane));
+            for (int r = 0; r < rows_per_lane; ++r) {
+                step_tokens[static_cast<size_t>(w)][static_cast<size_t>(r)] =
+                    (11 + w * 17 + r * 7) % model.config.vocab_size;
+            }
+            std::vector<Array> row_refs;
+            for (int r = 0; r < rows_per_lane; ++r) {
+                const int32_t tok = step_tokens[static_cast<size_t>(w)][static_cast<size_t>(r)];
+                row_refs.push_back(forward_prefill(model, single, {&tok, 1}, vf::precision::exact, true, true));
+            }
+            single_refs.push_back(row_refs.size() == 1 ? row_refs.front() : mx::concatenate(row_refs, 0));
+        }
+        std::vector<PrefillLane> lanes;
+        for (int w = 0; w < width; ++w) {
+            lanes.push_back({&cohort_sessions[static_cast<size_t>(w)],
+                             step_tokens[static_cast<size_t>(w)], true});
+        }
+        const Array got = forward_prefill_cohort(model, lanes, vf::precision::exact, true, true);
+        const Array ref = single_refs.size() == 1 ? single_refs.front() : mx::concatenate(single_refs, 0);
+        check(bit_same(got, ref), "wide exact verify cohort must match single-row decode at 0 ULP");
+    }
+    std::cout << "wide exact verify cohort 9..17 rows match single-row decode at 0 ULP\n";
+}
+
 }  // namespace
 
 int main() {
@@ -886,6 +934,7 @@ int main() {
         test_small_batch_async_eval_parity();
         test_want_readout_parity();
         test_copy_cap_keeps_a_cohort_within_eight_rows();
+        test_wide_cohort_exact_verify_parity();
         test_verify_cohort_truncates_each_lane();
         test_copy_drafts_match_single_row_decode();
         test_copy_rejection_across_ring_block_and_page_boundaries();

@@ -89,8 +89,9 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 Ling-3.2 text checkpoints stream native block-FP8 experts into one 3D bank
 per projection and layer. Packed affine G64 expert banks can load directly.
 Single-launch Metal KDA kernels fuse prework, register-resident `1R+1W` FP32
-recurrence, and output gating, while block-FP8 projections and 512-expert MoE
-use GPU-bucketed SIMD/NAX tiles (`0-ULP` for `M = 1..8`). MLA grows a paged
+recurrence, and output gating, while exact block-FP8 and dense decode
+projections share one weight pass across up to 16 rows at 0-ULP parity and
+512-expert MoE uses GPU-bucketed SIMD/NAX tiles (`0-ULP` for `M = 1..8`). MLA grows a paged
 latent cache on demand and pairs double-buffered paged Flash-MLA prefill
 (`<= 256 MiB` transient) with 2-pass fused paged decode (`0-ULP` across widths
 `1..8` and `W = 1..4`). Prefill uses `4,096`-token chunks on `>= 128 GiB`
@@ -139,7 +140,8 @@ loaded, a greedy unconstrained lane verifies tokens copied from its committed
 history in place of the DSpark proposal, by the match rules of the Inkling-2-Mini
 copy path below. One lane copies up to seven tokens, two lanes three each, and
 three or four lanes one each. These limits keep a cohort within eight rows,
-because the exact projection kernels read each weight again for later rows. They
+while the exact block-FP8, grouped output, and dense decode projection kernels
+share one weight pass across up to 16 rows at 0-ULP parity. They
 do not depend on the position, because the cost of a single-lane step rises evenly
 with its rows at every context length. Two to four lanes share one verify pass, and a lane without a copy
 decodes one row in it. `VESPERFORGE_COPY_DRAFT=0` turns copying off. Five fused Metal

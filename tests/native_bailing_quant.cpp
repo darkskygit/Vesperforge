@@ -540,6 +540,218 @@ void prefill_model_shapes() {
     }
 }
 
+void widen_16_row_exact_parity_isolation_and_poison() {
+    // n_out = 1028 triggers SG = 8 (>= 8 * 128) with a partial tail simdgroup.
+    constexpr int n_out = 1028;
+    constexpr int n_out_p3 = 384;
+    constexpr int k_vec = 256;
+    constexpr int k_odd = 130;
+    const auto w_fp8 = fp8({n_out, k_vec}, 701);
+    const auto s_fp8 = scales({(n_out + 127) / 128, k_vec / 128}, 702);
+    const auto w_fp8_p3 = fp8({3 * n_out_p3, k_vec}, 703);
+    const auto s_fp8_p3 = scales({(3 * n_out_p3) / 128, k_vec / 128}, 704);
+    const auto w_fp8_odd = fp8({n_out, k_odd}, 705);
+    const auto s_fp8_odd = scales({(n_out + 127) / 128, (k_odd + 127) / 128}, 706);
+    const auto w_bf16 = bf16({n_out, k_vec}, 707, 0.4f);
+    const auto w_f32 = f32({n_out, k_vec}, 708, 0.4f);
+    const auto w_bf16_odd = bf16({n_out, k_odd}, 709, 0.4f);
+    const auto lw_dense = LinearWeight::make_dense(w_bf16);
+    mx::eval(w_fp8, s_fp8, w_fp8_p3, s_fp8_p3, w_fp8_odd, s_fp8_odd, w_bf16, w_f32, w_bf16_odd);
+
+    const auto x_big = bf16({22, k_vec}, 710, 0.8f);
+    const auto x_odd_big = bf16({22, k_odd}, 711, 0.8f);
+    mx::eval(x_big, x_odd_big);
+
+    // Exact 0-ULP parity across M = 1, 4, 8, 9, 12, 15, 16, 17 against M = 1 baseline.
+    for (int m : {1, 4, 8, 9, 12, 15, 16, 17}) {
+        const auto xm = rows(x_big, 0, m);
+        const auto xm_odd = rows(x_odd_big, 0, m);
+        const auto y_fp8 = fp8_block_linear_metal(xm, w_fp8, s_fp8, mx::bfloat16);
+        const auto y_fp8_p3 = fp8_block_linear_metal(xm, w_fp8_p3, s_fp8_p3, mx::bfloat16, 3);
+        const auto [ys0, ys1] = fp8_block_split2_metal(xm, w_fp8, s_fp8, 512);
+        const auto y_fp8_odd = fp8_block_linear_metal(xm_odd, w_fp8_odd, s_fp8_odd, mx::bfloat16);
+        const auto y_dn_bf16 = dense_linear_exact_metal(xm, w_bf16, mx::float32);
+        const auto y_dn_f32 = dense_linear_exact_metal(xm, w_f32, mx::float32);
+        const auto y_dn_odd = dense_linear_exact_metal(xm_odd, w_bf16_odd, mx::float32);
+        const auto y_lin_exact = linear_project(xm, lw_dense, true, mx::float32);
+        mx::eval(y_fp8, y_fp8_p3, ys0, ys1, y_fp8_odd, y_dn_bf16, y_dn_f32, y_dn_odd, y_lin_exact);
+
+        for (int r = 0; r < m; ++r) {
+            const auto xr = rows(x_big, r, r + 1);
+            const auto xro = rows(x_odd_big, r, r + 1);
+            check(bits_equal(rows(y_fp8, r, r + 1),
+                             fp8_block_linear_metal(xr, w_fp8, s_fp8, mx::bfloat16)),
+                  "fp8_block_linear_metal 16-row parity");
+            const auto r_p3 = fp8_block_linear_metal(xr, w_fp8_p3, s_fp8_p3, mx::bfloat16, 3);
+            for (int p = 0; p < 3; ++p) {
+                const auto got_p = mx::squeeze(mx::slice(y_fp8_p3, {p, r, 0}, {p + 1, r + 1, n_out_p3}), 0);
+                const auto ref_p = mx::squeeze(mx::slice(r_p3, {p, 0, 0}, {p + 1, 1, n_out_p3}), 0);
+                check(bits_equal(got_p, ref_p), "fp8_block_linear_metal packed 16-row parity");
+            }
+            const auto [rs0, rs1] = fp8_block_split2_metal(xr, w_fp8, s_fp8, 512);
+            check(bits_equal(rows(ys0, r, r + 1), rs0) && bits_equal(rows(ys1, r, r + 1), rs1),
+                  "fp8_block_split2_metal 16-row parity");
+            check(bits_equal(rows(y_fp8_odd, r, r + 1),
+                             fp8_block_linear_metal(xro, w_fp8_odd, s_fp8_odd, mx::bfloat16)),
+                  "fp8_block_linear_metal scalar 16-row parity");
+            const auto ref_dn = dense_linear_exact_metal(xr, w_bf16, mx::float32);
+            check(bits_equal(rows(y_dn_bf16, r, r + 1), ref_dn),
+                  "dense_linear_exact_metal bf16 16-row parity");
+            check(bits_equal(rows(y_lin_exact, r, r + 1), ref_dn),
+                  "linear_project exact dense 16-row parity");
+            check(bits_equal(rows(y_dn_f32, r, r + 1),
+                             dense_linear_exact_metal(xr, w_f32, mx::float32)),
+                  "dense_linear_exact_metal f32 16-row parity");
+            check(bits_equal(rows(y_dn_odd, r, r + 1),
+                             dense_linear_exact_metal(xro, w_bf16_odd, mx::float32)),
+                  "dense_linear_exact_metal scalar 16-row parity");
+        }
+    }
+
+    // Unevaluated lazy mx::slice input parity at M = 12 and M = 17.
+    for (int m : {12, 17}) {
+        const auto lazy_x = mx::slice(x_big, {3, 0}, {3 + m, k_vec});
+        check(!lazy_x.is_available(), "lazy slice must remain unevaluated before kernel call");
+        const auto got_fp8 = fp8_block_linear_metal(lazy_x, w_fp8, s_fp8, mx::bfloat16);
+        const auto [got_s0, got_s1] = fp8_block_split2_metal(lazy_x, w_fp8, s_fp8, 512);
+        const auto got_dn = dense_linear_exact_metal(lazy_x, w_bf16, mx::float32);
+        mx::eval(got_fp8, got_s0, got_s1, got_dn);
+        for (int r = 0; r < m; ++r) {
+            const auto xr = rows(x_big, 3 + r, 4 + r);
+            check(bits_equal(rows(got_fp8, r, r + 1),
+                             fp8_block_linear_metal(xr, w_fp8, s_fp8, mx::bfloat16)),
+                  "fp8 lazy slice parity");
+            const auto [rs0, rs1] = fp8_block_split2_metal(xr, w_fp8, s_fp8, 512);
+            check(bits_equal(rows(got_s0, r, r + 1), rs0) && bits_equal(rows(got_s1, r, r + 1), rs1),
+                  "fp8 split2 lazy slice parity");
+            check(bits_equal(rows(got_dn, r, r + 1),
+                             dense_linear_exact_metal(xr, w_bf16, mx::float32)),
+                  "dense exact lazy slice parity");
+        }
+    }
+
+    // IEEE extreme values and qNaN single-row isolation at M = 12, 15, and 18.
+    const float qnan = std::bit_cast<float>(0x7fc01234u);
+    const float pos_inf = std::bit_cast<float>(0x7f800000u);
+    const float neg_inf = std::bit_cast<float>(0xff800000u);
+    const float bf16_max = std::bit_cast<float>(0x7f7f0000u);
+    const float subnorm = std::bit_cast<float>(0x00010000u);
+    const std::array<float, 7> extremes{0.0f, -0.0f, pos_inf, neg_inf, qnan, subnorm, bf16_max};
+    for (int m : {12, 15, 18}) {
+        std::vector<uint16_t> base_u16(static_cast<size_t>(m) * k_vec);
+        for (int r = 0; r < m; ++r) {
+            for (int k = 0; k < k_vec; ++k) {
+                const float v = (r < static_cast<int>(extremes.size()) && k < 8)
+                    ? extremes[static_cast<size_t>(r)]
+                    : 0.125f * static_cast<float>((r + k) % 7 - 3);
+                base_u16[static_cast<size_t>(r) * k_vec + k] =
+                    static_cast<uint16_t>(std::bit_cast<uint32_t>(v) >> 16);
+            }
+        }
+        const auto x_ext = mx::view(Array(base_u16.data(), {m, k_vec}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        check(x_ext.data<uint16_t>()[static_cast<size_t>(5) * k_vec] == 0x0001u,
+              "BF16 subnormal input must remain non-zero");
+        const auto y_fp8_ext = fp8_block_linear_metal(x_ext, w_fp8, s_fp8, mx::bfloat16);
+        const auto y_dn_ext = dense_linear_exact_metal(x_ext, w_bf16, mx::float32);
+        mx::eval(y_fp8_ext, y_dn_ext);
+        for (int r = 0; r < m; ++r) {
+            const auto xr = rows(x_ext, r, r + 1);
+            check(bits_equal(rows(y_fp8_ext, r, r + 1),
+                             fp8_block_linear_metal(xr, w_fp8, s_fp8, mx::bfloat16)),
+                  "fp8 extreme row parity");
+            check(bits_equal(rows(y_dn_ext, r, r + 1),
+                             dense_linear_exact_metal(xr, w_bf16, mx::float32)),
+                  "dense exact extreme row parity");
+        }
+
+        // Inject qNaN into middle row and last row (read by clamped tail lanes at M = 18).
+        for (int poison_row : {5, m - 1}) {
+            std::vector<float> clean_v(static_cast<size_t>(m) * k_vec, 0.25f);
+            for (size_t i = 0; i < clean_v.size(); ++i) {
+                clean_v[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 11) - 5);
+            }
+            std::vector<float> poisoned_v = clean_v;
+            for (int k = 0; k < k_vec; ++k) {
+                poisoned_v[static_cast<size_t>(poison_row) * k_vec + k] = qnan;
+            }
+            const auto xc = mx::astype(Array(clean_v.data(), {m, k_vec}, mx::float32), mx::bfloat16);
+            const auto xp = mx::astype(Array(poisoned_v.data(), {m, k_vec}, mx::float32), mx::bfloat16);
+            const auto fc = fp8_block_linear_metal(xc, w_fp8, s_fp8, mx::bfloat16);
+            const auto fp = fp8_block_linear_metal(xp, w_fp8, s_fp8, mx::bfloat16);
+            const auto dc = dense_linear_exact_metal(xc, w_bf16, mx::float32);
+            const auto dp = dense_linear_exact_metal(xp, w_bf16, mx::float32);
+            const auto fp_poison = mx::astype(rows(fp, poison_row, poison_row + 1), mx::float32);
+            const auto dp_poison = rows(dp, poison_row, poison_row + 1);
+            mx::eval(fc, fp, dc, dp, fp_poison, dp_poison);
+            for (int c = 0; c < n_out; ++c) {
+                check(std::isnan(fp_poison.data<float>()[c]), "fp8 poison row must produce NaN");
+                check(std::isnan(dp_poison.data<float>()[c]), "dense exact poison row must produce NaN");
+            }
+            for (int r = 0; r < m; ++r) {
+                if (r == poison_row) continue;
+                check(bits_equal(rows(fc, r, r + 1), rows(fp, r, r + 1)),
+                      "fp8 qNaN row injection must not contaminate other rows");
+                check(bits_equal(rows(dc, r, r + 1), rows(dp, r, r + 1)),
+                      "dense exact qNaN row injection must not contaminate other rows");
+            }
+        }
+    }
+
+    // Real qNaN buffer pool poisoning reuse for M = 15 and M = 17.
+    for (int m : {15, 17}) {
+        const auto xm = mx::contiguous(rows(x_big, 0, m));
+        mx::eval(xm);
+        std::vector<Array> ref_fp8_rows, ref_dn_rows;
+        for (int r = 0; r < m; ++r) {
+            const auto xr = rows(xm, r, r + 1);
+            ref_fp8_rows.push_back(fp8_block_linear_metal(xr, w_fp8, s_fp8, mx::bfloat16));
+            ref_dn_rows.push_back(dense_linear_exact_metal(xr, w_bf16, mx::float32));
+        }
+        const auto ref_fp8 = mx::concatenate(ref_fp8_rows, 0);
+        const auto ref_dn = mx::concatenate(ref_dn_rows, 0);
+        mx::eval(ref_fp8, ref_dn);
+
+        // Poison BF16 output buffer for fp8_block_linear_metal.
+        mx::synchronize();
+        mx::clear_cache();
+        const void* poisoned_bf16 = nullptr;
+        {
+            const std::vector<uint16_t> qnan_u16(static_cast<size_t>(m) * n_out, 0x7fc1u);
+            const auto buf = mx::view(Array(qnan_u16.data(), {m, n_out}, mx::uint16), mx::bfloat16);
+            mx::eval(buf);
+            mx::synchronize();
+            poisoned_bf16 = static_cast<const void*>(buf.data<uint16_t>());
+        }
+        const auto got_fp8 = fp8_block_linear_metal(xm, w_fp8, s_fp8, mx::bfloat16);
+        mx::eval(got_fp8);
+        mx::synchronize();
+        check(static_cast<const void*>(got_fp8.data<uint16_t>()) == poisoned_bf16,
+              "fp8_block_linear_metal reuses qNaN-poisoned output buffer");
+        check(bits_equal(got_fp8, ref_fp8), "fp8_block_linear_metal overwrites poisoned output at 0 ULP");
+
+        // Poison F32 output buffer for dense_linear_exact_metal.
+        mx::synchronize();
+        mx::clear_cache();
+        const void* poisoned_f32 = nullptr;
+        {
+            const std::vector<uint32_t> qnan_u32(static_cast<size_t>(m) * n_out, 0x7fc01234u);
+            const auto buf = mx::view(Array(qnan_u32.data(), {m, n_out}, mx::uint32), mx::float32);
+            mx::eval(buf);
+            mx::synchronize();
+            poisoned_f32 = static_cast<const void*>(buf.data<float>());
+        }
+        const auto got_dn = dense_linear_exact_metal(xm, w_bf16, mx::float32);
+        mx::eval(got_dn);
+        mx::synchronize();
+        check(static_cast<const void*>(got_dn.data<float>()) == poisoned_f32,
+              "dense_linear_exact_metal reuses qNaN-poisoned output buffer");
+        check(bits_equal(got_dn, ref_dn), "dense_linear_exact_metal overwrites poisoned output at 0 ULP");
+    }
+
+    std::cout << "PASS 16-row exact fp8 and dense parity, isolation, lazy slice, and qNaN pool poison\n";
+}
+
 }  // namespace
 
 int main() {
@@ -548,6 +760,7 @@ int main() {
     packed_projection_parity<5>(4096, "packed KDA qkvfg");
     packed_projection_parity<2>(768, "packed shared gate/up");
     split_projection_parity();
+    widen_16_row_exact_parity_isolation_and_poison();
     decode();
     prefill();
     packed_routes();
