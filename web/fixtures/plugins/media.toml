@@ -85,3 +85,77 @@ kind = "section"
 children = [
   { kind = "stage", mode = "samples", images_expr = "$doc.media.sheet.value.images", on_select = { kind = "set_local", key = "sample" } },
 ]
+
+[[view]]
+id = "footer"
+title = "Export sheet"
+data = { media = "docs.workspace.media" }
+[view.spec.layout]
+kind = "stage_right_inspector"
+[[view.spec.sections]]
+kind = "section"
+children = [{ kind = "stage", images_expr = "$doc.media.sheet.value.single" }]
+[[view.spec.sidebar]]
+kind = "section"
+lead = { kind = "picker", selected_label = "Print presets / Contact sheet on matte paper", query = { tool = "media_rows" }, on_select = { kind = "set_local", key = "preset" } }
+actions = [
+  { kind = "button", label = "Reset", variant = "ghost", action = { kind = "set_local", key = "preset" } },
+  { kind = "button", label = "Save", action = { kind = "set_local", key = "saved" }, menu_actions = [{ label = "Save as", action = { kind = "set_local", key = "copied" } }] },
+  { kind = "button", label = "Duplicate", action = { kind = "set_local", key = "copied" } },
+  { kind = "button", label = "Delete", action = { kind = "set_local", key = "deleted" } },
+]
+[[view.spec.sidebar]]
+kind = "section"
+children = [
+  { kind = "field", anchor_id = "name", label = "Name", control = { kind = "input", value = '"Contact sheet"', on_submit = { kind = "set_local", key = "name" } } },
+  { kind = "field", anchor_id = "scale", label = "Scale", control = { kind = "choice", value = '"2"', options = [{ value = "1", label = "1x" }, { value = "2", label = "2x" }], on_change = { kind = "set_local", key = "scale" } } },
+]
+[view.spec.footer]
+summary = "Ready"
+detail_items = [
+  { text = "Contact sheet", action = { kind = "scroll_to", target = "name" } },
+  { text = "2x", action = { kind = "scroll_to", target = "scale" } },
+  { text = "5 images", action = { kind = "scroll_to", target = "name" } },
+  { text = "PNG", action = { kind = "scroll_to", target = "scale" } },
+  { text = "sRGB", action = { kind = "scroll_to", target = "scale" } },
+  { text = "14 MB" },
+]
+issue_action = { kind = "button", label = "Reset", variant = "ghost", action = { kind = "set_local", key = "mode" } }
+primary = { kind = "button", label = "Export", primary = true, action = { kind = "set_local", key = "exported", value = "true" } }
+secondary = [{ kind = "choice", value = '$local.mode == null ? "draft" : $local.mode', options = [{ value = "draft", label = "Draft" }, { value = "final", label = "Final" }], on_change = { kind = "set_local", key = "mode" } }]
+
+[[view]]
+id = "footer-blocked"
+title = "Export sheet"
+data = { media = "docs.workspace.media" }
+[view.spec.layout]
+kind = "stage_right_inspector"
+[[view.spec.sections]]
+kind = "section"
+children = [{ kind = "stage", images_expr = "$doc.media.sheet.value.single" }]
+[[view.spec.sidebar]]
+kind = "section"
+lead = { kind = "picker", selected_label = "Print presets / Contact sheet on matte paper", query = { tool = "media_rows" }, on_select = { kind = "set_local", key = "preset" } }
+actions = [
+  { kind = "button", label = "Reset", variant = "ghost", action = { kind = "set_local", key = "preset" } },
+  { kind = "button", label = "Save", action = { kind = "set_local", key = "saved" }, menu_actions = [{ label = "Save as", action = { kind = "set_local", key = "copied" } }] },
+  { kind = "button", label = "Duplicate", action = { kind = "set_local", key = "copied" } },
+  { kind = "button", label = "Delete", action = { kind = "set_local", key = "deleted" } },
+]
+[[view.spec.sidebar]]
+kind = "section"
+children = [
+  { kind = "field", anchor_id = "name", label = "Name", control = { kind = "input", value = '""', placeholder = "Sheet name", on_submit = { kind = "set_local", key = "name" } } },
+  { kind = "field", anchor_id = "scale", label = "Scale", control = { kind = "choice", value = '"2"', options = [{ value = "1", label = "1x" }, { value = "2", label = "2x" }], on_change = { kind = "set_local", key = "scale" } } },
+]
+[view.spec.footer]
+summary = "Name is missing"
+detail_items = [
+  { text = "Name is missing", tone = "warning", action = { kind = "scroll_to", target = "name" } },
+  { text = "2x", action = { kind = "scroll_to", target = "scale" } },
+  { text = "5", action = { kind = "scroll_to", target = "name" } },
+  { text = "PNG", action = { kind = "scroll_to", target = "scale" } },
+]
+issue_action = { kind = "button", label = "Reset", variant = "ghost", action = { kind = "set_local", key = "mode" } }
+primary = { kind = "button", label = "Export", primary = true, disabled = "true", action = { kind = "set_local", key = "exported", value = "true" } }
+secondary = [{ kind = "choice", value = '$local.mode == null ? "draft" : $local.mode', options = [{ value = "draft", label = "Draft" }, { value = "final", label = "Final" }], on_change = { kind = "set_local", key = "mode" } }]

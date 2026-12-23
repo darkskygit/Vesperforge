@@ -812,7 +812,7 @@ impl VfWebApp {
             "view:query_clear" => self.clear_query_selection(payload),
             "view:query_retry" => self.retry_query(payload),
             "view:dismiss_drawer" => self.dismiss_stage_drawer(intents),
-            "view:drawer_body" | "view:selection_bar" => {}
+            "view:drawer_body" | "view:selection_bar" | "view:query_header" => {}
             "view:detail_open" => {
                 self.open_collection_detail();
                 if let Some(action) = self.page_action(payload) { self.activate_view_action(action, intents); }

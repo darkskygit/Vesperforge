@@ -120,15 +120,23 @@ impl Draw<'_, '_> {
         }
     }
 
-    pub(super) fn footer_parts(&mut self, rect: Rect, summary: &str, parts: &[ViewFooterSegment]) {
+    pub(super) fn footer_parts(&mut self, rect: Rect, summary: &str, parts: &[ViewFooterSegment], one_line: bool) {
         let tm = TypeRole::Meta.metrics();
         let summary_tm = TypeRole::Ui.metrics();
         let hit_height = if self.touch() { 44.0 } else { 28.0 };
         let y = rect.bottom() - hit_height * 0.5 - tm.line_height * 0.5;
-        ui::label(self.scene, rect.x, y - summary_tm.line_height, summary, self.pal.fg1,
-            summary_tm, FontWeight::Regular, rect.w);
         let mut x = rect.x;
+        if !one_line {
+            ui::label(self.scene, rect.x, y - summary_tm.line_height, summary, self.pal.fg1,
+                summary_tm, FontWeight::Regular, rect.w);
+        } else if !summary.is_empty() {
+            let w = self.measure.measure_width(summary, tm.size, false, FontWeight::Regular);
+            ui::label(self.scene, x, y, summary, self.pal.fg1, tm, FontWeight::Regular, rect.w);
+            x += w + 12.0;
+        }
+        let min_w = if self.touch() { 44.0 } else { 0.0 };
         for (i, part) in parts.iter().enumerate() {
+            if part.action.is_some() && rect.right() - x < min_w { break; }
             let text = crate::tokens::truncate_end(self.measure, &self.text(&part.text, None), tm.size,
                 false, FontWeight::Regular, rect.right() - x);
             if text.is_empty() { break; }
@@ -142,13 +150,14 @@ impl Draw<'_, '_> {
                 _ if click => self.pal.fg1,
                 _ => self.pal.fg3,
             };
+            let face_w = if click { w.max(min_w) } else { w };
             if click {
-                let face = Rect::new(x, rect.bottom() - hit_height, w, hit_height);
+                let face = Rect::new(x, rect.bottom() - hit_height, face_w, hit_height);
                 ui::menu::menu_row_hover(self.scene, self.pal, face, &format!("view:button:{id}"));
                 ui::hit_styled(self.scene, face, "view:button", id, HitHoverStyle::None);
             }
             ui::label(self.scene, x, y, &text, ink, tm, FontWeight::Regular, w);
-            x += w + 12.0;
+            x += face_w + 12.0;
         }
     }
 }

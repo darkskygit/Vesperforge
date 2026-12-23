@@ -155,7 +155,7 @@ impl Draw<'_, '_> {
             page: self.page, pal: self.pal, measure: self.measure, doc: Arc::clone(&self.doc), local: self.local,
             instance: self.instance.clone(), body: self.body, menu: None, title: self.title.clone(),
             picker: None, item_title: None, plugin_title: self.plugin_title, in_scroll_column: self.in_scroll_column,
-            canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false,
+            canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, compact_stage: self.compact_stage,
         };
         nodes.iter().enumerate().fold(0.0, |height, (i, node)|
             height + draw.node(node, Rect { y: rect.y + height, h: 32.0, ..rect }, &format!("{id}/{i}"), Some(item), metrics))
@@ -173,6 +173,8 @@ impl Draw<'_, '_> {
             self.scene.icon(icon, Rect::new(face.x, face.y + 10.0, 12.0, 12.0), self.pal.fg3, vf_gpui::scene::ICON_STROKE);
             label = Rect { x: face.x + 18.0, w: (face.w - 18.0).max(0.0), ..face };
             ui::hit(self.scene, face, "view:query_group", &format!("{id}/group/{}", entry.key));
+        } else {
+            ui::block_hits(self.scene, face, "view:query_header");
         }
         ui::row::section_header(self.scene, self.pal, label, &title);
     }

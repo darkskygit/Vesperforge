@@ -8,6 +8,8 @@ pub(crate) struct PickerState {
     pub due: Option<u64>,
     pub search_focused: bool,
     pub group: Option<String>,
+    /// The groups of the last reply that no group or search narrowed.
+    pub groups: Vec<Value>,
     pub group_scroll: f32,
     pub scroll: f32,
 }
@@ -34,17 +36,18 @@ fn bounds(view: Rect, anchor: Rect, groups: bool, preview: bool) -> Rect {
 }
 
 impl Draw<'_, '_> {
-    pub(super) fn picker_trigger(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, hittable: bool) {
+    pub(super) fn picker_trigger(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, hittable: bool, modified: bool) {
         let ViewNode::Picker { selected_label, selected_summary, .. } = node else { unreachable!() };
         let label = self.text(selected_label, item);
         let summary = selected_summary.as_deref().map_or(String::new(), |value| self.text(value, item));
         let label = if summary.is_empty() { label } else { format!("{label}  {summary}") };
         let open = self.page.interaction.picker.as_ref().is_some_and(|picker| picker.id == id);
-        ui::chip::choice_chip(self.scene, self.pal, self.measure, rect, &label, false, open, false, false);
+        let truncated = ui::chip::choice_chip(self.scene, self.pal, self.measure, rect, &label, false, open, false, modified);
         if self.page.interaction.focus.as_deref() == Some(id) && !open {
             ui::input::row_focus(self.scene, self.pal, rect);
         }
-        if hittable { ui::hit(self.scene, rect, "view:picker", id); }
+        if hittable && truncated { ui::hit_with_tooltip(self.scene, rect, "view:picker", id, label, None); }
+        else if hittable { ui::hit(self.scene, rect, "view:picker", id); }
         if open && hittable && rect.intersect(self.body).h > 0.0 {
             self.picker = Some(Picker { node: node.clone(), id: id.to_owned(), anchor: rect, item: item.cloned() });
         }
@@ -105,7 +108,7 @@ impl Draw<'_, '_> {
         if let Some(groups) = master_groups.as_deref().filter(|_| two) {
             let rail = Rect::new(popup.x, list_top, group_w, list_h);
             let groups = self.value(groups, item);
-            let groups = groups.as_array().map_or(&[][..], Vec::as_slice);
+            let groups = groups.as_array().filter(|groups| !groups.is_empty()).unwrap_or(&state.groups);
             let max = ((groups.len() + 1) as f32 * h - rail.h).max(0.0);
             let scroll = state.group_scroll.min(max);
             self.frame.picker_group_scroll = Some((rail, max));

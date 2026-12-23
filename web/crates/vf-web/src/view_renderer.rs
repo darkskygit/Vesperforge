@@ -499,7 +499,7 @@ impl Page<'_> {
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, menu: None,
-            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false,
+            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false, compact_stage: false,
             title, item_title: None, plugin_title,
         };
         if !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default) {
@@ -507,7 +507,7 @@ impl Page<'_> {
         }
         let mut sidebar = Rect { w: form_w.unwrap_or(body.w), ..body };
         let footer = spec.footer.as_ref().map(|footer| {
-            let height = sidebar.h.min(56.0);
+            let height = sidebar.h.min(draw.footer_height(footer, 56.0));
             sidebar.h -= height;
             (footer, Rect { y: sidebar.bottom(), h: height, ..sidebar })
         });
@@ -656,6 +656,8 @@ enum ControlPlacement {
 
 const NUMBER_WIDTH: f32 = 72.0;
 const INLINE_NUMBER_WIDTH: f32 = 56.0;
+/// A 72 px track, its insets and the readout.
+const MARKED_NUMBER_WIDTH: f32 = 138.0;
 
 fn image_ratio(item: &Value) -> Option<f32> {
     let (width, height) = item["width"].as_f64().zip(item["height"].as_f64())?;
@@ -759,6 +761,7 @@ struct Draw<'a, 'b> {
     queries: Option<&'a BTreeMap<String, QueryPage>>,
     collection_row: Option<bool>,
     query_sidebar: bool,
+    compact_stage: bool,
 }
 
 impl Draw<'_, '_> {
@@ -899,8 +902,10 @@ impl Draw<'_, '_> {
                         else { ui::row::SECTION_BAR_HEIGHT };
                     let tm = TypeRole::Ui.metrics();
                     let title_w = self.measure.measure_width(&title, tm.size, false, FontWeight::Medium);
-                    let lead_w = lead.map_or(0.0, |control| self.control_width_in(control, None, ControlPlacement::Lead)
-                        + if modified { 10.0 } else { 0.0 });
+                    // A picker takes all the width the title and actions leave. Other leads keep their own width.
+                    let lead_w = lead.map_or(0.0, |control| if matches!(control, ViewNode::Picker { .. }) { w } else {
+                        self.control_width_in(control, None, ControlPlacement::Lead) + if modified { 10.0 } else { 0.0 }
+                    });
                     let min = crate::tokens::pointer_size(28.0, touch);
                     let gap = 6.0;
                     let title_reserve = title_w.min(96.0) + if *collapsible { 18.0 } else { 0.0 };
@@ -953,8 +958,8 @@ impl Draw<'_, '_> {
                     }
                     let lead_w = lead_w.min((right - x - title_reserve).max(0.0));
                     if let Some(control) = lead {
-                        let choice = matches!(control, ViewNode::Choice { .. });
-                        let placement = if modified && choice { ControlPlacement::LeadModified } else { ControlPlacement::Lead };
+                        let marked = matches!(control, ViewNode::Choice { .. } | ViewNode::Picker { .. });
+                        let placement = if modified && marked { ControlPlacement::LeadModified } else { ControlPlacement::Lead };
                         self.control_in(control, Rect::new(x, y, lead_w, bar_h), &format!("{id}/lead"), None, placement);
                     }
                     let left = x + lead_w + if lead.is_some() && !title.is_empty() { 8.0 } else { 0.0 };
@@ -1108,29 +1113,58 @@ impl Draw<'_, '_> {
         (x + w <= column.right()).then_some(Rect { x, w, ..row })
     }
 
+    /// The height of the copy row when a visible choice moves the footer controls to a second row.
+    fn footer_copy_height(&self, footer: &ViewFooter) -> Option<f32> {
+        footer.secondary.iter().any(|node| matches!(node, ViewNode::Choice { .. }) && self.visible(node, None))
+            .then(|| if self.touch() { 48.0 } else { 36.0 })
+    }
+
+    fn footer_height(&self, footer: &ViewFooter, single_row: f32) -> f32 {
+        self.footer_copy_height(footer).map_or(single_row, |copy| copy + 48.0)
+    }
+
+    fn footer_control_width(&self, node: &ViewNode) -> f32 {
+        match self.choice_layout(node, None) {
+            Some((width, true)) => (width + ui::row::options_width(self.touch()) + 4.0).ceil(),
+            Some((width, false)) => width,
+            None => self.control_width(node, None),
+        }
+    }
+
     fn footer(&mut self, footer: &ViewFooter, rect: Rect) {
         self.scene.push_clip(rect);
         ui::row::workbench_footer(self.scene, self.pal, rect);
         let touch = self.touch();
         let h = if touch { 44.0 } else { 32.0 };
         let pad = 16.0;
+        let copy_h = self.footer_copy_height(footer);
+        let row = copy_h.map_or(rect, |top| Rect { y: rect.y + top, h: (rect.h - top).max(0.0), ..rect });
         let controls: Vec<_> = std::iter::once(("footer/primary".to_owned(), footer.primary.as_ref()))
             .chain(footer.secondary.iter().enumerate().map(|(i, node)| (format!("footer/secondary/{i}"), node)))
             .chain(footer.issue_action.iter().map(|node| ("footer/issue".into(), node.as_ref())))
             .filter(|(_, node)| self.visible(node, None))
             .collect();
-        let mut right = rect.right() - pad;
+        let (mut left, mut right) = (rect.x + pad, rect.right() - pad);
         let minimum = if touch { 44.0 } else { 24.0 };
-        let extra: Vec<_> = controls.iter().map(|(_, node)| (self.control_width(node, None) - minimum).max(0.0)).collect();
-        let room = rect.w - 2.0 * pad - 76.0 - controls.len() as f32 * (minimum + 6.0);
+        let widths: Vec<_> = controls.iter().map(|(_, node)| self.footer_control_width(node).max(minimum)).collect();
+        let extra: Vec<_> = widths.iter().map(|width| width - minimum).collect();
+        let copy_min = if copy_h.is_some() { 0.0 } else { 76.0 };
+        let room = rect.w - 2.0 * pad - copy_min - controls.len() as f32 * (minimum + 6.0);
         let scale = (room / extra.iter().sum::<f32>().max(1.0)).clamp(0.0, 1.0);
-        for ((id, control), extra) in controls.into_iter().zip(extra) {
-            let w = minimum + scale * extra;
-            right -= w;
-            self.control(control, Rect::new(right, rect.y + (rect.h - h) * 0.5, w, h), &id, None);
-            right -= 6.0;
+        for ((id, control), width) in controls.into_iter().zip(widths) {
+            let w = if scale < 1.0 { minimum + scale * (width - minimum) } else { width };
+            let x = if copy_h.is_some() && id.starts_with("footer/secondary/") {
+                left += w + 6.0;
+                left - w - 6.0
+            } else {
+                right -= w + 6.0;
+                right + 6.0
+            };
+            self.control(control, Rect::new(x, row.y + (row.h - h) * 0.5, w, h), &id, None);
         }
-        let mut summary = self.text(&footer.summary, None);
+        // Detail items replace the summary on the copy row. A run in progress still shows its status there.
+        let mut summary = if copy_h.is_some() && !footer.detail_items.is_empty() { String::new() }
+            else { self.text(&footer.summary, None) };
         let tasks = self.page.view.data.iter().any(|(alias, source)| {
             source == "tasks" && self.doc[alias].as_array().is_some_and(|tasks| !tasks.is_empty())
         });
@@ -1146,7 +1180,8 @@ impl Draw<'_, '_> {
             None => Vec::new(),
         };
         detail.retain(|part| !part.trim().is_empty());
-        let copy_w = (right - rect.x - pad).max(0.0);
+        let copy_right = if copy_h.is_some() { rect.right() - pad } else { right };
+        let copy_w = (copy_right - rect.x - pad).max(0.0);
         // A disabled run button gives the whole footer copy to the reason it is blocked.
         let blocked = match footer.primary.as_ref() {
             ViewNode::Button { disabled, action, .. } => self.test(disabled.as_deref(), None, false)
@@ -1156,11 +1191,11 @@ impl Draw<'_, '_> {
         if blocked && self.measure.measure_width(&summary, TypeRole::Ui.metrics().size, false, FontWeight::Regular) > copy_w {
             detail.clear();
         }
-        let copy = Rect::new(rect.x + pad, rect.y, copy_w, rect.h);
-        if footer.detail_items.is_empty() || blocked {
+        let copy = Rect::new(rect.x + pad, rect.y, copy_w, copy_h.unwrap_or(rect.h));
+        if footer.detail_items.is_empty() {
             ui::row::workbench_footer_copy(self.scene, self.pal, self.measure, copy, &summary, &detail);
         } else {
-            self.footer_parts(copy, &summary, &footer.detail_items);
+            self.footer_parts(copy, &summary, &footer.detail_items, copy_h.is_some());
         }
         self.scene.pop_clip();
     }
@@ -1838,13 +1873,19 @@ impl Draw<'_, '_> {
         let hit = if scroll_hit_visible(touch, self.body, rect) { hit } else { ButtonHit::new("", id) };
         let controls: Vec<_> = actions.iter().enumerate().filter(|(_, node)| self.visible(node, item)).collect();
         let min = if touch { 44.0 } else { 24.0 };
-        let minimum = min * controls.len() as f32;
+        let mins: Vec<_> = controls.iter().map(|(_, node)| match node {
+            ViewNode::Number { marks: Some(_), min: lo, max: hi, step, unit, inline, .. }
+                if (*inline || unit.is_none()) && number_slider(*lo, *hi, *step).is_some() => MARKED_NUMBER_WIDTH,
+            _ => min,
+        }).collect();
+        let minimum = mins.iter().sum::<f32>();
         let budget = (rect.w * 0.60 - 4.0 * controls.len() as f32).max(minimum);
-        let mut widths: Vec<_> = controls.iter().map(|(_, node)| self.control_width_in(node, item, ControlPlacement::Inline).max(min)).collect();
+        let mut widths: Vec<_> = controls.iter().zip(&mins)
+            .map(|((_, node), min)| self.control_width_in(node, item, ControlPlacement::Inline).max(*min)).collect();
         let total = widths.iter().sum::<f32>();
         if total > budget {
             let scale = (budget - minimum) / (total - minimum);
-            widths.iter_mut().for_each(|width| *width = min + (*width - min) * scale);
+            widths.iter_mut().zip(&mins).for_each(|(width, min)| *width = min + (*width - min) * scale);
         }
         let menu_id = format!("{id}/more");
         let menu = self.action_controls(menu_actions, &menu_id, item);
@@ -2143,7 +2184,8 @@ impl Draw<'_, '_> {
         let inactive = matches!(placement, ControlPlacement::Inactive);
         let hittable = !inactive && (!self.in_scroll_column || scroll_hit_visible(touch, self.body, target));
         match node {
-            ViewNode::Picker { .. } => self.picker_trigger(node, target, id, item, hittable),
+            ViewNode::Picker { .. } => self.picker_trigger(node, target, id, item, hittable,
+                matches!(placement, ControlPlacement::LeadModified)),
             ViewNode::Button { label, action, primary, variant, icon, disabled, menu_actions, .. } => {
                 let primary = *primary || *variant == ButtonVariant::Primary;
                 let stop = matches!(action, ViewAction::Run { .. }) && self.page.run_action.is_some_and(|(running, _)|
@@ -2542,6 +2584,34 @@ mod tests {
         assert!(app.page_interaction.drag.is_none());
         app.dispatch_ui_event(UiEvent::PointerUp { x: first, y });
         assert_eq!(app.state.local_states[&instance]["level"], json!(70.25));
+    }
+
+    #[test]
+    fn a_narrow_row_keeps_a_usable_marked_track_beside_its_other_controls() {
+        for unit in [None, Some("%")] {
+            let set = json!({"kind":"set_local","key":"level","value":"$local.value"});
+            let view = serde_json::from_value(json!({"id":"settings","title":"Settings","data":{"marks":"state.marks"},
+                "spec":{"sections":[{"kind":"section","children":[{"kind":"item","title":"Reference photograph","origin":"{'Shared library'}",
+                    "actions":[{"kind":"toggle","value":"true","on_change":set},
+                        {"kind":"number","inline":true,"unit":unit,"value":"25","min":0,"max":100,"step":1,"marks":"$doc.marks","on_change":set},
+                        {"kind":"button","label":"×","action":set}]}]}]}})).unwrap();
+            let mut app = crate::app::VfWebApp::new(ThemeMode::Light, false);
+            app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"marks":[{"value":40},{"value":70}]}}));
+            let frame = draw_at_width(&mut app, view, false, 392.0);
+            let hit = |action: &str, id: &str| frame.hit_regions.iter().find(|hit| hit.action == action && hit.payload == id).unwrap().rect;
+            let number = "s0/0/control/1";
+            let act = app.page_frame.actions.iter().find(|act| act.id == number).unwrap();
+            let Some(InputKind::Number { track: Some(track), .. }) = &act.input else { panic!("expected slider") };
+            let (toggle, readout, close) = (hit("view:button", "s0/0/control/0"), hit("view:edit", number), hit("view:button", "s0/0/control/2"));
+            assert!(track.w >= 72.0, "{track:?}");
+            assert!(toggle.right() <= track.x && track.right() <= readout.x && readout.right() <= close.x, "{toggle:?} {track:?} {readout:?} {close:?}");
+            assert!(readout.w >= 56.0 && close.w >= 44.0 && close.right() <= 376.0, "{readout:?} {close:?}");
+            let value = if unit.is_some() { "25 %" } else { "25" };
+            for text in [value, "×"] {
+                assert!(frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text: drawn, .. } if drawn == text)), "{text}");
+            }
+            assert!(frame.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text.starts_with("Ref") && text.ends_with('…'))));
+        }
     }
 
     #[test]
@@ -3186,6 +3256,63 @@ mod tests {
         assert!(row.rect.bottom() <= app.page_frame.footer.unwrap().y);
         assert!(open.overlay.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. }
             if text == "Restore" && (*x - row.rect.x - 8.0).abs() <= 0.5)));
+    }
+
+    #[test]
+    fn a_footer_choice_puts_clickable_details_above_the_controls() {
+        let go = json!({"kind":"scroll_to","target":"name"});
+        let button = |label, disabled| json!({"kind":"button","label":label,"disabled":disabled,"action":{"kind":"set_local","key":"done"}});
+        // The single row widths leave a different remainder beside the buttons, down to less than one target.
+        let single = (0..6).map(|step| (340.0 + step as f32 * 10.0, true, false));
+        for (width, blocked, choice) in [(800.0, false, true), (390.0, true, true), (360.0, false, true)].into_iter().chain(single) {
+            let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+            let texts = ["2x", "5", "PNG", "sRGB", "4", "8"];
+            let view = serde_json::from_value(json!({"id":"export","title":"Export","spec":{
+                "sections":[{"kind":"section"}],"footer":{"summary":"Summary",
+                    "detail_items":texts.map(|text| json!({"text":text,"action":go})),
+                    "issue_action":button("Show notes", "false"),"primary":button("Generate", if blocked { "true" } else { "false" }),
+                    "secondary":[{"kind":"choice","when":choice.to_string(),"value":"\"draft\"","options":[
+                        {"value":"draft","label":"Draft"},{"value":"final","label":"Final"}],"on_change":{"kind":"set_local","key":"mode"}}]}
+            }})).unwrap();
+            let scene = draw_at_width(&mut app, view, false, width);
+            let footer = app.page_frame.footer.unwrap();
+            let hit = |payload: &str| scene.hit_regions.iter()
+                .find(|hit| hit.action == "view:button" && hit.payload == payload).map(|hit| hit.rect);
+            let touch = width < 600.0;
+            assert_eq!(footer.h, match (choice, touch) { (false, _) => 56.0, (_, true) => 96.0, _ => 84.0 });
+            assert_eq!(hit("footer/primary").is_none(), blocked);
+            let items: Vec<_> = (0..6).filter_map(|i| hit(&format!("footer/detail/{i}"))).collect();
+            assert!(!items.is_empty() && items.windows(2).all(|pair| pair[0].right() <= pair[1].x));
+            let edge = if choice { footer.right() - 16.0 } else { hit("footer/issue").unwrap().x };
+            assert!(items.iter().all(|item| item.y >= footer.y && item.right() <= edge), "{items:?} {edge}");
+            if touch { assert!(items.iter().all(|item| item.w >= 44.0 && item.h >= 44.0)); }
+            let shows = |label| scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label));
+            assert_eq!(shows("Summary"), !choice);
+            if !choice { continue; }
+            assert_eq!(items.len(), 6);
+            let (draft, last, issue) = (hit("footer/secondary/0/0").unwrap(), hit("footer/secondary/0/1").unwrap(), hit("footer/issue").unwrap());
+            assert!(draft.x >= 16.0 && draft.x <= 18.5 && last.right() < issue.x, "{draft:?} {last:?} {issue:?}");
+            assert!(items.iter().all(|item| item.bottom() <= draft.y.min(issue.y)) && issue.bottom() <= footer.bottom());
+            if touch { assert!(draft.h >= 44.0 && last.w >= 44.0 && issue.h >= 44.0); }
+            assert!(app.page_frame.actions.iter().any(|action| action.id == "footer/secondary/0/1" && action.value == "final"));
+            let tm = TypeRole::Ui.metrics();
+            let need = CachedTextMeasurer::new().measure_width("Generate", tm.size, false, FontWeight::Medium);
+            assert!(scene.commands.iter().any(|cmd| matches!(cmd,
+                DrawCommand::Text { text, max_width: Some(max), .. } if text == "Generate" && *max >= need)));
+        }
+    }
+
+    #[test]
+    fn sample_labels_keep_an_inset_from_the_stage_corner() {
+        let mut app = crate::app::VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.state.plugin_view_data.insert("studio".into(), json!({"live_state":{"images":[
+            {"id":"one","hash":"a".repeat(64),"width":800,"height":600,"label":"Study"}]}}));
+        let view = serde_json::from_value(json!({"id":"samples","title":"Samples","data":{"images":"state.images"},"spec":{
+            "sections":[{"kind":"section","children":[{"kind":"stage","mode":"samples","images_expr":"$doc.images",
+                "on_select":{"kind":"set_local","key":"sample"}}]}]}})).unwrap();
+        let scene = draw_at_width(&mut app, view, false, 800.0);
+        let cell = scene.hit_regions.iter().find(|hit| hit.payload.ends_with("/image/0")).unwrap().rect;
+        assert!(scene.commands.iter().any(|cmd| matches!(cmd, DrawCommand::Text { text, x, .. } if text == "Study" && *x == cell.x + 8.0)));
     }
 
     #[test]

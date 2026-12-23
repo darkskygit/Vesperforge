@@ -310,7 +310,8 @@ region and the results beside it when the page itself is at least 660 px wide. T
 420 px when at least 420 px remain for the results, or 360 px while at least 300 px remain for the
 results. A narrower page puts the sidebar above the results in the same scroll region, whatever the
 window width. A 56 px footer stays in view under the sidebar in
-the two-column layout and spans the page in the single-column layout. It shows the summary,
+the two-column layout and spans the page in the single-column layout. A choice among its controls
+makes it two rows, 84 px tall or 96 px with touch input, with the copy above the controls. It shows the summary,
 optional detail and actions. Detail segments are 12 px apart. A run in progress adds its status
 to the summary when the page has no active task data. Stop stays available while the run can be canceled.
 The sidebar leaves 8 px between sections. The boundary at the fixed footer uses a hairline. Workbench cards fill `card_well` before drawing their controls, which use their own well. Notices use a soft fill and a status icon.
@@ -318,6 +319,7 @@ Tile lists use an explicit aspect for cover. Without an explicit aspect they fit
 when its aspect is outside 2:3 to 3:2.
 
 A stage layout keeps a resizable right inspector from 760 px and stacks it beneath the canvas below that width.
+In the stacked form each stage is at most 160 px high and the canvas grows to hold its captions and filmstrip.
 A three pane layout moves navigation to one horizontally scrollable row below 1100 px and opens details with Back below 720 px.
 The stage drawer has its own scroll and a fixed close button. Its `stage_drawer_key` can bind the target identity,
 and the required `stage_drawer_on_dismiss` clears the plugin's open state.
@@ -346,7 +348,7 @@ the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`
 | `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
 | `toggle` | A switch shows a Boolean value. |
 | Plugin actions | Headers retain primary actions first and put the rest in the same row’s More menu. A split button has a separate menu trigger, with left-aligned rows. A footer menu opens above its trigger. |
-| Form details | Tags wrap across rows and use a separate removal target. Number marks snap on drag before a single release commit. Field and item origins yield space to the main name and can appear with a modified marker. |
+| Form details | Tags wrap across rows and use a separate removal target. Number marks snap on drag before a single release commit. A slider with marks in a row keeps a track of at least 72 px. Field and item origins yield space to the main name and can appear with a modified marker. |
 | `choice` | Up to six single select options use segments when their measured widths fit. Longer or multiple choices open a menu with a proportional trigger label. The menu aligns to the right edge of the trigger and keeps at least 8 px from the panel edge. |
 | `number` | A bounded value with at most 200 steps uses the Deck track marker. Dragging previews the value and releasing commits it. The right-aligned readout displays optional units and accepts direct entry in a native monospace field. A disabled track keeps its fill in a muted color. |
 | `input` | A native input handles text editing. A changed draft commits on blur, and Enter submits a single line. |

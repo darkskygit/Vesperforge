@@ -259,6 +259,11 @@ impl VfWebApp {
             return;
         };
         cache.apply(&plan, reply, append);
+        if let Some(picker) = self.page_interaction.picker.as_mut().filter(|picker| plan.id.strip_suffix("/picker") == Some(picker.id.as_str()))
+            && plan.args["group"].is_null() && (picker.groups.is_empty() || plan.args["q"] == "")
+        {
+            picker.groups = cache.groups.iter().map(|group| json!(group.group)).collect();
+        }
         if !append && self.page_interaction.detail_back.is_none()
             && let Some((key, old_top)) = &plan.anchor && let Some(index) = cache.indices.get(key) {
             let extra = plan.expansion.as_ref().and_then(|(key, height)| cache.indices.get(key)
@@ -825,6 +830,142 @@ fn picker_debounces_composition_pages_and_restores_focus() {
 }
 
 #[test]
+fn picker_groups_fall_back_to_the_open_query_and_survive_filtering() {
+    use crate::{global_stage::GlobalRoute, state::PluginRegistration, app::UiEvent};
+    for master in ["null", "$doc.groups"] {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"groups":"state.groups"},"spec":{"sections":[{"kind":"section","children":[
+            {"kind":"picker","selected_label":"Choose recording","query":{"tool":"lookup"},"master_groups":master,
+                "on_select":{"kind":"set_local","key":"pick"}}]}]}})).unwrap();
+        app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
+            origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+        app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"groups":[]}}));
+        app.global.catalog_loaded = true;
+        app.state.connection = ConnectionStatus::Connected;
+        app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:None }));
+        app.render_frame(1000.0, 760.0, 1.0);
+        app.handle_hit_action("view:picker", "s0/0", &mut Vec::new());
+        let query = |app: &mut VfWebApp| app.render_frame(1000.0, 760.0, 1.0).intents.into_iter().find_map(|intent| match intent {
+            ClientIntent::PluginQuery { request, args, .. } => Some((request, args)), _ => None });
+        let rail = |app: &mut VfWebApp| app.render_frame(1000.0, 760.0, 1.0).scene.hit_regions.iter()
+            .filter(|hit| hit.action == "view:picker_group").map(|hit| hit.payload.clone()).collect::<Vec<_>>();
+        let reply = |app: &mut VfWebApp, request: &str, groups: &[&str]| {
+            let groups: Vec<_> = groups.iter().map(|group| json!({"group":group,"count":1})).collect();
+            app.query_reply(request, 200, &json!({"items":[{"id":"r","label":"Recording"}],"total":1,"groups":groups}));
+        };
+        let (all, args) = query(&mut app).unwrap();
+        assert!(args.get("group").is_none());
+        reply(&mut app, &all, &["Archive", "Field"]);
+        assert_eq!(rail(&mut app), ["", "Archive", "Field"], "{master}");
+        app.handle_hit_action("view:picker_group", "Field", &mut Vec::new());
+        let (field, args) = query(&mut app).unwrap();
+        assert_eq!(args["group"], "Field");
+        reply(&mut app, &field, &["Field"]);
+        assert_eq!(rail(&mut app), ["", "Archive", "Field"], "{master}");
+        app.handle_hit_action("view:picker_group", "", &mut Vec::new());
+        let (again, args) = query(&mut app).unwrap();
+        assert!(args.get("group").is_none());
+        reply(&mut app, &again, &["Archive", "Field", "Studio"]);
+        assert_eq!(rail(&mut app), ["", "Archive", "Field", "Studio"], "{master}");
+        app.picker_input("rec".into(), false);
+        app.dispatch_ui_event(UiEvent::Tick { now_ms:1_000_000 });
+        let (search, args) = query(&mut app).unwrap();
+        assert_eq!(args["q"], "rec");
+        reply(&mut app, &search, &["Archive"]);
+        assert_eq!(rail(&mut app), ["", "Archive", "Field", "Studio"], "{master}");
+    }
+}
+
+#[test]
+fn a_lead_picker_fills_the_bar_beside_actions_and_opens_its_query() {
+    use crate::{global_stage::GlobalRoute, state::PluginRegistration};
+    use vf_gpui::scene::DrawCommand;
+    for (width, count, overflow) in [(1000.0, 2, false), (1000.0, 4, true), (390.0, 2, false), (390.0, 4, true)] {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        let touch = width < 600.0;
+        app.set_input_modality(crate::state::InputModality { coarse_pointer:touch, can_hover:!touch });
+        let set = json!({"kind":"set_local","key":"pick"});
+        let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","spec":{
+            "layout":{"kind":"stage_right_inspector"},"sections":[{"kind":"section"}],"sidebar":[{"kind":"section",
+                "lead":{"kind":"picker","selected_label":"Recording ".repeat(12),"query":{"tool":"lookup"},"on_select":set},
+                "actions":vec![json!({"kind":"button","label":"Restore","action":set}); count]}]}})).unwrap();
+        app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
+            origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+        app.global.catalog_loaded = true;
+        app.state.connection = ConnectionStatus::Connected;
+        app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:None }));
+        let closed = app.render_frame(width, 760.0, 2.0);
+        let lead = closed.scene.hit_regions.iter().find(|hit| hit.payload == "head0/lead").unwrap();
+        assert_eq!(lead.action, "view:picker");
+        let more = closed.scene.hit_regions.iter().find(|hit| hit.action == "view:menu" && hit.payload == "head0/more");
+        assert_eq!(more.is_some(), overflow, "{width}");
+        let first = closed.scene.hit_regions.iter().filter(|hit| hit.payload.starts_with("head0/") && hit.payload != lead.payload)
+            .map(|hit| hit.rect.x).fold(f32::MAX, f32::min);
+        assert!((0.0..=8.0).contains(&(first - lead.rect.right())), "{width}: {:?} {first}", lead.rect);
+        assert!(lead.rect.w >= 120.0 && (!touch || lead.rect.h >= 44.0), "{width}: {:?}", lead.rect);
+        assert!(closed.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+            if text.starts_with("Recording") && text.ends_with('…'))));
+        app.handle_hit_action("view:picker", "head0/lead", &mut Vec::new());
+        let open = app.render_frame(width, 760.0, 2.0);
+        assert!(open.intents.iter().any(|intent| matches!(intent, ClientIntent::PluginQuery { args, .. } if args["limit"] == 50)));
+        assert!(app.page_frame.picker_popup.is_some());
+    }
+}
+
+#[test]
+fn a_compact_stage_layout_shows_the_stage_strip_and_caption_above_the_inspector() {
+    use crate::{global_stage::GlobalRoute, state::PluginRegistration};
+    use vf_gpui::scene::DrawCommand;
+    let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.set_input_modality(crate::state::InputModality { coarse_pointer:true, can_hover:false });
+    let set = json!({"kind":"set_local","key":"pick"});
+    let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"images":"state.images"},"spec":{
+        "layout":{"kind":"stage_right_inspector"},
+        "sections":[{"kind":"section","children":[{"kind":"stage","images_expr":"$doc.images"},
+            {"kind":"item","title":"Contact sheet"},
+            {"kind":"list","layout":{"kind":"horizontal_strip"},"query":{"tool":"lookup"},
+                "template":{"kind":"item","title":"{$item.name}","image":"{$item.hash}"}}]}],
+        "sidebar":[{"kind":"section","actions":[{"kind":"button","label":"Restore","action":set}]},
+            {"kind":"section","children":vec![json!({"kind":"item","title":"Setting"}); 20]}],
+        "footer":{"summary":"Ready","primary":{"kind":"button","label":"Done","action":set}}}})).unwrap();
+    app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
+        origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+    app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"images":[{"hash":"a".repeat(64),"width":800,"height":600}]}}));
+    app.global.catalog_loaded = true;
+    app.state.connection = ConnectionStatus::Connected;
+    app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:None }));
+    app.render_frame(390.0, 760.0, 2.0);
+    let request = app.plugin_views.queries["s0/2"].pending.as_ref().unwrap().0.clone();
+    let rows: Vec<_> = (0..9).map(|i| json!({"id":format!("n{i}"),"name":"Photo","hash":format!("{i:064}")})).collect();
+    app.query_reply(&request, 200, &json!({"items":rows,"total":9}));
+    app.render_frame(390.0, 760.0, 2.0);
+    let frame = app.render_frame(390.0, 760.0, 2.0);
+    let hit = |test: &dyn Fn(&vf_gpui::input::HitRegion) -> bool| frame.scene.hit_regions.iter().find(|hit| test(hit)).unwrap().rect;
+    let stage = hit(&|hit| hit.action == "view:stage_image");
+    let cell = hit(&|hit| hit.payload == "s0/2/row/n0");
+    let restore = hit(&|hit| hit.payload == "head0/a0");
+    let caption = frame.scene.all_commands().find_map(|cmd| match cmd {
+        DrawCommand::Text { text, y, .. } if text == "Contact sheet" => Some(*y), _ => None }).unwrap();
+    assert!((120.0..=160.0).contains(&stage.h), "{stage:?}");
+    assert!(stage.bottom() <= caption && caption < cell.y, "{stage:?} {caption} {cell:?}");
+    assert!(cell.h >= 72.0 && cell.bottom() <= restore.y, "{cell:?} {restore:?}");
+    let footer = app.page_frame.footer.unwrap();
+    assert!(restore.bottom() <= footer.y && footer.h >= 44.0);
+    let max = |app: &VfWebApp| app.scroll_router_regions.iter().find(|region| region.id.as_str() == "global_stage").unwrap().max_y;
+    let end = max(&app);
+    assert!(end > 0.0);
+    app.global.scroll = end;
+    let frame = app.render_frame(390.0, 760.0, 2.0);
+    assert_eq!((app.page_frame.footer, max(&app)), (Some(footer), end));
+    let last = frame.scene.all_commands().filter_map(|cmd| match cmd {
+        DrawCommand::Text { text, y, .. } if text == "Setting" => Some(*y), _ => None }).fold(0.0, f32::max);
+    assert!(last > footer.y - 60.0 && last < footer.y, "{last} {footer:?}");
+}
+
+#[test]
 fn text_attribution_and_footer_scroll_use_the_page_clock() {
     use crate::{app::UiEvent, global_stage::GlobalRoute, state::PluginRegistration};
     use vf_gpui::scene::DrawCommand;
@@ -841,7 +982,9 @@ fn text_attribution_and_footer_scroll_use_the_page_clock() {
             {"kind":"section","children":vec![json!({"kind":"item","title":"More"}); 40]}],
         "footer":{"summary":"Review","detail_items":[{"text":"Go to origin","action":{"kind":"scroll_to","target":"origin"}},
             {"text":"A long detail ".repeat(24)}],
-            "primary":{"kind":"button","label":"Done","when":"false","action":{"kind":"set_local","key":"done"}}}
+            "secondary":[{"kind":"choice","value":"$local.mode == null ? \"a\" : $local.mode",
+                "options":[{"value":"a","label":"A"},{"value":"b","label":"B"}],"on_change":{"kind":"set_local","key":"mode"}}],
+            "primary":{"kind":"button","label":"Done","disabled":"$local.mode != \"b\"","action":{"kind":"set_local","key":"done"}}}
     }})).unwrap();
     app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
         origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
@@ -867,6 +1010,12 @@ fn text_attribution_and_footer_scroll_use_the_page_clock() {
     assert!(phone.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
         if text.starts_with("A long detail") && text.ends_with('…'))));
     app.set_input_modality(crate::state::InputModality::default());
+    let ready = |frame: &crate::app::RenderedAppFrame| frame.scene.hit_regions.iter().any(|hit| hit.action == "view:button" && hit.payload == "footer/primary");
+    assert!(!ready(&phone));
+    for (choice, enabled) in [("footer/secondary/0/1", true), ("footer/secondary/0/0", false)] {
+        app.handle_hit_action("view:button", choice, &mut Vec::new());
+        assert_eq!(ready(&app.render_frame(800.0, 540.0, 1.0)), enabled);
+    }
     app.handle_hit_action("view:button", "footer/detail/0", &mut Vec::new());
     app.render_frame(800.0, 540.0, 1.0);
     app.render_frame(800.0, 540.0, 1.0);
@@ -971,7 +1120,10 @@ fn media_collections_window_strip_cells_and_select_a_gallery_range() {
             assert_eq!(app.plugin_views.queries["s0/0"].selected,
                 BTreeSet::from(["item-1","item-2","item-3","item-4"].map(str::to_owned)));
             app.global.scroll = 760.0;
-            app.render_frame(1080.0, 740.0, 2.0);
+            let scrolled = app.render_frame(1080.0, 740.0, 2.0).scene;
+            let clip = app.page_frame.collection_viewports["s0/0"].0;
+            assert!(scrolled.hit_regions.iter().any(|hit| hit.action == "view:media_cell" && hit.rect.contains(clip.x + 4.0, clip.y + 4.0)));
+            assert_eq!(vf_gpui::input::hit_test(&scrolled.hit_regions, clip.x + 4.0, clip.y + 4.0).unwrap().action, "view:query_header");
             app.plugin_reply(PluginRequest::ViewState, "catalog".into(), state, 200,
                 json!({"plugin_id":"catalog","recent_media_receipts":[{"task_id":"ended"}]}), &mut Vec::new());
             let refresh = app.render_frame(1080.0, 740.0, 2.0).intents.into_iter().find_map(|intent| match intent {

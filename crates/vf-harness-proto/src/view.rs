@@ -724,8 +724,8 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
             }
             None => {}
         }
-        if footer.detail_items.len() > 4 {
-            return Err(invalid("/footer/detail_items", "expected at most four detail segments"));
+        if footer.detail_items.len() > 6 {
+            return Err(invalid("/footer/detail_items", "expected at most six detail segments"));
         }
         for (i, segment) in footer.detail_items.iter().enumerate() {
             let path = format!("/footer/detail_items/{i}");
@@ -744,7 +744,7 @@ pub fn check_view_tools(spec: &ViewSpec, costly: impl Fn(&str) -> bool,
                 check_node(control, &format!("/footer/{field}"), &["button"], 1, &mut counts, &tools)?;
             }
         }
-        check_controls(&footer.secondary, "/footer/secondary", &["button"], 1, &mut counts, &tools)?;
+        check_controls(&footer.secondary, "/footer/secondary", &["button", "choice"], 1, &mut counts, &tools)?;
     }
     Ok(())
 }
@@ -856,7 +856,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
                 if *collapsible {
                     return Err(invalid(&format!("{path}/lead"), "a collapsible section cannot have a lead control"));
                 }
-                child(lead, "lead", &["choice", "button"], counts)?;
+                child(lead, "lead", &["choice", "button", "picker"], counts)?;
             }
             text(title.as_deref(), "title")?;
             text(summary.as_deref(), "summary")?;

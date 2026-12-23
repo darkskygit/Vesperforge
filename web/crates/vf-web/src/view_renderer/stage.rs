@@ -102,6 +102,9 @@ fn box_rect(area: Rect, item: &Value) -> Option<Rect> {
     (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
 }
 
+/// A stage stacked above the inspector leaves room for the rows below it.
+const COMPACT_STAGE_H: f32 = 160.0;
+
 impl Draw<'_, '_> {
     pub(super) fn aspect_box(
         &mut self, rect: Rect, id: &str, expressions: [&str; 3], select: Option<&ViewAction>,
@@ -159,7 +162,8 @@ impl Draw<'_, '_> {
         let state = self.page.interaction.stages.get(&stage_id).unwrap_or(&default);
         let bar = if self.touch() { 44.0 } else { 32.0 };
         let toolbar = !samples && count > 0;
-        let height = (rect.w * 0.62).clamp(1.0, (self.body.h - bar - 24.0).max(1.0));
+        let natural = if self.compact_stage { (rect.w * 0.62).min(COMPACT_STAGE_H) } else { rect.w * 0.62 };
+        let height = natural.clamp(1.0, (self.body.h - bar - 24.0).max(1.0));
         let area = Rect { y: rect.y + if toolbar { bar } else { 0.0 }, h: height, ..rect };
         let wipe = !samples && count == 2 && state.wipe;
         let clips = wipe_clips(area, state.split);
@@ -183,8 +187,8 @@ impl Draw<'_, '_> {
             self.scene.image(hash, image);
             let key = format!("{stage_id}/image/{i}");
             if samples {
-                ui::row::section_header(self.scene, self.pal, Rect { y: cell.bottom() - caption, h: caption, ..cell },
-                    &label_text(self.measure, cell.w, row));
+                let label = Rect::new(cell.x + 8.0, cell.bottom() - caption, (cell.w - 16.0).max(0.0), caption);
+                ui::row::section_header(self.scene, self.pal, label, &label_text(self.measure, label.w, row));
                 if let Some(select) = on_select && self.bind(&key, select, Some(row), row["id"].clone(), None) {
                     ui::hit(self.scene, cell, "view:button", key);
                 }

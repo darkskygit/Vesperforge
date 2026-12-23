@@ -9,34 +9,34 @@ impl Draw<'_, '_> {
                 let min = f32::from(*min_width);
                 let max = f32::from(*max_width);
                 let width = self.page.interaction.inspector_width.unwrap_or(f32::from(*default_width)).clamp(min, max);
-                let canvas = if compact { Rect { y: body.y - scroll, h: body.h.min(168.0), ..body } }
-                    else { Rect { w: body.w - width, ..body } };
+                let footer = spec.footer.as_ref().map(|footer| (footer, body.h.min(self.footer_height(footer, 76.0))));
+                let view = Rect { h: body.h - footer.map_or(0.0, |(_, h)| h), ..body };
+                let mut canvas = if compact { Rect { y: body.y - scroll, ..view } } else { Rect { w: body.w - width, ..body } };
+                let stage_scroll = if compact { 0.0 } else { scroll };
+                self.compact_stage = compact;
+                let stage_end = self.column(&spec.sections, if compact { view } else { canvas }, canvas.y + 16.0 - stage_scroll, "s", false);
+                self.compact_stage = false;
                 let mut panel = if compact {
-                    Rect { y: canvas.bottom(), h: (body.bottom() - canvas.bottom()).max(0.0), ..body }
+                    canvas.h = stage_end + 8.0 - canvas.y;
+                    Rect { y: canvas.bottom(), h: (view.bottom() - canvas.bottom()).max(0.0), ..view }
                 } else {
                     self.frame.inspector_resize = Some((width, min, max));
-                    Rect { x: canvas.right(), w: width, ..body }
+                    Rect { x: canvas.right(), w: width, ..view }
                 };
-                if !compact { ui::row::workbench_divider(self.scene, self.pal, panel); }
-                let stage_scroll = if compact { 0.0 } else { scroll };
-                let stage_end = self.column(&spec.sections, canvas.intersect(body), canvas.y + 16.0 - stage_scroll, "s", false);
-                let footer = spec.footer.as_ref().map(|footer| {
-                    let h = panel.h.min(76.0);
-                    panel.h -= h;
-                    (footer, Rect { y: panel.bottom(), h, ..panel })
-                });
+                if !compact { ui::row::workbench_divider(self.scene, self.pal, Rect { h: body.h, ..panel }); }
                 let (toolbar, fields) = spec.sidebar.split_at(spec.sidebar.len().min(1));
                 if !toolbar.is_empty() {
-                    let rect = Rect { h: panel.h.min(44.0), ..panel };
-                    self.column(toolbar, rect.intersect(body), rect.y, "head", false);
+                    let rect = Rect { h: if compact { 44.0 } else { panel.h.min(44.0) }, ..panel };
+                    self.column(toolbar, rect.intersect(view), rect.y, "head", false);
                     panel.y += rect.h;
-                    panel.h -= rect.h;
+                    panel.h = (panel.h - rect.h).max(0.0);
                 }
                 self.query_sidebar = !compact;
                 let side_scroll = if compact { 0.0 } else { self.page.interaction.sidebar_scroll };
-                let end = self.column(fields, panel.intersect(body), panel.y + 8.0 - side_scroll, "side", false);
+                let end = self.column(fields, panel.intersect(view), panel.y + 8.0 - side_scroll, "side", false);
                 self.query_sidebar = false;
-                if let Some((footer, rect)) = footer {
+                if let Some((footer, h)) = footer {
+                    let rect = Rect { y: view.bottom(), h, ..panel };
                     self.body = body;
                     self.frame.footer = Some(rect);
                     self.footer(footer, rect);
@@ -66,7 +66,7 @@ impl Draw<'_, '_> {
                             Some(IconId::X), ButtonHit::new("view:dismiss_drawer", ""), "Close");
                     }
                 }
-                if compact { (end + scroll - panel.bottom()).max(0.0) } else {
+                if compact { (end + scroll - view.bottom()).max(0.0) } else {
                     self.frame.sidebar_scroll = Some((panel, (end + side_scroll - panel.bottom()).max(0.0)));
                     self.scene.push_hit(vf_gpui::input::HitRegion {
                         id: "view:resize_inspector".into(), action: "view:resize_inspector".into(),

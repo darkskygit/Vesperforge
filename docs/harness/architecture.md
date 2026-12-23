@@ -438,6 +438,7 @@ in the initiating window. Refreshes preserve the current item key. Refreshes and
 
 A `picker` queries only while open and sends `q`, `limit: 50`, optional `group` and `cursor`.
 The reply supplies `items` and `total` and can include `pinned_selected`, `groups` with counts and `next_cursor`.
+When `master_groups` yields nothing, the group column lists the `groups` of the last reply without a search or group filter.
 Preview nodes bind the highlighted item. `on_select` receives the row as `$item` and its key as `$local.value`.
 A picker with `multiple = true` stays open after selection so the action can update the current set.
 
@@ -486,7 +487,9 @@ against the first item in each group. A group can expose a string or a pair of s
 its count and right-aligned metadata. Sections and lists accept a `plain` or `card` surface.
 
 Sections start open. A section can set `open = false` when it is collapsible.
-A section with a lead button or choice, or with `title` emphasis, stays noncollapsible.
+A section with a lead button, choice or picker, or with `title` emphasis, stays noncollapsible.
+A lead picker fills the width beside the actions and shortens its label at the end. Actions that do
+not fit move to the More menu.
 Inputs and choices accept a `when` binding and can appear in section actions.
 Buttons accept `secondary`, `primary` and `ghost` variants, and can bind `disabled`.
 The legacy `primary` flag counts toward the same single-primary limit as the variant.
@@ -503,8 +506,11 @@ edit to send after it settles.
 
 A workbench can add a scrollable `sidebar` and a fixed `footer` with summary text, detail
 and explicit buttons. Footer detail accepts a text template, a binding that yields
-segments, or an array of one to four text templates. A page can consume the
-`receipts.media` feed. Live media receipts update by call node ID and stay separate
+segments, or an array of one to four text templates. Up to six `detail_items` replace the detail
+and can carry actions, which stay available while the primary button is disabled. Footer `secondary`
+accepts buttons and choices. A visible choice gives the footer two rows. The first row shows the
+detail items, or the summary and detail without them. The second row puts `secondary` on the left
+and the issue and primary buttons on the right. A page can consume the `receipts.media` feed. Live media receipts update by call node ID and stay separate
 from plugin UI call receipts.
 
 A canvas page declares a relative `surfaces/*.html` entry. The manifest loader checks that the

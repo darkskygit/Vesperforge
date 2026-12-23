@@ -404,7 +404,7 @@ done"#));
     let mut plugin = plugins.remove(0);
     plugin.as_object_mut().unwrap().remove("plugin_path");
     plugin.as_object_mut().unwrap().remove("manifest_path");
-    assert_eq!(plugin["views"].as_array().unwrap().len(), 5);
+    assert_eq!(plugin["views"].as_array().unwrap().len(), 7);
     fixture.kernel.shutdown().await;
     if let Some(dir) = std::env::var_os("VF_PLUGIN_FIXTURE_DIR") {
         std::fs::write(PathBuf::from(dir).join("media.json"),

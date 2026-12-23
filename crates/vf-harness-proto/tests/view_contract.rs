@@ -102,6 +102,14 @@ fn validates_view_fields_at_their_binding_and_control_sites() {
         assert_eq!(validate_view_spec(&spec(wire)).unwrap_err().pointer, expected);
     }
 
+    let mut wide = original.clone();
+    wide["footer"]["secondary"] = json!([{"kind":"choice","value":"$local.mode",
+        "options":[{"value":"a","label":"A"},{"value":"b","label":"B"}],"on_change":action}]);
+    wide["footer"]["detail_items"] = json!(vec![json!({"text":"Item","action":action}); 6]);
+    validate_view_spec(&spec(wide.clone())).unwrap();
+    wide["footer"]["detail_items"] = json!(vec![json!({"text":"Item"}); 7]);
+    assert_eq!(validate_view_spec(&spec(wide)).unwrap_err().pointer, "/footer/detail_items");
+
     let mut missing_label = original;
     missing_label["footer"]["primary"].as_object_mut().unwrap().remove("label");
     assert!(serde_json::from_value::<ViewSpec>(missing_label).is_err());
