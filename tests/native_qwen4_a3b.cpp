@@ -38,6 +38,7 @@
 #include <random>
 #include <string>
 #include <sys/wait.h>
+#include <unordered_set>
 #include <vector>
 
 // text.cpp reads image rows through the vision library; this test feeds text only.
@@ -318,8 +319,17 @@ void k3_prefill(const Geo& g) {
     std::printf("== K3 prefill MoE, epilogue, HC bulk (H %d)\n", g.hidden);
     CHECK(vf::flash_prefill_moe::requested() ? vf::flash_prefill_moe::qualified(g.hidden, g.inner) : true,
           "prefill gate/up probe failed at (%d, %d)", g.hidden, g.inner);
+    const auto probe_usage_before = vf::flash_moe_epilogue::usage;
+    const auto probe_shared_before =
+        vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed);
     CHECK(vf::flash_moe_epilogue::qualified(g.hidden, g.top_k), "epilogue probe failed at (%d, %d)",
           g.hidden, g.top_k);
+    CHECK(vf::flash_moe_epilogue::usage.route_map_calls == probe_usage_before.route_map_calls &&
+              vf::flash_moe_epilogue::usage.combine_calls == probe_usage_before.combine_calls &&
+              vf::flash_moe_epilogue::usage.routed_rows == probe_usage_before.routed_rows &&
+              vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed) ==
+                  probe_shared_before,
+          "epilogue probe mutated production usage counters");
     CHECK(vf::flash_hc_bulk::qualified(g.hidden), "HC bulk probe failed at %d", g.hidden);
 
     vf::Model model(false, false);
@@ -341,16 +351,172 @@ void k3_prefill(const Geo& g) {
     const auto calls = vf::flash_prefill_moe::usage.calls;
     const auto seg_calls = vf::flash_prefill_seg::usage.calls;
     const auto combines = vf::flash_moe_epilogue::usage.combine_calls;
+    const auto shared_combines = vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed);
     auto fused = vf::moe(model, "layer.mlp", x, nullptr);
     mx::eval(fused);
-    std::printf("   prefill gate/up %s, seg calls %" PRIu64 ", epilogue calls %" PRIu64 "\n",
+    std::printf("   prefill gate/up %s, seg calls %" PRIu64 ", epilogue calls %" PRIu64
+                ", shared epilogue calls %" PRIu64 "\n",
                 model.prefill_gate_up ? "on" : "unavailable (no NAX)",
                 vf::flash_prefill_seg::usage.calls - seg_calls,
-                vf::flash_moe_epilogue::usage.combine_calls - combines);
+                vf::flash_moe_epilogue::usage.combine_calls - combines,
+                vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed) - shared_combines);
     CHECK(!model.prefill_gate_up || vf::flash_prefill_moe::usage.calls == calls + 1 ||
           vf::flash_prefill_seg::usage.calls == seg_calls + 1, "gate/up or seg_nax not used");
     CHECK(vf::flash_moe_epilogue::usage.combine_calls == combines + 1, "epilogue not used");
+    CHECK(vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed) == shared_combines + 1,
+          "shared epilogue fusion not used");
     CHECK(mismatches(fused, stock) == 0, "prefill MoE differs from stock (max %g)", max_abs_diff(fused, stock));
+
+    // Bitwise parity and guard checks for shared MoE epilogue fusion.
+    {
+        struct ScopedEnv {
+            std::string key;
+            std::optional<std::string> prev;
+            ScopedEnv(const char* k, const char* v) : key(k) {
+                if (const char* cur = std::getenv(k)) prev = cur;
+                if (v) setenv(k, v, 1);
+                else unsetenv(k);
+            }
+            ~ScopedEnv() {
+                if (prev) setenv(key.c_str(), prev->c_str(), 1);
+                else unsetenv(key.c_str());
+            }
+        };
+        auto memcmp_zero = [](const Array& a_in, const Array& b_in) {
+            auto a = mx::contiguous(a_in);
+            auto b = mx::contiguous(b_in);
+            mx::eval(a, b);
+            mx::synchronize();
+            return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+                   std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+        };
+
+        // (a) Raw uint16_t BF16 extremes (including selector) + 2B-offset row-contiguous Slice parity.
+        constexpr int rows = 13;
+        const int routes = rows * g.top_k;
+        auto seq = mx::arange(routes, mx::uint32);
+        auto pick_ids = mx::remainder(mx::add(mx::multiply(seq, Array(17u)), Array(5u)), Array(64u));
+        auto order = mx::argsort(pick_ids);
+        auto inv = mx::argsort(order);
+        auto scores = mx::astype(
+            mx::reshape(mx::random::uniform(Array(0.05f), Array(0.3f), {rows, g.top_k}, mx::float32,
+                                            mx::random::key(6401)), {rows, g.top_k}),
+            mx::bfloat16);
+        auto flat_down = normal({1 + routes * g.hidden}, 6402, 1.0f);
+        auto flat_sh = normal({1 + rows * g.hidden}, 6403, 1.0f);
+        auto sel_init = normal({rows, 1}, 6404, 2.0f);
+        mx::eval(inv, scores, flat_down, flat_sh, sel_init);
+        mx::synchronize();
+
+        auto u16_sh = mx::contiguous(mx::view(flat_sh, mx::uint16));
+        auto u16_sel = mx::contiguous(mx::view(sel_init, mx::uint16));
+        mx::eval(u16_sh, u16_sel);
+        mx::synchronize();
+        std::vector<uint16_t> sh_bits(u16_sh.data<uint16_t>(), u16_sh.data<uint16_t>() + u16_sh.size());
+        static constexpr uint16_t kExtremes[] = {
+            0x7f7fu, 0xff7fu, 0x8000u, 0x0001u, 0x8001u, 0x7fc0u
+        };
+        for (size_t i = 0; i < 6; ++i) {
+            sh_bits[1 + i] = kExtremes[i];
+        }
+        Array flat_sh_ext = mx::view(Array(sh_bits.data(), {1 + rows * g.hidden}, mx::uint16), mx::bfloat16);
+        mx::eval(flat_sh_ext);
+
+        std::vector<uint16_t> sel_bits(u16_sel.data<uint16_t>(), u16_sel.data<uint16_t>() + u16_sel.size());
+        sel_bits[0] = 0x8000u;
+        sel_bits[1] = 0x7fc0u;
+        sel_bits[2] = 0x7fe0u;
+        sel_bits[3] = 0x7f7fu;
+        sel_bits[4] = 0xff7fu;
+        Array sel_raw = mx::view(Array(sel_bits.data(), {rows, 1}, mx::uint16), mx::bfloat16);
+        mx::eval(sel_raw);
+
+        auto down_off1 = mx::reshape(mx::slice(flat_down, {1}, {1 + routes * g.hidden}), {routes, g.hidden});
+        auto sh_off1 = mx::reshape(mx::slice(flat_sh_ext, {1}, {1 + rows * g.hidden}), {rows, g.hidden});
+        mx::eval(down_off1, sh_off1);
+        mx::synchronize();
+        CHECK(down_off1.flags().row_contiguous &&
+              (reinterpret_cast<uintptr_t>(down_off1.data<void>()) % 8u) == 2u,
+              "down_off1 must be row_contiguous with 2B offset");
+        CHECK(sh_off1.flags().row_contiguous &&
+              (reinterpret_cast<uintptr_t>(sh_off1.data<void>()) % 8u) == 2u,
+              "sh_off1 must be row_contiguous with 2B offset");
+
+        auto stock_unsorted = mx::reshape(mx::take(down_off1, inv, 0), {rows, g.top_k, g.hidden});
+        auto stock_mixed = mx::sum(mx::multiply(stock_unsorted, mx::expand_dims(scores, -1)), -2);
+        auto stock_out = mx::add(stock_mixed, mx::multiply(mx::sigmoid(sel_raw), sh_off1));
+        mx::eval(stock_mixed, stock_out);
+        mx::synchronize();
+
+        auto fused_mixed = vf::flash_moe_epilogue::combine_sorted(down_off1, inv, scores);
+        CHECK(memcmp_zero(fused_mixed, stock_mixed),
+              "combine_sorted 2B-offset output differs from stock");
+
+        // (b) 8-block qNaN buffer pool poisoning reuse assertion + memcmp == 0.
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<const void*> poisoned;
+        {
+            Array qnan_scalar(uint16_t{0x7fc0u}, mx::uint16);
+            std::vector<Array> pool;
+            for (int i = 0; i < 8; ++i) {
+                pool.push_back(mx::view(mx::full({rows, g.hidden}, qnan_scalar, mx::uint16), mx::bfloat16));
+            }
+            mx::eval(pool);
+            mx::synchronize();
+            for (const auto& arr : pool) poisoned.insert(arr.data<void>());
+        }
+        const auto sh_before = vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed);
+        auto fused_out = vf::flash_moe_epilogue::combine_sorted_add_shared(
+            down_off1, inv, scores, sh_off1, sel_raw);
+        mx::eval(fused_out);
+        mx::synchronize();
+        CHECK(vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed) == sh_before + 1,
+              "combine_sorted_add_shared hit counter did not increment");
+        CHECK(poisoned.contains(fused_out.data<void>()),
+              "combine_sorted_add_shared output did not reuse 8-block poisoned qNaN pool buffer");
+        CHECK(memcmp_zero(fused_out, stock_out),
+              "combine_sorted_add_shared extreme + 2B-offset + qNaN output differs from stock");
+
+        // (d) ScopedEnv =0, CPU device, and invalid shape/dtype single-factor negative guards.
+        {
+            auto x_small = normal({64, g.hidden}, 6410, 1.0f);
+            Array ref_small(0.0f);
+            {
+                ScopedEnv off_epi("VESPERFORGE_FLASH_MOE_EPILOGUE", "0");
+                ScopedEnv off_seg("VESPERFORGE_FLASH_PREFILL_SEG", "0");
+                const bool prev_gate_up = model.prefill_gate_up;
+                model.prefill_gate_up = false;
+                ref_small = vf::moe(model, "layer.mlp", x_small, nullptr);
+                mx::eval(ref_small);
+                model.prefill_gate_up = prev_gate_up;
+            }
+            ScopedEnv off_sh("VESPERFORGE_FLASH_MOE_SHARED_EPILOGUE", "0");
+            const auto before_off = vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed);
+            auto out_off = vf::moe(model, "layer.mlp", x_small, nullptr);
+            mx::eval(out_off);
+            CHECK(vf::flash_moe_epilogue::combine_shared_calls.load(std::memory_order_relaxed) == before_off,
+                  "VESPERFORGE_FLASH_MOE_SHARED_EPILOGUE=0 did not bypass shared epilogue fusion");
+            CHECK(memcmp_zero(out_off, ref_small),
+                  "VESPERFORGE_FLASH_MOE_SHARED_EPILOGUE=0 output differs from stock at 0-ULP");
+        }
+        {
+            ScopedEnv on_sh("VESPERFORGE_FLASH_MOE_SHARED_EPILOGUE", "1");
+            mx::set_default_device(mx::Device::cpu);
+            CHECK(!vf::flash_moe_epilogue::shared_requested(), "CPU device must disable shared_requested");
+            CHECK(!vf::flash_moe_epilogue::shared_eligible(down_off1, inv, scores, sh_off1, sel_raw),
+                  "CPU device must reject shared_eligible");
+            mx::set_default_device(mx::Device::gpu);
+        }
+        {
+            auto bad_sel = normal({rows, 2}, 6411, 1.0f);
+            auto bad_inv = mx::astype(inv, mx::float32);
+            CHECK(!vf::flash_moe_epilogue::shared_eligible(down_off1, inv, scores, sh_off1, bad_sel),
+                  "invalid selector shape must reject shared_eligible");
+            CHECK(!vf::flash_moe_epilogue::shared_eligible(down_off1, bad_inv, scores, sh_off1, sel_raw),
+                  "non-integer inverse dtype must reject shared_eligible");
+        }
+    }
 
     auto xs = normal({256, 4 * g.hidden}, 6300, 1.0f);
     auto weight = normal({4 * g.hidden}, 6301, 0.1f);
@@ -896,7 +1062,8 @@ const std::map<std::string, std::vector<std::pair<const char*, const char*>>>& m
                    {"VESPERFORGE_FLASH_PREFILL_HC_BULK", "0"}, {"VESPERFORGE_FLASH_ROUTER_GEMV", "0"},
                    {"VESPERFORGE_FLASH_FUSED_ROUTER_SOFTMAX", "0"},
                    {"VESPERFORGE_FLASH_EXACT_ROUTER_SELECT", "0"}, {"VESPERFORGE_FLASH_BATCH_HOIST", "0"},
-                   {"VESPERFORGE_FLASH_COMPILE_ISLAND", "0"}}},
+                   {"VESPERFORGE_FLASH_COMPILE_ISLAND", "0"}, {"VESPERFORGE_PLE_PREFILL_FUSE", "0"},
+                   {"VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0"}}},
         // Every exact-preserving fused route, the NAX QSA prefill kept on the portable control.
         {"fused", {{"VESPERFORGE_FLASH_HC_V2", "0"}, {"VESPERFORGE_FLASH_HC_CROSS_WRITE", "0"},
                    {"VESPERFORGE_QSA_NATIVE", "0"}, {"VESPERFORGE_FLASH_ROUTER_GEMV", "1"},

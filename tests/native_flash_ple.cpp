@@ -1227,7 +1227,7 @@ void test_prefill_fuse_parity_and_guards() {
             },
             false, "unevaluated add(as_strided(offset=1), zeros) rejected at 0-ULP");
 
-        // 4g. Evaluated row-contiguous 2B-offset slice (ptr % 8 == 2) must be rejected.
+        // 4g. Evaluated row-contiguous 2B-offset slice (ptr % 8 == 2) is safely accepted via packed_vec.
         {
             auto odd_slice = mx::reshape(mx::slice(base_1d, {1}, {rows * c + 1}), {rows, c});
             mx::eval(odd_slice);
@@ -1243,10 +1243,10 @@ void test_prefill_fuse_parity_and_guards() {
             const uint64_t before = ple_detail::prefill_fuse_calls;
             auto odd_got = ple_detail::apply(w, prefix, odd_slice, key_proj, values, odd_gc, hist_tokens, true);
             mx::eval(odd_got, *odd_gc.conv_tail);
-            check(ple_detail::prefill_fuse_calls == before,
-                  "evaluated 2B-offset row_contiguous slice rejected by 8B alignment guard");
+            check(ple_detail::prefill_fuse_calls == before + 1,
+                  "evaluated 2B-offset row_contiguous slice hits packed fused PLE kernel");
             check(exact_memcmp_equal(odd_got, odd_ref),
-                  "evaluated 2B-offset slice fallback matches eager at 0-ULP");
+                  "evaluated 2B-offset slice fused output matches eager at 0-ULP");
             check(odd_gc.conv_tail && odd_rc.conv_tail &&
                       exact_memcmp_equal(*odd_gc.conv_tail, *odd_rc.conv_tail),
                   "evaluated 2B-offset slice conv_tail matches eager at 0-ULP");
@@ -1603,6 +1603,313 @@ void test_short_token_fuse_parity_and_guards() {
     unsetenv("VESPERFORGE_PLE_PREFILL_FUSE");
 }
 
+void test_slice_safe_and_single_pass_guards() {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(const char* k, const char* v) : key(k) {
+            if (const char* cur = std::getenv(k)) {
+                prev = cur;
+            }
+            if (v) {
+                setenv(k, v, 1);
+            } else {
+                unsetenv(k);
+            }
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+
+    const std::string prefix = "language_model.model.layers.0.ple.";
+    const std::array<uint32_t, 2> hist_tokens{248044, 17};
+    auto exact_memcmp_equal = [](const Array& a_in, const Array& b_in) {
+        auto a = mx::contiguous(a_in);
+        auto b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+               std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+    auto make_weights = [&](int h, mx::Dtype w_dtype, uint64_t seed) {
+        const int c = h * ple_detail::streams;
+        Weights w;
+        auto put = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt, uint64_t s) {
+            auto arr = mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, 0.25f, mx::random::key(s)), dt);
+            mx::eval(arr);
+            w.tensors.insert_or_assign(prefix + name, std::move(arr));
+        };
+        put("norm_key.weight", {c}, w_dtype, seed + 1);
+        put("norm_query.weight", {c}, w_dtype, seed + 2);
+        put("norm_conv.weight", {c}, w_dtype, seed + 3);
+        put("conv1d.weight", {c, 4, 1}, mx::bfloat16, seed + 4);
+        return w;
+    };
+
+    // (a) Raw uint16_t BF16 extremes + offset-1 row-contiguous Slice + unaligned row slice parity.
+    for (int h : {2048, 2560}) {
+        const int c = h * ple_detail::streams;
+        auto w = make_weights(h, mx::bfloat16, 9100u + uint64_t(h));
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 9110u + uint64_t(h), 0.5f);
+        auto wide_hid = random_bf16({1, c + 3}, 9120u + uint64_t(h), 1.0f);
+        auto wide_kp = random_bf16({1, c + 3}, 9121u + uint64_t(h), 1.0f);
+        auto wide_val = random_bf16({1, h + 3}, 9122u + uint64_t(h), 1.0f);
+
+        auto u16 = mx::contiguous(mx::view(wide_hid, mx::uint16));
+        mx::eval(u16);
+        mx::synchronize();
+        std::vector<uint16_t> raw(u16.data<uint16_t>(), u16.data<uint16_t>() + u16.size());
+        static constexpr uint16_t kExtremes[] = {
+            0x7f7fu, 0xff7fu, 0x8000u, 0x0001u, 0x8001u, 0x7fc0u
+        };
+        for (size_t i = 0; i < 6; ++i) {
+            raw[1 + i] = kExtremes[i];
+        }
+        Array wide_hid_ext = mx::view(Array(raw.data(), {1, c + 3}, mx::uint16), mx::bfloat16);
+        mx::eval(wide_hid_ext);
+        mx::synchronize();
+
+        auto make_hid_off1 = [&] { return mx::slice(wide_hid_ext, {0, 1}, {1, 1 + c}); };
+        auto make_kp_off1 = [&] { return mx::slice(wide_kp, {0, 1}, {1, 1 + c}); };
+        auto make_val_off1 = [&] { return mx::slice(wide_val, {0, 1}, {1, 1 + h}); };
+
+        PleCache rc;
+        rc.conv_tail = init_tail;
+        Array ref(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_PLE_PREFILL_FUSE", "0");
+            ref = ple_detail::apply(w, prefix, make_hid_off1(), make_kp_off1(), make_val_off1(),
+                                    rc, hist_tokens, true);
+            mx::eval(ref, *rc.conv_tail);
+        }
+
+        PleCache gc;
+        gc.conv_tail = init_tail;
+        {
+            ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+            ScopedEnv on_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "1");
+            auto cand_hid = make_hid_off1();
+            auto cand_kp = make_kp_off1();
+            auto cand_val = make_val_off1();
+            check(!cand_hid.is_available() && cand_hid.status() == Array::unscheduled,
+                  "offset-1 PLE slice is lazy immediately before fused apply");
+            const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+            auto got = ple_detail::apply(w, prefix, cand_hid, cand_kp, cand_val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before + 1,
+                  "offset-1 row-contiguous slice hits single-pass PLE kernel");
+            check(exact_memcmp_equal(got, ref), "offset-1 slice single-pass PLE output memcmp==0");
+            check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+                  "offset-1 slice single-pass PLE conv_tail memcmp==0");
+        }
+    }
+
+    // (b) 8-block qNaN buffer pool poisoning reuse assertion for single-pass PLE (rows=2).
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        constexpr int rows = 2;
+        auto w = make_weights(h, mx::bfloat16, 9200u);
+        auto hid = random_bf16({rows, c}, 9201u, 1.2f);
+        auto kp = random_bf16({rows, c}, 9202u, 1.2f);
+        auto val = random_bf16({rows, h}, 9203u, 1.0f);
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 9204u, 0.5f);
+
+        PleCache rc;
+        rc.conv_tail = init_tail;
+        Array ref(0.0f);
+        {
+            ScopedEnv off("VESPERFORGE_PLE_PREFILL_FUSE", "0");
+            ref = ple_detail::apply(w, prefix, hid, kp, val, rc, hist_tokens, true);
+            mx::eval(ref, *rc.conv_tail);
+            mx::synchronize();
+        }
+
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<const void*> poisoned;
+        {
+            Array qnan_scalar(uint16_t{0x7fc0u}, mx::uint16);
+            std::vector<Array> pool;
+            for (int i = 0; i < 8; ++i) {
+                pool.push_back(mx::view(mx::full({rows, c}, qnan_scalar, mx::uint16), mx::bfloat16));
+                pool.push_back(mx::view(mx::full({ple_detail::conv_history, c}, qnan_scalar, mx::uint16),
+                                        mx::bfloat16));
+            }
+            mx::eval(pool);
+            mx::synchronize();
+            for (const auto& arr : pool) {
+                poisoned.insert(arr.data<void>());
+            }
+        }
+        PleCache gc;
+        gc.conv_tail = init_tail;
+        ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+        ScopedEnv on_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "1");
+        const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+        auto got = ple_detail::apply(w, prefix, hid, kp, val, gc, hist_tokens, true);
+        mx::eval(got, *gc.conv_tail);
+        mx::synchronize();
+        check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before + 1,
+              "8-block qNaN pool test hits single-pass PLE kernel");
+        check(poisoned.contains(got.data<void>()),
+              "single-pass PLE output reused 8-block poisoned qNaN pool buffer");
+        check(gc.conv_tail && poisoned.contains(gc.conv_tail->data<void>()),
+              "single-pass PLE conv_tail reused 8-block poisoned qNaN pool buffer");
+        check(exact_memcmp_equal(got, ref), "single-pass PLE qNaN poisoned output memcmp==0");
+        check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+              "single-pass PLE qNaN poisoned conv_tail memcmp==0");
+    }
+
+    // (c) Unevaluated lazy strided (stride=2), negative-step, and multi-row column slices fall back with 0 hits.
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        constexpr int rows = 2;
+        auto w = make_weights(h, mx::bfloat16, 9300u);
+        auto wide = random_bf16({rows, c * 2}, 9301u, 1.0f);
+        auto base = random_bf16({rows, c}, 9302u, 1.0f);
+        auto padded = random_bf16({rows, c + 3}, 9306u, 1.0f);
+        auto kp = random_bf16({rows, c}, 9303u, 1.0f);
+        auto val = random_bf16({rows, h}, 9304u, 1.0f);
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 9305u, 0.5f);
+
+        auto check_lazy_reject = [&](const char* label, auto make_lazy) {
+            auto ref_contig = mx::contiguous(mx::copy(make_lazy()));
+            mx::eval(ref_contig);
+            PleCache rc;
+            rc.conv_tail = init_tail;
+            Array ref(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_PLE_PREFILL_FUSE", "0");
+                ref = ple_detail::apply(w, prefix, ref_contig, kp, val, rc, hist_tokens, true);
+                mx::eval(ref, *rc.conv_tail);
+            }
+            auto cand = make_lazy();
+            check(!cand.is_available() && cand.status() == Array::unscheduled && cand.shape(0) == rows,
+                  label);
+            PleCache gc;
+            gc.conv_tail = init_tail;
+            ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+            ScopedEnv on_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "1");
+            const uint64_t fuse_before = ple_detail::prefill_fuse_calls;
+            const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+            auto got = ple_detail::apply(w, prefix, cand, kp, val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::prefill_fuse_calls == fuse_before, label);
+            check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before, label);
+            check(exact_memcmp_equal(got, ref), label);
+            check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail), label);
+        };
+
+        check_lazy_reject("stride2", [&] { return mx::slice(wide, {0, 0}, {rows, c * 2}, {1, 2}); });
+        check_lazy_reject("negstep", [&] { return mx::slice(base, {rows - 1, 0}, {-rows - 1, c}, {-1, 1}); });
+        check_lazy_reject("multirow_col_slice", [&] { return mx::slice(padded, {0, 0}, {rows, c}); });
+    }
+
+    // (c2) Real normalize_qwen_weights [C, 4, 1] layout (strides [4, 1, 4]) and rows=3 vs rows=4 boundary.
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        auto w = make_weights(h, mx::bfloat16, 9350u);
+        auto cw_pt = random_bf16({c, 1, 4}, 9351u, 0.25f);
+        auto cw_norm = mx::contiguous(mx::transpose(cw_pt, {0, 2, 1}));
+        mx::eval(cw_norm);
+        check(cw_norm.shape() == mx::Shape{c, 4, 1} && cw_norm.strides(0) == 4 && cw_norm.strides(1) == 1,
+              "transposed PyTorch conv1d.weight has expected [C, 4, 1] layout");
+        w.tensors.insert_or_assign(prefix + "conv1d.weight", cw_norm);
+        auto init_tail = random_bf16({ple_detail::conv_history, c}, 9352u, 0.5f);
+
+        for (int rows : {2, 3, 4, 16}) {
+            auto hid = random_bf16({rows, c}, 9360u + uint64_t(rows), 1.0f);
+            auto kp = random_bf16({rows, c}, 9370u + uint64_t(rows), 1.0f);
+            auto val = random_bf16({rows, h}, 9380u + uint64_t(rows), 1.0f);
+
+            PleCache rc;
+            rc.conv_tail = init_tail;
+            Array ref(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_PLE_PREFILL_FUSE", "0");
+                ref = ple_detail::apply(w, prefix, hid, kp, val, rc, hist_tokens, true);
+                mx::eval(ref, *rc.conv_tail);
+            }
+            PleCache gc;
+            gc.conv_tail = init_tail;
+            ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+            ScopedEnv on_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "1");
+            const uint64_t fuse_before = ple_detail::prefill_fuse_calls;
+            const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+            auto got = ple_detail::apply(w, prefix, hid, kp, val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::prefill_fuse_calls == fuse_before + 1,
+                  "normalized [C,4,1] conv1d weight hits fused PLE path");
+            const uint64_t expect_sp = rows <= 3 ? 1u : 0u;
+            check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before + expect_sp,
+                  "rows <= 3 hits single-pass PLE and rows >= 4 uses two-pass PLE");
+            check(exact_memcmp_equal(got, ref), "normalized [C,4,1] PLE output memcmp==0");
+            check(gc.conv_tail && rc.conv_tail && exact_memcmp_equal(*gc.conv_tail, *rc.conv_tail),
+                  "normalized [C,4,1] PLE conv_tail memcmp==0");
+        }
+    }
+
+    // (d) ScopedEnv toggle =0, CPU device, and invalid dtype single-factor negative guards.
+    {
+        const int h = 2048;
+        const int c = h * ple_detail::streams;
+        auto w = make_weights(h, mx::bfloat16, 9400u);
+        auto hid = random_bf16({1, c}, 9401u);
+        auto kp = random_bf16({1, c}, 9402u);
+        auto val = random_bf16({1, h}, 9403u);
+
+        {
+            ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+            ScopedEnv off_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "0");
+            PleCache gc;
+            const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+            const uint64_t fuse_before = ple_detail::prefill_fuse_calls;
+            auto got = ple_detail::apply(w, prefix, hid, kp, val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before,
+                  "VESPERFORGE_PLE_SHORT_SINGLE_PASS=0 skips single-pass kernel");
+            check(ple_detail::prefill_fuse_calls == fuse_before + 1,
+                  "VESPERFORGE_PLE_SHORT_SINGLE_PASS=0 falls back to two-pass fused kernel");
+        }
+        {
+            ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+            ScopedEnv on_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "1");
+            mx::set_default_device(mx::Device::cpu);
+            PleCache gc;
+            const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+            auto got = ple_detail::apply(w, prefix, hid, kp, val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before,
+                  "CPU device skips single-pass PLE kernel");
+            mx::set_default_device(mx::Device::gpu);
+        }
+        {
+            ScopedEnv on_fuse("VESPERFORGE_PLE_PREFILL_FUSE", "1");
+            ScopedEnv on_sp("VESPERFORGE_PLE_SHORT_SINGLE_PASS", "1");
+            auto hid_f32 = mx::astype(hid, mx::float32);
+            mx::eval(hid_f32);
+            PleCache gc;
+            const uint64_t sp_before = ple_detail::short_single_pass_calls.load(std::memory_order_relaxed);
+            const uint64_t fuse_before = ple_detail::prefill_fuse_calls;
+            auto got = ple_detail::apply(w, prefix, hid_f32, kp, val, gc, hist_tokens, true);
+            mx::eval(got, *gc.conv_tail);
+            check(ple_detail::short_single_pass_calls.load(std::memory_order_relaxed) == sp_before &&
+                  ple_detail::prefill_fuse_calls == fuse_before,
+                  "invalid float32 dtype skips fused PLE kernels");
+        }
+    }
+    std::printf("PASS slice-safe and single-pass PLE guards\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1633,6 +1940,7 @@ int main(int argc, char** argv) {
     test_two_stage_prefetch_and_fallback();
     test_prefill_fuse_parity_and_guards();
     test_short_token_fuse_parity_and_guards();
+    test_slice_safe_and_single_pass_guards();
 
     if (bench) {
         run_bench();

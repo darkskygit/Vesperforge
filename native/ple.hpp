@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mlx/primitives.h>
 #include <string_view>
 #include <limits>
 #include <span>
@@ -776,6 +778,7 @@ inline Step prepare(const Weights& weights, const std::string& prefix,
 }
 
 inline thread_local uint64_t prefill_fuse_calls = 0;
+inline std::atomic<uint64_t> short_single_pass_calls{0};
 
 // Set VESPERFORGE_PLE_PREFILL_FUSE=0 to select the unfused eager PLE prefill path.
 inline bool prefill_fuse_enabled() {
@@ -784,18 +787,37 @@ inline bool prefill_fuse_enabled() {
            mx::default_device() == mx::Device::gpu;
 }
 
+// Set VESPERFORGE_PLE_SHORT_SINGLE_PASS=0 to fall back to the two-pass fused PLE path.
+inline bool short_single_pass_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_PLE_SHORT_SINGLE_PASS");
+    return (!flag || std::string_view(flag) != "0") && prefill_fuse_enabled();
+}
+
 inline bool is_fresh_contiguous_op(std::string_view op) {
     return op == "Concatenate" || op == "CustomKernel" ||
            op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM";
 }
 
-inline bool has_row_major_strides(const Array& a) {
-    if (!a.flags().row_contiguous) {
+inline std::vector<int64_t> row_major_strides_for_shape(const mx::Shape& shape) {
+    std::vector<int64_t> strides(shape.size(), 1);
+    for (int d = static_cast<int>(shape.size()) - 2; d >= 0; --d) {
+        strides[static_cast<size_t>(d)] =
+            strides[static_cast<size_t>(d + 1)] * static_cast<int64_t>(shape[d + 1]);
+    }
+    return strides;
+}
+
+inline bool is_row_major_strides(const Array& a, const std::vector<int64_t>& strides) {
+    if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
         return false;
     }
     int64_t expected = 1;
     for (int d = a.ndim() - 1; d >= 0; --d) {
-        if (a.shape(d) > 1 && a.strides(d) != expected) {
+        const int64_t st = strides[static_cast<size_t>(d)];
+        if (st < 0) {
+            return false;
+        }
+        if (a.shape(d) > 1 && st != expected) {
             return false;
         }
         expected *= a.shape(d);
@@ -854,58 +876,104 @@ inline bool is_hc_broadcast_reshape_2d(const Array& r) {
     return false;
 }
 
-// Verify vec4 byte alignment and reject unevaluated offset or strided views (Slice, AsStrided, etc.).
-// Recursively validates Full, Copy, SliceUpdate, Contiguous, AsType, Add, Multiply and AddMM.
-inline bool is_vec4_aligned_any(const Array& a, size_t min_align, int depth = 0) {
+// Synthesize bottom-up strides for evaluated arrays and lazy views so row-contiguous
+// slices pass while strided, negative-step, or non-contiguous views fall back safely.
+inline bool is_row_contiguous_any(const Array& a, int depth = 0);
+
+inline bool synthesize_ple_strides(const Array& a, std::vector<int64_t>& out_strides, int depth = 0) {
     if (depth > 8 || a.ndim() < 1 || a.size() == 0) {
         return false;
     }
-    const size_t align = std::max<size_t>(min_align, std::max<size_t>(8u, 4u * a.itemsize()));
     if (a.status() != Array::unscheduled && a.data_shared_ptr() != nullptr) {
-        return has_row_major_strides(a) &&
-               (a.offset() % align) == 0u &&
-               (reinterpret_cast<uintptr_t>(a.data<void>()) % align) == 0u;
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
+            return false;
+        }
+        for (const auto st : strides) {
+            if (st < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
     }
     if (!a.has_primitive()) {
         return false;
     }
     const std::string_view op = a.primitive().name();
     if (is_fresh_contiguous_op(op)) {
+        out_strides = row_major_strides_for_shape(a.shape());
         return true;
     }
     const auto& ins = a.inputs();
+    if (op == "Slice") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty()) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_strides;
+        if (!synthesize_ple_strides(ins[0], base_strides, depth + 1) ||
+            base_strides.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_strides[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
     if (op == "Full") {
         if (ins.size() != 1) {
             return false;
         }
-        return is_scalar_source(ins[0]) ||
-               (ins[0].shape() == a.shape() && is_vec4_aligned_any(ins[0], align, depth + 1));
+        if (is_scalar_source(ins[0]) ||
+            (ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1))) {
+            out_strides = row_major_strides_for_shape(a.shape());
+            return true;
+        }
+        return false;
     }
     if (op == "SliceUpdate" || op == "Contiguous" || op == "Copy") {
-        return !ins.empty() && ins[0].shape() == a.shape() &&
-               is_vec4_aligned_any(ins[0], align, depth + 1);
+        if (!ins.empty() && ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1)) {
+            out_strides = row_major_strides_for_shape(a.shape());
+            return true;
+        }
+        return false;
     }
     if (op == "AsType") {
-        if (ins.size() != 1 || ins[0].shape() != a.shape()) {
-            return false;
+        if (ins.size() == 1 && ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1)) {
+            out_strides = row_major_strides_for_shape(a.shape());
+            return true;
         }
-        const size_t src_align = std::max<size_t>(8u, 4u * ins[0].itemsize());
-        return is_vec4_aligned_any(ins[0], src_align, depth + 1);
+        return false;
     }
     if (op == "Add" || op == "Multiply") {
         if (ins.size() != 2) {
             return false;
         }
-        const bool ok0 = ins[0].shape() == a.shape() &&
-                         is_vec4_aligned_any(ins[0], align, depth + 1);
-        const bool ok1 = ins[1].shape() == a.shape() &&
-                         is_vec4_aligned_any(ins[1], align, depth + 1);
+        const bool ok0 = ins[0].shape() == a.shape() && is_row_contiguous_any(ins[0], depth + 1);
+        const bool ok1 = ins[1].shape() == a.shape() && is_row_contiguous_any(ins[1], depth + 1);
         if ((ok0 && ok1) || (ok0 && ins[1].size() == 1) || (ok1 && ins[0].size() == 1)) {
+            out_strides = row_major_strides_for_shape(a.shape());
             return true;
         }
         if (op == "Add" && a.ndim() == 2 && a.shape(0) >= 1 && a.shape(1) > 1) {
-            return (ok0 && ins[1].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[1])) ||
-                   (ok1 && ins[0].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[0]));
+            if ((ok0 && ins[1].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[1])) ||
+                (ok1 && ins[0].shape() == a.shape() && is_hc_broadcast_reshape_2d(ins[0]))) {
+                out_strides = row_major_strides_for_shape(a.shape());
+                return true;
+            }
         }
         return false;
     }
@@ -913,31 +981,38 @@ inline bool is_vec4_aligned_any(const Array& a, size_t min_align, int depth = 0)
         if (ins.size() < 3) {
             return false;
         }
-        if (ins[2].size() < a.size()) {
+        if (ins[2].size() < a.size() ||
+            (ins[2].shape() == a.shape() && is_row_contiguous_any(ins[2], depth + 1))) {
+            out_strides = row_major_strides_for_shape(a.shape());
             return true;
         }
-        return ins[2].shape() == a.shape() && is_vec4_aligned_any(ins[2], align, depth + 1);
+        return false;
     }
     return false;
+}
+
+inline bool is_row_contiguous_any(const Array& a, int depth) {
+    std::vector<int64_t> strides;
+    return synthesize_ple_strides(a, strides, depth) && is_row_major_strides(a, strides);
 }
 
 inline bool is_bf16_vec4_aligned_2d(const Array& a, int expected_cols) {
     return a.ndim() == 2 && a.dtype() == mx::bfloat16 && a.shape(0) > 0 &&
            a.shape(1) == expected_cols && expected_cols > 0 && (expected_cols % 4) == 0 &&
-           is_vec4_aligned_any(a, 8u);
+           a.size() >= 8 && is_row_contiguous_any(a);
 }
 
 inline bool is_vec4_aligned_1d(const Array& a, int expected_len) {
     return a.ndim() == 1 && a.shape(0) == expected_len && expected_len > 0 &&
            (expected_len % 4) == 0 && (a.dtype() == mx::bfloat16 || a.dtype() == mx::float32) &&
-           is_vec4_aligned_any(a, 4u * a.itemsize());
+           a.size() >= 8 && is_row_contiguous_any(a);
 }
 
 inline bool is_conv_weight_vec4_aligned(const Array& a, int expected_channels) {
     return a.ndim() == 3 && a.dtype() == mx::bfloat16 &&
            a.shape(0) == expected_channels && a.shape(1) == 4 && a.shape(2) == 1 &&
            expected_channels > 0 && (expected_channels % 4) == 0 &&
-           is_vec4_aligned_any(a, 8u);
+           a.size() >= 8 && is_row_contiguous_any(a);
 }
 
 inline std::vector<Array> ple_gate_norm_fused(const Array& hidden, const Array& key_proj,
@@ -961,10 +1036,10 @@ inline std::vector<Array> ple_gate_norm_fused(const Array& hidden, const Array& 
         const uint sg = simdgroup_index_in_threadgroup;
         constexpr uint simds = H / 128;
 
-        const vec<T, 4> hv = *(const device vec<T, 4>*)(hidden + off);
-        const vec<T, 4> kv = *(const device vec<T, 4>*)(key_proj + off);
-        const vec<W, 4> nkv = *(const device vec<W, 4>*)(nk + w_off);
-        const vec<W, 4> nqv = *(const device vec<W, 4>*)(nq + w_off);
+        const vec<T, 4> hv = vec<T, 4>(*(const device packed_vec<T, 4>*)(hidden + off));
+        const vec<T, 4> kv = vec<T, 4>(*(const device packed_vec<T, 4>*)(key_proj + off));
+        const vec<W, 4> nkv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nk + w_off));
+        const vec<W, 4> nqv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nq + w_off));
 
         float pk = 0.0f;
         float pq = 0.0f;
@@ -1018,8 +1093,8 @@ inline std::vector<Array> ple_gate_norm_fused(const Array& hidden, const Array& 
             sig_gate[row] = sig;
         }
 
-        const vec<T, 4> vv = *(const device vec<T, 4>*)(values + size_t(token) * uint(H) + col);
-        const vec<W, 4> ncv = *(const device vec<W, 4>*)(nc + w_off);
+        const vec<T, 4> vv = vec<T, 4>(*(const device packed_vec<T, 4>*)(values + size_t(token) * uint(H) + col));
+        const vec<W, 4> ncv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nc + w_off));
         vec<T, 4> gv;
         float pg = 0.0f;
         for (uint n = 0; n < 4; ++n) {
@@ -1039,12 +1114,13 @@ inline std::vector<Array> ple_gate_norm_fused(const Array& hidden, const Array& 
         for (uint n = 0; n < 4; ++n) {
             out_n[n] = T((float(gv[n]) * inv_g) * (1.0f + float(ncv[n])));
         }
-        *(device vec<T, 4>*)(normed + off) = out_n;
+        *(device packed_vec<T, 4>*)(normed + off) = packed_vec<T, 4>(out_n);
         )metal", "", false);
     const int rows = hidden.shape(0);
     const int h = hidden.shape(1) / streams;
     const int tg = h / 4;
-    const Array constants({1.0f / static_cast<float>(h), norm_eps, std::sqrt(static_cast<float>(h))});
+    const Array constants({1.0f / static_cast<float>(h), norm_eps, std::sqrt(static_cast<float>(h)),
+                           0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
     return kernel({hidden, key_proj, values, nk, nq, nc, constants},
                   {hidden.shape(), {rows, streams}}, {hidden.dtype(), hidden.dtype()},
                   {tg, rows * streams, 1}, {tg, 1, 1},
@@ -1067,8 +1143,8 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
         const uint c0 = col_vec * 4;
         const uint nr = uint(n_rows);
         if (nr < 9u && row < 9u - nr) {
-            *(device vec<T, 4>*)(next_tail + size_t(row) * size_t(uint(C)) + size_t(c0)) =
-                *(const device vec<T, 4>*)(history + size_t(row + nr) * size_t(uint(C)) + size_t(c0));
+            *(device packed_vec<T, 4>*)(next_tail + size_t(row) * size_t(uint(C)) + size_t(c0)) =
+                *(const device packed_vec<T, 4>*)(history + size_t(row + nr) * size_t(uint(C)) + size_t(c0));
         }
         if (row >= nr) return;
         const uint stream = c0 / uint(H);
@@ -1080,17 +1156,17 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
             const uint wr = row + tap * 3;
             const device T* src = wr < 9 ? (history + size_t(wr) * uint(C) + c0)
                                          : (normed + size_t(wr - 9) * uint(C) + c0);
-            x_taps[tap] = *(const device vec<T, 4>*)src;
+            x_taps[tap] = vec<T, 4>(*(const device packed_vec<T, 4>*)src);
         }
-        const vec<T, 4> vv = *(const device vec<T, 4>*)(values + size_t(row) * uint(H) + h_col);
+        const vec<T, 4> vv = vec<T, 4>(*(const device packed_vec<T, 4>*)(values + size_t(row) * uint(H) + h_col));
         const T sig = sig_gate[size_t(row) * 4 + stream];
 
         vec<T, 4> ov;
         if constexpr (ADD_RESIDUAL == 1) {
-            const vec<T, 4> hv = *(const device vec<T, 4>*)(hidden + off);
+            const vec<T, 4> hv = vec<T, 4>(*(const device packed_vec<T, 4>*)(hidden + off));
             for (uint i = 0; i < 4; ++i) {
                 const uint c = c0 + i;
-                const vec<T, 4> w = *(const device vec<T, 4>*)(cw + size_t(c) * 4);
+                const vec<T, 4> w = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + size_t(c) * 4));
                 float acc = 0.0f;
                 for (uint tap = 0; tap < 4; ++tap) {
                     acc += float(x_taps[tap][i]) * float(w[tap]);
@@ -1106,7 +1182,7 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
         } else {
             for (uint i = 0; i < 4; ++i) {
                 const uint c = c0 + i;
-                const vec<T, 4> w = *(const device vec<T, 4>*)(cw + size_t(c) * 4);
+                const vec<T, 4> w = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + size_t(c) * 4));
                 float acc = 0.0f;
                 for (uint tap = 0; tap < 4; ++tap) {
                     acc += float(x_taps[tap][i]) * float(w[tap]);
@@ -1119,11 +1195,12 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
                 ov[i] = gated + silu_v;
             }
         }
-        *(device vec<T, 4>*)(out_x + off) = ov;
+        *(device packed_vec<T, 4>*)(out_x + off) = packed_vec<T, 4>(ov);
 
         if (row + 9u >= nr) {
             const uint tail_r = row + 9u - nr;
-            *(device vec<T, 4>*)(next_tail + size_t(tail_r) * size_t(uint(C)) + size_t(c0)) = x_taps[3];
+            *(device packed_vec<T, 4>*)(next_tail + size_t(tail_r) * size_t(uint(C)) + size_t(c0)) =
+                packed_vec<T, 4>(x_taps[3]);
         }
         )metal", "", true);
     const int rows = hidden.shape(0);
@@ -1135,6 +1212,155 @@ inline std::vector<Array> ple_conv_silu_add_fused(const Array& hidden, const Arr
                   {hidden.shape(), history.shape()}, {hidden.dtype(), hidden.dtype()},
                   {vec_cols, grid_y, 1}, {std::min(vec_cols, 256), 1, 1},
                   {{"T", hidden.dtype()}, {"H", h}, {"C", c},
+                   {"ADD_RESIDUAL", add_residual ? 1 : 0}},
+                  std::nullopt, false, stream);
+}
+
+// Single-pass fused PLE for up to 3 rows where all prior conv taps stay inside history.
+inline std::vector<Array> ple_short_single_pass(const Array& hidden, const Array& key_proj,
+                                                const Array& values, const Array& history,
+                                                const Array& nk, const Array& nq,
+                                                const Array& nc, const Array& cw,
+                                                bool add_residual,
+                                                mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ple_short_single_pass",
+        {"hidden", "key_proj", "values", "history", "nk", "nq", "nc", "cw", "constants"},
+        {"out_x", "next_tail"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.y;
+        const uint token = row / 4;
+        const uint stream = row % 4;
+        const uint lid = thread_index_in_threadgroup;
+        const uint col = lid * 4;
+        const uint c0 = stream * uint(H) + col;
+        const size_t off = size_t(token) * size_t(uint(4 * H)) + size_t(c0);
+        const size_t w_off = size_t(c0);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        constexpr uint simds = H / 128;
+
+        const vec<T, 4> hv = vec<T, 4>(*(const device packed_vec<T, 4>*)(hidden + off));
+        const vec<T, 4> kv = vec<T, 4>(*(const device packed_vec<T, 4>*)(key_proj + off));
+        const vec<W, 4> nkv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nk + w_off));
+        const vec<W, 4> nqv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nq + w_off));
+
+        float pk = 0.0f;
+        float pq = 0.0f;
+        for (uint n = 0; n < 4; ++n) {
+            const float fk = float(kv[n]);
+            const float fq = float(hv[n]);
+            pk = fk * fk + pk;
+            pq = fq * fq + pq;
+        }
+        pk = simd_sum(pk);
+        pq = simd_sum(pq);
+        threadgroup float s_pk[simds];
+        threadgroup float s_pq[simds];
+        if (lane == 0) {
+            s_pk[sg] = pk;
+            s_pq[sg] = pq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float sum_k = simd_sum(lane < simds ? s_pk[lane] : 0.0f);
+        const float sum_q = simd_sum(lane < simds ? s_pq[lane] : 0.0f);
+        volatile float mean_k = sum_k * constants[0];
+        volatile float mean_q = sum_q * constants[0];
+        const float inv_k = metal::precise::rsqrt(mean_k + constants[1]);
+        const float inv_q = metal::precise::rsqrt(mean_q + constants[1]);
+
+        T acc = T(0);
+        for (uint n = 0; n < 4; ++n) {
+            const T kn = T((float(kv[n]) * inv_k) * (1.0f + float(nkv[n])));
+            const T qn = T((float(hv[n]) * inv_q) * (1.0f + float(nqv[n])));
+            const T p = kn * qn;
+            acc = p + acc;
+        }
+        acc = T(simd_sum(float(acc)));
+        threadgroup T s_dot[simds];
+        if (lane == 0) {
+            s_dot[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const T dot_t = T(simd_sum(lane < simds ? float(s_dot[lane]) : 0.0f));
+
+        const T g0 = dot_t / T(constants[2]);
+        const T abs_g = metal::abs(g0);
+        const T clamped = metal::max(abs_g, T(1e-6f));
+        const T sq = T(metal::sqrt(float(clamped)));
+        const T sgn = g0 > T(0) ? T(1) : (g0 < T(0) ? T(-1) : (g0 == T(0) ? T(0) : g0));
+        const T g1 = sgn * sq;
+        const T tail = T(1) / (T(1) + metal::precise::exp(metal::abs(g1)));
+        const T sig = g1 < T(0) ? tail : (T(1) - tail);
+
+        const vec<T, 4> vv = vec<T, 4>(*(const device packed_vec<T, 4>*)(values + size_t(token) * uint(H) + col));
+        const vec<W, 4> ncv = vec<W, 4>(*(const device packed_vec<W, 4>*)(nc + w_off));
+        vec<T, 4> gv;
+        float pg = 0.0f;
+        for (uint n = 0; n < 4; ++n) {
+            gv[n] = sig * vv[n];
+            const float fg = float(gv[n]);
+            pg = fg * fg + pg;
+        }
+        pg = simd_sum(pg);
+        if (lane == 0) {
+            s_pk[sg] = pg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float sum_g = simd_sum(lane < simds ? s_pk[lane] : 0.0f);
+        volatile float mean_g = sum_g * constants[0];
+        const float inv_g = metal::precise::rsqrt(mean_g + constants[1]);
+        vec<T, 4> out_n;
+        for (uint n = 0; n < 4; ++n) {
+            out_n[n] = T((float(gv[n]) * inv_g) * (1.0f + float(ncv[n])));
+        }
+
+        vec<T, 4> x_taps[4];
+        for (uint tap = 0; tap < 3; ++tap) {
+            const uint wr = token + tap * 3;
+            x_taps[tap] = vec<T, 4>(*(const device packed_vec<T, 4>*)(
+                history + size_t(wr) * size_t(uint(4 * H)) + size_t(c0)));
+        }
+        x_taps[3] = out_n;
+
+        vec<T, 4> ov;
+        for (uint i = 0; i < 4; ++i) {
+            const uint c = c0 + i;
+            const vec<T, 4> w = vec<T, 4>(*(const device packed_vec<T, 4>*)(cw + size_t(c) * 4));
+            float cacc = 0.0f;
+            for (uint tap = 0; tap < 4; ++tap) {
+                cacc += float(x_taps[tap][i]) * float(w[tap]);
+            }
+            const T conv = T(cacc);
+            const T tail_s = T(1) / (T(1) + metal::precise::exp(metal::abs(conv)));
+            const T s = conv < T(0) ? tail_s : (T(1) - tail_s);
+            const T silu_v = conv * s;
+            const T res = gv[i] + silu_v;
+            ov[i] = (ADD_RESIDUAL == 1) ? (hv[i] + res) : res;
+        }
+        *(device packed_vec<T, 4>*)(out_x + off) = packed_vec<T, 4>(ov);
+
+        const uint tail_r = token + 9u - uint(NR);
+        *(device packed_vec<T, 4>*)(next_tail + size_t(tail_r) * size_t(uint(4 * H)) + size_t(c0)) =
+            packed_vec<T, 4>(out_n);
+        if (token == 0u) {
+            for (uint r = 0; r < 9u - uint(NR); ++r) {
+                *(device packed_vec<T, 4>*)(next_tail + size_t(r) * size_t(uint(4 * H)) + size_t(c0)) =
+                    *(const device packed_vec<T, 4>*)(
+                        history + size_t(r + uint(NR)) * size_t(uint(4 * H)) + size_t(c0));
+            }
+        }
+        )metal", "", false);
+    const int rows = hidden.shape(0);
+    const int h = hidden.shape(1) / streams;
+    const int tg = h / 4;
+    const Array constants({1.0f / static_cast<float>(h), norm_eps, std::sqrt(static_cast<float>(h)),
+                           0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    return kernel({hidden, key_proj, values, history, nk, nq, nc, cw, constants},
+                  {hidden.shape(), history.shape()}, {hidden.dtype(), hidden.dtype()},
+                  {tg, rows * streams, 1}, {tg, 1, 1},
+                  {{"T", hidden.dtype()}, {"W", nk.dtype()}, {"H", h}, {"NR", rows},
                    {"ADD_RESIDUAL", add_residual ? 1 : 0}},
                   std::nullopt, false, stream);
 }
@@ -1190,7 +1416,6 @@ inline bool prefill_fuse_probe(int h, mx::Dtype weight_dtype) {
             auto s1 = ple_gate_norm_fused(hidden, key_proj, values, nk, nq, nc, stream);
             auto s2_delta = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], false, stream);
             auto s2_sum = ple_conv_silu_add_fused(hidden, s1[0], hist, cw, values, s1[1], true, stream);
-
             if (!same(s2_delta[0], delta_ref) || !same(s2_delta[1], tail_ref) ||
                 !same(s2_sum[0], sum_ref) || !same(s2_sum[1], tail_ref)) {
                 return false;
@@ -1200,6 +1425,94 @@ inline bool prefill_fuse_probe(int h, mx::Dtype weight_dtype) {
     } catch (const std::exception&) {
         return false;
     }
+}
+
+inline bool short_single_pass_probe(int h, mx::Dtype weight_dtype) {
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        const int width = h * streams;
+        auto sample = [&](const mx::Shape& shape, uint32_t seed, float scale, mx::Dtype dtype) {
+            return mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed), stream),
+                dtype, stream);
+        };
+        const auto nk = sample({width}, 6204u + h, 0.25f, weight_dtype);
+        const auto nq = sample({width}, 6205u + h, 0.25f, weight_dtype);
+        const auto nc = sample({width}, 6206u + h, 0.25f, weight_dtype);
+        const auto hist = sample({conv_history, width}, 6207u + h, 0.5f, mx::bfloat16);
+        const auto cw = sample({width, 4, 1}, 6208u + h, 0.25f, mx::bfloat16);
+
+        auto same = [&](const Array& a, const Array& b) {
+            return mx::array_equal(mx::view(a, mx::uint16, stream),
+                                   mx::view(b, mx::uint16, stream), false, stream).item<bool>();
+        };
+
+        for (int rows : {1, 2, 3}) {
+            const uint32_t row_seed = static_cast<uint32_t>(rows * 31);
+            const auto hidden = sample({rows, width}, 6201u + h + row_seed, 1.5f, mx::bfloat16);
+            const auto key_proj = sample({rows, width}, 6202u + h + row_seed, 1.5f, mx::bfloat16);
+            const auto values = sample({rows, h}, 6203u + h + row_seed, 1.2f, mx::bfloat16);
+
+            auto keys = grouped_rms_stock(key_proj, nk, stream);
+            auto queries = grouped_rms_stock(hidden, nq, stream);
+            auto sim = mx::reshape(mx::multiply(keys, queries, stream), {rows, streams, h}, stream);
+            auto gate = mx::sum(sim, -1, true, stream);
+            gate = mx::divide(gate, Array(std::sqrt(static_cast<float>(h)), gate.dtype()), stream);
+            gate = mx::multiply(mx::sign(gate, stream),
+                                mx::sqrt(mx::maximum(mx::abs(gate, stream), Array(1e-6f, gate.dtype()), stream),
+                                         stream),
+                                stream);
+            auto gated = mx::reshape(mx::multiply(mx::sigmoid(gate, stream),
+                                                  mx::expand_dims(values, 1, stream), stream),
+                                     hidden.shape(), stream);
+            auto normed_ref = grouped_rms_stock(gated, nc, stream);
+            auto window = mx::concatenate({hist, normed_ref}, 0, stream);
+            auto conv = mx::reshape(
+                mx::conv1d(mx::expand_dims(window, 0, stream), cw, 1, 0, dilation, width, stream),
+                hidden.shape(), stream);
+            auto delta_ref = mx::add(gated, mx::multiply(conv, mx::sigmoid(conv, stream), stream), stream);
+            auto sum_ref = mx::add(hidden, delta_ref, stream);
+            auto tail_ref = mx::contiguous(mx::slice(window, {rows, 0}, {rows + conv_history, width}, stream),
+                                           false, stream);
+
+            auto sp_delta = ple_short_single_pass(hidden, key_proj, values, hist, nk, nq, nc, cw,
+                                                  false, stream);
+            auto sp_sum = ple_short_single_pass(hidden, key_proj, values, hist, nk, nq, nc, cw,
+                                                true, stream);
+            if (!same(sp_delta[0], delta_ref) || !same(sp_delta[1], tail_ref) ||
+                !same(sp_sum[0], sum_ref) || !same(sp_sum[1], tail_ref)) {
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool short_single_pass_qualified(int h, mx::Dtype weight_dtype) {
+    if (h == 2048) {
+        if (weight_dtype == mx::float32) {
+            static const bool ok = short_single_pass_probe(2048, mx::float32);
+            return ok;
+        }
+        if (weight_dtype == mx::bfloat16) {
+            static const bool ok = short_single_pass_probe(2048, mx::bfloat16);
+            return ok;
+        }
+        return false;
+    }
+    if (h == 2560) {
+        if (weight_dtype == mx::float32) {
+            static const bool ok = short_single_pass_probe(2560, mx::float32);
+            return ok;
+        }
+        if (weight_dtype == mx::bfloat16) {
+            static const bool ok = short_single_pass_probe(2560, mx::bfloat16);
+            return ok;
+        }
+    }
+    return false;
 }
 
 inline bool prefill_fuse_qualified(int h, mx::Dtype weight_dtype) {
@@ -1252,17 +1565,29 @@ inline Array apply(const Weights& weights, const std::string& prefix, const Arra
         is_conv_weight_vec4_aligned(conv_weight, channels) &&
         (!cache.conv_tail ||
          (cache.conv_tail->shape() == mx::Shape{conv_history, channels} &&
-          is_bf16_vec4_aligned_2d(*cache.conv_tail, channels))) &&
-        prefill_fuse_qualified(hidden_size, norm_key.dtype())) {
-        auto history = cache.conv_tail ? *cache.conv_tail
-                                       : mx::zeros({conv_history, channels}, hidden.dtype());
-        auto s1 = ple_gate_norm_fused(hidden, key_proj, values, norm_key, norm_query, norm_conv);
-        auto s2 = ple_conv_silu_add_fused(hidden, s1[0], history, conv_weight, values, s1[1],
-                                          add_residual);
-        cache.conv_tail = std::move(s2[1]);
-        cache.token_history = token_history;
-        ++prefill_fuse_calls;
-        return std::move(s2[0]);
+          is_bf16_vec4_aligned_2d(*cache.conv_tail, channels)))) {
+        const bool use_short = tokens <= 3 && short_single_pass_enabled() &&
+                               short_single_pass_qualified(hidden_size, norm_key.dtype());
+        if (use_short || prefill_fuse_qualified(hidden_size, norm_key.dtype())) {
+            auto history = cache.conv_tail ? *cache.conv_tail
+                                           : mx::zeros({conv_history, channels}, hidden.dtype());
+            if (use_short) {
+                auto sp = ple_short_single_pass(hidden, key_proj, values, history, norm_key, norm_query,
+                                                norm_conv, conv_weight, add_residual);
+                cache.conv_tail = std::move(sp[1]);
+                cache.token_history = token_history;
+                ++prefill_fuse_calls;
+                short_single_pass_calls.fetch_add(1, std::memory_order_relaxed);
+                return std::move(sp[0]);
+            }
+            auto s1 = ple_gate_norm_fused(hidden, key_proj, values, norm_key, norm_query, norm_conv);
+            auto s2 = ple_conv_silu_add_fused(hidden, s1[0], history, conv_weight, values, s1[1],
+                                              add_residual);
+            cache.conv_tail = std::move(s2[1]);
+            cache.token_history = token_history;
+            ++prefill_fuse_calls;
+            return std::move(s2[0]);
+        }
     }
 
     auto [gated, normed] = [&] {

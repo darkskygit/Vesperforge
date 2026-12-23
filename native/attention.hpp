@@ -14,12 +14,14 @@
 #include "text_weights.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mlx/primitives.h>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -996,11 +998,333 @@ inline void append_pooled_index(AttentionCache& cache, const Array& pooled, bool
     ++qsa_singleton::bank_updates;
 }
 
+// Set VESPERFORGE_QSA_INDEX_KEYS_FUSE=0 to select the stock pool4, centered_norm and rope path.
+inline bool index_keys_fuse_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_QSA_INDEX_KEYS_FUSE");
+    return (!value || std::string_view(value) != "0") &&
+           mx::default_device() == mx::Device::gpu;
+}
+
+inline std::atomic<uint64_t> index_keys_fuse_calls{0};
+
+inline std::vector<int64_t> index_keys_row_major_strides(const mx::Shape& shape) {
+    std::vector<int64_t> strides(shape.size(), 1);
+    for (int d = static_cast<int>(shape.size()) - 2; d >= 0; --d) {
+        strides[static_cast<size_t>(d)] =
+            strides[static_cast<size_t>(d + 1)] * static_cast<int64_t>(shape[d + 1]);
+    }
+    return strides;
+}
+
+inline bool index_keys_strides_row_major(const Array& a, const std::vector<int64_t>& strides) {
+    if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty() || strides.back() != 1) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (int d = a.ndim() - 1; d >= 0; --d) {
+        const int64_t st = strides[static_cast<size_t>(d)];
+        if (st < 0 || (a.shape(d) > 1 && st != expected)) {
+            return false;
+        }
+        expected *= a.shape(d);
+    }
+    return true;
+}
+
+inline bool index_keys_synthesize_strides(const Array& a, std::vector<int64_t>& out_strides,
+                                          int depth = 0) {
+    if (depth > 6 || a.ndim() < 1 || a.size() == 0) {
+        return false;
+    }
+    if (a.is_available()) {
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty()) {
+            return false;
+        }
+        for (const auto st : strides) {
+            if (st < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Concatenate" || op == "CustomKernel" || op == "Matmul" ||
+        op == "QuantizedMatmul" || op == "GatherQMM") {
+        out_strides = index_keys_row_major_strides(a.shape());
+        return true;
+    }
+    const auto& ins = a.inputs();
+    if (op == "Slice") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty() || step.back() != 1) {
+            return false;
+        }
+        for (const auto s : step) {
+            if (s <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_strides;
+        if (!index_keys_synthesize_strides(ins[0], base_strides, depth + 1) ||
+            base_strides.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_strides[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
+    if (op == "Squeeze") {
+        if (ins.size() != 1) {
+            return false;
+        }
+        const auto& base = ins[0];
+        std::vector<int64_t> base_strides;
+        if (base.ndim() == 3 && base.shape(1) == 1 && a.ndim() == 2 &&
+            base.shape(0) == a.shape(0) && base.shape(2) == a.shape(1) &&
+            index_keys_synthesize_strides(base, base_strides, depth + 1) &&
+            base_strides.size() == 3) {
+            out_strides = {base_strides[0], base_strides[2]};
+            return true;
+        }
+        return false;
+    }
+    if (op == "Reshape" || op == "ExpandDims" || op == "Copy" || op == "Contiguous" ||
+        op == "AsType" || op == "SliceUpdate") {
+        if (ins.empty()) {
+            return false;
+        }
+        std::vector<int64_t> base_strides;
+        if (!index_keys_synthesize_strides(ins[0], base_strides, depth + 1) ||
+            !index_keys_strides_row_major(ins[0], base_strides)) {
+            return false;
+        }
+        out_strides = index_keys_row_major_strides(a.shape());
+        return true;
+    }
+    if (op == "Add" || op == "Multiply") {
+        if (ins.size() != 2) {
+            return false;
+        }
+        std::vector<int64_t> s0;
+        std::vector<int64_t> s1;
+        const bool ok0 = ins[0].shape() == a.shape() &&
+                         index_keys_synthesize_strides(ins[0], s0, depth + 1) &&
+                         index_keys_strides_row_major(ins[0], s0);
+        const bool ok1 = ins[1].shape() == a.shape() &&
+                         index_keys_synthesize_strides(ins[1], s1, depth + 1) &&
+                         index_keys_strides_row_major(ins[1], s1);
+        if ((ok0 && ok1) || (ok0 && ins[1].size() == 1) || (ok1 && ins[0].size() == 1)) {
+            out_strides = index_keys_row_major_strides(a.shape());
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+inline bool index_keys_fuse_eligible(const Array& raw, const Array& positions,
+                                     const Array& k_norm_w) {
+    if (raw.ndim() != 2 || raw.dtype() != mx::bfloat16 ||
+        raw.shape(0) < block_size || raw.shape(1) != index_head_dim || raw.size() < 8 ||
+        positions.ndim() != 2 || positions.shape(0) != raw.shape(0) || positions.shape(1) != 3 ||
+        k_norm_w.ndim() != 1 || k_norm_w.shape(0) != index_head_dim || k_norm_w.size() < 8 ||
+        (k_norm_w.dtype() != mx::bfloat16 && k_norm_w.dtype() != mx::float32)) {
+        return false;
+    }
+    std::vector<int64_t> raw_strides;
+    std::vector<int64_t> w_strides;
+    return index_keys_synthesize_strides(raw, raw_strides) &&
+           raw_strides.size() == 2 && raw_strides[0] >= 0 && raw_strides[1] == 1 &&
+           index_keys_synthesize_strides(k_norm_w, w_strides) &&
+           w_strides.size() == 1 && w_strides[0] == 1;
+}
+
+inline Array pool4_norm_rope_fused(const Array& raw, const Array& k_norm_w,
+                                   const Array& cosine, const Array& sine,
+                                   int blocks, int trig_stride,
+                                   mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_pool4_norm_rope",
+        {"raw", "weight", "cosine", "sine", "params"}, {"out"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint lane = thread_index_in_simdgroup;
+        const uint blk = threadgroup_position_in_grid.y;
+        const uint base = lane * 4u;
+        const size_t r0 = size_t(blk * 4u) * size_t(raw_strides[0]);
+        const size_t rs = size_t(raw_strides[0]);
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint t = 0u; t < 4u; ++t) {
+            const vec<T, 4> rv = vec<T, 4>(*(const device packed_vec<T, 4>*)(
+                raw + r0 + size_t(t) * rs + base));
+            for (uint i = 0u; i < 4u; ++i) {
+                acc[i] = acc[i] + float(rv[i]);
+            }
+        }
+        float values[4];
+        float sum = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            const T m = T(acc[i] * 0.25f);
+            const float v = float(m);
+            values[i] = v;
+            sum += v * v;
+        }
+        sum = simd_sum(sum);
+        const float inv = metal::precise::rsqrt(sum * (1.0f / 128.0f) + params[0]);
+        const vec<W, 4> wv = vec<W, 4>(*(const device packed_vec<W, 4>*)(weight + base));
+        T normed[4];
+        for (uint i = 0u; i < 4u; ++i) {
+            normed[i] = T((values[i] * inv) * (1.0f + float(wv[i])));
+        }
+        device T* row_out = out + size_t(blk) * 128u;
+        const uint rot_col = (lane & 7u) * 4u;
+        const size_t trig_base = size_t(blk * uint(TRIG_STRIDE)) * 32u + rot_col;
+        const device C* rc = cosine + trig_base;
+        const device C* rs_ptr = sine + trig_base;
+        for (uint i = 0u; i < 4u; ++i) {
+            const float self_f = float(normed[i]);
+            const float mate_f = simd_shuffle_xor(self_f, 8u);
+            if (lane < 8u) {
+                if constexpr (YARN == 1) {
+                    const T a = normed[i] * rc[i];
+                    const T b = T(mate_f) * rs_ptr[i];
+                    row_out[base + i] = a - b;
+                } else {
+                    const float a = self_f * rc[i];
+                    const float b = mate_f * rs_ptr[i];
+                    row_out[base + i] = T(a - b);
+                }
+            } else if (lane < 16u) {
+                if constexpr (YARN == 1) {
+                    const T a = normed[i] * rc[i];
+                    const T b = T(mate_f) * rs_ptr[i];
+                    row_out[base + i] = a + b;
+                } else {
+                    const float a = self_f * rc[i];
+                    const float b = mate_f * rs_ptr[i];
+                    row_out[base + i] = T(a + b);
+                }
+            } else {
+                row_out[base + i] = normed[i];
+            }
+        }
+        )metal", "", false);
+    const int yarn = cosine.dtype() == raw.dtype() ? 1 : 0;
+    auto cos_c = mx::contiguous(cosine, false, stream);
+    auto sin_c = mx::contiguous(sine, false, stream);
+    const Array params({eps, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    return kernel({raw, k_norm_w, cos_c, sin_c, params},
+                  {{blocks, index_head_dim}}, {raw.dtype()},
+                  {32, blocks, 1}, {32, 1, 1},
+                  {{"T", raw.dtype()}, {"W", k_norm_w.dtype()}, {"C", cos_c.dtype()},
+                   {"YARN", yarn}, {"TRIG_STRIDE", trig_stride}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline bool pool4_norm_rope_probe(mx::Dtype weight_dtype, bool yarn) {
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        constexpr int blocks = 16;
+        constexpr int rows = blocks * block_size;
+        const auto proj = mx::astype(
+            mx::random::normal({rows, index_heads + 1, index_head_dim}, mx::float32, 0.0f, 1.5f,
+                               mx::random::key(7801u + (yarn ? 13u : 0u)), stream),
+            mx::bfloat16, stream);
+        const auto raw = mx::squeeze(
+            mx::slice(proj, {0, index_heads, 0}, {rows, index_heads + 1, index_head_dim}, stream),
+            1, stream);
+        const auto w = mx::astype(
+            mx::random::normal({index_head_dim}, mx::float32, 0.0f, 0.25f,
+                               mx::random::key(7802u + (yarn ? 13u : 0u)), stream),
+            weight_dtype, stream);
+        const auto pos_1d = mx::arange(1024, 1024 + rows, mx::int32, stream);
+        const auto positions = mx::broadcast_to(mx::reshape(pos_1d, {rows, 1}, stream), {rows, 3}, stream);
+        const RotaryEmbedding rot(yarn);
+
+        auto packed = mx::reshape(raw, {blocks, block_size, index_head_dim}, stream);
+        auto means = mx::astype(mx::mean(mx::astype(packed, mx::float32, stream), 1, false, stream),
+                                raw.dtype(), stream);
+        auto normed = centered_norm_stock(means, w, stream);
+        auto start_pos = mx::slice(positions, {0, 0}, {rows, 3}, {block_size, 1}, stream);
+        auto angles = mx::expand_dims(
+            mx::multiply(mx::astype(mx::take(start_pos, rot.axes, 1, stream), mx::float32, stream),
+                         rot.inv_freq, stream), 1, stream);
+        auto ref_c = mx::cos(angles, stream);
+        auto ref_s = mx::sin(angles, stream);
+        auto x3 = mx::expand_dims(normed, 1, stream);
+        auto first = mx::slice(x3, {0, 0, 0}, {blocks, 1, RotaryEmbedding::half}, stream);
+        auto second = mx::slice(x3, {0, 0, RotaryEmbedding::half}, {blocks, 1, RotaryEmbedding::dim}, stream);
+        auto pass = mx::slice(x3, {0, 0, RotaryEmbedding::dim}, {blocks, 1, index_head_dim}, stream);
+        if (yarn) {
+            ref_c = mx::astype(mx::multiply(ref_c, Array(rot.attention_scale), stream), raw.dtype(), stream);
+            ref_s = mx::astype(mx::multiply(ref_s, Array(rot.attention_scale), stream), raw.dtype(), stream);
+        } else {
+            first = mx::astype(first, mx::float32, stream);
+            second = mx::astype(second, mx::float32, stream);
+        }
+        auto expected = mx::squeeze(mx::concatenate(
+            {mx::astype(mx::subtract(mx::multiply(first, ref_c, stream),
+                                     mx::multiply(second, ref_s, stream), stream), raw.dtype(), stream),
+             mx::astype(mx::add(mx::multiply(second, ref_c, stream),
+                                mx::multiply(first, ref_s, stream), stream), raw.dtype(), stream),
+             pass}, -1, stream), 1, stream);
+
+        auto [full_c, full_s] = rope_cos_sin(positions, rot, raw.dtype(), stream);
+        auto got_shared = pool4_norm_rope_fused(raw, w, full_c, full_s, blocks, block_size, stream);
+        auto [start_c, start_s] = rope_cos_sin(start_pos, rot, raw.dtype(), stream);
+        auto got_direct = pool4_norm_rope_fused(raw, w, start_c, start_s, blocks, 1, stream);
+        const auto ok1 = mx::array_equal(mx::view(got_shared, mx::uint16, stream),
+                                         mx::view(expected, mx::uint16, stream), false, stream);
+        const auto ok2 = mx::array_equal(mx::view(got_direct, mx::uint16, stream),
+                                         mx::view(expected, mx::uint16, stream), false, stream);
+        mx::eval(ok1, ok2);
+        return ok1.item<bool>() && ok2.item<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool pool4_norm_rope_qualified(mx::Dtype weight_dtype, bool yarn) {
+    if (weight_dtype == mx::float32) {
+        if (yarn) {
+            static const bool ok = pool4_norm_rope_probe(mx::float32, true);
+            return ok;
+        }
+        static const bool ok = pool4_norm_rope_probe(mx::float32, false);
+        return ok;
+    }
+    if (weight_dtype == mx::bfloat16) {
+        if (yarn) {
+            static const bool ok = pool4_norm_rope_probe(mx::bfloat16, true);
+            return ok;
+        }
+        static const bool ok = pool4_norm_rope_probe(mx::bfloat16, false);
+        return ok;
+    }
+    return false;
+}
+
 // Pool raw keys before normalization and use the first token's MRoPE position
 // for each complete block. Keep the unfinished raw block across calls.
 inline void append_index_keys(const Weights& weights, const std::string& prefix,
                               Array raw, Array positions, AttentionCache& cache,
-                              const RotaryEmbedding& rotary, bool bank = false) {
+                              const RotaryEmbedding& rotary, bool bank = false,
+                              const std::pair<Array, Array>* shared_trig = nullptr) {
+    const bool had_tail = cache.index_tail.has_value();
     if (cache.index_tail) {
         raw = mx::concatenate({*cache.index_tail, raw}, 0);
         positions = mx::concatenate({*cache.index_tail_positions, positions}, 0);
@@ -1009,13 +1333,39 @@ inline void append_index_keys(const Weights& weights, const std::string& prefix,
     const int blocks = rows / block_size;
     const int complete = blocks * block_size;
     if (blocks > 0) {
-        auto packed = mx::reshape(mx::slice(raw, {0, 0}, {complete, index_head_dim}),
-                                  {blocks, block_size, index_head_dim});
-        auto means = mx::astype(mx::mean(mx::astype(packed, mx::float32), 1), raw.dtype());
-        auto normed = centered_norm(means, weights.get(prefix + ".k_layernorm.weight"));
-        auto start_positions = mx::slice(positions, {0, 0}, {complete, 3}, {block_size, 1});
-        auto pooled = mx::squeeze(rope(mx::expand_dims(normed, 1), start_positions, rotary), 1);
-        append_pooled_index(cache, pooled, bank);
+        const auto& k_norm_w = weights.get(prefix + ".k_layernorm.weight");
+        if (index_keys_fuse_enabled() &&
+            index_keys_fuse_eligible(raw, positions, k_norm_w) &&
+            pool4_norm_rope_qualified(k_norm_w.dtype(), rotary.yarn)) {
+            const mx::Dtype trig_dtype = rotary.yarn ? raw.dtype() : mx::float32;
+            const bool can_reuse_trig =
+                !had_tail && shared_trig != nullptr &&
+                shared_trig->first.ndim() == 2 && shared_trig->second.ndim() == 2 &&
+                shared_trig->first.shape(0) == rows &&
+                shared_trig->first.shape(1) == RotaryEmbedding::half &&
+                shared_trig->second.shape() == shared_trig->first.shape() &&
+                shared_trig->first.dtype() == trig_dtype &&
+                shared_trig->second.dtype() == trig_dtype;
+            Array pooled = [&] {
+                if (can_reuse_trig) {
+                    return pool4_norm_rope_fused(raw, k_norm_w, shared_trig->first,
+                                                 shared_trig->second, blocks, block_size);
+                }
+                auto start_positions = mx::slice(positions, {0, 0}, {complete, 3}, {block_size, 1});
+                auto [c, s] = rope_cos_sin(start_positions, rotary, raw.dtype());
+                return pool4_norm_rope_fused(raw, k_norm_w, c, s, blocks, 1);
+            }();
+            index_keys_fuse_calls.fetch_add(1, std::memory_order_relaxed);
+            append_pooled_index(cache, pooled, bank);
+        } else {
+            auto packed = mx::reshape(mx::slice(raw, {0, 0}, {complete, index_head_dim}),
+                                      {blocks, block_size, index_head_dim});
+            auto means = mx::astype(mx::mean(mx::astype(packed, mx::float32), 1), raw.dtype());
+            auto normed = centered_norm(means, k_norm_w);
+            auto start_positions = mx::slice(positions, {0, 0}, {complete, 3}, {block_size, 1});
+            auto pooled = mx::squeeze(rope(mx::expand_dims(normed, 1), start_positions, rotary), 1);
+            append_pooled_index(cache, pooled, bank);
+        }
     }
     if (complete == rows) {
         cache.index_tail.reset();
@@ -1498,7 +1848,7 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
     auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
                                           {rows, index_heads + 1, index_head_dim}), 1);
     append_index_keys(weights, index_prefix, raw_keys, positions, updated, rotary,
-                      qsa_singleton::bank_enabled());
+                      qsa_singleton::bank_enabled(), shared_trig ? &*shared_trig : nullptr);
     // Coverage is complete up to the query immediately before block 513 closes.
     const int dense_rows = std::clamp((block_budget + 1) * block_size - 1 - past, 0, rows);
     std::vector<Array> outputs;

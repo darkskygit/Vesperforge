@@ -1109,15 +1109,19 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
 
     const auto shared = prefix + ".shared_expert";
     const bool fuse_shared = !w.has_fast_mlp(shared);
-    const auto add_shared = [&](const Array& mixed) {
+    const auto compute_shared = [&] {
         auto up = w.linear(x, shared + ".up_proj", exact_lanes);
         auto gate = w.linear(x, shared + ".gate_proj", exact_lanes);
         auto activated = !decode && rows >= 16 ? flash_decode_moe::prefill_swiglu(gate, up)
                                                : silu(gate) * up;
-        auto down = w.linear(activated, shared + ".down_proj", exact_lanes);
+        auto down_sh = w.linear(activated, shared + ".down_proj", exact_lanes);
         const auto selector_name = prefix + ".shared_expert_gate";
         auto selector = exact_lanes ? w.linear(x, selector_name, true) : w.linear_rows(x, selector_name);
-        return mixed + mx::sigmoid(selector) * down;
+        return std::pair{std::move(down_sh), std::move(selector)};
+    };
+    const auto add_shared = [&](const Array& mixed) {
+        auto [down_sh, selector] = compute_shared();
+        return mixed + mx::sigmoid(selector) * down_sh;
     };
 
     std::optional<Array> fused;
@@ -1200,18 +1204,30 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         activated = oqh::fwht(*activated, *rotation->down);
     }
     auto down = routed_down ? *routed_down : w.expert(*activated, ids, routed + ".down_proj", sort);
-    auto mixed = [&] {
-        if (inverse && use_epilogue && down.dtype() == mx::bfloat16 &&
-            down.shape(-1) == hidden) {
-            return flash_moe_epilogue::combine_sorted(down, *inverse, scores);
+    const bool want_shared = !fused || fused_shared;
+    auto result = [&] {
+        if (want_shared && inverse && use_epilogue && flash_moe_epilogue::shared_requested() &&
+            down.dtype() == mx::bfloat16 && down.shape(-1) == hidden) {
+            auto [shared_down, selector] = compute_shared();
+            if (flash_moe_epilogue::shared_eligible(down, *inverse, scores, shared_down, selector)) {
+                return flash_moe_epilogue::combine_sorted_add_shared(
+                    down, *inverse, scores, shared_down, selector);
+            }
+            auto mixed = flash_moe_epilogue::combine_sorted(down, *inverse, scores);
+            return mixed + mx::sigmoid(selector) * shared_down;
         }
-        if (inverse) {
-            down = mx::take(down, *inverse, 0);
-        }
-        return mx::sum(mx::reshape(down, {rows, k, hidden}) * mx::expand_dims(scores, -1), -2);
+        auto mixed = [&] {
+            if (inverse && use_epilogue && down.dtype() == mx::bfloat16 &&
+                down.shape(-1) == hidden) {
+                return flash_moe_epilogue::combine_sorted(down, *inverse, scores);
+            }
+            if (inverse) {
+                down = mx::take(down, *inverse, 0);
+            }
+            return mx::sum(mx::reshape(down, {rows, k, hidden}) * mx::expand_dims(scores, -1), -2);
+        }();
+        return want_shared ? add_shared(mixed) : mixed;
     }();
-
-    auto result = !fused || fused_shared ? add_shared(mixed) : mixed;
     if (fused) {
         if (!mx::array_equal(*fused, result).item<bool>()) {
             throw std::runtime_error("Flash decode MoE differs from stock MLX");

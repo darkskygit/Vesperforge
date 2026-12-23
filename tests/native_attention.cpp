@@ -1,7 +1,9 @@
 #include "attention.hpp"
 #include "precision_env.hpp"
 
+#include <cstring>
 #include <iostream>
+#include <unordered_set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -538,6 +540,322 @@ bool check_qsa_simdgroup() {
                                       sparse_past);
             pass &= compare("sdpa_sparse_prefix8_r" + std::to_string(rows),
                             mx::slice(got_sparse, {0, 0, 0}, {8, 16, 256}), chunk0, 0.0f, 0.0f);
+        }
+    }
+
+    // Bitwise parity and guard checks for fused append_index_keys.
+    {
+        struct ScopedEnv {
+            std::string key;
+            std::optional<std::string> prev;
+            ScopedEnv(const char* k, const char* v) : key(k) {
+                if (const char* cur = std::getenv(k)) prev = cur;
+                if (v) setenv(k, v, 1);
+                else unsetenv(k);
+            }
+            ~ScopedEnv() {
+                if (prev) setenv(key.c_str(), prev->c_str(), 1);
+                else unsetenv(key.c_str());
+            }
+        };
+        auto memcmp_zero = [](const Array& a_in, const Array& b_in) {
+            auto a = mx::contiguous(a_in);
+            auto b = mx::contiguous(b_in);
+            mx::eval(a, b);
+            mx::synchronize();
+            return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+                   std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+        };
+
+        auto check_idx = [&](bool ok, const char* what) {
+            if (!ok) {
+                std::cerr << "FAIL index_keys: " << what << '\n';
+                pass = false;
+            }
+        };
+
+        const std::string idx_prefix = "layer.self_attn.indexer";
+        // (a) Raw uint16_t BF16 extremes + offset-1 row-contiguous Slice parity across yarn/w_dtype.
+        for (bool yarn : {false, true}) {
+            RotaryEmbedding rot(yarn);
+            for (mx::Dtype w_dtype : {mx::bfloat16, mx::float32}) {
+                Weights w;
+                auto w_arr = mx::astype(
+                    mx::random::normal({index_head_dim}, mx::float32, 0.0f, 0.25f,
+                                       mx::random::key(9501u + (yarn ? 7u : 0u))),
+                    w_dtype);
+                mx::eval(w_arr);
+                w.tensors.insert_or_assign(idx_prefix + ".k_layernorm.weight", w_arr);
+
+                constexpr int rows = 16;
+                auto wide_raw = mx::astype(
+                    mx::random::normal({rows, index_head_dim + 3}, mx::float32, 0.0f, 1.5f,
+                                       mx::random::key(9502u + (yarn ? 7u : 0u))),
+                    mx::bfloat16);
+                auto u16 = mx::contiguous(mx::view(wide_raw, mx::uint16));
+                mx::eval(u16);
+                mx::synchronize();
+                std::vector<uint16_t> bits(u16.data<uint16_t>(), u16.data<uint16_t>() + u16.size());
+                static constexpr uint16_t kExtremes[] = {
+                    0x7f7fu, 0xff7fu, 0x8000u, 0x0001u, 0x8001u, 0x7fc0u
+                };
+                for (size_t i = 0; i < 6; ++i) {
+                    bits[1 + i] = kExtremes[i];
+                }
+                Array wide_ext = mx::view(Array(bits.data(), {rows, index_head_dim + 3}, mx::uint16),
+                                          mx::bfloat16);
+                mx::eval(wide_ext);
+                mx::synchronize();
+                auto make_raw_off1 = [&] { return mx::slice(wide_ext, {0, 1}, {rows, 1 + index_head_dim}); };
+                auto pos = mx::broadcast_to(mx::reshape(mx::arange(100, 100 + rows, mx::int32), {rows, 1}),
+                                            {rows, 3});
+                auto trig = rope_cos_sin(pos, rot, mx::bfloat16);
+
+                AttentionCache ref_cache;
+                {
+                    ScopedEnv off("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0");
+                    append_index_keys(w, idx_prefix, make_raw_off1(), pos, ref_cache, rot, false, &trig);
+                    mx::eval(*ref_cache.index_keys);
+                }
+                AttentionCache got_cache;
+                {
+                    ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+                    auto cand_raw = make_raw_off1();
+                    check_idx(!cand_raw.is_available() && cand_raw.status() == Array::unscheduled,
+                              "raw_off1 should be lazy slice immediately before dispatch");
+                    const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                    append_index_keys(w, idx_prefix, cand_raw, pos, got_cache, rot, false, &trig);
+                    mx::eval(*got_cache.index_keys);
+                    check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before + 1,
+                              "extremes + offset-1 slice hit count");
+                    check_idx(memcmp_zero(*got_cache.index_keys, *ref_cache.index_keys),
+                              "extremes + offset-1 slice memcmp==0");
+                }
+            }
+        }
+
+        // (b) 8-block qNaN buffer pool poisoning reuse assertion + memcmp == 0.
+        {
+            RotaryEmbedding rot(true);
+            Weights w;
+            auto w_arr = mx::astype(
+                mx::random::normal({index_head_dim}, mx::float32, 0.0f, 0.25f, mx::random::key(9601u)),
+                mx::bfloat16);
+            mx::eval(w_arr);
+            w.tensors.insert_or_assign(idx_prefix + ".k_layernorm.weight", w_arr);
+            constexpr int blocks = 16;
+            constexpr int rows = blocks * block_size;
+            auto raw = mx::astype(
+                mx::random::normal({rows, index_head_dim}, mx::float32, 0.0f, 1.2f, mx::random::key(9602u)),
+                mx::bfloat16);
+            auto pos = mx::broadcast_to(mx::reshape(mx::arange(200, 200 + rows, mx::int32), {rows, 1}),
+                                        {rows, 3});
+            mx::eval(raw, pos);
+            auto trig = rope_cos_sin(pos, rot, mx::bfloat16);
+            mx::eval(trig.first, trig.second);
+
+            AttentionCache ref_cache;
+            {
+                ScopedEnv off("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0");
+                append_index_keys(w, idx_prefix, raw, pos, ref_cache, rot, false, &trig);
+                mx::eval(*ref_cache.index_keys);
+                mx::synchronize();
+            }
+            mx::synchronize();
+            mx::clear_cache();
+            std::unordered_set<const void*> poisoned;
+            {
+                Array qnan_scalar(uint16_t{0x7fc0u}, mx::uint16);
+                std::vector<Array> pool;
+                for (int i = 0; i < 8; ++i) {
+                    pool.push_back(mx::view(mx::full({blocks, index_head_dim}, qnan_scalar, mx::uint16),
+                                            mx::bfloat16));
+                }
+                mx::eval(pool);
+                mx::synchronize();
+                for (const auto& arr : pool) poisoned.insert(arr.data<void>());
+            }
+            AttentionCache got_cache;
+            ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+            const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+            append_index_keys(w, idx_prefix, raw, pos, got_cache, rot, false, &trig);
+            mx::eval(*got_cache.index_keys);
+            mx::synchronize();
+            check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before + 1,
+                      "qNaN pool hit count");
+            check_idx(poisoned.contains(got_cache.index_keys->data<void>()),
+                      "qNaN pool address reuse");
+            check_idx(memcmp_zero(*got_cache.index_keys, *ref_cache.index_keys),
+                      "qNaN pool memcmp==0");
+        }
+
+        // (c) Unevaluated lazy stride=2 and negative-step slices fall back with 0 hits + memcmp == 0.
+        {
+            RotaryEmbedding rot(true);
+            Weights w;
+            auto w_arr = mx::astype(
+                mx::random::normal({index_head_dim}, mx::float32, 0.0f, 0.25f, mx::random::key(9701u)),
+                mx::bfloat16);
+            mx::eval(w_arr);
+            w.tensors.insert_or_assign(idx_prefix + ".k_layernorm.weight", w_arr);
+            constexpr int rows = 16;
+            auto wide = mx::astype(
+                mx::random::normal({rows, index_head_dim * 2}, mx::float32, 0.0f, 1.0f, mx::random::key(9702u)),
+                mx::bfloat16);
+            auto base = mx::astype(
+                mx::random::normal({rows, index_head_dim}, mx::float32, 0.0f, 1.0f, mx::random::key(9703u)),
+                mx::bfloat16);
+            auto pos = mx::broadcast_to(mx::reshape(mx::arange(300, 300 + rows, mx::int32), {rows, 1}),
+                                        {rows, 3});
+            mx::eval(wide, base, pos);
+
+            auto check_lazy_reject = [&](const char* tag, auto make_lazy) {
+                auto ref_contig = mx::contiguous(mx::copy(make_lazy()));
+                mx::eval(ref_contig);
+                AttentionCache ref_cache;
+                {
+                    ScopedEnv off("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0");
+                    append_index_keys(w, idx_prefix, ref_contig, pos, ref_cache, rot, false);
+                    mx::eval(*ref_cache.index_keys);
+                }
+                auto cand = make_lazy();
+                check_idx(!cand.is_available() && cand.status() == Array::unscheduled && cand.shape(0) == rows,
+                          tag);
+                AttentionCache got_cache;
+                ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+                const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                append_index_keys(w, idx_prefix, cand, pos, got_cache, rot, false);
+                mx::eval(*got_cache.index_keys);
+                check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before, tag);
+                check_idx(memcmp_zero(*got_cache.index_keys, *ref_cache.index_keys), tag);
+            };
+            check_lazy_reject("lazy stride=2 slice fallback",
+                              [&] { return mx::slice(wide, {0, 0}, {rows, index_head_dim * 2}, {1, 2}); });
+            check_lazy_reject("lazy negative-step slice fallback",
+                              [&] { return mx::slice(base, {rows - 1, 0}, {-rows - 1, index_head_dim}, {-1, 1}); });
+
+            // Production-isomorphic lazy Squeeze(Slice(Reshape(proj))) positive hit and shared_trig==nullptr.
+            auto proj_2d = mx::astype(
+                mx::random::normal({rows, (index_heads + 1) * index_head_dim}, mx::float32, 0.0f, 1.0f,
+                                   mx::random::key(9710u)),
+                mx::bfloat16);
+            mx::eval(proj_2d);
+            auto make_prod_raw = [&] {
+                auto proj_3d = mx::reshape(proj_2d, {rows, index_heads + 1, index_head_dim});
+                return mx::squeeze(mx::slice(proj_3d, {0, index_heads, 0},
+                                             {rows, index_heads + 1, index_head_dim}), 1);
+            };
+            AttentionCache prod_ref;
+            {
+                ScopedEnv off("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0");
+                append_index_keys(w, idx_prefix, make_prod_raw(), pos, prod_ref, rot, false);
+                mx::eval(*prod_ref.index_keys);
+            }
+            AttentionCache prod_got;
+            {
+                ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+                auto cand = make_prod_raw();
+                check_idx(!cand.is_available() && cand.status() == Array::unscheduled,
+                          "production Squeeze(Slice(Reshape)) is lazy before dispatch");
+                const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                append_index_keys(w, idx_prefix, cand, pos, prod_got, rot, false, nullptr);
+                mx::eval(*prod_got.index_keys);
+                check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before + 1,
+                          "production Squeeze(Slice(Reshape)) with shared_trig==nullptr hits fused kernel");
+                check_idx(memcmp_zero(*prod_got.index_keys, *prod_ref.index_keys),
+                          "production Squeeze(Slice(Reshape)) with shared_trig==nullptr memcmp==0");
+            }
+
+            // Cross-call non-multiple-of-4 tail handling (rows=7 then rows=5 with had_tail && &trig2).
+            {
+                auto r7 = mx::astype(
+                    mx::random::normal({7, index_head_dim}, mx::float32, 0.0f, 1.0f, mx::random::key(9720u)),
+                    mx::bfloat16);
+                auto r5 = mx::astype(
+                    mx::random::normal({5, index_head_dim}, mx::float32, 0.0f, 1.0f, mx::random::key(9721u)),
+                    mx::bfloat16);
+                auto p7 = mx::broadcast_to(mx::reshape(mx::arange(500, 507, mx::int32), {7, 1}), {7, 3});
+                auto p5 = mx::broadcast_to(mx::reshape(mx::arange(507, 512, mx::int32), {5, 1}), {5, 3});
+                mx::eval(r7, r5, p7, p5);
+                auto trig2 = rope_cos_sin(p5, rot, mx::bfloat16);
+
+                AttentionCache ref_c;
+                {
+                    ScopedEnv off("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0");
+                    append_index_keys(w, idx_prefix, r7, p7, ref_c, rot, false);
+                    append_index_keys(w, idx_prefix, r5, p5, ref_c, rot, false, &trig2);
+                    mx::eval(*ref_c.index_keys);
+                }
+                AttentionCache got_c;
+                {
+                    ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+                    const uint64_t b1 = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                    append_index_keys(w, idx_prefix, r7, p7, got_c, rot, false);
+                    check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == b1 + 1,
+                              "rows=7 first chunk hits fused index_keys");
+                    check_idx(got_c.index_tail.has_value() && got_c.index_tail->shape(0) == 3 &&
+                              got_c.index_tail_positions.has_value() && got_c.index_tail_positions->shape(0) == 3,
+                              "rows=7 keeps 3-row unfinished tail");
+                    append_index_keys(w, idx_prefix, r5, p5, got_c, rot, false, &trig2);
+                    mx::eval(*got_c.index_keys);
+                    check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == b1 + 2,
+                              "rows=5 second chunk with had_tail and trig2 hits fused index_keys");
+                    check_idx(!got_c.index_tail.has_value() && !got_c.index_tail_positions.has_value(),
+                              "rows=7+5 completes 3 full blocks with empty tail");
+                    check_idx(memcmp_zero(*got_c.index_keys, *ref_c.index_keys),
+                              "rows=7+5 cross-call index_keys memcmp==0");
+                }
+            }
+        }
+
+        // (d) ScopedEnv =0, CPU device, and invalid dtype negative guards.
+        {
+            RotaryEmbedding rot(false);
+            Weights w;
+            auto w_arr = mx::astype(
+                mx::random::normal({index_head_dim}, mx::float32, 0.0f, 0.25f, mx::random::key(9801u)),
+                mx::bfloat16);
+            mx::eval(w_arr);
+            w.tensors.insert_or_assign(idx_prefix + ".k_layernorm.weight", w_arr);
+            constexpr int rows = 8;
+            auto raw = mx::astype(
+                mx::random::normal({rows, index_head_dim}, mx::float32, 0.0f, 1.0f, mx::random::key(9802u)),
+                mx::bfloat16);
+            auto pos = mx::broadcast_to(mx::reshape(mx::arange(400, 400 + rows, mx::int32), {rows, 1}),
+                                        {rows, 3});
+            mx::eval(raw, pos);
+
+            {
+                ScopedEnv off("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "0");
+                AttentionCache c;
+                const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                append_index_keys(w, idx_prefix, raw, pos, c, rot, false);
+                mx::eval(*c.index_keys);
+                check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before,
+                          "VESPERFORGE_QSA_INDEX_KEYS_FUSE=0 must have 0 hits");
+            }
+            {
+                ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+                mx::set_default_device(mx::Device::cpu);
+                AttentionCache c;
+                const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                append_index_keys(w, idx_prefix, raw, pos, c, rot, false);
+                mx::eval(*c.index_keys);
+                check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before,
+                          "CPU device must have 0 hits");
+                mx::set_default_device(mx::Device::gpu);
+            }
+            {
+                ScopedEnv on("VESPERFORGE_QSA_INDEX_KEYS_FUSE", "1");
+                auto raw_f32 = mx::astype(raw, mx::float32);
+                mx::eval(raw_f32);
+                AttentionCache c;
+                const uint64_t before = index_keys_fuse_calls.load(std::memory_order_relaxed);
+                append_index_keys(w, idx_prefix, raw_f32, pos, c, rot, false);
+                mx::eval(*c.index_keys);
+                check_idx(index_keys_fuse_calls.load(std::memory_order_relaxed) == before,
+                          "invalid float32 dtype must have 0 hits");
+            }
         }
     }
     return pass;
