@@ -854,9 +854,10 @@ void test_grouped_woa_prefill() {
 
         auto other = cfg;
         other.o_groups = 4;
-        for (const auto control : {prefill_output(cfg, 2, rows, true, true, true),
-                                   prefill_output(cfg, 1, rows, true, true, false),
-                                   prefill_output(other, 1, rows, true, true, true)}) {
+        for (const auto control : {prefill_output(cfg, 1, rows, true, true, false),
+                                   prefill_output(cfg, 4, rows, true, true, false),
+                                   prefill_output(other, 1, rows, true, true, true),
+                                   prefill_output(other, 4, rows, true, true, true)}) {
             const auto result = attention_run_lane(lane, cfg, sink, false, true, control);
             require_true(compare_exact_bf16(result, raw, label + " row layout").equal, label);
         }
@@ -864,9 +865,142 @@ void test_grouped_woa_prefill() {
         std::printf("%s: 0 ULP, poisoned output reused\n", label.c_str());
     }
     require_true(prefill_output(cfg, 1, 15, true, true, true) == PrefillOutput::raw &&
+                 prefill_output(cfg, 4, 15, true, true, true) == PrefillOutput::raw &&
+                 prefill_output(cfg, 0, 16, true, true, true) == PrefillOutput::raw &&
+                 prefill_output(cfg, 2, 16, true, true, true) == PrefillOutput::grouped_woa &&
+                 prefill_output(cfg, 4, 16, true, true, true) == PrefillOutput::grouped_woa &&
+                 prefill_output(cfg, 4, 16, true, true, false) == PrefillOutput::raw &&
                  prefill_output(cfg, 1, 16, true, false, true) == PrefillOutput::raw &&
-                 prefill_output(cfg, 1, 16, false, true, true) == PrefillOutput::inverse_rope,
-                 "grouped wo_a requires NAX prefill and fused input");
+                 prefill_output(cfg, 4, 16, false, true, true) == PrefillOutput::inverse_rope,
+                 "grouped wo_a requires NAX prefill, trellis weights and at least 16 rows per lane");
+    const std::vector<int> empty_lens{};
+    const std::vector<int> mixed_zero_lens{24, 0, 16};
+    require_true(prefill_cohort_output(cfg, empty_lens, true, true, true) == PrefillOutput::raw &&
+                 prefill_cohort_output(cfg, mixed_zero_lens, true, true, true) == PrefillOutput::grouped_woa,
+                 "prefill_cohort_output must reject empty cohorts and ignore inactive zero-length lanes");
+
+    auto assert_memcmp_equal = [](const Array& a_in, const Array& b_in, const std::string& label) {
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval(a, b);
+        mx::synchronize();
+        require_true(a.shape() == b.shape() && a.dtype() == b.dtype() && a.nbytes() == b.nbytes(),
+                     label + " shape or dtype mismatch");
+        require_true(std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0,
+                     label + " memcmp mismatch");
+    };
+
+    auto run_cohort_case = [&](const std::string& label, const std::vector<int>& lens,
+                               bool trellis, bool inject_extremes, bool non_contiguous_q,
+                               PrefillOutput expected_mode) {
+        const size_t width = lens.size();
+        const auto mode = prefill_cohort_output(cfg, lens, true, true, trellis);
+        require_true(mode == expected_mode, label + " prefill_cohort_output mode mismatch");
+
+        std::vector<SparseAttnLane> lanes;
+        lanes.reserve(width);
+        std::vector<int> start_positions;
+        start_positions.reserve(width);
+        std::vector<int32_t> pos_vals;
+        for (size_t i = 0; i < width; ++i) {
+            const int rows = lens[i];
+            const int start = 4096 + static_cast<int>(i) * 4096;
+            start_positions.push_back(start);
+            const int base = std::max(0, start - cfg.window_size);
+            Array q(0.0f);
+            if (inject_extremes) {
+                const size_t elems = static_cast<size_t>(rows) * 64u * 512u;
+                std::vector<uint16_t> host(elems);
+                auto base_q = mx::contiguous(synth_array({rows, 64, 512}, mx::bfloat16, 510u + static_cast<uint32_t>(i), 0.7f));
+                mx::eval(base_q);
+                std::memcpy(host.data(), base_q.data<uint16_t>(), elems * sizeof(uint16_t));
+                const size_t row_stride = 64u * 512u;
+                // Write raw BF16 extremes into isolated rows and verify readback before dispatch.
+                const uint16_t pattern = (i % 3u == 0u) ? 0x7f7fu : ((i % 3u == 1u) ? 0x8000u : 0x0001u);
+                for (size_t c = 0; c < row_stride; ++c) {
+                    host[c] = (c % 4u == 0u) ? pattern : 0x3f80u;
+                    host[row_stride + c] = 0x8000u;
+                    host[2u * row_stride + c] = 0x0001u;
+                }
+                q = Array(reinterpret_cast<const mx::bfloat16_t*>(host.data()), {rows, 64, 512}, mx::bfloat16);
+                mx::eval(q);
+                mx::synchronize();
+                const uint16_t* rd = q.data<uint16_t>();
+                require_true(rd[0] == pattern && rd[row_stride] == 0x8000u && rd[2u * row_stride] == 0x0001u,
+                             label + " extreme uint16 bit pattern readback failed");
+            } else if (non_contiguous_q) {
+                auto transposed = synth_array({64, rows, 512}, mx::bfloat16, 520u + static_cast<uint32_t>(i), 0.7f);
+                q = mx::transpose(transposed, {1, 0, 2});
+                mx::eval(q);
+                require_true(!q.flags().row_contiguous, label + " expected non-contiguous q");
+            } else {
+                q = synth_array({rows, 64, 512}, mx::bfloat16, 500u + static_cast<uint32_t>(i), 0.8f);
+            }
+            auto swa = quant::pack_fp8_ue8m0_gpu(
+                synth_array({start - base + rows, 512}, mx::bfloat16, 540u + static_cast<uint32_t>(i), 0.6f), 32);
+            constexpr int top = 64;
+            std::vector<int32_t> ids(static_cast<size_t>(rows) * top);
+            for (int r = 0; r < rows; ++r) {
+                for (int j = 0; j < top; ++j) {
+                    ids[static_cast<size_t>(r) * top + j] = ((r + j + static_cast<int>(i)) * 13) % bank;
+                }
+                pos_vals.push_back(start + r);
+            }
+            const Array indices(ids.data(), {rows, top}, mx::int32);
+            lanes.push_back({std::move(q), std::move(swa), global, indices, inv, start,
+                             cfg.window_size, cfg.swa_ring_size, base, base, false, true});
+        }
+        const Array positions(pos_vals.data(), {static_cast<int>(pos_vals.size())}, mx::int32);
+
+        // Stock reference: raw per-lane output, axis 0 concatenate, then woa_input_gpu.
+        std::vector<Array> ref_parts;
+        ref_parts.reserve(width);
+        for (const auto& lane : lanes) {
+            ref_parts.push_back(attention_run_lane(lane, cfg, sink, false, true, PrefillOutput::raw));
+        }
+        const Array ref_raw = ref_parts.size() == 1 ? ref_parts[0] : mx::concatenate(ref_parts, 0);
+        const Array expected = woa_input_gpu(ref_raw, inv, positions, cfg.o_groups, cfg.rope_head_dim,
+                                             cfg.swa_main_group_size);
+        mx::eval(expected);
+        mx::synchronize();
+
+        // Candidate cohort route calling the shared production assembly helper.
+        const auto grouped_before = grouped_woa_prefill_calls;
+        const auto woa_before = woa_input_calls;
+        std::vector<Array> act_parts;
+        act_parts.reserve(width);
+        for (const auto& lane : lanes) {
+            act_parts.push_back(attention_run_lane(lane, cfg, sink, false, true, mode));
+        }
+        const Array actual = assemble_prefill_cohort_woa_input(
+            act_parts, mode, cfg, lens, start_positions, inv, static_cast<int>(pos_vals.size()));
+        mx::eval(actual);
+        mx::synchronize();
+
+        if (expected_mode == PrefillOutput::grouped_woa) {
+            require_true(grouped_woa_prefill_calls == grouped_before + width,
+                         label + " expected grouped_woa dispatch on every lane");
+            require_true(woa_input_calls == woa_before, label + " expected woa_input_gpu to be skipped");
+        } else {
+            require_true(grouped_woa_prefill_calls == grouped_before,
+                         label + " expected zero grouped_woa dispatches on fallback");
+            require_true(woa_input_calls == woa_before + 1, label + " expected woa_input_gpu fallback");
+        }
+        assert_memcmp_equal(actual, expected, label);
+    };
+
+    // 1. Positive multi-width equal and ragged cohorts.
+    run_cohort_case("grouped wo_a W=2 equal", {16, 16}, true, false, false, PrefillOutput::grouped_woa);
+    run_cohort_case("grouped wo_a W=2 ragged", {16, 25}, true, false, false, PrefillOutput::grouped_woa);
+    run_cohort_case("grouped wo_a W=4 equal", {16, 16, 16, 16}, true, false, false, PrefillOutput::grouped_woa);
+    run_cohort_case("grouped wo_a W=4 ragged", {16, 21, 33, 19}, true, false, false, PrefillOutput::grouped_woa);
+    // 2. Raw uint16 extreme bit pattern readback and 0-ULP check.
+    run_cohort_case("grouped wo_a W=4 extremes", {16, 18, 20, 17}, true, true, false, PrefillOutput::grouped_woa);
+    // 3. Single-factor negative fallback (one lane < 16) and non-trellis (oQ?e) zero regression.
+    run_cohort_case("grouped wo_a W=4 short lane fallback", {24, 15, 32, 16}, true, false, false, PrefillOutput::raw);
+    run_cohort_case("grouped wo_a W=4 non-trellis fallback", {24, 32, 16, 20}, false, false, false, PrefillOutput::raw);
+    // 4. Non-contiguous input slice on multi-lane cohort.
+    run_cohort_case("grouped wo_a W=2 non-contiguous", {17, 23}, true, false, true, PrefillOutput::grouped_woa);
 }
 
 void bench_decode_fusions() {

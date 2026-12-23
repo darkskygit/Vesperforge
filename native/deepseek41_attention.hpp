@@ -3831,6 +3831,7 @@ inline std::atomic<uint64_t>& nax_sparse_prefill_calls() noexcept {
 }
 
 inline thread_local uint64_t grouped_woa_prefill_calls = 0;
+inline thread_local uint64_t woa_input_calls = 0;
 
 inline constexpr auto kGroupedWoaHeader = R"metal(
 #define VF_GROUPED_WOA
@@ -7589,17 +7590,30 @@ inline Array attention_finish_lane(const Array& o, const SparseAttnLane& lane, c
 
 enum class PrefillOutput { inverse_rope, raw, grouped_woa };
 
-inline PrefillOutput prefill_output(const Config& cfg, size_t width, int rows, bool fused_woa_input,
+inline PrefillOutput prefill_output(const Config& cfg, size_t width, int min_lane_rows, bool fused_woa_input,
                                     bool nax_prefill, bool trellis) {
     if (!fused_woa_input) return PrefillOutput::inverse_rope;
-    // Multi-lane cohorts concatenate row-major outputs before grouping.
-    if (nax_prefill && width == 1 && trellis && rows >= 16 && cfg.num_heads == 64 &&
+    if (nax_prefill && width >= 1 && trellis && min_lane_rows >= 16 && cfg.num_heads == 64 &&
         cfg.head_dim == 512 && cfg.o_groups == 8 && cfg.rope_head_dim == 64 &&
         cfg.swa_main_group_size == 32 && cfg.global_kv_group_size == 16 &&
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
         return PrefillOutput::grouped_woa;
     }
     return PrefillOutput::raw;
+}
+
+inline PrefillOutput prefill_cohort_output(const Config& cfg, std::span<const int> lane_lengths,
+                                           bool fused_woa_input, bool nax_prefill, bool trellis) {
+    size_t active_lanes = 0;
+    int min_lane_rows = std::numeric_limits<int>::max();
+    for (int len : lane_lengths) {
+        if (len > 0) {
+            ++active_lanes;
+            min_lane_rows = std::min(min_lane_rows, len);
+        }
+    }
+    if (active_lanes == 0) min_lane_rows = 0;
+    return prefill_output(cfg, active_lanes, min_lane_rows, fused_woa_input, nax_prefill, trellis);
 }
 
 inline Array attention_run_lane(const SparseAttnLane& lane,
@@ -7978,12 +7992,34 @@ inline Array woa_input_gpu(const Array& x, const Array& inv_freqs, const Array& 
         quant::kQuantMetalHeader);
 
     const int threads = total_blocks * (vectorized ? 8 : 32);
+    if (!process_counters_paused) ++woa_input_calls;
     return kernel({mx::contiguous(mx::astype(x, mx::bfloat16)), inv_freqs, positions, Array(rows, mx::int32)},
                   {{o_groups, rows, dim}}, {mx::bfloat16},
                   {((threads + 127) / 128) * 128, 1, 1}, {128, 1, 1},
                   {{"VEC", vectorized}, {"HEAD_DIM", head_dim}, {"NOPE", head_dim - rope_dim},
                    {"GROUPS", o_groups}, {"DIM", dim}, {"GS", gs}, {"BLOCKS", blocks}},
                   std::nullopt, false, {})[0];
+}
+
+inline Array assemble_prefill_cohort_woa_input(const std::vector<Array>& o_parts,
+                                               PrefillOutput output,
+                                               const Config& cfg,
+                                               std::span<const int> lane_lengths,
+                                               std::span<const int> start_positions,
+                                               const Array& inv_freqs,
+                                               int total_rows) {
+    const int concat_axis = (output == PrefillOutput::grouped_woa) ? 1 : 0;
+    const Array o_all = (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, concat_axis);
+    if (output != PrefillOutput::raw) return o_all;
+    std::vector<int32_t> positions;
+    positions.reserve(static_cast<size_t>(total_rows));
+    for (size_t i = 0; i < lane_lengths.size(); ++i) {
+        for (int row = 0; row < lane_lengths[i]; ++row) {
+            positions.push_back(start_positions[i] + row);
+        }
+    }
+    return woa_input_gpu(o_all, inv_freqs, Array(positions.data(), {total_rows}, mx::int32),
+                         cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
 }
 
 // Cohort output projection: act_quant + grouped wo_a + wo_b across all lanes once per layer.

@@ -809,16 +809,16 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const bool fused_woa_input = !exact_lanes && !verify_split && total_n > 1 &&
         (!woa_input_control || std::string_view(woa_input_control) != "0");
 
-    const auto output = prefill_output(cfg, sessions.size(), total_n, fused_woa_input, nax_sparse_prefill,
-                                       fused_woa_input && model.weights.has_trellis_projection(ap + ".wo_b"));
-    const Array o_all = [&] {
+    const auto output = prefill_cohort_output(cfg, lane_lengths, fused_woa_input, nax_sparse_prefill,
+                                              fused_woa_input && model.weights.has_trellis_projection(ap + ".wo_b"));
+    const std::vector<Array> o_parts = [&]() -> std::vector<Array> {
         if (batch_single_rows) {
             Array q_in = std::move(*q_flat);
             q_flat.reset();
-            return attention_single_row_cohort(model, layer, ap, x_attn, q_in, wkv_all, iq_all, iw_all,
-                                               start_positions, *batch_positions, inv_freqs, sessions,
-                                               shared_attns, exact_lanes, swa_valid_start,
-                                               shard_prefill, sparse_nax);
+            return {attention_single_row_cohort(model, layer, ap, x_attn, q_in, wkv_all, iq_all, iw_all,
+                                                start_positions, *batch_positions, inv_freqs, sessions,
+                                                shared_attns, exact_lanes, swa_valid_start,
+                                                shard_prefill, sparse_nax)};
         }
         std::vector<Array> batched_swa_sources;
         std::optional<Array> local_positions;
@@ -912,11 +912,11 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             }
             if (profile_roots && !roots.empty()) profile_eval(ProfilePhase::indexer_score_topk, roots);
 
-            return sparse_attn_split_gpu(
+            return {sparse_attn_split_gpu(
                 split_lanes, model.weights.get(ap + ".attn_sink"),
                 cfg.swa_main_group_size, cfg.global_kv_group_size,
                 &q_all_rot, globals.batched_topk ? &*globals.batched_topk : nullptr,
-                &inv_freqs, cfg.rope_head_dim, sparse_nax);
+                &inv_freqs, cfg.rope_head_dim, sparse_nax)};
         }
         std::vector<Array> o_parts;
         o_parts.reserve(sessions.size());
@@ -1028,25 +1028,16 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             const Array* batched_q = (static_cast<int>(split_lanes.size()) == total_n)
                                          ? &q_all_rot
                                          : nullptr;
-            return sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
-                                         cfg.swa_main_group_size, cfg.global_kv_group_size, batched_q, nullptr,
-                                         &split_lanes.front().inv_freqs, cfg.rope_head_dim, sparse_nax);
+            o_parts.push_back(sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
+                                                    cfg.swa_main_group_size, cfg.global_kv_group_size, batched_q,
+                                                    nullptr, &split_lanes.front().inv_freqs, cfg.rope_head_dim,
+                                                    sparse_nax));
         }
-        return (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
+        return o_parts;
     }();
-    profile_eval(ProfilePhase::sparse_attn, o_all);
-    const auto woa_input = [&] {
-        if (output != PrefillOutput::raw) return o_all;
-        std::vector<int32_t> positions;
-        positions.reserve(static_cast<size_t>(total_n));
-        for (size_t i = 0; i < lane_lengths.size(); ++i) {
-            for (int row = 0; row < lane_lengths[i]; ++row) {
-                positions.push_back(start_positions[i] + row);
-            }
-        }
-        return woa_input_gpu(o_all, inv_freqs, Array(positions.data(), {total_n}, mx::int32),
-                             cfg.o_groups, cfg.rope_head_dim, cfg.swa_main_group_size);
-    }();
+    const Array woa_input = assemble_prefill_cohort_woa_input(
+        o_parts, output, cfg, lane_lengths, start_positions, inv_freqs, total_n);
+    profile_eval(ProfilePhase::sparse_attn, woa_input);
     Array attn_out = attention_output_proj_cohort(woa_input, model.weights, ap, cfg, exact_lanes,
                                                   model.woa8_policy(layer), verify_nax, fused_woa_input,
                                                   original_rows);
