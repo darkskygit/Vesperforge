@@ -66,15 +66,18 @@ Array crop(const Array& x, int k) {
 // route (~1.6e-3 off in FP32) on inputs below ~16x16 pixels, i.e. on edge
 // tiles only; such kernels are zero-padded to a multiple of 16 at load and the
 // input gets matching zero channels, which leaves the result exact.
-Array conv(const Model& m, const Array& x, const std::string& p, int pad, int stride = 1) {
+Array conv_no_bias(const Model& m, const Array& x, const std::string& p, int pad, int stride = 1) {
     const auto& w = m.get(p + ".weight");
     auto in = x;
     if (chans(x) < w.shape(3)) {
         in = mx::pad(x, {{0, 0}, {0, 0}, {0, 0}, {0, w.shape(3) - chans(x)}});
     }
-    auto y = mx::conv_general(in, w, {stride, stride}, {pad, pad}, {pad, pad}, {1, 1}, {1, 1}, 1,
-                              /*flip=*/true);
-    return mx::add(y, m.get(p + ".bias"));
+    return mx::conv_general(in, w, {stride, stride}, {pad, pad}, {pad, pad}, {1, 1}, {1, 1}, 1,
+                            /*flip=*/true);
+}
+
+Array conv(const Model& m, const Array& x, const std::string& p, int pad, int stride = 1) {
+    return mx::add(conv_no_bias(m, x, p, pad, stride), m.get(p + ".bias"));
 }
 
 Array conv_t(const Model& m, const Array& x, const std::string& p, int stride, int pad) {
@@ -317,14 +320,30 @@ TileRun run_rrdb(RunStats& stats, const Model& m, Array image, RunOptions o) {
 
 // ---------------------------------------------------------- SRVGGNetCompact
 
+Array compact_bias_prelu(const Array& y, const Array& bias, const Array& slope) {
+    if (mx::default_device() != mx::Device::gpu) {
+        auto v = mx::add(y, bias);
+        auto zero = scalar(0.0f, v.dtype());
+        return mx::add(mx::maximum(v, zero), mx::multiply(slope, mx::minimum(v, zero)));
+    }
+    static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+        auto v = mx::add(input[0], input[1]);
+        auto zero = input[3];
+        return std::vector{mx::add(mx::maximum(v, zero), mx::multiply(input[2], mx::minimum(v, zero)))};
+    }, true);
+    return compiled({y, bias, slope, scalar(0.0f, y.dtype())})[0];
+}
+
 Array compact_full(const Model& m, const Array& x) {
     const int convs = m.desc.blocks;
     auto y = x;
     for (int i = 0; i <= convs; ++i) {
-        y = conv(m, y, "body." + std::to_string(2 * i), 1);
+        const auto cp = "body." + std::to_string(2 * i);
         const auto& a = m.get("body." + std::to_string(2 * i + 1) + ".weight");
-        y = mx::add(mx::maximum(y, scalar(0.0f, y.dtype())),
-                    mx::multiply(a, mx::minimum(y, scalar(0.0f, y.dtype()))));
+        y = compact_bias_prelu(conv_no_bias(m, y, cp, 1), m.get(cp + ".bias"), a);
+        if ((i + 1) % 4 == 0) {
+            mx::eval(y);
+        }
     }
     y = conv(m, y, "body." + std::to_string(2 * convs + 2), 1);
     y = pixel_shuffle(y, m.desc.scale);
@@ -353,6 +372,37 @@ TileRun run_compact(RunStats& stats, const Model& m, Array image, RunOptions o) 
 
 // ------------------------------------------------------------- Real-CUGAN
 
+Array cugan_lrelu(const Array& x) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return lrelu(x, 0.1f);
+    }
+    static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+        return std::vector{mx::maximum(input[0], mx::multiply(input[0], input[1]))};
+    }, true);
+    return compiled({x, scalar(0.1f, x.dtype())})[0];
+}
+
+Array cugan_finish_4x(const Array& y, const Array& base_up, bool pro) {
+    if (mx::default_device() != mx::Device::gpu) {
+        auto v = mx::add(mx::astype(y, mx::float32), mx::astype(base_up, mx::float32));
+        if (pro) {
+            v = mx::divide(mx::subtract(v, scalar(0.15f, mx::float32)), scalar(0.7f, mx::float32));
+        }
+        return v;
+    }
+    if (pro) {
+        static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+            auto v = mx::add(mx::astype(input[0], mx::float32), mx::astype(input[1], mx::float32));
+            return std::vector{mx::divide(mx::subtract(v, input[2]), input[3])};
+        }, true);
+        return compiled({y, base_up, scalar(0.15f, mx::float32), scalar(0.7f, mx::float32)})[0];
+    }
+    static const auto compiled = mx::compile([](const std::vector<Array>& input) {
+        return std::vector{mx::add(mx::astype(input[0], mx::float32), mx::astype(input[1], mx::float32))};
+    }, true);
+    return compiled({y, base_up})[0];
+}
+
 struct Cugan {
     const Model& m;
     int stop = -1;  // capture the pre-SE feature of this barrier and stop
@@ -378,42 +428,42 @@ struct Cugan {
     }
 
     Array unet_conv(const Array& x, const std::string& p) {
-        auto y = lrelu(conv(m, x, p + ".conv.0", 0), 0.1f);
-        return lrelu(conv(m, y, p + ".conv.2", 0), 0.1f);
+        auto y = cugan_lrelu(conv(m, x, p + ".conv.0", 0));
+        return cugan_lrelu(conv(m, y, p + ".conv.2", 0));
     }
 
     std::optional<Array> unet1(const Array& x) {
         const int s = m.desc.scale;
         auto x1 = unet_conv(x, "unet1.conv1");
-        auto x2 = lrelu(conv(m, x1, "unet1.conv1_down", 0, 2), 0.1f);
+        auto x2 = cugan_lrelu(conv(m, x1, "unet1.conv1_down", 0, 2));
         x2 = unet_conv(x2, "unet1.conv2");
         if (!se(0, x2, "unet1.conv2.seblock")) {
             return std::nullopt;
         }
-        x2 = lrelu(conv_t(m, x2, "unet1.conv2_up", 2, 0), 0.1f);
-        auto x3 = lrelu(conv(m, mx::add(crop(x1, 4), x2), "unet1.conv3", 0), 0.1f);
+        x2 = cugan_lrelu(conv_t(m, x2, "unet1.conv2_up", 2, 0));
+        auto x3 = cugan_lrelu(conv(m, mx::add(crop(x1, 4), x2), "unet1.conv3", 0));
         return s == 3 ? conv_t(m, x3, "unet1.conv_bottom", 3, 2) : conv_t(m, x3, "unet1.conv_bottom", 2, 3);
     }
 
     std::optional<Array> unet2(const Array& x) {
         auto x1 = unet_conv(x, "unet2.conv1");
-        auto x2 = lrelu(conv(m, x1, "unet2.conv1_down", 0, 2), 0.1f);
+        auto x2 = cugan_lrelu(conv(m, x1, "unet2.conv1_down", 0, 2));
         x2 = unet_conv(x2, "unet2.conv2");
         if (!se(1, x2, "unet2.conv2.seblock")) {
             return std::nullopt;
         }
-        auto x3 = lrelu(conv(m, x2, "unet2.conv2_down", 0, 2), 0.1f);
+        auto x3 = cugan_lrelu(conv(m, x2, "unet2.conv2_down", 0, 2));
         x3 = unet_conv(x3, "unet2.conv3");
         if (!se(2, x3, "unet2.conv3.seblock")) {
             return std::nullopt;
         }
-        x3 = lrelu(conv_t(m, x3, "unet2.conv3_up", 2, 0), 0.1f);
+        x3 = cugan_lrelu(conv_t(m, x3, "unet2.conv3_up", 2, 0));
         auto x4 = unet_conv(mx::add(crop(x2, 4), x3), "unet2.conv4");
         if (!se(3, x4, "unet2.conv4.seblock")) {
             return std::nullopt;
         }
-        x4 = lrelu(conv_t(m, x4, "unet2.conv4_up", 2, 0), 0.1f);
-        auto x5 = lrelu(conv(m, mx::add(crop(x1, 16), x4), "unet2.conv5", 0), 0.1f);
+        x4 = cugan_lrelu(conv_t(m, x4, "unet2.conv4_up", 2, 0));
+        auto x5 = cugan_lrelu(conv(m, mx::add(crop(x1, 16), x4), "unet2.conv5", 0));
         return conv(m, x5, "unet2.conv_bottom", 0);
     }
 
@@ -481,11 +531,11 @@ TileRun run_cugan(RunStats& stats, const Model& m, Array image, RunOptions o) {
     stats.halo = g.pad;
 
     auto finish = [&](Array y, int y0, int y1, int x0, int x1) {
-        y = mx::astype(y, mx::float32);
         if (s == 4) {
             auto base = window(xp, g.pad + y0, g.pad + y1, g.pad + x0, g.pad + x1);
-            y = mx::add(y, nearest(mx::astype(base, mx::float32), 4));
+            return cugan_finish_4x(y, nearest(base, 4), m.desc.pro);
         }
+        y = mx::astype(y, mx::float32);
         if (m.desc.pro) {
             y = mx::divide(mx::subtract(y, scalar(0.15f, mx::float32)), scalar(0.7f, mx::float32));
         }

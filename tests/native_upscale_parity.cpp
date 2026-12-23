@@ -361,7 +361,7 @@ Array stock_rrdb_lrelu(const Array& x) {
     return mx::maximum(x, mx::multiply(x, Array(0.2f, x.dtype())));
 }
 
-void check_rrdb_compile_device(const Array& output, mx::Device device) {
+void check_compile_device(const Array& output, mx::Device device, const char* label) {
     bool compiled = false;
     std::vector<Array> stack{output};
     while (!stack.empty()) {
@@ -371,12 +371,16 @@ void check_rrdb_compile_device(const Array& output, mx::Device device) {
             continue;
         }
         if (std::string_view(node.primitive().name()).starts_with("Compiled")) {
-            check(node.primitive().stream().device == device, "RRDB compiled primitive uses the wrong device");
+            check(node.primitive().stream().device == device, label);
             compiled = true;
         }
         stack.insert(stack.end(), node.inputs().begin(), node.inputs().end());
     }
-    check(compiled == (device == mx::Device::gpu), "RRDB activation must compile only on the GPU");
+    check(compiled == (device == mx::Device::gpu), label);
+}
+
+void check_rrdb_compile_device(const Array& output, mx::Device device) {
+    check_compile_device(output, device, "RRDB activation must compile only on the GPU");
 }
 
 template <typename Bits>
@@ -528,6 +532,326 @@ void test_rrdb_tile_peak() {
     check(stock_peak >= fused_peak + 64 * mib, "RRDB full tile must save at least 64 MiB");
 }
 
+Array stock_compact_bias_prelu(const Array& y, const Array& bias, const Array& slope) {
+    auto v = mx::add(y, bias);
+    auto zero = Array(0.0f, v.dtype());
+    return mx::add(mx::maximum(v, zero), mx::multiply(slope, mx::minimum(v, zero)));
+}
+
+Array stock_cugan_lrelu(const Array& x) {
+    return mx::maximum(x, mx::multiply(x, Array(0.1f, x.dtype())));
+}
+
+Array stock_cugan_finish_4x(const Array& y, const Array& base_up, bool pro) {
+    auto v = mx::add(mx::astype(y, mx::float32), mx::astype(base_up, mx::float32));
+    if (pro) {
+        v = mx::divide(mx::subtract(v, Array(0.15f, mx::float32)), Array(0.7f, mx::float32));
+    }
+    return v;
+}
+
+template <typename Bits>
+void check_srvgg_and_cugan_activations(mx::Dtype dtype, mx::Dtype uint_dtype, Bits negative_zero, Bits qnan,
+                                       Bits positive, Bits negative) {
+    const mx::Shape shape{1, 32, 32, 64};
+    std::vector<Bits> x_before(65536), bias_before(64), slope_before(64);
+    for (size_t i = 0; i < x_before.size(); ++i) {
+        x_before[i] = i % 3 == 0 ? positive : negative;
+    }
+    x_before[0] = negative_zero;
+    x_before[1] = 0;
+    for (size_t c = 0; c < 64; ++c) {
+        bias_before[c] = c % 2 == 0 ? positive : negative;
+        slope_before[c] = c % 3 == 0 ? negative : positive;
+    }
+    bias_before[0] = 0;
+    slope_before[0] = positive;
+
+    const Array input = mx::view(Array(x_before.data(), shape, uint_dtype), dtype);
+    const Array snapshot = mx::view(Array(x_before.data(), shape, uint_dtype), dtype);
+    const Array bias = mx::view(Array(bias_before.data(), {64}, uint_dtype), dtype);
+    const Array slope = mx::view(Array(slope_before.data(), {64}, uint_dtype), dtype);
+    mx::eval(input, snapshot, bias, slope);
+
+    const mx::Shape rgb_shape{1, 32, 32, 3};
+    std::vector<Bits> y_before(3072), b_before(3072);
+    for (size_t i = 0; i < y_before.size(); ++i) {
+        y_before[i] = i % 2 == 0 ? positive : negative;
+        b_before[i] = i % 3 == 0 ? negative : positive;
+    }
+    y_before[0] = negative_zero;
+    b_before[0] = negative_zero;
+    const Array y_in = mx::view(Array(y_before.data(), rgb_shape, uint_dtype), dtype);
+    const Array base_in = mx::view(Array(b_before.data(), rgb_shape, uint_dtype), dtype);
+    const Array y_snap = mx::view(Array(y_before.data(), rgb_shape, uint_dtype), dtype);
+    const Array base_snap = mx::view(Array(b_before.data(), rgb_shape, uint_dtype), dtype);
+    mx::eval(y_in, base_in, y_snap, base_snap);
+
+    for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+        mx::set_default_device(device);
+
+        // SRVGG bias + PReLU with real [1, H, W, C] + [C] broadcast shape.
+        {
+            auto ref = stock_compact_bias_prelu(snapshot, bias, slope);
+            auto sibling_ref = mx::negative(snapshot);
+            mx::eval(ref, sibling_ref);
+            mx::synchronize();
+            auto addresses = device == mx::Device::gpu ? poison_rrdb_pool(input, uint_dtype, qnan)
+                                                       : std::vector<const void*>{};
+
+            auto result = compact_bias_prelu(input, bias, slope);
+            auto sibling = mx::negative(input);
+            check_compile_device(result, device, "SRVGG bias+PReLU must compile only on the GPU");
+            mx::eval(result, sibling);
+            mx::synchronize();
+            check(result.flags().row_contiguous && sibling.flags().row_contiguous,
+                  "SRVGG shared consumers must produce contiguous results");
+            check(std::memcmp(input.data<Bits>(), x_before.data(), input.nbytes()) == 0,
+                  "SRVGG fusion must preserve shared input bits");
+            check(std::memcmp(result.data<Bits>(), ref.data<Bits>(), result.nbytes()) == 0 &&
+                      std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling.nbytes()) == 0,
+                  "SRVGG bias+PReLU must match stock bitwise");
+            if (device == mx::Device::gpu) {
+                check(std::find(addresses.begin(), addresses.end(), result.data<Bits>()) != addresses.end(),
+                      "SRVGG fused output must reuse a poisoned pool address");
+            }
+        }
+
+        // Real-CUGAN lrelu(x, 0.1f).
+        {
+            auto ref = stock_cugan_lrelu(snapshot);
+            auto sibling_ref = mx::negative(snapshot);
+            mx::eval(ref, sibling_ref);
+            mx::synchronize();
+            auto addresses = device == mx::Device::gpu ? poison_rrdb_pool(input, uint_dtype, qnan)
+                                                       : std::vector<const void*>{};
+
+            auto result = cugan_lrelu(input);
+            auto sibling = mx::negative(input);
+            check_compile_device(result, device, "Real-CUGAN lrelu must compile only on the GPU");
+            mx::eval(result, sibling);
+            mx::synchronize();
+            check(result.flags().row_contiguous && sibling.flags().row_contiguous,
+                  "Real-CUGAN shared consumers must produce contiguous results");
+            check(std::memcmp(input.data<Bits>(), x_before.data(), input.nbytes()) == 0,
+                  "Real-CUGAN fusion must preserve shared input bits");
+            check(std::memcmp(result.data<Bits>(), ref.data<Bits>(), result.nbytes()) == 0 &&
+                      std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling.nbytes()) == 0,
+                  "Real-CUGAN lrelu must match stock bitwise");
+            check(result.data<Bits>()[0] == negative_zero, "Real-CUGAN lrelu must preserve negative zero");
+            if (device == mx::Device::gpu) {
+                check(std::find(addresses.begin(), addresses.end(), result.data<Bits>()) != addresses.end(),
+                      "Real-CUGAN fused output must reuse a poisoned pool address");
+            }
+        }
+
+        // Real-CUGAN 4x finish (standard and pro).
+        for (bool pro : {false, true}) {
+            auto ref = stock_cugan_finish_4x(y_snap, base_snap, pro);
+            auto sibling_ref = mx::negative(y_snap);
+            mx::eval(ref, sibling_ref);
+            mx::synchronize();
+            auto addresses = device == mx::Device::gpu
+                                 ? poison_rrdb_pool<uint32_t>(ref, mx::uint32, 0x7fc51234u)
+                                 : std::vector<const void*>{};
+
+            auto result = cugan_finish_4x(y_in, base_in, pro);
+            auto sibling = mx::negative(y_in);
+            check_compile_device(result, device, "Real-CUGAN finish must compile only on the GPU");
+            mx::eval(result, sibling);
+            mx::synchronize();
+            check(std::memcmp(y_in.data<Bits>(), y_before.data(), y_in.nbytes()) == 0,
+                  "Real-CUGAN finish must preserve shared input bits");
+            check(std::memcmp(result.data<uint32_t>(), ref.data<uint32_t>(), ref.nbytes()) == 0 &&
+                      std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling.nbytes()) == 0,
+                  "Real-CUGAN finish must match stock bitwise");
+            if (device == mx::Device::gpu) {
+                check(std::find(addresses.begin(), addresses.end(), result.data<uint32_t>()) != addresses.end(),
+                      "Real-CUGAN finish output must reuse a poisoned pool address");
+            }
+        }
+    }
+}
+
+void test_srvgg_and_cugan_fusion_dispatch() {
+    check_srvgg_and_cugan_activations<uint16_t>(mx::float16, mx::uint16, 0x8000, 0x7e05, 0x3400, 0xb400);
+    check_srvgg_and_cugan_activations<uint16_t>(mx::bfloat16, mx::uint16, 0x8000, 0x7fc5, 0x3e80, 0xbe80);
+    check_srvgg_and_cugan_activations<uint32_t>(mx::float32, mx::uint32, 0x80000000, 0x7fc51234, 0x3e800000,
+                                                0xbe800000);
+    if (failures == 0) {
+        std::puts("SRVGG and Real-CUGAN fusion GPU/CPU/GPU routing, signed zero, shared inputs and qNaN pool reuse passed");
+    }
+}
+
+Array stock_compact_tile(const Model& m, const Array& input, int tile) {
+    auto x = mx::astype(mx::expand_dims(input, 0), m.dtype);
+    const int s = m.desc.scale;
+    const int halo = m.desc.blocks + 2;
+    auto tiles = tiled(x, halo, s, tile, [&](const Array& c, int, int) {
+        auto y = c;
+        for (int i = 0; i <= m.desc.blocks; ++i) {
+            y = conv(m, y, "body." + std::to_string(2 * i), 1);
+            const auto& a = m.get("body." + std::to_string(2 * i + 1) + ".weight");
+            auto zero = Array(0.0f, y.dtype());
+            y = mx::add(mx::maximum(y, zero), mx::multiply(a, mx::minimum(y, zero)));
+        }
+        y = conv(m, y, "body." + std::to_string(2 * m.desc.blocks + 2), 1);
+        return mx::add(pixel_shuffle(y, s), nearest(c, s));
+    });
+    while (!tiles.step()) {
+    }
+    auto out = mx::astype(tiles.take(), mx::float32);
+    return mx::squeeze(mx::clip(out, Array(0.0f), Array(1.0f)), 0);
+}
+
+Array stock_cugan_tile(const Model& m, const Array& input) {
+    const int s = m.desc.scale;
+    const auto g = cugan_geometry(s);
+    auto img4 = mx::expand_dims(input, 0);
+    const int h = rows(img4);
+    const int w = cols(img4);
+    auto x = mx::astype(img4, mx::float32);
+    if (m.desc.pro) {
+        x = mx::add(mx::multiply(x, Array(0.7f, mx::float32)), Array(0.15f, mx::float32));
+    }
+    const int qh = g.align * ((h + g.align - 1) / g.align);
+    const int qw = g.align * ((w + g.align - 1) / g.align);
+    auto xp = mx::astype(reflect_pad(x, g.pad, g.pad, g.pad + qh - h, g.pad + qw - w), m.dtype);
+    mx::eval(xp);
+
+    auto se = [&](Array& z, const std::string& p) {
+        const Array mean = mx::mean(mx::astype(z, mx::float32), {0, 1, 2});
+        auto v = mx::reshape(mean, {1, -1});
+        auto hdn = mx::maximum(mx::add(mx::matmul(v, mx::transpose(m.get(p + ".conv1.weight"))),
+                                       m.get(p + ".conv1.bias")),
+                               Array(0.0f, mx::float32));
+        auto gate = mx::sigmoid(
+            mx::add(mx::matmul(hdn, mx::transpose(m.get(p + ".conv2.weight"))), m.get(p + ".conv2.bias")));
+        z = mx::multiply(z, mx::astype(gate, z.dtype()));
+    };
+    auto uc = [&](const Array& in, const std::string& p) {
+        auto y = stock_cugan_lrelu(conv(m, in, p + ".conv.0", 0));
+        return stock_cugan_lrelu(conv(m, y, p + ".conv.2", 0));
+    };
+    auto u1 = [&]() {
+        auto x1 = uc(xp, "unet1.conv1");
+        auto x2 = stock_cugan_lrelu(conv(m, x1, "unet1.conv1_down", 0, 2));
+        x2 = uc(x2, "unet1.conv2");
+        se(x2, "unet1.conv2.seblock");
+        x2 = stock_cugan_lrelu(conv_t(m, x2, "unet1.conv2_up", 2, 0));
+        auto x3 = stock_cugan_lrelu(conv(m, mx::add(crop(x1, 4), x2), "unet1.conv3", 0));
+        return conv_t(m, x3, "unet1.conv_bottom", 2, 3);
+    }();
+    auto y = [&]() {
+        auto y1 = uc(u1, "unet2.conv1");
+        auto y2 = stock_cugan_lrelu(conv(m, y1, "unet2.conv1_down", 0, 2));
+        y2 = uc(y2, "unet2.conv2");
+        se(y2, "unet2.conv2.seblock");
+        auto y3 = stock_cugan_lrelu(conv(m, y2, "unet2.conv2_down", 0, 2));
+        y3 = uc(y3, "unet2.conv3");
+        se(y3, "unet2.conv3.seblock");
+        y3 = stock_cugan_lrelu(conv_t(m, y3, "unet2.conv3_up", 2, 0));
+        auto y4 = uc(mx::add(crop(y2, 4), y3), "unet2.conv4");
+        se(y4, "unet2.conv4.seblock");
+        y4 = stock_cugan_lrelu(conv_t(m, y4, "unet2.conv4_up", 2, 0));
+        auto y5 = stock_cugan_lrelu(conv(m, mx::add(crop(y1, 16), y4), "unet2.conv5", 0));
+        auto x0 = conv(m, y5, "unet2.conv_bottom", 0);
+        auto out_y = mx::add(x0, crop(u1, 20));
+        out_y = pixel_shuffle(crop(conv(m, out_y, "conv_final", 0), 1), 2);
+        auto base = window(xp, g.pad, g.pad + qh, g.pad, g.pad + qw);
+        out_y = mx::add(mx::astype(out_y, mx::float32), nearest(mx::astype(base, mx::float32), 4));
+        if (m.desc.pro) {
+            out_y = mx::divide(mx::subtract(out_y, Array(0.15f, mx::float32)), Array(0.7f, mx::float32));
+        }
+        return out_y;
+    }();
+    mx::eval(y);
+    auto out = window(y, 0, s * h, 0, s * w);
+    return mx::squeeze(mx::clip(out, Array(0.0f), Array(1.0f)), 0);
+}
+
+void test_srvgg_and_cugan_tile_peak() {
+    constexpr int tile = 512;
+    constexpr size_t mib = 1024 * 1024;
+    const auto image = test_image(tile, tile);
+    mx::eval(image);
+    const RunOptions options{Tiling::exact, tile, 16, true};
+
+    // SRVGGNetCompact x4v3 full tile peak and bitwise parity.
+    {
+        ModelDesc desc;
+        desc.arch = Arch::compact;
+        desc.blocks = 32;
+        desc.features = 64;
+        desc.scale = 4;
+        const auto model = synthetic(desc, mx::float16, 2026);
+        auto run_tile = [&](bool fused) {
+            auto out = fused ? run(model, image, options, {}) : stock_compact_tile(model, image, tile);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        };
+        (void)run_tile(false);
+        (void)run_tile(true);
+        auto measure = [&](bool fused) {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            auto out = run_tile(fused);
+            const size_t peak = mx::get_peak_memory();
+            check(peak >= active, "SRVGG MLX peak fell below active bytes");
+            return std::pair{std::move(out), peak - active};
+        };
+        const auto [stock, stock_peak] = measure(false);
+        const auto [fused, fused_peak] = measure(true);
+        auto finite = mx::all(mx::isfinite(fused));
+        mx::eval(finite);
+        check(finite.item<bool>() && stock.shape() == fused.shape() &&
+                  std::memcmp(stock.data<float>(), fused.data<float>(), stock.nbytes()) == 0,
+              "SRVGG full tile must be finite and match stock bitwise");
+        std::printf("SRVGG full tile stock peak=%zu fused peak=%zu bytes\n", stock_peak, fused_peak);
+        check(stock_peak >= fused_peak + 512 * mib, "SRVGG full tile must save at least 512 MiB");
+    }
+
+    // Real-CUGAN UpCunet 4x (standard and pro) full tile peak and bitwise parity.
+    for (bool pro : {false, true}) {
+        ModelDesc desc;
+        desc.arch = Arch::cugan;
+        desc.scale = 4;
+        desc.pro = pro;
+        const auto model = synthetic(desc, mx::float16, pro ? 3031 : 3030);
+        auto run_tile = [&](bool fused) {
+            auto out = fused ? run(model, image, options, {}) : stock_cugan_tile(model, image);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        };
+        (void)run_tile(false);
+        (void)run_tile(true);
+        auto measure = [&](bool fused) {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            auto out = run_tile(fused);
+            const size_t peak = mx::get_peak_memory();
+            check(peak >= active, "Real-CUGAN MLX peak fell below active bytes");
+            return std::pair{std::move(out), peak - active};
+        };
+        const auto [stock, stock_peak] = measure(false);
+        const auto [fused, fused_peak] = measure(true);
+        auto finite = mx::all(mx::isfinite(fused));
+        mx::eval(finite);
+        check(finite.item<bool>() && stock.shape() == fused.shape() &&
+                  std::memcmp(stock.data<float>(), fused.data<float>(), stock.nbytes()) == 0,
+              "Real-CUGAN full tile must be finite and match stock bitwise");
+        std::printf("Real-CUGAN %s full tile stock peak=%zu fused peak=%zu bytes\n",
+                    pro ? "Pro" : "Std", stock_peak, fused_peak);
+        check(stock_peak >= fused_peak + 48 * mib, "Real-CUGAN full tile must save at least 48 MiB");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -543,10 +867,12 @@ int main(int argc, char** argv) {
         }
         mx::set_default_device(mx::Device::gpu);
         test_rrdb_fusion_dispatch();
+        test_srvgg_and_cugan_fusion_dispatch();
         if (failures != 0) {
             return 1;
         }
         test_rrdb_tile_peak();
+        test_srvgg_and_cugan_tile_peak();
         layout_checks();
         auto rrdb = [](int blocks, int unshuffle) {
             ModelDesc d;
