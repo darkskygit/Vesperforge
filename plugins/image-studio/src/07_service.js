@@ -550,8 +550,8 @@ function runNext() {
     })
   }
   const task = queue.shift()
-  drive(toolCall(task.name, task.args, task.caller, task.session_uid), result => {
-    const needsRefresh = (changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
+  drive(toolCall(task.name, task.args, task.caller, task.session_uid), ({ stage_changed, ...result }) => {
+    const needsRefresh = (changedTools.has(task.name) || Boolean(stage_changed)) && !result.is_error &&
       !["open", "open_drawer", "close_drawer", "focus_image", "open_change", "show_changes", "fill_preview", "fill_dismiss",
         "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)
     const finish = () => {

@@ -833,6 +833,34 @@ test("queued writes serialize and workbench is never available to agents", () =>
   assert(!results[first].is_error && !results[second].is_error)
   eq(fixture.collections.workbench.stage.value.run_positive,"Second")
 })
+test("Generate refreshes the workbench only when it consumes run flags", () => {
+  reset()
+  wb("prompt", { value: "Harbor at dawn" })
+  const args = { base: "workbench" }
+  const plans = () => fixture.calls.filter(frame => frame.method === "vf.image.plan").length
+  const publishesWorkbench = frame => frame.method === "state.publish" && frame.params.entity_id === "workbench"
+  const checkCleanRun = () => {
+    fixture.calls = []
+    const result = ok("generate", args, "ui")
+    assert(!owns(result, "stage_changed"))
+    eq(plans(), 1)
+    eq(fixture.calls.filter(publishesWorkbench).length, 0)
+  }
+  checkCleanRun()
+
+  wb("skip_upscale_once", { value: true })
+  fixture.calls = []
+  const id = start("generate", args, "ui")
+  eq(drain(publishesWorkbench)[id], undefined)
+  assert(publishesWorkbench(fixture.frames[0]))
+  eq(fixture.collections.workbench.stage.value.skip_upscale_once, false)
+  eq(fixture.frames[0].params.state.skip_upscale_once, false)
+  eq(plans(), 2)
+  const result = drain()[id]
+  assert(result?.backend_task && !result.is_error && !owns(result, "stage_changed"))
+  eq(fixture.calls.filter(publishesWorkbench).length, 1)
+  checkCleanRun()
+})
 test("UI writes publish the refreshed workbench before replying while agent writes reply first", () => {
   reset()
   wb("prompt", { value: "Harbor at dawn" })

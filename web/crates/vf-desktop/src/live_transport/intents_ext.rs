@@ -2,6 +2,7 @@ use crate::http_sse::{CancelHandle, SseStreamExit, stream_sse};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use vf_harness_proto::events::{BtwFrame, KernelCommand, SessionRuleView};
 use vf_harness_proto::rollback::{FileRollbackDiff, FileRollbackPlan};
 use vf_harness_proto::tree::{OpId, SessionAddr};
@@ -1005,7 +1006,7 @@ impl LiveTransport {
         path: &str,
         body: Option<Vec<u8>>,
     ) {
-        self.request_http(
+        self.request_http_with_timeout(
             g,
             FenceScope::Generation,
             // A global task belongs to no conversation, so its reply counts after a switch.
@@ -1015,6 +1016,13 @@ impl LiveTransport {
             path,
             body,
             None,
+            Some(Duration::from_secs(
+                if matches!(kind, "task" | "ui_call" | "query") {
+                    35
+                } else {
+                    30
+                },
+            )),
             None,
             Box::new(move |this, app, res| {
                 if let Some(ev) = build_plugin_reply(kind, plugin_id, request, res.status, res.text)
@@ -1080,5 +1088,47 @@ impl LiveTransport {
                     }));
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_transport::WorkerTask;
+    use std::sync::mpsc;
+
+    #[test]
+    fn plugin_requests_use_the_tool_timeout_only_for_calls() {
+        let mut transport =
+            LiveTransport::new("http://127.0.0.1:1".into(), None, None, Arc::new(|_| {}));
+        let (tx, rx) = mpsc::channel();
+        transport.job_tx = Some(tx);
+        for (kind, seconds) in [
+            ("task", 35),
+            ("ui_call", 35),
+            ("query", 35),
+            ("receipts", 30),
+            ("view_state", 30),
+        ] {
+            transport.send_plugin(
+                0,
+                kind,
+                "fixture".into(),
+                "request".into(),
+                "POST",
+                "/fixture",
+                None,
+            );
+            let WorkerTask::Http(job) = rx.try_recv().expect("expected a queued HTTP request")
+            else {
+                panic!("expected an HTTP request");
+            };
+            assert_eq!(
+                (job.request.timeout, job.bypass_fence),
+                (Some(Duration::from_secs(seconds)), kind == "task"),
+                "{kind}"
+            );
+        }
+        transport.shutdown();
     }
 }

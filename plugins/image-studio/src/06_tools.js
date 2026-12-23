@@ -224,12 +224,14 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   const report = yield* planItems(generation)
   if (planOnly) return formatPlanResult(generation, report, droppedPicks)
   if (!report.valid) fail(report.issues.map(note => note.message).join("\n"))
+  let stageChanged = false
   if (caller === "ui" && args.base === "workbench" && !args.replay_of && !args.vary_of && !args.modify_of) {
     const currentStage = stageFor(data)
     if (Object.keys(currentStage.switch_notes ?? {}).length || currentStage.skip_upscale_once) {
       const mutation = new Mutation(data)
       writeStage(mutation, { ...currentStage, switch_notes: {}, skip_upscale_once: false })
       yield* commit(mutation, { lines: ["Cleared run flags"] }, "ui", false)
+      stageChanged = true
     }
   }
   const firstLayoutNote = generation.cells[0]?.resolved?.layout_note ?? generation.resolved?.layout_note ?? ""
@@ -240,6 +242,7 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
   const summary = extraLines.length ? `${generation.summary}\n${extraLines.join("\n")}` : generation.summary
   if (caller === "ui" && focusedImage) yield* publishFocus(null)
   const task = backendTask(generation.cells.map(cell => cell.item), summary)
+  if (stageChanged) task.stage_changed = true
   return droppedPicks.length ? { ...task, dropped_picks: droppedPicks } : task
 }
 function backendTask(items, summary) {
@@ -326,7 +329,6 @@ function* keepImages(args, scope) {
   }
   return { content: images.map(image => `${image.label} ${args.keep ? "kept" : "unkept"}`).join("\n") }
 }
-
 function* saveTool(data, args, caller) {
   if (args.target === "undo") return yield* undoChange(data, args.change_id, caller)
   if (owns(SAVE_FIELDS, args.target)) rejectUnknownKeys(args[args.target] ?? {}, SAVE_FIELDS[args.target], args.target)
@@ -567,7 +569,6 @@ function* readTool(data, args, caller, sessionUid = null) {
   if (args.query) lines = lines.filter(line => line.toLowerCase().includes(args.query.toLowerCase()))
   return { content: lines.join("\n") || "No matches" }
 }
-
 const PARAMS = new Set(["model", "aspect", "size_mode", "max_side", "width", "height", "steps", "cfg", "sampler", "upscale", "seed", "seed_policy", "count"])
 function setDraftParam(draft, field, value) {
   if (!PARAMS.has(field)) fail(`Unknown setting '${field}'`)
@@ -585,4 +586,3 @@ function setDraftParam(draft, field, value) {
   }
   if (field === "model") for (const key of ["steps", "cfg", "sampler"]) delete draft.param_overrides[key]
 }
-

@@ -30,6 +30,7 @@ use super::{BoxFuture, Tool, ToolCtx, ToolExtras, ToolOutput, ToolSpec, state::S
 const RETRY: [u64; 5] = [1, 2, 5, 15, 60];
 const WINDOW: Duration = Duration::from_secs(60);
 const PROBE: Duration = Duration::from_secs(5);
+const TOOL_CALL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -602,7 +603,7 @@ impl Service {
         let peer = timeout(PROBE, ready.wait_for(Option::is_some)).await
             .map_err(|_| "service is not ready")?.map_err(|_| "service stopped")?
             .clone().ok_or("service stopped")?;
-        let reply = timeout(PROBE, peer.request("tool.call", json!({"name":name,"args":args,"caller":caller,"session_uid":session_uid})))
+        let reply = timeout(TOOL_CALL, peer.request("tool.call", json!({"name":name,"args":args,"caller":caller,"session_uid":session_uid})))
             .await.map_err(|_| "tool.call timed out")??;
         serde_json::from_value(reply).map_err(|error| error.to_string())
     }
@@ -747,4 +748,165 @@ async fn websocket_call(network: &dyn NetworkSession, method: &str, mut params: 
         }
     };
     result.map_err(|error| rpc_error(-32000, error))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::sync::Semaphore;
+    use tokio::time::advance;
+
+    use super::*;
+    use crate::builtin::net_broker::ReqwestWsNetworkConnector;
+    use crate::ext::{Registry, reload::{PluginHost, PluginPreview}, trust::TrustStore};
+
+    struct Callbacks {
+        events: mpsc::UnboundedSender<String>,
+        finish_plan: Semaphore,
+    }
+
+    impl ServiceHostCallbacks for Callbacks {
+        fn call<'a>(&'a self, _: &'a ServiceKey, method: &'a str, _: Value)
+            -> BoxFuture<'a, Result<Value, RpcError>>
+        {
+            Box::pin(async move {
+                self.events.send(method.to_owned()).unwrap();
+                if method == "vf.image.plan" {
+                    self.finish_plan.acquire().await.unwrap().forget();
+                }
+                Ok(json!({}))
+            })
+        }
+    }
+
+    struct ClockGuard(std::sync::mpsc::Sender<()>);
+
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_calls_outlive_health_probes_and_still_time_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let relative = Path::new(".vf");
+        let plugin = workspace.join(relative);
+        std::fs::create_dir(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.toml"), r#"
+id = "fixture.service"
+version = "1"
+run = ["./worker"]
+[service]
+autostart = true
+health_interval_ms = 5000
+[capabilities]
+state = true
+tasks = ["vf.image"]
+tools = [{ name = "inspect", class = "read", description = "Plan an image.", parameters = { type = "object", properties = {} } }]
+"#).unwrap();
+        let worker = plugin.join("worker");
+        std::fs::write(&worker, r#"#!/bin/sh
+set -eu
+reply() {
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
+}
+while IFS= read -r line; do
+    id=${line#*'"id":'}; id=${id%%,*}
+    case "$line" in
+        *'"service.init"'*) reply "$id" '{"ok":true}' ;;
+        *'"service.ping"'*)
+            reply "$id" '{"ok":true}'
+            printf '%s\n' '{"jsonrpc":"2.0","method":"state.publish","params":{"entity_id":"health","state":"ping"}}'
+            ;;
+        *'"tool.call"'*)
+            call_id=$id
+            printf '%s\n' '{"jsonrpc":"2.0","id":900,"method":"vf.image.plan","params":{}}'
+            ;;
+        *'"id":900,'*) reply "$call_id" '{"content":"planned"}' ;;
+        *'"service.shutdown"'*) exit 0 ;;
+    esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let callbacks = Arc::new(Callbacks { events, finish_plan: Semaphore::new(0) });
+        let trust = Arc::new(TrustStore::default());
+        let preview = PluginPreview::read(&workspace, relative).unwrap();
+        trust.grant(&workspace, "fixture.service", &preview.content_hash).unwrap();
+        let host = PluginHost::for_workspaces(trust)
+            .with_services(Arc::new(ReqwestWsNetworkConnector::default()), Some(callbacks.clone()));
+        let registry = Registry::new(Vec::new());
+        registry.plugin_reload(&host, &workspace, relative).await.unwrap();
+        let service = registry.workspace_service(&workspace, "fixture.service").unwrap();
+        let mut health = service.health.subscribe();
+        timeout(PROBE, health.wait_for(|status| status.view() == ServiceHealthView::Running))
+            .await.expect("service did not reach Running").unwrap();
+
+        // Keep the clock still while real pipes wake the runtime. The watchdog bounds
+        // those waits without using wall time to decide the tool or ping deadlines.
+        tokio::time::pause();
+        let (release, hold_clock) = std::sync::mpsc::channel();
+        let clock = ClockGuard(release);
+        let (expired, mut watchdog) = oneshot::channel();
+        let clock_task = tokio::task::spawn_blocking(move || {
+            if hold_clock.recv_timeout(Duration::from_secs(10)).is_err() {
+                let _ = expired.send(());
+            }
+        });
+
+        for should_reply in [true, false] {
+            let service = service.clone();
+            let mut call = tokio::spawn(async move { service.call_tool("inspect", json!({}), Caller::Ui, None).await });
+            tokio::select! {
+                received = seen.recv() => assert_eq!(received.as_deref(), Some("vf.image.plan")),
+                _ = &mut watchdog => panic!("worker did not request an image plan"),
+            }
+            let call_start = Instant::now();
+            for _ in 0..if should_reply { 2 } else { 5 } {
+                // Let the supervisor arm the next ping, then cross the timer's millisecond boundary.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                advance(Duration::from_millis(5_001)).await;
+                tokio::select! {
+                    received = seen.recv() => assert_eq!(received.as_deref(), Some("state.publish")),
+                    _ = &mut watchdog => panic!("worker did not report a ping"),
+                }
+                assert!(!health.has_changed().unwrap());
+                assert_eq!(health.borrow().view(), ServiceHealthView::Running);
+            }
+            let expected = if should_reply {
+                advance(Duration::from_secs(12).saturating_sub(call_start.elapsed())).await;
+                callbacks.finish_plan.add_permits(1);
+                Ok("planned".into())
+            } else {
+                advance(Duration::from_secs(29).saturating_sub(call_start.elapsed())).await;
+                tokio::task::yield_now().await;
+                assert!(!call.is_finished(), "tool call finished by 29 seconds");
+                advance(Duration::from_secs(31).saturating_sub(call_start.elapsed())).await;
+                for _ in 0..32 {
+                    if call.is_finished() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(call.is_finished(), "tool call remained pending at 31 seconds");
+                Err("tool.call timed out".into())
+            };
+            let result = tokio::select! {
+                joined = &mut call => joined.unwrap().map(|reply| reply.content),
+                _ = &mut watchdog => panic!("worker tool call did not finish"),
+            };
+            assert_eq!(result, expected);
+            assert!(!health.has_changed().unwrap());
+        }
+        drop(clock);
+        clock_task.await.unwrap();
+        tokio::time::resume();
+        host.services().shutdown().await;
+    }
 }

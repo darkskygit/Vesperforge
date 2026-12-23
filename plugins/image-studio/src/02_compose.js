@@ -433,7 +433,6 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
   }
 }
 
-
 function draftWithPicks(data, catalog, recipe, draft, input) {
   const picks = dict(draft.picks)
   const remaining = Object.entries(input ?? {})

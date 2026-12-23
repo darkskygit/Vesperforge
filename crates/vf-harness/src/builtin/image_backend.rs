@@ -40,7 +40,7 @@ impl<'a> LocalImageBackend<'a> {
                 Client::builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(25))
                     .build()
             })
             .as_ref()

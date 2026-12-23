@@ -95,6 +95,36 @@ impl LiveTransport {
         on_stale: Option<HttpSettle>,
         settle: HttpSettle,
     ) {
+        self.request_http_with_timeout(
+            g,
+            scope,
+            bypass_fence,
+            settle_on_401,
+            method,
+            path,
+            body,
+            max_bytes,
+            Some(Duration::from_secs(30)),
+            on_stale,
+            settle,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn request_http_with_timeout(
+        &self,
+        g: u64,
+        scope: FenceScope,
+        bypass_fence: bool,
+        settle_on_401: bool,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        max_bytes: Option<usize>,
+        timeout: Option<Duration>,
+        on_stale: Option<HttpSettle>,
+        settle: HttpSettle,
+    ) {
         let Some(tx) = &self.job_tx else { return };
         let extra = if body.is_some() {
             &[("Content-Type", "application/json")][..]
@@ -106,7 +136,7 @@ impl LiveTransport {
             url: format!("{}{path}", self.base_url),
             headers: self.auth_headers(extra),
             body,
-            timeout: Some(Duration::from_secs(30)),
+            timeout,
             max_bytes,
         };
         let _ = tx.send(WorkerTask::Http(WorkerJob {

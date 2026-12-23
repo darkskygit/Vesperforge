@@ -457,7 +457,6 @@ function acceptReply(id, result, error) {
   callback?.(result, error)
 }
 
-
 // Tools and view projections use the domain values and host RPCs above.
 const documentRpc = (method, args) => rpc(`docs.${method}`, { scope: "user", ...args })
 
