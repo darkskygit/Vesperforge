@@ -112,12 +112,13 @@ bool same_or_both_nan(const Array& a, const Array& b) {
     return true;
 }
 
-void insert(Weights& w, const std::string& name, int n, int k, int bits, uint64_t seed) {
-    auto p = packed({n}, k, bits, seed);
+void insert(Weights& w, const std::string& name, int n, int k, int bits, uint64_t seed,
+            int group = 64) {
+    auto p = packed({n}, k, bits, seed, group);
     w.tensors.insert_or_assign(name + ".weight", p[0]);
     w.tensors.insert_or_assign(name + ".scales", p[1]);
     w.tensors.insert_or_assign(name + ".biases", p[2]);
-    w.overrides.insert_or_assign(name, vf::Quant{64, bits});
+    w.overrides.insert_or_assign(name, vf::Quant{group, bits});
 }
 
 precision::Context routes(bool v2) {
@@ -299,16 +300,16 @@ struct KdaFixture {
     Weights w;
     glm::Parameters params;
     std::string prefix = glm::layer_name(0) + ".self_attn.";
-    explicit KdaFixture(int bits) {
-        insert(w, prefix + "q_proj", 8192, 4096, bits, 21);
-        insert(w, prefix + "k_proj", 8192, 4096, bits, 23);
-        insert(w, prefix + "v_proj", 8192, 4096, bits, 25);
-        insert(w, prefix + "f_a_proj", 128, 4096, bits, 27);
-        insert(w, prefix + "g_a_proj", 128, 4096, bits, 29);
-        insert(w, prefix + "b_proj", 64, 4096, bits, 31);
-        insert(w, prefix + "f_b_proj", 8192, 128, 8, 33);
-        insert(w, prefix + "g_b_proj", 8192, 128, 8, 35);
-        insert(w, prefix + "o_proj", 4096, 8192, bits, 37);
+    explicit KdaFixture(int bits, int group = 64, int gate_bits = 8) {
+        insert(w, prefix + "q_proj", 8192, 4096, bits, 21, group);
+        insert(w, prefix + "k_proj", 8192, 4096, bits, 23, group);
+        insert(w, prefix + "v_proj", 8192, 4096, bits, 25, group);
+        insert(w, prefix + "f_a_proj", 128, 4096, bits, 27, group);
+        insert(w, prefix + "g_a_proj", 128, 4096, bits, 29, group);
+        insert(w, prefix + "b_proj", 64, 4096, bits, 31, group);
+        insert(w, prefix + "f_b_proj", 8192, 128, gate_bits, 33, group);
+        insert(w, prefix + "g_b_proj", 8192, 128, gate_bits, 35, group);
+        insert(w, prefix + "o_proj", 4096, 8192, bits, 37, group);
         for (const auto* conv : {"q_conv1d", "k_conv1d", "v_conv1d"}) {
             auto weight = normal({8192, 1, 4}, 40 + conv[0], 0.5f);
             mx::eval(weight);
@@ -324,9 +325,10 @@ struct KdaFixture {
     }
 };
 
-void kda(int bits) {
-    KdaFixture f(bits);
-    const auto tag = " (Q" + std::to_string(bits) + " inputs)";
+void kda(int bits, int group = 64, int gate_bits = 8) {
+    KdaFixture f(bits, group, gate_bits);
+    const auto tag = " (Q" + std::to_string(bits) + "g" + std::to_string(group) +
+        " gateQ" + std::to_string(gate_bits) + ")";
     const auto run = [&](bool v2, const Array& x, std::vector<std::vector<glm::Cache>>& lanes) {
         const precision::Scope scope(routes(v2));
         vf::glm_schedule::Decode decode(8 | 32 | 64, 8);
@@ -372,8 +374,12 @@ void kda(int bits) {
         check(ok, "A2 KDA rows=" + std::to_string(rows) +
               " 3 steps bitwise (o_proj output, conv tail, FP32 state)" + tag);
     }
-    std::printf("INFO A2 KDA fb_mode=%d\n", vf::glm_kda_decode::status_slot().fb_mode);
-    if (bench && bits == 8) {
+    const int fb_mode = vf::glm_kda_decode::status_slot().fb_mode;
+    const bool mode_ok = (gate_bits == 5 || gate_bits == 6)
+        ? (fb_mode == 1) : (fb_mode == 0 || fb_mode == 1);
+    check(mode_ok, "A2 KDA fb_mode matches expected" + tag);
+    std::printf("INFO A2 KDA fb_mode=%d%s\n", fb_mode, tag.c_str());
+    if (bench && bits == 8 && group == 64) {
         for (int rows : {1, 2, 4}) {
             auto lanes = fresh(rows, 700);
             const auto x = normal({rows, 4096}, 701);
@@ -394,6 +400,222 @@ void kda(int bits) {
             report("A2 KDA 34 layers", rows,
                    ab_ms([&] { return chain(false); }, [&] { return chain(true); }, 5, 5));
         }
+    }
+}
+
+void kda_guard_and_edge_cases() {
+    // Supported 5-bit and g128 edge cases: extreme row isolation, qNaN pool reuse, and strided lazy slice.
+    KdaFixture f(5, 128, 5);
+    const auto run_kda = [&](bool v2, const Array& x, std::vector<std::vector<glm::Cache>>& lanes) {
+        const precision::Scope scope(routes(v2));
+        vf::glm_schedule::Decode decode(8 | 32 | 64, 8);
+        std::vector<std::span<glm::Cache>> spans;
+        for (auto& lane : lanes) spans.emplace_back(lane);
+        return x.shape(0) == 1
+            ? glm::kda(f.w, f.params, 0, x, lanes[0][0], &decode)
+            : glm::batch_kda(f.w, f.params, 0, x, {spans.data(), spans.size()}, decode);
+    };
+    const auto fresh = [&](int rows, uint64_t seed) {
+        std::vector<std::vector<glm::Cache>> lanes(rows, std::vector<glm::Cache>(1));
+        for (int r = 0; r < rows; ++r) {
+            lanes[r][0].conv = normal({3, 24576}, seed + 2 * r);
+            lanes[r][0].recurrent = normal({64, 128, 128}, seed + 2 * r + 1, 0.05f, mx::float32);
+            mx::eval(*lanes[r][0].conv, *lanes[r][0].recurrent);
+        }
+        return lanes;
+    };
+
+    // Single-row extreme values (0x7f7f, 0x8000, 0x0001) isolated beside a finite neighbor row.
+    {
+        std::vector<uint16_t> raw(2 * 4096, 0x3c00u);
+        for (int c = 0; c < 4096; ++c) {
+            raw[c] = (c == 0) ? 0x7f7fu : (c == 1) ? 0x0001u : 0x8000u;
+        }
+        Array x_ext = mx::view(Array(raw.data(), {2, 4096}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        mx::synchronize();
+        const auto* xp = x_ext.data<uint16_t>();
+        check(xp[0] == 0x7f7fu && xp[1] == 0x0001u && xp[2] == 0x8000u,
+              "A2 KDA Q5g128 extreme input preserves 0x7f7f 0x0001 0x8000");
+        auto s_lanes = fresh(2, 7100);
+        auto f_lanes = s_lanes;
+        const auto before = vf::glm_kda_decode::counts.layers;
+        auto ref = run_kda(false, x_ext, s_lanes);
+        auto got = run_kda(true, x_ext, f_lanes);
+        mx::eval(ref, got);
+        auto row1 = mx::astype(mx::slice(got, {1, 0}, {2, 4096}), mx::float32);
+        mx::eval(row1);
+        const bool neighbor_finite = mx::all(mx::isfinite(row1)).item<bool>();
+        check(vf::glm_kda_decode::counts.layers == before + 1 && neighbor_finite &&
+                  memcmp_equal(got, ref),
+              "A2 KDA Q5g128 extreme row isolated and memcmp 0 ULP");
+    }
+
+    // Physical qNaN allocator pool reuse without clearing cache after release.
+    {
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<uintptr_t> poisoned;
+        {
+            std::vector<Array> junk;
+            for (int i = 0; i < 8; ++i) {
+                Array qnan = mx::view(mx::full({1, 24576}, uint16_t(0x7fc0), mx::uint16), mx::bfloat16);
+                mx::eval(qnan);
+                poisoned.insert(reinterpret_cast<uintptr_t>(qnan.data<void>()));
+                junk.push_back(std::move(qnan));
+            }
+            mx::synchronize();
+        }
+        auto x1 = normal({1, 4096}, 7201);
+        mx::eval(x1);
+        const auto p = f.prefix;
+        std::array<vf::glm_kda_decode::Projection, 6> in_proj{
+            vf::glm_kda_decode::Projection{f.w.get(p + "q_proj.weight"), f.w.get(p + "q_proj.scales"), f.w.get(p + "q_proj.biases"), f.w.quant(p + "q_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "k_proj.weight"), f.w.get(p + "k_proj.scales"), f.w.get(p + "k_proj.biases"), f.w.quant(p + "k_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "v_proj.weight"), f.w.get(p + "v_proj.scales"), f.w.get(p + "v_proj.biases"), f.w.quant(p + "v_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "f_a_proj.weight"), f.w.get(p + "f_a_proj.scales"), f.w.get(p + "f_a_proj.biases"), f.w.quant(p + "f_a_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "g_a_proj.weight"), f.w.get(p + "g_a_proj.scales"), f.w.get(p + "g_a_proj.biases"), f.w.quant(p + "g_a_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "b_proj.weight"), f.w.get(p + "b_proj.scales"), f.w.get(p + "b_proj.biases"), f.w.quant(p + "b_proj")},
+        };
+        auto out = vf::glm_kda_decode::project(x1, in_proj);
+        mx::eval(out.combined, out.fa, out.ga, out.beta);
+        mx::synchronize();
+        const bool reused = poisoned.contains(reinterpret_cast<uintptr_t>(out.combined.data<void>()));
+        auto ref_q = mx::quantized_matmul(x1, in_proj[0].weight, in_proj[0].scales, in_proj[0].biases, true, 128, 5);
+        auto ref_k = mx::quantized_matmul(x1, in_proj[1].weight, in_proj[1].scales, in_proj[1].biases, true, 128, 5);
+        auto ref_v = mx::quantized_matmul(x1, in_proj[2].weight, in_proj[2].scales, in_proj[2].biases, true, 128, 5);
+        check(reused && memcmp_equal(out.combined, mx::concatenate({ref_q, ref_k, ref_v}, -1)),
+              "A2 KDA Q5g128 project reuses physical qNaN pool and matches 0 ULP");
+    }
+
+    // Column-strided lazy slice (stride {1, 2}) with independent unevaluated reference copy.
+    {
+        auto base = normal({2, 8192}, 7301);
+        mx::eval(base);
+        Array lazy_fused = mx::slice(base, {0, 0}, {2, 8192}, {1, 2});
+        Array lazy_ref = mx::slice(base, {0, 0}, {2, 8192}, {1, 2});
+        check(!lazy_fused.is_available() && !lazy_ref.is_available(),
+              "A2 KDA Q5g128 column-strided slice starts unevaluated");
+        auto s_lanes = fresh(2, 7310);
+        auto f_lanes = s_lanes;
+        const auto before = vf::glm_kda_decode::counts.layers;
+        auto got = run_kda(true, lazy_fused, f_lanes);
+        auto ref = run_kda(false, lazy_ref, s_lanes);
+        mx::eval(got, ref, lazy_fused);
+        check(lazy_fused.strides()[1] == 2 && vf::glm_kda_decode::counts.layers == before + 1 &&
+                  memcmp_equal(got, ref),
+              "A2 KDA Q5g128 column-strided lazy slice memcmp 0 ULP");
+    }
+
+    // Direct step_pairs two-token path on Q5g128 against sequential single-token reference.
+    {
+        const auto p = f.prefix;
+        const std::array<vf::glm_kda_decode::Projection, 6> in_proj{
+            vf::glm_kda_decode::Projection{f.w.get(p + "q_proj.weight"), f.w.get(p + "q_proj.scales"), f.w.get(p + "q_proj.biases"), f.w.quant(p + "q_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "k_proj.weight"), f.w.get(p + "k_proj.scales"), f.w.get(p + "k_proj.biases"), f.w.quant(p + "k_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "v_proj.weight"), f.w.get(p + "v_proj.scales"), f.w.get(p + "v_proj.biases"), f.w.quant(p + "v_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "f_a_proj.weight"), f.w.get(p + "f_a_proj.scales"), f.w.get(p + "f_a_proj.biases"), f.w.quant(p + "f_a_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "g_a_proj.weight"), f.w.get(p + "g_a_proj.scales"), f.w.get(p + "g_a_proj.biases"), f.w.quant(p + "g_a_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "b_proj.weight"), f.w.get(p + "b_proj.scales"), f.w.get(p + "b_proj.biases"), f.w.quant(p + "b_proj")},
+        };
+        auto conv_w = mx::squeeze(mx::concatenate(
+            {f.w.get(p + "q_conv1d.weight"), f.w.get(p + "k_conv1d.weight"), f.w.get(p + "v_conv1d.weight")}, 0), 1);
+        mx::eval(conv_w);
+        const vf::glm_kda_decode::Layer layer{
+            conv_w, f.w.get(p + "A_log"), f.w.get(p + "dt_bias"), f.w.get(p + "o_norm.weight"),
+            vf::glm_kda_decode::Projection{f.w.get(p + "f_b_proj.weight"), f.w.get(p + "f_b_proj.scales"), f.w.get(p + "f_b_proj.biases"), f.w.quant(p + "f_b_proj")},
+            vf::glm_kda_decode::Projection{f.w.get(p + "g_b_proj.weight"), f.w.get(p + "g_b_proj.scales"), f.w.get(p + "g_b_proj.biases"), f.w.quant(p + "g_b_proj")},
+        };
+        const auto constants = vf::glm_kda_decode::pair_constants(layer);
+        auto x4 = normal({4, 4096}, 7351);
+        mx::eval(x4);
+        const auto proj_in = vf::glm_kda_decode::project(x4, in_proj);
+        auto init_lanes = fresh(2, 7360);
+        const std::array<vf::glm_kda_decode::Lane, 2> pair_lanes{
+            vf::glm_kda_decode::Lane{*init_lanes[0][0].conv, *init_lanes[0][0].recurrent},
+            vf::glm_kda_decode::Lane{*init_lanes[1][0].conv, *init_lanes[1][0].recurrent},
+        };
+        const auto layers_before = vf::glm_kda_decode::counts.layers;
+        const auto pairs_before = vf::glm_kda_decode::counts.temporal_pairs;
+        const auto pair_out = vf::glm_kda_decode::step_pairs(proj_in, pair_lanes, layer, constants, 1);
+        const bool pair_hit = vf::glm_kda_decode::counts.layers == layers_before + 1 &&
+            vf::glm_kda_decode::counts.temporal_pairs == pairs_before + 2;
+        bool pair_ok = pair_hit;
+        for (int lane = 0; lane < 2; ++lane) {
+            const auto slice2 = [lane](const Array& a) {
+                return mx::slice(a, {2 * lane, 0}, {2 * lane + 2, a.shape(1)});
+            };
+            const auto expected = vf::glm_kda_decode::step_sequential(
+                {slice2(proj_in.combined), slice2(proj_in.fa), slice2(proj_in.ga), slice2(proj_in.beta)},
+                pair_lanes[lane], layer, 1);
+            const auto* record = vf::glm_kda_decode::deferred_record(pair_out.second[lane].state);
+            pair_ok = pair_ok && record != nullptr &&
+                memcmp_equal(slice2(pair_out.mixed), expected.mixed) &&
+                memcmp_equal(pair_out.first[lane].conv, expected.conv[0]) &&
+                memcmp_equal(pair_out.second[lane].conv, expected.conv[1]) &&
+                memcmp_equal(pair_out.first[lane].state, expected.state[0]) &&
+                memcmp_equal(vf::glm_kda_decode::second_state(*record), expected.state[1]);
+        }
+        check(pair_ok, "A2 KDA Q5g128 step_pairs hits fused path and matches sequential reference 0 ULP");
+    }
+
+    // Unsupported quant configs (bits=3, shape-valid Q4g256) and CPU fallback record zero fused hits.
+    {
+        KdaFixture bad_bits(3, 64, 3);
+        const auto p = bad_bits.prefix;
+        std::array<vf::glm_kda_decode::Projection, 6> bad_in{
+            vf::glm_kda_decode::Projection{bad_bits.w.get(p + "q_proj.weight"), bad_bits.w.get(p + "q_proj.scales"), bad_bits.w.get(p + "q_proj.biases"), bad_bits.w.quant(p + "q_proj")},
+            vf::glm_kda_decode::Projection{bad_bits.w.get(p + "k_proj.weight"), bad_bits.w.get(p + "k_proj.scales"), bad_bits.w.get(p + "k_proj.biases"), bad_bits.w.quant(p + "k_proj")},
+            vf::glm_kda_decode::Projection{bad_bits.w.get(p + "v_proj.weight"), bad_bits.w.get(p + "v_proj.scales"), bad_bits.w.get(p + "v_proj.biases"), bad_bits.w.quant(p + "v_proj")},
+            vf::glm_kda_decode::Projection{bad_bits.w.get(p + "f_a_proj.weight"), bad_bits.w.get(p + "f_a_proj.scales"), bad_bits.w.get(p + "f_a_proj.biases"), bad_bits.w.quant(p + "f_a_proj")},
+            vf::glm_kda_decode::Projection{bad_bits.w.get(p + "g_a_proj.weight"), bad_bits.w.get(p + "g_a_proj.scales"), bad_bits.w.get(p + "g_a_proj.biases"), bad_bits.w.quant(p + "g_a_proj")},
+            vf::glm_kda_decode::Projection{bad_bits.w.get(p + "b_proj.weight"), bad_bits.w.get(p + "b_proj.scales"), bad_bits.w.get(p + "b_proj.biases"), bad_bits.w.quant(p + "b_proj")},
+        };
+        auto q4g256 = packed({8192}, 4096, 4, 7405, 256);
+        vf::glm_kda_decode::Projection bad_g{q4g256[0], q4g256[1], q4g256[2], vf::Quant{256, 4}};
+        check(q4g256[0].shape() == mx::Shape{8192, 512} && q4g256[1].shape() == mx::Shape{8192, 16} &&
+                  !vf::glm_kda_decode::inputs_supported(bad_in) &&
+                  !vf::glm_kda_decode::projection_supported(bad_g, 8192, 4096),
+              "A2 KDA rejects unsupported bits=3 and shape-valid Q4g256");
+
+        auto x1 = normal({1, 4096}, 7401);
+        mx::eval(x1);
+        auto lanes_bad = fresh(1, 7410);
+        const auto before_bad = vf::glm_kda_decode::counts.layers;
+        {
+            const precision::Scope scope(routes(true));
+            vf::glm_schedule::Decode decode(8 | 32 | 64, 8);
+            auto y = glm::kda(bad_bits.w, bad_bits.params, 0, x1, lanes_bad[0][0], &decode);
+            mx::eval(y);
+        }
+        check(vf::glm_kda_decode::counts.layers == before_bad,
+              "A2 KDA unsupported bits=3 falls back with zero fused hits");
+
+        auto lanes_off = fresh(1, 7420);
+        const auto before_off = vf::glm_kda_decode::counts.layers;
+        {
+            auto y = run_kda(false, x1, lanes_off);
+            mx::eval(y);
+        }
+        check(vf::glm_kda_decode::counts.layers == before_off,
+              "A2 KDA disabled switch falls back with zero fused hits");
+
+        // CPU device rejects valid Q5g128 fused route with empty optional and zero hits.
+        auto lanes_cpu = fresh(1, 7430);
+        const auto before_cpu = vf::glm_kda_decode::counts.layers;
+        std::optional<Array> cpu_out;
+        {
+            struct RestoreGpu {
+                ~RestoreGpu() { mx::set_default_device(mx::Device::gpu); }
+            } restore_gpu;
+            mx::set_default_device(mx::Device::cpu);
+            const precision::Scope scope(routes(true));
+            vf::glm_schedule::Decode decode(8 | 32 | 64, 8);
+            glm::Cache* cache_ptr = &lanes_cpu[0][0];
+            cpu_out = glm::kda_decode_v2(f.w, f.params, 0, f.prefix, x1, {&cache_ptr, 1}, &decode);
+        }
+        check(!cpu_out.has_value() && vf::glm_kda_decode::counts.layers == before_cpu,
+              "A2 KDA Q5g128 CPU device returns nullopt with zero fused hits");
     }
 }
 
@@ -1065,6 +1287,13 @@ int main(int argc, char** argv) {
         // The probe is per process: the Q4 fixture checks the same kernels with
         // four-bit input projections (f_b / g_b stay Q8).
         kda(4);
+        kda(5, 32, 5);
+        kda(5, 64, 5);
+        kda(4, 128, 4);
+        kda(5, 128, 5);
+        kda(6, 128, 6);
+        kda(8, 128, 8);
+        kda_guard_and_edge_cases();
         moe();
         moe_quant_matrix();
         mla();

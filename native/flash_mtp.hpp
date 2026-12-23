@@ -854,7 +854,7 @@ public:
         constexpr int bm = 64;
         const int wm = staged ? 4 : 2, wn = staged ? 1 : 2;
         const MTL::Size group_dims = staged ? MTL::Size(128, 1, 1) : MTL::Size(32, wn, wm);
-        const auto type = x.dtype() == mx::bfloat16 ? "bfloat16_t" : "half";
+        const auto type = x.dtype() == mx::bfloat16 ? "bfloat16_t" : "float16_t";
         const std::string func = splits > 1 ? "affine_qmm_t_nax_splitk" : "affine_qmm_t_nax";
         const std::string name = func + "_" + type + "_gs_" + std::to_string(group) + "_b_" +
             std::to_string(bits) + "_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_" +
@@ -937,7 +937,7 @@ inline Array project_index_k(const Weights& weights, const std::string& prefix, 
     // The stock 640-output projection uses several vector kernels on these short tails.
     // Keeping their dispatch intact avoids changing the arithmetic of cache updates.
     if (!weights.affine(prefix) || rows < 33 || (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) ||
-        (quant.bits != 4 && quant.bits != 6 && quant.bits != 8)) {
+        (quant.bits != 4 && quant.bits != 5 && quant.bits != 6 && quant.bits != 8)) {
         return fallback();
     }
     const auto& scales = weights.get(prefix + ".scales");

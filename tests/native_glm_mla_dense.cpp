@@ -21,10 +21,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -56,21 +59,32 @@ uint64_t mismatches(const Array& a, const Array& b) {
 
 bool same(const Array& a, const Array& b) { return mismatches(a, b) == 0; }
 
+bool memcmp_equal(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a, false);
+    auto bc = mx::contiguous(b, false);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
 Array normal(mx::Shape shape, uint64_t seed, float scale = 1.f) {
     return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed)),
                       mx::bfloat16);
 }
 
 // Affine packed weights with random codes and small positive scales.
-proj::Projection packed(int n, int k, int bits, uint64_t seed) {
+proj::Projection packed(int n, int k, int bits, uint64_t seed, int group = 64) {
     auto words = mx::random::bits({n, k * bits / 32}, 4, mx::random::key(seed));
     auto scales = mx::astype(mx::random::uniform(Array(0.5f / (1 << bits)), Array(2.f / (1 << bits)),
-                                                 {n, k / 64}, mx::float32, mx::random::key(seed + 1)),
+                                                 {n, k / group}, mx::float32, mx::random::key(seed + 1)),
                              mx::bfloat16);
     auto biases = mx::astype(mx::astype(scales, mx::float32) * (-0.5f * ((1 << bits) - 1)),
                              mx::bfloat16);
     mx::eval(words, scales, biases);
-    return {words, scales, biases, vf::Quant{64, bits}};
+    return {words, scales, biases, vf::Quant{group, bits}};
 }
 
 void insert(Weights& w, const std::string& name, const proj::Projection& p) {
@@ -608,6 +622,164 @@ void bench_chain() {
     record("chain default profile per token rows=1", ab_ms(chain(false, true, true, true, true), profile));
 }
 
+void quant_guard_and_edge_cases() {
+    // 6-bit is admitted across g32, g64, and g128 for both gate_up and multi_qmv.
+    const auto x1 = normal({1, glm::hidden}, 0x77400001u, 3.f);
+    const auto r1 = normal({1, 1536}, 0x77400002u, 1.f);
+    mx::eval(x1, r1);
+    for (int group : {32, 64, 128}) {
+        const auto gate = packed(shared_intermediate, glm::hidden, 6, 0x77410000u + group, group);
+        const auto up = packed(shared_intermediate, glm::hidden, 6, 0x77411000u + group, group);
+        const auto down = packed(glm::hidden, shared_intermediate, 6, 0x77412000u + group, group);
+        Weights w;
+        const auto name = glm::layer_name(0) + ".mlp_q6g" + std::to_string(group);
+        insert(w, name + ".gate_proj", gate);
+        insert(w, name + ".up_proj", up);
+        insert(w, name + ".down_proj", down);
+        const auto before_gu = proj::counts.gate_up[1];
+        const auto out = glm::mlp(w, name, x1);
+        const auto expected = stock(glm::swiglu(stock(x1, gate), stock(x1, up)), down);
+        const uint64_t expected_gu = proj::gate_up_enabled() ? 1u : 0u;
+        check(memcmp_equal(out, expected) && (proj::counts.gate_up[1] - before_gu) == expected_gu,
+              "C1 Q6g" + std::to_string(group) + " glm53::mlp memcmp 0 ULP and hit count");
+
+        const auto qb = packed(2048, 1536, 6, 0x77420000u + group, group);
+        const auto wqb = packed(1024, 1536, 6, 0x77421000u + group, group);
+        const auto p = glm::layer_name(3) + ".self_attn_q6g" + std::to_string(group) + ".";
+        insert(w, p + "q_b_proj", qb);
+        insert(w, p + "indexer.wq_b", wqb);
+        const std::vector<std::string> resid_names{p + "q_b_proj", p + "indexer.wq_b"};
+        const auto before_mq = proj::counts.multi[1];
+        const auto fused = glm::mla_projections_fused(w, r1, resid_names, 2, false);
+        const uint64_t expected_mq = proj::multi_enabled(false) ? 1u : 0u;
+        bool ok_mq = fused.has_value() == proj::multi_enabled(false) &&
+            (proj::counts.multi[1] - before_mq) == expected_mq;
+        if (fused) {
+            ok_mq = ok_mq && memcmp_equal((*fused)[0], stock(r1, qb)) &&
+                memcmp_equal((*fused)[1], stock(r1, wqb));
+        }
+        check(ok_mq, "C2 Q6g" + std::to_string(group) + " multi_qmv memcmp 0 ULP and hit count");
+    }
+
+    // 5-bit and 3-bit are explicitly rejected by glm_proj::bind with zero fused hits.
+    for (int bad_bits : {5, 3}) {
+        for (int group : {32, 64, 128}) {
+            const auto gate = packed(shared_intermediate, glm::hidden, bad_bits, 0x77430000u + bad_bits * 256 + group, group);
+            const auto up = packed(shared_intermediate, glm::hidden, bad_bits, 0x77431000u + bad_bits * 256 + group, group);
+            const auto down = packed(glm::hidden, shared_intermediate, bad_bits, 0x77432000u + bad_bits * 256 + group, group);
+            Weights w;
+            const auto name = glm::layer_name(0) + ".mlp_bad";
+            insert(w, name + ".gate_proj", gate);
+            insert(w, name + ".up_proj", up);
+            insert(w, name + ".down_proj", down);
+            const auto before_gu = proj::counts.gate_up[1];
+            const auto out = glm::mlp(w, name, x1);
+            const auto expected = stock(glm::swiglu(stock(x1, gate), stock(x1, up)), down);
+            check(!proj::bind(w, name + ".gate_proj", glm::hidden).has_value() &&
+                      proj::counts.gate_up[1] == before_gu && memcmp_equal(out, expected),
+                  "C1 Q" + std::to_string(bad_bits) + "g" + std::to_string(group) + " rejected with zero hits");
+        }
+    }
+
+    // Extreme single-row isolation (0x7f7f, 0x8000, 0x0001) with finite neighbor row on Q6g64.
+    {
+        const auto gate = packed(shared_intermediate, glm::hidden, 6, 0x77440001u, 64);
+        const auto up = packed(shared_intermediate, glm::hidden, 6, 0x77440002u, 64);
+        std::vector<uint16_t> raw(2 * glm::hidden, 0x3f80u);
+        for (int c = 0; c < glm::hidden; ++c) {
+            raw[c] = (c == 0) ? 0x7f7fu : (c == 1) ? 0x0001u : 0x8000u;
+        }
+        Array x_ext = mx::view(Array(raw.data(), {2, glm::hidden}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        mx::synchronize();
+        const auto* xp = x_ext.data<uint16_t>();
+        check(xp[0] == 0x7f7fu && xp[1] == 0x0001u && xp[2] == 0x8000u,
+              "C1 Q6g64 extreme input preserves 0x7f7f 0x0001 0x8000");
+        auto got = proj::gate_up(x_ext, gate, up);
+        auto ref_row0 = glm::swiglu(stock(mx::slice(x_ext, {0, 0}, {1, glm::hidden}), gate),
+                                    stock(mx::slice(x_ext, {0, 0}, {1, glm::hidden}), up));
+        auto ref_row1 = glm::swiglu(stock(mx::slice(x_ext, {1, 0}, {2, glm::hidden}), gate),
+                                    stock(mx::slice(x_ext, {1, 0}, {2, glm::hidden}), up));
+        auto ref = mx::concatenate({ref_row0, ref_row1}, 0);
+        auto got_r1 = mx::astype(mx::slice(got, {1, 0}, {2, shared_intermediate}), mx::float32);
+        mx::eval(got, ref, got_r1);
+        check(mx::all(mx::isfinite(got_r1)).item<bool>() && memcmp_equal(got, ref),
+              "C1 Q6g64 extreme row isolated and memcmp 0 ULP");
+    }
+
+    // Physical qNaN pool reuse without clearing cache after release.
+    {
+        const auto gate = packed(shared_intermediate, glm::hidden, 6, 0x77450001u, 64);
+        const auto up = packed(shared_intermediate, glm::hidden, 6, 0x77450002u, 64);
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<uintptr_t> poisoned;
+        {
+            std::vector<Array> junk;
+            for (int i = 0; i < 8; ++i) {
+                Array qnan = mx::view(mx::full({1, shared_intermediate}, uint16_t(0x7fc0), mx::uint16), mx::bfloat16);
+                mx::eval(qnan);
+                poisoned.insert(reinterpret_cast<uintptr_t>(qnan.data<void>()));
+                junk.push_back(std::move(qnan));
+            }
+            mx::synchronize();
+        }
+        auto got = proj::gate_up(x1, gate, up);
+        mx::eval(got);
+        mx::synchronize();
+        const bool reused = poisoned.contains(reinterpret_cast<uintptr_t>(got.data<void>()));
+        auto ref = glm::swiglu(stock(x1, gate), stock(x1, up));
+        check(reused && memcmp_equal(got, ref),
+              "C1 Q6g64 gate_up reuses physical qNaN pool and matches 0 ULP");
+    }
+
+    // Column-strided lazy slice (stride {1, 2}) with independent unevaluated reference copy.
+    {
+        const auto gate = packed(shared_intermediate, glm::hidden, 6, 0x77460001u, 64);
+        const auto up = packed(shared_intermediate, glm::hidden, 6, 0x77460002u, 64);
+        const auto down = packed(glm::hidden, shared_intermediate, 6, 0x77460003u, 64);
+        Weights w;
+        const auto name = glm::layer_name(0) + ".mlp_strided";
+        insert(w, name + ".gate_proj", gate);
+        insert(w, name + ".up_proj", up);
+        insert(w, name + ".down_proj", down);
+        auto base = normal({1, glm::hidden * 2}, 0x77460004u, 2.f);
+        mx::eval(base);
+        Array lazy_fused = mx::slice(base, {0, 0}, {1, glm::hidden * 2}, {1, 2});
+        Array lazy_ref = mx::slice(base, {0, 0}, {1, glm::hidden * 2}, {1, 2});
+        check(!lazy_fused.is_available() && !lazy_ref.is_available(),
+              "C1 Q6g64 column-strided slice starts unevaluated");
+        const auto before_gu = proj::counts.gate_up[1];
+        auto got = glm::mlp(w, name, lazy_fused);
+        auto ref = stock(glm::swiglu(stock(lazy_ref, gate), stock(lazy_ref, up)), down);
+        mx::eval(got, ref, lazy_fused);
+        const uint64_t expected_gu = proj::gate_up_enabled() ? 1u : 0u;
+        check(lazy_fused.strides()[1] == 2 &&
+                  (proj::counts.gate_up[1] - before_gu) == expected_gu &&
+                  memcmp_equal(got, ref),
+              "C1 Q6g64 column-strided lazy slice memcmp 0 ULP");
+    }
+
+    // CPU device rejects fused route with zero hits.
+    {
+        const auto gate = packed(shared_intermediate, glm::hidden, 6, 0x77470001u, 64);
+        const auto up = packed(shared_intermediate, glm::hidden, 6, 0x77470002u, 64);
+        const auto down = packed(glm::hidden, shared_intermediate, 6, 0x77470003u, 64);
+        Weights w;
+        const auto name = glm::layer_name(0) + ".mlp_cpu";
+        insert(w, name + ".gate_proj", gate);
+        insert(w, name + ".up_proj", up);
+        insert(w, name + ".down_proj", down);
+        mx::set_default_device(mx::Device::cpu);
+        const auto before_gu = proj::counts.gate_up[1];
+        auto out = glm::mlp(w, name, x1);
+        mx::eval(out);
+        mx::set_default_device(mx::Device::gpu);
+        check(proj::counts.gate_up[1] == before_gu,
+              "C1 Q6g64 CPU device falls back with zero fused hits");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -626,6 +798,7 @@ int main(int argc, char** argv) {
         dense();
         mla();
         heads();
+        quant_guard_and_edge_cases();
         std::printf("INFO projection probes %llu, rejected %llu\n",
                     (unsigned long long)proj::counts.probes,
                     (unsigned long long)proj::counts.probe_failures);

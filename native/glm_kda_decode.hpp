@@ -84,8 +84,11 @@ inline thread_local Counts counts;
 
 inline bool projection_supported(const Projection& p, int n, int k) {
     const int bits = p.quant.bits, group = p.quant.group_size;
-    if ((bits != 4 && bits != 6 && bits != 8) || (group != 32 && group != 64) || p.weight.dtype() != mx::uint32 ||
-        p.scales.dtype() != mx::bfloat16 || p.biases.dtype() != mx::bfloat16) {
+    if ((bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
+        (group != 32 && group != 64 && group != 128) ||
+        (int64_t(k) * bits) % 32 != 0 || k % group != 0 ||
+        p.weight.dtype() != mx::uint32 || p.scales.dtype() != mx::bfloat16 ||
+        p.biases.dtype() != mx::bfloat16) {
         return false;
     }
     return p.weight.shape() == mx::Shape{n, k * bits / 32} &&
@@ -220,8 +223,12 @@ inline const KernelFunction& project_kernel() {
           vf_kda_tile<B5, G5, T, ROWS>(xr, bw, bs, bb, beta + size_t(row) * 64, 64, z - 3104, sg, lane);
         }
         )metal", std::string("#define ROW_EXACT_UNROLL\n") +
-            row_exact_header(4, 32, true, true) + row_exact_header(6, 32, true, true) + row_exact_header(8, 32, true, true) +
-            row_exact_header(4, 64, true, true) + row_exact_header(6, 64, true, true) + row_exact_header(8, 64, true, true) + R"metal(
+            row_exact_header(4, 32, true, true) + row_exact_header(5, 32, true, true) +
+            row_exact_header(6, 32, true, true) + row_exact_header(8, 32, true, true) +
+            row_exact_header(4, 64, true, true) + row_exact_header(5, 64, true, true) +
+            row_exact_header(6, 64, true, true) + row_exact_header(8, 64, true, true) +
+            row_exact_header(4, 128, true, true) + row_exact_header(5, 128, true, true) +
+            row_exact_header(6, 128, true, true) + row_exact_header(8, 128, true, true) + R"metal(
         template<int Bits, int Group, typename T, int Rows>
         METAL_FUNC void vf_kda_tile(
             const device T* x, const device uint32_t* w, const device T* scales,
@@ -229,20 +236,34 @@ inline const KernelFunction& project_kernel() {
           if constexpr (Bits == 4) {
             if constexpr (Group == 32) {
               q4g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
-            } else {
+            } else if constexpr (Group == 64) {
               q4g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q4g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            }
+          } else if constexpr (Bits == 5) {
+            if constexpr (Group == 32) {
+              q5g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else if constexpr (Group == 64) {
+              q5g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q5g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           } else if constexpr (Bits == 6) {
             if constexpr (Group == 32) {
               q6g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
-            } else {
+            } else if constexpr (Group == 64) {
               q6g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q6g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           } else {
             if constexpr (Group == 32) {
               q8g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
-            } else {
+            } else if constexpr (Group == 64) {
               q8g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q8g128::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
             }
           }
         }
@@ -277,11 +298,11 @@ inline T vf_glm_sigmoid(T x) {
 }
 
 // MLX K=128 affine QMV: four lanes of 32 values for Q4/Q8 quad,
-// or generic simdgroup order for Q6 (one 3-byte pack per lane).
+// or generic simdgroup order for Q5 (one 5-byte pack per lane) and Q6 (one 3-byte pack per lane).
 template <typename T, int Bits, bool Quad, int Group = 64>
 inline T vf_kda_gate_qmv(const device uint32_t* w, const device T* scales,
                          const device T* biases, const device T* x, uint out_row, uint lane) {
-  constexpr int values = Quad ? 32 : (Bits == 4 ? 8 : 4);
+  constexpr int values = Quad ? 32 : ((Bits == 4 || Bits == 5) ? 8 : 4);
   const uint key = lane * values;
   float result = 0;
   if (Quad || key < 128) {
@@ -293,6 +314,9 @@ inline T vf_kda_gate_qmv(const device uint32_t* w, const device T* scales,
     if constexpr (Bits == 4) {
       const float sum = q4::load_vector_safe<T>(xl, xs, values);
       result += q4::qdot_n(wl, xs, sl[0], bl[0], sum, values);
+    } else if constexpr (Bits == 5) {
+      const float sum = q5::load_vector_safe<T>(xl, xs, values);
+      result += q5::qdot_n(wl, xs, sl[0], bl[0], sum, values);
     } else if constexpr (Bits == 6) {
       const float sum = q6::load_vector_safe<T>(xl, xs, values);
       result += q6::qdot_n(wl, xs, sl[0], bl[0], sum, values);
@@ -343,7 +367,7 @@ inline std::string step_source(int lanes, bool pair = false) {
             const device T* qkv = qkv_all + row * channels;
             const device T* fa_row = fa + row * 128;
             const device T* ga_row = ga + row * 128;
-            if constexpr (FB == 0 && BITS != 6) {
+            if constexpr (FB == 0 && BITS != 5 && BITS != 6) {
               const uint quad = tid / 4;
               const uint quad_lid = tid % 4;
               const T f = vf_kda_gate_qmv<T, BITS, true, FG>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
@@ -465,7 +489,8 @@ inline std::string step_source(int lanes, bool pair = false) {
 inline const KernelFunction& step_kernel(int lanes, bool pair) {
     static const auto kernels = [] {
         const auto header = std::string("#define ROW_EXACT_UNROLL\n") +
-            row_exact_header(4, false) + row_exact_header(6, false) + row_exact_header(8, false) + step_header;
+            row_exact_header(4, false) + row_exact_header(5, false) +
+            row_exact_header(6, false) + row_exact_header(8, false) + step_header;
         std::vector<KernelFunction> all;
         for (int variant = 1; variant <= max_lanes + 1; ++variant) {
             const bool pair = variant > max_lanes;
@@ -671,7 +696,7 @@ inline std::string pairs_source(int lanes) {
             const device T* qkv = qkv_all + row * channels;
             const device T* fa_row = fa + row * 128;
             const device T* ga_row = ga + row * 128;
-            if constexpr (FB == 0 && BITS != 6) {
+            if constexpr (FB == 0 && BITS != 5 && BITS != 6) {
               const uint quad = tid / 4;
               const uint quad_lid = tid % 4;
               const T f = vf_kda_gate_qmv<T, BITS, true, FG>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
@@ -813,7 +838,8 @@ inline std::string pairs_source(int lanes) {
 inline const KernelFunction& pairs_kernel(int lanes) {
     static const auto kernels = [] {
         const auto header = std::string("#define ROW_EXACT_UNROLL\n") +
-            row_exact_header(4, false) + row_exact_header(6, false) + row_exact_header(8, false) +
+            row_exact_header(4, false) + row_exact_header(5, false) +
+            row_exact_header(6, false) + row_exact_header(8, false) +
             step_header + advance_header;
         std::vector<KernelFunction> all;
         for (int count = 2; count <= max_lanes; ++count) {
@@ -948,7 +974,7 @@ struct Probe {
 
 struct ProbeKey {
     uint64_t generation = 0;
-    unsigned signature = 0;
+    uint64_t signature = 0;
 
     bool operator==(const ProbeKey&) const = default;
 };
@@ -982,11 +1008,12 @@ inline void erase_generation(uint64_t generation) {
 
 inline std::shared_ptr<Probe> probe_for(const std::array<Projection, 6>& p, const Layer& layer,
                                         uint64_t generation = 0) {
-    auto append = [](unsigned key, Quant quant) {
-        const unsigned bits = quant.bits == 4 ? 0 : quant.bits == 6 ? 1 : 2;
-        return (key << 3) | bits | (quant.group_size == 32 ? 4 : 0);
+    auto append = [](uint64_t key, Quant quant) {
+        const uint64_t bits = quant.bits == 4 ? 0u : quant.bits == 5 ? 1u : quant.bits == 6 ? 2u : 3u;
+        const uint64_t group = quant.group_size == 32 ? 0u : quant.group_size == 64 ? 1u : 2u;
+        return (key << 4) | bits | (group << 2);
     };
-    unsigned signature = 0;
+    uint64_t signature = 0;
     for (const auto& projection : p) signature = append(signature, projection.quant);
     signature = append(append(signature, layer.fb.quant), layer.gb.quant);
     const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
@@ -1043,7 +1070,7 @@ void probe_status(const std::array<Projection, 6>& p, const Layer& layer, Stock&
             }
             const auto in = project(x, p);
             for (int mode : {0, 1}) {
-                if ((mode == 0 && layer.fb.quant.bits == 6) ||
+                if ((mode == 0 && (layer.fb.quant.bits == 5 || layer.fb.quant.bits == 6)) ||
                     (chosen && mode != status.fb_mode)) {
                     continue;
                 }

@@ -9,10 +9,12 @@
 #include "text.cpp"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 const mlx::core::array& vf_vision_embedding_array(const void*) {
@@ -550,6 +552,139 @@ void check_mtp(const vf::Model& model, Store& store) {
     same(pairs(0), pairs(3), "batched MTP pair verification 0 ULP");
 }
 
+void check_index_key_qmm_quant_guards(bool cpu) {
+    const bool expect_nax = !cpu && std::string_view(mx::version()) == "0.32.5" &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
+    const auto make_weights = [](int k, int bits, int group, mx::Dtype dtype, uint64_t seed) {
+        vf::Weights w;
+        w.defaults = {group, bits};
+        auto wf = mx::astype(mx::random::normal({640, k}, mx::float32, 0.0f, 0.05f, mx::random::key(seed)), dtype);
+        auto tup = mx::quantize(wf, group, bits, "affine");
+        mx::eval(tup[0], tup[1], tup[2]);
+        w.tensors.emplace("p.weight", tup[0]);
+        w.tensors.emplace("p.scales", tup[1]);
+        w.tensors.emplace("p.biases", tup[2]);
+        w.overrides.emplace("p", vf::Quant{group, bits});
+        return w;
+    };
+    const auto stock_key = [](const vf::Weights& w, const Array& x) {
+        return mx::slice(w.linear(x, "p", false), {0, 512}, {x.shape(0), 640});
+    };
+
+    // 5-bit across g32, g64, g128 and K=2048/2560 in both BF16 and FP16.
+    for (mx::Dtype dt : {mx::bfloat16, mx::float16}) {
+        for (int group : {32, 64, 128}) {
+            for (int k : {2048, 2560}) {
+                auto w = make_weights(k, 5, group, dt, 8100 + group * 10 + k + (dt == mx::float16 ? 1 : 0));
+                for (int rows : {33, 64}) {
+                    auto x = mx::astype(mx::random::normal({rows, k}, mx::float32, 0.0f, 0.5f, mx::random::key(8200 + rows)), dt);
+                    mx::eval(x);
+                    auto got = vf::flash_mtp::project_index_k(w, "p", x, false);
+                    const bool used_qmm = got.has_primitive() &&
+                        std::string_view(got.primitive().name()) == "FlashMTPIndexKeyQmm";
+                    expect(used_qmm == expect_nax, "IndexKeyQmm 5-bit dispatch mismatch");
+                    auto ref = stock_key(w, x);
+                    same(got, ref, "IndexKeyQmm 5-bit BF16/FP16 0 ULP");
+                }
+            }
+        }
+    }
+
+    // Fallback guards: rows < 33, exact_lanes=true, and unsupported bits=3.
+    {
+        auto w5 = make_weights(2560, 5, 64, mx::bfloat16, 8301);
+        auto x16 = mx::astype(mx::random::normal({16, 2560}, mx::float32, 0.0f, 0.5f, mx::random::key(8302)), mx::bfloat16);
+        auto x64 = mx::astype(mx::random::normal({64, 2560}, mx::float32, 0.0f, 0.5f, mx::random::key(8303)), mx::bfloat16);
+        mx::eval(x16, x64);
+        auto out_short = vf::flash_mtp::project_index_k(w5, "p", x16, false);
+        expect(!(out_short.has_primitive() && std::string_view(out_short.primitive().name()) == "FlashMTPIndexKeyQmm"),
+               "rows < 33 must stay on stock path");
+        same(out_short, stock_key(w5, x16), "rows < 33 fallback 0 ULP");
+
+        auto out_exact = vf::flash_mtp::project_index_k(w5, "p", x64, true);
+        expect(!(out_exact.has_primitive() && std::string_view(out_exact.primitive().name()) == "FlashMTPIndexKeyQmm"),
+               "exact_lanes=true must stay on stock path");
+        same(out_exact, mx::slice(w5.linear(x64, "p", true), {0, 512}, {64, 640}), "exact_lanes fallback 0 ULP");
+
+        auto w3 = make_weights(2560, 3, 64, mx::bfloat16, 8304);
+        auto out_b3 = vf::flash_mtp::project_index_k(w3, "p", x64, false);
+        expect(!(out_b3.has_primitive() && std::string_view(out_b3.primitive().name()) == "FlashMTPIndexKeyQmm"),
+               "bits=3 must stay on stock path");
+        same(out_b3, stock_key(w3, x64), "bits=3 fallback 0 ULP");
+    }
+
+    // Extreme single-row isolation (0x7f7f, 0x8000, 0x0001) beside finite rows.
+    {
+        auto w5 = make_weights(2560, 5, 64, mx::bfloat16, 8401);
+        std::vector<uint16_t> raw(64 * 2560, 0x3f80u);
+        for (int c = 0; c < 2560; ++c) {
+            raw[c] = (c == 0) ? 0x7f7fu : (c == 1) ? 0x0001u : 0x8000u;
+        }
+        Array x_ext = mx::view(Array(raw.data(), {64, 2560}, mx::uint16), mx::bfloat16);
+        mx::eval(x_ext);
+        mx::synchronize();
+        const auto* xp = x_ext.data<uint16_t>();
+        expect(xp[0] == 0x7f7fu && xp[1] == 0x0001u && xp[2] == 0x8000u,
+               "IndexKeyQmm extreme input preserves 0x7f7f 0x0001 0x8000");
+        auto got = vf::flash_mtp::project_index_k(w5, "p", x_ext, false);
+        const bool used_qmm = got.has_primitive() &&
+            std::string_view(got.primitive().name()) == "FlashMTPIndexKeyQmm";
+        expect(used_qmm == expect_nax, "IndexKeyQmm 5-bit extreme row dispatch mismatch");
+        auto ref = stock_key(w5, x_ext);
+        auto row1 = mx::astype(mx::slice(got, {1, 0}, {2, 128}), mx::float32);
+        mx::eval(got, ref, row1);
+        expect(mx::all(mx::isfinite(row1)).item<bool>(), "IndexKeyQmm neighbor row must stay finite");
+        same(got, ref, "IndexKeyQmm 5-bit extreme row 0 ULP");
+    }
+
+    // Physical qNaN allocator pool reuse (GPU path).
+    if (!cpu) {
+        auto w5 = make_weights(2560, 5, 64, mx::bfloat16, 8501);
+        auto x64 = mx::astype(mx::random::normal({64, 2560}, mx::float32, 0.0f, 0.5f, mx::random::key(8502)), mx::bfloat16);
+        mx::eval(x64);
+        mx::synchronize();
+        mx::clear_cache();
+        std::unordered_set<uintptr_t> poisoned;
+        {
+            std::vector<Array> junk;
+            for (int i = 0; i < 8; ++i) {
+                Array qnan = mx::view(mx::full({64, 128}, uint16_t(0x7fc0), mx::uint16), mx::bfloat16);
+                mx::eval(qnan);
+                poisoned.insert(reinterpret_cast<uintptr_t>(qnan.data<void>()));
+                junk.push_back(std::move(qnan));
+            }
+            mx::synchronize();
+        }
+        auto got = vf::flash_mtp::project_index_k(w5, "p", x64, false);
+        mx::eval(got);
+        mx::synchronize();
+        if (expect_nax) {
+            expect(poisoned.contains(reinterpret_cast<uintptr_t>(got.data<void>())),
+                   "IndexKeyQmm 5-bit did not reuse physical qNaN pool");
+        }
+        same(got, stock_key(w5, x64), "IndexKeyQmm 5-bit qNaN pool 0 ULP");
+    }
+
+    // Column-strided lazy slice (stride {1, 2}) with independent unevaluated reference copy.
+    {
+        auto w5 = make_weights(2560, 5, 64, mx::bfloat16, 8601);
+        auto base = mx::astype(mx::random::normal({64, 5120}, mx::float32, 0.0f, 0.5f, mx::random::key(8602)), mx::bfloat16);
+        mx::eval(base);
+        Array lazy_fused = mx::slice(base, {0, 0}, {64, 5120}, {1, 2});
+        Array lazy_ref = mx::slice(base, {0, 0}, {64, 5120}, {1, 2});
+        expect(!lazy_fused.is_available() && !lazy_ref.is_available(),
+               "IndexKeyQmm column-strided slice must start unevaluated");
+        auto got = vf::flash_mtp::project_index_k(w5, "p", lazy_fused, false);
+        const bool used_qmm = got.has_primitive() &&
+            std::string_view(got.primitive().name()) == "FlashMTPIndexKeyQmm";
+        expect(used_qmm == expect_nax, "IndexKeyQmm 5-bit strided slice dispatch mismatch");
+        auto ref = stock_key(w5, lazy_ref);
+        mx::eval(got, ref, lazy_fused);
+        expect(lazy_fused.strides()[1] == 2, "IndexKeyQmm column-strided slice lost stride 2");
+        same(got, ref, "IndexKeyQmm 5-bit column-strided lazy slice 0 ULP");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -570,6 +705,7 @@ int main(int argc, char** argv) {
         check_clock_and_rollback(model, store, *source.layers[0].attention.keys);
         check_growth(store, source.layers[0].attention);
         check_pair_remap(store, source.layers[0].attention);
+        check_index_key_qmm_quant_guards(cpu);
         if (!cpu) {
             check_decode(model, store, source);
             check_mtp(model, store);

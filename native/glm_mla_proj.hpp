@@ -142,7 +142,7 @@ inline std::optional<Projection> bind(const Weights& w, const std::string& prefi
     Projection p{w.get(prefix + ".weight"), w.get(prefix + ".scales"), w.get(prefix + ".biases"),
                  w.quant(prefix)};
     const int bits = p.quant.bits, group = p.quant.group_size;
-    if ((bits != 4 && bits != 8) || (group != 32 && group != 64 && group != 128) ||
+    if ((bits != 4 && bits != 6 && bits != 8) || (group != 32 && group != 64 && group != 128) ||
         p.weight.dtype() != mx::uint32 || p.scales.dtype() != mx::bfloat16 ||
         p.biases.dtype() != mx::bfloat16 || p.weight.ndim() != 2 ||
         p.weight.shape(1) * 32 != int64_t(k) * bits || p.scales.ndim() != 2 ||
