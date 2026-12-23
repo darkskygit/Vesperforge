@@ -356,6 +356,7 @@
           "checkpoint": "oQ2.5e-mtp SafeTensors",
           "publicCheckpoints": {
             "vf": [
+              "Jundot/DeepSeek-V4.1-Flash-1214-oQ2.5h-ngram-mtp",
               "mlx-community/DeepSeek-V4.1-Flash-1214-oQ2.5e-mtp",
               "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw"
             ]

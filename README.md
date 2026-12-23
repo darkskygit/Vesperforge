@@ -244,8 +244,8 @@ stream at `1M`.
 | GLM-5.3-Flash | SafeTensors | 200K | 1 | oMLX | 1,936.5 | 55.2 | 104.4 | 102.1 | 180.1 |
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,930.2 | 108.5 (108.8) | 419.4 | 414.7 / 414.7 | 187.2 |
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 395.3 | 373.9 / 390.0 | 193.1 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 2,347.1 | 51.4 (51.5) | 86.9 | 84.4 | 208.5 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 2,294.9 | 78.1 (78.2) | 356.2 | 349.7 / 349.7 | 202.4 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 2,972.1 | 144.2 (146.9) | 67.5 | 66.7 | 207.6 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 2,436.1 | 137.5 (137.7) | 333.1 | 329.4 / 329.4 | 209.2 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 772.4 | 41.5 (41.5) | 1,296.6 | 1,293.5 | 134.8 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 771.6 | 48.3 (48.8) | 5,187.1 | 5,176.6 / 5,176.6 | 161.1 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 1,188.2 | 28.5 (28.5) | 847.5 | 843.0 | 54.4 |
