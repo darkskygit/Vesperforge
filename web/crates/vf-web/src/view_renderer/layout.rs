@@ -213,7 +213,7 @@ mod tests {
         for id in ["plugin_sidebar", "plugin_drawer"] {
             assert!(app.scroll_router_regions.iter().any(|region| region.id.as_str() == id && !region.modal));
         }
-        app.dispatch_ui_event(UiEvent::PointerDown { x:drawer.right() + 2.0, y:drawer.y + 20.0, clicks:1, shift:false, button:0, touch:false });
+        app.dispatch_ui_event(UiEvent::PointerDown { x:drawer.right() + 2.0, y:drawer.y + 20.0, clicks:1, shift:false, mod_primary:false, button:0, touch:false });
         app.dispatch_ui_event(UiEvent::PointerUp { x:drawer.right() - 50.0,y:drawer.y + 20.0 });
         assert_eq!(app.page_interaction.inspector_width, Some(452.0));
         app.render_frame(600.0, 900.0, 1.0);

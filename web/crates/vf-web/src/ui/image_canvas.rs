@@ -13,6 +13,13 @@ impl ImageGeometry {
     pub(crate) fn fit(cell: Rect, natural: (f32, f32)) -> Self {
         Self { cell, natural, fit_scale: (cell.w / natural.0).min(cell.h / natural.1) }
     }
+
+    /// The zoom that maps one image pixel to one device pixel.
+    pub(crate) fn actual_zoom(self, dpr: f32) -> f32 {
+        let zoom = 1.0 / (self.fit_scale * dpr);
+        if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+    }
+
     pub(crate) fn size(self, k: f32) -> (f32, f32) {
         let scale = self.fit_scale * k;
         (self.natural.0 * scale, self.natural.1 * scale)

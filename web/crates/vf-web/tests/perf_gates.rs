@@ -65,6 +65,7 @@ fn click(app: &mut VfWebApp, frame: &RenderedAppFrame, action: &str, touch: bool
         y,
         clicks: 1,
         shift: false,
+        mod_primary: false,
         button: 0,
         touch,
     });
@@ -627,7 +628,7 @@ fn assert_cross_screen_drag(app: &mut VfWebApp) {
         .expect("turn 192 starts in the viewport");
     let x = origin.rect.x + 1.0;
     let y = origin.rect.y + origin.rect.h * 0.5;
-    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     let (x, y) = (x + 360.0, 899.0);
     app.dispatch_ui_event(UiEvent::PointerMove { x, y });
     let mut reached_end = false;
@@ -1033,7 +1034,7 @@ fn pg8b_thought_wheel_gesture_lock_and_commit_migration() {
 
     // Dragging inside the expanded thought:scroll viewport selects reasoning text
     app.set_now_ms(1_900);
-    app.dispatch_ui_event(UiEvent::PointerDown { x: box_rect.x + 8.0, y: box_rect.y + 12.0, button: 0, clicks: 1, shift: false, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x: box_rect.x + 8.0, y: box_rect.y + 12.0, button: 0, clicks: 1, shift: false, mod_primary: false, touch: false });
     app.dispatch_ui_event(UiEvent::PointerMove { x: box_rect.x + 220.0, y: box_rect.y + 36.0 });
     app.dispatch_ui_event(UiEvent::PointerUp { x: box_rect.x + 220.0, y: box_rect.y + 36.0 });
     assert!(!app.selected_text().trim().is_empty(), "dragging inside thought:scroll must produce a non-empty text selection");
@@ -1149,7 +1150,7 @@ fn pg8c_member_peek_open_thought_renders_and_scrolls_without_polluting_lead() {
     let toggle = hit_rect(&initial, "team:peek_step");
     let tx = toggle.x + toggle.w * 0.5;
     let ty = toggle.y + toggle.h * 0.5;
-    app.dispatch_ui_event(UiEvent::PointerDown { x: tx, y: ty, button: 0, clicks: 1, shift: false, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x: tx, y: ty, button: 0, clicks: 1, shift: false, mod_primary: false, touch: false });
     app.dispatch_ui_event(UiEvent::PointerUp { x: tx, y: ty });
     let closed = frame(&mut app, 2_050);
     assert!(
@@ -1159,7 +1160,7 @@ fn pg8c_member_peek_open_thought_renders_and_scrolls_without_polluting_lead() {
     let reopen = hit_rect(&closed, "team:peek_step");
     let rx = reopen.x + reopen.w * 0.5;
     let ry = reopen.y + reopen.h * 0.5;
-    app.dispatch_ui_event(UiEvent::PointerDown { x: rx, y: ry, button: 0, clicks: 1, shift: false, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x: rx, y: ry, button: 0, clicks: 1, shift: false, mod_primary: false, touch: false });
     app.dispatch_ui_event(UiEvent::PointerUp { x: rx, y: ry });
     let opened = frame(&mut app, 2_100);
     assert!(

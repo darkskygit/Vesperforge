@@ -123,34 +123,6 @@ const EXEMPTIONS: &[Exemption] = &[
     // ui/toggle.rs:46 pointer_size(..., touch) 44px minimum touch segment width on 390px viewport
     Exemption {
         kind: ExemptionKind::FixedColumn,
-        scene: "plugin-view-studio-untitled",
-        viewport_w: 390,
-        text: "1:1",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "plugin-view-studio-untitled",
-        viewport_w: 390,
-        text: "3:4",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "plugin-view-studio-untitled",
-        viewport_w: 390,
-        text: "4:3",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "plugin-view-studio-untitled",
-        viewport_w: 390,
-        text: "9:16",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
         scene: "*",
         viewport_w: 390,
         text: "Active",
@@ -168,13 +140,6 @@ const EXEMPTIONS: &[Exemption] = &[
         scene: "*",
         viewport_w: 390,
         text: "Analogue",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "plugin-view-studio-untitled",
-        viewport_w: 390,
-        text: "Custom",
         reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
     },
     Exemption {
@@ -929,6 +894,7 @@ fn apply_click_substate(
         y: cy,
         clicks: 1,
         shift: false,
+        mod_primary: false,
         button: 0,
         touch: coarse,
     });

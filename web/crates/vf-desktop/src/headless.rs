@@ -262,6 +262,7 @@ pub fn run_capture_demos(args: &[String]) -> Result<usize, String> {
                             y: cy,
                             clicks: 1,
                             shift: false,
+                            mod_primary: false,
                             button: 0,
                             touch,
                         });

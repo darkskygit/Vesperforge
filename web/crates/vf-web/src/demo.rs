@@ -4153,7 +4153,7 @@ pub fn settle_studio_demo_queries(app: &mut crate::app::VfWebApp, frame: &crate:
     {
         let x = hit.rect.x + hit.rect.w * 0.5;
         let y = hit.rect.y + hit.rect.h * 0.5;
-        app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+        app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
         app.dispatch_ui_event(UiEvent::PointerUp { x, y });
     }
     if scene == "plugin-view-studio-rs-create-running"

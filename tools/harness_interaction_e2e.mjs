@@ -3145,10 +3145,20 @@ children = [
   { kind = "picker", trigger = "button", selected_label = "+ Add recording", query = { tool = "recordings.find" }, on_select = { kind = "set_local", key = "added", value = "$item.label" } },
   { kind = "notice", tone = "info", text = "Added {$local.added}", when = "$local.added != null" },
 ]
+[[view]]
+id = "takes"
+title = "Takes"
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "list", layout = { kind = "justified_rows" }, query = { tool = "recordings.find" }, selection_id = "takes", template = { kind = "item", title = "{$item.label}", action = { kind = "set_local", key = "opened", value = "$item.label" } }, selection_bar = [{ kind = "button", label = "Join", action = { kind = "set_local", key = "joined", value = "$item.keys" } }] },
+  { kind = "notice", tone = "info", text = "Joined {$local.joined[0]}", when = "$local.joined != null" },
+  { kind = "stage", images_expr = "$local.none", selection_list = "takes" },
+]
 `);
     await writeFile(join(installed, "recordings", "service.js"), `exports.service = ({ id, method, params }) => {
   const rows = ["Field recorder", "Room tone"].filter(label => label.toLowerCase().includes((params?.args?.q ?? "").toLowerCase()))
-  const result = method === "tool.call" ? { content: JSON.stringify({ items: rows.map(label => ({ id: label, label })), total: rows.length }) } : { ok: true }
+  const result = method === "tool.call" ? { content: JSON.stringify({ items: rows.map(label => ({ id: label, label, hash: "${sentBlob.content_hash}", width: 640, height: 400 })), total: rows.length }) } : { ok: true }
   host.send(JSON.stringify({ jsonrpc: "2.0", id, result }))
 }
 `);
@@ -3432,6 +3442,22 @@ children = [
     await until("the search narrows the list", async () => await hasText("Room tone") && !await hasText("Field recorder"));
     await click("view:picker_pick", "s0/0/picker/0");
     await until("the pick closes the picker and adds the recording", async () => await hasText("Added Room tone") && !await hit("view:picker_close"));
+    await pluginTab("recordings/takes");
+    const [cellX, cellY] = center(await until("the gallery shows its cells", () => hit("view:media_cell", "s0/0/row/Room tone")));
+    for (const type of ["mousePressed", "mouseReleased"])
+      await cdp.send("Input.dispatchMouseEvent", { type, button: "left", clickCount: 1, x: cellX, y: cellY, modifiers: mac ? 4 : 2 });
+    await until("a click with the primary modifier selects the cell", () => hasText("1 selected"));
+    await move(...center(await hit("view:media_cell", "s0/0/row/Field recorder")));
+    await click("view:query_select", "s0/0/row/Field recorder");
+    const bar = await until("the checkbox adds the other cell", async () => await hasText("2 selected") && hit("view:selection_bar"));
+    await clickAt(bar.rect.x + 4, bar.rect.y + 4);
+    check(await hasText("2 selected"), "a click beside the batch buttons keeps the selection");
+    const wipe = await until("the stage compares both images", async () => (await hits()).find(h => h.action === "view:stage_button" && h.payload.endsWith("/wipe")));
+    await click("view:stage_button", wipe.payload);
+    await until("Wipe offers the grid", () => hasText("Grid"));
+    await click("view:button", "s0/0/selection/0");
+    await until("Join receives the rows in list order and clears them", async () =>
+      await hasText("Joined Field recorder") && !await hit("view:selection_bar"));
     check(await evaluate("document.querySelectorAll('iframe').length === 0"), "reference plugins use zero iframes");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);

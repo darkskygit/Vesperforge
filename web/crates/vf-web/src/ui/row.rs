@@ -39,10 +39,11 @@ pub(crate) struct ListRow<'a> {
     pub hovered: bool,
 }
 
+/// Draws a row and returns the target of its modified dot with the center line of the dot.
 pub(crate) fn list_row(
     scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect,
     hit: ButtonHit<'_>, row: ListRow<'_>,
-) -> Rect {
+) -> (Rect, f32) {
     let id = hit_id(&hit);
     let hover = scene.motion(&id).hover;
     let fill = Rect { h: rect.h + row.more_h, ..rect };
@@ -99,7 +100,9 @@ pub(crate) fn list_row(
             status_dot(scene, pal, tail, cy, status);
         }
     }
-    let external_at_title = row.external && !row.value.is_empty();
+    // A touch target on the dot keeps a full target of the row to its left, so the link icon stays there too.
+    let split = row.mark >= crate::tokens::TOUCH_TARGET;
+    let external_at_title = row.external && (split || !row.value.is_empty());
     if row.external && !external_at_title {
         tail -= 16.0;
         scene.icon(IconId::External, Rect::new(tail, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
@@ -126,18 +129,17 @@ pub(crate) fn list_row(
         x += 16.0;
     }
     let width = (tail - 8.0 - x).max(0.0);
-    let mark_w = if row.mark > 0.0 { 6.0 + row.mark * 0.5 } else { 0.0 };
-    let title_width = (width - mark_w - if external_at_title { 16.0 } else { 0.0 }).max(0.0);
+    let mark_gap = if external_at_title { 17.0 } else { 6.0 - row.mark * 0.5 };
+    let mark_w = if row.mark > 0.0 { mark_gap + row.mark } else if external_at_title { 16.0 } else { 0.0 };
+    let title_width = (width - mark_w).max(0.0);
     let title = truncate_end(measure, row.title, tm.size, false, FontWeight::Regular, title_width);
     let ink = if row.inactive { pal.fg3 } else if row.emphasis { pal.fg1 } else { pal.fg2 };
     let title_w = measure.measure_width(&title, tm.size, false, FontWeight::Regular).min(title_width);
     if external_at_title && width >= 16.0 {
         scene.icon(IconId::External, Rect::new(x + title_w + 4.0, title_cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
     }
-    // A touch target on the dot keeps a full target of the row to its left.
-    let split = row.mark >= crate::tokens::TOUCH_TARGET;
-    let mark = Rect::new((x + title_w + 6.0 - row.mark * 0.5).max(if split { rect.x + row.mark } else { 0.0 }),
-        title_cy - row.mark * 0.5, row.mark, row.mark);
+    let mark = Rect::new((x + title_w + mark_gap).max(if split { rect.x + row.mark } else { 0.0 }),
+        (title_cy - row.mark * 0.5).min(rect.bottom() - row.mark).max(rect.y), row.mark, row.mark);
     let start = if row.mark > 0.0 { mark.right() + 4.0 } else { x + title_w + if external_at_title { 22.0 } else { 6.0 } };
     let origin = Rect::new(start, title_y, (x + width - start).max(0.0), tm.line_height);
     let shows_origin = title == row.title && origin_fits(measure, row.origin, origin.w);
@@ -186,7 +188,7 @@ pub(crate) fn list_row(
     if let Some((hit, face, icon, tip)) = trailing {
         icon_button(scene, pal, face, ButtonKind::Ghost.style().compact(), icon, hit, (tip, None));
     }
-    mark
+    (mark, title_cy)
 }
 
 /// Whether an origin label has room for all its text or at least its first word. A shorter piece says nothing.

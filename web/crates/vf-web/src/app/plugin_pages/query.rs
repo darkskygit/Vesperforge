@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::Arc};
 use serde::Deserialize;
 use crate::tokens::RectExt;
 use vf_harness_proto::view::ListLayout;
@@ -23,6 +23,9 @@ pub(crate) struct QueryPlan {
     pub sources: Vec<String>,
 }
 
+/// How many pages in a row may bring no new row before the list waits for a click.
+const MAX_EMPTY_PAGES: u8 = 8;
+
 #[derive(Default)]
 pub(crate) struct QueryPage {
     pending: Option<(String, bool)>,
@@ -32,6 +35,7 @@ pub(crate) struct QueryPage {
     dirty: bool,
     pub failed: Option<bool>,
     retry: bool,
+    empty_pages: u8,
     folded_headers: BTreeSet<String>,
     groups: Vec<QueryGroup>,
     pub entries: Vec<QueryEntry>,
@@ -39,8 +43,30 @@ pub(crate) struct QueryPage {
     pub cursor: Option<String>,
     pub collapsed: BTreeSet<String>,
     pub focused: Option<String>,
-    pub selected: BTreeSet<String>,
+    pub selected: Selected,
     pub total: Option<usize>,
+    /// Names the list and filters that the rows belong to. The number is never used again.
+    pub(crate) generation: u64,
+}
+
+/// The selected keys in list order, with a set for lookups. A key on a page that is not loaded keeps its place.
+#[derive(Default)]
+pub(crate) struct Selected { keys: Vec<String>, set: HashSet<String> }
+
+impl std::ops::Deref for Selected {
+    type Target = [String];
+    fn deref(&self) -> &[String] { &self.keys }
+}
+
+impl Selected {
+    pub fn contains(&self, key: &str) -> bool { self.set.contains(key) }
+
+    pub fn clear(&mut self) { *self = Self::default(); }
+
+    fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.keys.retain(|key| keep(key));
+        self.set.retain(|key| keep(key));
+    }
 }
 
 pub(crate) struct QueryEntry {
@@ -84,10 +110,51 @@ impl QueryPage {
             self.pending = None;
         }
     }
+
+    /// Whether the search paused after too many pages without a new row.
+    pub(crate) fn paused(&self) -> bool {
+        self.empty_pages >= MAX_EMPTY_PAGES && self.cursor.is_some() && self.pending.is_none() && self.failed.is_none()
+    }
+
+    /// Whether the view shows the last rows while a further page is on its way.
+    pub(crate) fn loading_more(&self) -> bool {
+        !self.entries.is_empty() && self.failed.is_none() && !self.paused() && self.cursor.is_some()
+            && self.plan.as_ref().is_some_and(|plan| plan.near_end)
+    }
+
+    /// Whether the first row is still on its way.
+    pub(crate) fn searching(&self) -> bool {
+        self.failed.is_none() && !self.paused() && self.entries.is_empty() && (self.total.is_none() || self.cursor.is_some())
+    }
+
+    /// Drops everything that belongs to the previous filters.
+    fn restart(&mut self) {
+        *self = Self { plan: self.plan.take(), collapsed: std::mem::take(&mut self.collapsed), ..Self::default() };
+    }
+
+    fn order_selected(&mut self) {
+        let mut loaded: Vec<_> = self.selected.keys.iter().filter_map(|key| self.indices.get(key).copied()).collect();
+        loaded.sort_unstable();
+        let slots = self.selected.keys.iter_mut().filter(|key| self.indices.contains_key(*key));
+        for (slot, index) in slots.zip(loaded) { slot.clone_from(&self.entries[index].key); }
+    }
+
+    fn select(&mut self, keys: impl IntoIterator<Item = String>) {
+        let Selected { keys: selected, set } = &mut self.selected;
+        let at = selected.iter().rposition(|key| self.indices.contains_key(key)).map_or(0, |i| i + 1);
+        selected.splice(at..at, keys.into_iter().filter(|key| set.insert(key.clone())));
+        self.order_selected();
+    }
+
     pub fn can_select(&self, plan: &QueryPlan) -> bool {
         self.failed != Some(false) && !self.dirty && !self.pending.as_ref().is_some_and(|(_, append)| !append)
             && self.plan.as_ref().is_some_and(|old| old.args == plan.args && old.tool == plan.tool
                 && old.group_by == plan.group_by && old.height == plan.height)
+    }
+
+    /// Whether a row can act. A row of a list that is being replaced can be gone already.
+    fn row_ready(&self, key: &str) -> bool {
+        self.indices.contains_key(key) && self.plan.as_ref().is_some_and(|plan| self.can_select(plan))
     }
 
     pub fn height(&self, row: f32) -> f32 {
@@ -100,6 +167,8 @@ impl QueryPage {
             self.indices.clear();
             self.folded_headers.clear();
         }
+        let loaded = self.indices.len();
+        let mut pinned_rows = 0;
         let mut top = self.height(plan.height);
         let mut header = self.entries.last().and_then(|entry| entry.header);
         let key_of = |value: &Value| value.as_str().map(str::to_owned)
@@ -146,6 +215,7 @@ impl QueryPage {
             } else if !pinned && plan.id.ends_with("/picker") && plan.group_by.is_none() && self.entries.last().is_some_and(|row| row.pinned) {
                 header = Some(add_header(self, plan.args["group"].as_str().unwrap_or("All").into(), &mut top, None));
             }
+            pinned_rows += usize::from(pinned);
             self.indices.insert(key.clone(), self.entries.len());
             self.entries.push(QueryEntry { key, item: Some(item), top, header, count:None, pinned });
             top += plan.height;
@@ -155,6 +225,8 @@ impl QueryPage {
         }
         self.total = Some(reply.total);
         self.cursor = reply.next_cursor.filter(|cursor| !append || self.cursor.as_ref() != Some(cursor));
+        self.empty_pages = if self.indices.len() > loaded + pinned_rows { 0 } else { self.empty_pages.saturating_add(1) };
+        self.order_selected();
     }
 }
 
@@ -216,20 +288,33 @@ impl VfWebApp {
             let cache = self.plugin_views.queries.entry(plan.id.clone()).or_default();
             let changed = cache.plan.as_ref().is_none_or(|old| old.args != plan.args || old.tool != plan.tool
                 || old.group_by != plan.group_by || old.height != plan.height);
-            if changed && cache.plan.as_ref().is_some_and(|old| old.tool != plan.tool
+            if changed && cache.plan.as_ref().is_none_or(|old| old.tool != plan.tool
                 || old.args.as_object().into_iter().flatten().filter(|(k, _)| *k != "collapsed_groups")
                     .ne(plan.args.as_object().into_iter().flatten().filter(|(k, _)| *k != "collapsed_groups")))
             {
-                cache.selected.clear();
-                cache.selection_anchor = None;
+                // The picker keeps its rows on screen while a search is on its way.
+                if !plan.id.ends_with("/picker") && cache.plan.is_some() {
+                    cache.restart();
+                    self.page_interaction.strip_offsets.remove(&plan.id);
+                    if let Some((clip, origin, ..)) = self.page_frame.collection_viewports.get(&plan.id) {
+                        let scroll = if plan.sidebar { &mut self.page_interaction.sidebar_scroll }
+                            else if self.global.route.is_some() { &mut self.global.scroll } else { &mut self.diff_scroll_y };
+                        *scroll = (*scroll - (clip.y - origin).max(0.0)).max(0.0);
+                    }
+                    self.needs_rerender = true;
+                }
+                self.plugin_views.generation += 1;
+                cache.generation = self.plugin_views.generation;
             }
             let refresh = std::mem::take(&mut cache.dirty);
-            let retry = std::mem::take(&mut cache.retry).then(|| cache.failed.take()).flatten();
+            let retry = std::mem::take(&mut cache.retry).then(|| cache.failed.take().unwrap_or(true));
             let append = !changed && !refresh && retry.unwrap_or(cache.total.is_some());
             let send = changed || refresh || retry.is_some()
-                || append && cache.failed.is_none() && cache.pending.is_none() && plan.near_end && cache.cursor.is_some();
+                || append && cache.failed.is_none() && cache.pending.is_none() && plan.near_end && cache.cursor.is_some()
+                    && cache.empty_pages < MAX_EMPTY_PAGES;
             if send {
                 cache.failed = None;
+                if append { self.needs_rerender = true; } else { cache.empty_pages = 0; }
                 let request = self.state.next_op_id();
                 let mut args = plan.args.clone();
                 if append { args["cursor"] = json!(cache.cursor); }
@@ -372,12 +457,18 @@ impl VfWebApp {
     pub(crate) fn activate_query_row(&mut self, payload: &str, intents: &mut Vec<ClientIntent>) {
         let Some((id, key)) = payload.split_once("/row/") else { return; };
         let Some(page) = self.plugin_views.queries.get_mut(id) else { return; };
-        if !page.indices.contains_key(key) { return; }
+        if !page.row_ready(key) { return; }
         page.focused = Some(key.into());
         self.page_interaction.query_focus = Some(id.into());
         self.page_interaction.focus = None;
         if id.starts_with("list") { self.open_collection_detail(); }
         if let Some(action) = self.page_action(payload) { self.activate_view_action(action, intents); }
+    }
+
+    /// Whether a button can run. The corner button of a gallery cell needs a row that can act.
+    pub(crate) fn cell_button_ready(&self, payload: &str) -> bool {
+        let Some((id, (key, _))) = payload.split_once("/row/").and_then(|(id, row)| Some((id, row.rsplit_once("/control/")?))) else { return true };
+        self.plugin_views.queries.get(id).is_none_or(|page| page.row_ready(key) || page.plan.as_ref().is_some_and(|plan| plan.media.is_none()))
     }
 
     pub(crate) fn open_collection_detail(&mut self) {
@@ -427,6 +518,18 @@ impl VfWebApp {
         }
     }
 
+    /// Removes the rows that a batch call handled from the selection it came from.
+    pub(super) fn settle_batch(&mut self, call: &Invocation) {
+        let (generation, keys) = &call.selection;
+        if let Some((list, _)) = call.action.split_once("/selection/")
+            && let Some(page) = self.plugin_views.queries.get_mut(list).filter(|page| page.generation == *generation)
+        {
+            let handled: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            page.selected.retain(|key| !handled.contains(key));
+            page.selection_anchor = None;
+        }
+    }
+
     pub(crate) fn toggle_query_selection(&mut self, payload: &str) {
         self.select_query_pointer(payload, false);
     }
@@ -439,15 +542,16 @@ impl VfWebApp {
         if page.entries[index].item.as_ref().is_some_and(|item| item["pending"] == true) { return; }
         let Some(plan) = page.plan.as_ref().filter(|plan| page.can_select(plan)) else { return; };
         let strip = matches!(plan.media, Some((ListLayout::HorizontalStrip { .. }, _)));
-        if shift && matches!(plan.media, Some((ListLayout::JustifiedRows { .. }, _)))
+        if shift && !strip
             && let Some(start) = page.selection_anchor.as_ref().and_then(|key| page.indices.get(key)).copied()
         {
             let keys = page.entries[start.min(index)..=start.max(index)].iter()
                 .filter(|row| row.item.as_ref().is_some_and(|item| item["pending"] != true))
-                .map(|row| row.key.clone());
-            page.selected.extend(keys);
+                .map(|row| row.key.clone()).collect::<Vec<_>>();
+            page.select(keys);
         } else {
-            if !page.selected.remove(key) && (!strip || page.selected.len() < 4) { page.selected.insert(key.into()); }
+            if page.selected.contains(key) { page.selected.retain(|selected| selected != key); }
+            else if !strip || page.selected.len() < 4 { page.select([key.to_owned()]); }
             page.selection_anchor = Some(key.into());
         }
         page.focused = Some(key.into());
@@ -456,17 +560,36 @@ impl VfWebApp {
         self.needs_rerender = true;
     }
 
+    /// Runs the previous or next action of the active stage. A gallery and a slider keep their own arrow keys.
+    pub(crate) fn step_stage(&mut self, key: &str, intents: &mut Vec<ClientIntent>) -> bool {
+        let step = match key { "ArrowLeft" => 0, "ArrowRight" => 1, _ => return false };
+        let page = &self.page_interaction;
+        if page.edit.is_some() || page.menu.is_some() || page.picker.is_some() || self.page_frame.drawer_open { return false; }
+        let slider = page.focus.as_ref().and_then(|id| self.page_action(id))
+            .is_some_and(|action| matches!(action.input, Some(crate::view_renderer::InputKind::Number { track: Some(_), .. })));
+        let gallery = page.query_focus.as_ref().and_then(|id| self.plugin_views.queries.get(id)?.plan.as_ref()?.media)
+            .is_some_and(|(layout, _)| matches!(layout, ListLayout::JustifiedRows { .. }));
+        if slider || gallery { return false; }
+        let stages = &self.page_frame.stage_steps;
+        let id = match stages.iter().find(|(id, _)| page.stage_focus.as_ref() == Some(id)) {
+            Some((_, steps)) => steps[step].as_ref(),
+            None => stages.iter().find_map(|(_, steps)| steps[step].as_ref()),
+        };
+        let Some(action) = id.and_then(|id| self.page_action(id)) else { return false; };
+        self.activate_view_action(action, intents);
+        self.needs_rerender = true;
+        true
+    }
+
     pub(crate) fn query_key(&mut self, key: &str, intents: &mut Vec<ClientIntent>) -> bool {
         if self.page_interaction.edit.is_some() || self.page_interaction.menu.is_some() { return false; }
         if self.page_interaction.focus.is_some() { return false; }
-        let Some(id) = self.page_interaction.query_focus.clone() else { return false; };
-        if key == "/" && let Some(search) = self.page_frame.actions.iter()
-            .find(|action| matches!(action.input, Some(crate::view_renderer::InputKind::Text { multiline: false }))
-                && action.on_change.is_some()).map(|action| action.id.clone()) {
+        if key == "/" && let Some(search) = self.query_search_field() {
             self.page_interaction.query_search = Some(search.clone());
             self.handle_hit_action("view:edit", &search, intents);
             return true;
         }
+        let Some(id) = self.page_interaction.query_focus.clone() else { return false; };
         let Some(&(clip, origin, row, expanded, extra)) = self.page_frame.collection_viewports.get(&id) else { return false; };
         let Some(page) = self.plugin_views.queries.get_mut(&id) else { return false; };
         let current = page.focused.as_ref().and_then(|key| page.indices.get(key)).copied();
@@ -483,7 +606,7 @@ impl VfWebApp {
             return true;
         }
         let Some(plan) = &page.plan else { return false; };
-        let navigable = |i: usize| page.entries[i].item.as_ref().is_some_and(|item| plan.media.is_none() || item["pending"] != true);
+        let navigable = |i: usize| page.entries[i].item.as_ref().is_some_and(|item| item["pending"] != true);
         let forward = match key {
             "ArrowDown" => true,
             "ArrowUp" => false,
@@ -512,13 +635,37 @@ impl VfWebApp {
         self.needs_rerender = true;
         true
     }
+
+    /// The search field that `/` focuses. The one in the section of the focused list comes first, then one in the
+    /// section of any list, then one in the middle column. Any other field needs a focused list.
+    fn query_search_field(&self) -> Option<String> {
+        let section = |id: &str| id.split('/').next().unwrap_or_default().to_owned();
+        let sections: BTreeSet<_> = self.plugin_views.queries.keys().filter(|id| !id.ends_with("/picker")).map(|id| section(id)).collect();
+        let focused = self.page_interaction.query_focus.as_deref().map(section);
+        let middle = sections.iter().any(|id| id.starts_with("list"));
+        self.page_frame.actions.iter()
+            .filter(|action| matches!(action.input, Some(crate::view_renderer::InputKind::Text { multiline: false })) && action.on_change.is_some())
+            .map(|action| {
+                let own = section(&action.id);
+                let rank = if focused.as_ref() == Some(&own) { 0 } else if sections.contains(&own) { 1 }
+                    else if middle && action.id.starts_with("list") { 2 } else { 3 };
+                (rank, &action.id)
+            })
+            .min_by_key(|(rank, _)| *rank)
+            .filter(|(rank, _)| *rank < 3 || focused.is_some())
+            .map(|(_, id)| id.clone())
+    }
+
     fn scroll_query_by(&mut self, sidebar: bool, delta: f32) {
         let scroll = if sidebar { &mut self.page_interaction.sidebar_scroll }
             else if self.global.route.is_some() { &mut self.global.scroll } else { &mut self.diff_scroll_y };
         *scroll = (*scroll + delta).max(0.0);
     }
     pub(crate) fn retry_query(&mut self, id: &str) {
-        if let Some(page) = self.plugin_views.queries.get_mut(id) { page.retry = page.failed.is_some(); }
+        if let Some(page) = self.plugin_views.queries.get_mut(id) {
+            page.retry = page.failed.is_some() || page.paused();
+            page.empty_pages = 0;
+        }
     }
 
     pub(crate) fn toggle_query_group(&mut self, payload: &str) {
@@ -1200,8 +1347,7 @@ fn media_collections_window_strip_cells_and_select_a_gallery_range() {
             app.select_query_pointer("s0/0/row/item-1", false);
             assert!(app.query_key("ArrowDown", &mut Vec::new()) && app.query_key(" ", &mut Vec::new()));
             app.select_query_pointer("s0/0/row/item-4", true);
-            assert_eq!(app.plugin_views.queries["s0/0"].selected,
-                BTreeSet::from(["item-1","item-2","item-3","item-4"].map(str::to_owned)));
+            assert_eq!(app.plugin_views.queries["s0/0"].selected[..], ["item-1","item-2","item-3","item-4"]);
             app.global.scroll = 760.0;
             let scrolled = app.render_frame(1080.0, 740.0, 2.0).scene;
             let clip = app.page_frame.collection_viewports["s0/0"].0;

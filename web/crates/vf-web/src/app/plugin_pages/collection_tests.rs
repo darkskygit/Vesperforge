@@ -1,0 +1,407 @@
+use super::*;
+use crate::{app::UiEvent, global_stage::GlobalRoute, state::{InputModality, PluginRegistration}, tokens::RectExt};
+use vf_gpui::{layout::Rect, scene::{DrawCommand, SceneFrame}, theme::ThemeMode};
+
+const ADDRESS: &str = "catalog/catalog/";
+const SIZE: (f32, f32) = (1000.0, 700.0);
+
+fn catalog(sections: Value, touch: bool) -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.set_input_modality(InputModality { coarse_pointer: touch, can_hover: !touch });
+    let view = serde_json::from_value(json!({"id":"catalog","title":"Catalog","data":{"rev":"state.rev"},"spec":{"sections":sections}})).unwrap();
+    app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views:vec![view],
+        origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+    app.global.catalog_loaded = true;
+    app.state.connection = ConnectionStatus::Connected;
+    app.set_global_route(Some(GlobalRoute::Page { plugin:"catalog".into(), view:"catalog".into(), param:None }));
+    app
+}
+
+fn set(key: &str) -> Value { json!({"kind":"set_local","key":key,"value":"$item.id"}) }
+
+fn list(extra: Value) -> Value {
+    let mut node = json!({"kind":"list","query":{"tool":"lookup","row_height":"compact","args":"$local.filters"},"empty":"Nothing here",
+        "template":{"kind":"item","title":"{$item.name}","action":set("opened")}});
+    node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    json!([{"kind":"section","children":[node]}])
+}
+
+fn rows(ids: impl IntoIterator<Item = usize>) -> Vec<Value> {
+    ids.into_iter().map(|i| json!({"id":format!("r{i}"),"name":format!("Row {i}"),"width":800,"height":600,"hash":format!("{i:064x}")})).collect()
+}
+
+/// Renders one frame and returns it with the query it sent.
+fn frame(app: &mut VfWebApp, (w, h): (f32, f32)) -> (SceneFrame, Option<(String, Value)>) {
+    let frame = app.render_frame(w, h, 1.0);
+    let query = frame.intents.into_iter().find_map(|intent| match intent {
+        ClientIntent::PluginQuery { request, args, .. } => Some((request, args)), _ => None });
+    (frame.scene, query)
+}
+
+fn answer(app: &mut VfWebApp, size: (f32, f32), reply: Value) -> Value {
+    let (request, args) = frame(app, size).1.expect("a query");
+    app.query_reply(&request, 200, &reply);
+    args
+}
+
+fn shows(scene: &SceneFrame, label: &str) -> bool {
+    scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label))
+}
+
+fn target(scene: &SceneFrame, action: &str, payload: &str) -> Option<Rect> {
+    scene.hit_regions.iter().find(|hit| hit.action == action && hit.payload == payload).map(|hit| hit.rect)
+}
+
+fn press(app: &mut VfWebApp, rect: Rect, shift: bool, mod_primary: bool) -> Vec<ClientIntent> {
+    let (x, y) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    let touch = !app.modality.can_hover;
+    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks:1, shift, mod_primary, button:0, touch });
+    app.dispatch_ui_event(UiEvent::PointerUp { x, y });
+    intents
+}
+
+/// Clicks a target of the next frame.
+fn click(app: &mut VfWebApp, size: (f32, f32), action: &str, payload: &str) -> Vec<ClientIntent> {
+    let rect = target(&frame(app, size).0, action, payload).unwrap_or_else(|| panic!("no {action} {payload}"));
+    press(app, rect, false, false)
+}
+
+/// A page whose list shows `items`.
+fn loaded(extra: Value, touch: bool, size: (f32, f32), items: Vec<Value>) -> VfWebApp {
+    let mut app = catalog(list(extra), touch);
+    answer(&mut app, size, json!({"items":items,"total":items.len()}));
+    frame(&mut app, size);
+    app
+}
+
+fn local<'a>(app: &'a VfWebApp, key: &str) -> &'a Value {
+    app.state.local_states.get(ADDRESS).map_or(&Value::Null, |local| &local[key])
+}
+
+fn selected(app: &VfWebApp) -> &[String] { &app.plugin_views.queries["s0/0"].selected }
+
+#[test]
+fn a_sparse_search_continues_past_empty_pages_and_then_waits_for_a_click() {
+    for layout in [json!({}), json!({"layout":{"kind":"justified_rows"}}), json!({"layout":{"kind":"horizontal_strip"}})] {
+        let size = (390.0, 700.0);
+        for items in [None, Some(0), Some(1)] {
+            let mut stopped = catalog(list(layout.clone()), true);
+            if let Some(n) = items { answer(&mut stopped, size, json!({"items":rows(0..n),"total":9,"next_cursor":"c"})); frame(&mut stopped, size); }
+            stopped.queue_plugin_patch(PluginViewPatch { plugin_id:"catalog".into(), service_health:Some(ServiceHealthView::Stopped), ..Default::default() });
+            for _ in 0..2 { assert!(!shows(&frame(&mut stopped, size).0, "Loading…"), "a stopped service sends no request: {items:?}"); }
+        }
+        let mut app = catalog(list(layout), true);
+        let first = frame(&mut app, size);
+        assert!(shows(&first.0, "Loading…") && !shows(&first.0, "Nothing here"));
+        let mut page = 0;
+        let mut empty = |app: &mut VfWebApp, request: &str| {
+            page += 1; app.query_reply(request, 200, &json!({"items":[],"total":9,"next_cursor":format!("c{page}")})); page };
+        let mut request = first.1.unwrap().0;
+        for i in 0..10 {
+            // A refresh with the same filters starts the count again.
+            if i == 6 { refresh(&mut app); request = frame(&mut app, size).1.unwrap().0; }
+            let page = empty(&mut app, &request);
+            let (scene, next) = frame(&mut app, size);
+            assert!(shows(&scene, "Loading…") && !shows(&scene, "Nothing here"));
+            let (id, args) = next.expect("an empty page asks for the next one");
+            assert_eq!(args["cursor"], format!("c{page}"));
+            request = id;
+        }
+        app.query_reply(&request, 200, &json!({"items":rows([1]),"total":9,"next_cursor":"found"}));
+        for left in (0..8).rev() {
+            let (scene, next) = frame(&mut app, size);
+            assert!(shows(&scene, "Loading…"), "a further page is on its way");
+            let id = next.expect("a row starts the count again").0;
+            empty(&mut app, &id);
+            assert_eq!(left == 0, app.plugin_views.queries["s0/0"].paused());
+        }
+        let (scene, next) = frame(&mut app, size);
+        assert!(next.is_none() && shows(&scene, "Load more"));
+        assert!(target(&scene, "view:query_retry", "s0/0").is_some_and(|button| button.w >= 44.0 && button.h >= 44.0));
+        click(&mut app, size, "view:query_retry", "s0/0");
+        let (id, args) = frame(&mut app, size).1.expect("a click continues");
+        assert_eq!(args["cursor"], "c18");
+        empty(&mut app, &id);
+        let id = frame(&mut app, size).1.expect("the count starts again after a click").0;
+        app.query_reply(&id, 503, &Value::Null);
+        let (scene, next) = frame(&mut app, size);
+        assert!(next.is_none() && shows(&scene, "Retry") && !shows(&scene, "Load more"));
+        app.state.set_local_value(ADDRESS, "filters", json!({"q":"other"}));
+        answer(&mut app, size, json!({"items":[],"total":0}));
+        let (scene, next) = frame(&mut app, size);
+        assert!(next.is_none() && shows(&scene, "Nothing here") && !shows(&scene, "Loading…") && target(&scene, "view:query_retry", "s0/0").is_none());
+    }
+}
+
+#[test]
+fn a_gallery_cell_runs_its_corner_action_without_opening_unless_a_refresh_runs_or_failed() {
+    for touch in [true, false] {
+        let action = |label: &str, key: &str| json!({"kind":"button","label":label,"icon":"star","action":set(key)});
+        let mut items = rows(0..3);
+        items[0]["pending"] = json!(true);
+        items[0]["task_id"] = json!("job");
+        let mut app = loaded(json!({"layout":{"kind":"justified_rows"},"selection_bar":[action("Compare", "batch")],
+            "template":{"kind":"item","title":"{$item.name}","action":set("opened"),"actions":[action("Keep", "kept"), action("Second", "second")]}}),
+            touch, SIZE, items.clone());
+        let idle = frame(&mut app, SIZE).0;
+        let badge = |scene: &SceneFrame, row: &str| target(scene, "view:button", &format!("s0/0/row/{row}/control/0"));
+        let cell = target(&idle, "view:media_cell", "s0/0/row/r1").unwrap();
+        assert_eq!(idle.tooltips["view:media_cell:s0/0/row/r1"].label, "Row 1");
+        assert_eq!(badge(&idle, "r1").is_some(), touch, "the action waits for hover");
+        let pending = target(&idle, "view:media_cell", "s0/0/row/r0").unwrap();
+        app.dispatch_ui_event(UiEvent::PointerMove { x:pending.x + pending.w * 0.5, y:pending.y + pending.h * 0.5 });
+        let waiting = frame(&mut app, SIZE).0;
+        assert!(badge(&waiting, "r0").is_none() && target(&waiting, "view:query_select", "s0/0/row/r0").is_none()
+            && target(&waiting, "view:cancel_slot", r#"["job",null]"#).is_some());
+        app.dispatch_ui_event(UiEvent::PointerMove { x:cell.x + cell.w * 0.5, y:cell.y + cell.h * 0.5 });
+        let scene = frame(&mut app, SIZE).0;
+        let keep = badge(&scene, "r1").unwrap();
+        assert!(keep.intersect(cell) == keep && (!touch || keep.w >= 44.0 && keep.h >= 44.0), "{keep:?} {cell:?}");
+        assert!(target(&scene, "view:button", "s0/0/row/r1/control/1").is_none(), "a cell has room for one action");
+        assert_eq!(scene.tooltips["view:button:s0/0/row/r1/control/0"].label, "Keep");
+        refresh(&mut app);
+        press(&mut app, keep, false, false);
+        assert_eq!(local(&app, "kept"), &Value::Null, "the refresh starts before the next frame");
+        let request = frame(&mut app, SIZE).1.unwrap().0;
+        for status in [0, 503] {
+            if status > 0 { app.query_reply(&request, status, &Value::Null); }
+            assert!(target(&frame(&mut app, SIZE).0, "view:button", "s0/0/row/r1/control/0").is_none(), "{status}");
+            press(&mut app, keep, false, false);
+            assert_eq!((local(&app, "kept"), local(&app, "opened")), (&Value::Null, &Value::Null), "{status}");
+        }
+        click(&mut app, SIZE, "view:query_retry", "s0/0");
+        answer(&mut app, SIZE, json!({"items":items,"total":3}));
+        click(&mut app, SIZE, "view:button", "s0/0/row/r1/control/0");
+        assert_eq!((local(&app, "kept"), local(&app, "opened")), (&json!("r1"), &Value::Null));
+        press(&mut app, cell, false, false);
+        assert_eq!(local(&app, "opened"), "r1");
+    }
+}
+
+#[test]
+fn a_gallery_heading_stays_on_top_until_the_next_one_pushes_it() {
+    let days = ["Friday", "Thursday", "Monday"];
+    let mut items = rows(0..60);
+    for (i, item) in items.iter_mut().enumerate() { item["day"] = json!(days[i / 20]); }
+    let mut app = loaded(json!({"layout":{"kind":"justified_rows"},"group_by":"$item.day"}), false, SIZE, items);
+    let heading = |scene: &SceneFrame, day: &str| scene.all_commands().filter_map(|cmd| match cmd {
+        DrawCommand::Text { text, y, .. } if text == day => Some(*y), _ => None }).fold(f32::MIN, f32::max);
+    let inset = heading(&frame(&mut app, SIZE).0, "Friday") - app.page_frame.collection_viewports["s0/0"].1;
+    let mut pushed = 0;
+    for step in 0..(app.global.max_scroll / 7.0) as usize {
+        app.global.scroll = step as f32 * 7.0;
+        let scene = frame(&mut app, SIZE).0;
+        let (clip, origin, ..) = app.page_frame.collection_viewports["s0/0"];
+        if origin >= clip.y { continue; }
+        let shown = days.map(|day| heading(&scene, day) - inset - clip.y);
+        let covers = shown.iter().filter(|y| **y > -32.0 && **y <= 0.01).count();
+        assert!(covers == 1 || covers == 0 && shown.iter().any(|y| *y > 0.01 && *y < 4.01), "scroll {}: {shown:?}", app.global.scroll);
+        pushed += usize::from(shown.iter().any(|y| *y > -32.0 && *y < -0.01));
+        // The heading names the day of the first cell under it, unless the next heading is about to push it.
+        let top = scene.hit_regions.iter().filter(|hit| hit.action == "view:media_cell" && hit.rect.bottom() > clip.y)
+            .min_by(|a, b| a.rect.y.total_cmp(&b.rect.y)).unwrap();
+        let day = top.payload["s0/0/row/r".len()..].parse::<usize>().unwrap() / 20;
+        if covers == 1 && !shown.iter().any(|y| *y > 0.01 && *y < 40.0) { assert!(shown[day] > -32.0 && shown[day] <= 0.01, "{day} {shown:?}"); }
+    }
+    assert!(pushed > 0);
+}
+
+fn batch(call: &str) -> Value {
+    let actions = ["Compare", "Export sheet", "Move to folder", "Remove"].map(|label| json!({"kind":"button","label":label,
+        "action":{"kind":"invoke","tool":call,"args":"object(\"keys\", $item.keys)"}}));
+    json!({"selection_bar":actions})
+}
+
+/// The operation ID and arguments of the plugin call that a click sent, and whether a person confirmed it.
+fn call(intents: Vec<ClientIntent>) -> (String, Value, bool) {
+    intents.into_iter().find_map(|intent| match intent {
+        ClientIntent::PluginUiCall { op_id, args, confirmed, .. } => Some((op_id, args, confirmed)), _ => None }).expect("a plugin call")
+}
+
+fn settle(app: &mut VfWebApp, op: &str, status: u16, payload: Value) {
+    app.plugin_reply(PluginRequest::UiCall, "catalog".into(), op.into(), status, payload, &mut Vec::new());
+}
+
+fn refresh(app: &mut VfWebApp) {
+    app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":"catalog","live_state":{"rev":2}})).unwrap());
+}
+
+#[test]
+fn a_batch_call_sends_rows_in_list_order_and_keeps_them_until_it_succeeds() {
+    let mut app = loaded(batch("compare"), false, SIZE, rows((0..2_000).rev()));
+    for key in ["r1", "r10", "r9"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
+    let sent = |app: &mut VfWebApp| call(click(app, SIZE, "view:button", "s0/0/selection/0"));
+    for (status, payload) in [(409, json!({"code":"confirm_required","reason":"Always asks"})), (500, json!({"message":"Busy"}))] {
+        let (op, args, _) = sent(&mut app);
+        assert_eq!((&args["keys"], selected(&app).len()), (&json!(["r10", "r9", "r1"]), 3), "the call is still on its way");
+        settle(&mut app, &op, status, payload);
+        app.handle_hit_action("view:cancel", "", &mut Vec::new());
+        assert_eq!(selected(&app).len(), 3, "a canceled or failed call keeps the rows: {status}");
+    }
+    let (op, ..) = sent(&mut app);
+    frame(&mut app, SIZE);
+    app.toggle_query_selection("s0/0/row/r2");
+    settle(&mut app, &op, 200, json!({"content":"ok"}));
+    assert_eq!(selected(&app), ["r2"], "a row picked during the call stays");
+    app.toggle_query_selection("s0/0/row/r2");
+    for (row, shift) in [(1_999, false), (0, true), (5, false)] { app.select_query_pointer(&format!("s0/0/row/r{row}"), shift); }
+    let keys: Vec<_> = (0..2_000).rev().filter(|i| *i != 5).map(|i| format!("r{i}")).collect();
+    let (op, args, _) = sent(&mut app);
+    assert!(selected(&app) == keys && args["keys"] == json!(keys), "a long range keeps its order");
+    settle(&mut app, &op, 200, json!({"content":"ok"}));
+    assert!(selected(&app).is_empty());
+    app.toggle_query_selection("s0/0/row/r2");
+    assert_eq!(selected(&app), ["r2"], "a cleared row can be picked again");
+    let (op, ..) = sent(&mut app);
+    app.state.set_local_value(ADDRESS, "filters", json!({"q":"other"}));
+    answer(&mut app, SIZE, json!({"items":rows([2]),"total":1}));
+    frame(&mut app, SIZE);
+    app.toggle_query_selection("s0/0/row/r2");
+    settle(&mut app, &op, 200, json!({"content":"ok"}));
+    assert_eq!(selected(&app), ["r2"], "a call of the previous filters leaves the new selection alone");
+
+    // A refresh loads only the first page, and the rows of later pages keep their place.
+    let mut app = catalog(list(batch("compare")), false);
+    answer(&mut app, SIZE, json!({"items":rows([5, 4]),"total":4,"next_cursor":"next"}));
+    answer(&mut app, SIZE, json!({"items":rows([3, 2]),"total":4}));
+    frame(&mut app, SIZE);
+    for key in ["r2", "r5"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
+    refresh(&mut app);
+    answer(&mut app, SIZE, json!({"items":rows([5, 4]),"total":4,"next_cursor":"next"}));
+    frame(&mut app, SIZE);
+    app.toggle_query_selection("s0/0/row/r4");
+    assert_eq!(selected(&app), ["r5", "r4", "r2"]);
+}
+
+#[test]
+fn a_narrow_batch_bar_moves_actions_into_a_menu() {
+    for (touch, size) in [(true, (340.0, 700.0)), (false, SIZE)] {
+        let mut app = loaded(batch("compare"), touch, size, rows(0..3));
+        app.toggle_query_selection("s0/0/row/r0");
+        let scene = frame(&mut app, size).0;
+        let bar = target(&scene, "view:selection_bar", "").unwrap();
+        let buttons: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.payload.starts_with("s0/0/selection/")).collect();
+        let size_ok = |rect: Rect| if touch { rect.w >= 44.0 && rect.h >= 44.0 } else { rect.w >= 24.0 };
+        assert!(buttons.iter().all(|hit| size_ok(hit.rect) && hit.rect.x >= bar.x && hit.rect.right() <= bar.right()), "{buttons:?} {bar:?}");
+        assert_eq!((target(&scene, "view:menu", "s0/0/selection/more").is_some(), buttons.len() < 4), (touch, touch));
+        if !touch { continue; }
+        click(&mut app, size, "view:menu", "s0/0/selection/more");
+        assert!(shows(&frame(&mut app, size).0, "Compare") && shows(&frame(&mut app, size).0, "Remove"));
+        let (op, args, _) = call(click(&mut app, size, "view:button", "s0/0/selection/more/3"));
+        settle(&mut app, &op, 409, json!({"code":"confirm_required","reason":"Always asks"}));
+        assert_eq!(call(click(&mut app, size, "view:confirm", "")), (op.clone(), args, true));
+        assert_eq!(selected(&app), ["r0"], "the confirmed call is still on its way");
+        settle(&mut app, &op, 200, json!({"content":"ok"}));
+        assert!(selected(&app).is_empty());
+    }
+}
+
+#[test]
+fn a_list_fills_a_tall_window_and_new_filters_start_from_an_empty_top() {
+    let mut sections = list(json!({"selection_bar":[{"kind":"button","label":"Batch","action":set("batch")}]}));
+    let below: Vec<_> = (0..60).map(|i| json!({"kind":"item","title":format!("Note {i}")})).collect();
+    sections.as_array_mut().unwrap().push(json!({"kind":"section","children":below}));
+    let mut app = catalog(sections, false);
+    answer(&mut app, (1000.0, 2200.0), json!({"items":rows(0..400),"total":400}));
+    let scene = frame(&mut app, (1000.0, 2200.0)).0;
+    let end = app.page_frame.collection_viewports["s0/0"].0.bottom();
+    let drawn: Vec<_> = scene.hit_regions.iter().filter(|hit| hit.action == "view:query_row").map(|hit| hit.rect).collect();
+    assert!(drawn.len() > 35 && drawn.iter().any(|row| row.bottom() >= end), "{}", drawn.len());
+    app.global.scroll = 3_000.0;
+    let shown: Vec<_> = frame(&mut app, SIZE).0.hit_regions.into_iter().filter(|hit| hit.action == "view:query_row").map(|hit| hit.payload).collect();
+    app.activate_query_row(&shown[2], &mut Vec::new());
+    let opened = local(&app, "opened").clone();
+    assert!(shown[2].ends_with(opened.as_str().unwrap()) && opened != "r2", "{opened}");
+    refresh(&mut app);
+    let (request, args) = frame(&mut app, SIZE).1.unwrap();
+    assert!(args["anchor_item_key"].is_string(), "a refresh keeps the place");
+    app.query_reply(&request, 503, &Value::Null);
+    app.activate_query_row(&shown[3], &mut Vec::new());
+    assert_eq!(*local(&app, "opened"), opened, "a stale row opens nothing");
+    app.state.set_local_value(ADDRESS, "filters", json!({"q":"new"}));
+    let (request, args) = frame(&mut app, SIZE).1.unwrap();
+    assert!(args.get("anchor_item_key").is_none());
+    assert!(app.plugin_views.queries["s0/0"].focused.is_none() && app.plugin_views.queries["s0/0"].entries.is_empty());
+    let scene = frame(&mut app, SIZE).0;
+    assert!(shows(&scene, "Loading…") && !scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text.starts_with("Row "))));
+    app.query_reply(&request, 200, &json!({"items":rows(0..400),"total":400}));
+    assert!(shows(&frame(&mut app, SIZE).0, "Row 0"), "the new rows start at the first one");
+}
+
+#[test]
+fn modified_clicks_pick_rows_and_slash_and_arrows_stay_with_the_focused_list() {
+    let mut sections = list(json!({"selection_bar":[{"kind":"button","label":"Batch","action":set("batch")}]}));
+    let field = |key: &str| json!({"kind":"input","value":"''","on_submit":set(key),"on_change":set(key)});
+    let name = json!({"kind":"section","children":[field("name")]});
+    sections[0]["children"].as_array_mut().unwrap().push(field("q"));
+    let mut items = rows(0..6);
+    items[3]["pending"] = json!(true);
+    let mut plain = catalog(json!([name, list(json!({}))[0]]), false);
+    frame(&mut plain, SIZE);
+    assert!(!plain.query_key("/", &mut Vec::new()), "a field of another section waits for a focused list");
+    let mut app = catalog(json!([name, sections[0], sections[0]]), false);
+    for intent in app.render_frame(SIZE.0, SIZE.1, 1.0).intents {
+        if let ClientIntent::PluginQuery { request, .. } = intent { app.query_reply(&request, 200, &json!({"items":items,"total":6})); }
+    }
+    let scene = frame(&mut app, SIZE).0;
+    let row = |i: usize| { let r = target(&scene, "view:query_row", &format!("s1/0/row/r{i}")).unwrap(); Rect { w:40.0, ..r } };
+    let picked = |app: &VfWebApp| app.plugin_views.queries["s1/0"].selected.join(" ");
+    let search = |app: &mut VfWebApp| { assert!(app.query_key("/", &mut Vec::new()));
+        let id = app.page_interaction.edit.as_ref().unwrap().0.id.clone(); app.page_interaction.escape(); id };
+    assert_eq!(search(&mut app), "s1/1");
+    for (i, shift, modified, keys) in [(1, false, true, "r1"), (5, true, false, "r1 r2 r4 r5"), (2, false, true, "r1 r4 r5")] {
+        press(&mut app, row(i), shift, modified);
+        frame(&mut app, SIZE);
+        assert_eq!((picked(&app).as_str(), local(&app, "opened")), (keys, &Value::Null));
+    }
+    for list in ["s2", "s1"] {
+        click(&mut app, SIZE, "view:query_row", &format!("{list}/0/row/r2"));
+        assert_eq!((local(&app, "opened"), picked(&app).as_str()), (&json!("r2"), "r1 r4 r5"));
+        for (key, row) in [("ArrowDown", "r4"), ("ArrowUp", "r2")] {
+            assert!(app.query_key(key, &mut Vec::new()));
+            assert_eq!(app.plugin_views.queries[&format!("{list}/0")].focused.as_deref(), Some(row));
+        }
+        assert_eq!(search(&mut app), format!("{list}/1"));
+    }
+}
+
+#[test]
+fn arrow_keys_step_a_stage_that_shows_an_image_and_follow_a_click_on_it() {
+    let step = |value: &str| json!({"kind":"set_local","key":"step","value":value});
+    let stage = json!({"kind":"stage","images_expr":"$doc.rev","selection_list":"picks","on_prev":step("'prev'"),"on_next":step("'next'")});
+    let size = (1000.0, 1600.0);
+    let page = |layout: Value, images: Value| {
+        let mut sections = list(layout);
+        sections[0]["children"].as_array_mut().unwrap().push(stage.clone());
+        let mut app = catalog(sections, false);
+        app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"rev":images}}));
+        let mut items = rows(0..3);
+        items[0]["id"] = json!("album/step/next");
+        answer(&mut app, size, json!({"items":items,"total":3}));
+        app
+    };
+    let key = |app: &mut VfWebApp, key: &str| { frame(app, size); app.route_key_down(false, false, false, false, key.into(), "", "main"); };
+    for (images, menu, name, value) in [(vec![], None, "ArrowRight", Value::Null), (rows([1]), None, "ArrowRight", json!("next")),
+        (rows([1]), None, "ArrowLeft", json!("prev")), (rows([1]), Some("menu".to_owned()), "ArrowRight", Value::Null)] {
+        let mut app = page(json!({}), json!(images));
+        app.page_interaction.menu = menu;
+        key(&mut app, name);
+        assert_eq!((local(&app, "opened"), local(&app, "step")), (&Value::Null, &value), "{name}");
+    }
+    for part in ["view:stage_image", "view:stage_button"] {
+        let mut app = page(json!({"layout":{"kind":"justified_rows"},"selection_id":"picks"}), json!(rows([1])));
+        let scene = frame(&mut app, size).0;
+        click(&mut app, size, "view:media_cell", "s0/0/row/r1");
+        key(&mut app, "ArrowRight");
+        assert_eq!(app.plugin_views.queries["s0/0"].focused.as_deref(), Some("r2"));
+        assert_eq!(local(&app, "step"), &Value::Null, "the gallery has the keys");
+        press(&mut app, scene.hit_regions.iter().find(|hit| hit.action == part).unwrap().rect, false, false);
+        key(&mut app, "ArrowRight");
+        assert_eq!(local(&app, "step"), "next", "{part}");
+        for row in ["r1", "r2"] { app.toggle_query_selection(&format!("s0/0/row/{row}")); }
+        app.page_interaction.query_focus = None;
+        key(&mut app, "ArrowLeft");
+        assert_eq!(local(&app, "step"), "next", "a comparison has no current image");
+    }
+}

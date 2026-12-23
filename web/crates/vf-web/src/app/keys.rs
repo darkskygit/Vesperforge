@@ -267,7 +267,7 @@ impl VfWebApp {
                 }
                 return (true, intents);
             }
-            if self.query_key(&key, &mut intents) { return (true, intents); }
+            if !shift && self.step_stage(&key, &mut intents) || self.query_key(&key, &mut intents) { return (true, intents); }
             if key == "Tab" && self.move_page_focus(shift).is_some() {
                 return (true, intents);
             }

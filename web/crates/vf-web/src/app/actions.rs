@@ -790,7 +790,8 @@ impl VfWebApp {
             "view:picker_retry" => self.retry_query(payload),
             "view:query_row" => {
                 self.commit_page_edit(false, intents);
-                self.activate_query_row(payload, intents);
+                if self.picks_rows(payload) { self.select_query_pointer(payload, self.last_shift_down); }
+                else { self.activate_query_row(payload, intents); }
             }
             "view:query_group" => self.toggle_query_group(payload),
             "view:stage_button" => {
@@ -798,15 +799,14 @@ impl VfWebApp {
                     && self.page_frame.stages.contains_key(id)
                 {
                     self.page_interaction.stage_focus = Some(id.into());
+                    self.page_interaction.query_focus = None;
                     let stage = self.page_interaction.stages.entry(id.into()).or_default();
                     stage.toggle(button);
                 }
             }
             "view:query_select" => self.select_query_pointer(payload, self.last_shift_down),
             "view:media_cell" => {
-                let range = self.last_shift_down && payload.split_once("/row/")
-                    .is_some_and(|(id, _)| self.page_frame.batch_lists.contains(id));
-                if !range && self.page_action(payload).is_some() { self.activate_query_row(payload, intents); }
+                if !self.picks_rows(payload) && self.page_action(payload).is_some() { self.activate_query_row(payload, intents); }
                 else { self.select_query_pointer(payload, self.last_shift_down); }
             }
             "view:query_clear" => self.clear_query_selection(payload),
@@ -859,6 +859,7 @@ impl VfWebApp {
                 }
             }
             "view:image" => self.open_plugin_image(payload),
+            "view:button" if !self.cell_button_ready(payload) => {}
             "view:button" | "view:compose_new" => {
                 self.commit_page_edit(false, intents);
                 let button = self.page_action(payload);
@@ -866,6 +867,8 @@ impl VfWebApp {
                     self.page_interaction.escape();
                 }
                 if let Some(button) = button {
+                    // A call keeps its rows selected until it succeeds.
+                    let batch = payload.split_once("/selection/").filter(|_| !button.action.is_invoke());
                     let edit_pending = self.plugin_views.pending.as_ref().is_some_and(|(call, _)| call.instance == button.instance_id)
                         || self.plugin_views.coalesced_next.as_ref().is_some_and(|call| call.instance == button.instance_id);
                     if matches!(button.action, ViewAction::Run { .. }) && edit_pending {
@@ -873,7 +876,7 @@ impl VfWebApp {
                     } else {
                         self.activate_view_action_in(button, action == "view:compose_new", false, intents);
                     }
-                    if let Some((list, _)) = payload.split_once("/selection/") { self.clear_query_selection(list); }
+                    if let Some((list, _)) = batch { self.clear_query_selection(list); }
                 }
             }
             "card:focus" => {
@@ -2383,6 +2386,12 @@ impl VfWebApp {
         true
     }
 
+    /// Whether the held keys turn a click on a row into a selection.
+    fn picks_rows(&self, payload: &str) -> bool {
+        (self.last_shift_down || self.last_mod_down) && payload.split_once("/row/")
+            .is_some_and(|(id, _)| self.page_frame.batch_lists.contains(id))
+    }
+
     pub(super) fn page_action(&self, id: &str) -> Option<ViewButtonAction> {
         self.page_frame.actions.iter().find(|action| action.id == id).cloned()
     }
@@ -2503,13 +2512,15 @@ impl VfWebApp {
                         Some(OpenTarget::Page { id, param: Some(expr) }) => view_text(&expr, &ctx).map(|p| (id, Some(p))),
                         _ => None,
                     };
+                    let selection = act.id.split_once("/selection/").and_then(|(list, _)| Some((self.plugin_views.queries.get(list)?.generation,
+                        serde_json::from_value(act.item.as_ref()?["keys"].clone()).ok()?))).unwrap_or_default();
                     let label = act.button_label.as_deref().unwrap_or("Confirm").to_owned();
                     let verb = act.button_label.as_deref().unwrap_or("Change");
                     let session = if self.global.route.is_some() { String::new() } else { session };
                     let call = super::plugin_pages::Invocation { session, plugin_title: act.plugin_title,
                         plugin: act.plugin_id, op: self.state.next_op_id(), tool, args, label,
                         title: format!("{verb} {}?", act.target_title), action: act.id, instance: act.instance_id,
-                        then_open };
+                        then_open, selection };
                     if self.plugin_views.pending.is_some() || (coalesce && self.plugin_views.confirmation.is_some()) {
                         self.plugin_views.coalesced_next = Some(call);
                     } else {

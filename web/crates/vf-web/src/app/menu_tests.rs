@@ -38,7 +38,7 @@ fn labels(app: &VfWebApp) -> Vec<String> {
 }
 
 fn right_click(app: &mut VfWebApp, (x, y): (f32, f32)) -> Vec<ClientIntent> {
-    let mut intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 2, touch: false });
+    let mut intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 2, touch: false });
     intents.extend(app.dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: false }));
     intents
 }
@@ -108,13 +108,13 @@ fn a_right_click_keeps_the_selection_and_offers_only_copy_over_it() {
     let mut app = markdown_app();
     let message = region(&app, ContextKind::Message);
     let (x, y) = (message.x + 2.0, message.y + 8.0);
-    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 2, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 2, shift: false, mod_primary: false, button: 0, touch: false });
     app.dispatch_ui_event(UiEvent::PointerUp { x, y });
     let selected = app.selection.selected_text();
     assert!(app.selection.has_selection() && !selected.is_empty(), "a double click selects a word");
 
     // The press of the right button neither clears the selection nor acts on the reply.
-    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 2, touch: false });
+    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 2, touch: false });
     assert!(intents.is_empty() && app.selection.has_selection());
     app.dispatch_ui_event(UiEvent::ContextMenu { x, y, touch: false });
     assert_eq!(labels(&app), vec!["Copy"]);
@@ -166,7 +166,7 @@ fn turn_detail_context_copy_keeps_the_dragged_selection() {
     let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let (x, y) = (x + 0.1, y + 10.0);
     let end = (last_x + measure.measure_width("check line 002", size, mono, vf_gpui::scene::FontWeight::Regular) - 0.1, last_y + 10.0);
-    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     app.dispatch_ui_event(UiEvent::PointerMove { x: end.0, y: end.1 });
     app.dispatch_ui_event(UiEvent::PointerUp { x: end.0, y: end.1 });
     let selected = "check line 001\ncheck line 002";
@@ -178,7 +178,7 @@ fn turn_detail_context_copy_keeps_the_dragged_selection() {
     assert_eq!(app.detail_selection.selected_text(), selected, "opening Copy keeps the selection");
 
     let (x, y) = hit_center(&app, "ctx:item");
-    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     app.dispatch_ui_event(UiEvent::PointerUp { x, y });
     app.render_frame(W, H, 1.0);
     assert_eq!(intents, [ClientIntent::CopyText { text: selected.to_owned() }]);
@@ -215,7 +215,7 @@ fn context_areas_stay_out_of_the_hit_regions() {
     let mut app = markdown_app();
     let message = region(&app, ContextKind::Message);
     let (x, y) = (message.x + 2.0, message.y + 8.0);
-    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     app.dispatch_ui_event(UiEvent::PointerMove { x: x + 60.0, y });
     app.dispatch_ui_event(UiEvent::PointerUp { x: x + 60.0, y });
     assert!(app.selection.has_selection(), "the context area blocked a text drag");
@@ -418,7 +418,7 @@ fn the_menu_over_the_viewer_takes_its_keys_and_presses_before_the_viewer() {
     assert!(handled && app.context_menu.is_none() && app.viewer.is_open(), "Esc closes the menu, not the viewer");
 
     open(&mut app);
-    app.dispatch_ui_event(UiEvent::PointerDown { x: image.0, y: image.1, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x: image.0, y: image.1, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     assert!(app.context_menu.is_none() && app.viewer.is_open(), "a press on the image closes only the menu");
 }
 

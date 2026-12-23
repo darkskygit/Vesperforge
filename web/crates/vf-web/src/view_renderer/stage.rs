@@ -34,10 +34,10 @@ impl Default for StageState {
 }
 
 impl StageState {
-    pub fn zoomed(&self) -> bool { self.zoom > 1.0 || self.actual }
+    pub fn zoomed(&self) -> bool { self.actual || self.zoom != 1.0 }
 
     pub fn scale(&self, cell: ImageGeometry, dpr: f32) -> f32 {
-        if self.actual { (1.0 / (cell.fit_scale * dpr)).clamp(1.0, 16.0) } else { self.zoom }
+        if self.actual { cell.actual_zoom(dpr) } else { self.zoom }
     }
 
     pub fn toggle_zoom(&mut self) {
@@ -50,7 +50,8 @@ impl StageState {
         if !delta.is_finite() || delta == 0.0 { return; }
         let scale = self.scale(cell, dpr);
         let old = cell.image(scale, self.pan);
-        let zoom = (scale * (-delta * 0.002).exp()).clamp(1.0, 16.0);
+        let actual = cell.actual_zoom(dpr);
+        let zoom = (scale * (-delta * 0.002).exp()).clamp(actual.min(1.0), actual.max(16.0));
         let new = cell.image(zoom, (0.0, 0.0));
         let (ox, oy) = cell.overflow(zoom);
         let scale = zoom / scale;
@@ -142,22 +143,26 @@ impl Draw<'_, '_> {
     }
 
     pub(super) fn stage(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>) -> f32 {
-        let ViewNode::Stage { images_expr, selection_list, mode, overlay, on_select, .. } = node else { unreachable!() };
+        let ViewNode::Stage { images_expr, selection_list, mode, overlay, on_select, on_prev, on_next, .. } = node else { unreachable!() };
         let data = self.value(images_expr, item);
         let descriptor = |row: &Value| row["hash"].as_str().map(str::trim).is_some_and(|hash| !hash.is_empty());
         let mut images: Vec<_> = selection_list.as_deref().and_then(|id| self.queries?.values().find(|page| page.selection_id() == Some(id))).into_iter()
-            .flat_map(|page| {
-                let mut indices: Vec<_> = page.selected.iter().filter_map(|key| page.indices.get(key)).copied().collect();
-                indices.sort_unstable();
-                indices.into_iter().filter_map(|index| page.entries[index].item.as_ref())
-            })
+            .flat_map(|page| page.selected.iter().filter_map(|key| page.entries[*page.indices.get(key)?].item.as_ref()))
             .filter(|row| descriptor(row)).take(4).collect();
-        if images.len() < 2 {
+        let compares = images.len() >= 2;
+        if !compares {
             images = data.as_array().into_iter().flatten().filter(|row| descriptor(row)).take(4).collect();
         }
         let count = images.len();
         let samples = *mode == StageMode::Samples;
         let stage_id = format!("{}/{id}", self.instance);
+        // The compared images follow the selection, so no single image is current.
+        let steps = [("prev", on_prev), ("next", on_next)].map(|(step, action)| {
+            let id = format!("{stage_id}/step/{step}");
+            let action = action.as_ref().filter(|_| count > 0 && !compares)?;
+            self.bind(&id, action, item, Value::Null, None).then_some(id)
+        });
+        self.frame.stage_steps.push((stage_id.clone(), steps));
         let default = StageState::default();
         let state = self.page.interaction.stages.get(&stage_id).unwrap_or(&default);
         let bar = if self.touch() { 44.0 } else { 32.0 };
@@ -235,4 +240,27 @@ impl Draw<'_, '_> {
 fn label_text(measure: &dyn TextMeasurer, width: f32, row: &Value) -> String {
     crate::tokens::truncate_end(measure, row["label"].as_str().unwrap_or_default(), TypeRole::Meta.metrics().size,
         false, FontWeight::Regular, width)
+}
+
+#[test]
+fn actual_size_maps_one_image_pixel_to_one_device_pixel_and_zoom_continues_from_there() {
+    let cell = Rect::new(0.0, 0.0, 800.0, 600.0);
+    for (natural, dpr, zoom) in [((400.0, 300.0), 2.0, 0.25), ((1600.0, 1200.0), 2.0, 1.0), ((64_000.0, 48_000.0), 1.0, 80.0)] {
+        let geometry = ImageGeometry::fit(cell, natural);
+        let mut state = StageState::default();
+        state.toggle_zoom();
+        assert_eq!(state.scale(geometry, dpr), zoom);
+        assert_eq!(geometry.size(zoom).0 * dpr, natural.0);
+        assert!(state.zoomed());
+        state.wheel(geometry, dpr, 400.0, 300.0, -10.0);
+        assert!((state.scale(geometry, dpr) / zoom - 0.02_f32.exp()).abs() < 1e-3 || zoom > 16.0);
+        for _ in 0..80 { state.wheel(geometry, dpr, 400.0, 300.0, 400.0); }
+        assert_eq!(state.scale(geometry, dpr), zoom.min(1.0));
+        state = StageState::default();
+        for _ in 0..80 { state.wheel(geometry, dpr, 400.0, 300.0, -400.0); }
+        assert_eq!(state.scale(geometry, dpr), zoom.max(16.0));
+    }
+    for (natural, dpr) in [((800.0, 600.0), 0.0), ((800.0, 600.0), f32::NAN), ((f32::MAX, 1.0), f32::MIN_POSITIVE)] {
+        assert_eq!(ImageGeometry::fit(cell, natural).actual_zoom(dpr), 1.0);
+    }
 }

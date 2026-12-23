@@ -435,7 +435,7 @@ level, appends objects and skips null. It enforces the same operation and collec
 as other expressions.
 
 A collection `query` runs a read tool without confirmation and keeps its cursor pages
-in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. Changing filters or dispatching a batch action clears the selection.
+in the initiating window. Refreshes preserve the current item key. Refreshes and group folds preserve batch selection. A change of the query arguments starts over at the first page without the old rows, focus or selection. Empty pages that carry a `next_cursor` continue on their own up to eight in a row, then the list shows a Load more button. A refresh starts the count again. Batch keys follow the order of the list. A batch tool call clears the selection when it succeeds and keeps it when it is cancelled or fails. Other batch actions clear it at once.
 
 A `picker` queries only while open and sends `q`, `limit: 50`, optional `group` and `cursor`.
 The reply supplies `items` and `total` and can include `pinned_selected`, `groups` with counts and `next_cursor`.
@@ -455,6 +455,7 @@ The divider takes its own drag, and a double tap switches between Fit and 100%.
 In `samples` mode each labelled cell can dispatch `on_select` with its row as `$item` and its ID as
 `$local.value`. A stage can name a collection's `selection_id` in `selection_list` to compare up to
 four selected images in collection order whenever the collection has at least two.
+`on_prev` and `on_next` run on `←` and `→` while the stage has the keys, shows an image and does not compare a selection. At 100% one image pixel covers one device pixel at any image size, and the wheel zooms on from there.
 
 An `aspect_box` evaluates `width_expr` and `height_expr` and fits their aspect ratio into its frame.
 Its `boxes_expr` yields objects with `id`, `x`, `y`, `w`, `h` in normalized coordinates, and optional
@@ -469,7 +470,7 @@ or a click action. The strip keeps cells at least 64 px high and separates group
 A `pending = true` row stays outside selection and can supply `progress_text` and a `task_id`
 with optional `slot_id` for cancellation. A `selection_id` or `selection_bar` enables selection.
 The strip allows four selected cells. The gallery pins headings, marks `starred` rows and supports
-Shift-click ranges. On refresh, `anchor_item_key` lets the tool include the visible item.
+Shift-click ranges. A gallery cell shows the first button of its template in a corner, and that button does not open the image. It is disabled while the list refreshes or after the refresh fails. A pending cell offers only its cancel button. On a refresh with the same arguments, `anchor_item_key` lets the tool include the visible item.
 
 An item template that declares `leading` reserves an icon slot in every row. The slot stays
 blank when the icon name is empty or unknown. `leading` accepts these icon names from `IconId::ALL`.
@@ -500,7 +501,7 @@ name and keeps its label for accessibility.
 
 A choice can declare static `options` or bind `options_source` to an array of objects with
 `value` and `label` strings and an optional `badge`. Dropdown menus can pin buttons at the
-bottom. Choice and number controls accept templated placeholders and can submit null when
+bottom with `footer_actions`, which take buttons that have an `action` and no `menu_actions`. Choice and number controls accept templated placeholders and can submit null when
 cleared. A number can display a `unit` and submit a number. An input with `mono` uses the
 monospace face in the page and during native editing. Inputs with `on_change` sync at 400 ms
 after editing pauses, outside IME composition. An in-flight UI call keeps at most one newer

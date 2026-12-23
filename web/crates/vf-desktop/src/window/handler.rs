@@ -270,6 +270,7 @@ impl ApplicationHandler<DesktopEvent> for DesktopApp {
                                     y,
                                     clicks,
                                     shift,
+                                    mod_primary: win.modifiers.super_key(),
                                     button: button_id,
                                     touch: false,
                                 })

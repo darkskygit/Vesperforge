@@ -2020,7 +2020,7 @@ mod selection_tests {
     }
 
     fn press(x: f32, y: f32) -> UiEvent {
-        UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false }
+        UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false }
     }
 
     #[test]

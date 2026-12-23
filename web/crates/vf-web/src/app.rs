@@ -218,6 +218,8 @@ pub enum UiEvent {
         #[serde(default)]
         shift: bool,
         #[serde(default)]
+        mod_primary: bool,
+        #[serde(default)]
         button: u8,
         #[serde(default)]
         touch: bool,
@@ -852,6 +854,7 @@ pub struct VfWebApp {
     pub mention_flash: Option<(String, usize, u64)>,
     pub deck_pulse_started_ms: Option<u64>,
     pub last_shift_down: bool,
+    pub(crate) last_mod_down: bool,
     pub apply_dialog: Option<crate::inspector::ApplyPreflightDialog>,
     pub archive_worktree_dialog: Option<crate::inspector::ArchiveWorktreeDialog>,
     pub irreversible_revert_dialog: Option<crate::inspector::IrreversibleRevertDialog>,
@@ -1185,6 +1188,7 @@ impl VfWebApp {
             mention_flash: None,
             deck_pulse_started_ms: None,
             last_shift_down: false,
+            last_mod_down: false,
             apply_dialog: None,
             archive_worktree_dialog: None,
             irreversible_revert_dialog: None,
@@ -4585,7 +4589,7 @@ impl VfWebApp {
         }
         let hit = self.pointer_hit(x, y, true);
         (touch.pressed.as_deref() == hit.map(|h| h.id.as_str())).then_some(UiEvent::PointerDown {
-            x, y, clicks: touch.clicks, shift: false, button: 0, touch: true,
+            x, y, clicks: touch.clicks, shift: false, mod_primary: false, button: 0, touch: true,
         })
     }
 
@@ -4691,6 +4695,7 @@ impl VfWebApp {
                 y,
                 clicks,
                 shift,
+                mod_primary,
                 button,
                 touch,
             } => {
@@ -4703,6 +4708,7 @@ impl VfWebApp {
                     self.sessions.hovered_row = None;
                 }
                 self.last_shift_down = shift;
+                self.last_mod_down = mod_primary;
                 // Only the primary button presses. A right click acts through `ContextMenu`, so
                 // it neither clears the selection nor runs the action under it.
                 if button != 0 {
@@ -4797,7 +4803,7 @@ impl VfWebApp {
                 }
             }
             UiEvent::TouchStart { x, y, clicks } => {
-                let press = UiEvent::PointerDown { x, y, clicks, shift: false, button: 0, touch: true };
+                let press = UiEvent::PointerDown { x, y, clicks, shift: false, mod_primary: false, button: 0, touch: true };
                 if !self.viewer_pointer(&press) && !self.stage_pointer(&press) && !self.start_page_slide(x, y, &mut intents) {
                     self.touch_start(x, y, clicks);
                 }
@@ -5992,6 +5998,7 @@ impl VfWebApp {
         let Some(frame) = self.page_frame.stages.get(&id) else { return false; };
         let Some(&cell) = frame.cells.get(index) else { return false; };
         self.page_interaction.stage_focus = Some(id.clone());
+        if wheel.is_none() { self.page_interaction.query_focus = None; }
         let state = self.page_interaction.stages.entry(id.clone()).or_default();
         if let Some(delta) = wheel {
             let container = self.scroll_router_regions.iter().rev().find(|region| region.rect.contains(x, y));

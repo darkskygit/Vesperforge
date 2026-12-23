@@ -518,6 +518,10 @@ pub enum ViewNode {
         mode: StageMode,
         overlay: Option<AspectBoxSpec>,
         on_select: Option<ViewAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_prev: Option<ViewAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_next: Option<ViewAction>,
         when: Option<String>,
     },
     AspectBox {
@@ -963,9 +967,11 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             binding(value, "value")?;
         }
         ViewNode::SegmentedText { segments, .. } => binding(segments, "segments")?,
-        ViewNode::Stage { images_expr, overlay, on_select, .. } => {
+        ViewNode::Stage { images_expr, overlay, on_select, on_prev, on_next, .. } => {
             binding(images_expr, "images_expr")?;
-            if let Some(on_select) = on_select { action(on_select, "on_select")?; }
+            for (entry, field) in [(on_select, "on_select"), (on_prev, "on_prev"), (on_next, "on_next")] {
+                if let Some(entry) = entry { action(entry, field)?; }
+            }
             if let Some(boxes) = overlay {
                 binding(&boxes.width_expr, "overlay/width_expr")?;
                 binding(&boxes.height_expr, "overlay/height_expr")?;
@@ -1017,6 +1023,10 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             }
             text(placeholder.as_deref(), "placeholder")?;
             check_controls(footer_actions, &format!("{path}/footer_actions"), &["button"], depth + 1, counts, tools)?;
+            if let Some(i) = footer_actions.iter().position(|node|
+                !matches!(node, ViewNode::Button { action: Some(_), menu_actions, .. } if menu_actions.is_empty())) {
+                return Err(invalid(&format!("{path}/footer_actions/{i}"), "expected a button with an action and no menu"));
+            }
             action(on_change, "on_change")?;
         }
         ViewNode::TagGroup { value, options_source, on_change, group_action, add_action, .. } => {
@@ -1322,6 +1332,9 @@ mod tests {
             ("/sidebar/0/templates/1/notice/when", json!("(")),
             ("/sidebar/0/templates/1/control/placeholder", json!("{(")),
             ("/sidebar/0/templates/1/control/footer_actions", json!([{"kind":"section"}])),
+            ("/sidebar/0/templates/1/control/footer_actions", json!([{"kind":"button","label":"More","menu_actions":[{"label":"Reset","action":set}]}])),
+            ("/sidebar/0/templates/1/control/footer_actions", json!([{"kind":"button","label":"More","action":set,"menu_actions":[{"label":"Reset","action":set}]}])),
+            ("/sections/0/children", json!([{"kind":"stage","images_expr":"$doc.rows","on_prev":set,"on_next":{"kind":"set_local","key":" "}}])),
             ("/footer/primary", json!({"kind":"section"})),
         ] {
             let slot = wire.pointer_mut(pointer).unwrap();

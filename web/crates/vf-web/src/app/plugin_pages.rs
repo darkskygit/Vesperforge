@@ -11,6 +11,8 @@ use crate::{
     view_renderer::{ViewButtonAction, document, instance},
 };
 
+#[cfg(test)]
+mod collection_tests;
 mod query;
 pub(crate) use query::{QueryPage, QueryPlan};
 
@@ -40,6 +42,9 @@ pub(crate) struct Invocation {
     pub action: String,
     pub instance: String,
     pub then_open: Option<(String, Option<String>)>,
+    /// The filters of the list and the rows a batch action sent. The rows leave the selection once the call succeeds.
+    #[serde(default)]
+    pub selection: (u64, Vec<String>),
 }
 
 impl Invocation {
@@ -66,6 +71,8 @@ struct ReceiptPage {
 #[derive(Default)]
 pub(crate) struct PluginViewStore {
     pub(crate) queries: BTreeMap<String, QueryPage>,
+    /// Counts the filters that lists had.
+    generation: u64,
     query_address: Option<(String, String, String)>,
     /// The request in flight, the patches since it left, and whether it reads tasks.
     loading: BTreeMap<String, (String, PluginViewPatch, bool)>,
@@ -465,6 +472,7 @@ impl VfWebApp {
                     self.state.toast = Some(ToastMessage { text, tone: ToastTone::Danger });
                 } else {
                     self.arm_plugin_undo(&call, &payload);
+                    self.settle_batch(&call);
                     if let Some((view_id, param)) = call.then_open {
                         let current = match &self.global.route {
                             Some(crate::global_stage::GlobalRoute::Page { plugin: active, view, param })
@@ -506,7 +514,7 @@ impl VfWebApp {
         let Ok(undo) = serde_json::from_value::<vf_harness_proto::view::ViewUndo>(reply["undo"].clone()) else { return };
         if undo.label.trim().is_empty() || undo.tool.trim().is_empty() { return; }
         let inverse = Invocation {
-            tool: undo.tool, args: Value::Object(undo.args), then_open: None,
+            tool: undo.tool, args: Value::Object(undo.args), then_open: None, selection: Default::default(),
             label: "Undo".into(), title: undo.label.clone(), ..call.clone()
         };
         self.undo_toast = Some(super::UndoToast {
@@ -636,7 +644,7 @@ mod tests {
             app.plugin_views.pending = Some((Invocation {
                 session: String::new(), plugin: "home".into(), op: "change".into(), tool: "level.set".into(),
                 args: json!({"level": 2}), title: "Level".into(), label: "Set".into(), plugin_title: "Home".into(),
-                action: "s0/a0".into(), instance: "home/settings/".into(), then_open: None,
+                action: "s0/a0".into(), instance: "home/settings/".into(), then_open: None, selection: Default::default(),
             }, false));
             let payload = json!({"undo":{"label":"Level changed","tool":"level.set","args":{"level":1}}});
             app.dispatch_ui_event(UiEvent::PluginReply { kind: PluginRequest::UiCall, plugin_id: "home".into(),

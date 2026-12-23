@@ -183,6 +183,8 @@ impl PageRunPhase {
 #[derive(Default)]
 pub(crate) struct PageFrame {
     pub stages: BTreeMap<String, StageFrame>,
+    /// The IDs of the previous and next action of each stage. A stage that shows no single image has none.
+    pub stage_steps: Vec<(String, [Option<String>; 2])>,
     pub strips: Vec<(String, Rect, f32, f32)>,
     pub picker_popup: Option<Rect>,
     pub picker_scroll: Option<(Rect, f32)>,
@@ -346,7 +348,7 @@ fn interaction_matches(k: &InteractionSnap, i: &PageInteraction) -> bool {
 
 fn clone_page_frame(s: &PageFrame) -> PageFrame {
     PageFrame {
-        stages: BTreeMap::new(), strips: Vec::new(),
+        stages: BTreeMap::new(), stage_steps: Vec::new(), strips: Vec::new(),
         picker_popup: None, picker_scroll: None, picker_group_scroll: None, picker_multiple: false,
         scroll_target: None, scroll_expand: None,
         queries: Vec::new(), collection_viewports: BTreeMap::new(),
@@ -653,7 +655,7 @@ enum ControlPlacement {
     Menu,
     Notice,
     PairedNumber,
-    Tile { selected: bool },
+    Tile { selected: bool, enabled: bool },
 }
 
 const NUMBER_WIDTH: f32 = 72.0;
@@ -2056,7 +2058,7 @@ impl Draw<'_, '_> {
         let origin = origin.as_deref().map_or(String::new(), |s| self.text(s, item));
         let changed = self.test(modified.as_deref(), item, false);
         let mark = if !changed { 0.0 } else if on_reset.is_some() { crate::tokens::pointer_size(20.0, touch) } else { 20.0 };
-        let mark = ui::row::list_row(self.scene, self.pal, self.measure, rect, hit,
+        let (mark, mark_cy) = ui::row::list_row(self.scene, self.pal, self.measure, rect, hit,
             ui::row::ListRow { title: &title, origin: &origin, title_tip: Some(id), subtitle: &subtitle, progress, progress_text: &progress_text,
                 inactive: matches!(dot, Some(StatusDot::Inactive)) || self.test(muted.as_deref(), item, false), leading, detail: None, process_count: None,
                 value: &value, value_tm: item_value_metrics(&value), status: None, trailing: None,
@@ -2065,7 +2067,7 @@ impl Draw<'_, '_> {
             let reset_id = format!("{id}/reset");
             let reset = scroll_hit_visible(touch, self.body, mark)
                 && on_reset.as_ref().is_some_and(|reset| self.bind(&reset_id, reset, item, Value::Null, None));
-            ui::row::workbench_modified(self.scene, self.pal, mark, mark.y + mark.h * 0.5, reset.then_some(reset_id.as_str()));
+            ui::row::workbench_modified(self.scene, self.pal, mark, mark_cy, reset.then_some(reset_id.as_str()));
         }
         self.control_menu(Rect { x: rect.right() - menu_w + 4.0, w: menu_w - 4.0, ..rect },
             &menu_id, menu, item, Some(IconId::More), false);
@@ -2105,11 +2107,12 @@ impl Draw<'_, '_> {
 
     fn tile(&mut self, node: &ViewNode, image: Rect, id: &str, item: &Value, cover: bool, any_selected: bool) -> f32 {
         let ViewNode::Item { title, subtitle, image: hash, action, actions, status, leading, progress,
-            progress_text, value, selected, muted, locked, origin, status_text, menu_actions, notice, .. } = node else { return 0.0 };
+            progress_text, value, selected, muted, locked, origin, status_text, menu_actions, notice, modified, on_reset, .. } = node else { return 0.0 };
         let item = Some(item);
         let touch = self.touch();
         let details = muted.is_some() || locked.is_some() || origin.is_some() || status_text.is_some()
             || !menu_actions.is_empty() || notice.is_some() || status.is_some() || progress.is_some() || progress_text.is_some() || value.is_some()
+            || modified.is_some() || on_reset.is_some()
             || actions.iter().any(|node| self.visible(node, item) && !matches!(node, ViewNode::Button { icon: Some(_), .. }));
         let caption_h = if details { self.item_height(node, image.w, item) } else { ui::row::TILE_CAPTION_H };
         let caption = Rect { y: image.bottom() + ui::row::TILE_CAPTION_GAP, h: caption_h, ..image };
@@ -2164,7 +2167,7 @@ impl Draw<'_, '_> {
                 };
                 if x >= image.x && y + target <= image.bottom() && x + target <= image.right() {
                     let rect = Rect::new(x, y, target, target);
-                    self.control_in(control, rect, &key, item, ControlPlacement::Tile { selected });
+                    self.control_in(control, rect, &key, item, ControlPlacement::Tile { selected, enabled: true });
                 }
             }
             if let Some(slot) = item.filter(|item| item["pending"] == true && item["task_id"].is_string() && !self.page.offline) {
@@ -2364,7 +2367,7 @@ impl Draw<'_, '_> {
         let cy = rect.y + rect.h * 0.5;
         let touch = self.touch();
         let target = ui::row::page_control_target(rect, touch);
-        let inactive = matches!(placement, ControlPlacement::Inactive);
+        let inactive = matches!(placement, ControlPlacement::Inactive | ControlPlacement::Tile { enabled: false, .. });
         let hittable = !inactive && (!self.in_scroll_column || scroll_hit_visible(touch, self.body, target));
         match node {
             ViewNode::Picker { .. } => self.picker_trigger(node, target, id, item, hittable,
@@ -2442,12 +2445,12 @@ impl Draw<'_, '_> {
                 if let Some(icon) = icon.as_deref().and_then(icon_named) {
                     let face = Rect::new(rect.x + (rect.w - 24.0) * 0.5, cy - 12.0, 24.0, 24.0);
                     let tile_pal;
-                    let pal = if let ControlPlacement::Tile { selected } = placement {
+                    let pal = if let ControlPlacement::Tile { selected, .. } = placement {
                         style.selected = selected;
                         tile_pal = ui::row::tile_action_plate(self.scene, pal, face, selected);
                         &tile_pal
                     } else { pal };
-                    let icon = (!matches!(placement, ControlPlacement::Tile { selected: false }) || icon != IconId::Check)
+                    let icon = (!matches!(placement, ControlPlacement::Tile { selected: false, .. }) || icon != IconId::Check)
                         .then_some(icon);
                     ui::button::page_icon_button(self.scene, pal, face, style, icon,
                         ButtonHit { target: Some(target), ..ButtonHit::new(action_name, id) }, &label);
@@ -2776,7 +2779,7 @@ mod tests {
         let (first, next, y) = (x(0.41), x(0.71), slider.rect.centered(1.0, 1.0).y);
         let instance = act.instance_id.clone();
         app.last_frame = Some(frame);
-        assert!(app.dispatch_ui_event(UiEvent::PointerDown { x: first, y, clicks: 1, shift: false, button: 0, touch: false }).is_empty());
+        assert!(app.dispatch_ui_event(UiEvent::PointerDown { x: first, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false }).is_empty());
         assert!(app.dispatch_ui_event(UiEvent::PointerMove { x: next, y }).is_empty());
         assert_eq!(app.page_interaction.drag.as_ref().map(|(_, value)| *value), Some(70.25));
         assert!(!app.state.local_states.contains_key(&instance));
@@ -4779,6 +4782,42 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_target_stays_inside_its_row_and_clear_of_the_link_icon() {
+        let act = json!({"kind":"set_local","key":"done"});
+        let row = |title: &str, value: &str| json!({"kind":"item","title":title,"subtitle":"Two sheets","value":value,"modified":"true","on_reset":act,
+            "action":{"kind":"open","target":{"kind":"url","href":"https://example.com"}}});
+        for (width, value) in [(390.0, "4"), (390.0, ""), (720.0, "4")] {
+            for title in ["A", "Paper", "Paper grain texture for the matte cover sheets of the autumn catalog, second edition with notes"] {
+                let view = section_view(json!([{"kind":"item","title":"Above","action":act}, row(title, value), {"kind":"item","title":"Below","action":act}]));
+                let scene = draw_at_width(&mut list_app(json!([])), view, false, width);
+                let reset = payload_rect(&scene, "view:button", "s0/1/reset");
+                let (above, below) = (payload_rect(&scene, "view:button", "s0/0"), payload_rect(&scene, "view:button", "s0/2"));
+                assert!(reset.y >= above.bottom() && reset.bottom() <= below.y, "{above:?} {reset:?} {below:?}");
+                let marker = Palette2026::light().marker.to_css();
+                let dot = scene.all_commands().find_map(|cmd| match cmd {
+                    DrawCommand::Dot { cx, cy, radius: r, color, .. } if *color == marker => Some(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0)), _ => None }).unwrap();
+                let icon = scene.all_commands().find_map(|cmd| match cmd {
+                    DrawCommand::Icon { id: IconId::External, rect, .. } => Some(*rect), _ => None }).unwrap();
+                assert!(reset.x > icon.right(), "{reset:?} {icon:?}");
+                assert_eq!(dot.y + dot.h * 0.5, icon.y + icon.h * 0.5, "the dot stays on the title line");
+                for (face, payload) in [(icon, "s0/1"), (reset, "s0/1/reset")] {
+                    let (x, y) = (face.x + face.w * 0.5, face.y + face.h * 0.5);
+                    let hit = scene.hit_regions.iter().rev().find(|hit| hit.rect.contains(x, y)).unwrap();
+                    assert_eq!(hit.payload, payload, "{width} {title}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_modified_tile_shows_its_reset_dot() {
+        let view = section_view(json!([{"kind":"list","layout":"tiles","source":"$doc.list","template":{"kind":"item","title":"{$item.title}",
+            "image":"{$item.hash}","modified":"$item.changed","on_reset":{"kind":"set_local","key":"done"}}}]));
+        let scene = draw_at_width(&mut list_app(json!([{"title":"Cover","hash":"ab","changed":true}, {"title":"Cover","hash":"cd","changed":false}])), view, false, 720.0);
+        assert!(scene.hit_regions.iter().filter(|hit| hit.payload.ends_with("/reset")).map(|hit| hit.payload.as_str()).eq(["s0/0/0/reset"]));
+    }
+
+    #[test]
     fn an_origin_without_room_for_a_word_moves_to_the_title_tooltip() {
         let measure = CachedTextMeasurer::new();
         let whole = measure.measure_width("from Matte preset", TypeRole::Meta.metrics().size, false, FontWeight::Regular);
@@ -4930,6 +4969,12 @@ mod tests {
             assert!(matches!(hits.as_slice(), [hit] if hit.payload == "s0/0" && hit.rect.w < 140.0), "{hits:?}");
             assert!((label(&scene) - half - 16.0).abs() <= 1.0, "{}", label(&scene));
             assert!(!scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Icon { id: IconId::ChevDown, .. })));
+            // A label narrower than a touch target widens it past the left edge of a flush column.
+            let narrow = section_view(json!([{"kind":"picker","trigger":"button","selected_label":"+","query":{"tool":"lookup"},
+                "on_select":{"kind":"set_local","key":"pick"}}]));
+            let flush = draw_page_in(&mut app, &narrow, false, width, Rect::new(0.0, 0.0, 200.0, 400.0), false, &CachedTextMeasurer::new());
+            let hit = payload_rect(&flush, "view:picker", "s0/0");
+            assert!(hit.x >= 0.0 && (width > 600.0 || hit.w >= 44.0), "{hit:?}");
             let dropdown = draw_at_width(&mut app, picker("dropdown"), false, width);
             assert_eq!(payload_rect(&dropdown, "view:picker", "s0/0").w, width - 32.0);
             let field = section_view(json!([{"kind":"field","label":"Layers","control":{"kind":"picker","trigger":"button",

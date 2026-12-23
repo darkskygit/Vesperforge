@@ -328,7 +328,7 @@ Flat list rows can show labels, settings, compact actions and notices. Each inde
 adds 14 px and a guide line. A label that cannot fit beside its control moves to the line above
 it. On touch, adjacent fields have 8 px between them. A collapsible section can show whole summary segments 12 px
 apart, open or closed, with a dot before each modified value.
-A modified field or item shows a neutral marker dot.
+A modified field, item or tile shows a neutral marker dot.
 The dot sits after the label without moving it or its control. When it resets the value, the
 dot uses a 20 px desktop target or a 44 px touch target. An unset number or choice shows
 its placeholder in muted text. Short choices fit as segments or inline pills, with an Options
@@ -342,10 +342,10 @@ the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`
 
 | Primitive | Placement and behavior |
 |---|---|
-| `section` | A page has one or more sections. A section may fold and can put up to three buttons, choices or toggles beside its heading. |
+| `section` | A page has one or more sections. A section may fold and can put up to four controls beside its heading. |
 | `list` | A section can contain a list of rows or tiles. The item template has a bound title. Lists can group by title and show an empty message. Tile images fit entirely in a square recess. A waiting image of a global task has a cancel button in its corner. |
-| `item` | A section or list can contain items with status, progress and trailing toggles, numbers, buttons or choices. The row target ends before them. A slider or two or more controls move to a second row on touch, or when they leave the title less than 120 px. That row starts at the title, sliders fill it, and trailing icon buttons and the More menu stay beside the title. A row can show a leading icon, a right-aligned value and a step count. The value uses sans, and a reading such as `02:18`, `3/5` or `60%` uses monospace. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
-| `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. Adjacent fields have 16 px between them. |
+| `item` | A section or list can contain items with status, progress and trailing toggles, numbers, buttons or choices. The row target ends before them. A slider or two or more controls move to a second row on touch, or when they leave the title less than 120 px. That row starts at the title, sliders fill it, and trailing icon buttons and the More menu stay beside the title. Rows of a query list have a fixed height and keep their controls on one line. A row can show a leading icon, a right-aligned value and a step count. The value uses sans, and a reading such as `02:18`, `3/5` or `60%` uses monospace. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
+| `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. On touch, adjacent fields have 8 px between them. |
 | `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
 | `toggle` | A switch shows a Boolean value. |
 | Plugin actions | Headers retain primary actions first and put the rest in the same row’s More menu. A split button has a separate menu trigger, with left-aligned rows. When a section runs out of room, buttons without a menu move to More before split buttons and choices. A button with only a menu shows one `…` target. A close icon in a notice stays at the top right beside the first line. A footer menu opens above its trigger. Menus use the height of the whole page, even from a fixed 44 px header. |
@@ -991,6 +991,7 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 |---|---|---|
 | `Esc` | Close the image viewer, close the top popover, return from turn details to session details, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
 | `←`, `→` | In the image viewer, show the previous or next image | Yes while the viewer is open |
+| `←`, `→` | Run the previous or next action of a plugin stage | Yes when the stage accepts keys |
 | `C` | Switch between cells and Wipe in a two-image plugin stage | Yes when the stage accepts keys |
 | `Esc` `Esc` | Open the tree at the last prompt when the presses are within 400 ms, the draft is empty, no run is active, and no run was stopped by `Esc` in the last second | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn (`↵` queues during a branch summary, and while an approval waits the first `↵` focuses `Deny and steer`). Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
@@ -1020,8 +1021,9 @@ Buttons omit shortcut keycaps when the primary pointer cannot hover. Keyboard sh
 | `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
 
 In a focused collection, `↑` and `↓` move focus, `Enter` opens the row, and `/` focuses search.
-The row checkbox and Space toggle batch selection. The batch bar shows the selection count and a clear button.
-Changing filters or dispatching a batch action clears it. Group folds and refreshes preserve it.
+`/` works before a collection has focus. It prefers the search field in the section of the focused collection, then one in the section or column of any collection. `↑` and `↓` skip headings and waiting rows. A click on a stage gives it the arrow keys.
+The row checkbox, Space and `Mod+Click` toggle batch selection. `Shift+Click` selects a range without headings and waiting rows, and a plain click opens the row. The batch bar shows the selection count and a clear button, and moves actions that do not fit into a More menu.
+Changing filters or completing a batch action clears it. A cancelled or failed action, group folds and refreshes preserve it.
 Batch actions receive the selected keys in `$item.keys`.
 In a picker, `/` focuses search, `↑` and `↓` move the highlight, and Enter picks the highlighted row.
 Escape closes the picker and returns focus to its trigger. Composition suspends search and selection.

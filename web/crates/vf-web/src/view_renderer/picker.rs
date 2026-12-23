@@ -53,6 +53,8 @@ impl Draw<'_, '_> {
         let label = self.picker_label(node, item);
         let open = self.page.interaction.picker.as_ref().is_some_and(|picker| picker.id == id);
         if *trigger == PickerTrigger::Button {
+            // A touch target can start left of the column that clips it.
+            let rect = Rect { x: rect.x.max(self.body.x), ..rect };
             let face = Rect { w: (rect.w - if modified { 10.0 } else { 0.0 }).max(0.0), ..rect };
             if modified { self.scene.dot(rect.right() - 4.0, rect.y + rect.h * 0.5, 3.0, self.pal.marker, 1.0, 0.0); }
             let style = ButtonKind::Ghost.style().disabled(!enabled);
@@ -94,7 +96,9 @@ impl Draw<'_, '_> {
         let search_h = if self.touch() { 44.0 } else { 32.0 };
         let search = Rect::new(popup.x + 8.0, popup.y + 8.0, (popup.w - 64.0).max(0.0), search_h);
         let list_top = search.bottom() + 8.0;
-        let list_h = (popup.bottom() - list_top - 28.0).max(0.0);
+        let retry = cache.is_some_and(|page| page.failed.is_some() || page.paused());
+        let status_h = if retry { crate::tokens::pointer_size(28.0, self.touch()) } else { 28.0 };
+        let list_h = (popup.bottom() - list_top - status_h).max(0.0);
         let preview_w = if side_preview { 240.0 } else { 0.0 };
         let preview_h = if !preview.is_empty() && !side_preview { list_h * 0.36 } else { 0.0 };
         let group_w = if two { 180.0 } else { 0.0 };
@@ -188,13 +192,14 @@ impl Draw<'_, '_> {
                 self.body = body;
                 self.scene.pop_clip();
             }
-            let status = Rect { x: popup.x + 12.0, y: popup.bottom() - 28.0, h: 28.0, ..popup };
-            if cache.failed.is_some() {
+            let status = Rect { x: popup.x + 12.0, y: popup.bottom() - status_h, h: status_h, ..popup };
+            if retry {
                 ui::hit(self.scene, status, "view:picker_retry", &cache_id);
             }
             let label = if cache.failed.is_some() { "Could not load items. Retry".into() }
-                else if let Some(total) = cache.total { format!("{total} items") }
-                else { "Loading…".into() };
+                else if cache.paused() { "No more items found yet. Load more".into() }
+                else if cache.searching() { "Loading…".into() }
+                else { format!("{} items", cache.total.unwrap_or_default()) };
             ui::row::section_header(self.scene, self.pal, status, &label);
         }
         self.frame.picker_multiple = *multiple;

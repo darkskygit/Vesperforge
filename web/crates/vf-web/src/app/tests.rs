@@ -257,7 +257,7 @@ fn disabled_buttons_dismiss_menus_according_to_the_hit_below() {
             "Send", ButtonHit::new("composer:send", ""));
         app.last_frame.as_mut().unwrap().hit_regions = scene.finish().hit_regions;
         let intents = app.dispatch_ui_event(UiEvent::PointerDown {
-            x: 60.0, y: 60.0, clicks: 1, shift: false, button: 0, touch: false,
+            x: 60.0, y: 60.0, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false,
         });
         assert!(intents.is_empty());
         assert_eq!(app.composer.model_menu_open, menu_stays_open, "{owner:?}");
@@ -284,7 +284,7 @@ fn disabled_buttons_without_tooltips_block_selection_and_only_dismiss_outside_me
     assert!(frame.tooltips.is_empty());
     app.last_frame.as_mut().unwrap().hit_regions = frame.hit_regions;
 
-    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     assert!(intents.is_empty());
     assert!(app.selection.has_selection());
     assert!(app.selection_pointer.is_none());
@@ -1586,7 +1586,7 @@ fn the_viewer_opens_from_a_prompt_thumbnail_steps_and_closes_with_escape() {
     let thumb = frame.scene.hit_regions.iter().find(|r| r.action == "viewer:open").map(|r| r.rect);
     let Some(thumb) = thumb else { panic!("the prompt shows its image as a thumbnail") };
     assert!((thumb.h - 64.0).abs() < 0.01 && thumb.w >= 48.0 && thumb.w <= 112.0);
-    app.dispatch_ui_event(UiEvent::PointerDown { x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0, touch: false });
+    app.dispatch_ui_event(UiEvent::PointerDown { x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false });
     assert!(app.viewer.is_open());
     app.now_ms += crate::tokens::M_MOVE;
     let frame = app.render_frame(1440.0, 900.0, 1.0);
@@ -3742,6 +3742,7 @@ fn tooltip_dispatch_ui_event_lifecycle() {
         y: 212.0,
         clicks: 1,
         shift: false,
+        mod_primary: false,
         button: 0,
         touch: false,
     });
@@ -8066,7 +8067,7 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
                     session: "session".into(), plugin: "studio".into(), op: "op".into(), tool: "delete".into(),
                     args: json!({}), title: "Delete recipe?".into(), label: "Delete".into(),
                     plugin_title: "Image Studio".into(), action: "delete".into(), instance: "studio/recipe/".into(),
-                    then_open: None,
+                    then_open: None, selection: Default::default(),
                 },
                 reason: "this action cannot be undone".into(), confirm_focused: false,
             });
@@ -10191,7 +10192,7 @@ fn tool_images_stay_visible_when_work_folds_and_the_viewer_closes_on_rewind() {
         vf_gpui::scene::DrawCommand::Text { text, .. } if text == "+2")));
     let thumb = frame.scene.hit_regions.iter().find(|r| r.payload == "6:3").unwrap().rect;
     app.dispatch_ui_event(UiEvent::PointerDown {
-        x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0, touch: false,
+        x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, mod_primary: false, button: 0, touch: false,
     });
     assert!(app.viewer.is_open());
     for index in [14, 15, 16, 11] {
@@ -11320,7 +11321,7 @@ fn invoke_then_open_ignores_stale_navigation_after_leaving_page() {
         title: "Compare strengths?".into(),
         action: "s0/a0".into(),
         instance: "image-studio/library/".into(),
-        then_open: Some(("create".into(), None)),
+        then_open: Some(("create".into(), None)), selection: Default::default(),
     };
     app.plugin_views.pending = Some((call, false));
     app.plugin_reply(
@@ -11351,7 +11352,7 @@ fn invoke_then_open_ignores_stale_navigation_after_leaving_page() {
         title: "Compare strengths?".into(),
         action: "s0/a0".into(),
         instance: "image-studio/library/".into(),
-        then_open: Some(("create".into(), None)),
+        then_open: Some(("create".into(), None)), selection: Default::default(),
     };
     app.plugin_views.pending = Some((call2, false));
     app.plugin_reply(
