@@ -2651,6 +2651,8 @@ struct RestorePrewarmCalls {
     uint64_t saved_trellis_exact_prefill;
     uint64_t saved_trellis_nax_prefill;
     uint64_t saved_trellis_nax_prefill_preunpack;
+    uint64_t saved_moe_w2_union;
+    uint64_t saved_moe_w2_compact;
     decltype(moe_gate_four_row_calls) saved_gate_four_row;
     decltype(moe_gate_single_pass_calls) saved_gate_single_pass;
     RestorePrewarmCalls() noexcept
@@ -2666,6 +2668,8 @@ struct RestorePrewarmCalls {
           saved_trellis_exact_prefill(trellis::exact_prefill_calls),
           saved_trellis_nax_prefill(trellis::nax_prefill_calls),
           saved_trellis_nax_prefill_preunpack(trellis::nax_prefill_preunpack_calls),
+          saved_moe_w2_union(moe_fused::w2_union_calls),
+          saved_moe_w2_compact(moe_fused::w2_compact_calls),
           saved_gate_four_row(moe_gate_four_row_calls),
           saved_gate_single_pass(moe_gate_single_pass_calls) {}
     ~RestorePrewarmCalls() noexcept {
@@ -2673,6 +2677,8 @@ struct RestorePrewarmCalls {
         row_exact_qmv::calls = saved_row_exact;
         shared_ffn::calls = saved_shared;
         moe_fused::calls = saved_moe_fused;
+        moe_fused::w2_union_calls = saved_moe_w2_union;
+        moe_fused::w2_compact_calls = saved_moe_w2_compact;
         trellis_moe::nax_launches = saved_trellis_moe_nax;
         trellis_moe::exact_prefill_calls = saved_trellis_moe_exact_prefill;
         trellis_moe::folded_calls = saved_trellis_moe_folded;
@@ -2989,6 +2995,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             }
         }
 
+        using MoeW13ShapeKey = std::tuple<int, int, int, int, int>;
         struct MoeW13Target {
             const Array* w1_w;
             const Array* w1_s;
@@ -2997,8 +3004,11 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             const Array* w3_s;
             const Array* w3_b;
             int bits;
+            int group_size;
             int k;
             int topk;
+            bool warm_single;
+            bool warm_batch;
         };
         struct Mxfp4MoeW13Target {
             const Array* w1_w;
@@ -3009,12 +3019,13 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             int topk;
             int experts;
         };
-        using W2ShapeKey = std::tuple<int, int, int>;
+        using W2ShapeKey = std::tuple<int, int, int, int>;
         struct MoeW2Target {
             const Array* w2_w;
             const Array* w2_s;
             const Array* w2_b;
             int bits;
+            int group_size;
             int inter;
             int topk;
         };
@@ -3025,7 +3036,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             int topk;
             int experts;
         };
-        std::map<ShapeKey, MoeW13Target> moe_w13_shapes;
+        std::map<MoeW13ShapeKey, MoeW13Target> moe_w13_shapes;
         std::map<W2ShapeKey, MoeW2Target> moe_w2_shapes;
         std::map<std::tuple<int, int, int>, Mxfp4MoeW13Target> mxfp4_moe_w13_shapes;
         std::map<std::pair<int, int>, Mxfp4MoeW2Target> mxfp4_moe_w2_shapes;
@@ -3048,15 +3059,20 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                     return;
                 }
                 const auto q1 = weights.quant(k1);
-                if (q1.group_size != 32 && q1.group_size != 64) {
+                if (!moe_fused::supported_affine_group(q1.group_size)) {
                     return;
                 }
                 const int k_in = w1_s.shape(2) * q1.group_size;
                 if (k_in < 512 || (k_in % 512) != 0) {
                     return;
                 }
-                const auto w13 = moe_fused::check_layout(
+                const auto w13_single = moe_fused::check_layout(
                     zeros_for(1, k_in), idx_for(1, topk), sw_for(1, topk), weights, ep);
+                const auto w13_batch = warm_moe_batch
+                    ? moe_fused::check_layout(
+                          zeros_for(4, k_in), idx_for(4, topk), sw_for(4, topk), weights, ep)
+                    : std::nullopt;
+                const auto& w13 = w13_single ? w13_single : w13_batch;
                 if (!w13) {
                     return;
                 }
@@ -3073,23 +3089,33 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
                 } else {
                     const auto& w1_b = weights.get(k1 + ".biases");
                     const auto& w3_b = weights.get(k3 + ".biases");
-                    moe_w13_shapes.try_emplace(
-                        ShapeKey{w13->bits, k_in, inter, topk},
-                        MoeW13Target{&w1_w, &w1_s, &w1_b, &w3_w, &w3_s, &w3_b, w13->bits, k_in, topk});
+                    auto [it, inserted] = moe_w13_shapes.try_emplace(
+                        MoeW13ShapeKey{w13->bits, w13->group_size, k_in, inter, topk},
+                        MoeW13Target{&w1_w, &w1_s, &w1_b, &w3_w, &w3_s, &w3_b,
+                                     w13->bits, w13->group_size, k_in, topk,
+                                     w13_single.has_value(), w13_batch.has_value()});
+                    if (!inserted) {
+                        it->second.warm_single = it->second.warm_single || w13_single.has_value();
+                        it->second.warm_batch = it->second.warm_batch || w13_batch.has_value();
+                    }
                 }
 
                 if (warm_moe_batch) {
                     const std::string k2 = ep + ".w2";
                     if (moe_fused::has_packed_affine(weights, k2)) {
                         const auto q2 = weights.quant(k2);
-                        if (q2.group_size == 64 && (q2.bits == 2 || q2.bits == 3) &&
-                            moe_fused::packed_affine_layout(weights, k2, experts, k_in, inter, q2.bits)) {
-                            const auto& w2_w = weights.get(k2 + ".weight");
-                            const auto& w2_s = weights.get(k2 + ".scales");
-                            const auto& w2_b = weights.get(k2 + ".biases");
-                            moe_w2_shapes.try_emplace(
-                                W2ShapeKey{q2.bits, inter, k_in},
-                                MoeW2Target{&w2_w, &w2_s, &w2_b, q2.bits, inter, topk});
+                        if (moe_fused::supported_affine_spec(q2.bits, q2.group_size, 4)) {
+                            const int w2_v = moe_fused::affine_values_per_thread(q2.bits, q2.group_size, inter);
+                            if (inter % w2_v == 0 && q2.group_size % w2_v == 0 &&
+                                moe_fused::packed_affine_layout(
+                                    weights, k2, experts, k_in, inter, q2.bits, q2.group_size)) {
+                                const auto& w2_w = weights.get(k2 + ".weight");
+                                const auto& w2_s = weights.get(k2 + ".scales");
+                                const auto& w2_b = weights.get(k2 + ".biases");
+                                moe_w2_shapes.try_emplace(
+                                    W2ShapeKey{q2.bits, q2.group_size, inter, k_in},
+                                    MoeW2Target{&w2_w, &w2_s, &w2_b, q2.bits, q2.group_size, inter, topk});
+                            }
                         }
                     } else if (moe_fused::has_packed_mxfp4(weights, k2)) {
                         const auto q2 = weights.quant(k2);
@@ -3164,19 +3190,21 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
         const bool use_moe_lut = moe_fused::moe_lut_enabled();
         for (const auto& entry : moe_w13_shapes) {
             const auto& target = entry.second;
-            roots.push_back(moe_fused::project_w13_swiglu_single(
-                zeros_for(1, target.k),
-                *target.w1_w, *target.w1_s, *target.w1_b,
-                *target.w3_w, *target.w3_s, *target.w3_b,
-                idx_for(1, target.topk), sw_for(1, target.topk),
-                target.bits, cfg.swiglu_limit, use_moe_lut));
-            if (warm_moe_batch) {
+            if (target.warm_single) {
+                roots.push_back(moe_fused::project_w13_swiglu_single(
+                    zeros_for(1, target.k),
+                    *target.w1_w, *target.w1_s, *target.w1_b,
+                    *target.w3_w, *target.w3_s, *target.w3_b,
+                    idx_for(1, target.topk), sw_for(1, target.topk),
+                    target.bits, cfg.swiglu_limit, use_moe_lut, target.group_size));
+            }
+            if (target.warm_batch) {
                 roots.push_back(moe_fused::project_w13_swiglu_union(
                     zeros_for(4, target.k),
                     *target.w1_w, *target.w1_s, *target.w1_b,
                     *target.w3_w, *target.w3_s, *target.w3_b,
                     sw_for(4, target.topk), union_table_for(target.topk),
-                    target.bits, cfg.swiglu_limit, use_moe_lut));
+                    target.bits, cfg.swiglu_limit, use_moe_lut, target.group_size));
             }
         }
         for (const auto& entry : moe_w2_shapes) {
@@ -3184,7 +3212,7 @@ DecodePrewarmStats prewarm_decode(const Model& model) {
             roots.push_back(moe_fused::project_w2_union(
                 wact_for(4, target.topk, target.inter),
                 *target.w2_w, *target.w2_s, *target.w2_b,
-                union_table_for(target.topk), target.bits, use_moe_lut));
+                union_table_for(target.topk), target.bits, use_moe_lut, target.group_size));
         }
         for (const auto& entry : mxfp4_moe_w13_shapes) {
             const auto& target = entry.second;

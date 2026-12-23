@@ -1137,7 +1137,10 @@ void ds_case(const DsBank& b, const std::string& ffn, uint64_t seed) {
     ds_layer(w, ffn, b, seed);
     const auto cfg = ds_config();
     const bool rotated = b.rotate_gate_up || b.rotate_down;
-    const bool fusable = (b.gu_bits == 2 || b.gu_bits == 3) && b.gu_group == 64 && !b.split;
+    const auto fusable_for = [&](int rows) {
+        return !b.split && rows <= ds::moe_fused::kMaxRows &&
+               ds::moe_fused::supported_affine_spec(b.gu_bits, b.gu_group, rows);
+    };
     uint64_t seen[2] = {};
     struct Run { int rows; bool exact; };
     for (const auto [rows, exact] : {Run{1, true}, Run{2, true}, Run{4, true}, Run{6, true}, Run{16, true},
@@ -1149,7 +1152,7 @@ void ds_case(const DsBank& b, const std::string& ffn, uint64_t seed) {
         mx::eval(out);
         const bool sorted = !exact && rows >= 64;
         const bool fused = ds::moe_fused::calls != before;
-        CHECK(fused == (!sorted && fusable && rows <= ds::moe_fused::kMaxRows), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
+        CHECK(fused == (!sorted && fusable_for(rows)), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
               fused ? "ran" : "did not run");
         const auto miss = mismatches(out, ds_reference(w, ffn, x, sel, sorted));
         CHECK(miss == 0, "%s %s rows %d: %" PRIu64 " elements differ", b.tag, ffn.c_str(), rows, miss);
