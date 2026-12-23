@@ -3544,16 +3544,22 @@ void test_fused_mixing_norm_sconv_zero_ulp() {
             fused_pf = forward_prefill(model, s0, prompt, vf::precision::exact, /*full_logits=*/true);
             const uint64_t c_rc_after_pf = mc_rms_scale_concat_bf16_calls;
             for (auto* sp : {&s1, &s2, &s3}) {
-                forward_prefill(model, *sp, std::span<const int32_t>(prompt).subspan(0, 8), vf::precision::exact);
+                Array sp_out = forward_prefill(
+                    model, *sp, std::span<const int32_t>(prompt).subspan(0, 8), vf::precision::exact);
+                mx::eval(sp_out);
             }
+            mx::synchronize();
+            const uint64_t c_rc_after_short_pf = mc_rms_scale_concat_bf16_calls;
             std::vector<Inkling2Session*> batch = {&s0, &s1, &s2, &s3};
             fused_dec = forward_decode_batch(model, batch, dec_toks, vf::precision::exact);
             mx::eval({fused_pf, fused_dec});
             mx::synchronize();
             check(c_rc_after_pf > c_rc,
                   "full trunk prefill rows=72 must dispatch mc_rms_scale_concat_bf16_metal");
-            check(mc_rms_scale_concat_bf16_calls == c_rc_after_pf,
-                  "short prefill and W=4 decode must not dispatch mc_rms_scale_concat_bf16_metal");
+            check(c_rc_after_short_pf > c_rc_after_pf,
+                  "short prefill rows=8 must dispatch mc_rms_scale_concat_bf16_metal");
+            check(mc_rms_scale_concat_bf16_calls > c_rc_after_short_pf,
+                  "W=4 decode must dispatch mc_rms_scale_concat_bf16_metal");
             check(block_attn_res_fused_calls > c_bar && mc_gate_mix_rms_norm_calls > c_mc &&
                       rms_norm_v2_fused_calls > c_rn && sconv_vec_calls > c_sc &&
                       gate_attn_vec_calls > c_ga,
@@ -3900,6 +3906,441 @@ void test_mc_rms_scale_concat_bf16_zero_ulp() {
     std::cout << "PASS: mc_rms_scale_concat_bf16_zero_ulp\n";
 }
 
+void test_mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp() {
+    check(mx::default_device() == mx::Device::gpu, "test requires Metal GPU default device");
+    const float eps = 1e-6f;
+    std::mt19937 rng(20261225u);
+
+    struct ScopedEnv {
+        std::string name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* env_name, const char* val) : name(env_name) {
+            if (const char* cur = std::getenv(name.c_str())) {
+                had_prev = true;
+                prev = cur;
+            }
+            if (val == nullptr) {
+                unsetenv(name.c_str());
+            } else {
+                setenv(name.c_str(), val, 1);
+            }
+        }
+        ~ScopedEnv() {
+            if (had_prev) {
+                setenv(name.c_str(), prev.c_str(), 1);
+            } else {
+                unsetenv(name.c_str());
+            }
+        }
+    };
+
+    struct ScopedDefaultDevice {
+        mx::Device prev;
+        explicit ScopedDefaultDevice(mx::Device next) : prev(mx::default_device()) {
+            mx::set_default_device(next);
+        }
+        ~ScopedDefaultDevice() {
+            mx::set_default_device(prev);
+        }
+    };
+
+    auto check_memcmp = [](const Array& a, const Array& b, const std::string& label) {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        check(ac.shape() == bc.shape() && ac.dtype() == bc.dtype() && ac.nbytes() == bc.nbytes(),
+              label + " shape/dtype/nbytes mismatch");
+        if (ac.nbytes() == 0) return;
+        check(std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0,
+              label + " memcmp != 0");
+    };
+
+    auto stock_mc_rms = [&](const Array& x, const Array& m) {
+        Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        Array mf = m.dtype() == mx::float32 ? m : mx::astype(m, mx::float32);
+        Array xi = unweighted_rms_inv_f32(xf, eps);
+        Array mi = unweighted_rms_inv_f32(mf, eps);
+        if (mx::default_device() == mx::Device::gpu) {
+            return mc_scale_concat_bf16_metal(xf, xi, mf, mi);
+        }
+        return mx::astype(mx::concatenate({xf * xi, mf * mi}, -1), mx::bfloat16);
+    };
+
+    auto stock_moe_wsum = [](const Array& y2, const Array& weights, const Array& ids,
+                             const std::optional<Array>& alpha) {
+        Array eff_weights = weights;
+        if (alpha.has_value()) {
+            eff_weights = eff_weights * mx::take(*alpha, ids, 0);
+        }
+        Array weighted = mx::astype(y2, mx::float32) * mx::expand_dims(eff_weights, -1);
+        return mx::astype(mx::sum(weighted, 1), mx::bfloat16);
+    };
+
+    auto make_ids = [&](int rows, int k, int n_exp) {
+        std::vector<uint32_t> data(static_cast<size_t>(rows) * k);
+        std::uniform_int_distribution<uint32_t> dist(0u, static_cast<uint32_t>(n_exp - 1));
+        for (auto& v : data) v = dist(rng);
+        return Array(data.data(), {rows, k}, mx::uint32);
+    };
+
+    // 1. uint16_t raw bit-pattern extreme value readback assertion for mc_rms_scale_concat
+    // (M=1,4) and moe_wsum_decode (T=1,4,16), plus dual qNaN payload order and K=2,4,7.
+    {
+        constexpr int d = 2304;
+        const std::vector<uint16_t> raw_bits = {0x7f7fu, 0x8000u, 0x0001u};
+        for (int rows : {1, 4}) {
+            std::vector<uint16_t> xb(static_cast<size_t>(rows) * d, 0x3f80u);
+            std::vector<uint16_t> mb(static_cast<size_t>(rows) * d, 0xbf00u);
+            for (int r = 0; r < rows; ++r) {
+                const size_t base = static_cast<size_t>(r) * d;
+                xb[base + 0] = raw_bits[0];
+                xb[base + 1] = raw_bits[1];
+                xb[base + 2] = raw_bits[2];
+                mb[base + 3] = raw_bits[0];
+                mb[base + 4] = raw_bits[1];
+                mb[base + 5] = raw_bits[2];
+            }
+            Array x_bf16(reinterpret_cast<const mx::bfloat16_t*>(xb.data()), {rows, d}, mx::bfloat16);
+            Array m_bf16(reinterpret_cast<const mx::bfloat16_t*>(mb.data()), {rows, d}, mx::bfloat16);
+            mx::eval({x_bf16, m_bf16});
+            const auto* x_raw = reinterpret_cast<const uint16_t*>(x_bf16.data<mx::bfloat16_t>());
+            const auto* m_raw = reinterpret_cast<const uint16_t*>(m_bf16.data<mx::bfloat16_t>());
+            check(x_raw[0] == 0x7f7fu && x_raw[1] == 0x8000u && x_raw[2] == 0x0001u,
+                  "mc_rms_scale_concat x raw uint16_t extreme bit patterns must round-trip");
+            check(m_raw[3] == 0x7f7fu && m_raw[4] == 0x8000u && m_raw[5] == 0x0001u,
+                  "mc_rms_scale_concat m raw uint16_t extreme bit patterns must round-trip");
+
+            ScopedEnv on("VESPERFORGE_INKLING2_FUSED_MIXING", nullptr);
+            const uint64_t before = mc_rms_scale_concat_bf16_calls;
+            Array got = mc_rms_scale_concat_bf16_metal(
+                mx::astype(x_bf16, mx::float32), mx::astype(m_bf16, mx::float32), eps);
+            check(mc_rms_scale_concat_bf16_calls == before + 1,
+                  "mc_rms_scale_concat extreme M=" + std::to_string(rows) + " must hit fused kernel");
+            check_memcmp(got, stock_mc_rms(mx::astype(x_bf16, mx::float32), mx::astype(m_bf16, mx::float32)),
+                         "mc_rms_scale_concat extreme raw bits M=" + std::to_string(rows));
+        }
+
+        constexpr int top_k = 8;
+        constexpr int n_exp = 128;
+        Array alpha = rand_f32({n_exp}, rng, 0.5f) + Array(0.5f, mx::float32);
+        mx::eval(alpha);
+        for (int t_len : {1, 4, 16}) {
+            std::vector<uint16_t> yb(static_cast<size_t>(t_len) * top_k * d, 0x3e00u);
+            for (int r = 0; r < t_len; ++r) {
+                const size_t base = static_cast<size_t>(r) * top_k * d;
+                yb[base + 0] = raw_bits[0];
+                yb[base + 1] = raw_bits[1];
+                yb[base + 2] = raw_bits[2];
+                yb[base + d + 1] = raw_bits[1];
+                // Distinct qNaN payloads in both orders to verify op(val, total) parity.
+                yb[base + 3] = 0x7fc1u;
+                yb[base + d + 3] = 0x7fe2u;
+                yb[base + 4] = 0x7fe2u;
+                yb[base + d + 4] = 0x7fc1u;
+            }
+            Array y2(reinterpret_cast<const mx::bfloat16_t*>(yb.data()), {t_len, top_k, d}, mx::bfloat16);
+            Array w = rand_f32({t_len, top_k}, rng, 0.25f);
+            Array ids = make_ids(t_len, top_k, n_exp);
+            mx::eval({y2, w, ids});
+            const auto* y_raw = reinterpret_cast<const uint16_t*>(y2.data<mx::bfloat16_t>());
+            check(y_raw[0] == 0x7f7fu && y_raw[1] == 0x8000u && y_raw[2] == 0x0001u &&
+                      y_raw[3] == 0x7fc1u && y_raw[d + 3] == 0x7fe2u &&
+                      y_raw[4] == 0x7fe2u && y_raw[d + 4] == 0x7fc1u,
+                  "moe_wsum_decode y2 raw uint16_t extreme and dual qNaN bits must round-trip");
+
+            ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+            for (bool with_alpha : {true, false}) {
+                const std::optional<Array> opt_a = with_alpha ? std::optional<Array>(alpha) : std::nullopt;
+                const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+                Array got = inkling2_moe_wsum_decode_metal(y2, w, ids, opt_a);
+                check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before + 1,
+                      "moe_wsum_decode extreme T=" + std::to_string(t_len) + " must hit fused kernel");
+                check_memcmp(got, stock_moe_wsum(y2, w, ids, opt_a),
+                             "moe_wsum_decode extreme and dual qNaN T=" + std::to_string(t_len) +
+                                 (with_alpha ? " alpha" : " no_alpha"));
+            }
+        }
+
+        // Positive boundary cases for T=1 with K=2, 4, 7 (<8 elements constant address space).
+        for (int k_small : {2, 4, 7}) {
+            Array y2_s = mx::astype(rand_f32({1, k_small, d}, rng, 1.0f), mx::bfloat16);
+            Array w_s = rand_f32({1, k_small}, rng, 0.5f);
+            Array ids_s = make_ids(1, k_small, n_exp);
+            mx::eval({y2_s, w_s, ids_s});
+            ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+            for (bool with_alpha : {true, false}) {
+                const std::optional<Array> opt_a = with_alpha ? std::optional<Array>(alpha) : std::nullopt;
+                const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+                Array got = inkling2_moe_wsum_decode_metal(y2_s, w_s, ids_s, opt_a);
+                check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before + 1,
+                      "moe_wsum_decode T=1 K=" + std::to_string(k_small) + " must hit fused kernel");
+                check_memcmp(got, stock_moe_wsum(y2_s, w_s, ids_s, opt_a),
+                             "moe_wsum_decode T=1 K=" + std::to_string(k_small) +
+                                 (with_alpha ? " alpha" : " no_alpha"));
+            }
+        }
+    }
+
+    // 2. qNaN physical poison pool hard reuse for mc_rms_scale_concat (M=4) and moe_wsum_decode (T=4).
+    {
+        constexpr int rows = 4;
+        constexpr int d = 2304;
+        Array x = rand_f32({rows, d}, rng, 1.0f);
+        Array m = rand_f32({rows, d}, rng, 1.0f);
+        mx::eval({x, m});
+        Array ref_mc = stock_mc_rms(x, m);
+        mx::eval(ref_mc);
+        mx::synchronize();
+        mx::clear_cache();
+
+        std::vector<const void*> mc_poison;
+        {
+            const std::vector<mx::bfloat16_t> nan_buf(
+                static_cast<size_t>(rows) * (static_cast<size_t>(d) * 2u),
+                mx::bfloat16_t(std::numeric_limits<float>::quiet_NaN()));
+            std::vector<Array> donors;
+            donors.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                donors.emplace_back(nan_buf.data(), mx::Shape{rows, d * 2}, mx::bfloat16);
+                mc_poison.push_back(donors.back().data<void>());
+            }
+        }
+        ScopedEnv on_mc("VESPERFORGE_INKLING2_FUSED_MIXING", nullptr);
+        const uint64_t mc_before = mc_rms_scale_concat_bf16_calls;
+        Array got_mc = mc_rms_scale_concat_bf16_metal(x, m, eps);
+        mx::eval(got_mc);
+        mx::synchronize();
+        check(mc_rms_scale_concat_bf16_calls == mc_before + 1,
+              "mc_rms_scale_concat M=4 poisoned pool test must hit fused kernel");
+        check(std::find(mc_poison.begin(), mc_poison.end(), got_mc.data<void>()) != mc_poison.end(),
+              "mc_rms_scale_concat M=4 output must reuse poisoned qNaN buffer pool address");
+        check_memcmp(got_mc, ref_mc, "mc_rms_scale_concat M=4 poisoned pool reuse");
+
+        constexpr int top_k = 8;
+        constexpr int n_exp = 128;
+        Array y2 = mx::astype(rand_f32({rows, top_k, d}, rng, 1.0f), mx::bfloat16);
+        Array w = rand_f32({rows, top_k}, rng, 0.5f);
+        Array ids = make_ids(rows, top_k, n_exp);
+        Array alpha = rand_f32({n_exp}, rng, 0.5f) + Array(0.5f, mx::float32);
+        mx::eval({y2, w, ids, alpha});
+        Array ref_moe = stock_moe_wsum(y2, w, ids, alpha);
+        mx::eval(ref_moe);
+        mx::synchronize();
+        mx::clear_cache();
+
+        std::vector<const void*> moe_poison;
+        {
+            const std::vector<mx::bfloat16_t> nan_buf(
+                static_cast<size_t>(rows) * static_cast<size_t>(d),
+                mx::bfloat16_t(std::numeric_limits<float>::quiet_NaN()));
+            std::vector<Array> donors;
+            donors.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                donors.emplace_back(nan_buf.data(), mx::Shape{rows, d}, mx::bfloat16);
+                moe_poison.push_back(donors.back().data<void>());
+            }
+        }
+        ScopedEnv on_moe("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+        const uint64_t moe_before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+        Array got_moe = inkling2_moe_wsum_decode_metal(y2, w, ids, alpha);
+        mx::eval(got_moe);
+        mx::synchronize();
+        check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == moe_before + 1,
+              "moe_wsum_decode poisoned pool test must hit fused kernel");
+        check(std::find(moe_poison.begin(), moe_poison.end(), got_moe.data<void>()) != moe_poison.end(),
+              "moe_wsum_decode T=4 output must reuse poisoned qNaN buffer pool address");
+        check_memcmp(got_moe, ref_moe, "moe_wsum_decode T=4 poisoned pool reuse");
+    }
+
+    // 3. Non-contiguous lazy slice with stride {1, 2} (strides()[1] == 2) for both operators.
+    {
+        constexpr int rows = 4;
+        constexpr int d = 2304;
+        Array base_x = rand_f32({rows, d * 2}, rng, 1.2f);
+        Array base_m = rand_f32({rows, d * 2}, rng, 1.2f);
+        mx::eval({base_x, base_m});
+        Array x_lazy = mx::slice(base_x, {0, 0}, {rows, d * 2}, {1, 2});
+        Array m_lazy = mx::slice(base_m, {0, 0}, {rows, d * 2}, {1, 2});
+        check(!x_lazy.is_available() && !m_lazy.is_available(),
+              "mc_rms_scale_concat stride-2 lazy slices must be unscheduled before dispatch");
+
+        ScopedEnv on_mc("VESPERFORGE_INKLING2_FUSED_MIXING", nullptr);
+        const uint64_t mc_before = mc_rms_scale_concat_bf16_calls;
+        Array got_mc = mc_rms_scale_concat_bf16_metal(x_lazy, m_lazy, eps);
+        mx::eval({got_mc, x_lazy, m_lazy});
+        check(mc_rms_scale_concat_bf16_calls == mc_before + 1,
+              "mc_rms_scale_concat stride-2 lazy slice must hit fused kernel");
+        check(!x_lazy.flags().row_contiguous && x_lazy.strides()[1] == 2 &&
+                  !m_lazy.flags().row_contiguous && m_lazy.strides()[1] == 2,
+              "mc_rms_scale_concat stride-2 lazy slices must preserve strides()[1] == 2");
+        check_memcmp(got_mc, stock_mc_rms(mx::contiguous(x_lazy), mx::contiguous(m_lazy)),
+                     "mc_rms_scale_concat stride-2 lazy slice parity");
+
+        constexpr int top_k = 8;
+        constexpr int n_exp = 128;
+        Array base_y2 = mx::astype(rand_f32({rows, top_k, d * 2}, rng, 1.2f), mx::bfloat16);
+        Array base_w = rand_f32({rows, top_k * 2}, rng, 0.5f);
+        Array base_ids = make_ids(rows, top_k * 2, n_exp);
+        Array base_alpha = rand_f32({n_exp * 2}, rng, 0.5f) + Array(0.5f, mx::float32);
+        mx::eval({base_y2, base_w, base_ids, base_alpha});
+
+        Array y2_lazy = mx::slice(base_y2, {0, 0, 0}, {rows, top_k, d * 2}, {1, 1, 2});
+        Array w_lazy = mx::slice(base_w, {0, 0}, {rows, top_k * 2}, {1, 2});
+        Array ids_lazy = mx::slice(base_ids, {0, 0}, {rows, top_k * 2}, {1, 2});
+        Array alpha_lazy = mx::slice(base_alpha, {0}, {n_exp * 2}, {2});
+        check(!y2_lazy.is_available() && !w_lazy.is_available() &&
+                  !ids_lazy.is_available() && !alpha_lazy.is_available(),
+              "moe_wsum_decode stride-2 lazy slices must be unscheduled before dispatch");
+
+        ScopedEnv on_moe("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+        const uint64_t moe_before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+        Array got_moe = inkling2_moe_wsum_decode_metal(y2_lazy, w_lazy, ids_lazy, alpha_lazy);
+        mx::eval({got_moe, y2_lazy, w_lazy, ids_lazy, alpha_lazy});
+        check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == moe_before + 1,
+              "moe_wsum_decode stride-2 lazy slice must hit fused kernel");
+        check(!y2_lazy.flags().row_contiguous && y2_lazy.strides()[2] == 2 &&
+                  !w_lazy.flags().row_contiguous && w_lazy.strides()[1] == 2 &&
+                  !ids_lazy.flags().row_contiguous && ids_lazy.strides()[1] == 2 &&
+                  !alpha_lazy.flags().row_contiguous && alpha_lazy.strides()[0] == 2,
+              "moe_wsum_decode stride-2 lazy slices must preserve stride 2");
+        check_memcmp(got_moe,
+                     stock_moe_wsum(mx::contiguous(y2_lazy), mx::contiguous(w_lazy),
+                                    mx::contiguous(ids_lazy), mx::contiguous(alpha_lazy)),
+                     "moe_wsum_decode stride-2 lazy slice parity");
+    }
+
+    // 4. Single-factor negative cases (0 hits + memcmp == 0) with RAII ScopedEnv.
+    {
+        constexpr int rows = 4;
+        constexpr int top_k = 8;
+        constexpr int d = 2304;
+        constexpr int n_exp = 128;
+        Array y2 = mx::astype(rand_f32({rows, top_k, d}, rng, 1.0f), mx::bfloat16);
+        Array w = rand_f32({rows, top_k}, rng, 0.5f);
+        Array ids = make_ids(rows, top_k, n_exp);
+        Array alpha = rand_f32({n_exp}, rng, 0.5f) + Array(0.5f, mx::float32);
+        mx::eval({y2, w, ids, alpha});
+
+        // Env toggle off -> 0 hits.
+        {
+            ScopedEnv off("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", "0");
+            const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+            Array got = inkling2_moe_wsum_decode_metal(y2, w, ids, alpha);
+            check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before,
+                  "moe_wsum_decode env=0 must not hit fused kernel");
+            check_memcmp(got, stock_moe_wsum(y2, w, ids, alpha), "moe_wsum_decode env=0 fallback parity");
+        }
+
+        // CPU device -> 0 hits.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+            ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+            const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+            Array got = inkling2_moe_wsum_decode_metal(y2, w, ids, alpha);
+            check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before,
+                  "moe_wsum_decode CPU device must not hit fused kernel");
+            check_memcmp(got, stock_moe_wsum(y2, w, ids, alpha), "moe_wsum_decode CPU fallback parity");
+        }
+
+        // Unsupported K=1 with -0.0_bf16 (0x8000) -> 0 hits and signed-zero parity.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+            std::vector<uint16_t> yb_k1(static_cast<size_t>(rows) * 128u, 0x8000u);
+            Array y2_k1(reinterpret_cast<const mx::bfloat16_t*>(yb_k1.data()), {rows, 1, 128}, mx::bfloat16);
+            Array w_k1 = mx::ones({rows, 1}, mx::float32);
+            Array ids_k1 = make_ids(rows, 1, n_exp);
+            mx::eval({y2_k1, w_k1, ids_k1});
+            const auto* raw_k1 = reinterpret_cast<const uint16_t*>(y2_k1.data<mx::bfloat16_t>());
+            check(raw_k1[0] == 0x8000u, "moe_wsum_decode K=1 -0.0_bf16 bit pattern must round-trip");
+            const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+            Array got = inkling2_moe_wsum_decode_metal(y2_k1, w_k1, ids_k1, alpha);
+            check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before,
+                  "moe_wsum_decode K=1 must fall back without hitting fused kernel");
+            check_memcmp(got, stock_moe_wsum(y2_k1, w_k1, ids_k1, alpha),
+                         "moe_wsum_decode K=1 -0.0_bf16 fallback parity");
+        }
+
+        // Unsupported K=9 (> 8) -> 0 hits.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+            Array y2_k9 = mx::astype(rand_f32({rows, 9, 128}, rng, 1.0f), mx::bfloat16);
+            Array w_k9 = rand_f32({rows, 9}, rng, 0.5f);
+            Array ids_k9 = make_ids(rows, 9, n_exp);
+            mx::eval({y2_k9, w_k9, ids_k9});
+            const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+            Array got = inkling2_moe_wsum_decode_metal(y2_k9, w_k9, ids_k9, alpha);
+            check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before,
+                  "moe_wsum_decode K=9 must fall back without hitting fused kernel");
+            check_memcmp(got, stock_moe_wsum(y2_k9, w_k9, ids_k9, alpha),
+                         "moe_wsum_decode K=9 fallback parity");
+        }
+
+        // Unsupported y2 dtype (float32) -> 0 hits.
+        {
+            ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+            Array y2_f32 = rand_f32({rows, top_k, 128}, rng, 1.0f);
+            mx::eval(y2_f32);
+            const uint64_t before = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+            Array got = inkling2_moe_wsum_decode_metal(y2_f32, w, ids, alpha);
+            check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before,
+                  "moe_wsum_decode float32 y2 must fall back without hitting fused kernel");
+            check_memcmp(got, stock_moe_wsum(y2_f32, w, ids, alpha),
+                         "moe_wsum_decode float32 fallback parity");
+        }
+
+        // Full trunk short prefill and W=4 decode dispatch hit counts (sampled separately) and env=0 parity.
+        {
+            auto cfg = Inkling2Config::mini_synthetic();
+            auto model = build_synthetic_model(cfg, 9103);
+            std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29};
+            std::vector<int32_t> dec_toks = {2, 6, 10, 14};
+            Array stock_dec(0.0f), fused_dec(0.0f);
+            {
+                ScopedEnv off("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", "0");
+                const uint64_t before_pf = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+                Inkling2Session s0(cfg), s1(cfg), s2(cfg), s3(cfg);
+                for (auto* sp : {&s0, &s1, &s2, &s3}) {
+                    Array sp_out = forward_prefill(model, *sp, prompt, vf::precision::exact);
+                    mx::eval(sp_out);
+                }
+                mx::synchronize();
+                const uint64_t before_dec = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+                check(before_dec == before_pf,
+                      "full trunk short prefill with env=0 must not hit moe_wsum_decode");
+                std::vector<Inkling2Session*> batch = {&s0, &s1, &s2, &s3};
+                stock_dec = forward_decode_batch(model, batch, dec_toks, vf::precision::exact);
+                mx::eval(stock_dec);
+                mx::synchronize();
+                check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) == before_dec,
+                      "full trunk W=4 decode with env=0 must not hit moe_wsum_decode");
+            }
+            {
+                ScopedEnv on("VESPERFORGE_INKLING2_MOE_WSUM_DECODE", nullptr);
+                const uint64_t before_pf = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+                Inkling2Session s0(cfg), s1(cfg), s2(cfg), s3(cfg);
+                for (auto* sp : {&s0, &s1, &s2, &s3}) {
+                    Array sp_out = forward_prefill(model, *sp, prompt, vf::precision::exact);
+                    mx::eval(sp_out);
+                }
+                mx::synchronize();
+                const uint64_t before_dec = inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed);
+                check(before_dec > before_pf,
+                      "full trunk short prefill rows=8 must hit moe_wsum_decode");
+                std::vector<Inkling2Session*> batch = {&s0, &s1, &s2, &s3};
+                fused_dec = forward_decode_batch(model, batch, dec_toks, vf::precision::exact);
+                mx::eval(fused_dec);
+                mx::synchronize();
+                check(inkling2_moe_wsum_decode_calls.load(std::memory_order_relaxed) > before_dec,
+                      "full trunk W=4 decode must hit moe_wsum_decode");
+            }
+            check_memcmp(fused_dec, stock_dec, "full trunk W=4 decode moe_wsum_decode fused vs stock");
+        }
+    }
+
+    std::cout << "PASS: mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3935,6 +4376,7 @@ int main() {
     test_snapshot_zerocopy_and_want_readout();
     test_fused_mixing_norm_sconv_zero_ulp();
     test_mc_rms_scale_concat_bf16_zero_ulp();
+    test_mc_rms_scale_concat_and_moe_wsum_decode_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

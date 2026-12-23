@@ -174,7 +174,7 @@ Array message_controller_mix_rms_norm_with_inv(const Array& x_f,
 inline bool use_fused_mc_rms_scale_concat(const Array& x, const Array& m,
                                           const Array& norm_weight) {
     return fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
-           x.ndim() == 2 && x.shape(0) >= 64 &&
+           x.ndim() == 2 && x.shape(0) >= 1 &&
            mc_rms_scale_concat_supported_width(x.shape(1)) &&
            m.shape() == x.shape() && norm_weight.dtype() == mx::bfloat16 &&
            norm_weight.ndim() == 1 && norm_weight.shape(0) == x.shape(1);

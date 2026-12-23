@@ -13,7 +13,9 @@
 
 #include <mlx/mlx.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -218,6 +220,91 @@ inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& ord
                   {{"USE_ALPHA", alpha.has_value()}}, std::nullopt, false, {})[0];
 }
 
+inline bool inkling2_moe_wsum_decode_enabled() noexcept {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_MOE_WSUM_DECODE");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+inline std::atomic<uint64_t> inkling2_moe_wsum_decode_calls{0};
+
+// Single-pass decode MoE weighted reduction matching stock FP32 scaling,
+// sequential K-axis summation, and BF16 conversion at 0 ULP.
+inline Array inkling2_moe_wsum_decode_metal(const Array& y2,
+                                            const Array& weights,
+                                            const Array& expert_ids,
+                                            const std::optional<Array>& w2_alpha) {
+    auto stock_fallback = [&]() -> Array {
+        Array eff_weights = weights;
+        if (w2_alpha.has_value()) {
+            eff_weights = eff_weights * mx::take(*w2_alpha, expert_ids, 0);
+        }
+        Array weighted = mx::astype(y2, mx::float32) * mx::expand_dims(eff_weights, -1);
+        return mx::astype(mx::sum(weighted, 1), mx::bfloat16);
+    };
+
+    if (!inkling2_moe_wsum_decode_enabled() || mx::default_device() != mx::Device::gpu) {
+        return stock_fallback();
+    }
+    if (y2.ndim() != 3 || weights.ndim() != 2 || expert_ids.ndim() != 2 ||
+        y2.dtype() != mx::bfloat16 || weights.dtype() != mx::float32 ||
+        expert_ids.dtype() != mx::uint32) {
+        return stock_fallback();
+    }
+    const int rows = y2.shape(0);
+    const int top_k = y2.shape(1);
+    const int d = y2.shape(2);
+    if (rows < 1 || top_k < 2 || top_k > 8 || d < 1 ||
+        weights.shape(0) != rows || weights.shape(1) != top_k ||
+        expert_ids.shape(0) != rows || expert_ids.shape(1) != top_k) {
+        return stock_fallback();
+    }
+    if (w2_alpha.has_value() &&
+        (w2_alpha->ndim() != 1 || w2_alpha->dtype() != mx::float32 || w2_alpha->shape(0) < 1)) {
+        return stock_fallback();
+    }
+
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_moe_wsum_decode",
+        {"y2", "weights", "expert_ids", "alpha", "dims"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint col = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint rows = uint(dims[0]);
+        const uint top_k = uint(dims[1]);
+        const uint d = uint(dims[2]);
+        const uint n_experts = uint(dims[3]);
+        if (row >= rows || col >= d) return;
+
+        const size_t w_base = size_t(row) * size_t(top_k);
+        const size_t y_row = size_t(row) * size_t(top_k) * size_t(d) + size_t(col);
+        float acc = 0.0f;
+        for (uint k = 0; k < top_k; ++k) {
+            float w = weights[w_base + size_t(k)];
+            if constexpr (USE_ALPHA) {
+                const uint eid = expert_ids[w_base + size_t(k)];
+                const float a = (eid < n_experts) ? alpha[size_t(eid)] : 0.0f;
+                w = w * a;
+            }
+            const float v = float(y2[y_row + size_t(k) * size_t(d)]);
+            acc = (v * w) + acc;
+        }
+        out[size_t(row) * size_t(d) + size_t(col)] = bfloat16_t(acc);
+        )metal",
+        "", true);
+
+    const int n_experts = w2_alpha.has_value() ? w2_alpha->shape(0) : 0;
+    const int32_t dims_data[] = {rows, top_k, d, n_experts};
+    Array dims(dims_data, {4}, mx::int32);
+    inkling2_moe_wsum_decode_calls.fetch_add(1, std::memory_order_relaxed);
+    return kernel(
+        {y2, weights, expert_ids, w2_alpha ? *w2_alpha : weights, dims},
+        {{rows, d}}, {mx::bfloat16},
+        {d, rows, 1}, {std::min(d, 128), 1, 1},
+        {{"USE_ALPHA", w2_alpha.has_value()}}, std::nullopt, false, {})[0];
+}
+
 // Complete Inkling-2 MoE layer forward (without mlp_sconv, applied by caller per lane).
 inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeights& moe,
                                   const Inkling2Config& cfg, bool exact_lanes) {
@@ -280,13 +367,10 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
         y2 = mx::squeeze(y2_4d, 2);
     }
 
-    // Fuse w2_alpha directly into routing weights (zero extra memory traffic).
-    Array eff_weights = route.weights;
-    if (moe.w2.format == ExpertQuantFormat::nvfp4) {
-        eff_weights = eff_weights * mx::take(moe.w2.alpha, route.expert_ids, 0);
-    }
-    Array weighted = mx::astype(y2, mx::float32) * mx::expand_dims(eff_weights, -1);
-    return mx::astype(mx::sum(weighted, 1), mx::bfloat16);
+    // Single-pass 0-ULP Metal reduction for decode and verify (!use_sorted) MoE routes.
+    const std::optional<Array> w2_alpha = moe.w2.format == ExpertQuantFormat::nvfp4
+        ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
+    return inkling2_moe_wsum_decode_metal(y2, route.weights, route.expert_ids, w2_alpha);
 }
 
 }  // namespace vf::inkling2
