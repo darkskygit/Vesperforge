@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -79,19 +80,242 @@ inline FullInputs full_inputs(const Weights& weights, const std::string& name,
 
 inline Array full_gate_output(const Array& sdpa_head_major, const Array& qg_rows);
 
+inline thread_local uint64_t qk_norm_rope_kernel_calls = 0;
+
+// Set VESPERFORGE_QWEN35_FUSED_QK_ROPE=0 to select the stock Q/K norm and RoPE path.
+inline bool qk_norm_rope_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_QWEN35_FUSED_QK_ROPE");
+    return !value || std::string_view(value) != "0";
+}
+
+inline Array rms_norm_rope_fused(const Array& x, const Array& weight,
+                                 const Array& cosine, const Array& sine,
+                                 bool transpose_102, mx::StreamOrDevice stream = {}) {
+    static_assert(attention_detail::RotaryEmbedding::dim <= head_dim);
+    static_assert(attention_detail::RotaryEmbedding::half == 32);
+    static const auto kernel = vf::metal_kernel(
+        "vf_qwen35_rms_norm_rope",
+        {"x", "weight", "cosine", "sine", "norm_eps"}, {"out"}, R"metal(
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint head = threadgroup_position_in_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        if (row >= uint(Rows) || head >= uint(H)) return;
+        const int64_t in_base = int64_t(row) * int64_t(x_strides[0]) + int64_t(head) * int64_t(x_strides[1]);
+        const int64_t col_stride = int64_t(x_strides[2]);
+        const size_t out_off = TRANSPOSE == 1
+            ? (size_t(head) * size_t(Rows) + size_t(row)) * size_t(D)
+            : (size_t(row) * size_t(H) + size_t(head)) * size_t(D);
+        device T* row_out = out + out_off;
+        const uint base = lid * 4u;
+        float values[4];
+        float sum = 0.0f;
+        for (uint i = 0u; i < 4u; ++i) {
+            const float v = float(x[in_base + int64_t(base + i) * col_stride]);
+            values[i] = v;
+            sum += v * v;
+        }
+        sum = simd_sum(sum);
+        threadgroup float sg_sum[2];
+        if (lane == 0u) {
+            sg_sum[sg] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total = sg_sum[0] + sg_sum[1];
+        const float inv = metal::precise::rsqrt(total * (1.0f / float(D)) + norm_eps);
+        T normed[4];
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint col = base + i;
+            normed[i] = weight[col] * T(values[i] * inv);
+        }
+        if (sg == 0u) {
+            const uint rot_col = (lane & 7u) * 4u;
+            const int64_t c_base = int64_t(row) * int64_t(cosine_strides[0]);
+            const int64_t c_stride = int64_t(cosine_strides[1]);
+            const int64_t s_base = int64_t(row) * int64_t(sine_strides[0]);
+            const int64_t s_stride = int64_t(sine_strides[1]);
+            for (uint i = 0u; i < 4u; ++i) {
+                const float self_f = float(normed[i]);
+                const float mate_f = simd_shuffle_xor(self_f, 8u);
+                if (lane < 16u) {
+                    const C cv = cosine[c_base + int64_t(rot_col + i) * c_stride];
+                    const C sv = sine[s_base + int64_t(rot_col + i) * s_stride];
+                    if (lane < 8u) {
+                        if constexpr (YARN == 1) {
+                            const T a = normed[i] * cv;
+                            const T b = T(mate_f) * sv;
+                            row_out[base + i] = a - b;
+                        } else {
+                            const float a = self_f * cv;
+                            const float b = mate_f * sv;
+                            row_out[base + i] = T(a - b);
+                        }
+                    } else {
+                        if constexpr (YARN == 1) {
+                            const T a = normed[i] * cv;
+                            const T b = T(mate_f) * sv;
+                            row_out[base + i] = a + b;
+                        } else {
+                            const float a = self_f * cv;
+                            const float b = mate_f * sv;
+                            row_out[base + i] = T(a + b);
+                        }
+                    }
+                } else {
+                    row_out[base + i] = normed[i];
+                }
+            }
+        } else {
+            for (uint i = 0u; i < 4u; ++i) {
+                row_out[base + i] = normed[i];
+            }
+        }
+        )metal", "", false);
+    const int rows = x.shape(0);
+    const int heads = x.shape(1);
+    const int dim = x.shape(2);
+    const int threads = dim / 4;
+    const int yarn = cosine.dtype() == x.dtype() ? 1 : 0;
+    const mx::Shape out_shape = transpose_102 ? mx::Shape{heads, rows, dim} : mx::Shape{rows, heads, dim};
+    return kernel({x, weight, cosine, sine, Array(attention_detail::eps)},
+                  {out_shape}, {x.dtype()},
+                  {threads, heads, rows}, {threads, 1, 1},
+                  {{"T", x.dtype()}, {"C", cosine.dtype()}, {"D", dim}, {"H", heads},
+                   {"Rows", rows}, {"YARN", yarn}, {"TRANSPOSE", transpose_102 ? 1 : 0}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline bool qk_norm_rope_probe(bool yarn) {
+    try {
+        const auto stream = vf::new_stream(mx::Device::gpu);
+        constexpr int rows = 17;
+        constexpr int heads = 4;
+        const attention_detail::RotaryEmbedding rot(yarn);
+        const auto raw = mx::astype(
+            mx::random::normal({rows, heads, 2 * head_dim}, mx::float32, 0.0f, 1.5f,
+                               mx::random::key(7601u + (yarn ? 19u : 0u)), stream),
+            mx::bfloat16, stream);
+        const auto x_3d = mx::slice(raw, {0, 0, 0}, {rows, heads, head_dim}, stream);
+        const auto w = mx::astype(
+            mx::random::normal({head_dim}, mx::float32, 1.0f, 0.25f,
+                               mx::random::key(7701u), stream),
+            mx::bfloat16, stream);
+        const auto pos = mx::reshape(
+            mx::arange(1000, 1000 + rows * 3, mx::int32, stream), {rows, 3}, stream);
+        mx::eval(raw, w, pos, rot.axes, rot.inv_freq);
+        const auto [c, s] = attention_detail::rope_cos_sin(pos, rot, mx::bfloat16, stream);
+        const auto got_012 = rms_norm_rope_fused(x_3d, w, c, s, false, stream);
+        const auto got_102 = rms_norm_rope_fused(x_3d, w, c, s, true, stream);
+        const auto ref_012 = [&] {
+            auto normed = mx::fast::rms_norm(x_3d, w, attention_detail::eps, stream);
+            auto angles = mx::expand_dims(
+                mx::multiply(mx::astype(mx::take(pos, rot.axes, 1, stream), mx::float32, stream),
+                             rot.inv_freq, stream),
+                1, stream);
+            auto cs = mx::cos(angles, stream);
+            auto sn = mx::sin(angles, stream);
+            auto f = mx::slice(normed, {0, 0, 0}, {rows, heads, attention_detail::RotaryEmbedding::half}, stream);
+            auto sc = mx::slice(normed, {0, 0, attention_detail::RotaryEmbedding::half},
+                                {rows, heads, attention_detail::RotaryEmbedding::dim}, stream);
+            auto p = mx::slice(normed, {0, 0, attention_detail::RotaryEmbedding::dim}, {rows, heads, head_dim}, stream);
+            if (rot.yarn) {
+                cs = mx::astype(mx::multiply(cs, Array(rot.attention_scale), stream), mx::bfloat16, stream);
+                sn = mx::astype(mx::multiply(sn, Array(rot.attention_scale), stream), mx::bfloat16, stream);
+            } else {
+                f = mx::astype(f, mx::float32, stream);
+                sc = mx::astype(sc, mx::float32, stream);
+            }
+            return mx::concatenate(
+                {mx::astype(mx::subtract(mx::multiply(f, cs, stream), mx::multiply(sc, sn, stream), stream),
+                            mx::bfloat16, stream),
+                 mx::astype(mx::add(mx::multiply(sc, cs, stream), mx::multiply(f, sn, stream), stream),
+                            mx::bfloat16, stream),
+                 p}, -1, stream);
+        }();
+        const auto ref_102 = mx::contiguous(mx::transpose(ref_012, {1, 0, 2}, stream), false, stream);
+        const auto ok1 = mx::array_equal(mx::view(got_012, mx::uint16, stream),
+                                         mx::view(ref_012, mx::uint16, stream), false, stream);
+        const auto ok2 = mx::array_equal(mx::view(got_102, mx::uint16, stream),
+                                         mx::view(ref_102, mx::uint16, stream), false, stream);
+        mx::eval(ok1, ok2);
+        return ok1.item<bool>() && ok2.item<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool qk_norm_rope_qualified(bool yarn) {
+    if (yarn) {
+        static const bool ok = qk_norm_rope_probe(true);
+        return ok;
+    }
+    static const bool ok = qk_norm_rope_probe(false);
+    return ok;
+}
+
+inline std::pair<Array, Array> full_qk_norm_rope(
+    const Weights& weights, const std::string& name, const Array& qg, const Array& k_in,
+    const Array& positions, const attention_detail::RotaryEmbedding& rotary, bool transpose_q) {
+    const int rows = qg.shape(0);
+    auto qg_3d = mx::reshape(qg, {rows, query_heads, 2 * head_dim});
+    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
+    auto k_raw = mx::reshape(k_in, {rows, kv_heads, head_dim});
+    const bool safe_rows = rows > 0 &&
+        static_cast<uint64_t>(rows) <=
+            static_cast<uint64_t>(std::numeric_limits<int>::max()) /
+                static_cast<uint64_t>(query_heads * 2 * head_dim);
+    if (safe_rows && qk_norm_rope_enabled() &&
+        q_raw.dtype() == mx::bfloat16 && k_raw.dtype() == mx::bfloat16 &&
+        positions.ndim() == 2 && positions.shape(0) == rows && positions.shape(1) == 3 &&
+        positions.dtype() == mx::int32) {
+        const auto& q_norm_w = weights.get(name + ".q_norm.weight");
+        const auto& k_norm_w = weights.get(name + ".k_norm.weight");
+        if (q_norm_w.ndim() == 1 && q_norm_w.shape(0) == head_dim &&
+            q_norm_w.dtype() == mx::bfloat16 && q_norm_w.flags().row_contiguous &&
+            k_norm_w.ndim() == 1 && k_norm_w.shape(0) == head_dim &&
+            k_norm_w.dtype() == mx::bfloat16 && k_norm_w.flags().row_contiguous &&
+            qk_norm_rope_qualified(rotary.yarn)) {
+            auto [c, s] = attention_detail::rope_cos_sin(positions, rotary, q_raw.dtype());
+            auto q = rms_norm_rope_fused(q_raw, q_norm_w, c, s, transpose_q);
+            auto k_hm = rms_norm_rope_fused(k_raw, k_norm_w, c, s, true);
+            qk_norm_rope_kernel_calls += 2;
+            return {std::move(q), std::move(k_hm)};
+        }
+        auto q = attention_detail::rope(
+            mx::fast::rms_norm(q_raw, q_norm_w, attention_detail::eps), positions, rotary);
+        if (transpose_q) {
+            q = mx::transpose(q, {1, 0, 2});
+        }
+        auto k = attention_detail::rope(
+            mx::fast::rms_norm(k_raw, k_norm_w, attention_detail::eps), positions, rotary);
+        return {std::move(q), mx::transpose(k, {1, 0, 2})};
+    }
+    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
+                                    positions, rotary);
+    if (transpose_q) {
+        q = mx::transpose(q, {1, 0, 2});
+    }
+    auto k = attention_detail::rope(norm(weights, k_raw, name + ".k_norm.weight"),
+                                    positions, rotary);
+    return {std::move(q), mx::transpose(k, {1, 0, 2})};
+}
+
 inline Array full_state(const Weights& weights, const std::string& name, const FullInputs& inputs,
                         const Array& positions, Cache& cache,
                         const attention_detail::RotaryEmbedding& rotary) {
     const int rows = inputs.qg.shape(0);
-    auto qg_3d = mx::reshape(inputs.qg, {rows, query_heads, 2 * head_dim});
-    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
-    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
-                                    positions, rotary);
-    auto k = mx::reshape(inputs.k, {rows, kv_heads, head_dim});
-    k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
+    const bool q_head_major = rows > 1;
+    auto [q, k_hm] = full_qk_norm_rope(
+        weights, name, inputs.qg, inputs.k, positions, rotary, q_head_major);
     auto v = mx::reshape(inputs.v, {rows, kv_heads, head_dim});
     const int past = cache.length;
-    k = append_kv(cache.keys, mx::transpose(k, {1, 0, 2}), past, cache.max_capacity);
+    auto k = append_kv(cache.keys, k_hm, past, cache.max_capacity);
     if (rows > 8 && cache.values) {
         constexpr int tile_rows = 32;
         const int end = k.shape(1);
@@ -126,7 +350,7 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
     const bool force_fused = rows > 1 && mx::default_device() == mx::Device::gpu &&
         (rows > 8 || short_fused_available);
     auto attended = mx::fast::scaled_dot_product_attention(
-        mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(k, 0),
+        mx::expand_dims(q_head_major ? q : mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(k, 0),
         mx::expand_dims(v, 0), 1.0f / 16.0f, -1, rows == 1 ? "" : "causal",
         {}, {}, force_fused);
     return full_gate_output(mx::squeeze(attended, 0), inputs.qg);
@@ -184,15 +408,11 @@ inline Array full_state_pair(const Weights& weights, const std::string& name,
     if (inputs.qg.shape(0) != rows || positions.shape(0) != rows) {
         throw std::invalid_argument("paired attention needs two rows");
     }
-    auto qg_3d = mx::reshape(inputs.qg, {rows, query_heads, 2 * head_dim});
-    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
-    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
-                                    positions, rotary);
-    auto k = mx::reshape(inputs.k, {rows, kv_heads, head_dim});
-    k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
+    auto [q, k_hm] = full_qk_norm_rope(
+        weights, name, inputs.qg, inputs.k, positions, rotary, false);
     auto v = mx::reshape(inputs.v, {rows, kv_heads, head_dim});
     const int past = cache.length;
-    append_kv(cache.keys, mx::transpose(k, {1, 0, 2}), past, cache.max_capacity);
+    append_kv(cache.keys, k_hm, past, cache.max_capacity);
     append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity);
     return full_state_pair_attend(q, inputs.qg, cache, past, causal);
 }
@@ -216,14 +436,9 @@ inline Array full_state_pair_batch(const Weights& weights, const std::string& na
         inputs.qg.shape(0) != total_rows || positions.shape(0) != total_rows) {
         throw std::invalid_argument("batched paired attention needs 1 to 4 two-row lanes");
     }
-    auto qg_3d = mx::reshape(inputs.qg, {total_rows, query_heads, 2 * head_dim});
-    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {total_rows, query_heads, head_dim});
-    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
-                                    positions, rotary);
-    auto k = mx::reshape(inputs.k, {total_rows, kv_heads, head_dim});
-    k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
+    auto [q, k_hm] = full_qk_norm_rope(
+        weights, name, inputs.qg, inputs.k, positions, rotary, false);
     auto v = mx::reshape(inputs.v, {total_rows, kv_heads, head_dim});
-    auto k_hm = mx::transpose(k, {1, 0, 2});
     auto v_hm = mx::transpose(v, {1, 0, 2});
 
     std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
@@ -275,13 +490,8 @@ inline Array full_state_rows_batch(const Weights& weights, const std::string& na
     if (inputs.qg.shape(0) != total_rows || positions.shape(0) != total_rows) {
         throw std::invalid_argument("batched attention row count differs from lane layout");
     }
-    auto qg = mx::reshape(inputs.qg, {total_rows, query_heads, 2 * head_dim});
-    auto q = attention_detail::rope(norm(weights,
-        mx::slice(qg, {0, 0, 0}, {total_rows, query_heads, head_dim}), name + ".q_norm.weight"),
-        positions, rotary);
-    auto k = attention_detail::rope(norm(weights, mx::reshape(inputs.k, {total_rows, kv_heads, head_dim}),
-        name + ".k_norm.weight"), positions, rotary);
-    auto k_hm = mx::transpose(k, {1, 0, 2});
+    auto [q, k_hm] = full_qk_norm_rope(
+        weights, name, inputs.qg, inputs.k, positions, rotary, false);
     auto v_hm = mx::transpose(mx::reshape(inputs.v, {total_rows, kv_heads, head_dim}), {1, 0, 2});
 
     std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
@@ -803,14 +1013,9 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
             pos_buf[3 * i + 2] = lanes[i].position;
         }
         const Array positions(pos_buf.data(), {width, 3}, mx::int32);
-        auto qg_3d = mx::reshape(projected.qg, {width, query_heads, 2 * head_dim});
-        auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {width, query_heads, head_dim});
-        auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
-                                        positions, rotary);
-        auto k = mx::reshape(projected.k, {width, kv_heads, head_dim});
-        k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
+        auto [q, k_hm] = full_qk_norm_rope(
+            weights, name, projected.qg, projected.k, positions, rotary, false);
         auto v = mx::reshape(projected.v, {width, kv_heads, head_dim});
-        auto k_hm = mx::transpose(k, {1, 0, 2});
         auto v_hm = mx::transpose(v, {1, 0, 2});
 
         std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
