@@ -2742,6 +2742,502 @@ void test_message_controller_strided_inputs() {
               << stock_peak << " -> " << shared_peak << " bytes)\n";
 }
 
+void test_fused_mixing_norm_sconv_zero_ulp() {
+    check(mx::default_device() == mx::Device::gpu, "fused mixing/norm/sconv test requires Metal");
+
+    struct ScopedFusedMixingEnv {
+        bool had_prev = false;
+        std::string prev;
+        explicit ScopedFusedMixingEnv(const char* val) {
+            if (const char* cur = std::getenv("VESPERFORGE_INKLING2_FUSED_MIXING")) {
+                had_prev = true;
+                prev = cur;
+            }
+            if (val != nullptr) {
+                ::setenv("VESPERFORGE_INKLING2_FUSED_MIXING", val, 1);
+            } else {
+                ::unsetenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+            }
+        }
+        ~ScopedFusedMixingEnv() {
+            if (had_prev) {
+                ::setenv("VESPERFORGE_INKLING2_FUSED_MIXING", prev.c_str(), 1);
+            } else {
+                ::unsetenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+            }
+        }
+    };
+
+    const auto check_memcmp = [](const Array& actual, const Array& expected, const std::string& label) {
+        Array ac = mx::contiguous(actual);
+        Array ex = mx::contiguous(expected);
+        mx::eval({ac, ex});
+        mx::synchronize();
+        check(ac.shape() == ex.shape() && ac.dtype() == ex.dtype() && ac.nbytes() == ex.nbytes(),
+              label + ": shape/dtype/nbytes mismatch");
+        check(std::memcmp(ac.data<void>(), ex.data<void>(), ac.nbytes()) == 0,
+              label + ": 0-ULP memcmp mismatch");
+    };
+
+    std::mt19937 rng(9101);
+    constexpr float eps = 1e-6f;
+
+    // 1. C1: block_attn_res_multi_metal (nq = 1, 3, 4) with +-0.0f, qNaN poison pool reuse,
+    //    and non-multiple-of-128 fallback.
+    {
+        constexpr int rows = 64;
+        constexpr int d = 2304;
+        std::vector<Array> blocks = {
+            rand_f32({rows, d}, rng, 0.5f),
+            rand_f32({rows, d}, rng, 0.5f),
+            rand_f32({rows, d}, rng, 0.5f),
+        };
+        // Inject +-0.0f and tiny values on row 0.
+        std::vector<float> edge(d, 0.0f);
+        for (int i = 0; i < d; ++i) {
+            if (i % 7 == 0) edge[i] = -0.0f;
+            else if (i % 11 == 0) edge[i] = 1e-20f;
+            else if (i % 13 == 0) edge[i] = -1e-20f;
+            else edge[i] = static_cast<float>((i % 17) - 8) * 0.25f;
+        }
+        Array edge_row(edge.data(), {1, d}, mx::float32);
+        blocks[0] = mx::concatenate({edge_row, mx::slice(blocks[0], {1, 0}, {rows, d})}, 0);
+        Array q1 = rand_f32({d}, rng, 0.5f);
+        Array q3 = rand_f32({3, d}, rng, 0.5f);
+        Array q4 = rand_f32({4, d}, rng, 0.5f);
+        mx::eval({blocks[0], blocks[1], blocks[2], q1, q3, q4});
+
+        Array ref1(0.0f), ref3(0.0f), ref4(0.0f);
+        {
+            ScopedFusedMixingEnv off("0");
+            check(!fused_mixing_enabled(), "VESPERFORGE_INKLING2_FUSED_MIXING=0 must disable fused path");
+            const uint64_t b0 = block_attn_res_fused_calls;
+            ref1 = block_attn_res_metal(blocks, q1, eps);
+            ref3 = block_attn_res_metal(blocks, q3, eps);
+            ref4 = block_attn_res_metal(blocks, q4, eps);
+            mx::eval({ref1, ref3, ref4});
+            mx::synchronize();
+            check(block_attn_res_fused_calls == b0, "stock control must not hit fused block_attn_res");
+        }
+
+        // Poison allocator pool with distinct dense qNaN buffers of [rows, d] FP32.
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<const void*> poisoned;
+        {
+            const std::vector<float> nan_buf(static_cast<size_t>(rows) * d,
+                                             std::numeric_limits<float>::quiet_NaN());
+            std::vector<Array> donors;
+            for (int i = 0; i < 16; ++i) {
+                donors.emplace_back(nan_buf.data(), mx::Shape{rows, d}, mx::float32);
+                const void* ptr = donors.back().data<void>();
+                check(std::find(poisoned.begin(), poisoned.end(), ptr) == poisoned.end(),
+                      "C1 poison donors must occupy distinct buffers");
+                poisoned.push_back(ptr);
+            }
+        }
+        {
+            ScopedFusedMixingEnv on(nullptr);
+            const uint64_t b0 = block_attn_res_fused_calls;
+            auto got1 = block_attn_res_multi_metal(blocks, q1, eps);
+            auto got3 = block_attn_res_multi_metal(blocks, q3, eps);
+            auto got4 = block_attn_res_multi_metal(blocks, q4, eps);
+            mx::eval({got1[0], got3[0], got3[1], got3[2], got4[0], got4[1], got4[2], got4[3]});
+            mx::synchronize();
+            check(block_attn_res_fused_calls == b0 + 3, "C1 must dispatch fused block_attn_res 3 times");
+            bool any_reused = false;
+            for (const auto& arr : {got1[0], got3[0], got4[0]}) {
+                if (std::find(poisoned.begin(), poisoned.end(), arr.data<void>()) != poisoned.end()) {
+                    any_reused = true;
+                }
+            }
+            check(any_reused, "C1 output must reuse poisoned qNaN buffer pool address");
+            check_memcmp(got1[0], ref1, "C1 block_attn_res nq=1");
+            for (int qi = 0; qi < 3; ++qi) {
+                check_memcmp(got3[static_cast<size_t>(qi)],
+                             mx::squeeze(mx::slice(ref3, {0, qi, 0}, {rows, qi + 1, d}), 1),
+                             "C1 block_attn_res nq=3");
+            }
+            for (int qi = 0; qi < 4; ++qi) {
+                check_memcmp(got4[static_cast<size_t>(qi)],
+                             mx::squeeze(mx::slice(ref4, {0, qi, 0}, {rows, qi + 1, d}), 1),
+                             "C1 block_attn_res nq=4");
+            }
+
+            // Non-multiple-of-128 fallback stays on stock without incrementing fused counter.
+            std::vector<Array> odd_blocks = {rand_f32({8, 132}, rng, 0.5f), rand_f32({8, 132}, rng, 0.5f)};
+            Array odd_q = rand_f32({132}, rng, 0.5f);
+            mx::eval({odd_blocks[0], odd_blocks[1], odd_q});
+            const uint64_t bf = block_attn_res_fused_calls;
+            Array odd_out = block_attn_res_metal(odd_blocks, odd_q, eps);
+            mx::eval(odd_out);
+            check(block_attn_res_fused_calls == bf, "C1 non-128-multiple must fall back to stock");
+        }
+    }
+
+    // 2. C2: mc_gate_mix_rms_norm_bf16_metal & rms_norm_v2 (F32->BF16), +-0.0f, qNaN poison reuse,
+    //    explicit qNaN propagation, and non-multiple-of-4 fallback.
+    {
+        constexpr int rows = 64;
+        constexpr int d = 2304;
+        Array rg = rand_f32({rows, 2 * d}, rng, 0.5f);
+        Array xf = rand_f32({rows, d}, rng, 0.5f);
+        Array mf = rand_f32({rows, d}, rng, 0.5f);
+        Array nw = rand_bf16({d}, rng, 0.5f);
+        std::vector<float> zrow(d, -0.0f);
+        for (int i = 0; i < d; i += 2) zrow[static_cast<size_t>(i)] = 0.0f;
+        xf = mx::concatenate({Array(zrow.data(), {1, d}, mx::float32), mx::slice(xf, {1, 0}, {rows, d})}, 0);
+        mx::eval({rg, xf, mf, nw});
+
+        Array ref_mix_norm(0.0f), ref_rn(0.0f);
+        {
+            ScopedFusedMixingEnv off("0");
+            const uint64_t m0 = mc_gate_mix_rms_norm_calls;
+            const uint64_t r0 = rms_norm_v2_fused_calls;
+            ref_mix_norm = rms_norm_v2(message_controller_gate_mix_metal(rg, xf, mf), nw, eps);
+            ref_rn = rms_norm_v2(xf, nw, eps);
+            mx::eval({ref_mix_norm, ref_rn});
+            mx::synchronize();
+            check(mc_gate_mix_rms_norm_calls == m0 && rms_norm_v2_fused_calls == r0,
+                  "stock control must not hit fused C2 norm kernels");
+        }
+
+        mx::synchronize();
+        mx::clear_cache();
+        std::vector<const void*> poisoned;
+        {
+            const std::vector<mx::bfloat16_t> nan_buf(
+                static_cast<size_t>(rows) * d,
+                mx::bfloat16_t(std::numeric_limits<float>::quiet_NaN()));
+            std::vector<Array> donors;
+            for (int i = 0; i < 16; ++i) {
+                donors.emplace_back(nan_buf.data(), mx::Shape{rows, d}, mx::bfloat16);
+                const void* ptr = donors.back().data<void>();
+                check(std::find(poisoned.begin(), poisoned.end(), ptr) == poisoned.end(),
+                      "C2 poison donors must occupy distinct buffers");
+                poisoned.push_back(ptr);
+            }
+        }
+        {
+            ScopedFusedMixingEnv on(nullptr);
+            const uint64_t m0 = mc_gate_mix_rms_norm_calls;
+            const uint64_t r0 = rms_norm_v2_fused_calls;
+            Array got_mix = mc_gate_mix_rms_norm_bf16_metal(rg, xf, mf, nw, eps);
+            Array got_rn = rms_norm_v2(xf, nw, eps);
+            mx::eval({got_mix, got_rn});
+            mx::synchronize();
+            check(mc_gate_mix_rms_norm_calls == m0 + 1 && rms_norm_v2_fused_calls == r0 + 1,
+                  "C2 must dispatch fused gate_mix_rms_norm and rms_norm_v2");
+            check(std::find(poisoned.begin(), poisoned.end(), got_mix.data<void>()) != poisoned.end(),
+                  "C2 mc_gate_mix_rms_norm output must reuse poisoned qNaN buffer pool address");
+            check_memcmp(got_mix, ref_mix_norm, "C2 mc_gate_mix_rms_norm_bf16");
+            check_memcmp(got_rn, ref_rn, "C2 rms_norm_v2");
+
+            // Explicit qNaN propagation parity.
+            Array nan_x = mx::full({4, d}, std::numeric_limits<float>::quiet_NaN(), mx::float32);
+            Array ones_m = mx::ones({4, d}, mx::float32);
+            Array zeros_g = mx::zeros({4, 2 * d}, mx::float32);
+            Array ref_nan = mx::astype(mx::fast::rms_norm(message_controller_gate_mix_metal(zeros_g, nan_x, ones_m), nw, eps),
+                                       mx::bfloat16);
+            Array got_nan = mc_gate_mix_rms_norm_bf16_metal(zeros_g, nan_x, ones_m, nw, eps);
+            check_memcmp(got_nan, ref_nan, "C2 qNaN propagation");
+
+            // Non-128-multiple partial simdgroup width (D=132) 0-ULP parity.
+            {
+                constexpr int p_rows = 32;
+                constexpr int p_d = 132;
+                Array p_rg = rand_f32({p_rows, 2 * p_d}, rng, 0.5f);
+                Array p_xf = rand_f32({p_rows, p_d}, rng, 0.5f);
+                Array p_mf = rand_f32({p_rows, p_d}, rng, 0.5f);
+                Array p_nw = rand_bf16({p_d}, rng, 0.5f);
+                mx::eval({p_rg, p_xf, p_mf, p_nw});
+
+                Array p_ref_mix(0.0f), p_ref_rn(0.0f);
+                {
+                    ScopedFusedMixingEnv off("0");
+                    p_ref_mix = rms_norm_v2(message_controller_gate_mix_metal(p_rg, p_xf, p_mf), p_nw, eps);
+                    p_ref_rn = rms_norm_v2(p_xf, p_nw, eps);
+                    mx::eval({p_ref_mix, p_ref_rn});
+                }
+                const uint64_t pm0 = mc_gate_mix_rms_norm_calls;
+                const uint64_t pr0 = rms_norm_v2_fused_calls;
+                Array p_got_mix = mc_gate_mix_rms_norm_bf16_metal(p_rg, p_xf, p_mf, p_nw, eps);
+                Array p_got_rn = rms_norm_v2(p_xf, p_nw, eps);
+                mx::eval({p_got_mix, p_got_rn});
+                check(mc_gate_mix_rms_norm_calls == pm0 + 1 && rms_norm_v2_fused_calls == pr0 + 1,
+                      "C2 D=132 partial simdgroup must dispatch fused kernels");
+                check_memcmp(p_got_mix, p_ref_mix, "C2 mc_gate_mix_rms_norm_bf16 D=132");
+                check_memcmp(p_got_rn, p_ref_rn, "C2 rms_norm_v2 D=132");
+            }
+
+            // Non-multiple-of-4 fallback.
+            Array odd_x = rand_f32({8, 130}, rng, 0.5f);
+            Array odd_w = rand_bf16({130}, rng, 0.5f);
+            mx::eval({odd_x, odd_w});
+            const uint64_t rf = rms_norm_v2_fused_calls;
+            Array odd_rn = rms_norm_v2(odd_x, odd_w, eps);
+            mx::eval(odd_rn);
+            check(rms_norm_v2_fused_calls == rf, "C2 non-4-multiple rms_norm_v2 must fall back to stock");
+        }
+    }
+
+    // 3. C3: sconv_batch (static & dynamic, rows < 64 scalar vs rows >= 64 vectorized),
+    //    static_sconv_batch_add_residual, and gate_attn_metal (+ non-4-multiple fallback).
+    {
+        for (int rows : {16, 73}) {
+            const int cols = 1024;
+            const int d = 2304;
+            std::vector<int> ev = {0, rows / 2, rows};
+            Array ends(ev.data(), {3}, mx::int32);
+            std::vector<Array> st_kv = {rand_bf16({3, cols}, rng, 0.5f), rand_bf16({3, cols}, rng, 0.5f)};
+            std::vector<Array> st_d = {rand_bf16({3, d}, rng, 0.5f), rand_bf16({3, d}, rng, 0.5f)};
+            Array xkv = rand_bf16({rows, cols}, rng, 0.5f);
+            Array xd = rand_bf16({rows, d}, rng, 0.5f);
+            Array res = rand_f32({rows, d}, rng, 0.5f);
+            StaticSconvWeights sw_kv;
+            sw_kv.weight = rand_bf16({cols, 1, 4}, rng, 0.5f);
+            StaticSconvWeights sw_d;
+            sw_d.weight = rand_bf16({d, 1, 4}, rng, 0.5f);
+            Array dyn_sw = rand_bf16({4, cols}, rng, 0.5f);
+            Array dyn_w = rand_bf16({rows, 8, 4}, rng, 0.5f);
+            Array attn_out = rand_bf16({rows, 3072}, rng, 0.5f);
+            Array gate_src = rand_bf16({rows, 3072}, rng, 0.5f);
+            mx::eval({ends, st_kv[0], st_kv[1], st_d[0], st_d[1], xkv, xd, res,
+                      sw_kv.weight, sw_d.weight, dyn_sw, dyn_w, attn_out, gate_src});
+
+            SconvBatch ref_st{Array(0.0f), Array(0.0f)};
+            SconvBatch ref_dyn{Array(0.0f), Array(0.0f)};
+            SconvBatch ref_res{Array(0.0f), Array(0.0f)};
+            Array ref_ga(0.0f);
+            {
+                ScopedFusedMixingEnv off("0");
+                const uint64_t s0 = sconv_vec_calls;
+                const uint64_t g0 = gate_attn_vec_calls;
+                ref_st = static_sconv_batch(ProjectionSlice(xkv), st_kv, ends, sw_kv);
+                ref_dyn = sconv_batch(ProjectionSlice(xkv), st_kv, ends, dyn_sw, dyn_w, 128, 8);
+                ref_res = static_sconv_batch_add_residual(ProjectionSlice(xd), st_d, ends, sw_d, res);
+                ref_ga = gate_attn_metal(attn_out, ProjectionSlice(gate_src));
+                mx::eval({ref_st.output, ref_st.history, ref_dyn.output, ref_dyn.history,
+                          ref_res.output, ref_res.history, ref_ga});
+                mx::synchronize();
+                check(sconv_vec_calls == s0 && gate_attn_vec_calls == g0,
+                      "stock control must not hit vectorized C3 SConv/gate_attn kernels");
+            }
+            {
+                ScopedFusedMixingEnv on(nullptr);
+                const uint64_t s0 = sconv_vec_calls;
+                const uint64_t g0 = gate_attn_vec_calls;
+                auto got_st = static_sconv_batch(ProjectionSlice(xkv), st_kv, ends, sw_kv);
+                auto got_dyn = sconv_batch(ProjectionSlice(xkv), st_kv, ends, dyn_sw, dyn_w, 128, 8);
+                auto got_res = static_sconv_batch_add_residual(ProjectionSlice(xd), st_d, ends, sw_d, res);
+                auto got_ga = gate_attn_metal(attn_out, ProjectionSlice(gate_src));
+                mx::eval({got_st.output, got_st.history, got_dyn.output, got_dyn.history,
+                          got_res.output, got_res.history, got_ga});
+                mx::synchronize();
+                const uint64_t expect_sconv_hits = (rows >= 64) ? 3u : 0u;
+                check(sconv_vec_calls == s0 + expect_sconv_hits,
+                      "C3 SConv vector dispatch must gate strictly on rows >= 64");
+                check(gate_attn_vec_calls == g0 + 1, "C3 gate_attn must dispatch vectorized kernel");
+                check_memcmp(got_st.output, ref_st.output, "C3 static_sconv out rows=" + std::to_string(rows));
+                check_memcmp(got_st.history, ref_st.history, "C3 static_sconv hist rows=" + std::to_string(rows));
+                check_memcmp(got_dyn.output, ref_dyn.output, "C3 dynamic_sconv out rows=" + std::to_string(rows));
+                check_memcmp(got_dyn.history, ref_dyn.history, "C3 dynamic_sconv hist rows=" + std::to_string(rows));
+                check_memcmp(got_res.output, ref_res.output, "C3 sconv_add_res out rows=" + std::to_string(rows));
+                check_memcmp(got_res.history, ref_res.history, "C3 sconv_add_res hist rows=" + std::to_string(rows));
+                check_memcmp(got_ga, ref_ga, "C3 gate_attn rows=" + std::to_string(rows));
+            }
+        }
+        // Empty-lane boundary crossing inside TILE_Y=8 tiles across all three C3 SConv kernels.
+        {
+            const std::vector<std::vector<int>> empty_lane_cases = {
+                {0, 65, 65, 66},
+                {0, 37, 37, 73},
+                {0, 37, 37, 37, 73},
+            };
+            constexpr int cols = 64;
+            constexpr int d = 128;
+            for (const auto& ev : empty_lane_cases) {
+                const int rows = ev.back();
+                const int n_lanes = static_cast<int>(ev.size()) - 1;
+                Array ends(ev.data(), {static_cast<int>(ev.size())}, mx::int32);
+                std::vector<Array> st_kv;
+                std::vector<Array> st_d;
+                st_kv.reserve(static_cast<size_t>(n_lanes));
+                st_d.reserve(static_cast<size_t>(n_lanes));
+                for (int ln = 0; ln < n_lanes; ++ln) {
+                    const float bias = static_cast<float>(ln + 1) * 0.37f;
+                    st_kv.push_back(mx::astype(
+                        mx::astype(rand_bf16({3, cols}, rng, 0.25f), mx::float32) + Array(bias, mx::float32),
+                        mx::bfloat16));
+                    st_d.push_back(mx::astype(
+                        mx::astype(rand_bf16({3, d}, rng, 0.25f), mx::float32) + Array(-bias, mx::float32),
+                        mx::bfloat16));
+                }
+                Array xkv = rand_bf16({rows, cols}, rng, 0.5f);
+                Array xd = rand_bf16({rows, d}, rng, 0.5f);
+                Array res = rand_f32({rows, d}, rng, 0.5f);
+                StaticSconvWeights sw_kv;
+                sw_kv.weight = rand_bf16({cols, 1, 4}, rng, 0.5f);
+                StaticSconvWeights sw_d;
+                sw_d.weight = rand_bf16({d, 1, 4}, rng, 0.5f);
+                Array dyn_sw = rand_bf16({4, cols}, rng, 0.5f);
+                Array dyn_w = rand_bf16({rows, 4, 4}, rng, 0.5f);
+                mx::eval({ends, xkv, xd, res, sw_kv.weight, sw_d.weight, dyn_sw, dyn_w});
+                for (int ln = 0; ln < n_lanes; ++ln) {
+                    mx::eval({st_kv[static_cast<size_t>(ln)], st_d[static_cast<size_t>(ln)]});
+                }
+
+                SconvBatch ref_st{Array(0.0f), Array(0.0f)};
+                SconvBatch ref_dyn{Array(0.0f), Array(0.0f)};
+                SconvBatch ref_res{Array(0.0f), Array(0.0f)};
+                {
+                    ScopedFusedMixingEnv off("0");
+                    const uint64_t s0 = sconv_vec_calls;
+                    ref_st = static_sconv_batch(ProjectionSlice(xkv), st_kv, ends, sw_kv);
+                    ref_dyn = sconv_batch(ProjectionSlice(xkv), st_kv, ends, dyn_sw, dyn_w, 16, 4);
+                    ref_res = static_sconv_batch_add_residual(ProjectionSlice(xd), st_d, ends, sw_d, res);
+                    mx::eval({ref_st.output, ref_st.history, ref_dyn.output, ref_dyn.history,
+                              ref_res.output, ref_res.history});
+                    mx::synchronize();
+                    check(sconv_vec_calls == s0, "empty-lane stock control must not hit vectorized SConv");
+                }
+                {
+                    ScopedFusedMixingEnv on(nullptr);
+                    const uint64_t s0 = sconv_vec_calls;
+                    auto got_st = static_sconv_batch(ProjectionSlice(xkv), st_kv, ends, sw_kv);
+                    auto got_dyn = sconv_batch(ProjectionSlice(xkv), st_kv, ends, dyn_sw, dyn_w, 16, 4);
+                    auto got_res = static_sconv_batch_add_residual(ProjectionSlice(xd), st_d, ends, sw_d, res);
+                    mx::eval({got_st.output, got_st.history, got_dyn.output, got_dyn.history,
+                              got_res.output, got_res.history});
+                    mx::synchronize();
+                    check(sconv_vec_calls == s0 + 3,
+                          "empty-lane SConv cases must dispatch vectorized kernels");
+                    const std::string tag = "lanes=" + std::to_string(n_lanes) + " rows=" + std::to_string(rows);
+                    check_memcmp(got_st.output, ref_st.output, "C3 empty-lane static_sconv out " + tag);
+                    check_memcmp(got_st.history, ref_st.history, "C3 empty-lane static_sconv hist " + tag);
+                    check_memcmp(got_dyn.output, ref_dyn.output, "C3 empty-lane dynamic_sconv out " + tag);
+                    check_memcmp(got_dyn.history, ref_dyn.history, "C3 empty-lane dynamic_sconv hist " + tag);
+                    check_memcmp(got_res.output, ref_res.output, "C3 empty-lane sconv_add_res out " + tag);
+                    check_memcmp(got_res.history, ref_res.history, "C3 empty-lane sconv_add_res hist " + tag);
+                }
+            }
+        }
+        // Odd-width SConv fallback check (cols=13, rows=73).
+        {
+            constexpr int odd_rows = 73;
+            constexpr int odd_cols = 13;
+            const int ev[] = {0, 37, odd_rows};
+            Array ends(ev, {3}, mx::int32);
+            std::vector<Array> st = {rand_bf16({3, odd_cols}, rng, 0.5f), rand_bf16({3, odd_cols}, rng, 0.5f)};
+            Array xo = rand_bf16({odd_rows, odd_cols}, rng, 0.5f);
+            Array res_o = rand_f32({odd_rows, odd_cols}, rng, 0.5f);
+            StaticSconvWeights sw_o;
+            sw_o.weight = rand_bf16({odd_cols, 1, 4}, rng, 0.5f);
+            mx::eval({ends, st[0], st[1], xo, res_o, sw_o.weight});
+
+            SconvBatch ref_st{Array(0.0f), Array(0.0f)};
+            SconvBatch ref_res{Array(0.0f), Array(0.0f)};
+            {
+                ScopedFusedMixingEnv off("0");
+                ref_st = static_sconv_batch(ProjectionSlice(xo), st, ends, sw_o);
+                ref_res = static_sconv_batch_add_residual(ProjectionSlice(xo), st, ends, sw_o, res_o);
+                mx::eval({ref_st.output, ref_st.history, ref_res.output, ref_res.history});
+            }
+            {
+                ScopedFusedMixingEnv on(nullptr);
+                const uint64_t s0 = sconv_vec_calls;
+                auto got_st = static_sconv_batch(ProjectionSlice(xo), st, ends, sw_o);
+                auto got_res = static_sconv_batch_add_residual(ProjectionSlice(xo), st, ends, sw_o, res_o);
+                mx::eval({got_st.output, got_st.history, got_res.output, got_res.history});
+                check(sconv_vec_calls == s0, "C3 odd-width SConv cols=13 must fall back to stock");
+                check_memcmp(got_st.output, ref_st.output, "C3 odd-width static_sconv out cols=13");
+                check_memcmp(got_st.history, ref_st.history, "C3 odd-width static_sconv hist cols=13");
+                check_memcmp(got_res.output, ref_res.output, "C3 odd-width sconv_add_res out cols=13");
+                check_memcmp(got_res.history, ref_res.history, "C3 odd-width sconv_add_res hist cols=13");
+            }
+        }
+        // Non-multiple-of-4 fallback for gate_attn_metal.
+        {
+            ScopedFusedMixingEnv on(nullptr);
+            Array odd_a = rand_bf16({8, 130}, rng, 0.5f);
+            Array odd_g = rand_bf16({8, 130}, rng, 0.5f);
+            mx::eval({odd_a, odd_g});
+            const uint64_t g0 = gate_attn_vec_calls;
+            Array odd_out = gate_attn_metal(odd_a, ProjectionSlice(odd_g));
+            mx::eval(odd_out);
+            check(gate_attn_vec_calls == g0, "C3 non-4-multiple gate_attn must fall back to stock");
+        }
+    }
+
+    // 4. Full trunk 0-ULP + isfinite parity (prefill rows=72 >= 64 + W=4 decode).
+    {
+        auto cfg = Inkling2Config::mini_synthetic();
+        auto model = build_synthetic_model(cfg, 9102);
+        std::vector<int32_t> prompt(72);
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<int32_t>((i * 19 + 7) % cfg.unpadded_vocab_size);
+        }
+        std::vector<int32_t> dec_toks = {3, 11, 29, 47};
+
+        Array stock_pf(0.0f), stock_dec(0.0f);
+        {
+            ScopedFusedMixingEnv off("0");
+            const uint64_t c_bar = block_attn_res_fused_calls;
+            const uint64_t c_mc = mc_gate_mix_rms_norm_calls;
+            const uint64_t c_rn = rms_norm_v2_fused_calls;
+            const uint64_t c_sc = sconv_vec_calls;
+            const uint64_t c_ga = gate_attn_vec_calls;
+
+            Inkling2Session s0(cfg), s1(cfg), s2(cfg), s3(cfg);
+            stock_pf = forward_prefill(model, s0, prompt, vf::precision::exact, /*full_logits=*/true);
+            for (auto* sp : {&s1, &s2, &s3}) {
+                forward_prefill(model, *sp, std::span<const int32_t>(prompt).subspan(0, 8), vf::precision::exact);
+            }
+            std::vector<Inkling2Session*> batch = {&s0, &s1, &s2, &s3};
+            stock_dec = forward_decode_batch(model, batch, dec_toks, vf::precision::exact);
+            mx::eval({stock_pf, stock_dec});
+            mx::synchronize();
+            check(block_attn_res_fused_calls == c_bar && mc_gate_mix_rms_norm_calls == c_mc &&
+                      rms_norm_v2_fused_calls == c_rn && sconv_vec_calls == c_sc &&
+                      gate_attn_vec_calls == c_ga,
+                  "full trunk stock control must not hit any fused C1/C2/C3 kernel");
+        }
+
+        Array fused_pf(0.0f), fused_dec(0.0f);
+        {
+            ScopedFusedMixingEnv on(nullptr);
+            const uint64_t c_bar = block_attn_res_fused_calls;
+            const uint64_t c_mc = mc_gate_mix_rms_norm_calls;
+            const uint64_t c_rn = rms_norm_v2_fused_calls;
+            const uint64_t c_sc = sconv_vec_calls;
+            const uint64_t c_ga = gate_attn_vec_calls;
+
+            Inkling2Session s0(cfg), s1(cfg), s2(cfg), s3(cfg);
+            fused_pf = forward_prefill(model, s0, prompt, vf::precision::exact, /*full_logits=*/true);
+            for (auto* sp : {&s1, &s2, &s3}) {
+                forward_prefill(model, *sp, std::span<const int32_t>(prompt).subspan(0, 8), vf::precision::exact);
+            }
+            std::vector<Inkling2Session*> batch = {&s0, &s1, &s2, &s3};
+            fused_dec = forward_decode_batch(model, batch, dec_toks, vf::precision::exact);
+            mx::eval({fused_pf, fused_dec});
+            mx::synchronize();
+            check(block_attn_res_fused_calls > c_bar && mc_gate_mix_rms_norm_calls > c_mc &&
+                      rms_norm_v2_fused_calls > c_rn && sconv_vec_calls > c_sc &&
+                      gate_attn_vec_calls > c_ga,
+                  "full trunk fused run must exercise all C1/C2/C3 kernels");
+        }
+
+        Array pf_fin = mx::all(mx::isfinite(fused_pf));
+        Array dec_fin = mx::all(mx::isfinite(fused_dec));
+        mx::eval({pf_fin, dec_fin});
+        check(pf_fin.item<bool>() && dec_fin.item<bool>(), "full trunk fused logits must be finite");
+        check_memcmp(fused_pf, stock_pf, "full trunk prefill 72 rows fused vs stock");
+        check_memcmp(fused_dec, stock_dec, "full trunk decode W=4 fused vs stock");
+    }
+
+    std::cout << "PASS: fused_mixing_norm_sconv_zero_ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2769,6 +3265,7 @@ int main() {
     test_mtp_propose_batch_zero_ulp();
     test_multimodal_prefill_chunked_zero_ulp();
     test_snapshot_zerocopy_and_want_readout();
+    test_fused_mixing_norm_sconv_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

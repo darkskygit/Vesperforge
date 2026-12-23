@@ -430,7 +430,15 @@ zero for other widths, layouts and devices. Set
 cohort verification ceiling.
 
 Inkling-2-Mini runs 48 visits across 24 physical layers using fused
-`BlockAttnRes` and rank 64 `MessageController` projections. The loader maps
+`BlockAttnRes` and rank 64 `MessageController` projections. On Metal, multi-query
+`BlockAttnRes` shares block reads across up to four queries with 4-simdgroup
+vectorized transpose loads and writes independent contiguous outputs directly,
+`MessageController` fuses post-projection gating with weighted `RMSNorm` and
+`BF16` conversion in one pass (matching standalone FP32-to-BF16 `rms_norm_v2`),
+prefill `SConv` (`rows >= 64`) uses an 8-row sliding register window with
+4-channel vector loads, and attention gating uses 4-channel vector ops. Set
+`VESPERFORGE_INKLING2_FUSED_MIXING=0` to select the stock unfused kernels in A/B
+runs. The loader maps
 NVFP4 experts in layers 0 through 19 and MXFP8 experts in layers 20 through 23
 directly, packs contiguous attention and controller projection banks in place
 with strided SConv/QKVR/gate consumers, and crops the readout to 200,058 tokens.

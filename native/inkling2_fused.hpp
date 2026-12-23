@@ -3,9 +3,24 @@
 #include "inkling2_attention.hpp"
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <span>
 
 namespace vf::inkling2 {
+
+// Set VESPERFORGE_INKLING2_FUSED_MIXING=0 to select the stock unfused mixing,
+// norm, SConv and gate attention kernels in A/B runs.
+inline bool fused_mixing_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_FUSED_MIXING");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline thread_local uint64_t block_attn_res_fused_calls = 0;
+inline thread_local uint64_t mc_gate_mix_rms_norm_calls = 0;
+inline thread_local uint64_t rms_norm_v2_fused_calls = 0;
+inline thread_local uint64_t sconv_vec_calls = 0;
+inline thread_local uint64_t gate_attn_vec_calls = 0;
 
 // Describe columns of a contiguous projection without making a strided MLX input.
 struct ProjectionSlice {
@@ -24,11 +39,75 @@ struct ProjectionSlice {
     }
 };
 
+inline Array rms_norm_v2_fused_metal(const Array& x_f, const Array& weight, float eps) {
+    if (x_f.ndim() != 2 || x_f.shape(0) <= 0 || x_f.shape(1) < 8 ||
+        (x_f.shape(1) % 4) != 0 || x_f.shape(1) > 4096 ||
+        x_f.dtype() != mx::float32 || weight.dtype() != mx::bfloat16 ||
+        weight.ndim() != 1 || weight.shape(0) != x_f.shape(1)) {
+        return mx::astype(mx::fast::rms_norm(x_f, weight, eps), mx::bfloat16);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_rms_norm_v2_f32_bf16", {"x", "w", "dims", "eps"}, {"out"}, R"metal(
+        const uint d = dims[0];
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_sums[32];
+        const size_t r_base = size_t(row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 val = float4(0.0f);
+        float acc = 0.0f;
+        if (idx < d) {
+            val = float4(*(const device packed_float4*)(x + r_base + idx));
+            acc += val.x * val.x;
+            acc += val.y * val.y;
+            acc += val.z * val.z;
+            acc += val.w * val.w;
+        }
+        acc = simd_sum(acc);
+        if (lid == 0) local_sums[sid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0) {
+            float s = (lid < n_sg) ? local_sums[lid] : 0.0f;
+            s = simd_sum(s);
+            if (lid == 0) local_sums[0] = metal::precise::rsqrt(s / float(d) + eps[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = local_sums[0];
+
+        if (idx < d) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + idx));
+            const float4 o = val * inv * wv;
+            ((device bfloat4*)(out + r_base))[tid] =
+                bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal", "", true);
+    const int rows = x_f.shape(0);
+    const int d = x_f.shape(1);
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int32_t dims_data[] = {d};
+    ++rms_norm_v2_fused_calls;
+    return kernel({x_f, weight, Array(dims_data, {1}, mx::int32), Array(&eps, {1}, mx::float32)},
+                  {{rows, d}}, {mx::bfloat16}, {rows * tg_size, 1, 1}, {tg_size, 1, 1},
+                  {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
+}
+
 inline Array rms_norm_v2(const Array& x, const Array& weight, float eps) {
+    if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+        x.dtype() == mx::float32 && weight.dtype() == mx::bfloat16 &&
+        x.ndim() == 2 && x.shape(0) > 0 && x.shape(1) >= 8 &&
+        (x.shape(1) % 4) == 0 && x.shape(1) <= 4096 &&
+        weight.ndim() == 1 && weight.shape(0) == x.shape(1)) {
+        return rms_norm_v2_fused_metal(x, weight, eps);
+    }
     return mx::astype(mx::fast::rms_norm(x, weight, eps), mx::bfloat16);
 }
 
-inline Array block_attn_res_metal(std::span<const Array> blocks, const Array& query, float eps) {
+inline Array block_attn_res_stock_metal(std::span<const Array> blocks, const Array& query, float eps) {
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_block_attn_res", {"b0", "b1", "b2", "b3", "b4", "b5", "q", "params", "eps"},
         {"out"}, R"metal(
@@ -96,6 +175,174 @@ inline Array block_attn_res_metal(std::span<const Array> blocks, const Array& qu
     const mx::Shape shape = single ? mx::Shape{rows, d} : mx::Shape{rows, nq, d};
     return kernel(args, {shape}, {mx::float32}, {rows * 32, nq, 1}, {32, 1, 1},
                   {{"M", m}}, std::nullopt, false, {})[0];
+}
+
+// Vectorized multi-query BlockAttnRes kernel. Shares block reads across NQ queries,
+// preserves the exact k = lid, lid+32, ... FP32 reduction order via a per-SG transpose
+// buffer, and emits NQ independent contiguous [rows, d] outputs directly.
+inline std::vector<Array> block_attn_res_multi_metal(std::span<const Array> blocks,
+                                                     const Array& query, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_block_attn_res_multi",
+        {"b0", "b1", "b2", "b3", "b4", "b5", "q", "params", "eps"},
+        {"o0", "o1", "o2", "o3"}, R"metal(
+        const int rows = params[0];
+        const int d = params[1];
+        const int lid = int(thread_index_in_simdgroup);
+        const int sid = int(simdgroup_index_in_threadgroup);
+        const int row = int(threadgroup_position_in_grid.x) * SG + sid;
+        if (row >= rows) return;
+
+        const device float* states[6] = {b0, b1, b2, b3, b4, b5};
+        device float* outs[4] = {o0, o1, o2, o3};
+
+        threadgroup float sbuf[SG][128];
+        threadgroup float* my_buf = sbuf[sid];
+
+        float inv[M];
+        float score[NQ][M];
+        float peak[NQ];
+        #pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) peak[qi] = -INFINITY;
+
+        const float inv_sqrt_d = rsqrt(float(d));
+
+        #pragma unroll
+        for (int i = 0; i < M; ++i) {
+            const device float* src = states[i] + size_t(row) * d;
+            float sq = 0.0f;
+            float dotp[NQ];
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) dotp[qi] = 0.0f;
+
+            for (int base = 0; base < d; base += 128) {
+                float4 v4 = float4(*(const device packed_float4*)(src + base + lid * 4));
+                my_buf[lid * 4 + 0] = v4.x;
+                my_buf[lid * 4 + 1] = v4.y;
+                my_buf[lid * 4 + 2] = v4.z;
+                my_buf[lid * 4 + 3] = v4.w;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int k = base + s * 32 + lid;
+                    const float a = my_buf[s * 32 + lid];
+                    sq += a * a;
+                    if constexpr (M > 1) {
+                        #pragma unroll
+                        for (int qi = 0; qi < NQ; ++qi) {
+                            dotp[qi] += a * q[qi * d + k];
+                        }
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            inv[i] = rsqrt(simd_sum(sq) / float(d) + eps[0]);
+            if constexpr (M > 1) {
+                #pragma unroll
+                for (int qi = 0; qi < NQ; ++qi) {
+                    score[qi][i] = simd_sum(dotp[qi]) * inv[i] * inv_sqrt_d;
+                    peak[qi] = max(peak[qi], score[qi][i]);
+                }
+            }
+        }
+
+        if constexpr (M > 1) {
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                float norm = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    score[qi][i] = exp(score[qi][i] - peak[qi]);
+                    norm += score[qi][i];
+                }
+                #pragma unroll
+                for (int i = 0; i < M; ++i) score[qi][i] /= norm;
+            }
+        } else {
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) score[qi][0] = 1.0f;
+        }
+
+        for (int base = 0; base < d; base += 128) {
+            const int k4 = base + lid * 4;
+            float4 s_vals[M];
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                s_vals[i] = float4(*(const device packed_float4*)(states[i] + size_t(row) * d + k4)) * inv[i];
+            }
+            #pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                float4 val = float4(0.0f);
+                #pragma unroll
+                for (int i = 0; i < M; ++i) {
+                    val += score[qi][i] * s_vals[i];
+                }
+                *(device packed_float4*)(outs[qi] + size_t(row) * d + k4) = packed_float4(val);
+            }
+        }
+        )metal", "", true);
+    if (blocks.empty() || blocks.size() > 6) {
+        throw std::invalid_argument("invalid Inkling 2 residual block count");
+    }
+    const int m = static_cast<int>(blocks.size());
+    const int rows = blocks.front().shape(0);
+    const int d = blocks.front().shape(1);
+    const bool single = query.ndim() == 1;
+    const int nq = single ? 1 : query.shape(0);
+    if (nq < 1 || nq > 4) {
+        throw std::invalid_argument("block_attn_res_multi_metal supports 1..4 queries");
+    }
+    if (rows == 0) {
+        return std::vector<Array>(static_cast<size_t>(nq), mx::zeros({0, d}, mx::float32));
+    }
+    if (d <= 0 || (d % 128) != 0) {
+        Array stock = block_attn_res_stock_metal(blocks, query, eps);
+        if (single) return {stock};
+        std::vector<Array> out;
+        out.reserve(static_cast<size_t>(nq));
+        for (int qi = 0; qi < nq; ++qi) {
+            out.push_back(mx::contiguous(mx::squeeze(mx::slice(stock, {0, qi, 0}, {rows, qi + 1, d}), 1)));
+        }
+        return out;
+    }
+    constexpr int sg = 4;
+    const int num_tgs = (rows + sg - 1) / sg;
+    std::vector<Array> args;
+    args.reserve(9);
+    for (int i = 0; i < 6; ++i) {
+        const auto& block = blocks[i < m ? i : 0];
+        args.push_back(block.dtype() == mx::float32 ? block : mx::astype(block, mx::float32));
+    }
+    args.push_back(query.dtype() == mx::float32 ? query : mx::astype(query, mx::float32));
+    const int32_t dims_data[] = {rows, d};
+    args.emplace_back(dims_data, mx::Shape{2}, mx::int32);
+    args.emplace_back(&eps, mx::Shape{1}, mx::float32);
+    std::vector<mx::Shape> oshapes;
+    oshapes.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        oshapes.push_back(i < nq ? mx::Shape{rows, d} : mx::Shape{1});
+    }
+    ++block_attn_res_fused_calls;
+    auto res = kernel(args, oshapes, {mx::float32, mx::float32, mx::float32, mx::float32},
+                      {num_tgs * 32, sg, 1}, {32, sg, 1},
+                      {{"M", m}, {"NQ", nq}, {"SG", sg}}, std::nullopt, false, {});
+    res.erase(res.begin() + nq, res.end());
+    return res;
+}
+
+inline Array block_attn_res_metal(std::span<const Array> blocks, const Array& query, float eps) {
+    if (blocks.empty() || blocks.size() > 6) throw std::invalid_argument("invalid Inkling 2 residual block count");
+    const int rows = blocks.front().shape(0);
+    const int d = blocks.front().shape(1);
+    const bool single = query.ndim() == 1;
+    const int nq = single ? 1 : query.shape(0);
+    if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+        rows > 0 && d > 0 && (d % 128) == 0 && nq >= 1 && nq <= 4) {
+        auto parts = block_attn_res_multi_metal(blocks, query, eps);
+        if (single) return parts[0];
+        return mx::stack(parts, 1);
+    }
+    return block_attn_res_stock_metal(blocks, query, eps);
 }
 
 inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionSlice& k,
@@ -256,9 +503,132 @@ struct SconvBatch {
     }
 };
 
+inline SconvBatch sconv_batch_vec_metal(const ProjectionSlice& x, std::span<const Array> states,
+                                        const Array& ends, const Array& weight,
+                                        const std::optional<Array>& dynamic, int head_dim, int heads) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_sconv_batch_vec",
+        {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
+        {"out", "history"}, R"metal(
+        const int rows = dims[0], cols = dims[1], lanes = dims[2], hd = dims[3], nh = dims[4];
+        const int stride = dims[5], offset = dims[6];
+        const int c4 = int(thread_position_in_grid.x);
+        const int c = c4 * 4;
+        const int ty = int(thread_position_in_grid.y);
+        if (c >= cols) return;
+        const device bfloat16_t* states[4] = {s0, s1, s2, s3};
+        const int num_row_tiles = (rows + TILE_Y - 1) / TILE_Y;
+
+        if (ty >= num_row_tiles) {
+            const int h_idx = ty - num_row_tiles;
+            if (h_idx >= lanes * 3) return;
+            const int lane = h_idx / 3;
+            const int index = ends[lane + 1] - 3 + h_idx % 3;
+            const int t = index - ends[lane];
+            const packed_bfloat4 val = (t < 0)
+                ? *(const device packed_bfloat4*)(states[lane] + size_t(t + 3) * cols + c)
+                : *(const device packed_bfloat4*)(x + size_t(index) * stride + offset + c);
+            *(device packed_bfloat4*)(history + size_t(h_idx) * cols + c) = val;
+            return;
+        }
+
+        const int y0 = ty * TILE_Y;
+        const int y1 = min(y0 + TILE_Y, rows);
+
+        float4 wt[4];
+        if constexpr (DYNAMIC) {
+            #pragma unroll
+            for (int tap = 0; tap < 4; ++tap) {
+                wt[tap] = float4(*(const device packed_bfloat4*)(weight + size_t(tap) * cols + c));
+            }
+        } else {
+            #pragma unroll
+            for (int ch = 0; ch < 4; ++ch) {
+                const float4 wc = float4(*(const device packed_bfloat4*)(weight + size_t(c + ch) * 4));
+                wt[0][ch] = wc.x;
+                wt[1][ch] = wc.y;
+                wt[2][ch] = wc.z;
+                wt[3][ch] = wc.w;
+            }
+        }
+
+        const float inv = DYNAMIC ? 1.0f / 3.0f : 0.44721359549995793928f;
+        const int h_idx_dyn = DYNAMIC ? (c / hd) : 0;
+        int lane = 0;
+        while (lane + 1 < lanes && y0 >= ends[lane + 1]) ++lane;
+
+        auto load_x = [&](int y_pos, int ln) -> float4 {
+            const int t = y_pos - ends[ln];
+            if (t < 0) {
+                return float4(*(const device packed_bfloat4*)(states[ln] + size_t(3 + t) * cols + c));
+            }
+            return float4(*(const device packed_bfloat4*)(x + size_t(y_pos) * stride + offset + c));
+        };
+
+        float4 r0 = load_x(y0 - 3, lane);
+        float4 r1 = load_x(y0 - 2, lane);
+        float4 r2 = load_x(y0 - 1, lane);
+
+        for (int y = y0; y < y1; ++y) {
+            if (y >= ends[lane + 1]) {
+                while (lane + 1 < lanes && y >= ends[lane + 1]) {
+                    ++lane;
+                }
+                r0 = load_x(y - 3, lane);
+                r1 = load_x(y - 2, lane);
+                r2 = load_x(y - 1, lane);
+            }
+            float4 r3 = float4(*(const device packed_bfloat4*)(x + size_t(y) * stride + offset + c));
+            float4 acc = float4(0.0f);
+            if constexpr (DYNAMIC) {
+                const float4 dv = float4(*(const device packed_bfloat4*)(dyn + (size_t(y) * nh + h_idx_dyn) * 4));
+                acc += (wt[0] + dv.x) * r3;
+                acc += (wt[1] + dv.y) * r2;
+                acc += (wt[2] + dv.z) * r1;
+                acc += (wt[3] + dv.w) * r0;
+            } else {
+                acc += wt[0] * r0;
+                acc += wt[1] * r1;
+                acc += wt[2] * r2;
+                acc += wt[3] * r3;
+            }
+            const float4 conv_f = (r3 + acc) * inv;
+            ((device bfloat4*)(out + size_t(y) * cols))[c4] =
+                bfloat4(bfloat16_t(conv_f.x), bfloat16_t(conv_f.y),
+                        bfloat16_t(conv_f.z), bfloat16_t(conv_f.w));
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+        }
+        )metal", "", true);
+    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
+    constexpr int tile_y = 8;
+    const int num_row_tiles = (rows + tile_y - 1) / tile_y;
+    const int grid_x = cols / 4;
+    const int tg_x = std::min(grid_x, 128);
+    std::vector<Array> args{x.source};
+    for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
+    args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
+    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset};
+    args.emplace_back(dims_data, mx::Shape{7}, mx::int32);
+    ++sconv_vec_calls;
+    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}}, {mx::bfloat16, mx::bfloat16},
+                      {grid_x, num_row_tiles + lanes * 3, 1}, {tg_x, 1, 1},
+                      {{"DYNAMIC", dynamic.has_value()}, {"TILE_Y", tile_y}},
+                      std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
 inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> states,
                               const Array& ends, const Array& weight,
                               const std::optional<Array>& dynamic, int head_dim, int heads) {
+    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
+    if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+    if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+        rows >= 64 && cols > 0 && (cols % 4) == 0 &&
+        (!dynamic.has_value() || (head_dim > 0 && (head_dim % 4) == 0))) {
+        return sconv_batch_vec_metal(x, states, ends, weight, dynamic, head_dim, heads);
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_sconv_batch", {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
         {"out", "history"}, R"metal(
@@ -294,8 +664,6 @@ inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> s
         const float inv = DYNAMIC ? 1.0f / 3.0f : 0.44721359549995793928f;
         out[size_t(y) * cols + c] = bfloat16_t((float(x[size_t(y) * stride + offset + c]) + acc) * inv);
         )metal", "", true);
-    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
-    if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
     std::vector<Array> args{x.source};
     for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
     args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
@@ -312,11 +680,121 @@ inline SconvBatch static_sconv_batch(const ProjectionSlice& x, std::span<const A
     return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1);
 }
 
+inline SconvBatch static_sconv_batch_add_residual_vec_metal(
+    const ProjectionSlice& x, std::span<const Array> states, const Array& ends,
+    const StaticSconvWeights& weight, const Array& res_c) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_static_sconv_add_res_vec",
+        {"x", "s0", "s1", "s2", "s3", "ends", "weight", "residual", "dims"},
+        {"out", "history"}, R"metal(
+        const int rows = dims[0], cols = dims[1], lanes = dims[2];
+        const int stride = dims[3], offset = dims[4];
+        const int c4 = int(thread_position_in_grid.x);
+        const int c = c4 * 4;
+        const int ty = int(thread_position_in_grid.y);
+        if (c >= cols) return;
+        const device bfloat16_t* states[4] = {s0, s1, s2, s3};
+        const int num_row_tiles = (rows + TILE_Y - 1) / TILE_Y;
+
+        if (ty >= num_row_tiles) {
+            const int h_idx = ty - num_row_tiles;
+            if (h_idx >= lanes * 3) return;
+            const int lane = h_idx / 3;
+            const int index = ends[lane + 1] - 3 + h_idx % 3;
+            const int t = index - ends[lane];
+            const packed_bfloat4 val = (t < 0)
+                ? *(const device packed_bfloat4*)(states[lane] + size_t(t + 3) * cols + c)
+                : *(const device packed_bfloat4*)(x + size_t(index) * stride + offset + c);
+            *(device packed_bfloat4*)(history + size_t(h_idx) * cols + c) = val;
+            return;
+        }
+
+        const int y0 = ty * TILE_Y;
+        const int y1 = min(y0 + TILE_Y, rows);
+
+        float4 wt[4];
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            const float4 wc = float4(*(const device packed_bfloat4*)(weight + size_t(c + ch) * 4));
+            wt[0][ch] = wc.x;
+            wt[1][ch] = wc.y;
+            wt[2][ch] = wc.z;
+            wt[3][ch] = wc.w;
+        }
+
+        const float inv = 0.44721359549995793928f;
+        int lane = 0;
+        while (lane + 1 < lanes && y0 >= ends[lane + 1]) ++lane;
+
+        auto load_x = [&](int y_pos, int ln) -> float4 {
+            const int t = y_pos - ends[ln];
+            if (t < 0) {
+                return float4(*(const device packed_bfloat4*)(states[ln] + size_t(3 + t) * cols + c));
+            }
+            return float4(*(const device packed_bfloat4*)(x + size_t(y_pos) * stride + offset + c));
+        };
+
+        float4 r0 = load_x(y0 - 3, lane);
+        float4 r1 = load_x(y0 - 2, lane);
+        float4 r2 = load_x(y0 - 1, lane);
+
+        for (int y = y0; y < y1; ++y) {
+            if (y >= ends[lane + 1]) {
+                while (lane + 1 < lanes && y >= ends[lane + 1]) {
+                    ++lane;
+                }
+                r0 = load_x(y - 3, lane);
+                r1 = load_x(y - 2, lane);
+                r2 = load_x(y - 1, lane);
+            }
+            float4 r3 = float4(*(const device packed_bfloat4*)(x + size_t(y) * stride + offset + c));
+            float4 acc = float4(0.0f);
+            acc += wt[0] * r0;
+            acc += wt[1] * r1;
+            acc += wt[2] * r2;
+            acc += wt[3] * r3;
+            const float4 conv_f = (r3 + acc) * inv;
+            const float4 conv_q = float4(
+                float(bfloat16_t(conv_f.x)), float(bfloat16_t(conv_f.y)),
+                float(bfloat16_t(conv_f.z)), float(bfloat16_t(conv_f.w)));
+            const size_t idx = size_t(y) * cols + c;
+            const float4 res_v = float4(*(const device packed_float4*)(residual + idx));
+            *(device packed_float4*)(out + idx) = packed_float4(res_v + conv_q);
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+        }
+        )metal", "", true);
+    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
+    constexpr int tile_y = 8;
+    const int num_row_tiles = (rows + tile_y - 1) / tile_y;
+    const int grid_x = cols / 4;
+    const int tg_x = std::min(grid_x, 128);
+    std::vector<Array> args{x.source};
+    for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
+    args.insert(args.end(), {ends, weight.weight, res_c});
+    const int32_t dims_data[] = {rows, cols, lanes, x.stride(), x.offset};
+    args.emplace_back(dims_data, mx::Shape{5}, mx::int32);
+    ++sconv_vec_calls;
+    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}}, {mx::float32, mx::bfloat16},
+                      {grid_x, num_row_tiles + lanes * 3, 1}, {tg_x, 1, 1},
+                      {{"TILE_Y", tile_y}}, std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
 // Fused static SConv + BF16 rounding + FP32 residual addition (0-ULP identical to
 // residual + mx::astype(static_sconv_batch(...).output, mx::float32)).
 inline SconvBatch static_sconv_batch_add_residual(
     const ProjectionSlice& x, std::span<const Array> states, const Array& ends,
     const StaticSconvWeights& weight, const Array& residual) {
+    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
+    if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+    const Array res_f = residual.dtype() == mx::float32 ? residual : mx::astype(residual, mx::float32);
+    const Array res_c = res_f.flags().row_contiguous ? res_f : mx::contiguous(res_f);
+    if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+        rows >= 64 && cols > 0 && (cols % 4) == 0) {
+        return static_sconv_batch_add_residual_vec_metal(x, states, ends, weight, res_c);
+    }
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_static_sconv_add_res",
         {"x", "s0", "s1", "s2", "s3", "ends", "weight", "residual", "dims"},
@@ -352,10 +830,6 @@ inline SconvBatch static_sconv_batch_add_residual(
         const bfloat16_t conv = bfloat16_t((float(x[size_t(y) * stride + offset + c]) + acc) * inv);
         out[idx] = residual[idx] + float(conv);
         )metal", "", true);
-    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
-    if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
-    const Array res_f = residual.dtype() == mx::float32 ? residual : mx::astype(residual, mx::float32);
-    const Array res_c = res_f.flags().row_contiguous ? res_f : mx::contiguous(res_f);
     std::vector<Array> args{x.source};
     for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
     args.insert(args.end(), {ends, weight.weight, res_c});
@@ -460,6 +934,86 @@ inline Array message_controller_gate_mix_metal(
                   {d, rows, 1}, {std::min(d, 256), 1, 1}, {}, std::nullopt, false, {})[0];
 }
 
+// Single-pass fused MessageController gate mix + weighted RMSNorm + BF16 cast.
+// Matches rms_norm_v2(message_controller_gate_mix_metal(raw_gates, x_f, m_f), weight, eps)
+// at 0 ULP on finite values, -0.0f and qNaN inputs.
+inline Array mc_gate_mix_rms_norm_bf16_metal(
+    const Array& raw_gates, const Array& x_f, const Array& m_f,
+    const Array& weight, float eps) {
+    if (x_f.ndim() != 2 || x_f.shape(0) <= 0 || x_f.shape(1) < 8 ||
+        (x_f.shape(1) % 4) != 0 || x_f.shape(1) > 4096 ||
+        x_f.dtype() != mx::float32 || weight.dtype() != mx::bfloat16 ||
+        weight.ndim() != 1 || weight.shape(0) != x_f.shape(1)) {
+        return rms_norm_v2(message_controller_gate_mix_metal(raw_gates, x_f, m_f), weight, eps);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_mc_gate_mix_rms_norm_bf16",
+        {"gates", "x", "m", "w", "dims", "eps"}, {"out"}, R"metal(
+        const uint d = dims[0];
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lid = thread_index_in_simdgroup;
+        const uint sid = simdgroup_index_in_threadgroup;
+        const uint n_sg = (TG_SIZE + 31u) / 32u;
+
+        threadgroup float local_sums[32];
+        const size_t g_base = size_t(row) * (size_t(d) * 2u);
+        const size_t r_base = size_t(row) * size_t(d);
+        const uint idx = tid * 4u;
+
+        float4 val = float4(0.0f);
+        float acc = 0.0f;
+        if (idx < d) {
+            const float4 gf = float4(*(const device packed_float4*)(gates + g_base + idx));
+            const float4 gg = float4(*(const device packed_float4*)(gates + g_base + d + idx));
+            const float4 xv = float4(*(const device packed_float4*)(x + r_base + idx));
+            const float4 mv = float4(*(const device packed_float4*)(m + r_base + idx));
+            {
+                #pragma clang fp contract(off)
+                const float4 forget = float4(
+                    metal::precise::tanh(gf.x), metal::precise::tanh(gf.y),
+                    metal::precise::tanh(gf.z), metal::precise::tanh(gf.w));
+                const float4 gain = float4(
+                    metal::precise::tanh(gg.x), metal::precise::tanh(gg.y),
+                    metal::precise::tanh(gg.z), metal::precise::tanh(gg.w));
+                const float4 keep = 1.0f - forget;
+                const float4 lhs = keep * xv;
+                const float4 rhs = gain * mv;
+                val = lhs + rhs;
+            }
+            acc += val.x * val.x;
+            acc += val.y * val.y;
+            acc += val.z * val.z;
+            acc += val.w * val.w;
+        }
+        acc = simd_sum(acc);
+        if (lid == 0) local_sums[sid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0) {
+            float s = (lid < n_sg) ? local_sums[lid] : 0.0f;
+            s = simd_sum(s);
+            if (lid == 0) local_sums[0] = metal::precise::rsqrt(s / float(d) + eps[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = local_sums[0];
+
+        if (idx < d) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + idx));
+            const float4 o = val * inv * wv;
+            ((device bfloat4*)(out + r_base))[tid] =
+                bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal", "", true);
+    const int rows = x_f.shape(0), d = x_f.shape(1);
+    const int tg_size = std::min(1024, ((d / 4 + 31) / 32) * 32);
+    const int32_t dims_data[] = {d};
+    ++mc_gate_mix_rms_norm_calls;
+    return kernel({raw_gates, x_f, m_f, weight, Array(dims_data, {1}, mx::int32),
+                   Array(&eps, {1}, mx::float32)},
+                  {{rows, d}}, {mx::bfloat16}, {rows * tg_size, 1, 1}, {tg_size, 1, 1},
+                  {{"TG_SIZE", tg_size}}, std::nullopt, false, {})[0];
+}
+
 inline SconvBatch dynamic_sconv_batch(const ProjectionSlice& x, const Array& h, std::span<const Array> states,
                                       const Array& ends, const DynamicSconvWeights& weight,
                                       int heads, int head_dim, bool exact_lanes) {
@@ -467,7 +1021,7 @@ inline SconvBatch dynamic_sconv_batch(const ProjectionSlice& x, const Array& h, 
     return sconv_batch(x, states, ends, weight.static_w, dynamic, head_dim, heads);
 }
 
-inline Array gate_attn_metal(const Array& attention, const ProjectionSlice& gate) {
+inline Array gate_attn_stock_metal(const Array& attention, const ProjectionSlice& gate) {
     static const auto kernel = vf::metal_kernel(
         "vf_inkling2_gate_attention", {"attention", "gate", "dims"}, {"out"}, R"metal(
         const uint col = thread_position_in_grid.x, row = thread_position_in_grid.y;
@@ -483,6 +1037,49 @@ inline Array gate_attn_metal(const Array& attention, const ProjectionSlice& gate
     const int32_t dims_data[] = {cols, rows, gate.stride(), gate.offset};
     return kernel({attention, gate.source, Array(dims_data, {4}, mx::int32)}, {attention.shape()}, {mx::bfloat16},
                   {cols, rows, 1}, {std::min(cols, 256), 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline Array gate_attn_vec_metal(const Array& attention, const ProjectionSlice& gate) {
+    const int rows = attention.shape(0), cols = attention.shape(1);
+    if (rows <= 0 || cols < 8 || (cols % 4) != 0 ||
+        static_cast<int64_t>(rows) * cols < 8 ||
+        attention.dtype() != mx::bfloat16 || gate.source.dtype() != mx::bfloat16) {
+        return gate_attn_stock_metal(attention, gate);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_gate_attention_vec", {"attention", "gate", "dims"}, {"out"}, R"metal(
+        const uint col4 = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint d4 = dims[0] >> 2u;
+        const uint rows = dims[1], stride = dims[2], offset = dims[3];
+        if (col4 < d4 && row < rows) {
+            const uint col = col4 * 4u;
+            const size_t i = size_t(row) * dims[0] + col;
+            const size_t gi = size_t(row) * stride + offset + col;
+            const float4 a = float4(*(const device packed_bfloat4*)(attention + i));
+            const float4 g = float4(*(const device packed_bfloat4*)(gate + gi));
+            const float4 s = 1.0f / (1.0f + exp(-g));
+            const float4 o = a * s;
+            ((device bfloat4*)(out + size_t(row) * dims[0]))[col4] =
+                bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal", "", true);
+    const int grid_x = cols / 4;
+    const int32_t dims_data[] = {cols, rows, gate.stride(), gate.offset};
+    ++gate_attn_vec_calls;
+    return kernel({attention, gate.source, Array(dims_data, {4}, mx::int32)}, {attention.shape()}, {mx::bfloat16},
+                  {grid_x, rows, 1}, {std::min(grid_x, 256), 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline Array gate_attn_metal(const Array& attention, const ProjectionSlice& gate) {
+    const int rows = attention.shape(0), cols = attention.shape(1);
+    if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+        rows > 0 && cols >= 8 && (cols % 4) == 0 &&
+        static_cast<int64_t>(rows) * cols >= 8 &&
+        attention.dtype() == mx::bfloat16 && gate.source.dtype() == mx::bfloat16) {
+        return gate_attn_vec_metal(attention, gate);
+    }
+    return gate_attn_stock_metal(attention, gate);
 }
 
 }  // namespace vf::inkling2

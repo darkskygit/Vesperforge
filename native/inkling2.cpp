@@ -59,24 +59,62 @@ Array block_attn_res(const std::vector<Array>& blocks,
 
 namespace {
 
+std::vector<Array> block_attn_res_split(const std::vector<Array>& blocks,
+                                        const std::optional<Array>& partial,
+                                        const Array& query,
+                                        float eps) {
+    std::vector<Array> stack_items;
+    stack_items.reserve(blocks.size() + (partial.has_value() ? 1u : 0u));
+    for (const auto& b : blocks) {
+        stack_items.push_back(b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+    }
+    if (partial.has_value()) {
+        stack_items.push_back(
+            partial->dtype() == mx::float32 ? *partial : mx::astype(*partial, mx::float32));
+    }
+    if (stack_items.empty()) {
+        throw std::invalid_argument("BlockAttnRes requires at least one block state");
+    }
+    const int rows = stack_items.front().shape(0);
+    const int d = stack_items.front().shape(1);
+    const int nq = query.ndim() == 1 ? 1 : query.shape(0);
+    if (fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+        stack_items.size() <= 6 && rows > 0 && d > 0 && (d % 128) == 0 && nq >= 1 && nq <= 4) {
+        return block_attn_res_multi_metal(stack_items, query, eps);
+    }
+    Array combined = block_attn_res(blocks, partial, query, eps);
+    if (query.ndim() == 1) {
+        return {combined};
+    }
+    std::vector<Array> parts;
+    parts.reserve(static_cast<size_t>(nq));
+    for (int qi = 0; qi < nq; ++qi) {
+        parts.push_back(mx::squeeze(mx::slice(combined, {0, qi, 0}, {rows, qi + 1, d}), 1));
+    }
+    return parts;
+}
+
 Array message_controller_mix_with_inv(const Array& x_f,
                                       const Array& x_inv,
                                       const Array& message,
                                       const MessageControllerWeights& w,
                                       float eps,
-                                      bool exact_lanes) {
+                                      bool exact_lanes,
+                                      bool x_contiguous = false,
+                                      bool m_contiguous = false) {
     Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
     Array m_inv = unweighted_rms_inv_f32(m_f, eps);
     const bool on_gpu = mx::default_device() == mx::Device::gpu;
     // Keep the original RMS inputs and share row-major buffers across the two kernels.
     // MLX only knows a lazy view's layout after evaluation.
-    const auto row_major = [](const Array& input) {
-        // Leave single rows to the kernels to avoid compacting a view of a larger buffer.
-        return input.shape(0) == 1 || (input.is_available() && input.flags().row_contiguous)
+    const auto row_major = [](const Array& input, bool known_contiguous) {
+        // Leave single rows or caller-guaranteed contiguous arrays untouched.
+        return known_contiguous || input.shape(0) == 1 ||
+               (input.is_available() && input.flags().row_contiguous)
             ? input : mx::contiguous(input);
     };
-    const Array x_kernel = on_gpu ? row_major(x_f) : x_f;
-    const Array m_kernel = on_gpu ? row_major(m_f) : m_f;
+    const Array x_kernel = on_gpu ? row_major(x_f, x_contiguous) : x_f;
+    const Array m_kernel = on_gpu ? row_major(m_f, m_contiguous) : m_f;
     Array u_bf16 = on_gpu
         ? mc_scale_concat_bf16_metal(x_kernel, x_inv, m_kernel, m_inv)
         : mx::astype(mx::concatenate({x_f * x_inv, m_f * m_inv}, -1), mx::bfloat16);
@@ -93,6 +131,58 @@ Array message_controller_mix_with_inv(const Array& x_f,
     Array forget = mx::slice(gates, {0, 0}, {x_f.shape(0), d});
     Array gain = mx::slice(gates, {0, d}, {x_f.shape(0), 2 * d});
     return (Array(1.0f, mx::float32) - forget) * x_f + gain * m_f;
+}
+
+Array message_controller_mix_rms_norm_with_inv(const Array& x_f,
+                                               const Array& x_inv,
+                                               const Array& message,
+                                               const MessageControllerWeights& w,
+                                               const Array& norm_weight,
+                                               float eps,
+                                               bool exact_lanes,
+                                               bool x_contiguous,
+                                               bool m_contiguous) {
+    const bool on_gpu = mx::default_device() == mx::Device::gpu;
+    const bool use_fused = fused_mixing_enabled() && on_gpu &&
+                           x_f.dtype() == mx::float32 && norm_weight.dtype() == mx::bfloat16 &&
+                           x_f.ndim() == 2 && x_f.shape(0) > 0 && x_f.shape(1) >= 8 &&
+                           (x_f.shape(1) % 4) == 0 && x_f.shape(1) <= 4096 &&
+                           norm_weight.ndim() == 1 && norm_weight.shape(0) == x_f.shape(1);
+    if (!use_fused) {
+        Array mixed = message_controller_mix_with_inv(
+            x_f, x_inv, message, w, eps, exact_lanes, x_contiguous, m_contiguous);
+        return rms_norm_v2(mixed, norm_weight, eps);
+    }
+    Array m_f = message.dtype() == mx::float32 ? message : mx::astype(message, mx::float32);
+    Array m_inv = unweighted_rms_inv_f32(m_f, eps);
+    const auto row_major = [](const Array& input, bool known_contiguous) {
+        return known_contiguous || input.shape(0) == 1 ||
+               (input.is_available() && input.flags().row_contiguous)
+            ? input : mx::contiguous(input);
+    };
+    const Array x_kernel = row_major(x_f, x_contiguous);
+    const Array m_kernel = row_major(m_f, m_contiguous);
+    Array u_bf16 = mc_scale_concat_bf16_metal(x_kernel, x_inv, m_kernel, m_inv);
+    Array z = linear_project(u_bf16, w.down_weight, exact_lanes, mx::bfloat16);
+    Array raw_gates = w.forget_gain
+        ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
+        : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
+                           linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1);
+    return mc_gate_mix_rms_norm_bf16_metal(raw_gates, x_kernel, m_kernel, norm_weight, eps);
+}
+
+Array message_controller_mix_rms_norm(const Array& x,
+                                      const Array& message,
+                                      const MessageControllerWeights& w,
+                                      const Array& norm_weight,
+                                      float eps,
+                                      bool exact_lanes,
+                                      bool x_contiguous,
+                                      bool m_contiguous) {
+    Array x_f = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    Array x_inv = unweighted_rms_inv_f32(x_f, eps);
+    return message_controller_mix_rms_norm_with_inv(
+        x_f, x_inv, message, w, norm_weight, eps, exact_lanes, x_contiguous, m_contiguous);
 }
 
 }  // namespace
@@ -122,6 +212,7 @@ struct CrossPassMessages {
     Array m_k;
     Array m_v;
     Array m_mlp;
+    bool contiguous = false;
 };
 
 struct VerifySconvInputs {
@@ -194,25 +285,41 @@ inline void run_logical_visit(const Inkling2Model& model,
     Array h_k(0.0f);
     Array h_v(0.0f);
     if (is_global) {
-        Array a_in = blocks.empty()
-            ? mx::broadcast_to(mx::expand_dims(partial, 1), {total_rows, 3, d})
-            : block_attn_res(blocks, partial,
-                             model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
-                             cfg.rms_norm_eps);
-        Array q_in = mx::squeeze(mx::slice(a_in, {0, 0, 0}, {total_rows, 1, d}), 1);
-        Array k_in = mx::squeeze(mx::slice(a_in, {0, 1, 0}, {total_rows, 2, d}), 1);
-        Array v_in = mx::squeeze(mx::slice(a_in, {0, 2, 0}, {total_rows, 3, d}), 1);
-        if (messages.has_value()) {
-            q_in = message_controller_mix(q_in, messages->m_q, lw.controllers->attn,
-                                          cfg.rms_norm_eps, exact_lanes);
-            k_in = message_controller_mix(k_in, messages->m_k, lw.controllers->k,
-                                          cfg.rms_norm_eps, exact_lanes);
-            v_in = message_controller_mix(v_in, messages->m_v, lw.controllers->v,
-                                          cfg.rms_norm_eps, exact_lanes);
+        Array q_in(0.0f);
+        Array k_in(0.0f);
+        Array v_in(0.0f);
+        bool qkv_contiguous = false;
+        if (blocks.empty()) {
+            q_in = partial;
+            k_in = partial;
+            v_in = partial;
+            qkv_contiguous = true;
+        } else {
+            auto parts = block_attn_res_split(
+                blocks, partial,
+                model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
+                cfg.rms_norm_eps);
+            q_in = std::move(parts[0]);
+            k_in = std::move(parts[1]);
+            v_in = std::move(parts[2]);
+            qkv_contiguous = fused_mixing_enabled() && mx::default_device() == mx::Device::gpu &&
+                             (d % 128) == 0 && (blocks.size() + 1) <= 6;
         }
-        h_q = rms_norm_v2(q_in, *lw.q_input_norm, cfg.rms_norm_eps);
-        h_k = rms_norm_v2(k_in, *lw.k_input_norm, cfg.rms_norm_eps);
-        h_v = rms_norm_v2(v_in, *lw.v_input_norm, cfg.rms_norm_eps);
+        if (messages.has_value()) {
+            h_q = message_controller_mix_rms_norm(
+                q_in, messages->m_q, lw.controllers->attn, *lw.q_input_norm,
+                cfg.rms_norm_eps, exact_lanes, qkv_contiguous, messages->contiguous);
+            h_k = message_controller_mix_rms_norm(
+                k_in, messages->m_k, lw.controllers->k, *lw.k_input_norm,
+                cfg.rms_norm_eps, exact_lanes, qkv_contiguous, messages->contiguous);
+            h_v = message_controller_mix_rms_norm(
+                v_in, messages->m_v, lw.controllers->v, *lw.v_input_norm,
+                cfg.rms_norm_eps, exact_lanes, qkv_contiguous, messages->contiguous);
+        } else {
+            h_q = rms_norm_v2(q_in, *lw.q_input_norm, cfg.rms_norm_eps);
+            h_k = rms_norm_v2(k_in, *lw.k_input_norm, cfg.rms_norm_eps);
+            h_v = rms_norm_v2(v_in, *lw.v_input_norm, cfg.rms_norm_eps);
+        }
     } else {
         Array a_in = blocks.empty()
             ? partial
@@ -222,15 +329,16 @@ inline void run_logical_visit(const Inkling2Model& model,
         if (messages.has_value()) {
             Array a_f = a_in.dtype() == mx::float32 ? a_in : mx::astype(a_in, mx::float32);
             Array a_inv = unweighted_rms_inv_f32(a_f, cfg.rms_norm_eps);
-            Array q_in = message_controller_mix_with_inv(
-                a_f, a_inv, messages->m_q, lw.controllers->attn, cfg.rms_norm_eps, exact_lanes);
-            Array k_in = message_controller_mix_with_inv(
-                a_f, a_inv, messages->m_k, lw.controllers->k, cfg.rms_norm_eps, exact_lanes);
-            Array v_in = message_controller_mix_with_inv(
-                a_f, a_inv, messages->m_v, lw.controllers->v, cfg.rms_norm_eps, exact_lanes);
-            h_q = rms_norm_v2(q_in, *lw.attn_norm, cfg.rms_norm_eps);
-            h_k = rms_norm_v2(k_in, *lw.attn_norm, cfg.rms_norm_eps);
-            h_v = rms_norm_v2(v_in, *lw.attn_norm, cfg.rms_norm_eps);
+            const bool a_contiguous = true;
+            h_q = message_controller_mix_rms_norm_with_inv(
+                a_f, a_inv, messages->m_q, lw.controllers->attn, *lw.attn_norm,
+                cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+            h_k = message_controller_mix_rms_norm_with_inv(
+                a_f, a_inv, messages->m_k, lw.controllers->k, *lw.attn_norm,
+                cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
+            h_v = message_controller_mix_rms_norm_with_inv(
+                a_f, a_inv, messages->m_v, lw.controllers->v, *lw.attn_norm,
+                cfg.rms_norm_eps, exact_lanes, a_contiguous, messages->contiguous);
         } else {
             Array h_shared = rms_norm_v2(a_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_q = h_shared;
@@ -438,11 +546,11 @@ inline void run_logical_visit(const Inkling2Model& model,
                               model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
                               cfg.rms_norm_eps);
     }
-    if (messages.has_value()) {
-        m_in = message_controller_mix(m_in, messages->m_mlp, lw.controllers->mlp,
-                                      cfg.rms_norm_eps, exact_lanes);
-    }
-    Array h_mlp = rms_norm_v2(m_in, lw.mlp_norm, cfg.rms_norm_eps);
+    Array h_mlp = messages.has_value()
+        ? message_controller_mix_rms_norm(
+              m_in, messages->m_mlp, lw.controllers->mlp, lw.mlp_norm,
+              cfg.rms_norm_eps, exact_lanes, /*x_contiguous=*/true, messages->contiguous)
+        : rms_norm_v2(m_in, lw.mlp_norm, cfg.rms_norm_eps);
 
     // 5. Shared MoE forward across all lanes, then fused post-MLP static SConv + FP32 residual.
     Array moe_raw = inkling2_moe_forward(h_mlp, lw.moe, cfg, exact_lanes);
@@ -507,15 +615,13 @@ inline PrunedFinalResult run_pruned_last_visit(
     const int hd = cfg.head_dim;
 
     // 1. Attention input norms for K, V (full length) and Q (sliced to active tail below).
-    Array a_in = block_attn_res(blocks, partial,
-                                model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
-                                cfg.rms_norm_eps);
-    Array h_q_full = rms_norm_v2(mx::squeeze(mx::slice(a_in, {0, 0, 0}, {total_rows, 1, d}), 1),
-                                 *lw.q_input_norm, cfg.rms_norm_eps);
-    Array h_k = rms_norm_v2(mx::squeeze(mx::slice(a_in, {0, 1, 0}, {total_rows, 2, d}), 1),
-                            *lw.k_input_norm, cfg.rms_norm_eps);
-    Array h_v = rms_norm_v2(mx::squeeze(mx::slice(a_in, {0, 2, 0}, {total_rows, 3, d}), 1),
-                            *lw.v_input_norm, cfg.rms_norm_eps);
+    auto a_parts = block_attn_res_split(
+        blocks, partial,
+        model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
+        cfg.rms_norm_eps);
+    Array h_q_full = rms_norm_v2(a_parts[0], *lw.q_input_norm, cfg.rms_norm_eps);
+    Array h_k = rms_norm_v2(a_parts[1], *lw.k_input_norm, cfg.rms_norm_eps);
+    Array h_v = rms_norm_v2(a_parts[2], *lw.v_input_norm, cfg.rms_norm_eps);
 
     const auto project = [&](const Array& h, const Array& weight) {
         return linear_project(h, weight, exact_lanes, mx::bfloat16);
@@ -820,13 +926,16 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             Array q_mlp = mx::slice(model.middle_cycle_cross_pass_queries,
                                     {2 * offset + 1, 0}, {2 * offset + 2, d});
             Array q_loop = mx::concatenate({q_attn, q_k, q_v, q_mlp}, 0);  // [4, D]
-            Array msgs = block_attn_res(bank, std::nullopt, q_loop, cfg.rms_norm_eps);  // [T, 4, D]
-
+            auto msg_parts = block_attn_res_split(bank, std::nullopt, q_loop, cfg.rms_norm_eps);
+            const bool msg_contiguous = fused_mixing_enabled() &&
+                                        mx::default_device() == mx::Device::gpu &&
+                                        (d % 128) == 0 && bank.size() <= 6;
             CrossPassMessages cpm{
-                mx::squeeze(mx::slice(msgs, {0, 0, 0}, {total_rows, 1, d}), 1),
-                mx::squeeze(mx::slice(msgs, {0, 1, 0}, {total_rows, 2, d}), 1),
-                mx::squeeze(mx::slice(msgs, {0, 2, 0}, {total_rows, 3, d}), 1),
-                mx::squeeze(mx::slice(msgs, {0, 3, 0}, {total_rows, 4, d}), 1),
+                std::move(msg_parts[0]),
+                std::move(msg_parts[1]),
+                std::move(msg_parts[2]),
+                std::move(msg_parts[3]),
+                msg_contiguous,
             };
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, p, cpm,
                               blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
