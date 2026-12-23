@@ -19,11 +19,16 @@
 #include "glm_batch.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <sys/sysctl.h>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -57,11 +62,11 @@ Array normal(mx::Shape shape, uint64_t seed, float scale = 1.f, mx::Dtype dtype 
 }
 
 // Affine packed weights with random codes and small positive scales.
-std::vector<Array> packed(mx::Shape out, int k, int bits, uint64_t seed) {
+std::vector<Array> packed(mx::Shape out, int k, int bits, uint64_t seed, int group = 64) {
     auto wshape = out;
     wshape.push_back(k * bits / 32);
     auto gshape = out;
-    gshape.push_back(k / 64);
+    gshape.push_back(k / group);
     auto words = mx::random::bits(wshape, 4, mx::random::key(seed));
     auto scales = mx::astype(mx::random::uniform(Array(0.5f / (1 << bits)), Array(2.f / (1 << bits)),
                                                  gshape, mx::float32, mx::random::key(seed + 1)),
@@ -70,6 +75,41 @@ std::vector<Array> packed(mx::Shape out, int k, int bits, uint64_t seed) {
                              mx::bfloat16);
     mx::eval(words, scales, biases);
     return {words, scales, biases};
+}
+
+bool memcmp_equal(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a, false);
+    auto bc = mx::contiguous(b, false);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
+bool same_or_both_nan(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a, false);
+    auto bc = mx::contiguous(b, false);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    const auto* pa = ac.data<uint16_t>();
+    const auto* pb = bc.data<uint16_t>();
+    const size_t n = ac.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] == pb[i]) {
+            continue;
+        }
+        const bool na = (pa[i] & 0x7fffu) > 0x7f80u;
+        const bool nb = (pb[i] & 0x7fffu) > 0x7f80u;
+        if (!(na && nb)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void insert(Weights& w, const std::string& name, int n, int k, int bits, uint64_t seed) {
@@ -488,6 +528,471 @@ void moe() {
     }
 }
 
+// Quant matrix, isolated extremes, lazy slice, and qNaN pool reuse
+void moe_quant_matrix() {
+    namespace moe = vf::glm_decode_moe;
+    constexpr int kExperts = 16;
+    const auto proj = [](const std::vector<Array>& p) { return moe::Projection{p[0], p[1], p[2]}; };
+
+    auto stock_ref = [](const moe::Plan& p, const Array& x, const Array& ids, const Array& scores) {
+        const int W = x.shape(0);
+        std::vector<Array> routed_rows, shared_rows;
+        for (int r = 0; r < W; ++r) {
+            auto xr = mx::slice(x, {r, 0}, {r + 1, x.shape(1)});
+            auto ir = mx::slice(ids, {r, 0}, {r + 1, ids.shape(1)});
+            auto sr = mx::slice(scores, {r, 0}, {r + 1, scores.shape(1)});
+            auto xe = mx::expand_dims(xr, {1, 2});
+            auto g = mx::gather_qmm(xe, p.gate.packed, p.gate.scales, p.gate.biases, std::nullopt,
+                                    ir, true, p.routed_group, p.routed_bits, "affine", std::nullopt, false);
+            auto u = mx::gather_qmm(xe, p.up.packed, p.up.scales, p.up.biases, std::nullopt,
+                                    ir, true, p.routed_group, p.routed_bits, "affine", std::nullopt, false);
+            auto act = vf::glm_prefill_moe::clamped_swiglu(g, u);
+            auto d = mx::gather_qmm(act, p.down.packed, p.down.scales, p.down.biases, std::nullopt,
+                                    ir, true, p.down_group, p.down_bits, "affine", std::nullopt, false);
+            d = mx::squeeze(d, 2);
+            auto weighted = mx::multiply(mx::astype(d, mx::float32), mx::expand_dims(sr, -1));
+            routed_rows.push_back(mx::astype(mx::sum(weighted, 1), mx::bfloat16));
+
+            auto sg = mx::quantized_matmul(xr, p.shared_gate.packed, p.shared_gate.scales, p.shared_gate.biases,
+                                           true, p.shared_group, p.shared_bits);
+            auto su = mx::quantized_matmul(xr, p.shared_up.packed, p.shared_up.scales, p.shared_up.biases,
+                                           true, p.shared_group, p.shared_bits);
+            auto sa = vf::glm_prefill_moe::clamped_swiglu(sg, su);
+            auto sd = mx::quantized_matmul(sa, p.shared_down.packed, p.shared_down.scales, p.shared_down.biases,
+                                           true, p.shared_down_group, p.shared_down_bits);
+            shared_rows.push_back(sd);
+        }
+        auto routed = W == 1 ? routed_rows[0] : mx::concatenate(routed_rows, 0);
+        auto shared = W == 1 ? shared_rows[0] : mx::concatenate(shared_rows, 0);
+        return mx::add(routed, shared);
+    };
+
+    auto row_all_finite = [](const Array& a, int row) {
+        auto r = mx::astype(mx::slice(a, {row, 0}, {row + 1, a.shape(1)}), mx::float32);
+        mx::eval(r);
+        const float* p = r.data<float>();
+        for (int i = 0; i < r.shape(1); ++i) {
+            if (!std::isfinite(p[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    struct QuantCfg {
+        const char* label;
+        int rb, rg, db, dg, sb, sg, sdb, sdg;
+        bool probe_v2;
+    };
+    const std::vector<QuantCfg> cfgs{
+        {"r4g64_d4g64_s4g64",          4, 64, 4, 64, 4, 64, 4, 64, false},
+        {"r5g64_d5g32_s5g64_sd5g32",   5, 64, 5, 32, 5, 64, 5, 32, true},
+        {"r6g32_d4g64_s6g32_sd8g64",   6, 32, 4, 64, 6, 32, 8, 64, true},
+        {"r4g32_d6g32_s4g32",          4, 32, 6, 32, 4, 32, 4, 32, true},
+        {"r8g32_d8g32_s8g32",          8, 32, 8, 32, 8, 32, 8, 32, false},
+        {"r4g128_d4g128_s4g128",       4, 128, 4, 128, 4, 128, 4, 128, false},
+    };
+
+    // Unconditional production quant guard checks (positives and single-condition negatives)
+    {
+        for (int b : {4, 5, 6, 8}) {
+            check(vf::glm_prefill_moe::valid_bits(b), "A3b valid_bits accepts " + std::to_string(b));
+            for (int g : {32, 64, 128}) {
+                check(vf::glm_prefill_moe::valid_group(g), "A3b valid_group accepts " + std::to_string(g));
+                check(vf::flash_decode_moe::supported_qmv(b, g, moe::width) &&
+                      vf::flash_decode_moe::supported_qmv(b, g, moe::intermediate),
+                      "A3b supported_qmv accepts b=" + std::to_string(b) + " g=" + std::to_string(g));
+            }
+        }
+        for (int bad_b : {2, 3, 7, 16}) {
+            check(!vf::glm_prefill_moe::valid_bits(bad_b),
+                  "A3b valid_bits rejects " + std::to_string(bad_b));
+            check(!vf::flash_decode_moe::supported_qmv(bad_b, 64, moe::width),
+                  "A3b supported_qmv rejects bits=" + std::to_string(bad_b));
+        }
+        for (int bad_g : {16, 48, 256}) {
+            check(!vf::glm_prefill_moe::valid_group(bad_g),
+                  "A3b valid_group rejects " + std::to_string(bad_g));
+            check(!vf::flash_decode_moe::supported_qmv(4, bad_g, moe::width),
+                  "A3b supported_qmv rejects group=" + std::to_string(bad_g));
+        }
+        check(!vf::flash_decode_moe::supported_qmv(4, 64, 96),
+              "A3b supported_qmv rejects k not divisible by group");
+        Weights empty_w;
+        check(!moe::make_plan(empty_w, glm::layer_name(4) + ".mlp").has_value(),
+              "A3b make_plan rejects missing projections");
+    }
+
+    // Exact +-10 clamp boundary witness with single-column input and deterministic affine weights
+    {
+        constexpr std::array<float, 6> targets{9.9375f, 10.0f, 10.0625f, -9.9375f, -10.0f, -10.0625f};
+        auto make_witness_proj = [&](mx::Shape out, int k, bool put_targets) {
+            auto wshape = out;
+            wshape.push_back(k * 4 / 32);
+            auto gshape = out;
+            gshape.push_back(k / 64);
+            auto wt = mx::zeros(wshape, mx::uint32);
+            auto sc = mx::ones(gshape, mx::bfloat16);
+            size_t g_elems = 1;
+            for (int d : gshape) {
+                g_elems *= static_cast<size_t>(d);
+            }
+            std::vector<float> bhost(g_elems, put_targets ? 0.0f : 0.125f);
+            if (put_targets) {
+                const int groups = k / 64;
+                const int rows_out = gshape[gshape.size() - 2];
+                const int banks = gshape.size() == 3 ? gshape[0] : 1;
+                for (int e = 0; e < banks; ++e) {
+                    for (int t = 0; t < static_cast<int>(targets.size()); ++t) {
+                        const size_t idx = (static_cast<size_t>(e) * rows_out + t) * groups;
+                        bhost[idx] = targets[t];
+                    }
+                }
+            }
+            auto bi = mx::astype(Array(bhost.data(), gshape, mx::float32), mx::bfloat16);
+            mx::eval(wt, sc, bi);
+            return moe::Projection{wt, sc, bi};
+        };
+        auto gw = make_witness_proj({kExperts, moe::intermediate}, moe::width, true);
+        auto uw = make_witness_proj({kExperts, moe::intermediate}, moe::width, true);
+        auto dw = make_witness_proj({kExperts, moe::width}, moe::intermediate, false);
+        auto sgw = make_witness_proj({moe::intermediate}, moe::width, true);
+        auto suw = make_witness_proj({moe::intermediate}, moe::width, true);
+        auto sdw = make_witness_proj({moe::width}, moe::intermediate, false);
+        const moe::Plan wplan{gw, uw, dw, sgw, suw, sdw, 64, 64, nullptr, nullptr, 4, 4, 64, 4, 4, 64};
+
+        std::vector<float> xhost(static_cast<size_t>(2) * moe::width, 0.0f);
+        xhost[0] = 1.0f;
+        xhost[moe::width] = 1.0f;
+        auto x = mx::astype(Array(xhost.data(), {2, moe::width}, mx::float32), mx::bfloat16);
+        Array ids(std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7}.data(),
+                  {2, moe::top_k}, mx::uint32);
+        Array scores(std::vector<float>(2 * moe::top_k, 0.25f).data(), {2, moe::top_k}, mx::float32);
+        mx::eval(x, ids, scores);
+
+        // Hard-assert pre-clamp projections hit exact +10, -10 and neighboring BF16 boundaries
+        auto pre_gate = mx::astype(
+            mx::gather_qmm(mx::expand_dims(x, {1, 2}), wplan.gate.packed, wplan.gate.scales,
+                           wplan.gate.biases, std::nullopt, ids, true, 64, 4, "affine",
+                           std::nullopt, false),
+            mx::float32);
+        auto pre_sg = mx::astype(
+            mx::quantized_matmul(x, wplan.shared_gate.packed, wplan.shared_gate.scales,
+                                 wplan.shared_gate.biases, true, 64, 4),
+            mx::float32);
+        mx::eval(pre_gate, pre_sg);
+        const float* pg = pre_gate.data<float>();
+        const float* psg = pre_sg.data<float>();
+        bool hits_exact = true;
+        for (size_t t = 0; t < targets.size(); ++t) {
+            hits_exact = hits_exact && (pg[t] == targets[t]) && (psg[t] == targets[t]);
+        }
+        check(hits_exact, "A3b decode MoE pre-clamp projection hits exact +-10 and BF16 neighbors");
+
+        auto act_fused = moe::activate(wplan, x, ids, true);
+        auto xe = mx::expand_dims(x, {1, 2});
+        auto rg_w = mx::gather_qmm(xe, wplan.gate.packed, wplan.gate.scales, wplan.gate.biases,
+                                   std::nullopt, ids, true, 64, 4, "affine", std::nullopt, false);
+        auto ru_w = mx::gather_qmm(xe, wplan.up.packed, wplan.up.scales, wplan.up.biases,
+                                   std::nullopt, ids, true, 64, 4, "affine", std::nullopt, false);
+        auto ra_w = mx::squeeze(vf::glm_prefill_moe::clamped_swiglu(rg_w, ru_w), 2);
+        auto sg_w = mx::quantized_matmul(x, wplan.shared_gate.packed, wplan.shared_gate.scales,
+                                         wplan.shared_gate.biases, true, 64, 4);
+        auto su_w = mx::quantized_matmul(x, wplan.shared_up.packed, wplan.shared_up.scales,
+                                         wplan.shared_up.biases, true, 64, 4);
+        auto sa_w = mx::expand_dims(vf::glm_prefill_moe::clamped_swiglu(sg_w, su_w), 1);
+        auto act_ref = mx::concatenate({ra_w, sa_w}, 1);
+        check(memcmp_equal(mx::reshape(act_fused, {2, moe::top_k + 1, moe::intermediate}), act_ref),
+              "A3b decode MoE exact +-10 clamp witness act_fused strict memcmp==0");
+
+        auto out_fused = moe::combine(wplan, act_fused, ids, scores, true);
+        auto out_ref = stock_ref(wplan, x, ids, scores);
+        check(memcmp_equal(out_fused, out_ref),
+              "A3b decode MoE exact +-10 clamp witness strict memcmp==0");
+    }
+
+    uint64_t mem_bytes = 0;
+    size_t mem_size = sizeof(mem_bytes);
+    const bool large_host = sysctlbyname("hw.memsize", &mem_bytes, &mem_size, nullptr, 0) == 0 &&
+                            mem_bytes >= (uint64_t{48} << 30);
+
+    for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+        const auto& c = cfgs[ci];
+        mx::synchronize();
+        mx::clear_cache();
+        const uint64_t base_seed = 7000 + ci * 100;
+        auto gw = packed({kExperts, moe::intermediate}, moe::width, c.rb, base_seed + 1, c.rg);
+        auto uw = packed({kExperts, moe::intermediate}, moe::width, c.rb, base_seed + 3, c.rg);
+        auto dw = packed({kExperts, moe::width}, moe::intermediate, c.db, base_seed + 5, c.dg);
+        auto sgw = packed({moe::intermediate}, moe::width, c.sb, base_seed + 7, c.sg);
+        auto suw = packed({moe::intermediate}, moe::width, c.sb, base_seed + 9, c.sg);
+        auto sdw = packed({moe::width}, moe::intermediate, c.sdb, base_seed + 11, c.sdg);
+        const moe::Plan plan{
+            proj(gw), proj(uw), proj(dw), proj(sgw), proj(suw), proj(sdw),
+            c.rg, c.sg, nullptr, nullptr, c.rb, c.db, c.dg, c.sb, c.sdb, c.sdg,
+        };
+
+        // 1. Standard W=1,2,4 memcmp==0 0-ULP parity across combine and combine_zero_barrier
+        for (int W : {1, 2, 4}) {
+            auto x = normal({W, moe::width}, base_seed + 20 + W, 0.5f);
+            std::vector<uint32_t> idv(W * moe::top_k);
+            std::vector<float> scv(W * moe::top_k);
+            for (int r = 0; r < W; ++r) {
+                for (int k = 0; k < moe::top_k; ++k) {
+                    idv[r * moe::top_k + k] = (r * 3 + k * 2) % kExperts;
+                    scv[r * moe::top_k + k] = 0.25f + 0.03f * float(k);
+                }
+            }
+            Array ids(idv.data(), {W, moe::top_k}, mx::uint32);
+            Array scores(scv.data(), {W, moe::top_k}, mx::float32);
+            mx::eval(x, ids, scores);
+            auto ref = stock_ref(plan, x, ids, scores);
+            auto act = moe::activate(plan, x, ids, true);
+            auto fused = moe::combine(plan, act, ids, scores, true);
+            auto fused_zb = moe::combine_rows(plan, act, ids, scores, true,
+                                              moe::zero_barrier | moe::zero_barrier_rows);
+            check(memcmp_equal(fused, ref),
+                  std::string("A3b decode MoE 0-ULP memcmp ") + c.label + " W=" + std::to_string(W));
+            check(memcmp_equal(fused_zb, ref),
+                  std::string("A3b decode MoE combine_zero_barrier 0-ULP ") + c.label +
+                  " W=" + std::to_string(W));
+        }
+
+        // 1b. v2_status probe on 5-bit mixed-group, 6-bit gate/up, and Q4_K_M configs
+        if (c.probe_v2) {
+            auto score_in_range = [&](const Array& x) {
+                const int lanes = x.shape(0);
+                std::vector<float> sig(static_cast<size_t>(lanes) * moe::experts, 0.01f);
+                std::vector<float> biased(static_cast<size_t>(lanes) * moe::experts, -10.0f);
+                for (int l = 0; l < lanes; ++l) {
+                    for (int e = 0; e < kExperts; ++e) {
+                        const float v = 0.45f + 0.02f * float((l * 5 + e) % kExperts);
+                        sig[static_cast<size_t>(l) * moe::experts + e] = v;
+                        biased[static_cast<size_t>(l) * moe::experts + e] = v + 1.0f;
+                    }
+                }
+                Array s(sig.data(), {lanes, moe::experts}, mx::float32);
+                Array b(biased.data(), {lanes, moe::experts}, mx::float32);
+                return std::pair{s, b};
+            };
+            auto select_fn = [&](const Array& s, const Array& b) {
+                auto r = vf::glm_router::select(s, b);
+                return std::pair{r.ids, r.weights};
+            };
+            const auto& st = moe::v2_status(plan, score_in_range, select_fn);
+            check(st.probed && st.gate_rows4_exact && st.down_rows4_exact &&
+                  st.down_zero_barrier_exact && st.select_exact,
+                  std::string("A3b decode MoE v2_status exact ") + c.label + " " + st.failure);
+        }
+
+        // 2. W=4 cross-row isolated extremes (+-10 clamp, -0.0, +0.0, sparse 0x7f7f, full 0x7f7f, +-inf, qNaN)
+        {
+            std::vector<uint32_t> idv(4 * moe::top_k);
+            std::vector<float> scv(4 * moe::top_k);
+            for (int r = 0; r < 4; ++r) {
+                for (int k = 0; k < moe::top_k; ++k) {
+                    idv[r * moe::top_k + k] = (r * 3 + k * 2) % kExperts;
+                    scv[r * moe::top_k + k] = 0.25f + 0.02f * float(k);
+                }
+            }
+            Array ids(idv.data(), {4, moe::top_k}, mx::uint32);
+            Array scores(scv.data(), {4, moe::top_k}, mx::float32);
+            auto base_x = normal({4, moe::width}, base_seed + 35, 0.4f);
+            mx::eval(ids, scores, base_x);
+            auto base_u16 = mx::contiguous(mx::view(base_x, mx::uint16));
+            mx::eval(base_u16);
+            const uint16_t* base_ptr = base_u16.data<uint16_t>();
+
+            auto run_w4_case = [&](const char* tag, const std::vector<uint16_t>& row1_vals,
+                                   bool strict_all_rows) {
+                std::vector<uint16_t> raw(base_ptr, base_ptr + 4 * moe::width);
+                std::copy(row1_vals.begin(), row1_vals.end(), raw.begin() + moe::width);
+                auto x = mx::view(Array(raw.data(), {4, moe::width}, mx::uint16), mx::bfloat16);
+                mx::eval(x);
+                auto ref = stock_ref(plan, x, ids, scores);
+                auto fused = moe::combine(plan, moe::activate(plan, x, ids, true), ids, scores, true);
+                mx::eval(fused, ref);
+                bool ok = true;
+                for (int r : {0, 2, 3}) {
+                    auto f_r = mx::slice(fused, {r, 0}, {r + 1, moe::width});
+                    auto r_r = mx::slice(ref, {r, 0}, {r + 1, moe::width});
+                    ok = ok && row_all_finite(fused, r) && memcmp_equal(f_r, r_r);
+                }
+                if (strict_all_rows) {
+                    ok = ok && memcmp_equal(fused, ref);
+                } else {
+                    auto f_1 = mx::slice(fused, {1, 0}, {2, moe::width});
+                    auto r_1 = mx::slice(ref, {1, 0}, {2, moe::width});
+                    ok = ok && same_or_both_nan(f_1, r_1);
+                }
+                if (!ok) {
+                    std::printf("  W=4 extreme mismatch %s %s\n", c.label, tag);
+                }
+                return ok;
+            };
+
+            bool ext_ok = true;
+            ext_ok = ext_ok && run_w4_case("pos0", std::vector<uint16_t>(moe::width, 0x0000u), true);
+            ext_ok = ext_ok && run_w4_case("neg0", std::vector<uint16_t>(moe::width, 0x8000u), true);
+            // Sparse single-column BF16 max (0x7f7f) with strict memcmp==0
+            {
+                std::vector<uint16_t> sparse(moe::width, 0x0000u);
+                sparse[17] = 0x7f7fu;
+                ext_ok = ext_ok && run_w4_case("sparse_7f7f", sparse, true);
+            }
+            // Exact +-10 clamp witness row with strict memcmp==0
+            {
+                std::vector<uint16_t> clamp_row(moe::width, 0x4180u);
+                for (int i = 0; i < moe::width; i += 2) {
+                    clamp_row[i] = 0xc180u;
+                }
+                ext_ok = ext_ok && run_w4_case("clamp_pm10", clamp_row, true);
+            }
+            ext_ok = ext_ok && run_w4_case("full_7f7f", std::vector<uint16_t>(moe::width, 0x7f7fu), false);
+            ext_ok = ext_ok && run_w4_case("pinf", std::vector<uint16_t>(moe::width, 0x7f80u), false);
+            ext_ok = ext_ok && run_w4_case("ninf", std::vector<uint16_t>(moe::width, 0xff80u), false);
+            ext_ok = ext_ok && run_w4_case("qnan", std::vector<uint16_t>(moe::width, 0x7fc0u), false);
+            check(ext_ok, std::string("A3b decode MoE W=4 isolated extremes ") + c.label);
+        }
+
+        // 3. Non-contiguous column-strided unevaluated lazy mx::slice input with independent stock copy
+        {
+            auto make_lazy = [&]() {
+                auto wide = mx::add(normal({4, moe::width * 2}, base_seed + 40, 0.4f),
+                                    Array(0.01f, mx::bfloat16));
+                return mx::slice(wide, {1, 0}, {3, moe::width * 2}, {1, 2});
+            };
+            auto lazy_fused = make_lazy();
+            auto lazy_ref = make_lazy();
+            check(!lazy_fused.is_available(),
+                  std::string("A3b decode MoE strided lazy slice starts unevaluated ") + c.label);
+            Array ids(std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}.data(),
+                      {2, moe::top_k}, mx::uint32);
+            Array scores(std::vector<float>(2 * moe::top_k, 0.3125f).data(), {2, moe::top_k}, mx::float32);
+            mx::eval(ids, scores);
+            auto fused = moe::combine(plan, moe::activate(plan, lazy_fused, ids, true), ids, scores, true);
+            mx::eval(fused);
+            check(!lazy_fused.flags().row_contiguous && lazy_fused.strides(1) == 2,
+                  std::string("A3b decode MoE strided lazy slice stays non-contiguous ") + c.label);
+            check(!lazy_ref.is_available(),
+                  std::string("A3b decode MoE independent stock slice still unevaluated ") + c.label);
+            auto ref = stock_ref(plan, lazy_ref, ids, scores);
+            mx::eval(ref);
+            check(!lazy_ref.flags().row_contiguous && lazy_ref.strides(1) == 2,
+                  std::string("A3b decode MoE stock slice stays non-contiguous ") + c.label);
+            check(memcmp_equal(fused, ref),
+                  std::string("A3b decode MoE strided lazy slice 0-ULP memcmp ") + c.label);
+        }
+
+        // 4. Real physical qNaN buffer pool poisoning with hard pointer-reuse assertion
+        if (ci == 0 || ci == 1) {
+            auto x = normal({2, moe::width}, base_seed + 60, 0.5f);
+            Array ids(std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}.data(),
+                      {2, moe::top_k}, mx::uint32);
+            Array scores(std::vector<float>(2 * moe::top_k, 0.3125f).data(), {2, moe::top_k}, mx::float32);
+            mx::eval(x, ids, scores);
+            auto ref = stock_ref(plan, x, ids, scores);
+            mx::eval(ref);
+            const size_t prev_limit = mx::set_cache_limit(uint64_t{256} << 20);
+            mx::synchronize();
+            mx::clear_cache();
+
+            std::unordered_set<const void*> poisoned;
+            {
+                std::vector<uint16_t> host_act(
+                    static_cast<size_t>(2) * (moe::top_k + 1) * moe::intermediate, uint16_t{0x7fc0u});
+                std::vector<uint16_t> host_out(static_cast<size_t>(2) * moe::width, uint16_t{0x7fc0u});
+                Array p_act(host_act.data(), {2, moe::top_k + 1, moe::intermediate}, mx::uint16);
+                Array p_out(host_out.data(), {2, moe::width}, mx::uint16);
+                mx::eval(p_act, p_out);
+                mx::synchronize();
+                poisoned.insert(p_act.data<void>());
+                poisoned.insert(p_out.data<void>());
+            }
+            auto act = moe::activate(plan, x, ids, true);
+            auto fused = moe::combine(plan, act, ids, scores, true);
+            mx::eval(act, fused);
+            mx::synchronize();
+            const bool reused = poisoned.contains(fused.data<void>());
+            std::printf("INFO A3b qNaN pool %s out_reused=%d act_reused=%d\n", c.label,
+                        int(reused), int(poisoned.contains(act.data<void>())));
+            check(reused, std::string("A3b decode MoE qNaN pool physical pointer reused ") + c.label);
+            check(memcmp_equal(fused, ref),
+                  std::string("A3b decode MoE qNaN pool poison 0-ULP ") + c.label);
+            mx::synchronize();
+            mx::clear_cache();
+            mx::set_cache_limit(prev_limit);
+        }
+    }
+
+    // 5. Direct make_plan() acceptance and single-condition rejection on full 288-expert shape
+    if (large_host) {
+        const std::string layer = glm::layer_name(4) + ".mlp";
+        for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+            const auto& c = cfgs[ci];
+            mx::synchronize();
+            mx::clear_cache();
+            Weights w;
+            const auto set_proj = [&](const std::string& key, mx::Shape out, int k, int bits, int group) {
+                auto wshape = out;
+                wshape.push_back(k * bits / 32);
+                auto gshape = out;
+                gshape.push_back(k / group);
+                auto wt = mx::zeros(wshape, mx::uint32);
+                auto sc = mx::ones(gshape, mx::bfloat16);
+                auto bi = mx::zeros(gshape, mx::bfloat16);
+                mx::eval(wt, sc, bi);
+                w.tensors.insert_or_assign(key + ".weight", std::move(wt));
+                w.tensors.insert_or_assign(key + ".scales", std::move(sc));
+                w.tensors.insert_or_assign(key + ".biases", std::move(bi));
+                w.overrides.insert_or_assign(key, vf::Quant{group, bits});
+            };
+            set_proj(layer + ".switch_mlp.gate_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
+            set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
+            set_proj(layer + ".switch_mlp.down_proj", {moe::experts, moe::width}, moe::intermediate, c.db, c.dg);
+            set_proj(layer + ".shared_experts.gate_proj", {moe::intermediate}, moe::width, c.sb, c.sg);
+            set_proj(layer + ".shared_experts.up_proj", {moe::intermediate}, moe::width, c.sb, c.sg);
+            set_proj(layer + ".shared_experts.down_proj", {moe::width}, moe::intermediate, c.sdb, c.sdg);
+            auto plan = moe::make_plan(w, layer);
+            check(plan.has_value() && plan->routed_bits == c.rb && plan->routed_group == c.rg &&
+                  plan->down_bits == c.db && plan->down_group == c.dg &&
+                  plan->shared_bits == c.sb && plan->shared_group == c.sg &&
+                  plan->shared_down_bits == c.sdb && plan->shared_down_group == c.sdg,
+                  std::string("A3b make_plan accepts ") + c.label);
+
+            // Single-condition negative mutations on the valid 288-expert weight set
+            if (ci == 0) {
+                set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, 6, 64);
+                check(!moe::make_plan(w, layer).has_value(),
+                      "A3b make_plan rejects mismatched up_proj bits with valid shapes");
+                set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
+
+                set_proj(layer + ".switch_mlp.gate_proj", {moe::experts, moe::intermediate}, moe::width, 3, 64);
+                set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, 3, 64);
+                check(!moe::make_plan(w, layer).has_value(),
+                      "A3b make_plan rejects unsupported 3-bit with valid shapes");
+                set_proj(layer + ".switch_mlp.gate_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
+                set_proj(layer + ".switch_mlp.up_proj", {moe::experts, moe::intermediate}, moe::width, c.rb, c.rg);
+
+                set_proj(layer + ".switch_mlp.down_proj", {moe::experts, moe::width}, moe::intermediate, 4, 16);
+                check(!moe::make_plan(w, layer).has_value(),
+                      "A3b make_plan rejects unsupported group 16 with valid shapes");
+                set_proj(layer + ".switch_mlp.down_proj", {moe::experts, moe::width}, moe::intermediate, c.db, c.dg);
+
+                auto saved_wt = w.tensors.at(layer + ".shared_experts.down_proj.weight");
+                w.tensors.erase(layer + ".shared_experts.down_proj.weight");
+                check(!moe::make_plan(w, layer).has_value(),
+                      "A3b make_plan rejects missing .weight with valid shapes");
+                w.tensors.emplace(layer + ".shared_experts.down_proj.weight", std::move(saved_wt));
+                check(moe::make_plan(w, layer).has_value(),
+                      "A3b make_plan accepts restored 288-expert weights");
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
 // ---------------------------------------------------------------- A4 batch MLA
 void mla() {
     using namespace glm;
@@ -561,6 +1066,7 @@ int main(int argc, char** argv) {
         // four-bit input projections (f_b / g_b stay Q8).
         kda(4);
         moe();
+        moe_quant_matrix();
         mla();
     } catch (const std::exception& error) {
         std::printf("FAIL exception: %s\n", error.what());

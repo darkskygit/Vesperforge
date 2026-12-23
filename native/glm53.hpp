@@ -952,7 +952,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
 
         // The fused kernels feed one input to gate and up. The gate/up and down kernel
         // runs down on its own activations, so a rotated down takes the gate/up kernel only.
-        if (glm_prefill_moe::available() && one_input) {
+        if (one_input) {
             if (!rotated_down) {
                 sorted_down = glm_prefill_moe::routed(w, experts, x_gate, ids, *row_map);
             }

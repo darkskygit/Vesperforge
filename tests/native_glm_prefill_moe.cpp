@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <string>
 #include <string_view>
 #include <sys/sysctl.h>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -17,10 +20,10 @@ namespace prefill_moe = vf::glm_prefill_moe;
 using vf::Array;
 using vf::Weights;
 
-void add_q4_expert_proj(Weights& w, std::mt19937& rng, const std::string& prefix,
-                        int experts, int out_dim, int in_dim) {
-    const int pack = in_dim / 8;
-    const int groups = in_dim / 64;
+void add_expert_proj(Weights& w, std::mt19937& rng, const std::string& prefix,
+                     int experts, int out_dim, int in_dim, int group = 64, int bits = 4) {
+    const int pack = in_dim * bits / 32;
+    const int groups = in_dim / group;
     const size_t total_words = static_cast<size_t>(experts) * out_dim * pack;
     const size_t total_groups = static_cast<size_t>(experts) * out_dim * groups;
     Array packed(mx::allocator::malloc(total_words * sizeof(uint32_t)),
@@ -35,14 +38,57 @@ void add_q4_expert_proj(Weights& w, std::mt19937& rng, const std::string& prefix
     for (size_t i = 0; i < total_words; ++i) {
         words[i] = rng();
     }
+    const float denom = 512.0f * static_cast<float>(1u << bits);
+    const float half = -0.5f * static_cast<float>((1u << bits) - 1u);
     for (size_t i = 0; i < total_groups; ++i) {
-        const float scale = static_cast<float>(32 + (rng() % 161)) / 8192.0f;
+        const float scale = static_cast<float>(32 + (rng() % 161)) / denom;
         scale_data[i] = mx::bfloat16_t(scale);
-        bias_data[i] = mx::bfloat16_t(-7.5f * scale);
+        bias_data[i] = mx::bfloat16_t(half * scale);
     }
     w.tensors.emplace(prefix + ".weight", std::move(packed));
     w.tensors.emplace(prefix + ".scales", std::move(scales));
     w.tensors.emplace(prefix + ".biases", std::move(biases));
+    w.overrides.emplace(prefix, vf::Quant{group, bits});
+}
+
+void add_q4_expert_proj(Weights& w, std::mt19937& rng, const std::string& prefix,
+                        int experts, int out_dim, int in_dim) {
+    add_expert_proj(w, rng, prefix, experts, out_dim, in_dim, 64, 4);
+}
+
+bool memcmp_equal(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a, false);
+    auto bc = mx::contiguous(b, false);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
+bool same_or_both_nan(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto ac = mx::contiguous(a, false);
+    auto bc = mx::contiguous(b, false);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    const auto* pa = ac.data<uint16_t>();
+    const auto* pb = bc.data<uint16_t>();
+    const size_t n = ac.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] == pb[i]) {
+            continue;
+        }
+        const bool na = (pa[i] & 0x7fffu) > 0x7f80u;
+        const bool nb = (pb[i] & 0x7fffu) > 0x7f80u;
+        if (!(na && nb)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int bit_mismatches(const Array& a, const Array& b) {
@@ -173,6 +219,330 @@ int run_verify(int rows, int experts) {
                     compiled_moe_diff == 0 && nax_bit_diff == 0 && full_max_diff <= 1e-2f;
     return ok ? 0 : 1;
 }
+
+int run_quant_matrix() {
+    constexpr int rows = 128;
+    constexpr int experts = 8;
+    struct Cfg {
+        const char* name;
+        int gb, gg, db, dg;
+    };
+    const std::vector<Cfg> cfgs{
+        {"g4g32_d6g32",   4, 32, 6, 32},
+        {"g5g64_d5g32",   5, 64, 5, 32},
+        {"g6g32_d4g64",   6, 32, 4, 64},
+        {"g8g32_d8g32",   8, 32, 8, 32},
+        {"g8g64_d8g64",   8, 64, 8, 64},
+        {"g4g128_d4g128", 4, 128, 4, 128},
+    };
+
+    // Verify down_plan_for removes the group_size==64 && bits==4 ceiling across quant formats.
+    const auto expected_down = prefill_moe::cap_tile_rows(prefill_moe::seg96, prefill_moe::gpu_cores());
+    for (const auto& c : cfgs) {
+        const auto plan = prefill_moe::down_plan_for(
+            84 * 288, 288, prefill_moe::intermediate, prefill_moe::hidden, vf::Quant{c.dg, c.db});
+        if (plan != expected_down) {
+            std::cerr << "down_plan_for mismatch on " << c.name << "\n";
+            return 1;
+        }
+    }
+
+    std::mt19937 rng(20261224u);
+    std::vector<uint32_t> id_vals(static_cast<size_t>(rows) * prefill_moe::active_experts);
+    for (int t = 0; t < rows; ++t) {
+        for (int k = 0; k < prefill_moe::active_experts; ++k) {
+            id_vals[static_cast<size_t>(t) * prefill_moe::active_experts + k] =
+                static_cast<uint32_t>((t * 13 + k * 7) % experts);
+        }
+    }
+    const Array raw_ids(id_vals.data(), {rows, prefill_moe::active_experts}, mx::uint32);
+    const auto maps = prefill_moe::route_maps(raw_ids, experts);
+    if (!maps) {
+        std::cerr << "route_maps unavailable\n";
+        return 1;
+    }
+    mx::eval(maps->sorted_ids, maps->row_map);
+    auto row_map_u32 = mx::contiguous(maps->row_map);
+    mx::eval(row_map_u32);
+    const uint32_t* rmap_ptr = row_map_u32.data<uint32_t>();
+
+    // Exact +-10 clamp boundary witness with single-column input and deterministic affine weights
+    {
+        constexpr std::array<float, 6> targets{9.9375f, 10.0f, 10.0625f, -9.9375f, -10.0f, -10.0625f};
+        Weights ww;
+        const std::string pfx = "model.language_model.layers.5.mlp.switch_mlp.";
+        auto add_witness = [&](const std::string& key, int out_dim, int in_dim, bool put_targets) {
+            const int pack = in_dim * 4 / 32;
+            const int groups = in_dim / 64;
+            auto wt = mx::zeros({experts, out_dim, pack}, mx::uint32);
+            auto sc = mx::ones({experts, out_dim, groups}, mx::bfloat16);
+            std::vector<float> bhost(static_cast<size_t>(experts) * out_dim * groups,
+                                     put_targets ? 0.0f : 0.125f);
+            if (put_targets) {
+                for (int e = 0; e < experts; ++e) {
+                    for (int t = 0; t < static_cast<int>(targets.size()); ++t) {
+                        const size_t idx = (static_cast<size_t>(e) * out_dim + t) * groups;
+                        bhost[idx] = targets[t];
+                    }
+                }
+            }
+            auto bi = mx::astype(Array(bhost.data(), {experts, out_dim, groups}, mx::float32), mx::bfloat16);
+            mx::eval(wt, sc, bi);
+            ww.tensors.emplace(key + ".weight", std::move(wt));
+            ww.tensors.emplace(key + ".scales", std::move(sc));
+            ww.tensors.emplace(key + ".biases", std::move(bi));
+            ww.overrides.emplace(key, vf::Quant{64, 4});
+        };
+        add_witness(pfx + "gate_proj", prefill_moe::intermediate, prefill_moe::hidden, true);
+        add_witness(pfx + "up_proj", prefill_moe::intermediate, prefill_moe::hidden, true);
+        add_witness(pfx + "down_proj", prefill_moe::hidden, prefill_moe::intermediate, false);
+
+        std::vector<float> xhost(static_cast<size_t>(rows) * prefill_moe::hidden, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            xhost[static_cast<size_t>(r) * prefill_moe::hidden] = 1.0f;
+        }
+        auto xw = mx::astype(Array(xhost.data(), {rows, prefill_moe::hidden}, mx::float32), mx::bfloat16);
+        mx::eval(xw);
+        auto x_sorted = mx::expand_dims(mx::take(xw, maps->row_map, 0), 1);
+        auto pre_gate = mx::astype(ww.expert(x_sorted, maps->sorted_ids, pfx + "gate_proj", true), mx::float32);
+        mx::eval(pre_gate);
+        const float* pg = pre_gate.data<float>();
+        for (size_t t = 0; t < targets.size(); ++t) {
+            if (pg[t] != targets[t]) {
+                std::cerr << "prefill pre-clamp witness did not hit exact boundary " << targets[t] << "\n";
+                return 1;
+            }
+        }
+        auto stock_act = prefill_moe::clamped_swiglu(
+            ww.expert(x_sorted, maps->sorted_ids, pfx + "gate_proj", true),
+            ww.expert(x_sorted, maps->sorted_ids, pfx + "up_proj", true));
+        auto stock_out = ww.expert(stock_act, maps->sorted_ids, pfx + "down_proj", true);
+
+        const auto act_before = prefill_moe::usage.gate_up_calls;
+        auto fused_act = prefill_moe::activate(ww, pfx, xw, maps->sorted_ids, maps->row_map);
+        if (!fused_act || prefill_moe::usage.gate_up_calls != act_before + 1 ||
+            !memcmp_equal(*fused_act, stock_act)) {
+            std::cerr << "prefill activate() exact +-10 clamp witness mismatch\n";
+            return 1;
+        }
+        const auto seg_before = prefill_moe::usage.seg_calls;
+        auto fused_out = prefill_moe::routed(ww, pfx, xw, maps->sorted_ids, maps->row_map);
+        if (!fused_out || prefill_moe::usage.seg_calls != seg_before + 1 ||
+            !memcmp_equal(*fused_out, stock_out)) {
+            std::cerr << "prefill routed() exact +-10 clamp witness mismatch\n";
+            return 1;
+        }
+    }
+
+    for (size_t ci = 0; ci < cfgs.size(); ++ci) {
+        const auto& c = cfgs[ci];
+        mx::synchronize();
+        mx::clear_cache();
+        Weights weights;
+        const std::string switch_prefix = "model.language_model.layers.5.mlp.switch_mlp.";
+        add_expert_proj(weights, rng, switch_prefix + "gate_proj",
+                        experts, prefill_moe::intermediate, prefill_moe::hidden, c.gg, c.gb);
+        add_expert_proj(weights, rng, switch_prefix + "up_proj",
+                        experts, prefill_moe::intermediate, prefill_moe::hidden, c.gg, c.gb);
+        add_expert_proj(weights, rng, switch_prefix + "down_proj",
+                        experts, prefill_moe::hidden, prefill_moe::intermediate, c.dg, c.db);
+
+        auto stock_activate = [&](const Array& tok) {
+            auto x_sorted = mx::expand_dims(mx::take(tok, maps->row_map, 0), 1);
+            auto gate = weights.expert(x_sorted, maps->sorted_ids, switch_prefix + "gate_proj", true);
+            auto up = weights.expert(x_sorted, maps->sorted_ids, switch_prefix + "up_proj", true);
+            return prefill_moe::clamped_swiglu(gate, up);
+        };
+        auto stock_routed = [&](const Array& tok) {
+            auto act = stock_activate(tok);
+            return weights.expert(act, maps->sorted_ids, switch_prefix + "down_proj", true);
+        };
+
+        // 1. Standard routed() and activate() hit assertions + memcmp==0 0-ULP parity
+        std::vector<float> x_vals(static_cast<size_t>(rows) * prefill_moe::hidden);
+        for (auto& v : x_vals) {
+            v = static_cast<float>(static_cast<int>(rng() % 1025) - 512) / 128.0f;
+        }
+        auto x = mx::astype(Array(x_vals.data(), {rows, prefill_moe::hidden}), mx::bfloat16);
+        mx::eval(x);
+        const auto seg_before = prefill_moe::usage.seg_calls;
+        auto fused = prefill_moe::routed(weights, switch_prefix, x, maps->sorted_ids, maps->row_map);
+        if (!fused || prefill_moe::usage.seg_calls != seg_before + 1) {
+            std::cerr << "routed() fell back on " << c.name << "\n";
+            return 1;
+        }
+        auto ref = stock_routed(x);
+        if (!memcmp_equal(*fused, ref)) {
+            std::cerr << "routed() memcmp mismatch on " << c.name << "\n";
+            return 1;
+        }
+
+        const auto act_before = prefill_moe::usage.gate_up_calls;
+        auto act_fused = prefill_moe::activate(weights, switch_prefix, x, maps->sorted_ids, maps->row_map);
+        if (!act_fused || prefill_moe::usage.gate_up_calls != act_before + 1) {
+            std::cerr << "activate() fell back on " << c.name << "\n";
+            return 1;
+        }
+        auto act_ref = stock_activate(x);
+        if (!memcmp_equal(*act_fused, act_ref)) {
+            std::cerr << "activate() memcmp mismatch on " << c.name << "\n";
+            return 1;
+        }
+
+        // 2a. Finite extremes (+0.0, -0.0, sparse single-col 0x7f7f, exact +-10 clamp witness) with strict memcmp==0
+        {
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * prefill_moe::hidden, 0x3c00u);
+            std::fill_n(raw.data() + 0 * prefill_moe::hidden, prefill_moe::hidden, uint16_t{0x0000u});
+            std::fill_n(raw.data() + 1 * prefill_moe::hidden, prefill_moe::hidden, uint16_t{0x8000u});
+            std::fill_n(raw.data() + 2 * prefill_moe::hidden, prefill_moe::hidden, uint16_t{0x0000u});
+            raw[2 * prefill_moe::hidden + 17] = 0x7f7fu;
+            for (int col = 0; col < prefill_moe::hidden; ++col) {
+                raw[3 * prefill_moe::hidden + col] = (col % 2 == 0) ? 0x4180u : 0xc180u;
+            }
+            auto x_fin = mx::view(Array(raw.data(), {rows, prefill_moe::hidden}, mx::uint16), mx::bfloat16);
+            mx::eval(x_fin);
+            const auto seg_fin = prefill_moe::usage.seg_calls;
+            auto fused_fin = prefill_moe::routed(weights, switch_prefix, x_fin, maps->sorted_ids, maps->row_map);
+            if (!fused_fin || prefill_moe::usage.seg_calls != seg_fin + 1) {
+                std::cerr << "routed() fell back on finite extremes " << c.name << "\n";
+                return 1;
+            }
+            auto ref_fin = stock_routed(x_fin);
+            if (!memcmp_equal(*fused_fin, ref_fin)) {
+                std::cerr << "routed() finite extreme memcmp mismatch on " << c.name << "\n";
+                return 1;
+            }
+        }
+
+        // 2b. Non-finite extremes (full 0x7f7f, +inf, -inf, qNaN) isolated from normal rows >= 4
+        {
+            std::vector<uint16_t> raw(static_cast<size_t>(rows) * prefill_moe::hidden, 0x3c00u);
+            const std::array<uint16_t, 4> specials{0x7f7fu, 0x7f80u, 0xff80u, 0x7fc0u};
+            for (size_t r = 0; r < specials.size(); ++r) {
+                std::fill_n(raw.data() + r * prefill_moe::hidden, prefill_moe::hidden, specials[r]);
+            }
+            auto x_ext = mx::view(Array(raw.data(), {rows, prefill_moe::hidden}, mx::uint16), mx::bfloat16);
+            mx::eval(x_ext);
+            const auto seg_ext = prefill_moe::usage.seg_calls;
+            auto fused_ext = prefill_moe::routed(weights, switch_prefix, x_ext, maps->sorted_ids, maps->row_map);
+            if (!fused_ext || prefill_moe::usage.seg_calls != seg_ext + 1) {
+                std::cerr << "routed() fell back on non-finite extremes " << c.name << "\n";
+                return 1;
+            }
+            auto ref_ext = stock_routed(x_ext);
+            if (!same_or_both_nan(*fused_ext, ref_ext)) {
+                std::cerr << "routed() non-finite extreme mismatch on " << c.name << "\n";
+                return 1;
+            }
+            auto fu16 = mx::contiguous(mx::view(*fused_ext, mx::uint16));
+            auto ru16 = mx::contiguous(mx::view(ref_ext, mx::uint16));
+            mx::eval(fu16, ru16);
+            const uint16_t* fp = fu16.data<uint16_t>();
+            const uint16_t* rp = ru16.data<uint16_t>();
+            const int routes = maps->sorted_ids.shape(0);
+            for (int r = 0; r < routes; ++r) {
+                if (rmap_ptr[r] < 4) {
+                    continue;
+                }
+                const size_t off = static_cast<size_t>(r) * prefill_moe::hidden;
+                if (std::memcmp(fp + off, rp + off, static_cast<size_t>(prefill_moe::hidden) * 2) != 0) {
+                    std::cerr << "routed() normal row polluted by non-finite row on " << c.name << "\n";
+                    return 1;
+                }
+            }
+        }
+
+        // 3. Non-contiguous column-strided unevaluated lazy mx::slice with independent stock copy
+        {
+            auto make_lazy = [&]() {
+                auto wide = mx::add(mx::astype(mx::random::normal({rows + 16, prefill_moe::hidden * 2},
+                                                                  mx::float32, 0.f, 0.5f,
+                                                                  mx::random::key(900 + ci)),
+                                               mx::bfloat16),
+                                    Array(0.01f, mx::bfloat16));
+                return mx::slice(wide, {7, 0}, {7 + rows, prefill_moe::hidden * 2}, {1, 2});
+            };
+            auto lazy_fused = make_lazy();
+            auto lazy_ref = make_lazy();
+            if (lazy_fused.is_available()) {
+                std::cerr << "lazy slice was already evaluated on " << c.name << "\n";
+                return 1;
+            }
+            const auto seg_sl = prefill_moe::usage.seg_calls;
+            auto fused_s = prefill_moe::routed(weights, switch_prefix, lazy_fused, maps->sorted_ids, maps->row_map);
+            if (!fused_s || prefill_moe::usage.seg_calls != seg_sl + 1) {
+                std::cerr << "routed() fell back on strided lazy slice on " << c.name << "\n";
+                return 1;
+            }
+            mx::eval(*fused_s);
+            if (lazy_fused.flags().row_contiguous || lazy_fused.strides(1) != 2) {
+                std::cerr << "strided lazy slice was unexpectedly row-contiguous on " << c.name << "\n";
+                return 1;
+            }
+            if (lazy_ref.is_available()) {
+                std::cerr << "independent stock lazy slice was unexpectedly materialized on " << c.name << "\n";
+                return 1;
+            }
+            auto ref_s = stock_routed(lazy_ref);
+            mx::eval(ref_s);
+            if (lazy_ref.flags().row_contiguous || lazy_ref.strides(1) != 2) {
+                std::cerr << "stock strided slice was unexpectedly row-contiguous on " << c.name << "\n";
+                return 1;
+            }
+            if (!memcmp_equal(*fused_s, ref_s)) {
+                std::cerr << "routed() strided lazy slice memcmp mismatch on " << c.name << "\n";
+                return 1;
+            }
+        }
+
+        // 4. Real physical qNaN buffer pool poisoning with hard pointer-reuse assertion
+        if (ci == 0 || ci == 1) {
+            const int routes = maps->sorted_ids.shape(0);
+            const size_t prev_limit = mx::set_cache_limit(uint64_t{256} << 20);
+            mx::synchronize();
+            mx::clear_cache();
+            std::unordered_set<const void*> poisoned;
+            {
+                std::vector<uint16_t> host_mid(
+                    static_cast<size_t>(routes) * prefill_moe::intermediate, uint16_t{0x7fc0u});
+                std::vector<uint16_t> host_out(
+                    static_cast<size_t>(routes) * prefill_moe::hidden, uint16_t{0x7fc0u});
+                Array p_mid(host_mid.data(), {routes, 1, prefill_moe::intermediate}, mx::uint16);
+                Array p_out(host_out.data(), {routes, 1, prefill_moe::hidden}, mx::uint16);
+                mx::eval(p_mid, p_out);
+                mx::synchronize();
+                poisoned.insert(p_mid.data<void>());
+                poisoned.insert(p_out.data<void>());
+            }
+            const auto seg_p = prefill_moe::usage.seg_calls;
+            auto fused_p = prefill_moe::routed(weights, switch_prefix, x, maps->sorted_ids, maps->row_map);
+            if (!fused_p || prefill_moe::usage.seg_calls != seg_p + 1) {
+                std::cerr << "routed() declined qNaN pool test on " << c.name << "\n";
+                mx::set_cache_limit(prev_limit);
+                return 1;
+            }
+            mx::eval(*fused_p);
+            mx::synchronize();
+            const bool reused = poisoned.contains(fused_p->data<void>());
+            std::cout << "{\"quant_matrix\":\"" << c.name << "\",\"qnan_pool_reused\":"
+                      << (reused ? "true" : "false") << "}\n";
+            if (!reused) {
+                std::cerr << "routed() qNaN pool physical pointer was not reused on " << c.name << "\n";
+                mx::set_cache_limit(prev_limit);
+                return 1;
+            }
+            if (!memcmp_equal(*fused_p, ref)) {
+                std::cerr << "routed() qNaN pool poison mismatch on " << c.name << "\n";
+                mx::set_cache_limit(prev_limit);
+                return 1;
+            }
+            mx::synchronize();
+            mx::clear_cache();
+            mx::set_cache_limit(prev_limit);
+        }
+    }
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -245,7 +615,10 @@ int main(int argc, char** argv) {
         const int status = run_verify(128, 8);
         const auto calls = prefill_moe::usage.seg_calls - calls_before;
         std::cout << "{\"active_seg_calls\":" << calls << "}\n";
-        return status == 0 && calls > 0 ? 0 : 1;
+        if (status != 0 || calls == 0) {
+            return 1;
+        }
+        return run_quant_matrix();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -43,6 +45,12 @@ struct Plan {
     // fuses it.
     std::shared_ptr<const oqh::Mask> input = nullptr;
     std::shared_ptr<const oqh::Mask> down_rotation = nullptr;
+    int routed_bits = 4;
+    int down_bits = routed_bits;
+    int down_group = routed_group;
+    int shared_bits = 8;
+    int shared_down_bits = shared_bits;
+    int shared_down_group = shared_group;
 
     bool rotated() const { return input || down_rotation; }
     // Whether a launch that wants the shared expert fused can fuse it.
@@ -94,20 +102,32 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& name) 
     }
     const auto routed = name + ".switch_mlp.";
     const auto shared = name + ".shared_experts.";
-    const int rg = w.quant(routed + "gate_proj").group_size;
-    const int sg = w.quant(shared + "gate_proj").group_size;
-    if ((rg != 32 && rg != 64) || (sg != 32 && sg != 64)) return std::nullopt;
-    auto gate = projection(w, routed + "gate_proj", width, intermediate, 4, rg, experts, true);
-    auto up = projection(w, routed + "up_proj", width, intermediate, 4, rg, experts, true);
-    auto down = projection(w, routed + "down_proj", intermediate, width, 4, rg, experts, true);
-    auto shared_gate = projection(w, shared + "gate_proj", width, intermediate, 8, sg, 0, false);
-    auto shared_up = projection(w, shared + "up_proj", width, intermediate, 8, sg, 0, false);
-    auto shared_down = projection(w, shared + "down_proj", intermediate, width, 8, sg, 0, false);
+    const auto gq = w.quant(routed + "gate_proj");
+    const auto uq = w.quant(routed + "up_proj");
+    const auto dq = w.quant(routed + "down_proj");
+    const auto sgq = w.quant(shared + "gate_proj");
+    const auto suq = w.quant(shared + "up_proj");
+    const auto sdq = w.quant(shared + "down_proj");
+    if (uq.bits != gq.bits || uq.group_size != gq.group_size ||
+        suq.bits != sgq.bits || suq.group_size != sgq.group_size ||
+        !flash_decode_moe::supported_qmv(gq.bits, gq.group_size, width) ||
+        !flash_decode_moe::supported_qmv(dq.bits, dq.group_size, intermediate) ||
+        !flash_decode_moe::supported_qmv(sgq.bits, sgq.group_size, width) ||
+        !flash_decode_moe::supported_qmv(sdq.bits, sdq.group_size, intermediate)) {
+        return std::nullopt;
+    }
+    auto gate = projection(w, routed + "gate_proj", width, intermediate, gq.bits, gq.group_size, experts, true);
+    auto up = projection(w, routed + "up_proj", width, intermediate, uq.bits, uq.group_size, experts, true);
+    auto down = projection(w, routed + "down_proj", intermediate, width, dq.bits, dq.group_size, experts, true);
+    auto shared_gate = projection(w, shared + "gate_proj", width, intermediate, sgq.bits, sgq.group_size, 0, false);
+    auto shared_up = projection(w, shared + "up_proj", width, intermediate, suq.bits, suq.group_size, 0, false);
+    auto shared_down = projection(w, shared + "down_proj", intermediate, width, sdq.bits, sdq.group_size, 0, false);
     if (!gate || !up || !down || !shared_gate || !shared_up || !shared_down) {
         return std::nullopt;
     }
-    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down, rg, sg,
-                rotation->first, rotation->second};
+    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down,
+                gq.group_size, sgq.group_size, rotation->first, rotation->second,
+                gq.bits, dq.bits, dq.group_size, sgq.bits, sdq.bits, sdq.group_size};
 }
 
 // Router top-k replayed inside the gate/up kernel (the vf_glm_router_select loop of
@@ -172,10 +192,10 @@ inline std::string gate_up_source(bool select) {
         const uint slot = W == 1 ? group_y / (I / TILE) : group_y / W;
         const uint tile = W == 1 ? group_y % (I / TILE) : threadgroup_position_in_grid.z;
         const uint row = tile * TILE + simd * R;
-        const device T* input = x + token * H;
+        const device T* input = x + size_t(token) * H;
         float values[2 * R];
         if (slot == K) {
-            flash_qmv<8, SG, H, R, R>(sgw, sgs, sgb, suw, sus, sub, input, row, lane, values);
+            flash_qmv<SB, SG, H, R, R>(sgw, sgs, sgb, suw, sus, sub, input, row, lane, values);
         } else {
 )metal";
     if (select) {
@@ -203,7 +223,7 @@ inline std::string gate_up_source(bool select) {
 )metal";
     }
     body += R"metal(
-            flash_qmv<4, RG, H, R, R>(gw, gs, gb, uw, us, ub, input, expert_row, lane, values);
+            flash_qmv<RB, RG, H, R, R>(gw, gs, gb, uw, us, ub, input, expert_row, lane, values);
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
@@ -212,7 +232,7 @@ inline std::string gate_up_source(bool select) {
                 const T g = T(gate > 10.0f ? 10.0f : gate);
                 const T u = T(up < -10.0f ? -10.0f : (up > 10.0f ? 10.0f : up));
                 const T silu = T(float(g) * float(flash_sigmoid(g)));
-                out[(token * SLOTS + slot) * I + row + r] = T(float(silu) * float(u));
+                out[size_t(token * SLOTS + slot) * I + row + r] = T(float(silu) * float(u));
             }
         }
 )metal";
@@ -263,7 +283,9 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
                                 : mx::Shape{32, 2 * lanes * slots, intermediate / tile};
     const std::vector<std::pair<std::string, mx::fast::TemplateArg>> args{
         {"T", x.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
-        {"W", lanes}, {"SLOTS", slots}, {"R", rows}, {"RG", plan.routed_group}, {"SG", plan.shared_group}};
+        {"W", lanes}, {"SLOTS", slots}, {"R", rows},
+        {"RB", plan.routed_bits}, {"RG", plan.routed_group},
+        {"SB", plan.shared_bits}, {"SG", plan.shared_group}};
     if (!select) {
         auto out = plain(inputs, {shape}, {x.dtype()}, {grid[0], grid[1], grid[2]}, {32, 2, 1},
                          args, std::nullopt, false, {});
@@ -296,14 +318,14 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
         const uint token = W == 1 ? 0 : threadgroup_position_in_grid.y;
         const uint tile = W == 1 ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.z;
         const uint row = tile * (2 * R) + simd * R;
-        const device T* activation = x + token * SLOTS * I;
-        const device float* weight = scores + token * K;
+        const device T* activation = x + size_t(token) * SLOTS * I;
+        const device float* weight = scores + size_t(token) * K;
         float sum[R];
         float values[R];
         for (int j = 0; j < K; ++j) {
-            const uint expert_row = ids[token * K + j] * H + row;
-            flash_qmv<4, RG, I, R, 0>(dw, ds, db, dw, ds, db, activation + j * I, expert_row,
-                                      lane, values);
+            const uint expert_row = ids[size_t(token) * K + j] * H + row;
+            flash_qmv<DB, DG, I, R, 0>(dw, ds, db, dw, ds, db, activation + size_t(j) * I, expert_row,
+                                       lane, values);
             {
                 #pragma clang fp contract(off)
                 // Stock MLX rounds down projection to BF16, then multiplies and sums in FP32.
@@ -314,14 +336,14 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
             }
         }
         if constexpr (SHARED) {
-            flash_qmv<8, SG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation + K * I, row, lane, values);
+            flash_qmv<SDB, SDG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation + size_t(K) * I, row, lane, values);
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
                 if constexpr (SHARED) {
-                    out[token * H + row + r] = T(float(T(sum[r])) + float(T(values[r])));
+                    out[size_t(token) * H + row + r] = T(float(T(sum[r])) + float(T(values[r])));
                 } else {
-                    out[token * H + row + r] = T(sum[r]);
+                    out[size_t(token) * H + row + r] = T(sum[r]);
                 }
             }
         }
@@ -339,7 +361,8 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
                   {32, grid_y, grid_z}, {32, 2, 1},
                   {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
                    {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"R", rows}, {"RG", plan.routed_group}, {"SG", plan.shared_group}},
+                   {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
+                   {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
                   std::nullopt, false, {})[0];
 }
 
@@ -375,15 +398,15 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
         const uint token = W == 1 ? 0 : threadgroup_position_in_grid.y;
         const uint row = (W == 1 ? threadgroup_position_in_grid.y
                                 : threadgroup_position_in_grid.z) * R;
-        const device T* activation = x + (token * SLOTS + slot) * I;
-        const device float* weight = scores + token * K;
+        const device T* activation = x + size_t(token * SLOTS + slot) * I;
+        const device float* weight = scores + size_t(token) * K;
         threadgroup T projected[(K + 1) * R];
         float values[R];
         if (slot == K) {
-            flash_qmv<8, SG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation, row, lane, values);
+            flash_qmv<SDB, SDG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation, row, lane, values);
         } else {
-            const uint expert_row = ids[token * K + slot] * H + row;
-            flash_qmv<4, RG, I, R, 0>(dw, ds, db, dw, ds, db, activation, expert_row, lane, values);
+            const uint expert_row = ids[size_t(token) * K + slot] * H + row;
+            flash_qmv<DB, DG, I, R, 0>(dw, ds, db, dw, ds, db, activation, expert_row, lane, values);
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
@@ -400,9 +423,9 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
                 sum = product + sum;
             }
             if constexpr (SHARED) {
-                out[token * H + row + lane] = T(float(T(sum)) + float(projected[K * R + lane]));
+                out[size_t(token) * H + row + lane] = T(float(T(sum)) + float(projected[K * R + lane]));
             } else {
-                out[token * H + row + lane] = T(sum);
+                out[size_t(token) * H + row + lane] = T(sum);
             }
         }
         )metal", flash_decode_moe::metal_header);
@@ -418,7 +441,8 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
                   {32, grid_y, grid_z}, {32, slots, 1},
                   {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
                    {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"R", rows}, {"RG", plan.routed_group}, {"SG", plan.shared_group}},
+                   {"R", rows}, {"DB", plan.down_bits}, {"DG", plan.down_group},
+                   {"SDB", plan.shared_down_bits}, {"SDG", plan.shared_down_group}},
                   std::nullopt, false, {})[0];
 }
 
@@ -483,8 +507,17 @@ struct V2Probe {
 };
 
 inline V2Probe& v2_probe(const Plan& plan) {
-    static std::array<V2Probe, 4> probes;
-    return probes[(plan.routed_group == 32) * 2 + (plan.shared_group == 32)];
+    using Key = std::array<int, 8>;
+    static std::mutex cache_mutex;
+    static std::map<Key, std::unique_ptr<V2Probe>> probes;
+    const Key key{plan.routed_bits, plan.routed_group, plan.down_bits, plan.down_group,
+                  plan.shared_bits, plan.shared_group, plan.shared_down_bits, plan.shared_down_group};
+    std::lock_guard lock(cache_mutex);
+    auto& slot = probes[key];
+    if (!slot) {
+        slot = std::make_unique<V2Probe>();
+    }
+    return *slot;
 }
 
 inline bool v2_same(const Array& lhs, const Array& rhs) {
