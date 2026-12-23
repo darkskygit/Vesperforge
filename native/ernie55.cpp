@@ -615,50 +615,58 @@ Array forward_decode_batch(const Ernie55Model& model, std::span<Ernie55Session* 
     return run_prefill_cohort(model, lanes, plan, false, true, draft_exact_lanes);
 }
 
-DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Session& session,
-                                         std::span<const int32_t> tokens, precision::Plan plan,
-                                         std::span<const uint32_t> stop_ids,
-                                         bool draft_exact_lanes) {
-    if (plan != precision::exact || &session.model != &model || !model.dspark ||
-        !session.dspark_ready() || tokens.empty() ||
-        tokens.size() > static_cast<size_t>(model.config.dspark_block_size + 1) ||
-        tokens.size() >
-            static_cast<size_t>(model.config.max_position_embeddings - session.position()) ||
-        std::any_of(tokens.begin(), tokens.end(),
-                    [&](int token) { return token < 0 || token >= model.config.vocab_size; })) {
+std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
+                                                      std::span<const VerifyLane> lanes,
+                                                      precision::Plan plan, bool draft_exact_lanes) {
+    if (plan != precision::exact || !model.dspark || lanes.empty() || lanes.size() > 4) {
         throw std::invalid_argument("invalid ERNIE 5.5 DSpark verify request");
     }
-    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
-    const int base_pos = session.position();
-    const PrefillLane lane{&session, tokens};
-    Array verify_capture(0.0f);
-    const auto logits = run_chunk(model, {&lane, 1}, true, true, draft_exact_lanes, true, &verify_capture);
-    std::vector<uint32_t> draft_tokens;
-    draft_tokens.reserve(tokens.size() - 1);
-    for (size_t i = 1; i < tokens.size(); ++i) {
-        draft_tokens.push_back(static_cast<uint32_t>(tokens[i]));
-    }
-    auto res = verify_dspark_greedy(draft_tokens, logits, base_pos);
-    if (!stop_ids.empty()) {
-        for (size_t i = 0; i < res.emitted_tokens.size(); ++i) {
-            if (std::find(stop_ids.begin(), stop_ids.end(), res.emitted_tokens[i]) !=
-                stop_ids.end()) {
-                res.emitted_tokens.resize(i + 1);
-                res.accepted_drafts = static_cast<int>(i);
-                res.kept_verify_rows = static_cast<int>(i) + 1;
-                res.new_committed_len = base_pos + res.kept_verify_rows;
-                res.next_anchor = res.emitted_tokens.back();
-                break;
-            }
+    std::vector<PrefillLane> chunk;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& [session, tokens, stop_ids] = lanes[i];
+        if (!session || &session->model != &model || !session->dspark_ready() || tokens.empty() ||
+            tokens.size() > static_cast<size_t>(model.config.dspark_block_size + 1) ||
+            tokens.size() >
+                static_cast<size_t>(model.config.max_position_embeddings - session->position()) ||
+            std::any_of(chunk.begin(), chunk.end(),
+                        [&](const auto& other) { return other.session == lanes[i].session; }) ||
+            std::any_of(tokens.begin(), tokens.end(),
+                        [&](int token) { return token < 0 || token >= model.config.vocab_size; })) {
+            throw std::invalid_argument("invalid ERNIE 5.5 DSpark verify lane");
         }
+        chunk.push_back({session, tokens});
     }
-    session.truncate(res.new_committed_len);
-    commit_accepted_prefix(model.config, *model.dspark, *session.dspark_state, verify_capture,
-                           base_pos, res, draft_exact_lanes);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    Array captures(0.0f);
+    const auto logits = run_chunk(model, chunk, true, true, draft_exact_lanes, true, &captures);
+    const auto targets = read_verify_targets(logits);
+    std::vector<DsparkVerifyResult> results;
     std::vector<Array> roots;
-    session.collect_roots(roots);
+    int start = 0;
+    for (const auto& [session, tokens, stop_ids] : lanes) {
+        const int rows = static_cast<int>(tokens.size());
+        const int base_pos = session->position() - rows;
+        auto res = verify_dspark_greedy_ids({tokens.begin() + 1, tokens.end()},
+                                            {targets.begin() + start, targets.begin() + start + rows}, base_pos);
+        const auto stop = std::find_first_of(res.emitted_tokens.begin(), res.emitted_tokens.end(),
+                                             stop_ids.begin(), stop_ids.end());
+        if (stop != res.emitted_tokens.end()) {
+            res.accepted_drafts = static_cast<int>(stop - res.emitted_tokens.begin());
+            res.kept_verify_rows = res.accepted_drafts + 1;
+            res.emitted_tokens.resize(static_cast<size_t>(res.kept_verify_rows));
+            res.new_committed_len = base_pos + res.kept_verify_rows;
+            res.next_anchor = res.emitted_tokens.back();
+        }
+        session->truncate(res.new_committed_len);
+        commit_accepted_prefix(model.config, *model.dspark, *session->dspark_state,
+                               mx::slice(captures, {start, 0}, {start + rows, captures.shape(1)}),
+                               base_pos, res, draft_exact_lanes);
+        session->collect_roots(roots);
+        results.push_back(std::move(res));
+        start += rows;
+    }
     vf::async_eval(roots);
-    return res;
+    return results;
 }
 
 }  // namespace vf::ernie55

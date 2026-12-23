@@ -1,15 +1,22 @@
-// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -isystem "$MLX_ROOT/include" \
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -Itests -isystem "$MLX_ROOT/include" \
 //   tests/native_ernie55.cpp native/ernie55.cpp -L"$MLX_ROOT/lib" \
 //   -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -o /tmp/native_ernie55
 
-#include "../native/ernie55.hpp"
+#include "ernie55.hpp"
+#include "history_copy.hpp"
+#include "history_copy_fixture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <memory>
 #include <random>
+#include <span>
 #include <string_view>
 
 namespace {
@@ -435,7 +442,8 @@ void test_dspark_end_to_end() {
         for (uint32_t dt : proposal.draft_tokens) {
             verify_ids.push_back(static_cast<int32_t>(dt));
         }
-        const auto verify = forward_dspark_verify(model, dspark_sess, verify_ids, vf::precision::exact);
+        const VerifyLane lane{&dspark_sess, verify_ids};
+        const auto verify = forward_dspark_verify(model, {&lane, 1}).front();
         for (uint32_t emitted : verify.emitted_tokens) {
             if (static_cast<int>(dspark_gen.size()) < gen_steps) {
                 dspark_gen.push_back(emitted);
@@ -491,8 +499,9 @@ void test_dspark_end_to_end() {
         } else {
             std::vector<int32_t> ids{anchor};
             ids.insert(ids.end(), proposal.draft_tokens.begin(), proposal.draft_tokens.end());
-            const auto verify = forward_dspark_verify(
-                model, dspark_sess, ids, vf::precision::exact, {}, opts.exact_lanes);
+            const VerifyLane lane{&dspark_sess, ids};
+            const auto verify =
+                forward_dspark_verify(model, {&lane, 1}, vf::precision::exact, opts.exact_lanes).front();
             auto_gen.insert(auto_gen.end(), verify.emitted_tokens.begin(), verify.emitted_tokens.end());
             ran_verify = true;
         }
@@ -512,7 +521,8 @@ void test_dspark_end_to_end() {
     std::array<int32_t, 3> stop_verify{static_cast<int32_t>(plain_gen[0]),
                                        static_cast<int32_t>(plain_gen[1]),
                                        static_cast<int32_t>(plain_gen[2])};
-    const auto stop_res = forward_dspark_verify(model, dspark_sess, stop_verify, vf::precision::exact, stops);
+    const VerifyLane stop_lane{&dspark_sess, stop_verify, stops};
+    const auto stop_res = forward_dspark_verify(model, {&stop_lane, 1}).front();
     check(stop_res.emitted_tokens.size() == 1 && stop_res.emitted_tokens[0] == stop_tok,
           "stop token halts verified prefix");
     check(dspark_sess.position() == static_cast<int>(prompt.size()) + 1 &&
@@ -601,6 +611,270 @@ void test_want_readout_parity() {
     identical(mix_a_cont, ref0_cont, "mixed cohort skipped lane continuation 0-ULP");
 }
 
+bool bits_equal(const Array& a, const Array& b) {
+    const auto x = mx::contiguous(a), y = mx::contiguous(b);
+    mx::eval(x, y);
+    return x.shape() == y.shape() && x.dtype() == y.dtype() &&
+           std::memcmp(x.data<void>(), y.data<void>(), x.nbytes()) == 0;
+}
+
+Array decode_one(const Ernie55Model& model, Ernie55Session& session, int32_t token) {
+    Ernie55Session* lane = &session;
+    return forward_decode_batch(model, {&lane, 1}, {&token, 1});
+}
+
+std::vector<uint32_t> dspark_drafts(const Ernie55Model& model, const Ernie55Session& session, uint32_t token) {
+    DsparkProposeOptions opts;
+    opts.gamma = 7;
+    opts.exact_lanes = true;
+    opts.eval_confidence = false;
+    return propose_dspark_block(model.config, *model.dspark, model.embed_tokens, model.lm_head,
+                                &model.multimax, *session.dspark_state, token, opts).draft_tokens;
+}
+
+// The greedy tokens after a prompt, decoded one row at a time.
+struct GreedyChain {
+    GreedyChain(const Ernie55Model& model, std::vector<int32_t> prompt_ids, int count)
+        : model(model), prompt(std::move(prompt_ids)) {
+        Ernie55Session session(model);
+        const auto seed = forward_prefill(model, session, prompt, vf::precision::exact, false, true);
+        tokens.push_back(static_cast<int32_t>(greedy_id(seed)));
+        for (int i = 0; i < count; ++i) {
+            logits.push_back(decode_one(model, session, tokens.back()));
+            tokens.push_back(static_cast<int32_t>(greedy_id(logits.back())));
+        }
+        drafts = dspark_drafts(model, session, static_cast<uint32_t>(tokens.back()));
+    }
+
+    Ernie55Session replay() const {
+        Ernie55Session copy(model);
+        (void)forward_prefill(model, copy, prompt, vf::precision::exact, false, true);
+        return copy;
+    }
+
+    // Decode the rest of the chain after `done` inputs. Every row and the final DSpark proposal
+    // must match the plain decode.
+    void check_tail(Ernie55Session& lane, size_t done) const {
+        check(lane.position() == static_cast<int>(prompt.size() + done) && lane.dspark_ready(),
+              "a draft step must leave the trunk and DSpark at the accepted prefix");
+        for (size_t i = done; i < logits.size(); ++i) {
+            check(bits_equal(decode_one(model, lane, tokens[i]), logits[i]),
+                  "logits after draft steps differ from single-row decode");
+        }
+        check(dspark_drafts(model, lane, static_cast<uint32_t>(tokens.back())) == drafts,
+              "DSpark drafts after draft steps differ from single-row decode");
+    }
+
+    const Ernie55Model& model;
+    std::vector<int32_t> prompt;
+    std::vector<int32_t> tokens;  // tokens[0] is the first input after the prompt.
+    std::vector<Array> logits;    // logits[i] follows tokens[i].
+    std::vector<uint32_t> drafts;
+};
+
+std::vector<int32_t> copy_prompt(const Ernie55Model& model, int length, int seed) {
+    std::vector<int32_t> prompt(static_cast<size_t>(length));
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>((5 * i + 11 * static_cast<size_t>(seed) + i / 7) % model.config.vocab_size);
+    }
+    return prompt;
+}
+
+struct CopyStep {
+    int start;  // Trunk position of the first verified row.
+    int rows;   // Rows verified, counting the current token.
+    int kept;   // Rows that stay in the trunk.
+};
+
+struct CopyLane {
+    const GreedyChain& chain;
+    int corrupt = 0;             // Index of the history token that differs from the chain, or 0.
+    uint32_t stop = UINT32_MAX;  // The copy must end before this token.
+    vf::HistoryCopyDraft copy{};
+    size_t done = 0;
+    std::vector<CopyStep> steps{};
+};
+
+// Decode the lanes together with copy drafts until one of them nears the end of its chain.
+void check_copy_lanes(const Ernie55Model& model, std::vector<CopyLane>& lanes) {
+    std::vector<Ernie55Session> sessions;
+    for (auto& lane : lanes) {
+        sessions.push_back(lane.chain.replay());
+        auto past = lane.chain.tokens;
+        if (lane.corrupt) {
+            auto& token = past[static_cast<size_t>(lane.corrupt)];
+            token = (token + 1) % model.config.vocab_size;
+        }
+        lane.copy.restore(repeated_history(past), sessions.back().position());
+    }
+    const size_t last = lanes.front().chain.logits.size() - 2;
+    while (std::all_of(lanes.begin(), lanes.end(), [&](const auto& lane) { return lane.done < last; })) {
+        std::vector<std::array<int32_t, 8>> inputs(lanes.size());
+        std::vector<int> copied;
+        std::vector<VerifyLane> verify;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& lane = lanes[i];
+            inputs[i][0] = lane.chain.tokens[lane.done];
+            const int limit = std::min(static_cast<int>(last - lane.done) - 1,
+                                       ernie55_copy_cap(static_cast<int>(lanes.size())));
+            copied.push_back(lane.copy.propose(static_cast<uint32_t>(inputs[i][0]), sessions[i].position(), limit,
+                                               std::span{inputs[i]}.subspan(1), [&](uint32_t t) { return t == lane.stop; }));
+            lane.steps.push_back({sessions[i].position(), copied[i] + 1, 0});
+            verify.push_back({&sessions[i], {inputs[i].data(), static_cast<size_t>(copied[i]) + 1}});
+        }
+        const auto results = forward_dspark_verify(model, verify);
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& lane = lanes[i];
+            const auto& emitted = results[i].emitted_tokens;
+            auto& step = lane.steps.back();
+            // The first draft that differs from the chain ends the prefix that the trunk keeps.
+            step.kept = 1;
+            while (step.kept < step.rows && inputs[i][static_cast<size_t>(step.kept)] ==
+                                                lane.chain.tokens[lane.done + static_cast<size_t>(step.kept)]) {
+                ++step.kept;
+            }
+            check(results[i].kept_verify_rows == step.kept && results[i].accepted_drafts == step.kept - 1 &&
+                  static_cast<int>(emitted.size()) == step.kept,
+                  "a copy step must stop at the first wrong draft");
+            check(sessions[i].position() == step.start + step.kept &&
+                  sessions[i].dspark_state->committed_length() == step.start + step.kept,
+                  "a copy step must truncate the trunk and DSpark after the kept rows");
+            check(std::equal(emitted.begin(), emitted.end(),
+                             lane.chain.tokens.begin() + static_cast<std::ptrdiff_t>(lane.done) + 1),
+                  "a copy step must emit the greedy tokens");
+            lane.copy.settle(copied[i], copied[i], results[i].accepted_drafts);
+            lane.copy.append(std::vector<uint32_t>(inputs[i].begin(), inputs[i].begin() + results[i].kept_verify_rows));
+            lane.done += static_cast<size_t>(results[i].kept_verify_rows);
+        }
+    }
+    for (size_t i = 0; i < lanes.size(); ++i) lanes[i].chain.check_tail(sessions[i], lanes[i].done);
+}
+
+void test_copy_drafts_match_single_row_decode() {
+    const auto model = fixture(true);
+    std::vector<std::unique_ptr<GreedyChain>> chains;
+    for (int i = 0; i < 4; ++i) {
+        chains.push_back(std::make_unique<GreedyChain>(model, copy_prompt(model, 17 + 6 * i, i), 20));
+    }
+    for (int width = 1; width <= 4; ++width) {
+        const int cap = ernie55_copy_cap(width);
+        // Full acceptance, a rejected third draft, a rejected first draft and a stop token.
+        for (int first = 0; first < 4; ++first) {
+            std::vector<CopyLane> lanes;
+            for (int i = 0; i < width; ++i) {
+                const auto& chain = *chains[static_cast<size_t>(i)];
+                const int kind = (first + i) % 4;
+                lanes.push_back({chain, kind == 1 ? 3 : kind == 2 ? 1 : 0});
+                if (kind == 3) lanes.back().stop = static_cast<uint32_t>(chain.tokens[3]);
+            }
+            check_copy_lanes(model, lanes);
+            for (int i = 0; i < width; ++i) {
+                const auto& lane = lanes[static_cast<size_t>(i)];
+                const auto& tokens = lane.chain.tokens;
+                const auto& stats = lane.copy.stats;
+                const int kind = (first + i) % 4;
+                const auto stop = std::find(tokens.begin() + 1, tokens.end(), static_cast<int32_t>(lane.stop));
+                const int until_stop = static_cast<int>(stop - tokens.begin()) - 1;
+                check(lane.steps.front().rows - 1 == std::min(cap, until_stop),
+                      "the first step must copy up to the cap or the stop token");
+                if (kind == 0) {
+                    check(stats.steps >= 2 && stats.accepted == stats.draft_tokens,
+                          "a true continuation must keep every copied token");
+                } else if (kind == 1) {
+                    check(stats.accepted >= 1 && stats.accepted < stats.draft_tokens,
+                          "a wrong third token must keep the copied tokens before it");
+                } else if (kind == 2) {
+                    check(stats.steps >= 1 && stats.accepted < stats.draft_tokens,
+                          "a wrong first token must reject the copy");
+                }
+            }
+        }
+    }
+    std::cout << "copy drafts match single-row decode at W=1..4\n";
+}
+
+void test_copy_rejection_across_ring_block_and_page_boundaries() {
+    const auto model = fixture(true, 4200);
+    const auto& cfg = model.attention_configs;
+    const int block = cfg.front().compress_ratio;
+    for (int boundary : {cfg.front().hca_swa_ring_size(), block, 2 * block, cfg.back().mla_page_rows}) {
+        const GreedyChain chain(model, copy_prompt(model, boundary - 3, 1), 14);
+        const GreedyChain other(model, copy_prompt(model, boundary - 1, 2), 14);
+        for (int width : {1, 2}) {
+            for (int corrupt : {0, 1, 2, 3, 6}) {
+                std::vector<CopyLane> lanes{{chain, corrupt}};
+                if (width == 2) lanes.push_back({other});
+                check_copy_lanes(model, lanes);
+                // The first step starts three rows before the boundary and verifies rows past it.
+                const auto& step = lanes[0].steps.front();
+                const int rows = ernie55_copy_cap(width) + 1;
+                check(step.start == boundary - 3 && step.rows == rows && step.start + step.rows > boundary,
+                      "the first copy must cross the boundary");
+                check(step.kept == (corrupt > 0 && corrupt < rows ? corrupt : rows),
+                      "the first copy must end at the requested rejection");
+                const auto& stats = lanes[0].copy.stats;
+                check((corrupt == 0) == (stats.accepted == stats.draft_tokens),
+                      "only a wrong history token may reject a copy");
+            }
+        }
+    }
+    std::cout << "copy rejection across the SWA ring, compressor block and MLA page\n";
+}
+
+void test_verify_cohort_truncates_each_lane() {
+    const auto model = fixture(true);
+    // The compressor block at 128 completes inside each lane's drafts.
+    const GreedyChain chain(model, copy_prompt(model, 126, 3), 12);
+    struct Case { int rows, wrong, stop, kept; };
+    constexpr std::array cases{Case{8, 0, 0, 8}, Case{8, 0, 3, 3}, Case{4, 1, 0, 1}, Case{1, 0, 0, 1}};
+    std::vector<Ernie55Session> sessions;
+    std::vector<std::vector<int32_t>> inputs;
+    std::vector<uint32_t> stops;
+    std::vector<int> kept;
+    for (const auto& c : cases) {
+        sessions.push_back(chain.replay());
+        inputs.emplace_back(chain.tokens.begin(), chain.tokens.begin() + c.rows);
+        if (c.wrong) inputs.back()[static_cast<size_t>(c.wrong)] = (chain.tokens[1] + 1) % model.config.vocab_size;
+        const auto stop = std::find(chain.tokens.begin() + 1, chain.tokens.end(), chain.tokens[static_cast<size_t>(c.stop)]);
+        kept.push_back(c.stop ? static_cast<int>(stop - chain.tokens.begin()) : c.kept);
+        stops.push_back(c.stop ? static_cast<uint32_t>(*stop) : UINT32_MAX);
+    }
+    std::vector<VerifyLane> lanes;
+    for (size_t i = 0; i < cases.size(); ++i) lanes.push_back({&sessions[i], inputs[i], {&stops[i], 1}});
+    const auto results = forward_dspark_verify(model, lanes);
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& result = results[i];
+        check(result.kept_verify_rows == kept[i] && result.accepted_drafts == kept[i] - 1 &&
+              result.emitted_tokens.size() == static_cast<size_t>(kept[i]) &&
+              std::equal(result.emitted_tokens.begin(), result.emitted_tokens.end(), chain.tokens.begin() + 1),
+              "each lane must keep its own accepted prefix");
+        chain.check_tail(sessions[i], static_cast<size_t>(kept[i]));
+    }
+
+    const auto rejects = [&](std::span<const VerifyLane> request) {
+        try {
+            (void)forward_dspark_verify(model, request);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    const int position = sessions[0].position();
+    const std::array<VerifyLane, 2> twice{lanes[0], lanes[0]};
+    const VerifyLane empty{&sessions[0], {}};
+    check(rejects(twice) && rejects({&empty, 1}) && rejects({}) && sessions[0].position() == position,
+          "an invalid cohort must not advance a session");
+    std::cout << "verify cohort truncates each lane\n";
+}
+
+void test_copy_cap_keeps_a_cohort_within_eight_rows() {
+    constexpr std::array caps{7, 3, 1, 1};
+    for (int width = 1; width <= 4; ++width) {
+        const int cap = ernie55_copy_cap(width);
+        check(cap == caps[static_cast<size_t>(width - 1)] && width * (cap + 1) <= 8, "copy cap");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -611,6 +885,10 @@ int main() {
         test_dspark_end_to_end();
         test_small_batch_async_eval_parity();
         test_want_readout_parity();
+        test_copy_cap_keeps_a_cohort_within_eight_rows();
+        test_verify_cohort_truncates_each_lane();
+        test_copy_drafts_match_single_row_decode();
+        test_copy_rejection_across_ring_block_and_page_boundaries();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';

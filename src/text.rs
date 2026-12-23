@@ -605,9 +605,9 @@ pub struct DeepSeekCopyStats {
     pub committed: u64,
 }
 
-/// Counters of the Inkling 2 steps that verified tokens copied from the session history.
+/// Counters of the Inkling 2 or ERNIE 5.5 steps that verified tokens copied from the session history.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct Inkling2CopyStats {
+pub struct HistoryCopyStats {
     pub steps: u64,
     pub draft_tokens: u64,
     pub accepted: u64,
@@ -4259,18 +4259,19 @@ impl TextModel {
         result
     }
 
-    /// Verify lossless copy or DSpark drafts across ready DeepSeek or Inkling 2 sessions.
+    /// Verify lossless copy or DSpark drafts across ready DeepSeek or Inkling 2 sessions, or copy
+    /// drafts across ERNIE 5.5 sessions.
     pub fn decode_copy_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, usize)],
     ) -> Result<Vec<DeepSeekCopyBatchStep>, TextError> {
         use crate::scheduler::MAX_DEEPSEEK_DECODE_LANES;
         let width = lanes.len();
-        if !matches!(self.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2)
+        if !matches!(self.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2 | ModelKind::Ernie55)
             || !(2..=crate::scheduler::decode_width(self.kind)).contains(&width)
         {
             return Err(TextError::other(
-                "invalid DeepSeek or Inkling 2 copy batch width".into(),
+                "invalid copy batch model or width".into(),
             ));
         }
         let mut plans = [Plan::EXACT; MAX_DEEPSEEK_DECODE_LANES];
@@ -4284,15 +4285,11 @@ impl TextModel {
                 "Inkling 2 DSpark batch accepts only the exact plan or C_VERIFY_NAX_SDPA".into(),
             ));
         }
-        let max_rows = if self.kind == ModelKind::Inkling2 {
-            match width {
-                2 => 8,
-                3 => 5,
-                _ => 4,
-            }
-        } else {
+        let max_rows = match self.kind {
+            ModelKind::Inkling2 => (16 / width).min(8),
+            ModelKind::Ernie55 => 8 / width,
             // SAFETY: The model is live and this call only reads its routing policy.
-            unsafe { vf_dsv41_copy_batch_max_rows(self.native.as_ptr(), width, plan.bits()) as usize }
+            _ => unsafe { vf_dsv41_copy_batch_max_rows(self.native.as_ptr(), width, plan.bits()) as usize },
         };
         let mut inputs = [NativeDeepSeekCopyBatchLane::default(); MAX_DEEPSEEK_DECODE_LANES];
         let mut caps = [0usize; MAX_DEEPSEEK_DECODE_LANES];
@@ -4336,7 +4333,7 @@ impl TextModel {
         let steps = &mut steps[..width];
         // Every DeepSeek copy batch is transactional, including zero-draft steps.
         // Preserve the Rust frontier when its FFI call rolls back.
-        if self.kind == ModelKind::Inkling2 {
+        if self.kind != ModelKind::DeepSeek41 {
             for (session, _, _) in lanes.iter_mut() {
                 session.ready = false;
             }
@@ -4345,6 +4342,14 @@ impl TextModel {
         native_call(|err, cap| unsafe {
             match self.kind {
                 ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_batch_step(
+                    inputs.as_ptr(),
+                    width,
+                    plan.bits(),
+                    steps.as_mut_ptr(),
+                    err,
+                    cap,
+                ),
+                ModelKind::Ernie55 => ernie55_runtime::vf_ernie55_dspark_batch_step(
                     inputs.as_ptr(),
                     width,
                     plan.bits(),
@@ -4384,7 +4389,7 @@ impl TextModel {
                 TextError::copy_nonfinite(steps.iter().map(DeepSeekCopyBatchStep::verify_rows).sum(),
                                           "non-finite DeepSeek copy batch logits")
             } else {
-                TextError::other("non-finite Inkling 2 DSpark batch logits".into())
+                TextError::other("non-finite DSpark batch logits".into())
             });
         }
         Ok(steps.to_vec())
@@ -7341,13 +7346,14 @@ impl TextSession<'_> {
         }
     }
 
-    /// Inkling 2 history copy counters of this session. `dspark_stats` leaves these steps out.
-    pub fn inkling2_copy_stats(&self) -> Option<Inkling2CopyStats> {
-        (self.model.kind == ModelKind::Inkling2).then(|| {
+    /// Inkling 2 or ERNIE 5.5 history copy counters of this session. `dspark_stats` leaves these
+    /// steps out.
+    pub fn history_copy_stats(&self) -> Option<HistoryCopyStats> {
+        matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55).then(|| {
             let mut out = [0u64; 4];
-            unsafe { inkling2_runtime::vf_inkling2_copy_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+            unsafe { vf_history_copy_stats(self.native.as_ptr(), out.as_mut_ptr()) };
             let [steps, draft_tokens, accepted, committed] = out;
-            Inkling2CopyStats { steps, draft_tokens, accepted, committed }
+            HistoryCopyStats { steps, draft_tokens, accepted, committed }
         })
     }
 
@@ -9534,6 +9540,7 @@ unsafe extern "C" {
     fn vf_dsv41_indexer_shard_stats(out: *mut u64);
     fn vf_dsv41_finish_generation_profile(session: *mut c_void);
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
+    fn vf_history_copy_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_copy_batch_max_rows(model: *const c_void, count: usize, plan: u32) -> i32;
     fn vf_dsv41_copy_batch_step(
@@ -16976,35 +16983,70 @@ mod tests {
         }
     }
 
-    /// Decode `sessions` with copy or DSpark steps until each lane holds `len` tokens after `first`.
-    fn inkling2_draft_tokens(
-        model: &TextModel, sessions: &mut [TextSession<'_>], first: &[u32], len: usize,
-    ) -> Vec<Vec<u32>> {
-        let mut out: Vec<Vec<u32>> = first.iter().map(|&token| vec![token]).collect();
-        while out.iter().any(|tokens| tokens.len() <= len) {
+    /// The tokens of a `draft_run` and the cohort steps that produced them.
+    #[derive(Default)]
+    struct DraftRun {
+        tokens: Vec<Vec<u32>>,
+        undrafted: u64, // Steps in which no lane had a draft.
+        mixed: u64,     // Steps in which only some lanes had a draft.
+    }
+
+    /// Decode `sessions` until each lane holds `len` tokens after `first`. One session uses copy or
+    /// DSpark steps. More sessions use cohort steps, and a spare session joins the last lane.
+    fn draft_run<'model>(
+        model: &'model TextModel, sessions: &mut [TextSession<'model>], first: &[u32], len: usize,
+    ) -> DraftRun {
+        let alone = sessions.len() == 1;
+        let mut spare = model.session(256).unwrap();
+        let mut spare_token = spare.prefill(&copy_prompt(model, 0)).unwrap().token_id;
+        let mut run = DraftRun { tokens: first.iter().map(|&token| vec![token]).collect(), ..DraftRun::default() };
+        while run.tokens.iter().any(|tokens| tokens.len() <= len) {
             let mut lanes: Vec<_> = sessions
                 .iter_mut()
-                .zip(&out)
+                .zip(&run.tokens)
                 .filter(|(_, tokens)| tokens.len() <= len)
                 .map(|(session, tokens)| (session, *tokens.last().unwrap(), len + 1 - tokens.len()))
                 .collect();
-            let committed: Vec<Vec<u32>> = if let [(session, token, room)] = lanes.as_mut_slice() {
+            let live = lanes.len();
+            let committed: Vec<Vec<u32>> = if alone {
+                let (session, token, room) = &mut lanes[0];
                 vec![session.copy_step(*token, *room).unwrap().committed().to_vec()]
             } else {
-                let steps = model.decode_copy_batch(&mut lanes).unwrap();
+                if live == 1 {
+                    lanes.push((&mut spare, spare_token, 1));
+                }
+                let mut steps = model.decode_copy_batch(&mut lanes).unwrap();
+                if live == 1 {
+                    spare_token = steps.pop().unwrap().committed()[0];
+                }
+                let drafted = steps.iter().filter(|step| step.verify_rows() > 1).count();
+                run.undrafted += u64::from(drafted == 0);
+                run.mixed += u64::from(drafted > 0 && drafted < live);
                 steps.iter().map(|step| step.committed().to_vec()).collect()
             };
-            let live = out.iter_mut().filter(|tokens| tokens.len() <= len);
-            live.zip(committed).for_each(|(tokens, step)| tokens.extend(step));
+            let unfinished = run.tokens.iter_mut().filter(|tokens| tokens.len() <= len);
+            unfinished.zip(committed).for_each(|(tokens, step)| tokens.extend(step));
         }
-        out
+        run
     }
 
     #[test]
     fn inkling2_history_copies_keep_greedy_tokens_across_widths_and_rollback() {
+        check_history_copies(&TextModel::synthetic_inkling2_for_test(true));
+    }
+
+    #[test]
+    fn ernie55_history_copies_keep_greedy_tokens_across_widths_and_rollback() {
+        check_history_copies(&TextModel::synthetic_ernie55_for_test(true));
+    }
+
+    fn copy_prompt(model: &TextModel, lane: u32) -> Vec<u32> {
+        (1..=24u32).map(|t| (t * 7 + lane * 31) % (model.vocab_size as u32 - 40)).collect()
+    }
+
+    fn check_history_copies(model: &TextModel) {
         const LEN: usize = 160;
-        let model = TextModel::synthetic_inkling2_for_test(true);
-        let prompt = |lane: u32| -> Vec<u32> { (1..=24u32).map(|t| (t * 7 + lane * 31) % 200).collect() };
+        let prompt = |lane: u32| copy_prompt(model, lane);
         let expected: Vec<Vec<u32>> = (0..4)
             .map(|lane| {
                 let mut plain = model.session(256).unwrap();
@@ -17025,17 +17067,22 @@ mod tests {
             }
             let first: Vec<u32> = expected[..width].iter().map(|tokens| tokens[0]).collect();
             let half = LEN / 2;
-            let got = inkling2_draft_tokens(&model, &mut sessions, &first, half);
+            let got = draft_run(model, &mut sessions, &first, half).tokens;
             for lane in 0..width {
                 assert_eq!(got[lane], expected[lane][..=half], "W={width} lane {lane}");
-                let stats = sessions[lane].inkling2_copy_stats().unwrap();
+                let stats = sessions[lane].history_copy_stats().unwrap();
                 assert!(stats.steps > 0, "W={width} lane {lane} copied nothing");
                 assert!(stats.accepted <= stats.draft_tokens);
-                assert_eq!(
-                    stats.committed + sessions[lane].dspark_stats().committed,
-                    half as u64,
-                    "each committed token belongs to one drafter"
-                );
+                let dspark = sessions[lane].dspark_stats();
+                let drafted = stats.committed + dspark.committed;
+                match (model.kind(), width) {
+                    // A lane alone skips DSpark only when one token is left.
+                    (ModelKind::Ernie55, 1) => assert!((half as u64 - 1..=half as u64).contains(&drafted)),
+                    (ModelKind::Ernie55, _) => {
+                        assert_eq!([dspark.steps, dspark.committed], [0, 0], "W={width} lane {lane} ran no DSpark");
+                    }
+                    _ => assert_eq!(drafted, half as u64, "each committed token belongs to one drafter"),
+                }
             }
 
             // Discard a stretch of decode, then decode the same stretch again.
@@ -17043,11 +17090,11 @@ mod tests {
             let anchors: Vec<u32> = got.iter().map(|tokens| *tokens.last().unwrap()).collect();
             let mut steps = Vec::new();
             for pass in 0..2 {
-                let tail = inkling2_draft_tokens(&model, &mut sessions, &anchors, LEN - half);
+                let tail = draft_run(model, &mut sessions, &anchors, LEN - half).tokens;
                 for lane in 0..width {
                     assert_eq!(tail[lane], expected[lane][half..], "W={width} lane {lane} pass {pass}");
                 }
-                steps.push(sessions.iter().map(|s| s.inkling2_copy_stats().unwrap().steps).collect::<Vec<_>>());
+                steps.push(sessions.iter().map(|s| s.history_copy_stats().unwrap().steps).collect::<Vec<_>>());
                 if pass == 0 {
                     for (session, id) in sessions.iter_mut().zip(&ids) {
                         session.rollback(*id).unwrap();
@@ -17062,14 +17109,73 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_copy_switch_keeps_greedy_tokens_and_reset_isolates_history() {
-        const CHILD: &str = "VESPERFORGE_TEST_INKLING2_COPY_SWITCH";
+    fn sampled_and_masked_rows_never_copy_and_stay_in_the_copy_history() {
+        for model in [TextModel::synthetic_inkling2_for_test(true), TextModel::synthetic_ernie55_for_test(true)] {
+            let mut plain = model.session(256).unwrap();
+            let mut copied = model.session(256).unwrap();
+            let first = plain.prefill(&copy_prompt(&model, 0)).unwrap().token_id;
+            assert_eq!(copied.prefill(&copy_prompt(&model, 0)).unwrap().token_id, first);
+            let greedy = |session: &mut TextSession<'_>, mut token: u32, count: usize| -> Vec<u32> {
+                let mut tokens = vec![token];
+                for _ in 0..count {
+                    token = session.decode(token).unwrap().token_id;
+                    tokens.push(token);
+                }
+                tokens
+            };
+            let expected = greedy(&mut plain, first, 80);
+            let got = draft_run(&model, std::slice::from_mut(&mut copied), &[first], 80).tokens.remove(0);
+            assert_eq!(got, expected);
+            let before = copied.history_copy_stats().unwrap();
+            assert!(before.steps > 0, "{:?} copied nothing", model.kind());
+
+            let sampling = SamplingSpec { temperature: 0.8, seed: 7, ..SamplingSpec::default() };
+            let even = vec![0x5555_5555u32; model.vocab_size.div_ceil(32)];
+            let mut token = expected[80];
+            for (spec, mask) in [(&sampling, None), (&SamplingSpec::default(), Some(even.as_slice()))] {
+                for _ in 0..8 {
+                    let next = plain.decode_sampled(token, spec, mask, None).unwrap();
+                    assert_eq!(copied.decode_sampled(token, spec, mask, None).unwrap(), next);
+                    assert!(mask.is_none() || next % 2 == 0);
+                    token = next;
+                }
+            }
+            assert_eq!(copied.history_copy_stats().unwrap(), before, "{:?}", model.kind());
+
+            let expected = greedy(&mut plain, token, 80);
+            let got = draft_run(&model, std::slice::from_mut(&mut copied), &[token], 80).tokens.remove(0);
+            assert_eq!(got, expected);
+            assert!(copied.history_copy_stats().unwrap().steps > before.steps, "{:?} stopped copying", model.kind());
+        }
+    }
+
+    #[test]
+    fn ernie55_without_dspark_neither_copies_nor_changes_greedy_tokens() {
+        let run = |with_dspark: bool| {
+            let model = TextModel::synthetic_ernie55_for_test(with_dspark);
+            let mut session = model.session(256).unwrap();
+            let mut tokens = vec![session.prefill(&copy_prompt(&model, 0)).unwrap().token_id];
+            assert_eq!(session.copy_ready(), with_dspark);
+            while tokens.len() <= 160 {
+                tokens.push(session.decode(*tokens.last().unwrap()).unwrap().token_id);
+            }
+            assert_eq!(session.history_copy_stats(), Some(HistoryCopyStats::default()));
+            tokens
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn copy_switch_keeps_greedy_tokens_and_reset_isolates_history() {
+        const CHILD: &str = "VESPERFORGE_TEST_COPY_SWITCH";
         const LEN: usize = 160;
+        // One lane of a run: its model, cohort width, copy steps, DSpark steps and tokens.
+        type Lane = (bool, usize, u64, u64, Vec<u32>);
         if std::env::var_os(CHILD).is_none() {
             // A session reads the switch when it is created, so each setting gets its own process.
-            let run = |copy: &str| -> (Vec<Vec<u32>>, Vec<[u64; 2]>) {
+            let run = |copy: &str| -> (Vec<Lane>, [u64; 2]) {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "text::tests::inkling2_copy_switch_keeps_greedy_tokens_and_reset_isolates_history",
+                    .args(["--exact", "text::tests::copy_switch_keeps_greedy_tokens_and_reset_isolates_history",
                            "--nocapture"])
                     .env(CHILD, "1")
                     .env("VESPERFORGE_COPY_DRAFT", copy)
@@ -17080,34 +17186,66 @@ mod tests {
                 let line = stderr.lines().find_map(|line| line.strip_prefix("copy switch ")).expect("child result");
                 serde_json::from_str(line).unwrap()
             };
-            let (copied, on) = run("1");
-            let (drafted, off) = run("0");
-            assert!(on.iter().all(|[copy, _]| *copy > 0), "the default must copy: {on:?}");
-            assert!(
-                off.iter().all(|[copy, dspark]| *copy == 0 && *dspark > 0),
-                "VESPERFORGE_COPY_DRAFT=0 must verify only DSpark drafts: {off:?}"
-            );
-            assert_eq!(copied, drafted);
+            let (on, [undrafted, mixed]) = run("1");
+            let (off, [off_undrafted, off_mixed]) = run("0");
+            assert!(undrafted > 0 && mixed > 0, "the cohort must miss in all lanes and in one lane");
+            assert!(off_undrafted > 0 && off_mixed == 0, "a cohort without copies must decode one row per lane");
+            assert_eq!(on.len(), off.len());
+            for (on, off) in on.iter().zip(&off) {
+                let &(ernie55, width, copies, dspark, ref tokens) = on;
+                let &(_, _, off_copies, off_dspark, ref off_tokens) = off;
+                let lane = format!("ernie55={ernie55} W={width}");
+                assert_eq!(tokens, off_tokens, "{lane}");
+                assert!(copies > 0, "{lane} must copy by default");
+                assert_eq!(off_copies, 0, "{lane} must not copy when the switch is off");
+                if ernie55 && width > 1 {
+                    assert_eq!([dspark, off_dspark], [0, 0], "{lane} runs no DSpark");
+                } else {
+                    assert!(off_dspark > 0, "{lane} must fall back to DSpark");
+                }
+            }
             return;
         }
 
-        let model = TextModel::synthetic_inkling2_for_test(true);
-        let run = |session: &mut TextSession<'_>, lane: u32| {
-            let prompt: Vec<u32> = (1..=24u32).map(|t| (t * 7 + lane * 31) % 200).collect();
-            let first = session.prefill(&prompt).unwrap().token_id;
-            let tokens = inkling2_draft_tokens(&model, std::slice::from_mut(session), &[first], LEN).remove(0);
-            (tokens, session.inkling2_copy_stats().unwrap(), session.dspark_stats().steps)
-        };
-        // Each prefill resets the reused session, which must then match a new one.
-        let mut reused = model.session(256).unwrap();
-        let (mut tokens, mut steps) = (Vec::new(), Vec::new());
-        for lane in [0, 1, 0] {
-            let fresh = run(&mut model.session(256).unwrap(), lane);
-            assert_eq!(run(&mut reused, lane), fresh, "lane {lane} after a reset");
-            steps.push([fresh.1.steps, fresh.2]);
-            tokens.push(fresh.0);
+        fn run<'model>(
+            model: &'model TextModel, sessions: &mut [TextSession<'model>], prompts: &[u32],
+        ) -> (Vec<Lane>, [u64; 2]) {
+            let first: Vec<u32> = sessions
+                .iter_mut()
+                .zip(prompts)
+                .map(|(session, &lane)| session.prefill(&copy_prompt(model, lane)).unwrap().token_id)
+                .collect();
+            let run = draft_run(model, sessions, &first, LEN);
+            let ernie55 = model.kind() == ModelKind::Ernie55;
+            let lanes = sessions
+                .iter()
+                .zip(run.tokens)
+                .map(|(session, tokens)| {
+                    let copies = session.history_copy_stats().unwrap().steps;
+                    (ernie55, prompts.len(), copies, session.dspark_stats().steps, tokens)
+                })
+                .collect();
+            (lanes, [run.undrafted, run.mixed])
         }
-        eprintln!("copy switch {}", serde_json::to_string(&(tokens, steps)).unwrap());
+
+        let mut lanes: Vec<Lane> = Vec::new();
+        let mut cohort = [0; 2];
+        for model in [TextModel::synthetic_inkling2_for_test(true), TextModel::synthetic_ernie55_for_test(true)] {
+            // Each prefill resets the reused sessions, which must then match new ones.
+            for cases in [vec![vec![0], vec![1], vec![0]], vec![vec![0, 1], vec![1, 0]]] {
+                let sessions = || (0..cases[0].len()).map(|_| model.session(256).unwrap()).collect::<Vec<_>>();
+                let mut reused = sessions();
+                for prompts in &cases {
+                    let fresh = run(&model, &mut sessions(), prompts);
+                    assert_eq!(run(&model, &mut reused, prompts), fresh, "{:?} {prompts:?} after a reset", model.kind());
+                    if model.kind() == ModelKind::Ernie55 && prompts.len() > 1 {
+                        cohort = fresh.1;
+                    }
+                    lanes.extend(fresh.0);
+                }
+            }
+        }
+        eprintln!("copy switch {}", serde_json::to_string(&(lanes, cohort)).unwrap());
     }
 
     /// A small DeepSeek-V4.1 checkpoint with a vision tower and one encoded image of eight rows.

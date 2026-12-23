@@ -1686,7 +1686,7 @@ impl Device for ModelDevice<'_> {
 
     fn batch_copy(&self) -> bool {
         match self.model.kind() {
-            ModelKind::Inkling2 => true,
+            ModelKind::Inkling2 | ModelKind::Ernie55 => true,
             ModelKind::DeepSeek41 => {
                 std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH").as_deref()
                     != Some(std::ffi::OsStr::new("0"))

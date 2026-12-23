@@ -818,8 +818,23 @@ inline DsparkVerifyResult verify_dspark_greedy_ids(const std::vector<uint32_t>& 
     return res;
 }
 
-// Greedy accepted-prefix verification directly from target verify logits [K + 1, vocab_size].
+// Read the greedy token of every verify row in one evaluation.
 // Uses vf::verify_readout so lowest-ID tie-breaking and finiteness checks match the engine.
+inline std::vector<uint32_t> read_verify_targets(const Array& target_logits) {
+    Array readout = vf::verify_readout(target_logits);
+    mx::eval(readout);
+    const uint32_t* ptr = readout.data<uint32_t>();
+    std::vector<uint32_t> targets(static_cast<size_t>(target_logits.shape(0)));
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (!ptr[2 * i]) {
+            throw std::runtime_error("non-finite ERNIE 5.5 verify logits");
+        }
+        targets[i] = ptr[2 * i + 1];
+    }
+    return targets;
+}
+
+// Greedy accepted-prefix verification directly from target verify logits [K + 1, vocab_size].
 inline DsparkVerifyResult verify_dspark_greedy(const std::vector<uint32_t>& draft_tokens,
                                                const Array& target_logits,
                                                int base_pos) {
@@ -827,17 +842,7 @@ inline DsparkVerifyResult verify_dspark_greedy(const std::vector<uint32_t>& draf
     if (target_logits.ndim() != 2 || target_logits.shape(0) != k + 1) {
         throw std::invalid_argument("verify_dspark_greedy: target_logits must be [K + 1, vocab]");
     }
-    Array readout = vf::verify_readout(target_logits);
-    mx::eval(readout);
-    const uint32_t* ptr = readout.data<uint32_t>();
-    std::vector<uint32_t> target_ids(static_cast<size_t>(k + 1));
-    for (int i = 0; i <= k; ++i) {
-        if (!ptr[2 * i]) {
-            throw std::runtime_error("verify_dspark_greedy: non-finite target logits");
-        }
-        target_ids[static_cast<size_t>(i)] = ptr[2 * i + 1];
-    }
-    return verify_dspark_greedy_ids(draft_tokens, target_ids, base_pos);
+    return verify_dspark_greedy_ids(draft_tokens, read_verify_targets(target_logits), base_pos);
 }
 
 // Lossless sampled rejection/correction verification with deterministic RNG.

@@ -31,7 +31,7 @@ use vesperforge::{
     sampling::StopRules,
     stream_parser::{EventEmitter, ParseOutcome, ParserConfig, Step, StreamParser, ThinkParser},
     text::{
-        DFlash2Stats, Inkling2CopyStats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession,
+        DFlash2Stats, HistoryCopyStats, MTP_VERIFY_ROWS, MtpStep, SavepointId, TextError, TextModel, TextSession,
         dsv41_verify_nax_hits,
     },
     text_engine::{self, Capture, Retired},
@@ -1327,7 +1327,7 @@ struct Stats {
     deepseek_copy_draft_tokens: u64,
     deepseek_copy_accepted: u64,
     deepseek_copy_committed: u64,
-    inkling2_copy: Inkling2CopyStats,
+    history_copy: HistoryCopyStats,
     deepseek_dspark_loaded: bool,
     deepseek_dspark_steps: u64,
     deepseek_dspark_draft_tokens: u64,
@@ -1631,11 +1631,11 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             self.stats.deepseek_copy_draft_tokens += dsv_copy.draft_tokens;
             self.stats.deepseek_copy_accepted += dsv_copy.accepted;
             self.stats.deepseek_copy_committed += dsv_copy.committed;
-            if let Some(copy) = session.inkling2_copy_stats() {
-                self.stats.inkling2_copy.steps += copy.steps;
-                self.stats.inkling2_copy.draft_tokens += copy.draft_tokens;
-                self.stats.inkling2_copy.accepted += copy.accepted;
-                self.stats.inkling2_copy.committed += copy.committed;
+            if let Some(copy) = session.history_copy_stats() {
+                self.stats.history_copy.steps += copy.steps;
+                self.stats.history_copy.draft_tokens += copy.draft_tokens;
+                self.stats.history_copy.accepted += copy.accepted;
+                self.stats.history_copy.committed += copy.committed;
             }
             let dsv_dspark = session.dspark_stats();
             self.stats.deepseek_dspark_loaded |= dsv_dspark.dspark_loaded;
@@ -2266,7 +2266,7 @@ fn decode_tick<'model>(
                 std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH").as_deref()
                     != Some(std::ffi::OsStr::new("0"))
             }
-            precision::ModelKind::Inkling2 => true,
+            precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55 => true,
             _ => false,
         };
     for group in ready.chunks(decode_width) {
@@ -4249,8 +4249,8 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
             "tokens_per_step": stats.deepseek_copy_committed as f64 / stats.deepseek_copy_steps as f64,
         });
     }
-    if stats.inkling2_copy.steps > 0 {
-        summary["inkling2_copy"] = json!(stats.inkling2_copy);
+    if stats.history_copy.steps > 0 {
+        summary["history_copy"] = json!(stats.history_copy);
     }
     if stats.deepseek_dspark_loaded || stats.deepseek_dspark_steps > 0 {
         summary["dspark"] = json!({

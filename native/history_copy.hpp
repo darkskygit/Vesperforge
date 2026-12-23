@@ -1,13 +1,12 @@
 #pragma once
 
-// History copy drafts for Inkling 2 decode. A step first looks for an earlier span of the
-// session that repeats the newest committed tokens and verifies the tokens that followed it.
+// History copy drafts for models with a DSpark head. A step first looks for an earlier span of
+// the session that repeats the newest committed tokens and verifies the tokens that followed it.
 // Without a match the step keeps its DSpark drafts. The target verifies every copied row, so a
 // copy only changes how many tokens a step commits.
 
 #include "deepseek41.hpp"
 #include "flash_mtp.hpp"
-#include "inkling2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,27 +15,18 @@
 #include <span>
 #include <utility>
 
-namespace vf::inkling2 {
+namespace vf {
 
-inline constexpr int kInkling2MaxCopyDrafts = 7;
-
-// Drafts one lane can copy. Attention reads the global pages once per eight query rows, so a
-// ninth row would add a full pass, and a cohort shares 16 rows. Above 256K context the fourth
-// draft needs over three times the pass rate of the first two to pay for its row.
-inline constexpr int inkling2_copy_cap(int position, int active_lanes) noexcept {
-    const int cap = std::min(kInkling2MaxCopyDrafts, 16 / std::max(1, active_lanes) - 1);
-    return position < kInkling2DsparkLongContextPos ? cap : std::min(3, cap);
-}
-
-struct Inkling2CopyStats {
+struct HistoryCopyStats {
     uint64_t steps = 0;
     uint64_t draft_tokens = 0;
     uint64_t accepted = 0;
     uint64_t committed = 0;
 };
 
-class Inkling2CopyDraft {
+class HistoryCopyDraft {
 public:
+    static constexpr int kMaxDrafts = 7;
     static constexpr size_t kConfirmedPrefix = 12;
     static constexpr size_t kStrongPrefix = 20;
 
@@ -68,7 +58,7 @@ public:
         // The caller commits trunk rows before `append`, so allocate here.
         history_.prepare_append();
         if (limit <= 0 || base_ + history_.length() != position || !window_.unanchored_prefix(1)) return 0;
-        std::array<uint32_t, kInkling2MaxCopyDrafts> drafts{};
+        std::array<uint32_t, kMaxDrafts> drafts{};
         const int count = history_.propose_unanchored(token, limit, std::span<uint32_t>(drafts),
                                                       std::forward<Stops>(stops), confirmed_prefix());
         std::copy_n(drafts.begin(), count, out.begin());
@@ -87,7 +77,7 @@ public:
         }
     }
 
-    Inkling2CopyStats stats;
+    HistoryCopyStats stats;
 
 private:
     flash_mtp::CopyHistory history_{3};
@@ -96,4 +86,4 @@ private:
     float pass_rate_ = 0.0f;  // Moving share of DSpark drafts that the target accepts.
 };
 
-}  // namespace vf::inkling2
+}  // namespace vf

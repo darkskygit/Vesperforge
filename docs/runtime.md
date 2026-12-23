@@ -146,7 +146,7 @@ Its native context starts at that reserve. The coordinator reserves space for
 the next step, including a two-row MTP pair, before raising the native limit.
 A single Flash-Next, Qwen4 MoE or ERNIE-5.5 lane may commit multiple speculative
 tokens in one `copy_step` within the existing lease. `copy_batch` can
-advance up to four Inkling-2-Mini lanes or 32 DeepSeek-V4.1-Flash lanes
+advance up to four Inkling-2-Mini or ERNIE-5.5 lanes or 32 DeepSeek-V4.1-Flash lanes
 within their existing leases.
 The device and process caps use the full projections. The live OS check
 counts queued and unspent reservations because OS headroom already reflects

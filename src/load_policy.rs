@@ -651,8 +651,8 @@ fn select_wired_bytes_up_to(candidates: &[u64], limits: [u64; 4], floor: u64, ma
         .find(|&requested| floor <= requested && requested <= max_requested && wired_admits(requested, limits))
 }
 
-/// Fixed host-side ring, slot chain and hash table retained per DeepSeek or Inkling 2 lane when
-/// CopyHistory is active. Matches `vf::flash_mtp::CopyHistory`
+/// Fixed host-side ring, slot chain and hash table retained per DeepSeek, Inkling 2 or ERNIE 5.5
+/// lane when CopyHistory is active. Matches `vf::flash_mtp::CopyHistory`
 /// (`(2 * 2^18 + 2^19) * sizeof(uint32_t) = 4,194,304 B`).
 pub const COPY_HISTORY_HOST_BYTES: u64 = (2 * (1u64 << 18) + (1u64 << 19)) * 4;
 
@@ -1295,8 +1295,15 @@ pub fn ernie55_weight_bytes(with_dspark: bool) -> u64 {
         + ABSORBED_MLA
 }
 
-/// Page-rounded state and incremental context cost for the serving governor.
+/// Page-rounded lane memory and incremental context cost for the serving governor, including the
+/// host copy history of a lane with DSpark.
 pub fn ernie55_lane_memory(with_dspark: bool) -> (u64, u64) {
+    let (base, per_token) = ernie55_device_lane_memory(with_dspark);
+    let copy_history = if with_dspark && copy_draft_enabled() { COPY_HISTORY_HOST_BYTES } else { 0 };
+    (base + copy_history, per_token)
+}
+
+fn ernie55_device_lane_memory(with_dspark: bool) -> (u64, u64) {
     const MLA_ROW: u64 = 6 * (512 + 64 + 128) * 2;
     const HCA_PAGE: u64 = 37 * 1024 * 512 * 2;
     const OVERWRITTEN_HCA: u64 = 37 * (144 * 512 * 2 + 2 * 128 * 512 * 2 * 4);
@@ -1316,7 +1323,7 @@ pub fn plan_ernie55_wired(
     limits: [u64; 4],
     cap: Option<u64>,
 ) -> Result<u64, TextError> {
-    let (base, per_token) = ernie55_lane_memory(with_dspark);
+    let (base, per_token) = ernie55_device_lane_memory(with_dspark);
     let floor = ernie55_weight_bytes(with_dspark)
         .saturating_add(
             base.saturating_add((requested as u64).saturating_mul(per_token))

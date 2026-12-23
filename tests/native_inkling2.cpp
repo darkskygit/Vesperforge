@@ -1,14 +1,15 @@
 // Inkling-2 native kernel and synthetic end-to-end 0-ULP parity suite.
 //
 // Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
-//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -I tests -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
 //     native/inkling2.cpp tests/native_inkling2.cpp \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2
 //   /tmp/native_inkling2
 
 #include "inkling2.hpp"
-#include "inkling2_copy.hpp"
+#include "history_copy.hpp"
+#include "history_copy_fixture.hpp"
 #include "inkling2_snapshot.hpp"
 
 #include <mlx/config.h>
@@ -1073,24 +1074,12 @@ void test_verify_retains_exact_prefix_across_ring_and_page_boundaries() {
     std::cout << "PASS: verify_retains_exact_prefix_across_ring_and_page_boundaries\n";
 }
 
-// A repeated span of 24 tokens that ends the committed history and also occurs earlier, where
-// `continuation` follows it.
-std::vector<uint32_t> repeated_history(std::span<const int32_t> continuation) {
-    std::vector<uint32_t> span(24);
-    for (size_t i = 0; i < span.size(); ++i) span[i] = 1000 + static_cast<uint32_t>(i);
-    auto history = span;
-    history.insert(history.end(), continuation.begin(), continuation.end());
-    history.push_back(2000);
-    history.insert(history.end(), span.begin(), span.end());
-    return history;
-}
-
 struct CopyLane {
     Inkling2Session session;
     std::vector<int32_t> greedy;  // greedy[0] is the current input.
     int corrupt = 0;              // Index of the history token that differs from `greedy`, or 0.
     uint32_t stop = UINT32_MAX;   // The copy must end before this token.
-    Inkling2CopyDraft copy{};
+    HistoryCopyDraft copy{};
     size_t done = 0;
     int first_copy = -1;          // Tokens the first step copied.
 };
@@ -1267,7 +1256,7 @@ void test_copy_match_threshold_and_pause() {
     const std::array<int32_t, 8> next{1, 2, 3, 4, 5, 6, 7, 8};
     const auto never = [](uint32_t) { return false; };
     // Copy after `matched` tokens, counting the current one, repeat an earlier span.
-    const auto propose = [&](Inkling2CopyDraft& copy, size_t matched) {
+    const auto propose = [&](HistoryCopyDraft& copy, size_t matched) {
         auto history = repeated_history(next);
         history[history.size() - matched] = 3000;
         copy.append(history);
@@ -1276,7 +1265,7 @@ void test_copy_match_threshold_and_pause() {
     };
     // The history ends at trunk position 100.
     const auto fresh = [&](int dspark_steps, int accepted) {
-        Inkling2CopyDraft copy;
+        HistoryCopyDraft copy;
         copy.restart(100 - static_cast<int64_t>(repeated_history(next).size()));
         for (int i = 0; i < dspark_steps; ++i) copy.settle(0, 7, accepted);
         return copy;
@@ -1338,7 +1327,7 @@ void test_copy_restore_past_the_history_window() {
         for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = 10000 + static_cast<uint32_t>(i);
         std::copy_n(repeat.begin(), 24 + next.size(), tokens.begin() + c.offset);
         std::copy_n(repeat.begin(), 24, tokens.end() - 24);
-        Inkling2CopyDraft copy;
+        HistoryCopyDraft copy;
         copy.restore(tokens, length);
         std::array<int32_t, 7> out{};
         const auto propose = [&](uint32_t token, int position) {
@@ -1366,7 +1355,7 @@ void test_copy_history_isolated_by_session_reset() {
     const std::array<int32_t, 8> new_next{1, 12, 13, 14, 15, 16, 17, 18};
     const auto never = [](uint32_t) { return false; };
     Inkling2Session session(cfg);
-    Inkling2CopyDraft copy;
+    HistoryCopyDraft copy;
     std::array<int32_t, 7> out{};
     const auto commit = [&](Inkling2Session& target, const std::vector<uint32_t>& tokens) {
         std::vector<int32_t> ids;

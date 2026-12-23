@@ -34,6 +34,14 @@ inline constexpr int inkling2_dspark_pos_cap(int position, int active_lanes, boo
     return active_lanes <= 2 ? 2 : 1;
 }
 
+// Drafts one lane can copy from its history. Attention reads the global pages once per eight
+// query rows, so a ninth row would add a full pass, and a cohort shares 16 rows. Above 256K
+// context the fourth draft needs over three times the pass rate of the first two to pay for its row.
+inline constexpr int inkling2_copy_cap(int position, int active_lanes) noexcept {
+    const int cap = std::min(7, 16 / std::max(1, active_lanes) - 1);
+    return position < kInkling2DsparkLongContextPos ? cap : std::min(3, cap);
+}
+
 // BlockAttnRes in FP32 with normalize_values = true.
 // When partial is present, stacks [*blocks, *partial]. Otherwise stacks blocks alone.
 Array block_attn_res(const std::vector<Array>& blocks,

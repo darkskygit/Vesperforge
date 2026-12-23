@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -300,6 +301,83 @@ struct Ernie55Config {
                 }
             }
         }
+    }
+};
+
+// Checkpoint geometry from the loader. The other fields of `Ernie55Config` keep their defaults.
+struct NativeConfig {
+    int32_t vocab_size;
+    int32_t hidden_size;
+    int32_t num_hidden_layers;
+    int32_t intermediate_size;
+    int32_t max_position_embeddings;
+    int32_t num_attention_heads;
+    int32_t head_dim;
+    int32_t v_head_dim;
+    int32_t q_lora_rank;
+    int32_t kv_lora_rank;
+    int32_t qk_nope_head_dim;
+    int32_t qk_rope_head_dim;
+    int32_t sliding_window;
+    int32_t o_groups;
+    int32_t o_lora_rank;
+    int32_t hybrid_mla_num_attention_heads;
+    int32_t hybrid_mla_num_key_value_heads;
+    int32_t hybrid_mla_q_lora_rank;
+    int32_t hybrid_mla_kv_lora_rank;
+    int32_t hybrid_mla_qk_nope_head_dim;
+    int32_t hybrid_mla_qk_rope_head_dim;
+    int32_t hybrid_mla_v_head_dim;
+    int32_t index_n_heads;
+    int32_t index_head_dim;
+    int32_t index_topk;
+    int32_t moe_latent_size;
+    int32_t moe_intermediate_size;
+    int32_t n_routed_experts;
+    int32_t num_experts_per_tok;
+    int32_t dspark_block_size;
+    int32_t dspark_markov_rank;
+    int32_t dspark_noise_token_id;
+    int32_t dspark_target_layer_ids[3];
+    const int32_t* compress_ratios;  // One entry per layer.
+
+    Ernie55Config config() const {
+        Ernie55Config c;
+        c.vocab_size = vocab_size;
+        c.hidden_size = hidden_size;
+        c.num_hidden_layers = num_hidden_layers;
+        c.intermediate_size = intermediate_size;
+        c.max_position_embeddings = max_position_embeddings;
+        c.num_attention_heads = num_attention_heads;
+        c.head_dim = head_dim;
+        c.v_head_dim = v_head_dim;
+        c.q_lora_rank = q_lora_rank;
+        c.kv_lora_rank = kv_lora_rank;
+        c.qk_nope_head_dim = qk_nope_head_dim;
+        c.qk_rope_head_dim = qk_rope_head_dim;
+        c.sliding_window = sliding_window;
+        c.o_groups = o_groups;
+        c.o_lora_rank = o_lora_rank;
+        c.hybrid_mla_num_attention_heads = hybrid_mla_num_attention_heads;
+        c.hybrid_mla_num_key_value_heads = hybrid_mla_num_key_value_heads;
+        c.hybrid_mla_q_lora_rank = hybrid_mla_q_lora_rank;
+        c.hybrid_mla_kv_lora_rank = hybrid_mla_kv_lora_rank;
+        c.hybrid_mla_qk_nope_head_dim = hybrid_mla_qk_nope_head_dim;
+        c.hybrid_mla_qk_rope_head_dim = hybrid_mla_qk_rope_head_dim;
+        c.hybrid_mla_v_head_dim = hybrid_mla_v_head_dim;
+        c.index_n_heads = index_n_heads;
+        c.index_head_dim = index_head_dim;
+        c.index_topk = index_topk;
+        c.moe_latent_size = moe_latent_size;
+        c.moe_intermediate_size = moe_intermediate_size;
+        c.n_routed_experts = n_routed_experts;
+        c.num_experts_per_tok = num_experts_per_tok;
+        c.dspark_block_size = dspark_block_size;
+        c.dspark_markov_rank = dspark_markov_rank;
+        c.dspark_noise_token_id = dspark_noise_token_id;
+        c.dspark_target_layer_ids.assign(std::begin(dspark_target_layer_ids), std::end(dspark_target_layer_ids));
+        c.compress_ratios.assign(compress_ratios, compress_ratios + num_hidden_layers);
+        return c;
     }
 };
 

@@ -134,7 +134,15 @@ up to 1,024 total rows. In-memory savepoints include the optional target
 captures used by speculation. Disk prompt snapshots are unavailable for this family. The 3-stage DSpark drafter loads by default and
 can be disabled with `--no-mtp` or `VESPERFORGE_MTP=0`. The ERNIE prefill
 precision plan also enables matrix routing in the drafter. The target
-verifies every proposed token with the exact decode path. Five fused Metal
+verifies every proposed token with the exact decode path. While the head is
+loaded, a greedy unconstrained lane verifies tokens copied from its committed
+history in place of the DSpark proposal, by the match rules of the Inkling-2-Mini
+copy path below. One lane copies up to seven tokens, two lanes three each, and
+three or four lanes one each. These limits keep a cohort within eight rows,
+because the exact projection kernels read each weight again for later rows. They
+do not depend on the position, because the cost of a single-lane step rises evenly
+with its rows at every context length. Two to four lanes share one verify pass, and a lane without a copy
+decodes one row in it. `VESPERFORGE_COPY_DRAFT=0` turns copying off. Five fused Metal
 kernels accelerate coalesced VHA postmix with optional inverse RoPE,
 eight-row tiled mHC prefill mixing, HCA query RMSNorm with forward RoPE,
 attention output gate sigmoid multiplication, and MoE routed-plus-shared

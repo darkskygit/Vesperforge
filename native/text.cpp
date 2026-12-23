@@ -1,6 +1,6 @@
 #include "bailing_load.hpp"
 #include "inkling2.hpp"
-#include "inkling2_copy.hpp"
+#include "history_copy.hpp"
 #include "ernie55.hpp"
 #include "deepseek41.hpp"
 #include "deepseek41_block.hpp"
@@ -265,14 +265,8 @@ struct DeepSeekCopyStats {
     uint64_t committed = 0;
 };
 
-struct Inkling2DsparkStats {
-    uint64_t steps = 0;
-    uint64_t draft_tokens = 0;
-    uint64_t accepted = 0;
-    uint64_t committed = 0;
-};
-
-struct Ernie55DsparkStats {
+// Steps of the Inkling 2 or ERNIE 5.5 DSpark head.
+struct DsparkStats {
     uint64_t steps = 0;
     uint64_t draft_tokens = 0;
     uint64_t accepted = 0;
@@ -419,11 +413,11 @@ struct Session {
     std::optional<dsv41::Session> deepseek;
     std::optional<bailing::BailingSession> bailing;
     std::optional<inkling2::Inkling2Session> inkling2;
-    Inkling2DsparkStats inkling2_dspark_stats{};
-    // Committed trunk inputs that decode copies drafts from. Present when the DSpark head is loaded.
-    std::optional<inkling2::Inkling2CopyDraft> inkling2_copy;
     std::optional<ernie55::Ernie55Session> ernie55;
-    Ernie55DsparkStats ernie55_dspark_stats{};
+    // Committed trunk inputs that Inkling 2 and ERNIE 5.5 decode copies drafts from. Present when
+    // the DSpark head is loaded.
+    std::optional<HistoryCopyDraft> history_copy;
+    DsparkStats dspark_stats{};
     transaction::Stack<ernie55::Ernie55Mark> ernie55_savepoints;
     transaction::Stack<std::optional<bailing::BailingSession>> bailing_savepoints;
     // Committed Bailing trunk inputs since trunk position `bailing_copy_base`. A single NextN
@@ -472,24 +466,35 @@ struct Session {
         }
     }
 
-    // Record a verified Inkling 2 step: `inputs` holds the current token and its drafts, and the
-    // first `committed` of them stay in the trunk.
-    void settle_inkling2_step(int copied, std::span<const int32_t> inputs, int accepted, size_t committed,
-                              bool dspark_ready = true) {
+    // Start a new trunk. Set VESPERFORGE_COPY_DRAFT=0 to verify only the DSpark drafts.
+    void restart_history_copy(bool has_head) {
+        dspark_stats = {};
+        if (history_copy) {
+            history_copy->restart(0);
+            history_copy->stats = {};
+        } else if (has_head && copy_draft_enabled()) {
+            history_copy.emplace();
+        }
+    }
+
+    // Record a verified Inkling 2 or ERNIE 5.5 step: `inputs` holds the current token and its
+    // drafts, and the first `committed` of them stay in the trunk.
+    void settle_draft_step(int copied, std::span<const int32_t> inputs, int accepted, size_t committed,
+                           bool dspark_ready = true) {
         const int drafted = static_cast<int>(inputs.size()) - 1;
-        if (inkling2_copy) {
-            inkling2_copy->settle(copied, drafted, accepted);
+        if (history_copy) {
+            history_copy->settle(copied, drafted, accepted);
             std::array<uint32_t, dsv41::MAX_COPY_BATCH_EMIT> kept{};
             std::copy_n(inputs.begin(), committed, kept.begin());
-            inkling2_copy->append({kept.data(), committed});
+            history_copy->append({kept.data(), committed});
         }
         if (copied > 0) {
-            inkling2_copy->stats.committed += committed;
+            history_copy->stats.committed += committed;
         } else if (dspark_ready) {
-            ++inkling2_dspark_stats.steps;
-            inkling2_dspark_stats.draft_tokens += static_cast<uint64_t>(drafted);
-            inkling2_dspark_stats.accepted += static_cast<uint64_t>(accepted);
-            inkling2_dspark_stats.committed += committed;
+            ++dspark_stats.steps;
+            dspark_stats.draft_tokens += static_cast<uint64_t>(drafted);
+            dspark_stats.accepted += static_cast<uint64_t>(accepted);
+            dspark_stats.committed += committed;
         }
     }
 
@@ -607,7 +612,7 @@ struct Session {
             if (!model.ernie55_finished) throw std::invalid_argument("ERNIE 5.5 weights are incomplete");
             if (ernie55) ernie55->reset();
             else ernie55.emplace(*model.ernie55);
-            ernie55_dspark_stats = {};
+            restart_history_copy(model.ernie55->dspark.has_value());
             return;
         }
         if (model.inkling2) {
@@ -617,14 +622,7 @@ struct Session {
             } else {
                 inkling2.emplace(model.inkling2->config);
             }
-            inkling2_dspark_stats = {};
-            // Set VESPERFORGE_COPY_DRAFT=0 to verify only the DSpark drafts.
-            if (inkling2_copy) {
-                inkling2_copy->restart(0);
-                inkling2_copy->stats = {};
-            } else if (model.inkling2->mtp && copy_draft_enabled()) {
-                inkling2_copy.emplace();
-            }
+            restart_history_copy(model.inkling2->mtp.has_value());
             return;
         }
         if (model.bailing) {
@@ -720,11 +718,12 @@ struct Session {
     void rollback(uint64_t id) {
         if (ernie55) {
             ernie55->restore_mark(ernie55_savepoints.rollback_to(id));
+            if (history_copy) history_copy->restart(ernie55->position());
             return;
         }
         if (inkling2) {
             inkling2->rollback(id);
-            if (inkling2_copy) inkling2_copy->restart(inkling2->position());
+            if (history_copy) history_copy->restart(inkling2->position());
             return;
         }
         if (bailing) {
@@ -1588,7 +1587,7 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
         : inkling2::forward_prefill(model, session, tokens, precision::exact, false, 0, want_readout);
-    if (state.inkling2_copy) state.inkling2_copy->append(ids);
+    if (state.history_copy) state.history_copy->append(ids);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -1624,6 +1623,7 @@ void ernie55_forward(Session& state, std::span<const uint32_t> ids, const int32_
         : ernie55::forward_prefill(model, *state.ernie55, tokens,
                                   plan & ~precision::c_ernie55_prefill, false,
                                   !(plan & precision::c_ernie55_prefill), seed != nullptr);
+    if (state.history_copy) state.history_copy->append(ids);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2707,7 +2707,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         const auto logits = inkling2::forward_prefill_cohort(*model.inkling2, lanes, plan);
         for (const auto& segment : segments) {
-            auto& copy = static_cast<Session*>(segment.session)->inkling2_copy;
+            auto& copy = static_cast<Session*>(segment.session)->history_copy;
             if (copy) copy->append({segment.tokens, segment.rows});
         }
         for (size_t i = 0; i < seeds.size(); ++i) {
@@ -2740,6 +2740,10 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         const auto logits = ernie55::forward_prefill_cohort(*model.ernie55, lanes,
             plan & ~precision::c_ernie55_prefill, false, !(plan & precision::c_ernie55_prefill));
+        for (const auto& segment : segments) {
+            auto& copy = static_cast<Session*>(segment.session)->history_copy;
+            if (copy) copy->append({segment.tokens, segment.rows});
+        }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
                 seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
@@ -2991,7 +2995,7 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     }
     auto scores = inkling2::forward_decode_batch(*model.inkling2, sessions, {tokens.data(), lanes.size()}, plan);
     for (const auto& lane : lanes) {
-        if (lane.session->inkling2_copy) lane.session->inkling2_copy->append({&lane.token, 1});
+        if (lane.session->history_copy) lane.session->history_copy->append({&lane.token, 1});
     }
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.inkling2->config.unpadded_vocab_size, "Inkling 2", sample);
@@ -3020,6 +3024,9 @@ void decode_ernie55_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t>
     auto scores = ernie55::forward_decode_batch(
         *model.ernie55, sessions, {tokens.data(), lanes.size()}, plan,
         (precision::current().plan & precision::c_ernie55_prefill) == 0);
+    for (const auto& lane : lanes) {
+        if (lane.session->history_copy) lane.session->history_copy->append({&lane.token, 1});
+    }
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.ernie55->config.vocab_size, "ERNIE 5.5", sample);
 }
@@ -6390,16 +6397,14 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
     });
 }
 
-extern "C" int vf_ernie55_model_new(int32_t max_context, bool with_dspark, void** output,
+extern "C" int vf_ernie55_model_new(const vf::ernie55::NativeConfig* config, bool with_dspark, void** output,
                                     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!output) throw std::invalid_argument("missing ERNIE 5.5 model output");
+        if (!config || !output) throw std::invalid_argument("invalid ERNIE 5.5 configuration");
         vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(false, false);
-        vf::ernie55::Ernie55Config config;
-        config.max_position_embeddings = max_context;
-        model->max_context = max_context;
-        model->ernie55.emplace(std::move(config), with_dspark);
+        model->max_context = config->max_position_embeddings;
+        model->ernie55.emplace(config->config(), with_dspark);
         *output = model.release();
     });
 }
@@ -8114,7 +8119,7 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
                                         model.config.swa_ring_slack - 1});
         const int draft_limit = std::min({model.config.mtp_block_size - 1, row_limit, pos_cap});
         std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
-        const int copied = state.inkling2_copy ? state.inkling2_copy->propose(
+        const int copied = state.history_copy ? state.history_copy->propose(
             token, session.position(), std::min(row_limit, vf::inkling2::inkling2_copy_cap(session.position(), 1)),
             std::span{tokens}.subspan(1), [&](uint32_t next) { return state.stops(next); }) : 0;
         size_t rows = 1 + static_cast<size_t>(copied);
@@ -8137,7 +8142,7 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
             *count = result.emitted.size();
             accepted = result.accepted_drafts;
         }
-        state.settle_inkling2_step(copied, {tokens.data(), rows}, accepted, *count);
+        state.settle_draft_step(copied, {tokens.data(), rows}, accepted, *count);
     });
 }
 
@@ -8209,8 +8214,8 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
                     inkling.config.swa_ring_slack - 1,
                     MAX_COPY_BATCH_EMIT - 1,
                 });
-                if (state.inkling2_copy) {
-                    copied[i] = state.inkling2_copy->propose(
+                if (state.history_copy) {
+                    copied[i] = state.history_copy->propose(
                         lane.token, session.position(), std::min(row_limit, batch_copy_cap),
                         std::span{tokens[i]}.subspan(1), [&](uint32_t next) { return state.stops(next); });
                     rows[i] += static_cast<size_t>(copied[i]);
@@ -8288,8 +8293,8 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
             step.accepted = static_cast<uint32_t>(res.accepted_drafts);
             step.nonfinite = false;
 
-            lanes[i].session->settle_inkling2_step(copied[i], {tokens[i].data(), rows[i]}, res.accepted_drafts,
-                                                   step.count, lane_dspark_ready[i]);
+            lanes[i].session->settle_draft_step(copied[i], {tokens[i].data(), rows[i]}, res.accepted_drafts,
+                                                step.count, lane_dspark_ready[i]);
         }
     });
 }
@@ -8300,7 +8305,7 @@ extern "C" void vf_inkling2_dspark_stats(const void* handle, uint64_t* out) noex
     if (!handle) return;
     const auto& state = *static_cast<const vf::Session*>(handle);
     if (!state.inkling2) return;
-    const auto& stats = state.inkling2_dspark_stats;
+    const auto& stats = state.dspark_stats;
     out[0] = stats.steps;
     out[1] = stats.draft_tokens;
     out[2] = stats.accepted;
@@ -8308,9 +8313,9 @@ extern "C" void vf_inkling2_dspark_stats(const void* handle, uint64_t* out) noex
     out[5] = state.model.inkling2->mtp ? 1 : 0;
 }
 
-extern "C" void vf_inkling2_copy_stats(const void* handle, uint64_t* out) noexcept {
-    const auto& copy = static_cast<const vf::Session*>(handle)->inkling2_copy;
-    const auto stats = copy ? copy->stats : vf::inkling2::Inkling2CopyStats{};
+extern "C" void vf_history_copy_stats(const void* handle, uint64_t* out) noexcept {
+    const auto& copy = static_cast<const vf::Session*>(handle)->history_copy;
+    const auto stats = copy ? copy->stats : vf::HistoryCopyStats{};
     out[0] = stats.steps;
     out[1] = stats.draft_tokens;
     out[2] = stats.accepted;
@@ -8323,54 +8328,115 @@ extern "C" bool vf_ernie55_dspark_ready(const void* handle) noexcept {
     return state.ernie55 && state.model.ernie55->dspark && state.ernie55->dspark_ready();
 }
 
-extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_emit,
-                                      uint32_t plan, uint32_t* out, size_t* count,
-                                      char* error, size_t capacity) noexcept {
-    return vf::call(error, capacity, [&] {
-        vf::precision::check(plan);
-        const auto decode_plan = vf::precision::for_phase(plan, vf::precision::Phase::decode);
-        if (!vf_ernie55_dspark_ready(handle) || max_emit < 1 || !out || !count ||
-            decode_plan != vf::precision::exact || (plan & ~vf::precision::c_ernie55_prefill) != 0) {
-            throw std::invalid_argument("invalid ERNIE 5.5 DSpark step");
+// Verify the history copies or DSpark drafts of one to four lanes in one trunk pass. A lane alone
+// falls back to DSpark. A lane of a wider cohort without a copy runs one row. A step without any
+// draft is a plain batched decode.
+static void ernie55_draft_step(std::span<const vf::CopyBatchLane> lanes, uint32_t plan,
+                               vf::dsv41::CopyBatchStep* out) {
+    using vf::dsv41::MAX_COPY_BATCH_EMIT;
+    vf::precision::check(plan);
+    const auto decode_plan = vf::precision::for_phase(plan, vf::precision::Phase::decode);
+    if (lanes.empty() || lanes.size() > 4 || !lanes[0].session || !out ||
+        decode_plan != vf::precision::exact || (plan & ~vf::precision::c_ernie55_prefill) != 0) {
+        throw std::invalid_argument("invalid ERNIE 5.5 draft step");
+    }
+    const auto& owner = lanes[0].session->model;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto* state = lanes[i].session;
+        if (!state || &state->model != &owner || !vf_ernie55_dspark_ready(state) || lanes[i].max_emit < 1 ||
+            std::any_of(lanes.begin(), lanes.begin() + i,
+                        [&](const auto& earlier) { return earlier.session == state; })) {
+            throw std::invalid_argument("invalid ERNIE 5.5 draft step lane");
         }
-        auto& state = *static_cast<vf::Session*>(handle);
-        auto& session = *state.ernie55;
-        const auto& model = *state.model.ernie55;
-        vf::ernie55_validate(state, {&token, 1}, nullptr, 1);
+        vf::ernie55_validate(*state, {&lanes[i].token, 1}, nullptr, 1);
+    }
+    const auto& model = *owner.ernie55;
+    const bool draft_exact_lanes = (plan & vf::precision::c_ernie55_prefill) == 0;
+    std::array<std::array<int32_t, MAX_COPY_BATCH_EMIT>, 4> tokens{};
+    std::array<int, 4> copied{};
+    std::array<bool, 4> dspark_proposed{};
+    std::vector<vf::ernie55::VerifyLane> verify;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& state = *lanes[i].session;
+        const auto& session = *state.ernie55;
         const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
-        const int draft_limit = std::min({model.config.dspark_block_size, max_emit - 1,
-            capacity_rows - session.position() - 1, vf::ernie55::kDefaultSwaSlack - 1, 7});
-        std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
-        size_t rows = 1;
-        const bool draft_exact_lanes = (plan & vf::precision::c_ernie55_prefill) == 0;
-        if (draft_limit > 0) {
+        const int row_limit = std::min({lanes[i].max_emit - 1, capacity_rows - session.position() - 1,
+                                        vf::ernie55::kDefaultSwaSlack - 1, MAX_COPY_BATCH_EMIT - 1});
+        const int draft_limit = std::min(model.config.dspark_block_size, row_limit);
+        tokens[i][0] = static_cast<int32_t>(lanes[i].token);
+        if (state.history_copy) {
+            copied[i] = state.history_copy->propose(
+                lanes[i].token, session.position(),
+                std::min(draft_limit, vf::ernie55::ernie55_copy_cap(static_cast<int>(lanes.size()))),
+                std::span{tokens[i]}.subspan(1), [&](uint32_t next) { return state.stops(next); });
+        }
+        size_t rows = 1 + static_cast<size_t>(copied[i]);
+        if (lanes.size() == 1 && copied[i] == 0 && draft_limit > 0) {
+            dspark_proposed[i] = true;
             const auto opts = vf::ernie55::dspark_probe_options(draft_limit, draft_exact_lanes);
             const auto draft = vf::ernie55::propose_dspark_block(
                 model.config, *model.dspark, model.embed_tokens, model.lm_head,
                 model.config.use_multimax ? &model.multimax : nullptr,
-                *session.dspark_state, token, opts);
+                *session.dspark_state, lanes[i].token, opts);
             for (const uint32_t next : draft.draft_tokens) {
                 if (rows > static_cast<size_t>(draft_limit) || state.stops(next)) break;
-                tokens[rows++] = static_cast<int32_t>(next);
+                tokens[i][rows++] = static_cast<int32_t>(next);
             }
         }
-        auto& stats = state.ernie55_dspark_stats;
-        if (rows == 1) {
-            std::vector<vf::ernie55::Ernie55Session*> lanes{&session};
-            out[0] = vf::read_scores(vf::ernie55::forward_decode_batch(
-                model, lanes, {tokens.data(), 1}, decode_plan, draft_exact_lanes), {});
-            *count = 1;
-        } else {
-            const auto result = vf::ernie55::forward_dspark_verify(
-                model, session, {tokens.data(), rows}, decode_plan, state.stop_ids, draft_exact_lanes);
-            for (size_t i = 0; i < result.emitted_tokens.size(); ++i) out[i] = result.emitted_tokens[i];
-            *count = result.emitted_tokens.size();
-            stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+        verify.push_back({&*state.ernie55, {tokens[i].data(), rows}, state.stop_ids});
+    }
+    if (std::all_of(verify.begin(), verify.end(), [](const auto& lane) { return lane.tokens.size() == 1; })) {
+        std::array<vf::ernie55::Ernie55Session*, 4> sessions{};
+        std::array<int32_t, 4> inputs{};
+        std::array<uint32_t, 4> next{};
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            sessions[i] = verify[i].session;
+            inputs[i] = tokens[i][0];
         }
-        ++stats.steps;
-        stats.draft_tokens += rows - 1;
-        stats.committed += *count;
+        const auto scores = vf::ernie55::forward_decode_batch(
+            model, {sessions.data(), lanes.size()}, {inputs.data(), lanes.size()}, decode_plan, draft_exact_lanes);
+        vf::read_batch_scores(scores, {next.data(), lanes.size()}, {},
+                              [](const auto&... outputs) { vf::mx::eval(outputs...); },
+                              model.config.vocab_size, "ERNIE 5.5");
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            out[i] = {};
+            out[i].emitted[0] = next[i];
+            out[i].count = 1;
+            lanes[i].session->settle_draft_step(0, verify[i].tokens, 0, 1, dspark_proposed[i]);
+        }
+        return;
+    }
+    const auto results = vf::ernie55::forward_dspark_verify(model, verify, decode_plan, draft_exact_lanes);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& result = results[i];
+        auto& step = out[i];
+        step = {};
+        std::copy(result.emitted_tokens.begin(), result.emitted_tokens.end(), step.emitted.begin());
+        step.count = static_cast<uint32_t>(result.emitted_tokens.size());
+        step.drafted = static_cast<uint32_t>(verify[i].tokens.size() - 1);
+        step.accepted = static_cast<uint32_t>(result.accepted_drafts);
+        lanes[i].session->settle_draft_step(copied[i], verify[i].tokens, result.accepted_drafts, step.count,
+                                            dspark_proposed[i]);
+    }
+}
+
+extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_emit,
+                                      uint32_t plan, uint32_t* out, size_t* count,
+                                      char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!out || !count) throw std::invalid_argument("invalid ERNIE 5.5 DSpark step");
+        const vf::CopyBatchLane lane{static_cast<vf::Session*>(handle), token, max_emit};
+        vf::dsv41::CopyBatchStep step;
+        ernie55_draft_step({&lane, 1}, plan, &step);
+        std::copy_n(step.emitted.begin(), step.count, out);
+        *count = step.count;
     });
+}
+
+extern "C" int vf_ernie55_dspark_batch_step(const vf::CopyBatchLane* lanes, size_t count,
+                                            uint32_t plan, vf::dsv41::CopyBatchStep* out,
+                                            char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] { ernie55_draft_step({lanes, lanes ? count : 0}, plan, out); });
 }
 
 extern "C" void vf_ernie55_dspark_stats(const void* handle, uint64_t* out) noexcept {
@@ -8379,7 +8445,7 @@ extern "C" void vf_ernie55_dspark_stats(const void* handle, uint64_t* out) noexc
     if (!handle) return;
     const auto& state = *static_cast<const vf::Session*>(handle);
     if (!state.ernie55) return;
-    const auto& stats = state.ernie55_dspark_stats;
+    const auto& stats = state.dspark_stats;
     out[0] = stats.steps;
     out[1] = stats.draft_tokens;
     out[2] = stats.accepted;
@@ -10518,8 +10584,8 @@ extern "C" int vf_text_session_snapshot_finish(
         if (importer->inkling2) {
             try {
                 importer->inkling2->finish();
-                if (session.inkling2_copy) {
-                    session.inkling2_copy->restore({tokens, tokens ? static_cast<size_t>(length) : 0},
+                if (session.history_copy) {
+                    session.history_copy->restore({tokens, tokens ? static_cast<size_t>(length) : 0},
                                                    session.inkling2->position());
                 }
             } catch (...) {

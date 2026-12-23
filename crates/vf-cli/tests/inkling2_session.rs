@@ -412,7 +412,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         }
     }
 
-    let cold_copies = cold.inkling2_copy_stats().unwrap();
+    let cold_copies = cold.history_copy_stats().unwrap();
     assert!(cold_copies.steps > 0, "the periodic prompt must produce history copies");
 
     // 2. Reopen SessionCache and restore into W=1 and W=4 TextEngine with DSpark.
@@ -444,7 +444,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         }
     }
     assert_eq!(res_seq, cold_seq, "restored W=1 Inkling2 DSpark must match cold prefill bit-for-bit");
-    assert_eq!(resumed.inkling2_copy_stats().unwrap(), cold_copies, "a restore must rebuild the copy history");
+    assert_eq!(resumed.history_copy_stats().unwrap(), cold_copies, "a restore must rebuild the copy history");
     drop(resumed);
 
     let ragged = model.layout().session_cache_domain(weights, Plan::EXACT, false, true);
@@ -556,13 +556,13 @@ fn inkling2_history_copies_match_plain_decode_when_provided() {
         }
         // Then each lane decodes alone, discards that stretch and decodes it again.
         for (lane, (session, tokens)) in sessions.iter_mut().enumerate() {
-            let cohort = session.inkling2_copy_stats().unwrap().steps;
+            let cohort = session.history_copy_stats().unwrap().steps;
             assert!(width == 1 || cohort > 0, "W={width} lane {lane} copied nothing in the cohort");
             let id = session.savepoint().unwrap();
             let kept = tokens.len();
             copy_alone(session, tokens, ALONE);
             assert_eq!(*tokens, expected[lane], "W={width} lane {lane}");
-            let alone = session.inkling2_copy_stats().unwrap().steps;
+            let alone = session.history_copy_stats().unwrap().steps;
             assert!(alone > cohort, "W={width} lane {lane} copied nothing alone");
             session.rollback(id).unwrap();
             tokens.truncate(kept);
@@ -645,7 +645,7 @@ fn inkling2_cli_prompt_context_cache_round_trip_when_provided() {
     assert_eq!(restore["text"], save["text"]);
     assert!(save["dspark"]["steps"].as_u64().unwrap_or(0) > 0);
     assert_eq!(restore["dspark"], save["dspark"]);
-    assert_eq!(restore["inkling2_copy"], save["inkling2_copy"]);
+    assert_eq!(restore["history_copy"], save["history_copy"]);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
@@ -682,7 +682,7 @@ fn inkling2_copy_switch_keeps_cli_tokens_when_provided() {
         let [row, summary] = rows.as_slice() else { panic!("expected one request and one summary: {rows:?}") };
         // The summary leaves the copy counters out of a run without copy steps.
         let steps = |name: &str| summary[name]["steps"].as_u64().unwrap_or(0);
-        (row["token_ids"].as_array().unwrap().clone(), steps("inkling2_copy"), steps("dspark"))
+        (row["token_ids"].as_array().unwrap().clone(), steps("history_copy"), steps("dspark"))
     };
     let (copied, copy_steps, _) = run("1");
     let (drafted, off_copy_steps, off_dspark_steps) = run("0");

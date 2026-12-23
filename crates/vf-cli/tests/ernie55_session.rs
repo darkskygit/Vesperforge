@@ -7,8 +7,7 @@ use vesperforge::{
     ernie55_loader::estimate_memory_bytes,
     grammar::{Grammar, GrammarSpec, Vocabulary},
     load_policy::{
-        Checkpoint, EnvKnobs, LoadPolicyInput, ModelLoad, ernie55_lane_memory, ernie55_weight_bytes,
-        resolve,
+        Checkpoint, EnvKnobs, LoadPolicyInput, ModelLoad, ernie55_lane_memory, ernie55_weight_bytes, resolve,
     },
     precision::{ModelKind, Plan, PrecisionMode, auto_plan_for, resolve as resolve_plan},
     protocol::{ReplaySegKind, StopReason},
@@ -18,6 +17,28 @@ use vesperforge::{
 
 #[path = "../../../tests/support/ernie55.rs"]
 mod fixture;
+
+#[test]
+fn dspark_lane_reserves_copy_history_only_when_copying_is_on() {
+    const CHILD: &str = "VESPERFORGE_TEST_ERNIE55_LANE";
+    if std::env::var_os(CHILD).is_some() {
+        eprintln!("lane bytes {}", ernie55_lane_memory(true).0 - ernie55_lane_memory(false).0);
+        return;
+    }
+    // The three DSpark rings take 1,327,104 bytes and the copy history takes 4 MiB.
+    for (copy, expected) in [("1", 5_521_408), ("0", 1_327_104)] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dspark_lane_reserves_copy_history_only_when_copying_is_on", "--nocapture"])
+            .env(CHILD, "1")
+            .env("VESPERFORGE_COPY_DRAFT", copy)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let bytes = stderr.lines().find_map(|line| line.strip_prefix("lane bytes ")).expect("child result");
+        assert_eq!(bytes.parse::<u64>().unwrap(), expected, "VESPERFORGE_COPY_DRAFT={copy}");
+    }
+}
 
 #[test]
 fn cli_dry_run_selects_ernie_and_preserves_literal_reasoning_tags() {

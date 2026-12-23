@@ -5,10 +5,12 @@
 #include "ernie55_dspark.hpp"
 #include "precision.hpp"
 
+#include <algorithm>
 #include <map>
 #include <span>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace vf::ernie55 {
 
@@ -95,10 +97,23 @@ Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillL
 Array forward_decode_batch(const Ernie55Model& model, std::span<Ernie55Session* const> sessions,
                            std::span<const int32_t> tokens, precision::Plan plan = precision::exact,
                            bool draft_exact_lanes = true);
-DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Session& session,
-                                         std::span<const int32_t> tokens,
-                                         precision::Plan plan = precision::exact,
-                                         std::span<const uint32_t> stop_ids = {},
-                                         bool draft_exact_lanes = true);
+
+// Drafts one lane can copy from its history. The FP8 projections read each weight once for up to
+// eight rows, and a cohort of nine to 15 rows costs over three times a step without drafts.
+inline constexpr int ernie55_copy_cap(int active_lanes) noexcept {
+    return 8 / std::max(1, active_lanes) - 1;
+}
+
+struct VerifyLane {
+    Ernie55Session* session;
+    std::span<const int32_t> tokens;  // The current token and its drafts.
+    std::span<const uint32_t> stop_ids = {};
+};
+
+// Verify the drafts of one to four sessions in one trunk pass and keep each accepted prefix.
+std::vector<DsparkVerifyResult> forward_dspark_verify(const Ernie55Model& model,
+                                                      std::span<const VerifyLane> lanes,
+                                                      precision::Plan plan = precision::exact,
+                                                      bool draft_exact_lanes = true);
 
 }  // namespace vf::ernie55
