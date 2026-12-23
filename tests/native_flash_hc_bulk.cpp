@@ -69,12 +69,17 @@ std::unordered_set<const void*> poison_bf16_pool(const vf::mx::Shape& shape, int
     namespace mx = vf::mx;
     mx::synchronize();
     mx::clear_cache();
+    size_t elems = 1;
+    for (const int dim : shape) {
+        elems *= static_cast<size_t>(dim);
+    }
+    std::vector<uint16_t> host(elems, uint16_t{0x7fc0u});
     std::unordered_set<const void*> addrs;
     {
         std::vector<vf::Array> junk;
-        junk.reserve(count);
+        junk.reserve(static_cast<size_t>(count));
         for (int i = 0; i < count; ++i) {
-            auto buf = mx::view(mx::full(shape, uint16_t{0x7fc0u}, mx::uint16), mx::bfloat16);
+            auto buf = mx::view(vf::Array(host.data(), shape, mx::uint16), mx::bfloat16);
             mx::eval(buf);
             addrs.insert(buf.data<void>());
             junk.push_back(std::move(buf));
@@ -102,8 +107,27 @@ bool check_up_mix() {
         const auto input = sample({rows, rank}, 9443, 0.4f);
         const auto normed = sample({rows, 4 * hidden}, 8269, 1.f);
         const auto weight = sample({4 * hidden, rank}, 5051, 0.05f);
-        for (int bits : {4, 8}) {
-            for (int group : {32, 64}) {
+        for (int bits : {4, 5, 6, 8}) {
+            for (int group : {32, 64, 128}) {
+                if (rank % group != 0) {
+                    // Reject non-divisible group sizes such as H=2560 rank=320 with g128.
+                    if (hc::up_mix_qualified(hidden, group, bits, hc::mix_mode(hidden))) {
+                        std::cerr << "up_mix_qualified accepted non-divisible group size\n";
+                        return false;
+                    }
+                    vf::Weights bad;
+                    bad.overrides.emplace("up", vf::Quant{group, bits});
+                    bad.tensors.emplace("up.weight", mx::zeros({4 * hidden, rank * bits / 32}, mx::uint32));
+                    bad.tensors.emplace("up.scales", mx::zeros({4 * hidden, rank / group}, mx::bfloat16));
+                    bad.tensors.emplace("up.biases", mx::zeros({4 * hidden, rank / group}, mx::bfloat16));
+                    const auto before = hc::mix_calls;
+                    const auto declined = hc::project_up_mix(bad, "up", input, normed);
+                    if (declined.has_value() || hc::mix_calls != before) {
+                        std::cerr << "up_mix non-divisible group size did not decline\n";
+                        return false;
+                    }
+                    continue;
+                }
                 const auto packed = mx::quantize(weight, group, bits);
                 vf::Weights weights;
                 weights.overrides.emplace("up", vf::Quant{group, bits});
@@ -135,10 +159,10 @@ bool check_up_mix() {
         constexpr int hidden = 2048;
         constexpr int rank = 256;
         const auto weight = sample({4 * hidden, rank}, 5099, 0.05f);
-        const auto packed = mx::quantize(weight, 32, 4);
+        const auto packed = mx::quantize(weight, 128, 5);
         mx::eval(packed);
         vf::Weights weights;
-        weights.overrides.emplace("up", vf::Quant{32, 4});
+        weights.overrides.emplace("up", vf::Quant{128, 5});
         weights.tensors.emplace("up.weight", packed[0]);
         weights.tensors.emplace("up.scales", packed[1]);
         weights.tensors.emplace("up.biases", packed[2]);
@@ -176,26 +200,36 @@ bool check_up_mix() {
             }
         }
 
-        // Unevaluated lazy slice parity against the raw view reference.
+        // Unevaluated column-strided non-contiguous lazy slice parity against an independent reference view.
         {
-            const auto pad_in = sample({rows, rank + 32}, 5110, 0.4f);
-            const auto pad_norm = sample({rows, 4 * hidden + 32}, 5111, 1.f);
+            const auto pad_in = sample({rows, rank * 2}, 5110, 0.4f);
+            const auto pad_norm = sample({rows, 4 * hidden * 2}, 5111, 1.f);
             mx::eval(pad_in, pad_norm);
-            const auto lazy_in = mx::slice(pad_in, {0, 0}, {rows, rank});
-            const auto lazy_norm = mx::slice(pad_norm, {0, 0}, {rows, 4 * hidden});
-            if (lazy_in.is_available() || lazy_norm.is_available()) {
+            const auto lazy_in = mx::slice(pad_in, {0, 0}, {rows, rank * 2}, {1, 2});
+            const auto lazy_norm = mx::slice(pad_norm, {0, 0}, {rows, 4 * hidden * 2}, {1, 2});
+            const auto ref_in = mx::slice(pad_in, {0, 0}, {rows, rank * 2}, {1, 2});
+            const auto ref_norm = mx::slice(pad_norm, {0, 0}, {rows, 4 * hidden * 2}, {1, 2});
+            if (lazy_in.is_available() || lazy_norm.is_available() ||
+                ref_in.is_available() || ref_norm.is_available()) {
                 std::cerr << "expected unevaluated lazy slice inputs for up_mix\n";
                 return false;
             }
-            const auto up = weights.linear(lazy_in, "up");
-            const auto expected = hc::reference_mix_up_mean(up, lazy_norm);
+            const auto before = hc::mix_calls;
             const auto fused = hc::project_up_mix(weights, "up", lazy_in, lazy_norm);
-            if (nax != fused.has_value()) {
+            if (nax != fused.has_value() || hc::mix_calls != before + (nax ? 1u : 0u)) {
                 std::cerr << "up_mix lazy slice dispatch mismatch\n";
                 return false;
             }
+            const auto up = weights.linear(ref_in, "up");
+            const auto expected = hc::reference_mix_up_mean(up, ref_norm);
             if (fused && !memcmp_equal(*fused, expected)) {
                 std::cerr << "up_mix lazy slice parity mismatch\n";
+                return false;
+            }
+            mx::eval(lazy_in, lazy_norm, ref_in, ref_norm);
+            if (lazy_in.flags().row_contiguous || lazy_norm.flags().row_contiguous ||
+                ref_in.flags().row_contiguous || ref_norm.flags().row_contiguous) {
+                std::cerr << "expected non-contiguous column-strided slice flags for up_mix\n";
                 return false;
             }
         }
@@ -355,7 +389,7 @@ bool check_up_mix() {
                         return false;
                     }
                 }
-                std::cout << "{\"up_mix_b4_g32_peak_drop_mib\":" << drop_mib
+                std::cout << "{\"up_mix_b5_g128_peak_drop_mib\":" << drop_mib
                           << ",\"group_calls\":" << group_calls << "}\n";
             }
         }

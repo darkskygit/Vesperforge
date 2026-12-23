@@ -16,12 +16,15 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/sysctl.h>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -112,8 +115,265 @@ Array tokens_of(int rows, int hidden) {
 }
 
 bool same_bits(const Array& a, const Array& b) {
-    return a.shape() == b.shape() &&
-           mx::array_equal(mx::view(a, mx::uint16), mx::view(b, mx::uint16)).item<bool>();
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    auto lhs = mx::contiguous(a);
+    auto rhs = mx::contiguous(b);
+    mx::eval(lhs, rhs);
+    mx::synchronize();
+    return std::memcmp(lhs.data<uint8_t>(), rhs.data<uint8_t>(), lhs.nbytes()) == 0;
+}
+
+struct ScopedEnv {
+    const char* name;
+    bool had_prev = false;
+    std::string prev;
+
+    ScopedEnv(const char* key, const char* value) : name(key) {
+        if (const char* old = std::getenv(name)) {
+            had_prev = true;
+            prev = old;
+        }
+        setenv(name, value, 1);
+    }
+
+    ~ScopedEnv() {
+        if (had_prev) {
+            setenv(name, prev.c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+};
+
+struct ScopedDevice {
+    mx::Device prev;
+    explicit ScopedDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+    ~ScopedDevice() { mx::set_default_device(prev); }
+};
+
+std::array<Array, 3> pack_quant(int experts, int n, int k, int group, int bits, uint32_t basis) {
+    const int packed_words = k * bits / 32;
+    auto words = mx::arange(experts * n * packed_words, mx::uint32);
+    words = mx::add(mx::multiply(words, Array(1664525u)), Array(basis));
+    auto groups = mx::astype(mx::remainder(mx::arange(experts * n * (k / group), mx::int32), Array(31)),
+                             mx::float32);
+    auto scale = mx::multiply(mx::add(groups, Array(1.0f)), Array(0.002f));
+    auto bias = mx::multiply(scale, Array(-7.5f));
+    std::array<Array, 3> out{
+        mx::reshape(words, {experts, n, packed_words}),
+        mx::reshape(mx::astype(scale, mx::bfloat16), {experts, n, k / group}),
+        mx::reshape(mx::astype(bias, mx::bfloat16), {experts, n, k / group})
+    };
+    mx::eval(out[0], out[1], out[2]);
+    return out;
+}
+
+Array isolated_extreme_bf16(int rows, int cols, uint16_t fill_bits, int stride) {
+    constexpr std::array<uint16_t, 7> extremes{
+        0x0000u, 0x8000u, 0x7f80u, 0xff80u, 0x7fc0u, 0x0001u, 0x7f7fu
+    };
+    std::vector<uint16_t> host(static_cast<size_t>(rows) * static_cast<size_t>(cols), fill_bits);
+    for (int r = 0; r < static_cast<int>(extremes.size()) && r < rows; ++r) {
+        host[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>((r * stride) % cols)] =
+            extremes[static_cast<size_t>(r)];
+    }
+    auto out = mx::view(Array(host.data(), {rows, cols}, mx::uint16), mx::bfloat16);
+    mx::eval(out);
+    return out;
+}
+
+std::unordered_set<const void*> poison_bf16_pool(const mx::Shape& shape, int count = 8) {
+    mx::synchronize();
+    mx::clear_cache();
+    size_t elems = 1;
+    for (const int dim : shape) {
+        elems *= static_cast<size_t>(dim);
+    }
+    std::vector<uint16_t> host(elems, uint16_t{0x7fc0u});
+    std::unordered_set<const void*> addrs;
+    {
+        std::vector<Array> junk;
+        junk.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            auto buf = mx::view(Array(host.data(), shape, mx::uint16), mx::bfloat16);
+            mx::eval(buf);
+            addrs.insert(buf.data<void>());
+            junk.push_back(std::move(buf));
+        }
+        mx::synchronize();
+    }
+    mx::synchronize();
+    return addrs;
+}
+
+int verify_quant_guards() {
+    namespace fp = vf::flash_prefill_moe;
+    constexpr int experts = 8;
+    constexpr int token_rows = 97;
+    constexpr std::array counts{0, 65, 31, 67, 1, 13, 120, 4};
+    std::vector<uint32_t> route_vec;
+    std::vector<uint32_t> row_vec;
+    for (uint32_t e = 0; e < counts.size(); ++e) {
+        for (int n = 0; n < counts[e]; ++n) {
+            route_vec.push_back(e);
+            row_vec.push_back(static_cast<uint32_t>((route_vec.size() * 37 + 9) % token_rows));
+        }
+    }
+    for (uint32_t r = 0; r < 8 && r < row_vec.size(); ++r) {
+        row_vec[r] = r;
+    }
+    const mx::Shape route_shape{static_cast<int>(route_vec.size())};
+    const Array ids(route_vec.data(), route_shape, mx::uint32);
+    const Array row_map(row_vec.data(), route_shape, mx::uint32);
+    mx::eval(ids, row_map);
+
+    int checked = 0;
+    for (const auto& g : geometries) {
+        const auto x = tokens_of(token_rows, g.hidden);
+        mx::eval(x);
+        for (const int bits : {4, 5, 6, 8}) {
+            for (const int group : {32, 64, 128}) {
+                const auto gw = pack_quant(experts, g.inner, g.hidden, group, bits, 33253u);
+                const auto uw = pack_quant(experts, g.inner, g.hidden, group, bits, 1013904223u);
+                vf::Weights weights;
+                weights.overrides.emplace("moe.gate_proj", vf::Quant{group, bits});
+                weights.overrides.emplace("moe.up_proj", vf::Quant{group, bits});
+                weights.tensors.emplace("moe.gate_proj.weight", gw[0]);
+                weights.tensors.emplace("moe.gate_proj.scales", gw[1]);
+                weights.tensors.emplace("moe.gate_proj.biases", gw[2]);
+                weights.tensors.emplace("moe.up_proj.weight", uw[0]);
+                weights.tensors.emplace("moe.up_proj.scales", uw[1]);
+                weights.tensors.emplace("moe.up_proj.biases", uw[2]);
+
+                const auto calls_before = fp::usage.calls;
+                const auto got = fp::activate(weights, "moe", x, ids, row_map);
+                check(got.has_value() && fp::usage.calls == calls_before + 1,
+                      "activate did not dispatch supported quant geometry");
+                const fp::Packed pg{gw[0], gw[1], gw[2]};
+                const fp::Packed pu{uw[0], uw[1], uw[2]};
+                const auto expected = fp::reference(x, pg, pu, ids, row_map, {}, group, bits);
+                check(same_bits(*got, expected), "activate quant parity mismatch");
+                ++checked;
+            }
+        }
+    }
+
+    // Check env switch, CPU fallback, invalid quant guards, extremes, lazy slice and qNaN pool reuse.
+    const auto& g = geometries[0];
+    constexpr int group = 64;
+    constexpr int bits = 6;
+    const auto gw = pack_quant(experts, g.inner, g.hidden, group, bits, 33253u);
+    const auto uw = pack_quant(experts, g.inner, g.hidden, group, bits, 1013904223u);
+    vf::Weights weights;
+    weights.overrides.emplace("moe.gate_proj", vf::Quant{group, bits});
+    weights.overrides.emplace("moe.up_proj", vf::Quant{group, bits});
+    weights.tensors.emplace("moe.gate_proj.weight", gw[0]);
+    weights.tensors.emplace("moe.gate_proj.scales", gw[1]);
+    weights.tensors.emplace("moe.gate_proj.biases", gw[2]);
+    weights.tensors.emplace("moe.up_proj.weight", uw[0]);
+    weights.tensors.emplace("moe.up_proj.scales", uw[1]);
+    weights.tensors.emplace("moe.up_proj.biases", uw[2]);
+    const fp::Packed pg{gw[0], gw[1], gw[2]};
+    const fp::Packed pu{uw[0], uw[1], uw[2]};
+    const auto x = tokens_of(token_rows, g.hidden);
+    mx::eval(x);
+
+    {
+        ScopedEnv off("VESPERFORGE_FLASH_PREFILL_GATE_UP", "0");
+        const auto before = fp::usage.calls;
+        check(!fp::activate(weights, "moe", x, ids, row_map).has_value() && fp::usage.calls == before,
+              "activate env disable did not decline");
+    }
+    {
+        ScopedDevice cpu(mx::Device::cpu);
+        const auto before = fp::usage.calls;
+        check(!fp::activate(weights, "moe", x, ids, row_map).has_value() && fp::usage.calls == before,
+              "activate CPU fallback did not decline");
+    }
+    {
+        const auto gw3 = pack_quant(experts, g.inner, g.hidden, 64, 3, 33253u);
+        const auto uw3 = pack_quant(experts, g.inner, g.hidden, 64, 3, 1013904223u);
+        vf::Weights bad3;
+        bad3.overrides.emplace("moe.gate_proj", vf::Quant{64, 3});
+        bad3.overrides.emplace("moe.up_proj", vf::Quant{64, 3});
+        bad3.tensors.emplace("moe.gate_proj.weight", gw3[0]);
+        bad3.tensors.emplace("moe.gate_proj.scales", gw3[1]);
+        bad3.tensors.emplace("moe.gate_proj.biases", gw3[2]);
+        bad3.tensors.emplace("moe.up_proj.weight", uw3[0]);
+        bad3.tensors.emplace("moe.up_proj.scales", uw3[1]);
+        bad3.tensors.emplace("moe.up_proj.biases", uw3[2]);
+        const auto before = fp::usage.calls;
+        const auto declined = fp::activate(bad3, "moe", x, ids, row_map);
+        check(!declined.has_value() && fp::usage.calls == before,
+              "activate unsupported bit width did not decline");
+    }
+    {
+        weights.overrides["moe.up_proj"] = vf::Quant{32, bits};
+        const auto before = fp::usage.calls;
+        const auto declined = fp::activate(weights, "moe", x, ids, row_map);
+        weights.overrides["moe.up_proj"] = vf::Quant{group, bits};
+        check(!declined.has_value() && fp::usage.calls == before,
+              "activate mismatched group size did not decline");
+    }
+
+    // Isolated per-row extremes including 0x7f7f, negative zero and subnormal 0x0001.
+    {
+        const auto ext_x = isolated_extreme_bf16(token_rows, g.hidden, 0x3e80u, 7);
+        const auto before = fp::usage.calls;
+        const auto got = fp::activate(weights, "moe", ext_x, ids, row_map);
+        check(got.has_value() && fp::usage.calls == before + 1, "activate extreme dispatch failed");
+        const auto expected = fp::reference(ext_x, pg, pu, ids, row_map, {}, group, bits);
+        check(same_bits(*got, expected), "activate extreme parity mismatch");
+    }
+
+    // Column-strided non-contiguous lazy slice with an independent unevaluated reference view.
+    {
+        const auto pad_x = tokens_of(token_rows, g.hidden * 2);
+        mx::eval(pad_x);
+        const auto lazy_fused = mx::slice(pad_x, {0, 0}, {token_rows, g.hidden * 2}, {1, 2});
+        const auto lazy_ref = mx::slice(pad_x, {0, 0}, {token_rows, g.hidden * 2}, {1, 2});
+        check(!lazy_fused.is_available() && !lazy_ref.is_available(),
+              "expected unevaluated lazy slice views for activate");
+        const auto before = fp::usage.calls;
+        const auto got = fp::activate(weights, "moe", lazy_fused, ids, row_map);
+        check(got.has_value() && fp::usage.calls == before + 1, "activate lazy slice dispatch failed");
+        const auto expected = fp::reference(lazy_ref, pg, pu, ids, row_map, {}, group, bits);
+        check(same_bits(*got, expected), "activate lazy slice parity mismatch");
+        check(!lazy_fused.flags().row_contiguous && !lazy_ref.flags().row_contiguous,
+              "expected non-contiguous column-strided slice flags after eval");
+
+        const auto strided_x = mx::slice(pad_x, {0, 0}, {token_rows, g.hidden * 2}, {1, 2});
+        mx::eval(strided_x);
+        check(!strided_x.flags().row_contiguous, "expected non-contiguous strided input before activate");
+        const auto before_s = fp::usage.calls;
+        const auto got_s = fp::activate(weights, "moe", strided_x, ids, row_map);
+        check(got_s.has_value() && fp::usage.calls == before_s + 1, "activate strided dispatch failed");
+        check(same_bits(*got_s, expected), "activate strided parity mismatch");
+    }
+
+    // Physical qNaN buffer pool poisoning reuse check with cache enabled.
+    {
+        const auto expected = fp::reference(x, pg, pu, ids, row_map, {}, group, bits);
+        mx::eval(expected);
+        const auto prev_limit = mx::set_cache_limit(256ull << 20);
+        const auto poisoned = poison_bf16_pool({static_cast<int>(route_vec.size()), 1, g.inner});
+        const auto got = fp::activate(weights, "moe", x, ids, row_map);
+        check(got.has_value(), "activate qNaN pool reuse declined");
+        mx::eval(*got);
+        mx::synchronize();
+        const bool reused = poisoned.contains(got->data<void>());
+        const bool exact = same_bits(*got, expected);
+        mx::set_cache_limit(prev_limit);
+        check(reused && exact, "activate qNaN pool reuse verification failed");
+    }
+
+    std::cout << "{\"split_gate_up_bits_exact\":true,\"quant_cases\":" << checked
+              << ",\"routed_rows\":" << route_vec.size() << "}\n";
+    return 0;
 }
 
 // A request never probes: a lookup of a pair without a verdict, or of a pair that differs from a
@@ -281,10 +541,11 @@ int main(int argc, char** argv) {
         }
         const bool nax = mx::metal::is_nax_available();
         if (mode == "--verify") {
-            const bool exact = nax && vf::flash_prefill_moe::exact_probe(mx::new_stream(mx::Device::gpu));
-            std::cout << "{\"split_gate_up_bits_exact\":" << (exact ? "true" : "false")
-                      << ",\"routed_rows\":301}\n";
-            return exact ? 0 : 1;
+            if (!nax) {
+                std::cerr << "this mode needs a GPU with NAX\n";
+                return 1;
+            }
+            return verify_quant_guards();
         }
         if (mode == "--verify-rows" || mode == "--bench-skew") {
             if (!nax) {

@@ -7,7 +7,9 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <string_view>
+#include <unordered_map>
 
 namespace vf::flash_hc_bulk {
 
@@ -429,14 +431,29 @@ inline bool up_mix_probe(int h, int rank, int group_size, int mode, int bits = 8
     }
 }
 
-template <int Group, int Bits = 8>
-inline bool up_mix_qualified(int h, int mode) {
-    if (h == 2048) {
-        static const bool narrow = up_mix_probe(2048, 256, Group, mode, Bits);
-        return narrow;
+inline bool up_mix_qualified(int h, int group_size, int bits, int mode) {
+    const int rank = h / 8;
+    if (!supported_hidden(h) || mode == 0 || mode != mix_mode(h) ||
+        (bits != 4 && bits != 5 && bits != 6 && bits != 8) ||
+        (group_size != 32 && group_size != 64 && group_size != 128) ||
+        rank % group_size != 0 || (rank * bits) % 32 != 0) {
+        return false;
     }
-    static const bool wide = up_mix_probe(2560, 320, Group, mode, Bits);
-    return wide;
+    static std::mutex mutex;
+    static std::unordered_map<uint64_t, bool> cache;
+    const uint64_t key = (static_cast<uint64_t>(h) << 32) |
+                         (static_cast<uint64_t>(group_size) << 16) |
+                         (static_cast<uint64_t>(bits) << 8) |
+                         static_cast<uint64_t>(mode);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            return it->second;
+        }
+    }
+    const bool verdict = up_mix_probe(h, rank, group_size, mode, bits);
+    std::lock_guard<std::mutex> lock(mutex);
+    return cache.emplace(key, verdict).first->second;
 }
 
 inline bool up_mix_dense_probe(int h, int rank, int mode) {
@@ -516,8 +533,10 @@ inline std::optional<Array> project_up_mix(const Weights& weights, const std::st
         return flash_hc_nax::up_mix_dense(input, normed, weight, mode);
     }
     const auto q = weights.quant(prefix);
-    if ((q.bits != 4 && q.bits != 8) || (q.group_size != 32 && q.group_size != 64) ||
-        !weights.has(prefix + ".biases")) {
+    if ((q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
+        (q.group_size != 32 && q.group_size != 64 && q.group_size != 128) ||
+        rank % q.group_size != 0 || (rank * q.bits) % 32 != 0 ||
+        !weights.has(prefix + ".weight") || !weights.has(prefix + ".biases")) {
         return std::nullopt;
     }
     const auto& weight = weights.get(prefix + ".weight");
@@ -531,13 +550,7 @@ inline std::optional<Array> project_up_mix(const Weights& weights, const std::st
         return std::nullopt;
     }
     const int mode = mix_mode(h);
-    if (!mode) {
-        return std::nullopt;
-    }
-    const bool qualified = q.bits == 4
-        ? (q.group_size == 32 ? up_mix_qualified<32, 4>(h, mode) : up_mix_qualified<64, 4>(h, mode))
-        : (q.group_size == 32 ? up_mix_qualified<32, 8>(h, mode) : up_mix_qualified<64, 8>(h, mode));
-    if (!qualified) {
+    if (!mode || !up_mix_qualified(h, q.group_size, q.bits, mode)) {
         return std::nullopt;
     }
     ++mix_calls;

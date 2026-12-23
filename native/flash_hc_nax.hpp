@@ -90,12 +90,29 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
                             for (short j = 0; j < 4; ++j) {
                                 right.frag_at(n, kk)[h * 4 + j] = T(s * float(q[j]) + b);
                             }
-                        } else {
+                        } else if constexpr (BITS == 4) {
                             const auto packed = reinterpret_cast<const device ushort*>(weight);
                             const ushort q = packed[(size_t(c) * size_t(K) + size_t(v)) / 4];
                             for (short j = 0; j < 4; ++j) {
                                 const uint nib = (q >> (j * 4)) & 0xFu;
                                 right.frag_at(n, kk)[h * 4 + j] = T(s * float(nib) + b);
+                            }
+                        } else {
+                            const auto packed = reinterpret_cast<const device uint*>(weight);
+                            const size_t row_words = (size_t(K) * size_t(BITS)) / 32;
+                            const device uint* row_ptr = packed + size_t(c) * row_words;
+                            const uint base_bit = uint(v) * uint(BITS);
+                            const uint word = base_bit >> 5;
+                            const uint shift = base_bit & 31u;
+                            const uint64_t lo = uint64_t(row_ptr[word]);
+                            const uint64_t hi = (shift + 4u * uint(BITS) > 32u)
+                                ? uint64_t(row_ptr[word + 1]) : 0ull;
+                            uint64_t bits64 = (lo >> shift) | (hi << (32u - shift));
+                            constexpr uint mask = (1u << BITS) - 1u;
+                            for (short j = 0; j < 4; ++j) {
+                                const uint q = uint(bits64) & mask;
+                                bits64 >>= BITS;
+                                right.frag_at(n, kk)[h * 4 + j] = T(s * float(q) + b);
                             }
                         }
                     }

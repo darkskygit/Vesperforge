@@ -251,13 +251,13 @@ struct TileLoader {
         row(short(lid / G::kTPR)),
         col(short((lid % G::kTPR) * kVPT)) {
     const size_t w_off = PAIR ? size_t(pair_row(row, half_n)) : size_t(row);
-    src = (const device uint32_t*)(w_tile + w_off * (K * kBits / 8) +
-                                   col * kBits / 8);
-    q.advance(w_off * (K / Q::kGroup));
+    src = (const device uint32_t*)(w_tile + w_off * (size_t(K) * size_t(kBits) / 8) +
+                                   size_t(col) * size_t(kBits) / 8);
+    q.advance(w_off * size_t(K / Q::kGroup));
   }
 
   METAL_FUNC void fetch(const int kb) thread {
-    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    const device uint32_t* ptr = src + size_t(kb) * (size_t(G::kBK) * size_t(kBits) / 32);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kWords; i++) {
       raw[i] = ptr[i];
@@ -269,10 +269,10 @@ struct TileLoader {
   }
 
   METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    const device uint32_t* ptr = src + size_t(kb) * (size_t(G::kBK) * size_t(kBits) / 32);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kWords; i++) {
-      if (col + i * kPer < k_valid) {
+      if (col + (i * 32) / kBits < k_valid) {
         raw[i] = ptr[i];
       }
     }
@@ -287,15 +287,15 @@ struct TileLoader {
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    if constexpr (kBits == 3) {
+    if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
         if (col + i < k_valid) {
-          const short bit = i * 3;
+          const short bit = i * kBits;
           const short word = bit / 32;
           const short shift = bit % 32;
           uint32_t code = raw[word] >> shift;
-          if (shift > 29 && word + 1 < kWords) {
+          if (shift > 32 - kBits && word + 1 < kWords) {
             code |= raw[word + 1] << (32 - shift);
           }
           dst[i] = Q::dq(p[i / kGV], code & kMask);
@@ -367,7 +367,7 @@ METAL_FUNC void gather_db(
   const uint32_t expert = desc.y;
   const int tile_rows = int(desc.z);
 
-  const int K_w = K * Q::kBits / 8;
+  const size_t K_w = size_t(K) * size_t(Q::kBits) / 8;
   const int K_g = K / Q::kGroup;
   const int K_it = K / G::kBK;
   const int half_n = N / 2;
