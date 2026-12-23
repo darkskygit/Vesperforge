@@ -7,6 +7,7 @@
 // online softmax with zero score materialization in DRAM.
 
 #include "stream_sync.hpp"
+#include "bailing_kda.hpp"
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
 
@@ -14,9 +15,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -24,6 +27,15 @@
 #include <vector>
 
 namespace vf::bailing {
+
+inline std::atomic<uint64_t>& bailing_mla_flash_post_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_mla_flash_post_dispatch_count() {
+    return bailing_mla_flash_post_dispatch_counter().load(std::memory_order_relaxed);
+}
 
 inline bool mla_prefill_flash_supported(int nope_dim, int rope_dim, int v_dim) {
     return nope_dim == 128 && rope_dim == 64 && v_dim == 128 &&
@@ -632,10 +644,82 @@ inline std::vector<Array> flash_mla_page_step(const Array& q_nope_h, const Array
 
 }  // namespace mla_prefill_detail
 
+// Fuses inverse-l scaling, head-wise sigmoid gate, [H, M, D] to [M, H*D]
+// transpose, and BF16 cast into a single pass over memory.
+inline Array mla_flash_post_metal(const Array& o_run, const Array& l_run,
+                                  const Array& g_gate) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mla_flash_post_bf16",
+        {"o_in", "l_in", "g_in"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint d_vec = thread_position_in_threadgroup.x;
+        const uint m = threadgroup_position_in_grid.x;
+        const uint h = threadgroup_position_in_grid.y;
+        const uint H = uint(o_in_shape[0]);
+        const uint M = uint(o_in_shape[1]);
+        const uint D = uint(o_in_shape[2]);
+        const uint col = d_vec * 4u;
+        if (m >= M || h >= H || col >= D) return;
+
+        const float l = l_in[size_t(h) * size_t(M) + size_t(m)];
+        const float inv_l = (l > 0.0f) ? metal::precise::divide(1.0f, l) : 0.0f;
+        const float g = g_in[size_t(m) * size_t(H) + size_t(h)];
+        const float sc = inv_l * g;
+
+        const size_t src = (size_t(h) * size_t(M) + size_t(m)) * size_t(D) + size_t(col);
+        const size_t dst = (size_t(m) * size_t(H) + size_t(h)) * size_t(D) + size_t(col);
+        const float4 ov = *(const device packed_float4*)(o_in + src);
+        const float4 y = ov * sc;
+        *(device packed_bfloat4*)(out + dst) =
+            packed_bfloat4(bfloat16_t(y.x), bfloat16_t(y.y), bfloat16_t(y.z), bfloat16_t(y.w));
+        )metal");
+
+    const int num_heads = o_run.shape(0);
+    const int seq_q = o_run.shape(1);
+    const int v_dim = o_run.shape(2);
+    const int d_vecs = v_dim / 4;
+    Array o_c = mx::contiguous(o_run);
+    Array l_c = mx::contiguous(l_run);
+    Array g_c = mx::contiguous(g_gate.dtype() == mx::float32 ? g_gate : mx::astype(g_gate, mx::float32));
+    bailing_mla_flash_post_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel({o_c, l_c, g_c}, {{seq_q, num_heads * v_dim}}, {mx::bfloat16},
+                  {seq_q * d_vecs, num_heads, 1}, {d_vecs, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+inline Array mla_flash_post(const Array& o_run, const Array& l_run,
+                            const Array& g_gate) {
+    const int num_heads = o_run.ndim() == 3 ? o_run.shape(0) : 0;
+    const int seq_q = o_run.ndim() == 3 ? o_run.shape(1) : 0;
+    const int v_dim = o_run.ndim() == 3 ? o_run.shape(2) : 0;
+    if (bailing_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        o_run.ndim() == 3 && l_run.ndim() == 2 && g_gate.ndim() == 2 &&
+        l_run.shape(0) == num_heads && l_run.shape(1) == seq_q &&
+        g_gate.shape(0) == seq_q && g_gate.shape(1) == num_heads &&
+        o_run.dtype() == mx::float32 && l_run.dtype() == mx::float32 &&
+        num_heads > 0 && seq_q > 0 &&
+        static_cast<size_t>(num_heads) * static_cast<size_t>(seq_q) >= 8 &&
+        v_dim >= 8 && (v_dim % 4) == 0 && (v_dim / 4) <= 256 &&
+        static_cast<size_t>(seq_q) * static_cast<size_t>(v_dim / 4) <=
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return mla_flash_post_metal(o_run, l_run, g_gate);
+    }
+    Array inv_l = mx::where(mx::greater(l_run, Array(0.0f)), mx::reciprocal(l_run), Array(0.0f));
+    Array g_h = mx::transpose(
+        g_gate.dtype() == mx::float32 ? g_gate : mx::astype(g_gate, mx::float32), {1, 0});
+    Array scale_h = mx::expand_dims(inv_l * g_h, -1);
+    Array y_h = o_run * scale_h;
+    Array y = mx::transpose(y_h, {1, 0, 2});
+    return mx::astype(mx::reshape(y, {seq_q, num_heads * v_dim}), mx::bfloat16);
+}
+
 // Fused paged Flash-MLA prefill for Ling-3.2 (nope=128, rope=64, v=128).
 // Inputs:
 //   q_nope:    [seq_q, H, 128] BF16
-//   q_pe:      [seq_q, H, 64]  BF16
+//   q_pe:      [seq_q, H, 64]  BF16 (or [H, seq_q, 64] BF16 when q_pe_pretransposed is true)
 //   kv_pool:   PagedLatentKvPool (BF16 or Q8_0)
 //   g_gate:    [seq_q, H]      FP32
 //   kv_b_bf16: [H * 256, r_kv] BF16 (native [H, nope + v, r_kv] layout)
@@ -644,7 +728,8 @@ inline std::vector<Array> flash_mla_page_step(const Array& q_nope_h, const Array
 inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
                                      const PagedLatentKvPool& kv_pool, const Array& g_gate,
                                      const Array& kv_b_bf16, int start_pos, float scale,
-                                     int nope_dim, int v_dim) {
+                                     int nope_dim, int v_dim,
+                                     bool q_pe_pretransposed = false) {
     const int seq_q = q_nope.shape(0);
     const int num_heads = q_nope.shape(1);
     const int rope_dim = q_pe.shape(2);
@@ -664,8 +749,9 @@ inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
 
     Array qn_h = mx::contiguous(mx::transpose(
         q_nope.dtype() == mx::bfloat16 ? q_nope : mx::astype(q_nope, mx::bfloat16), {1, 0, 2}));
-    Array qp_h = mx::contiguous(mx::transpose(
-        q_pe.dtype() == mx::bfloat16 ? q_pe : mx::astype(q_pe, mx::bfloat16), {1, 0, 2}));
+    Array qp_bf16 = q_pe.dtype() == mx::bfloat16 ? q_pe : mx::astype(q_pe, mx::bfloat16);
+    Array qp_h = q_pe_pretransposed ? mx::contiguous(qp_bf16)
+                                    : mx::contiguous(mx::transpose(qp_bf16, {1, 0, 2}));
     Array kv_b = kv_b_bf16.dtype() == mx::bfloat16 ? kv_b_bf16 : mx::astype(kv_b_bf16, mx::bfloat16);
     Array kv_b_t_h = mx::transpose(
         mx::reshape(kv_b, {num_heads, nope_dim + v_dim, r_kv}), {0, 2, 1});
@@ -749,13 +835,7 @@ inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
         return mx::zeros({seq_q, num_heads * v_dim}, mx::bfloat16);
     }
 
-    Array inv_l = mx::where(mx::greater(l_run, Array(0.0f)), mx::reciprocal(l_run), Array(0.0f));
-    Array g_h = mx::transpose(
-        g_gate.dtype() == mx::float32 ? g_gate : mx::astype(g_gate, mx::float32), {1, 0});
-    Array scale_h = mx::expand_dims(inv_l * g_h, -1);
-    Array y_h = o_run * scale_h;
-    Array y = mx::transpose(y_h, {1, 0, 2});
-    return mx::astype(mx::reshape(y, {seq_q, num_heads * v_dim}), mx::bfloat16);
+    return mla_flash_post(o_run, l_run, g_gate);
 }
 
 }  // namespace vf::bailing

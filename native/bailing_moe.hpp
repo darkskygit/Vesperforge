@@ -7,6 +7,7 @@
 //   experts by (p + expert_bias), aggregated with UNBIASED p * 2.5 / (sum(p) + 1e-20)
 // - Continuous 3D expert bank [num_experts, out, in] supporting FP8 and affine Q2/Q3/Q4/Q8
 
+#include "bailing_kda.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
@@ -16,15 +17,87 @@
 #include <atomic>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace vf::bailing {
+
+inline std::atomic<uint64_t>& bailing_clip_swiglu_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_clip_swiglu_dispatch_count() {
+    return bailing_clip_swiglu_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline Array clip_swiglu_metal(const Array& gate, const Array& up, float limit) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_clip_swiglu_bf16",
+        {"gate", "up", "lim_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const size_t vec_idx = size_t(thread_position_in_grid.x);
+        const size_t total = size_t(gate_shape[0]) * size_t(gate_shape[1]);
+        const size_t base = vec_idx * 4u;
+        if (base >= total) return;
+
+        const float4 gv = float4(*(const device packed_bfloat4*)(gate + base));
+        const float4 uv = float4(*(const device packed_bfloat4*)(up + base));
+        const float lim = lim_buf[0];
+
+        bfloat16_t res[4];
+        for (int i = 0; i < 4; ++i) {
+            const float gi = gv[i];
+            float ui = uv[i];
+            const float sig = vf_bailing_sigmoid_f32(gi);
+            float act = gi * sig;
+            if (lim > 0.0f) {
+                act = metal::isnan(act) ? act : (act > lim ? lim : act);
+                ui = metal::isnan(ui) ? ui : (ui < -lim ? -lim : (ui > lim ? lim : ui));
+            }
+            res[i] = bfloat16_t(act * ui);
+        }
+        *(device packed_bfloat4*)(out + base) =
+            packed_bfloat4(res[0], res[1], res[2], res[3]);
+        )metal",
+        std::string(bailing_sigmoid_source));
+
+    const int rows = gate.shape(0);
+    const int cols = gate.shape(1);
+    const size_t nvecs = (static_cast<size_t>(rows) * static_cast<size_t>(cols)) / 4u;
+    constexpr int tg = 256;
+    const int grid = static_cast<int>(((nvecs + static_cast<size_t>(tg) - 1u) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    Array g_c = mx::contiguous(gate);
+    Array u_c = mx::contiguous(up);
+    Array lim_buf(&limit, {1}, mx::float32);
+    bailing_clip_swiglu_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel({g_c, u_c, lim_buf}, {{rows, cols}}, {mx::bfloat16},
+                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+}
 
 // Decoupled asymmetric ClipSwiGLU:
 //   limit <= 0: silu(g) * u
 //   limit >  0: min(silu(g), limit) * clamp(u, -limit, +limit)
 inline Array clip_swiglu(const Array& gate, const Array& up, float limit,
                          mx::Dtype out_dtype = mx::bfloat16) {
+    if (bailing_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        out_dtype == mx::bfloat16 &&
+        gate.ndim() == 2 && up.ndim() == 2 &&
+        gate.shape(0) == up.shape(0) && gate.shape(1) == up.shape(1) &&
+        gate.dtype() == mx::bfloat16 && up.dtype() == mx::bfloat16) {
+        const int rows = gate.shape(0);
+        const int cols = gate.shape(1);
+        if (rows > 0 && cols >= 8 && (cols % 4) == 0) {
+            const size_t nvecs = (static_cast<size_t>(rows) * static_cast<size_t>(cols)) / 4u;
+            if (nvecs <= static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
+                return clip_swiglu_metal(gate, up, limit);
+            }
+        }
+    }
     Array gf = mx::astype(gate, mx::float32);
     Array uf = mx::astype(up, mx::float32);
     Array act = gf * mx::sigmoid(gf);
@@ -334,6 +407,75 @@ inline Array moe_weighted_sum(const Array& r_down, const Array& weights) {
     return moe_weighted_sum_ref(r_down, weights);
 }
 
+inline std::atomic<uint64_t>& bailing_moe_wsum_add_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_moe_wsum_add_dispatch_count() {
+    return bailing_moe_wsum_add_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Fuses routed expert weighted sum, shared expert FP32 addition, and BF16 cast
+// in sequential k order without materializing [M, D] FP32 intermediates.
+inline Array moe_weighted_sum_add_metal(const Array& r_down, const Array& weights,
+                                        const Array& s_down) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_moe_wsum_add_bf16", {"r_down", "weights", "s_down"}, {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint idx = thread_position_in_grid.x;
+        const size_t M = size_t(r_down_shape[0]);
+        const size_t K = size_t(r_down_shape[1]);
+        const size_t D = size_t(r_down_shape[2]);
+        const size_t total = M * D;
+        if (size_t(idx) >= total) return;
+        const size_t m = size_t(idx) / D;
+        const size_t d = size_t(idx) % D;
+        const size_t w_base = m * K;
+        const size_t r_base = (m * K) * D + d;
+        float acc = 0.0f;
+        for (size_t k = 0; k < K; ++k) {
+            const float prod = float(r_down[r_base + k * D]) * weights[w_base + k];
+            acc = prod + acc;
+        }
+        out[idx] = bfloat16_t(acc + s_down[idx]);
+        )metal");
+    const int m_rows = r_down.shape(0);
+    const int d_dim = r_down.shape(2);
+    const size_t total = static_cast<size_t>(m_rows) * static_cast<size_t>(d_dim);
+    constexpr int tg = 256;
+    const int grid = static_cast<int>(((total + static_cast<size_t>(tg) - 1) / static_cast<size_t>(tg)) *
+                                      static_cast<size_t>(tg));
+    Array r_c = mx::contiguous(r_down);
+    Array w_c = mx::contiguous(weights);
+    Array s_c = mx::contiguous(s_down);
+    bailing_moe_wsum_add_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel({r_c, w_c, s_c}, {{m_rows, d_dim}}, {mx::bfloat16},
+                  {grid, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline Array moe_weighted_sum_add(const Array& r_down, const Array& weights,
+                                  const Array& s_down) {
+    if (bailing_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        r_down.ndim() == 3 && weights.ndim() == 2 && s_down.ndim() == 2 &&
+        r_down.dtype() == mx::bfloat16 && weights.dtype() == mx::float32 &&
+        s_down.dtype() == mx::float32 &&
+        r_down.shape(0) > 0 && r_down.shape(1) > 1 && r_down.shape(1) <= 8 &&
+        r_down.shape(2) >= 8 &&
+        weights.shape(0) == r_down.shape(0) && weights.shape(1) == r_down.shape(1) &&
+        s_down.shape(0) == r_down.shape(0) && s_down.shape(1) == r_down.shape(2)) {
+        const size_t w_elems = static_cast<size_t>(r_down.shape(0)) * static_cast<size_t>(r_down.shape(1));
+        const size_t total = static_cast<size_t>(r_down.shape(0)) * static_cast<size_t>(r_down.shape(2));
+        if (w_elems >= 8 && total <= static_cast<size_t>(std::numeric_limits<int>::max() - 255)) {
+            return moe_weighted_sum_add_metal(r_down, weights, s_down);
+        }
+    }
+    Array routed_out = moe_weighted_sum(r_down, weights);
+    return mx::astype(routed_out + s_down, mx::bfloat16);
+}
+
 inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
                                const BailingV3Config& config, int layer_idx,
                                bool exact_lanes = true) {
@@ -344,15 +486,13 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
     RouterOutput route = alf_lb_route(x, w.gate, w.expert_bias, config, exact_lanes);
     Array r_down = moe_expert_project(x, w, route.expert_ids, routed_limit, exact_lanes);
 
-    Array routed_out = moe_weighted_sum(r_down, route.weights);
-
     // 2. Independent shared expert with its own per-layer ClipSwiGLU limit.
     auto [s_gate, s_up] = project_fp8_parts(
         x, w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up}, exact_lanes);
     Array s_act = clip_swiglu(s_gate, s_up, shared_limit);
     Array s_down = linear_project(s_act, w.shared_down, exact_lanes, mx::float32);
 
-    return mx::astype(routed_out + s_down, mx::bfloat16);
+    return moe_weighted_sum_add(r_down, route.weights, s_down);
 }
 
 }  // namespace vf::bailing

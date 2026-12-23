@@ -111,6 +111,10 @@ projection and MoE batch shapes. Each chunk retains its last hidden row for
 snapshots, including chunks that skip readout. NextN lanes keep all query
 rows because their prefix cache consumes the full sequence of hidden rows.
 `VESPERFORGE_BAILING_PRUNE_FINAL_MLA=0` runs all query tiles for comparison.
+Fused Metal kernels handle residual RMSNorm, asymmetric ClipSwiGLU, interleaved
+YaRN RoPE, paged Flash-MLA output scaling, and the MoE routed-plus-shared
+epilogue at 0-ULP parity with the reference path.
+`VESPERFORGE_BAILING_FUSED_OPS=0` runs the unfused reference path for comparison.
 Streaming disk prompt snapshots cover KDA recurrent state,
 paged latent MLA blocks and NextN prefix caches in both BF16 and Q8 modes. Disk
 prompt snapshots are also supported on Inkling-2-Mini and remain unavailable only

@@ -2551,6 +2551,500 @@ void test_kda_fused_prework_recurrence_parity() {
     std::cout << "PASS test_kda_fused_prework_recurrence_parity\n";
 }
 
+void test_bailing_fused_ops_parity() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::cout << "SKIP test_bailing_fused_ops_parity (CPU device)\n";
+        return;
+    }
+
+    struct ScopedFusedOpsEnv {
+        bool had_env = false;
+        std::string prev_val;
+        mx::Device prev_dev = mx::default_device();
+
+        ScopedFusedOpsEnv() {
+            if (const char* v = std::getenv("VESPERFORGE_BAILING_FUSED_OPS")) {
+                had_env = true;
+                prev_val = v;
+            }
+        }
+        ~ScopedFusedOpsEnv() {
+            if (had_env) {
+                setenv("VESPERFORGE_BAILING_FUSED_OPS", prev_val.c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_BAILING_FUSED_OPS");
+            }
+            mx::set_default_device(prev_dev);
+        }
+        void set(const char* val) {
+            if (val == nullptr) {
+                unsetenv("VESPERFORGE_BAILING_FUSED_OPS");
+            } else {
+                setenv("VESPERFORGE_BAILING_FUSED_OPS", val, 1);
+            }
+        }
+    } env_guard;
+
+    auto exact_memcmp = [](const Array& a, const Array& b) -> bool {
+        Array ac = mx::contiguous(a);
+        Array bc = mx::contiguous(b);
+        mx::eval({ac, bc});
+        if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype() || ac.nbytes() != bc.nbytes()) {
+            return false;
+        }
+        if (ac.nbytes() == 0) {
+            return true;
+        }
+        return std::memcmp(ac.data<void>(), bc.data<void>(), ac.nbytes()) == 0;
+    };
+
+    std::mt19937 rng(1024);
+
+    // 1. RMSNorm and fused residual + RMSNorm across production widths, partial SG,
+    //    unaligned/mid-band fallbacks, decode rows < 4, empty rows, and signed zero.
+    {
+        constexpr float eps = 1e-6f;
+        const std::array<std::pair<int, uint64_t>, 11> dim_cases = {{
+            {64, 0u}, {128, 2u}, {130, 0u}, {132, 2u}, {512, 2u},
+            {768, 0u}, {1028, 2u}, {1536, 2u}, {2560, 2u}, {2564, 2u}, {4096, 2u},
+        }};
+        for (const auto& [d, expected_dispatches] : dim_cases) {
+            Array a = rand_bf16({17, d}, rng, 1.5f);
+            Array b = rand_bf16({17, d}, rng, 1.5f);
+            Array w = rand_bf16({d}, rng, 1.0f);
+            mx::eval({a, b, w});
+
+            env_guard.set("0");
+            const uint64_t off_before = bailing_fused_norm_dispatch_count();
+            Array r_ref = rms_norm(a, w, eps);
+            auto [h_ref, n_ref] = residual_rms_norm(a, b, w, eps);
+            mx::eval({r_ref, h_ref, n_ref});
+            check(bailing_fused_norm_dispatch_count() == off_before,
+                  "VESPERFORGE_BAILING_FUSED_OPS=0 must not dispatch fused norm D=" + std::to_string(d));
+
+            env_guard.set("1");
+            const uint64_t on_before = bailing_fused_norm_dispatch_count();
+            Array r_fus = rms_norm(a, w, eps);
+            auto [h_fus, n_fus] = residual_rms_norm(a, b, w, eps);
+            mx::eval({r_fus, h_fus, n_fus});
+            const uint64_t on_delta = bailing_fused_norm_dispatch_count() - on_before;
+            check(on_delta == expected_dispatches,
+                  "fused norm dispatch count mismatch D=" + std::to_string(d));
+            check(mx::all(mx::isfinite(r_fus)).item<bool>() &&
+                  mx::all(mx::isfinite(h_fus)).item<bool>() &&
+                  mx::all(mx::isfinite(n_fus)).item<bool>(),
+                  "fused norm outputs must be finite D=" + std::to_string(d));
+            check(exact_memcmp(r_fus, r_ref), "rms_norm 0-ULP mismatch D=" + std::to_string(d));
+            check(exact_memcmp(h_fus, h_ref), "residual_rms_norm h_out 0-ULP mismatch D=" + std::to_string(d));
+            check(exact_memcmp(n_fus, n_ref), "residual_rms_norm norm_out 0-ULP mismatch D=" + std::to_string(d));
+        }
+
+        // Production decode shapes with rows < 4 (and 5) across multi-SG widths.
+        for (int rows : std::array<int, 4>{1, 2, 3, 5}) {
+            for (int d : std::array<int, 3>{1536, 2560, 4096}) {
+                Array a = rand_bf16({rows, d}, rng, 1.5f);
+                Array b = rand_bf16({rows, d}, rng, 1.5f);
+                Array w = rand_bf16({d}, rng, 1.0f);
+                mx::eval({a, b, w});
+
+                env_guard.set("0");
+                Array r_ref = rms_norm(a, w, eps);
+                auto [h_ref, n_ref] = residual_rms_norm(a, b, w, eps);
+                mx::eval({r_ref, h_ref, n_ref});
+
+                env_guard.set("1");
+                const uint64_t on_before = bailing_fused_norm_dispatch_count();
+                Array r_fus = rms_norm(a, w, eps);
+                auto [h_fus, n_fus] = residual_rms_norm(a, b, w, eps);
+                mx::eval({r_fus, h_fus, n_fus});
+                check(bailing_fused_norm_dispatch_count() - on_before == 2u,
+                      "decode fused norm dispatch mismatch rows=" + std::to_string(rows) +
+                          " D=" + std::to_string(d));
+                check(exact_memcmp(r_fus, r_ref) && exact_memcmp(h_fus, h_ref) &&
+                      exact_memcmp(n_fus, n_ref),
+                      "decode fused norm 0-ULP mismatch rows=" + std::to_string(rows) +
+                          " D=" + std::to_string(d));
+            }
+        }
+
+        // Empty rows and signed zero edge cases.
+        env_guard.set("1");
+        Array empty_x = mx::zeros({0, 512}, mx::bfloat16);
+        Array w512 = rand_bf16({512}, rng, 1.0f);
+        const uint64_t empty_before = bailing_fused_norm_dispatch_count();
+        Array empty_r = rms_norm(empty_x, w512, eps);
+        auto [empty_h, empty_n] = residual_rms_norm(empty_x, empty_x, w512, eps);
+        mx::eval({empty_r, empty_h, empty_n});
+        check(bailing_fused_norm_dispatch_count() == empty_before,
+              "rows==0 must not dispatch fused norm");
+        check(empty_r.shape(0) == 0 && empty_h.shape(0) == 0 && empty_n.shape(0) == 0,
+              "rows==0 must keep empty shape");
+
+        std::vector<float> sz_a(4 * 132, 0.0f);
+        std::vector<float> sz_b(4 * 132, -0.0f);
+        for (size_t i = 0; i < sz_a.size(); i += 2) {
+            sz_a[i] = -0.0f;
+            sz_b[i] = -0.0f;
+        }
+        Array za = mx::astype(Array(sz_a.data(), {4, 132}, mx::float32), mx::bfloat16);
+        Array zb = mx::astype(Array(sz_b.data(), {4, 132}, mx::float32), mx::bfloat16);
+        Array zw = rand_bf16({132}, rng, 1.0f);
+        env_guard.set("0");
+        auto [zh_ref, zn_ref] = residual_rms_norm(za, zb, zw, eps);
+        env_guard.set("1");
+        auto [zh_fus, zn_fus] = residual_rms_norm(za, zb, zw, eps);
+        check(exact_memcmp(zh_fus, zh_ref) && exact_memcmp(zn_fus, zn_ref),
+              "residual_rms_norm signed-zero 0-ULP mismatch");
+    }
+
+    // 2. ClipSwiGLU across L = 0, 4, 5, 7, 10, unaligned fallback, signed zero,
+    //    and Inf/qNaN/non-finite limit propagation.
+    {
+        const std::array<float, 5> limits = {0.0f, 4.0f, 5.0f, 7.0f, 10.0f};
+        const std::array<std::pair<int, uint64_t>, 3> col_cases = {{
+            {130, 0u}, {768, 1u}, {6144, 1u},
+        }};
+        for (float lim : limits) {
+            for (const auto& [cols, expected_dispatches] : col_cases) {
+                Array g = rand_bf16({11, cols}, rng, 8.0f);
+                Array u = rand_bf16({11, cols}, rng, 8.0f);
+                mx::eval({g, u});
+
+                env_guard.set("0");
+                const uint64_t off_before = bailing_clip_swiglu_dispatch_count();
+                Array ref = clip_swiglu(g, u, lim);
+                mx::eval(ref);
+                check(bailing_clip_swiglu_dispatch_count() == off_before,
+                      "VESPERFORGE_BAILING_FUSED_OPS=0 must not dispatch clip_swiglu");
+
+                env_guard.set("1");
+                const uint64_t on_before = bailing_clip_swiglu_dispatch_count();
+                Array fus = clip_swiglu(g, u, lim);
+                mx::eval(fus);
+                check(bailing_clip_swiglu_dispatch_count() - on_before == expected_dispatches,
+                      "clip_swiglu dispatch count mismatch cols=" + std::to_string(cols));
+                check(mx::all(mx::isfinite(fus)).item<bool>(), "clip_swiglu must be finite");
+                check(exact_memcmp(fus, ref),
+                      "clip_swiglu 0-ULP mismatch L=" + std::to_string(lim));
+            }
+        }
+        std::vector<float> zg_f(8 * 16, -0.0f);
+        std::vector<float> zu_f(8 * 16, 0.0f);
+        Array zg = mx::astype(Array(zg_f.data(), {8, 16}, mx::float32), mx::bfloat16);
+        Array zu = mx::astype(Array(zu_f.data(), {8, 16}, mx::float32), mx::bfloat16);
+        env_guard.set("0");
+        Array z_ref = clip_swiglu(zg, zu, 7.0f);
+        env_guard.set("1");
+        Array z_fus = clip_swiglu(zg, zu, 7.0f);
+        check(exact_memcmp(z_fus, z_ref), "clip_swiglu signed-zero 0-ULP mismatch");
+
+        // NaN, +/-Inf, boundary values, and non-finite limits must match MLX propagation.
+        const float inf = std::numeric_limits<float>::infinity();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const std::array<float, 8> g_edge = {-inf, inf, qnan, -4.0f, 0.0f, 4.0f, 10.0f, -10.0f};
+        const std::array<float, 8> u_edge = {1.0f, 1.0f, 1.0f, qnan, -inf, inf, 4.0f, -4.0f};
+        Array ge = mx::astype(Array(g_edge.data(), {1, 8}, mx::float32), mx::bfloat16);
+        Array ue = mx::astype(Array(u_edge.data(), {1, 8}, mx::float32), mx::bfloat16);
+        for (float lim : std::array<float, 4>{4.0f, inf, -inf, qnan}) {
+            env_guard.set("0");
+            Array e_ref = clip_swiglu(ge, ue, lim);
+            env_guard.set("1");
+            const uint64_t on_before = bailing_clip_swiglu_dispatch_count();
+            Array e_fus = clip_swiglu(ge, ue, lim);
+            mx::eval({e_ref, e_fus});
+            check(bailing_clip_swiglu_dispatch_count() == on_before + 1u,
+                  "clip_swiglu edge case must dispatch fused kernel");
+            check(exact_memcmp(e_fus, e_ref), "clip_swiglu NaN/Inf/limit propagation mismatch");
+        }
+    }
+
+    // 3. Interleaved YaRN RoPE (both layouts, including 1M start_pos) and Flash-MLA
+    //    post-op (including broadcast fallback guard).
+    {
+        auto air_cfg = BailingV3Config::ling32_air();
+        Array q_pe = rand_bf16({19, 8, 64}, rng, 2.0f);
+        Array k_pe = rand_bf16({19, 64}, rng, 2.0f);
+        mx::eval({q_pe, k_pe});
+
+        for (int start_pos : std::array<int, 2>{137, 1000000}) {
+            env_guard.set("0");
+            const uint64_t off_before = bailing_yarn_rope_dispatch_count();
+            Array q_ref = apply_interleaved_yarn_rope(q_pe, start_pos, air_cfg, false);
+            Array qt_ref = apply_interleaved_yarn_rope(q_pe, start_pos, air_cfg, true);
+            Array k_ref = apply_interleaved_yarn_rope(k_pe, start_pos, air_cfg, false);
+            mx::eval({q_ref, qt_ref, k_ref});
+            check(bailing_yarn_rope_dispatch_count() == off_before,
+                  "VESPERFORGE_BAILING_FUSED_OPS=0 must not dispatch yarn_rope");
+
+            env_guard.set("1");
+            const uint64_t on_before = bailing_yarn_rope_dispatch_count();
+            Array q_fus = apply_interleaved_yarn_rope(q_pe, start_pos, air_cfg, false);
+            Array qt_fus = apply_interleaved_yarn_rope(q_pe, start_pos, air_cfg, true);
+            Array k_fus = apply_interleaved_yarn_rope(k_pe, start_pos, air_cfg, false);
+            mx::eval({q_fus, qt_fus, k_fus});
+            check(bailing_yarn_rope_dispatch_count() - on_before == 3u,
+                  "yarn_rope dispatch count mismatch start_pos=" + std::to_string(start_pos));
+            check(exact_memcmp(q_fus, q_ref) && exact_memcmp(qt_fus, qt_ref) &&
+                  exact_memcmp(k_fus, k_ref),
+                  "yarn_rope 0-ULP mismatch start_pos=" + std::to_string(start_pos));
+        }
+
+        // Flash-MLA post-op including l == 0.0f guard and broadcast shape fallback.
+        Array o_run = rand_f32({8, 17, 128}, rng, 2.0f);
+        std::vector<float> l_vals(8 * 17, 1.75f);
+        l_vals[0] = 0.0f;
+        l_vals[33] = -0.0f;
+        Array l_run(l_vals.data(), {8, 17}, mx::float32);
+        Array g_gate = rand_f32({17, 8}, rng, 1.0f);
+        mx::eval({o_run, l_run, g_gate});
+
+        env_guard.set("0");
+        const uint64_t post_off_before = bailing_mla_flash_post_dispatch_count();
+        Array post_ref = mla_flash_post(o_run, l_run, g_gate);
+        mx::eval(post_ref);
+        check(bailing_mla_flash_post_dispatch_count() == post_off_before,
+              "VESPERFORGE_BAILING_FUSED_OPS=0 must not dispatch mla_flash_post");
+
+        env_guard.set("1");
+        const uint64_t post_before = bailing_mla_flash_post_dispatch_count();
+        Array post_fus = mla_flash_post(o_run, l_run, g_gate);
+        mx::eval(post_fus);
+        check(bailing_mla_flash_post_dispatch_count() == post_before + 1u,
+              "mla_flash_post dispatch count mismatch");
+        check(mx::all(mx::isfinite(post_fus)).item<bool>(), "mla_flash_post must be finite");
+        check(exact_memcmp(post_fus, post_ref), "mla_flash_post 0-ULP mismatch");
+
+        // Broadcast g_gate [1, H] and broadcast l_run [1, M] must fall back to stock.
+        Array g_bcast = rand_f32({1, 8}, rng, 1.0f);
+        Array l_bcast = rand_f32({1, 17}, rng, 1.0f) + Array(2.0f);
+        env_guard.set("0");
+        Array gb_ref = mla_flash_post(o_run, l_run, g_bcast);
+        Array lb_ref = mla_flash_post(o_run, l_bcast, g_gate);
+        env_guard.set("1");
+        const uint64_t bc_before = bailing_mla_flash_post_dispatch_count();
+        Array gb_fus = mla_flash_post(o_run, l_run, g_bcast);
+        Array lb_fus = mla_flash_post(o_run, l_bcast, g_gate);
+        mx::eval({gb_ref, lb_ref, gb_fus, lb_fus});
+        check(bailing_mla_flash_post_dispatch_count() == bc_before,
+              "mla_flash_post broadcast shapes must fall back to stock");
+        check(exact_memcmp(gb_fus, gb_ref) && exact_memcmp(lb_fus, lb_ref),
+              "mla_flash_post broadcast fallback 0-ULP mismatch");
+    }
+
+    // 4. MoE weighted sum + shared expert add + BF16 cast, plus small fallback.
+    {
+        Array r_down = rand_bf16({13, 8, 2560}, rng, 1.5f);
+        Array weights = rand_f32({13, 8}, rng, 0.5f);
+        Array s_down = rand_f32({13, 2560}, rng, 1.5f);
+        mx::eval({r_down, weights, s_down});
+
+        env_guard.set("0");
+        const uint64_t off_before = bailing_moe_wsum_add_dispatch_count();
+        Array ref = moe_weighted_sum_add(r_down, weights, s_down);
+        mx::eval(ref);
+        check(bailing_moe_wsum_add_dispatch_count() == off_before,
+              "VESPERFORGE_BAILING_FUSED_OPS=0 must not dispatch moe_wsum_add");
+
+        env_guard.set("1");
+        const uint64_t on_before = bailing_moe_wsum_add_dispatch_count();
+        Array fus = moe_weighted_sum_add(r_down, weights, s_down);
+        mx::eval(fus);
+        check(bailing_moe_wsum_add_dispatch_count() == on_before + 1u,
+              "moe_wsum_add dispatch count mismatch");
+        check(mx::all(mx::isfinite(fus)).item<bool>(), "moe_wsum_add must be finite");
+        check(exact_memcmp(fus, ref), "moe_wsum_add 0-ULP mismatch");
+
+        // Small w_elems < 8 must safely fall back.
+        Array r_sm = rand_bf16({1, 2, 16}, rng, 1.0f);
+        Array w_sm = rand_f32({1, 2}, rng, 0.5f);
+        Array s_sm = rand_f32({1, 16}, rng, 1.0f);
+        const uint64_t sm_before = bailing_moe_wsum_add_dispatch_count();
+        Array sm_out = moe_weighted_sum_add(r_sm, w_sm, s_sm);
+        mx::eval(sm_out);
+        check(bailing_moe_wsum_add_dispatch_count() == sm_before,
+              "moe_wsum_add small w_elems < 8 must fall back");
+    }
+
+    // 5. qNaN-poisoned recycled Metal buffer pool reuse check (zero reinterpret_cast).
+    {
+        env_guard.set("1");
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        Array a = rand_bf16({32, 2560}, rng, 1.0f);
+        Array b = rand_bf16({32, 2560}, rng, 1.0f);
+        Array w = rand_bf16({2560}, rng, 1.0f);
+        Array g = rand_bf16({32, 768}, rng, 3.0f);
+        Array u = rand_bf16({32, 768}, rng, 3.0f);
+        Array r_d = rand_bf16({32, 8, 2560}, rng, 1.0f);
+        Array r_w = rand_f32({32, 8}, rng, 0.5f);
+        Array s_d = rand_f32({32, 2560}, rng, 1.0f);
+        mx::eval({a, b, w, g, u, r_d, r_w, s_d});
+
+        env_guard.set("0");
+        auto [h_ref, n_ref] = residual_rms_norm(a, b, w, 1e-6f);
+        Array sw_ref = clip_swiglu(g, u, 7.0f);
+        Array moe_ref = moe_weighted_sum_add(r_d, r_w, s_d);
+        mx::eval({h_ref, n_ref, sw_ref, moe_ref});
+
+        std::set<const void*> poisoned;
+        {
+            std::vector<Array> trash;
+            for (int i = 0; i < 6; ++i) {
+                trash.push_back(mx::full({32, 2560}, qnan, mx::bfloat16));
+                trash.push_back(mx::full({32, 768}, qnan, mx::bfloat16));
+            }
+            mx::eval(trash);
+            mx::synchronize();
+            for (const auto& t : trash) {
+                poisoned.insert(t.data<void>());
+            }
+        }
+
+        env_guard.set("1");
+        auto [h_fus, n_fus] = residual_rms_norm(a, b, w, 1e-6f);
+        Array sw_fus = clip_swiglu(g, u, 7.0f);
+        Array moe_fus = moe_weighted_sum_add(r_d, r_w, s_d);
+        mx::eval({h_fus, n_fus, sw_fus, moe_fus});
+        mx::synchronize();
+        check(poisoned.contains(h_fus.data<void>()) || poisoned.contains(n_fus.data<void>()),
+              "qNaN pool residual_rms_norm did not reuse a freed poisoned buffer");
+        check(poisoned.contains(sw_fus.data<void>()),
+              "qNaN pool clip_swiglu did not reuse a freed poisoned buffer");
+        check(poisoned.contains(moe_fus.data<void>()),
+              "qNaN pool moe_wsum_add did not reuse a freed poisoned buffer");
+        check(mx::all(mx::isfinite(h_fus)).item<bool>() &&
+              mx::all(mx::isfinite(n_fus)).item<bool>() &&
+              mx::all(mx::isfinite(sw_fus)).item<bool>() &&
+              mx::all(mx::isfinite(moe_fus)).item<bool>(),
+              "qNaN pool fused outputs must be finite");
+        check(exact_memcmp(h_fus, h_ref) && exact_memcmp(n_fus, n_ref) &&
+              exact_memcmp(sw_fus, sw_ref) && exact_memcmp(moe_fus, moe_ref),
+              "qNaN pool fused outputs 0-ULP mismatch");
+    }
+
+    // 6. Full synthetic Ling-3.2-air and Ling-3.2-flash trunk + MTP parity
+    //    (prefill + decode + MTP draft + MTP verify), verifying all 5 dispatch counters.
+    for (int variant = 0; variant < 2; ++variant) {
+        auto cfg = (variant == 0) ? BailingV3Config::mini_air() : BailingV3Config::mini_flash();
+        cfg.num_nextn_layers = 1;
+        cfg.qk_nope_dim = 128;
+        cfg.qk_rope_dim = 64;
+        cfg.v_head_dim = 128;
+        cfg.head_dim = 128;
+        cfg.kv_lora_rank = 64;
+        cfg.num_heads = 4;
+        cfg.hidden_size = 512;
+        cfg.dense_inter_size = 512;
+        cfg.moe_inter_size = 128;
+        cfg.num_experts = 16;
+        cfg.n_group = 4;
+        cfg.topk_group = 2;
+        cfg.top_k = 4;
+        if (variant == 1) {
+            cfg.q_lora_rank = 128;
+        }
+        auto model = build_synth_model(cfg, 1025u + static_cast<uint32_t>(variant), false);
+        std::vector<int32_t> prompt(16);
+        for (int i = 0; i < 16; ++i) {
+            prompt[static_cast<size_t>(i)] = (i * 7 + 3 + variant) % cfg.vocab_size;
+        }
+
+        auto run_full = [&](const char* env_val, bool expect_dispatches) {
+            env_guard.set(env_val);
+            const uint64_t n0 = bailing_fused_norm_dispatch_count();
+            const uint64_t c0 = bailing_clip_swiglu_dispatch_count();
+            const uint64_t r0 = bailing_yarn_rope_dispatch_count();
+            const uint64_t p0 = bailing_mla_flash_post_dispatch_count();
+            const uint64_t e0 = bailing_moe_wsum_add_dispatch_count();
+
+            BailingSession sess(cfg, LatentKvMode::bf16);
+            sess.mtp_enabled = true;
+            Array pre_logits = forward_prefill(model, sess, prompt, vf::precision::c_bailing_prefill, true);
+            const int32_t tok0 = static_cast<int32_t>(
+                mx::argmax(mx::slice(pre_logits, {15, 0}, {16, cfg.vocab_size}), -1).item<uint32_t>());
+            std::vector<BailingSession*> one_lane{&sess};
+            const std::array<int32_t, 1> dec_tok{tok0};
+            Array dec_logits = forward_decode_batch(model, one_lane, dec_tok, vf::precision::exact);
+            const int32_t tok1 = static_cast<int32_t>(mx::argmax(dec_logits, -1).item<uint32_t>());
+            auto draft = forward_mtp_draft(model, sess, sess.last_hidden(), tok1, sess.position() - 1,
+                                           vf::precision::exact);
+            const std::array<int32_t, 2> pair = {tok1, draft.draft_token};
+            auto verify = forward_mtp_verify(model, sess, pair, vf::precision::exact);
+
+            const uint64_t dn = bailing_fused_norm_dispatch_count() - n0;
+            const uint64_t dc = bailing_clip_swiglu_dispatch_count() - c0;
+            const uint64_t dr = bailing_yarn_rope_dispatch_count() - r0;
+            const uint64_t dp = bailing_mla_flash_post_dispatch_count() - p0;
+            const uint64_t de = bailing_moe_wsum_add_dispatch_count() - e0;
+            if (expect_dispatches) {
+                check(dn > 0 && dc > 0 && dr > 0 && dp > 0 && de > 0,
+                      "full trunk fused run must dispatch all 5 fused kernel counters");
+            } else {
+                check(dn == 0 && dc == 0 && dr == 0 && dp == 0 && de == 0,
+                      "full trunk disabled run must dispatch 0 fused kernels");
+            }
+            return std::tuple{pre_logits, dec_logits, draft.draft_token, verify.emitted, sess.last_hidden()};
+        };
+
+        auto [pre_ref, dec_ref, dr_ref, em_ref, lh_ref] = run_full("0", false);
+        auto [pre_fus, dec_fus, dr_fus, em_fus, lh_fus] = run_full("1", true);
+
+        check(mx::all(mx::isfinite(pre_fus)).item<bool>() &&
+              mx::all(mx::isfinite(dec_fus)).item<bool>() &&
+              mx::all(mx::isfinite(lh_fus)).item<bool>(),
+              "full trunk fused outputs must be finite");
+        check(exact_memcmp(pre_fus, pre_ref),
+              "full trunk prefill logits 0-ULP mismatch variant=" + std::to_string(variant));
+        check(exact_memcmp(dec_fus, dec_ref), "full trunk decode logits 0-ULP mismatch");
+        check(exact_memcmp(lh_fus, lh_ref), "full trunk last_hidden 0-ULP mismatch");
+        check(dr_fus == dr_ref && em_fus == em_ref, "full trunk MTP draft/verify mismatch");
+    }
+
+    // 7. CPU default device must fall back cleanly with 0 fused Metal dispatches.
+    {
+        env_guard.set("1");
+        mx::set_default_device(mx::Device::cpu);
+        const uint64_t n0 = bailing_fused_norm_dispatch_count();
+        const uint64_t c0 = bailing_clip_swiglu_dispatch_count();
+        const uint64_t r0 = bailing_yarn_rope_dispatch_count();
+        const uint64_t p0 = bailing_mla_flash_post_dispatch_count();
+        const uint64_t e0 = bailing_moe_wsum_add_dispatch_count();
+
+        Array x = rand_bf16({4, 512}, rng, 1.0f);
+        Array w = rand_bf16({512}, rng, 1.0f);
+        Array rn = rms_norm(x, w, 1e-6f);
+        auto [rh, rno] = residual_rms_norm(x, x, w, 1e-6f);
+        Array sw = clip_swiglu(x, x, 7.0f);
+        Array qp = rand_bf16({4, 4, 64}, rng, 1.0f);
+        Array qr = apply_interleaved_yarn_rope(qp, 10, BailingV3Config::ling32_air(), true);
+        Array o_c = rand_f32({4, 4, 128}, rng, 1.0f);
+        Array l_c = mx::full({4, 4}, 2.0f, mx::float32);
+        Array g_c = rand_f32({4, 4}, rng, 1.0f);
+        Array po = mla_flash_post(o_c, l_c, g_c);
+        Array rd = rand_bf16({4, 4, 512}, rng, 1.0f);
+        Array rw = rand_f32({4, 4}, rng, 0.5f);
+        Array sd = rand_f32({4, 512}, rng, 1.0f);
+        Array mo = moe_weighted_sum_add(rd, rw, sd);
+        mx::eval({rn, rh, rno, sw, qr, po, mo});
+
+        check(bailing_fused_norm_dispatch_count() == n0 &&
+              bailing_clip_swiglu_dispatch_count() == c0 &&
+              bailing_yarn_rope_dispatch_count() == r0 &&
+              bailing_mla_flash_post_dispatch_count() == p0 &&
+              bailing_moe_wsum_add_dispatch_count() == e0,
+              "CPU device must dispatch 0 fused Metal kernels");
+        check(mx::all(mx::isfinite(rn)).item<bool>() &&
+              mx::all(mx::isfinite(rno)).item<bool>() &&
+              mx::all(mx::isfinite(sw)).item<bool>() &&
+              mx::all(mx::isfinite(qr)).item<bool>() &&
+              mx::all(mx::isfinite(po)).item<bool>() &&
+              mx::all(mx::isfinite(mo)).item<bool>(),
+              "CPU fallback outputs must be finite");
+        mx::set_default_device(env_guard.prev_dev);
+    }
+
+    std::cout << "PASS test_bailing_fused_ops_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2579,6 +3073,7 @@ int main() {
     test_kda_percore_prefill_parity();
     test_moe_weighted_sum_fused_parity();
     test_kda_fused_prework_recurrence_parity();
+    test_bailing_fused_ops_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

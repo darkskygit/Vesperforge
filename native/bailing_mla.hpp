@@ -93,47 +93,88 @@ inline float yarn_find_correction_dim(float num_rotations, int dim, float base, 
 // When mscale_all_dim == 0, attention temperature stays 1 / sqrt(qk_head_dim),
 // and mscale = 1 + 0.1 * ln(factor) is applied solely to cos and sin.
 inline std::pair<Array, float> yarn_inv_freq_and_scale(const BailingV3Config& config) {
+    struct YarnKey {
+        int dim;
+        int orig_max_pos;
+        float theta;
+        float factor;
+        float beta_fast;
+        float beta_slow;
+        float mscale;
+        float mscale_all_dim;
+        bool operator==(const YarnKey&) const = default;
+    };
+    const YarnKey key{
+        config.qk_rope_dim,
+        config.original_max_position_embeddings,
+        config.rope_theta,
+        config.yarn_factor,
+        config.yarn_beta_fast,
+        config.yarn_beta_slow,
+        config.yarn_mscale,
+        config.yarn_mscale_all_dim,
+    };
+
+    static std::mutex cache_mu;
+    static std::vector<std::pair<YarnKey, std::pair<std::vector<float>, float>>> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        for (const auto& entry : cache) {
+            if (entry.first == key) {
+                return {Array(entry.second.first.data(), {key.dim / 2}, mx::float32),
+                        entry.second.second};
+            }
+        }
+    }
+
     const int dim = config.qk_rope_dim;
     const int half = dim / 2;
     std::vector<float> inv_freq(static_cast<size_t>(half));
 
     const float factor = config.yarn_factor;
+    float cos_sin_scale = 1.0f;
     if (factor <= 1.0f) {
         for (int i = 0; i < half; ++i) {
             const double exp = static_cast<double>(2 * i) / static_cast<double>(dim);
             inv_freq[static_cast<size_t>(i)] =
                 static_cast<float>(1.0 / std::pow(static_cast<double>(config.rope_theta), exp));
         }
-        return {Array(inv_freq.data(), {half}, mx::float32), 1.0f};
+    } else {
+        const float low = std::max(
+            std::floor(yarn_find_correction_dim(
+                config.yarn_beta_fast, dim, config.rope_theta,
+                config.original_max_position_embeddings)),
+            0.0f);
+        const float high = std::min(
+            std::ceil(yarn_find_correction_dim(
+                config.yarn_beta_slow, dim, config.rope_theta,
+                config.original_max_position_embeddings)),
+            static_cast<float>(dim - 1));
+        const float span = std::max(high - low, 0.001f);
+
+        for (int i = 0; i < half; ++i) {
+            const double exp = static_cast<double>(2 * i) / static_cast<double>(dim);
+            const float extrap =
+                static_cast<float>(1.0 / std::pow(static_cast<double>(config.rope_theta), exp));
+            const float interp = extrap / factor;
+            const float ramp = std::clamp((static_cast<float>(i) - low) / span, 0.0f, 1.0f);
+            // ramp = 0 keeps high-frequency extrapolation, ramp = 1 uses interpolation.
+            inv_freq[static_cast<size_t>(i)] = interp * ramp + extrap * (1.0f - ramp);
+        }
+
+        const float mscale = yarn_get_mscale(factor, config.yarn_mscale);
+        const float mscale_all = (config.yarn_mscale_all_dim == 0.0f)
+            ? 1.0f
+            : yarn_get_mscale(factor, config.yarn_mscale_all_dim);
+        cos_sin_scale = mscale / mscale_all;
     }
 
-    const float low = std::max(
-        std::floor(yarn_find_correction_dim(
-            config.yarn_beta_fast, dim, config.rope_theta,
-            config.original_max_position_embeddings)),
-        0.0f);
-    const float high = std::min(
-        std::ceil(yarn_find_correction_dim(
-            config.yarn_beta_slow, dim, config.rope_theta,
-            config.original_max_position_embeddings)),
-        static_cast<float>(dim - 1));
-    const float span = std::max(high - low, 0.001f);
-
-    for (int i = 0; i < half; ++i) {
-        const double exp = static_cast<double>(2 * i) / static_cast<double>(dim);
-        const float extrap =
-            static_cast<float>(1.0 / std::pow(static_cast<double>(config.rope_theta), exp));
-        const float interp = extrap / factor;
-        const float ramp = std::clamp((static_cast<float>(i) - low) / span, 0.0f, 1.0f);
-        // ramp = 0 keeps high-frequency extrapolation, ramp = 1 uses interpolation.
-        inv_freq[static_cast<size_t>(i)] = interp * ramp + extrap * (1.0f - ramp);
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (cache.size() < 16) {
+            cache.push_back({key, {inv_freq, cos_sin_scale}});
+        }
     }
-
-    const float mscale = yarn_get_mscale(factor, config.yarn_mscale);
-    const float mscale_all = (config.yarn_mscale_all_dim == 0.0f)
-        ? 1.0f
-        : yarn_get_mscale(factor, config.yarn_mscale_all_dim);
-    const float cos_sin_scale = mscale / mscale_all;
     return {Array(inv_freq.data(), {half}, mx::float32), cos_sin_scale};
 }
 
@@ -149,15 +190,99 @@ inline float mla_softmax_scale(const BailingV3Config& config) {
     return scale;
 }
 
+inline std::atomic<uint64_t>& bailing_yarn_rope_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_yarn_rope_dispatch_count() {
+    return bailing_yarn_rope_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
+                                               const Array& inv_freq, float cos_sin_scale,
+                                               bool transpose_ht) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_yarn_rope_bf16",
+        {"x", "inv_freq", "params_i", "params_f"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint k = thread_position_in_threadgroup.x;
+        const uint t = threadgroup_position_in_grid.x;
+        const uint h = threadgroup_position_in_grid.y;
+        const uint T = uint(params_i[0]);
+        const uint H = uint(params_i[1]);
+        const uint half_d = uint(params_i[2]);
+        const int start_pos = params_i[3];
+        if (t >= T || h >= H || k >= half_d) return;
+
+        const float pos = float(start_pos + int(t));
+        const float angle = pos * inv_freq[k];
+        const float cs = params_f[0];
+        const float c = metal::precise::cos(angle) * cs;
+        const float s = metal::precise::sin(angle) * cs;
+
+        const uint D = half_d * 2u;
+        const size_t src = (size_t(t) * size_t(H) + size_t(h)) * size_t(D) + size_t(k) * 2u;
+        const float x_even = float(x[src]);
+        const float x_odd = float(x[src + 1u]);
+        const float r_even = x_even * c - x_odd * s;
+        const float r_odd = x_odd * c + x_even * s;
+
+        size_t dst;
+        if constexpr (TRANSPOSE_HT) {
+            dst = (size_t(h) * size_t(T) + size_t(t)) * size_t(D) + size_t(k) * 2u;
+        } else {
+            dst = src;
+        }
+        out[dst] = bfloat16_t(r_even);
+        out[dst + 1u] = bfloat16_t(r_odd);
+        )metal");
+
+    const int seq_len = x.shape(0);
+    const int num_heads = x.ndim() == 3 ? x.shape(1) : 1;
+    const int rope_dim = x.shape(-1);
+    const int half_d = rope_dim / 2;
+    const std::array<int32_t, 4> pi{seq_len, num_heads, half_d, start_pos};
+    Array params_i(pi.data(), {4}, mx::int32);
+    Array params_f(&cos_sin_scale, {1}, mx::float32);
+    Array x_c = mx::contiguous(x);
+    Array inv_c = mx::contiguous(inv_freq);
+
+    mx::Shape out_shape = (transpose_ht && x.ndim() == 3)
+        ? mx::Shape{num_heads, seq_len, rope_dim}
+        : x.shape();
+    bailing_yarn_rope_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return kernel({x_c, inv_c, params_i, params_f}, {out_shape}, {mx::bfloat16},
+                  {seq_len * half_d, num_heads, 1}, {half_d, 1, 1},
+                  {{"TRANSPOSE_HT", transpose_ht && x.ndim() == 3}},
+                  std::nullopt, false, {})[0];
+}
+
 // Apply odd-even interleaved YaRN RoPE to x [T, ..., rope_dim] at positions
-// [start_pos, start_pos + T).
+// [start_pos, start_pos + T). When transpose_ht is true and x is 3D [T, H, D],
+// returns [H, T, D] directly.
 inline Array apply_interleaved_yarn_rope(const Array& x, int start_pos,
-                                         const BailingV3Config& config) {
+                                         const BailingV3Config& config,
+                                         bool transpose_ht = false) {
     const int seq_len = x.shape(0);
     const int rope_dim = config.qk_rope_dim;
     const int half = rope_dim / 2;
 
     auto [inv_freq, cos_sin_scale] = yarn_inv_freq_and_scale(config);
+    if (bailing_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        x.dtype() == mx::bfloat16 &&
+        (x.ndim() == 2 || x.ndim() == 3) &&
+        seq_len > 0 && x.shape(-1) == rope_dim &&
+        rope_dim >= 16 && (rope_dim % 2) == 0 && half <= 128 &&
+        (x.ndim() == 2 || x.shape(1) > 0) &&
+        static_cast<size_t>(seq_len) * static_cast<size_t>(half) <=
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return apply_interleaved_yarn_rope_metal(x, start_pos, inv_freq, cos_sin_scale, transpose_ht);
+    }
+
     Array pos = mx::astype(mx::arange(start_pos, start_pos + seq_len, mx::int32), mx::float32);
     Array angles = mx::expand_dims(pos, -1) * mx::expand_dims(inv_freq, 0);  // [T, half]
     Array cos_v = mx::cos(angles) * Array(cos_sin_scale);
@@ -188,7 +313,11 @@ inline Array apply_interleaved_yarn_rope(const Array& x, int start_pos,
     Array r_even = x_even * c - x_odd * s;
     Array r_odd = x_odd * c + x_even * s;
     Array stacked = mx::stack({r_even, r_odd}, -1);
-    return mx::astype(mx::reshape(stacked, xf.shape()), x.dtype());
+    Array out = mx::astype(mx::reshape(stacked, xf.shape()), x.dtype());
+    if (transpose_ht && x.ndim() == 3) {
+        return mx::contiguous(mx::transpose(out, {1, 0, 2}));
+    }
+    return out;
 }
 
 // Apply 3D interleaved YaRN M-RoPE to x [T, ..., rope_dim] using per-token
@@ -664,8 +793,11 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
     Array c_kv = rms_norm(c_kv_raw, weights.kv_a_layernorm, config.rms_norm_eps);
 
+    const bool use_flash = (path == MlaExecPath::auto_select && !exact_lanes && seq_len > 8 &&
+                            mla_prefill_flash_supported(nope_dim, rope_dim, config.v_head_dim));
+
     // 3. Odd-even interleaved YaRN RoPE (mscale_all_dim = 0 scales cos/sin only).
-    Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config);
+    Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config, use_flash);
     Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, start_pos, config);
 
     // 4. Append 576-dim latent to paged KV pool.
@@ -687,11 +819,10 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     }
 
     Array attn_out = Array(0.0f);
-    if (path == MlaExecPath::auto_select && !exact_lanes && seq_len > 8 &&
-        mla_prefill_flash_supported(nope_dim, rope_dim, config.v_head_dim)) {
+    if (use_flash) {
         Array kv_b_bf16 = mla_cached_kv_b_bf16(weights);
         attn_out = mla_prefill_flash_paged(q_nope, q_pe_rot, kv_pool, g_gate, kv_b_bf16,
-                                           start_pos, scale, nope_dim, config.v_head_dim);
+                                           start_pos, scale, nope_dim, config.v_head_dim, true);
     } else if (path == MlaExecPath::auto_select && seq_len >= 1 && seq_len <= 8 &&
                mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
         auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);

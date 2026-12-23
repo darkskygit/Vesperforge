@@ -13,10 +13,6 @@ namespace vf::bailing {
 
 namespace {
 
-inline Array residual_add(const Array& a, const Array& b) {
-    return mx::astype(mx::astype(a, mx::float32) + mx::astype(b, mx::float32), mx::bfloat16);
-}
-
 inline Array embed_tokens(const Array& word_embeddings, std::span<const int32_t> tokens) {
     Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
     return mx::take(word_embeddings, ids, 0);
@@ -428,52 +424,60 @@ inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& wei
         Array k_pe = single ? k_pe_all : mx::slice(k_pe_all, {s0, 0}, {s1, rope_dim});
         Array g_lane = single ? g_gate_all : mx::slice(g_gate_all, {s0, 0}, {s1, num_heads});
 
-        Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config);
+        const bool use_flash = flash_ok && lane_len > 8;
+        const int tile_rows = mla_prefill_detail::kBlockQ;
+        const int skip = use_flash && prune_queries && !sess.mtp_enabled
+            ? ((lane_len - 1) / tile_rows) * tile_rows : 0;
+
         Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, start_pos, config);
 
         kv_pool.append(c_kv, k_pe_rot);
         kv_pool.retain_append_roots(start_pos, pending);
         const int total_k = kv_pool.length();
 
-        if (flash_ok && lane_len > 8) {
+        if (use_flash) {
             if (!kv_b_bf16) {
                 kv_b_bf16 = mla_cached_kv_b_bf16(weights);
             }
-            const int tile_rows = mla_prefill_detail::kBlockQ;
-            const int skip = prune_queries && !sess.mtp_enabled
-                ? ((lane_len - 1) / tile_rows) * tile_rows : 0;
             if (skip == 0) {
+                Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config, true);
                 attn_lanes.push_back(mla_prefill_flash_paged(
                     q_nope, q_pe_rot, kv_pool, g_lane, *kv_b_bf16, start_pos, scale,
-                    nope_dim, config.v_head_dim));
+                    nope_dim, config.v_head_dim, true));
             } else {
                 // Keep the final query tile in its original lane order and at its original KV offset.
+                Array q_pe_tail = apply_interleaved_yarn_rope(
+                    mx::slice(q_pe, {skip, 0, 0}, {lane_len, num_heads, rope_dim}),
+                    start_pos + skip, config, true);
                 Array tail = mla_prefill_flash_paged(
                     mx::slice(q_nope, {skip, 0, 0}, {lane_len, num_heads, nope_dim}),
-                    mx::slice(q_pe_rot, {skip, 0, 0}, {lane_len, num_heads, rope_dim}),
+                    q_pe_tail,
                     kv_pool, mx::slice(g_lane, {skip, 0}, {lane_len, num_heads}),
-                    *kv_b_bf16, start_pos + skip, scale, nope_dim, config.v_head_dim);
+                    *kv_b_bf16, start_pos + skip, scale, nope_dim, config.v_head_dim, true);
                 // Preserve the cohort row count for the output projection and MoE kernel dispatch.
                 Array prefix = mx::zeros({skip, num_heads * config.v_head_dim}, tail.dtype());
                 attn_lanes.push_back(mx::concatenate({prefix, tail}, 0));
             }
-        } else if (lane_len >= 1 && lane_len <= 8 &&
-                   mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
-            auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
-            (void)w_uv;
-            Array w_uv_t = mla_cached_w_uv_t(weights, config);
-            attn_lanes.push_back(mla_attention_decode_fused(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, start_pos, scale, exact_lanes));
         } else {
-            auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
-            const bool use_absorbed = total_k > config.absorb_prefill_threshold || lane_len <= 8;
-            if (use_absorbed) {
-                attn_lanes.push_back(mla_attention_absorbed(
-                    q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, start_pos, scale, exact_lanes));
+            Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config);
+            if (lane_len >= 1 && lane_len <= 8 &&
+                mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+                auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+                (void)w_uv;
+                Array w_uv_t = mla_cached_w_uv_t(weights, config);
+                attn_lanes.push_back(mla_attention_decode_fused(
+                    q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, start_pos, scale, exact_lanes));
             } else {
-                auto [c_hist, k_hist] = kv_pool.read_latent(total_k);
-                attn_lanes.push_back(mla_attention_expanded(
-                    q_nope, q_pe_rot, c_hist, k_hist, g_lane, w_uk, w_uv, start_pos, scale, exact_lanes));
+                auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+                const bool use_absorbed = total_k > config.absorb_prefill_threshold || lane_len <= 8;
+                if (use_absorbed) {
+                    attn_lanes.push_back(mla_attention_absorbed(
+                        q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, start_pos, scale, exact_lanes));
+                } else {
+                    auto [c_hist, k_hist] = kv_pool.read_latent(total_k);
+                    attn_lanes.push_back(mla_attention_expanded(
+                        q_nope, q_pe_rot, c_hist, k_hist, g_lane, w_uk, w_uv, start_pos, scale, exact_lanes));
+                }
             }
         }
     }
@@ -580,28 +584,38 @@ Array forward_prefill_multimodal(const BailingModel& model,
     const PrefillLane kda_lane{&session, {}};
     const std::vector<int> kda_ends{0, seq_len};
     std::vector<Array> pending;
+    Array h_norm(0.0f);
     try {
+        Array u = cfg.num_hidden_layers > 0
+            ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
+            : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             const auto& lw = model.layers[static_cast<size_t>(l)];
-            Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
             Array attn = cfg.is_mla_layer(l)
                 ? mla_layer_forward_mrope(u, *lw.mla, session.mla_kv(l), kv_start_pos, positions_3d, cfg)
                 : kda_layer_prefill_cohort(u, *lw.kda, {&kda_lane, 1}, kda_ends, l, cfg, true, pending);
             if (cfg.is_mla_layer(l)) {
                 session.mla_kv(l).retain_append_roots(kv_start_pos, pending);
             }
-            h = residual_add(h, attn);
-            Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
+            auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
+            h = std::move(h_mid);
             Array ffn = cfg.is_moe_layer(l)
                 ? moe_layer_forward(v, *lw.moe, cfg, l, true)
                 : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
-            h = residual_add(h, ffn);
+            const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
+                ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
+                : model.final_norm;
+            auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+            h = std::move(h_next);
+            u = std::move(u_next);
             if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
                 pending.push_back(h);
+                pending.push_back(u);
                 vf::async_eval(std::move(pending));
                 pending.clear();
             }
         }
+        h_norm = std::move(u);
     } catch (...) {
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             if (cfg.is_mla_layer(l) && session.mla_kv(l).length() > kv_start_pos) {
@@ -613,8 +627,6 @@ Array forward_prefill_multimodal(const BailingModel& model,
         }
         throw;
     }
-
-    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
     Array last = mx::take(h_norm, mx::arange(seq_len - 1, seq_len, mx::int32), 0);
     session.set_last_hidden(last);
     session.collect_state_roots(pending);
@@ -657,27 +669,35 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
     // Set VESPERFORGE_BAILING_PRUNE_FINAL_MLA=0 for the full-query prefill control.
     const char* prune_env = std::getenv("VESPERFORGE_BAILING_PRUNE_FINAL_MLA");
     const bool prune_final = !full_logits && (prune_env == nullptr || std::strcmp(prune_env, "0") != 0);
+    Array u = cfg.num_hidden_layers > 0
+        ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
+        : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = model.layers[static_cast<size_t>(l)];
-        Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
         Array attn = cfg.is_mla_layer(l)
             ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, exact_lanes, pending,
                                        prune_final && l + 1 == cfg.num_hidden_layers)
             : kda_layer_prefill_cohort(u, *lw.kda, lanes, ends, l, cfg, exact_lanes, pending);
-        h = residual_add(h, attn);
-        Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        h = std::move(h_mid);
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, exact_lanes)
             : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), exact_lanes);
-        h = residual_add(h, ffn);
+        const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
+            ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
+            : model.final_norm;
+        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        h = std::move(h_next);
+        u = std::move(u_next);
         if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
             pending.push_back(h);
+            pending.push_back(u);
             vf::async_eval(std::move(pending));
             pending.clear();
         }
     }
 
-    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
+    Array h_norm = std::move(u);
     std::vector<Array> last;
     last.reserve(lanes.size());
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -756,22 +776,29 @@ Array forward_decode_batch(const BailingModel& model,
     const bool exact_lanes = true;
 
     Array h = embed_tokens(model.word_embeddings, tokens);
+    Array u = cfg.num_hidden_layers > 0
+        ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
+        : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = model.layers[static_cast<size_t>(l)];
-        Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
         Array attn = cfg.is_mla_layer(l)
             ? mla_layer_decode_batch(u, *lw.mla, sessions, l, cfg, exact_lanes)
             : kda_layer_decode_batch(u, *lw.kda, sessions, l, cfg, exact_lanes);
-        h = residual_add(h, attn);
+        auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        h = std::move(h_mid);
 
-        Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, exact_lanes)
             : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), exact_lanes);
-        h = residual_add(h, ffn);
+        const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
+            ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
+            : model.final_norm;
+        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        h = std::move(h_next);
+        u = std::move(u_next);
     }
 
-    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
+    Array h_norm = std::move(u);
     std::vector<Array> pending;
     for (int lane = 0; lane < width; ++lane) {
         auto* sess = sessions[static_cast<size_t>(lane)];
@@ -864,9 +891,11 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
 
     // Non-mutating KDA verify (zero state snapshots) + tentative MLA KV append.
     Array h = embed_tokens(model.word_embeddings, tokens);
+    Array u = cfg.num_hidden_layers > 0
+        ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
+        : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = model.layers[static_cast<size_t>(l)];
-        Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
         Array attn = Array(0.0f);
         if (cfg.is_mla_layer(l)) {
             attn = mla_layer_forward(u, *lw.mla, session.mla_kv(l), saved_pos, cfg, true);
@@ -875,16 +904,21 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
             kda_records[static_cast<size_t>(cfg.kda_slot(l))] = std::move(rec);
             attn = kda_out;
         }
-        h = residual_add(h, attn);
+        auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        h = std::move(h_mid);
 
-        Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, true)
             : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
-        h = residual_add(h, ffn);
+        const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
+            ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
+            : model.final_norm;
+        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        h = std::move(h_next);
+        u = std::move(u_next);
     }
 
-    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
+    Array h_norm = std::move(u);
     Array logits = linear_project(h_norm, model.lm_head, true, mx::float32);
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);
@@ -1025,11 +1059,10 @@ std::vector<MtpDraftResult> forward_mtp_draft_batch(
     Array x = mtp_embed_fuse_batch(model.word_embeddings, token_ids, trunk_hiddens, mtp, cfg, true);
     Array u = rms_norm(x, mtp.input_layernorm, cfg.rms_norm_eps);
     Array attn = mla_layer_draft_batch(u, mtp.mla, lanes, mtp_layer, cfg);
-    Array h = residual_add(x, attn);
-    Array v = rms_norm(h, mtp.post_attention_layernorm, cfg.rms_norm_eps);
+    auto [h, v] = residual_rms_norm(x, attn, mtp.post_attention_layernorm, cfg.rms_norm_eps);
     Array ffn = moe_layer_forward(v, mtp.moe, cfg, mtp_layer, true);
-    Array out = residual_add(h, ffn);
-    Array normed = rms_norm(out, mtp.final_layernorm, cfg.rms_norm_eps);
+    auto [out, normed] = residual_rms_norm(h, ffn, mtp.final_layernorm, cfg.rms_norm_eps);
+    (void)out;
     Array logits = linear_project(normed, draft_head, true, mx::float32);
 
     auto readout = mtp_logit_readout(logits);
@@ -1135,22 +1168,29 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
     std::vector<Array> unused_pending;
 
     Array h = embed_tokens(model.word_embeddings, flat_tokens);
+    Array u = cfg.num_hidden_layers > 0
+        ? rms_norm(h, model.layers[0].input_layernorm, cfg.rms_norm_eps)
+        : rms_norm(h, model.final_norm, cfg.rms_norm_eps);
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const auto& lw = model.layers[static_cast<size_t>(l)];
-        Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
         Array attn = cfg.is_mla_layer(l)
             ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, unused_pending, false)
             : kda_layer_verify_batch(u, *lw.kda, lanes, ends, l, cfg, kda_records);
-        h = residual_add(h, attn);
+        auto [h_mid, v] = residual_rms_norm(h, attn, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        h = std::move(h_mid);
 
-        Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
         Array ffn = cfg.is_moe_layer(l)
             ? moe_layer_forward(v, *lw.moe, cfg, l, true)
             : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
-        h = residual_add(h, ffn);
+        const Array& next_norm = (l + 1 < cfg.num_hidden_layers)
+            ? model.layers[static_cast<size_t>(l + 1)].input_layernorm
+            : model.final_norm;
+        auto [h_next, u_next] = residual_rms_norm(h, ffn, next_norm, cfg.rms_norm_eps);
+        h = std::move(h_next);
+        u = std::move(u_next);
     }
 
-    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
+    Array h_norm = std::move(u);
     Array logits = linear_project(h_norm, model.lm_head, true, mx::float32);
     auto readout = mtp_logit_readout(logits);
     mx::eval(readout);

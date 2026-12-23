@@ -226,13 +226,11 @@ inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,
 
     Array u = rms_norm(x, mtp.input_layernorm, config.rms_norm_eps);
     Array attn = mla_layer_forward(u, mtp.mla, mtp_kv, position, config, true);
-    Array h = mx::astype(mx::astype(x, mx::float32) + mx::astype(attn, mx::float32), mx::bfloat16);
+    auto [h, v] = residual_rms_norm(x, attn, mtp.post_attention_layernorm, config.rms_norm_eps);
 
-    Array v = rms_norm(h, mtp.post_attention_layernorm, config.rms_norm_eps);
     Array ffn = moe_layer_forward(v, mtp.moe, config, config.num_hidden_layers, true);
-    Array out = mx::astype(mx::astype(h, mx::float32) + mx::astype(ffn, mx::float32), mx::bfloat16);
-
-    Array normed = rms_norm(out, mtp.final_layernorm, config.rms_norm_eps);
+    auto [out, normed] = residual_rms_norm(h, ffn, mtp.final_layernorm, config.rms_norm_eps);
+    (void)out;
     Array logits = linear_project(normed, lm_head, true, mx::float32);
 
     auto readout = mtp_logit_readout(logits);

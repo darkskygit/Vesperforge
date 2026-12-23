@@ -15,11 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -29,6 +31,21 @@
 
 namespace vf::bailing {
 
+// Set VESPERFORGE_BAILING_FUSED_OPS=0 to run the unfused reference path for comparison.
+inline bool bailing_fused_ops_enabled() {
+    const char* env = std::getenv("VESPERFORGE_BAILING_FUSED_OPS");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+inline std::atomic<uint64_t>& bailing_fused_norm_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_fused_norm_dispatch_count() {
+    return bailing_fused_norm_dispatch_counter().load(std::memory_order_relaxed);
+}
+
 inline Array rms_norm_f32(const Array& x, const Array& weight, float eps) {
     Array xf = mx::astype(x, mx::float32);
     Array wf = mx::astype(weight, mx::float32);
@@ -36,10 +53,227 @@ inline Array rms_norm_f32(const Array& x, const Array& weight, float eps) {
     return xf * inv_rms * wf;
 }
 
+inline bool bailing_rms_norm_metal_dim_supported(int d) {
+    return ((d >= 128 && d <= 512) || (d > 1024 && d <= 4096)) && (d % 4) == 0;
+}
+
+inline int bailing_rms_norm_metal_tg(int d) {
+    return (d <= 512) ? 32 : std::min(vf::max_threadgroup_threads, ((d / 4 + 31) / 32) * 32);
+}
+
+inline Array rms_norm_metal_kernel(const Array& x, const Array& weight, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_rms_norm_bf16",
+        {"x", "w", "eps_buf"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(x_shape[0]);
+        const uint D = uint(x_shape[1]);
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= rows) return;
+
+        const size_t base = size_t(row) * size_t(D);
+        float4 vals[4];
+        float acc = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 v = float4(*(const device packed_bfloat4*)(x + base + col));
+            vals[it] = v;
+            const float4 sq = v * v;
+            acc = (((acc + sq.x) + sq.y) + sq.z) + sq.w;
+        }
+
+        acc = simd_sum(acc);
+        threadgroup float sg_sums[32];
+        if (lane == 0u) {
+            sg_sums[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            float s = (lane < num_sg) ? sg_sums[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                sg_sums[0] = metal::precise::rsqrt(s * (1.0f / float(D)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv = sg_sums[0];
+        it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            const float4 o = (vals[it] * inv) * wv;
+            *(device packed_bfloat4*)(out + base + col) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal");
+
+    const int rows = x.shape(0);
+    const int d = x.shape(1);
+    const int tg = bailing_rms_norm_metal_tg(d);
+    Array x_c = mx::contiguous(x);
+    Array w_c = mx::contiguous(weight);
+    Array eps_buf(&eps, {1}, mx::float32);
+    return kernel({x_c, w_c, eps_buf}, {{rows, d}}, {mx::bfloat16},
+                  {rows * tg, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline bool rms_norm_metal_1024_launches() {
+    static const bool launched = vf::launches("Bailing RMSNorm 1024-thread", [] {
+        auto probe = rms_norm_metal_kernel(
+            mx::zeros({1, 4096}, mx::bfloat16), mx::ones({4096}, mx::bfloat16), 1e-6f);
+        mx::eval(probe);
+    });
+    return launched;
+}
+
+inline Array rms_norm_metal(const Array& x, const Array& weight, float eps) {
+    bailing_fused_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return rms_norm_metal_kernel(x, weight, eps);
+}
+
 inline Array rms_norm(const Array& x, const Array& weight, float eps,
                       mx::Dtype out_dtype = mx::bfloat16) {
+    if (bailing_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        out_dtype == mx::bfloat16 &&
+        x.ndim() == 2 && weight.ndim() == 1 &&
+        x.dtype() == mx::bfloat16 && weight.dtype() == mx::bfloat16) {
+        const int rows = x.shape(0);
+        const int d = x.shape(1);
+        if (rows > 0 && weight.shape(0) == d && bailing_rms_norm_metal_dim_supported(d)) {
+            const int tg = bailing_rms_norm_metal_tg(d);
+            if (static_cast<size_t>(rows) * static_cast<size_t>(tg) <=
+                    static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                (tg <= 512 || rms_norm_metal_1024_launches())) {
+                return rms_norm_metal(x, weight, eps);
+            }
+        }
+    }
     Array y = rms_norm_f32(x, weight, eps);
     return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
+}
+
+inline std::pair<Array, Array> residual_rms_norm_metal_kernel(const Array& a, const Array& b,
+                                                              const Array& weight, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_residual_rms_norm_bf16",
+        {"a", "b", "w", "eps_buf"},
+        {"h_out", "norm_out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(a_shape[0]);
+        const uint D = uint(a_shape[1]);
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= rows) return;
+
+        const size_t base = size_t(row) * size_t(D);
+        float4 vals[4];
+        float acc = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 av = float4(*(const device packed_bfloat4*)(a + base + col));
+            const float4 bv = float4(*(const device packed_bfloat4*)(b + base + col));
+            const float4 s_f32 = av + bv;
+            const packed_bfloat4 h_bf = packed_bfloat4(
+                bfloat16_t(s_f32.x), bfloat16_t(s_f32.y),
+                bfloat16_t(s_f32.z), bfloat16_t(s_f32.w));
+            *(device packed_bfloat4*)(h_out + base + col) = h_bf;
+            const float4 v = float4(h_bf);
+            vals[it] = v;
+            const float4 sq = v * v;
+            acc = (((acc + sq.x) + sq.y) + sq.z) + sq.w;
+        }
+
+        acc = simd_sum(acc);
+        threadgroup float sg_sums[32];
+        if (lane == 0u) {
+            sg_sums[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            float s = (lane < num_sg) ? sg_sums[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                sg_sums[0] = metal::precise::rsqrt(s * (1.0f / float(D)) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv = sg_sums[0];
+        it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 wv = float4(*(const device packed_bfloat4*)(w + col));
+            const float4 o = (vals[it] * inv) * wv;
+            *(device packed_bfloat4*)(norm_out + base + col) =
+                packed_bfloat4(bfloat16_t(o.x), bfloat16_t(o.y), bfloat16_t(o.z), bfloat16_t(o.w));
+        }
+        )metal");
+
+    const int rows = a.shape(0);
+    const int d = a.shape(1);
+    const int tg = bailing_rms_norm_metal_tg(d);
+    Array a_c = mx::contiguous(a);
+    Array b_c = mx::contiguous(b);
+    Array w_c = mx::contiguous(weight);
+    Array eps_buf(&eps, {1}, mx::float32);
+    auto outs = kernel({a_c, b_c, w_c, eps_buf}, {{rows, d}, {rows, d}},
+                       {mx::bfloat16, mx::bfloat16},
+                       {rows * tg, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {});
+    return {outs[0], outs[1]};
+}
+
+inline bool residual_rms_norm_metal_1024_launches() {
+    static const bool launched = vf::launches("Bailing residual RMSNorm 1024-thread", [] {
+        Array z = mx::zeros({1, 4096}, mx::bfloat16);
+        auto [h, n] = residual_rms_norm_metal_kernel(z, z, mx::ones({4096}, mx::bfloat16), 1e-6f);
+        mx::eval({h, n});
+    });
+    return launched;
+}
+
+inline std::pair<Array, Array> residual_rms_norm_metal(const Array& a, const Array& b,
+                                                       const Array& weight, float eps) {
+    bailing_fused_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+    return residual_rms_norm_metal_kernel(a, b, weight, eps);
+}
+
+// Fuses BF16 residual addition and RMSNorm into a single pass over memory.
+inline std::pair<Array, Array> residual_rms_norm(const Array& a, const Array& b,
+                                                 const Array& weight, float eps) {
+    if (bailing_fused_ops_enabled() &&
+        mx::default_device() == mx::Device::gpu &&
+        a.ndim() == 2 && b.ndim() == 2 && weight.ndim() == 1 &&
+        a.shape(0) == b.shape(0) && a.shape(1) == b.shape(1) &&
+        a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16 &&
+        weight.dtype() == mx::bfloat16) {
+        const int rows = a.shape(0);
+        const int d = a.shape(1);
+        if (rows > 0 && weight.shape(0) == d && bailing_rms_norm_metal_dim_supported(d)) {
+            const int tg = bailing_rms_norm_metal_tg(d);
+            if (static_cast<size_t>(rows) * static_cast<size_t>(tg) <=
+                    static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                (tg <= 512 || residual_rms_norm_metal_1024_launches())) {
+                return residual_rms_norm_metal(a, b, weight, eps);
+            }
+        }
+    }
+    Array h = mx::astype(mx::astype(a, mx::float32) + mx::astype(b, mx::float32), mx::bfloat16);
+    Array y = rms_norm(h, weight, eps);
+    return {h, y};
 }
 
 struct KdaLayerWeights {
