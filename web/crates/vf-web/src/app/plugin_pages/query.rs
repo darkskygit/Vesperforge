@@ -18,6 +18,7 @@ pub(crate) struct QueryPlan {
     pub local: Value,
     pub near_end: bool,
     pub anchor: Option<(String, f32)>,
+    pub scroll_anchor: Option<(f32, f32, f32)>,
     pub expansion: Option<(String, f32)>,
     pub sidebar: bool,
     pub sources: Vec<String>,
@@ -32,6 +33,7 @@ pub(crate) struct QueryPage {
     pub(crate) media: std::cell::RefCell<Option<crate::view_renderer::collection::MediaCells>>,
     selection_anchor: Option<String>,
     plan: Option<QueryPlan>,
+    origin_y: Option<f32>,
     dirty: bool,
     pub failed: Option<bool>,
     retry: bool,
@@ -127,6 +129,8 @@ impl QueryPage {
     pub(crate) fn searching(&self) -> bool {
         self.failed.is_none() && !self.paused() && self.entries.is_empty() && (self.total.is_none() || self.cursor.is_some())
     }
+
+    pub(super) fn clear_origin(&mut self) { self.origin_y = None; }
 
     /// Drops everything that belongs to the previous filters.
     fn restart(&mut self) {
@@ -286,7 +290,10 @@ impl VfWebApp {
         }
         let Some(plugin_id) = self.active_plugin().map(str::to_owned) else { return; };
         let mut reset_locals = BTreeSet::new();
+        let mut corrections = [None, None];
         for plan in std::mem::take(&mut self.page_frame.queries) {
+            let current = *self.plugin_scroll(plan.sidebar);
+            let already_anchored = !plan.sidebar && self.plugin_views.anchor.is_some() && self.page_frame.anchor_position.is_some();
             let cache = self.plugin_views.queries.entry(plan.id.clone()).or_default();
             let changed = cache.plan.as_ref().is_none_or(|old| old.args != plan.args || old.tool != plan.tool
                 || old.group_by != plan.group_by || old.height != plan.height);
@@ -309,6 +316,24 @@ impl VfWebApp {
                 self.plugin_views.generation += 1;
                 cache.generation = self.plugin_views.generation;
             }
+            let origin = plan.scroll_anchor.map(|(origin, ..)| origin);
+            let previous = std::mem::replace(&mut cache.origin_y, origin);
+            if !changed && !already_anchored
+                && self.page_interaction.scroll_target.is_none() && self.page_interaction.detail_back.is_none()
+                && cache.plan.as_ref().is_some_and(|old| !Arc::ptr_eq(&old.doc, &plan.doc)
+                    && old.doc != plan.doc && old.local == plan.local)
+                && let (Some(previous), Some((origin, drawn, top))) = (previous, plan.scroll_anchor)
+                && drawn > 0.0 && previous - drawn < top && (origin - previous).abs() > 0.5
+            {
+                let max = if plan.sidebar { self.page_frame.sidebar_scroll.map_or(f32::INFINITY, |(_, max)| max) }
+                    else if self.global.route.is_some() { self.global.max_scroll }
+                    else { self.right_stage_metrics.max_scroll_y };
+                let target = (drawn + origin - previous).clamp(0.0, max);
+                corrections[usize::from(plan.sidebar)].get_or_insert(target - current);
+                // Pick the replacement anchor after the viewport has moved.
+                cache.plan = Some(plan);
+                continue;
+            }
             let refresh = std::mem::take(&mut cache.dirty);
             let retry = std::mem::take(&mut cache.retry).then(|| cache.failed.take().unwrap_or(true));
             let append = !changed && !refresh && retry.unwrap_or(cache.total.is_some());
@@ -328,6 +353,12 @@ impl VfWebApp {
                 });
             }
             cache.plan = Some(plan);
+        }
+        for (sidebar, delta) in [false, true].into_iter().zip(corrections) {
+            if let Some(delta) = delta {
+                if delta.abs() > 0.5 { self.scroll_query_by(sidebar, delta); }
+                self.needs_rerender = true;
+            }
         }
         self.reset_selection_locals(reset_locals);
     }
@@ -722,7 +753,7 @@ fn plugin_query_groups_follow_reply_order_across_pinned_items_and_pages() {
     let plan = QueryPlan {
         id: "catalog".into(), tool: "lookup".into(), args: json!({}), height: 32.0, media: None,
         key: None, selection_id: None, group_by: Some("$item.group".into()), doc: Arc::new(Value::Null), local: Value::Null,
-        near_end: false, anchor: None, expansion: None, sidebar: false, sources: Vec::new(),
+        near_end: false, anchor: None, scroll_anchor: None, expansion: None, sidebar: false, sources: Vec::new(),
     };
     let mut page = QueryPage { collapsed: BTreeSet::from(["B".into(), "D".into()]), ..Default::default() };
     let groups = json!([{"group":"A","count":2},{"group":"B","count":3},{"group":"C","count":2},{"group":"D","count":2}]);
@@ -1405,4 +1436,222 @@ fn media_collections_window_strip_cells_and_select_a_gallery_range() {
             assert!((after - before).abs() < 0.5);
         }
     }
+}
+
+#[test]
+fn gallery_progress_keeps_the_deep_anchor_and_compare_until_filters_change() {
+    use crate::{global_stage::GlobalRoute, app::plugin_pages::collection_tests::{SIZE, shows, target}};
+    use vf_gpui::{scene::SceneFrame, theme::ThemeMode};
+
+    const PLUGIN: &str = "image-studio";
+    const GALLERY: &str = "s4/0";
+    const KEY: &str = "#151";
+    let fixture: Value = serde_json::from_str(include_str!("../../../../../fixtures/plugins/reference-plugins.json")).unwrap();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.apply_global_settings(&json!({"host":{"can_sign_out":false},
+        "global_plugins":fixture["global_plugins"],"mcp_servers":[]}).to_string());
+    app.state.boundary.service_health(PLUGIN, ServiceHealthView::Running);
+    app.state.connection = ConnectionStatus::Connected;
+    app.global.catalog_loaded = true;
+    let mut snapshot = json!({"plugin_id":PLUGIN,"service_health":{"state":"running"},"recent_media_receipts":[]});
+    app.state.plugin_view_data.insert(PLUGIN.into(), snapshot.clone());
+    app.set_global_route(Some(GlobalRoute::Page { plugin:PLUGIN.into(), view:"gallery".into(), param:None }));
+
+    let render = |app: &mut VfWebApp| {
+        let frame = app.render_frame(SIZE.0, SIZE.1, 1.0);
+        let queries: Vec<_> = frame.intents.into_iter().filter_map(|intent| match intent {
+            ClientIntent::PluginQuery { request, args, .. } => Some((request, args)),
+            _ => None,
+        }).collect();
+        (frame.scene, queries)
+    };
+    let image = |ordinal: usize| json!({
+        "id":format!("#{ordinal}"),"key":format!("#{ordinal}"),"label":format!("Image {ordinal}"),
+        "date":format!("{ordinal:04}"),"width":800,"height":600,"hash":format!("{ordinal:064x}"),
+    });
+    let items: Vec<_> = (132..=201).rev().map(image).collect();
+    let [(request, _)] = render(&mut app).1.try_into().unwrap();
+    app.query_reply(&request, 200, &json!({"items":items[..50],"total":50,"next_cursor":"more"}));
+    assert!(render(&mut app).1.is_empty());
+    let move_to_row = |app: &mut VfWebApp, key: &str| {
+        let query = &app.plugin_views.queries[GALLERY];
+        let cell = query.media_cells(query.plan.as_ref().unwrap().media.unwrap())
+            .face(query.indices[key]).unwrap();
+        let (_, origin, ..) = app.page_frame.collection_viewports[GALLERY];
+        let top = app.scroll_router_regions.iter().find(|region| region.id.as_str() == "global_stage").unwrap().rect.y;
+        app.global.scroll = (app.global.scroll + origin + cell.y - top - 16.0).clamp(0.0, app.global.max_scroll);
+    };
+    move_to_row(&mut app, "#152");
+    let [(request, args)] = render(&mut app).1.try_into().unwrap();
+    assert_eq!(args["cursor"], "more");
+    app.query_reply(&request, 200, &json!({"items":items[50..],"total":items.len()}));
+    assert!(render(&mut app).1.is_empty());
+
+    let task = |step| json!({"task_id":"progress","started_ms":1,"completed":step,"total":30,
+        "items":[{"pending":true,"meta":{"provenance":{"group":"Harbor"}}}]});
+    let progress = |app: &mut VfWebApp, tasks: Value| {
+        app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":PLUGIN,"active_tasks":tasks})).unwrap());
+        assert!(render(app).1.is_empty(), "progress patch issued a query");
+        assert!(render(app).1.is_empty(), "settling a progress patch issued a query");
+    };
+    app.global.scroll = 1.0;
+    assert!(render(&mut app).1.is_empty());
+    for tasks in [json!([task(1)]), json!([])] {
+        progress(&mut app, tasks);
+        assert_eq!(app.global.scroll, 1.0, "the collection starts below the viewport top");
+    }
+
+    let row = format!("{GALLERY}/row/{KEY}");
+    let row_top = |scene: &SceneFrame| target(scene, "view:media_cell", &row).map(|rect| rect.y);
+    move_to_row(&mut app, KEY);
+    for key in ["#151", "#150"] { app.toggle_query_selection(&format!("{GALLERY}/row/{key}")); }
+    render(&mut app);
+    let compare = |app: &mut VfWebApp| {
+        app.handle_hit_action("view:button", &format!("{GALLERY}/selection/0"), &mut Vec::new());
+        render(app);
+        render(app);
+        assert!(app.page_interaction.scroll_target.is_none());
+    };
+    let deep = app.global.scroll;
+    compare(&mut app);
+    let landed = app.global.scroll;
+    assert!(landed > 0.0 && landed < deep);
+    for tasks in [json!([task(1)]), json!([task(2)]), json!([])] {
+        progress(&mut app, tasks);
+        assert_eq!(app.global.scroll, landed, "Compare stays at its automatic landing");
+    }
+    compare(&mut app);
+    assert_eq!(app.global.scroll, deep, "closing Compare restores the deep position");
+    compare(&mut app);
+    move_to_row(&mut app, KEY);
+    let initial = render(&mut app).0;
+    let before = row_top(&initial).unwrap_or_else(|| {
+        let hits: Vec<_> = initial.hit_regions.iter().filter(|hit| hit.action == "view:media_cell")
+            .map(|hit| (&hit.payload, hit.rect.y)).collect();
+        panic!("anchor offscreen at {} viewport {:?}, visible {hits:?}",
+            app.global.scroll, app.page_frame.collection_viewports[GALLERY]);
+    });
+    let address = instance(PLUGIN, "gallery", None);
+    for step in 1..=30 {
+        let tasks = json!([task(step)]);
+        if step % 2 == 0 {
+            snapshot["active_tasks"] = tasks;
+            let ClientIntent::PluginViewState { request, session_uid, .. } =
+                app.request_plugin_view_state(String::new(), PLUGIN.into()) else { unreachable!() };
+            assert!(session_uid.is_empty());
+            app.plugin_reply(PluginRequest::ViewState, PLUGIN.into(), request, 200, snapshot.clone(), &mut Vec::new());
+        } else {
+            app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":PLUGIN,"active_tasks":tasks})).unwrap());
+        }
+        assert!(render(&mut app).1.is_empty(), "progress step {step} issued a query");
+        let (scene, queries) = render(&mut app);
+        assert!(queries.is_empty(), "progress step {step} issued a query: {queries:?}");
+        assert_eq!(app.plugin_views.queries[GALLERY].selected.len(), 2);
+        assert_eq!(app.state.local_states[&address]["compare_gallery"], true);
+        assert_eq!(row_top(&scene), Some(before), "progress step {step} moved the anchor");
+
+        let deep = app.global.scroll;
+        app.global.scroll = 0.0;
+        let (top, queries) = render(&mut app);
+        assert!(queries.is_empty());
+        assert!(shows(&top, &format!("Step {step}/30")), "missing progress at step {step}");
+        app.global.scroll = deep;
+        assert!(render(&mut app).1.is_empty());
+    }
+
+    let receipt = |ordinal| json!({"call_node_id":ordinal,"session_uid":"test-session","branch_id":"main",
+        "tool_name":"studio.generate","status":"completed","created_ms":ordinal,"summary":{},"attachments":[]});
+    app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":PLUGIN,"active_tasks":[],
+        "media_receipts":[receipt(202),receipt(203)]})).unwrap());
+    assert!(render(&mut app).1.is_empty(), "the layout settles before the replacement query");
+    let [(request, args)] = render(&mut app).1.try_into().unwrap();
+    assert_eq!(args["anchor_item_key"], KEY);
+    let refreshed: Vec<_> = [image(203), image(202)].into_iter().chain(items).collect();
+    assert_eq!(refreshed[52]["key"], KEY);
+    app.query_reply(&request, 200, &json!({"items":refreshed,"total":refreshed.len()}));
+    let (scene, queries) = render(&mut app);
+    assert!(queries.is_empty());
+    assert_eq!(app.plugin_views.queries[GALLERY].selected.len(), 2);
+    assert_eq!(app.state.local_states[&address]["compare_gallery"], true);
+    assert!((row_top(&scene).expect("the deep anchor is visible after completion") - before).abs() <= 1.0);
+
+    progress(&mut app, json!([task(1)]));
+    app.global.scroll = app.global.max_scroll;
+    assert!(render(&mut app).1.is_empty());
+    let running_max = app.global.max_scroll;
+    progress(&mut app, json!([]));
+    assert!(app.global.max_scroll < running_max);
+    assert_eq!(app.global.scroll, app.global.max_scroll, "removing progress keeps the bottom pinned");
+
+    app.state.set_local_value(&address, "kept", json!("kept"));
+    let [(request, args)] = render(&mut app).1.try_into().unwrap();
+    assert_eq!(args["kept"], true);
+    assert!(args.get("anchor_item_key").is_none());
+    assert!(app.plugin_views.queries[GALLERY].selected.is_empty());
+    assert_eq!(app.state.local_states[&address]["compare_gallery"], false);
+    app.query_reply(&request, 200, &json!({"items":[],"total":0}));
+    assert!(render(&mut app).1.is_empty());
+    assert_eq!(app.global.scroll, 0.0);
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":PLUGIN,"active_tasks":[task(1)]})).unwrap());
+    let (scene, queries) = render(&mut app);
+    assert!(queries.is_empty());
+    assert_eq!(app.global.scroll, 0.0);
+    assert!(shows(&scene, "Step 1/30"));
+}
+
+#[test]
+fn right_stage_collection_respects_the_existing_static_list_anchor() {
+    use crate::state::PluginRegistration;
+    use vf_gpui::theme::ThemeMode;
+    use vf_harness_proto::tree::SessionMeta;
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_reduced_motion(true);
+    app.state.connection = ConnectionStatus::Connected;
+    app.state.session = Some(SessionMeta {
+        uid:"session".into(), title:"Session".into(), active_branch:"main".into(),
+        archived:false, created_ms:0, workspace_root:".".into(),
+    });
+    let view = serde_json::from_value(json!({"id":"items","title":"Items","data":{"notice":"state.notice","notes":"state.notes"},
+        "spec":{"sections":[{"kind":"section","when":"$doc.notice == true","children":[{"kind":"item","title":"New notice"}]},
+            {"kind":"section","children":[
+                {"kind":"list","query":{"tool":"lookup"},"template":{"kind":"item","title":"{$item.title}"}},
+                {"kind":"list","source":"$doc.notes","key":"$item.id","template":{"kind":"item","title":"{$item.title}"}}
+            ]}]}})).unwrap();
+    app.state.register_plugin_entry(PluginRegistration {
+        plugin_id:"catalog".into(), content_hash:"test".into(), views:vec![view], ..Default::default()
+    });
+    app.right_stage = RightStageMode::PluginPanel { plugin_id:"catalog".into(), view_id:"items".into(), param:None };
+    app.plugin_views.full_stage = true;
+    let notes: Vec<_> = (0..30).map(|i| json!({"id":i,"title":format!("Note {i}")})).collect();
+    app.state.plugin_view_data.insert("catalog".into(), json!({"live_state":{"notes":notes}}));
+    let draw = |app: &mut VfWebApp| app.render_frame(1200.0, 720.0, 1.0);
+    let request = draw(&mut app).intents.into_iter().find_map(|intent| match intent {
+        ClientIntent::PluginQuery { request, .. } => Some(request),
+        _ => None,
+    }).unwrap();
+    let items: Vec<_> = (0..12).map(|i| json!({"id":i,"title":format!("Row {i}")})).collect();
+    app.query_reply(&request, 200, &json!({"items":items,"total":items.len()}));
+    draw(&mut app);
+    let query = &app.plugin_views.queries["s1/0"];
+    app.diff_scroll_y = (query.height(query.plan.as_ref().unwrap().height)
+        - 0.45 * app.right_stage_metrics.viewport_h).max(64.0);
+    let scene = draw(&mut app).scene;
+    assert!(app.page_frame.first_visible.is_some(), "the static list has a visible key at scroll {}, query {:?}, viewport {}, first note {}",
+        app.diff_scroll_y, app.page_frame.collection_viewports["s1/0"], app.right_stage_metrics.viewport_h,
+        super::collection_tests::shows(&scene, "Note 0"));
+    let (_, y, ..) = app.page_frame.collection_viewports["s1/0"];
+    let before = app.diff_scroll_y;
+    let origin = y + before;
+
+    app.queue_plugin_patch(PluginViewPatch { plugin_id:"catalog".into(),
+        live_state:BTreeMap::from([("notice".into(), json!(true)), ("notes".into(), json!(notes))]), ..Default::default() });
+    draw(&mut app);
+    assert!(app.page_frame.anchor_position.is_some());
+    let (_, y, ..) = app.page_frame.collection_viewports["s1/0"];
+    let growth = y + app.page_frame.scroll_y.unwrap() - origin;
+    assert!(growth > 0.0);
+    assert_eq!(app.diff_scroll_y, before + growth, "the inspector applies the height change once");
 }

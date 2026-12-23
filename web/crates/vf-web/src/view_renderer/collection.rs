@@ -32,7 +32,7 @@ impl Draw<'_, '_> {
             id: id.into(), tool: query.tool.clone(), args, height: row, key: key.clone(), selection_id: selection_id.clone(),
             group_by: group_by.clone().or_else(|| collapsible_groups.then(|| "$item.group".into())),
             doc: Arc::clone(&self.doc), local: self.local.clone(),
-            near_end: false, anchor: None, expansion: None, sidebar: self.query_sidebar,
+            near_end: false, anchor: None, scroll_anchor: None, expansion: None, sidebar: self.query_sidebar,
             media: layout.is_media().then_some((*layout, rect.w.max(1.0))),
             sources: self.page.view.data.values().cloned().collect(),
         };
@@ -43,6 +43,9 @@ impl Draw<'_, '_> {
             ui::row::section_header(self.scene, self.pal, rect, "Loading…");
             return rect.h;
         };
+        if !matches!(layout, ListLayout::HorizontalStrip { .. }) {
+            plan.scroll_anchor = self.query_scroll.map(|(drawn, top)| (rect.y + drawn, drawn, top));
+        }
         let can_select = cache.can_select(&plan);
         let selected = cache.selected.len();
         let selectable = !selection_bar.is_empty() || selection_id.is_some();
@@ -214,7 +217,7 @@ impl Draw<'_, '_> {
             instance: self.instance.clone(), body: self.body, page_body: self.page_body, menu: None, title: self.title.clone(),
             picker: None, item_title: None, plugin_title: self.plugin_title, in_scroll_column: self.in_scroll_column,
             primary_run: self.primary_run, stop_drawn: self.stop_drawn, stop_payload: self.stop_payload.clone(),
-            canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, compact_stage: self.compact_stage, solo_stage: false,
+            canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, query_scroll: None, compact_stage: self.compact_stage, solo_stage: false,
         };
         nodes.iter().enumerate().fold(0.0, |height, (i, node)|
             height + draw.node(node, Rect { y: rect.y + height, h: 32.0, ..rect }, &format!("{id}/{i}"), Some(item), metrics))

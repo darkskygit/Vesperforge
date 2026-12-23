@@ -560,7 +560,7 @@ impl Page<'_> {
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, page_body: body, menu: None,
-            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false, compact_stage: false, solo_stage: false,
+            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false, query_scroll: None, compact_stage: false, solo_stage: false,
             title, item_title: None, plugin_title, primary_run, stop_payload, stop_drawn: false,
         };
         if !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default) {
@@ -574,11 +574,14 @@ impl Page<'_> {
         });
         let mut results = if split { body } else { sidebar };
         let mut y = body.y + 16.0 - scroll;
+        draw.query_scroll = Some((scroll, results.y));
         if split {
             let side_scroll = self.interaction.sidebar_scroll;
             draw.query_sidebar = true;
+            draw.query_scroll = Some((side_scroll, sidebar.y));
             let side_y = draw.column(&spec.sidebar, sidebar, sidebar.y + 16.0 - side_scroll, "side", false);
             draw.query_sidebar = false;
+            draw.query_scroll = Some((scroll, results.y));
             draw.frame.sidebar_scroll = Some((sidebar, (side_y + side_scroll - sidebar.bottom()).max(0.0)));
             results.x += sidebar.w;
             results.w -= sidebar.w;
@@ -853,6 +856,7 @@ struct Draw<'a, 'b> {
     queries: Option<&'a BTreeMap<String, QueryPage>>,
     collection_row: Option<bool>,
     query_sidebar: bool,
+    query_scroll: Option<(f32, f32)>,
     compact_stage: bool,
     solo_stage: bool,
 }

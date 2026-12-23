@@ -3032,6 +3032,7 @@ test("Every worker module stays within 600 lines", () => {
   const modules = readdirSync(dir).filter(name => name.endsWith(".js"))
   assert(modules.length >= 11, `found ${modules.length} modules`)
   let total = 0
+  let nonblank = 0
   let bytes = 0
   let longLines = 0
   for (const name of modules) {
@@ -3039,13 +3040,15 @@ test("Every worker module stays within 600 lines", () => {
     const lines = source.trimEnd().split("\n")
     assert(lines.length <= 600, `src/${name} has ${lines.length} lines (limit 600)`)
     total += lines.length
+    nonblank += lines.filter(line => line.trim()).length
     bytes += Buffer.byteLength(source)
     longLines += lines.filter(line => Buffer.byteLength(line) > 140).length
     assert(lines.every(line => (line.match(/;/g) ?? []).length < 3), `src/${name} packs several statements on one line`)
   }
   assert(total <= 7230, `total src lines ${total} exceeds 7230`)
+  assert(nonblank <= 7071, "src exceeds 7071 nonblank lines: " + nonblank)
   assert(bytes / total <= 52, `mean bytes per line ${bytes / total} exceeds 52`)
-  assert(longLines <= 113, `found ${longLines} lines over 140 bytes (limit 113)`)
+  assert(longLines <= 108, `found ${longLines} lines over 140 bytes (limit 108)`)
 })
 for (const scale of [1, 2]) test(`Full scale x${scale} recipes, offline adapters, parts, slot items and subjects stay under 60 KB`, () => {
   reset()
@@ -5104,6 +5107,77 @@ test("Continue as it was freezes recipe text while continuing with the current r
     const next = ok("generate", { base: "workbench" }, "ui").backend_task.items[0]
     eq(next.request.prompt, expected + ", a ferry")
     eq(next.provenance.parent_ordinal, 128)
+  }
+})
+
+test("Gallery keeps deep anchors through a split receipt and resumes without skipping twins", () => {
+  reset()
+  const make = ordinal => receiptFrom({ request: {} }, ordinal)
+  for (const ordinal of [...Array.from({ length: 218 }, (_, i) => 248 - i), 30, 29]) make(ordinal)
+  fixture.media.reverse()
+  // A four-slot task crosses the first-page boundary, in slot order.
+  const batch = fixture.media.splice(47, 4)
+  const attachments = batch.map((row, i) => ({
+    ...row.attachments[0], slot: String(i), meta: { ...row.attachments[0].meta, ordinal: 149 + i },
+  }))
+  // Move the original ordinal owners below the batch to the now-vacant ordinals.
+  for (const row of fixture.media) {
+    const meta = row.attachments[0].meta
+    if (meta.ordinal >= 149 && meta.ordinal <= 152) meta.ordinal += 49
+  }
+  fixture.media.splice(47, 0, { task_id: "four", created_ms: batch[0].created_ms, attachments })
+  const newest = fixture.media.splice(fixture.media.findIndex(row => row.call_node_id === 30), 1)[0]
+  newest.created_ms = 1000
+  fixture.media.unshift(newest)
+  attachments[2].blob_hash = attachments[1].blob_hash
+  const keys = page => page.items.map(item => item.key)
+  const collect = first => {
+    const result = keys(first)
+    let next = first.next_cursor
+    while (next) {
+      fixture.calls = []
+      const page = gallery({ cursor: next })
+      eq(fixture.calls.filter(call => call.method === "receipts.lookup").length, 0)
+      assert(page.next_cursor !== next)
+      result.push(...keys(page))
+      next = page.next_cursor
+    }
+    return result
+  }
+  const first = gallery({})
+  eq(fixture.calls.filter(call => call.method === "receipts.lookup").length, 0)
+  const all = collect(first)
+  eq(all.length, 220)
+  eq(new Set(all).size, 220)
+  eq(all[0], "#30")
+  eq(all.slice(48, 52), ["#149", "#150", "#151", "#152"])
+  for (const position of [50, 51, 52, 200, 201]) {
+    const anchor = all[position - 1]
+    fixture.calls = []
+    const page = gallery({ anchor_item_key: anchor })
+    eq(fixture.calls.filter(call => call.method === "receipts.lookup").length, 1)
+    eq(keys(page), all.slice(0, Math.min(position, 200)))
+    if (position === 201) eq(keys(gallery({ cursor: page.next_cursor }))[0], anchor)
+    eq(collect(page), all)
+  }
+})
+
+test("Gallery retains the next older image when a deep anchor is unkept or deleted", () => {
+  reset()
+  for (let ordinal = 1; ordinal <= 220; ordinal++) {
+    receiptFrom({ request: {} }, ordinal)
+    fixture.media[0].attachments[0].pinned = true
+  }
+  fixture.media[50].attachments[0].pinned = false
+  const anchor_item_key = "#170"
+  const capture = args => gallery({ anchor_item_key, ...args })
+  const unkept = capture({ kept: true })
+  fixture.media.splice(50, 1)
+  const deleted = capture({})
+  for (const page of [unkept, deleted]) {
+    eq(page.items.length, 51)
+    eq(page.items.at(-1).key, "#169")
+    assert(page.next_cursor)
   }
 })
 

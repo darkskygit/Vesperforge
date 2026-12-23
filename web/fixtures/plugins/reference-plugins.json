@@ -1,7 +1,7 @@
 {
   "global_plugins": [
     {
-      "content_hash": "a9a1f6bdbb7189f555cff2df8f6f89fc3858d32815b69f08710e6b6e2aa89141",
+      "content_hash": "bb655b169018cd1dee84e8dbfcd6408dc3fc0685bde872d050c0aef0ce466fdb",
       "diagnostic": null,
       "enabled": true,
       "health": {
@@ -5213,6 +5213,39 @@
                   "actions": [],
                   "children": [
                     {
+                      "key": "$item.task_id != null ? $item.task_id : $item.call_node_id",
+                      "kind": "list",
+                      "layout": "rows",
+                      "source": "$doc.tasks",
+                      "surface": "card",
+                      "template": {
+                        "action": {
+                          "kind": "open",
+                          "target": {
+                            "id": "create",
+                            "kind": "page",
+                            "param": null
+                          }
+                        },
+                        "image": null,
+                        "kind": "item",
+                        "progress": null,
+                        "status": "busy",
+                        "subtitle": "{`${len(filter($item.items, $item.pending == true))} in progress`}",
+                        "title": "{$item.items[0].meta.provenance.group != null ? $item.items[0].meta.provenance.group : \"In progress\"}",
+                        "value": "{$item.total != null && $item.total > 0 ? `Step ${$item.completed != null ? $item.completed : 0}/${$item.total}` : \"Queued\"}"
+                      }
+                    }
+                  ],
+                  "collapsible": false,
+                  "kind": "section",
+                  "title": null,
+                  "when": "$doc.viewport.offline != true && $doc.tasks != null && len($doc.tasks) > 0"
+                },
+                {
+                  "actions": [],
+                  "children": [
+                    {
                       "empty": "No images found",
                       "group_by": "$item.date",
                       "key": "$item.key",
@@ -5222,7 +5255,7 @@
                         "target_height_px": 180
                       },
                       "query": {
-                        "args": "object(\"op\", \"gallery\", \"q\", $local.gallery_query, \"kept\", $local.kept == \"kept\", \"tasks\", $doc.tasks, \"subject\", $local.gallery_filters.subject.id, \"recipe\", $local.gallery_filters.recipe.id, \"model\", $local.gallery_filters.model.id, \"adapter\", $local.gallery_filters.adapter.id)",
+                        "args": "object(\"op\", \"gallery\", \"q\", $local.gallery_query, \"kept\", $local.kept == \"kept\", \"subject\", $local.gallery_filters.subject.id, \"recipe\", $local.gallery_filters.recipe.id, \"model\", $local.gallery_filters.model.id, \"adapter\", $local.gallery_filters.adapter.id)",
                         "limit": 50,
                         "row_height": "standard",
                         "tool": "studio.query"

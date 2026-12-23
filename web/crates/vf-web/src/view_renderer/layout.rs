@@ -18,7 +18,9 @@ impl Draw<'_, '_> {
                     .flat_map(|node| if let ViewNode::Section { children, .. } = node { children.as_slice() } else { std::slice::from_ref(node) })
                     .filter(|node| self.visible(node, None));
                 self.solo_stage = matches!(children.next(), Some(ViewNode::Stage { .. })) && children.next().is_none();
+                self.query_scroll = Some((scroll, view.y));
                 let stage_end = self.column(&spec.sections, if compact { view } else { canvas }, canvas.y + 16.0 - stage_scroll, "s", false);
+                self.query_scroll = None;
                 self.compact_stage = false;
                 self.solo_stage = false;
                 let mut panel = if compact {
@@ -38,8 +40,10 @@ impl Draw<'_, '_> {
                 }
                 self.query_sidebar = !compact;
                 let side_scroll = if compact { 0.0 } else { self.page.interaction.sidebar_scroll };
+                self.query_scroll = Some(if compact { (scroll, view.y) } else { (side_scroll, panel.y) });
                 let end = self.column(fields, panel.intersect(view), panel.y + 8.0 - side_scroll, "side", false);
                 self.query_sidebar = false;
+                self.query_scroll = None;
                 if let Some((footer, h)) = footer {
                     let rect = Rect { y: view.bottom(), h, ..panel };
                     self.body = body;
@@ -115,10 +119,13 @@ impl Draw<'_, '_> {
                         ui::row::workbench_divider(self.scene, self.pal, trailing);
                         let side = self.page.interaction.sidebar_scroll;
                         self.query_sidebar = true;
+                        self.query_scroll = Some((side, trailing.y));
                         let end = self.column(detail, trailing, trailing.y + 8.0 - side, "detail", false);
                         self.query_sidebar = false;
+                        self.query_scroll = None;
                         self.frame.sidebar_scroll = Some((trailing, (end + side - trailing.bottom()).max(0.0)));
                     }
+                    self.query_scroll = Some((scroll, middle.y));
                     (self.column(list, middle, middle.y + 8.0 - scroll, "list", false) + scroll - middle.bottom()).max(0.0)
                 }
             }

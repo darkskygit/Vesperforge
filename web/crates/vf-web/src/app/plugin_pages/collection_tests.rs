@@ -3,7 +3,7 @@ use crate::{app::UiEvent, global_stage::GlobalRoute, state::{InputModality, Plug
 use vf_gpui::{layout::Rect, scene::{DrawCommand, SceneFrame}, theme::ThemeMode};
 
 const ADDRESS: &str = "catalog/catalog/";
-const SIZE: (f32, f32) = (1000.0, 700.0);
+pub(super) const SIZE: (f32, f32) = (1000.0, 700.0);
 
 fn catalog(sections: Value, touch: bool) -> VfWebApp {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -45,11 +45,11 @@ fn answer(app: &mut VfWebApp, size: (f32, f32), reply: Value) -> Value {
     args
 }
 
-fn shows(scene: &SceneFrame, label: &str) -> bool {
+pub(super) fn shows(scene: &SceneFrame, label: &str) -> bool {
     scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == label))
 }
 
-fn target(scene: &SceneFrame, action: &str, payload: &str) -> Option<Rect> {
+pub(super) fn target(scene: &SceneFrame, action: &str, payload: &str) -> Option<Rect> {
     scene.hit_regions.iter().find(|hit| hit.action == action && hit.payload == payload).map(|hit| hit.rect)
 }
 

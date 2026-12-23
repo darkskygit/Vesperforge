@@ -527,10 +527,11 @@ function* queryGallery(data, args) {
   const q = queryText(args)
   const condHash = JSON.stringify([Boolean(args.kept), args.source, args.recipe, args.model, args.adapter, args.subject, q])
   const parsed = args.cursor ? decodeGalleryCursor(args.cursor, condHash) : null
-  const summary = !(args.recipe || args.model || queryText(args) || args.adapter || args.subject)
-  const items = args.cursor || args.kept || args.source === "chat" || !summary ? [] : pendingStrip(args.tasks)
-  const anchorOrdinal = Number(String(args.anchor_item_key ?? "").slice(1)) || null
+  const summary = !(args.recipe || args.model || q || args.adapter || args.subject)
+  const items = args.op === "strip" && !args.cursor ? pendingStrip(args.tasks) : []
   const anchor = args.cursor ? null : args.anchor_item_key
+  const ord = anchor?.startsWith("#") ? Number(anchor.slice(1)) || null : null
+  const anchorMs = ord ? (yield rpc("receipts.lookup", { ordinal: ord, include_global: true }))?.receipt?.created_ms ?? null : null
   let anchorReached = !anchor
   let found = parsed?.total ?? 0
   let listCursor = parsed ? parsed.list : {}
@@ -568,16 +569,15 @@ function* queryGallery(data, args) {
         if (args.model && (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) !== args.model) continue
         if (args.subject && !imageSubjectTokens(image, data, true).has(args.subject)) continue
         if (!imageMatchesAdapter(image, args.adapter) || !imageMatchesQuery(image, q, data)) continue
-        if (imageKey === anchor || (anchorOrdinal && image.meta?.ordinal < anchorOrdinal)) anchorReached = true
         if (found - (parsed?.total ?? 0) >= limit && (anchorReached || items.length >= 200)) {
           resumeCursor = { c: condHash, list: rowStartList, row_key: rowKey, seen }
           break scan
         }
         seen.push(imageKey)
-        const ms = row.created_ms ?? 0
-        const date = new Date(ms).toISOString().slice(0, 10)
-        items.push(galleryItem(row, image, imageKey, date))
+        items.push(galleryItem(row, image, imageKey, new Date(row.created_ms ?? 0).toISOString().slice(0, 10)))
         found++
+        const past = anchorMs != null ? (row.created_ms ?? 0) < anchorMs : image.meta?.ordinal > 0 && image.meta.ordinal < (ord ?? 0)
+        if (imageKey === anchor || past) anchorReached = true
       }
       listCursor = afterRowCursor
       skipRowKey = null

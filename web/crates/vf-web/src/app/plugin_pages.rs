@@ -423,7 +423,10 @@ impl VfWebApp {
         self.page_interaction.scroll_target = None;
         if restore && let Some((sidebar, landed)) = saved.landed {
             let offset = self.plugin_scroll(sidebar);
-            if (*offset - landed).abs() <= 2.0 { *offset = saved.before[usize::from(sidebar)]; }
+            if (*offset - landed).abs() <= 2.0 {
+                *offset = saved.before[usize::from(sidebar)];
+                for page in self.plugin_views.queries.values_mut() { page.clear_origin(); }
+            }
         }
     }
 

@@ -110,7 +110,7 @@ impl Draw<'_, '_> {
             id: cache_id.clone(), tool: query.tool.clone(), args, height: h, key: None,
             group_by: (master_groups.is_some() && group.is_none() && !two).then(|| "$item.group".into()),
             doc: Arc::clone(&self.doc), local: self.local.clone(),
-            near_end: scroll + 5.0 * h >= max, anchor: None, expansion: None, sidebar: false,
+            near_end: scroll + 5.0 * h >= max, anchor: None, scroll_anchor: None, expansion: None, sidebar: false,
             sources: self.page.view.data.values().cloned().collect(),
         };
         let ready = !state.composing && state.due.is_none() && !self.page.invokes_disabled() && !self.page.obscured;
