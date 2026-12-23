@@ -7,13 +7,40 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace vf::h3 {
+
+uint64_t vae_pipe_stage_step_count() noexcept;
+
 namespace {
+
+constexpr int kVaePipeChunkLayers = 4;
+
+// Set VESPERFORGE_H3_VAE_PIPE_STAGE=0 to disable 4-block 1-lag pipelined GPU
+// evaluation in the ViT-VAE decoder and revert to per-layer synchronous eval.
+bool h3_vae_pipe_stage_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* v = std::getenv("VESPERFORGE_H3_VAE_PIPE_STAGE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+thread_local uint64_t g_vae_pipe_stage_steps = 0;
+
+void pipe_stage_step(std::vector<Array>& prev_roots, std::vector<Array> cur) {
+    vf::async_eval(cur);
+    ++g_vae_pipe_stage_steps;
+    if (!prev_roots.empty()) {
+        mx::eval(prev_roots);
+    }
+    prev_roots = std::move(cur);
+}
 
 Array silu(const Array& x) {
     return x * mx::sigmoid(x);
@@ -165,7 +192,106 @@ Array stitch_tiles(const std::vector<std::vector<Array>>& tiles,
     return mx::concatenate(result_rows, 0);
 }
 
+Array decode_tile_impl(const Weights& w,
+                       const Array& tile_latent,
+                       const H3VaeConfig& cfg,
+                       std::vector<Array>* prev_roots) {
+    const int c = tile_latent.shape(1);
+    const int h_lat = tile_latent.shape(2);
+    const int w_lat = tile_latent.shape(3);
+    const int n_spatial = h_lat * w_lat;
+
+    // Flatten [1, C, h_lat, w_lat] -> [h_lat * w_lat, C], apply post_quant_conv, then proj_in.
+    auto flat = mx::reshape(
+        mx::transpose(mx::squeeze(tile_latent, 0), {1, 2, 0}), {n_spatial, c});
+    flat = apply_post_quant_conv_1x1(w, flat);
+
+    const auto spatial_tokens = linear_f32(w, flat, "decoder.proj_in");
+
+    // Append required num_registers learned register tokens + 1 zero cls token (matching Diffusers).
+    const auto reg_tokens = mx::reshape(
+        mx::astype(w.get("decoder.register_tokens"), mx::float32),
+        {cfg.num_registers, cfg.hidden_size});
+    const auto cls_token = mx::zeros({1, cfg.hidden_size}, mx::float32);
+    const int suffix_tokens = cfg.num_registers + 1;
+    const int n_total = n_spatial + suffix_tokens;
+    auto x = mx::concatenate({spatial_tokens, reg_tokens, cls_token}, 0);
+
+    const auto [rope_cos, rope_sin] = build_h3_vae_2d_rope(
+        h_lat, w_lat, suffix_tokens, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const int ffn_inner = cfg.hidden_size * cfg.ffn_mult;
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        x = [&]() {
+            const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
+
+            // Pre-attention affine RMSNorm.
+            const auto h1 = mx::fast::rms_norm(
+                x, mx::astype(w.get(blk + ".norm1.weight"), mx::float32), cfg.norm_eps);
+
+            auto q = mx::reshape(linear_f32(w, h1, blk + ".attn.to_q"), {n_total, cfg.num_heads, cfg.head_dim});
+            auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_total, cfg.num_heads, cfg.head_dim});
+            const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {n_total, cfg.num_heads, cfg.head_dim});
+
+            // Weightless RMSNorm on Q and K (qk_norm_affine=false).
+            q = mx::fast::rms_norm(q, std::nullopt, cfg.norm_eps);
+            k = mx::fast::rms_norm(k, std::nullopt, cfg.norm_eps);
+            q = apply_partial_2d_rope(q, rope_cos, rope_sin);
+            k = apply_partial_2d_rope(k, rope_cos, rope_sin);
+
+            const auto attended = sdpa_bidirectional_f32(q, k, v, attn_scale);
+            auto attn_out = linear_f32(w, attended, blk + ".attn.to_out.0");
+            if (w.has(blk + ".scale1")) {
+                attn_out = attn_out * mx::astype(w.get(blk + ".scale1"), mx::float32);
+            }
+            const auto x1 = x + attn_out;
+
+            // Pre-FFN affine RMSNorm + Diffusers SwiGLU ([value, gate] split) + scale2.
+            const auto h2 = mx::fast::rms_norm(
+                x1, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
+            const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
+            const auto val = mx::slice(uv, {0, 0}, {n_total, ffn_inner});
+            const auto gate = mx::slice(uv, {0, ffn_inner}, {n_total, 2 * ffn_inner});
+            auto ff_out = linear_f32(w, val * silu(gate), blk + ".ff.net.2");
+            if (w.has(blk + ".scale2")) {
+                ff_out = ff_out * mx::astype(w.get(blk + ".scale2"), mx::float32);
+            }
+            return x1 + ff_out;
+        }();
+        if (prev_roots) {
+            if (((i + 1) % kVaePipeChunkLayers) == 0 || i + 1 == cfg.num_layers) {
+                pipe_stage_step(*prev_roots, {x});
+            }
+        } else {
+            mx::eval(x);
+        }
+    }
+
+    // Required final LayerNorm (decoder.norm_out) -> decoder.proj_out -> drop suffix tokens.
+    const auto nw = mx::astype(w.get("decoder.norm_out.weight"), mx::float32);
+    if (w.has("decoder.norm_out.bias")) {
+        const auto nb = mx::astype(w.get("decoder.norm_out.bias"), mx::float32);
+        x = mx::fast::layer_norm(x, nw, nb, cfg.norm_eps);
+    } else {
+        x = mx::fast::rms_norm(x, nw, cfg.norm_eps);
+    }
+
+    const auto spatial_out = mx::slice(x, {0, 0}, {n_spatial, cfg.hidden_size});
+    const auto patches = linear_f32(w, spatial_out, "decoder.proj_out");
+
+    // Unpatchify [h_lat * w_lat, 3 * p * p] -> [h_lat * p, w_lat * p, 3].
+    const int p = cfg.patch_pixels;
+    auto img = mx::reshape(patches, {h_lat, w_lat, 3, p, p});
+    img = mx::transpose(img, {0, 3, 1, 4, 2});
+    return mx::reshape(img, {h_lat * p, w_lat * p, 3});
+}
+
 } // namespace
+
+uint64_t vae_pipe_stage_step_count() noexcept {
+    return g_vae_pipe_stage_steps;
+}
 
 Weights load_h3_vae_weights(const std::filesystem::path& path) {
     Weights weights;
@@ -271,87 +397,15 @@ Array h3_imagenet_denormalize(const Array& raw_hwc,
 }
 
 Array h3_vae_decode_tile(const Weights& w, const Array& tile_latent, const H3VaeConfig& cfg) {
-    const int c = tile_latent.shape(1);
-    const int h_lat = tile_latent.shape(2);
-    const int w_lat = tile_latent.shape(3);
-    const int n_spatial = h_lat * w_lat;
-
-    // Flatten [1, C, h_lat, w_lat] -> [h_lat * w_lat, C], apply post_quant_conv, then proj_in.
-    auto flat = mx::reshape(
-        mx::transpose(mx::squeeze(tile_latent, 0), {1, 2, 0}), {n_spatial, c});
-    flat = apply_post_quant_conv_1x1(w, flat);
-
-    const auto spatial_tokens = linear_f32(w, flat, "decoder.proj_in");
-
-    // Append required num_registers learned register tokens + 1 zero cls token (matching Diffusers).
-    const auto reg_tokens = mx::reshape(
-        mx::astype(w.get("decoder.register_tokens"), mx::float32),
-        {cfg.num_registers, cfg.hidden_size});
-    const auto cls_token = mx::zeros({1, cfg.hidden_size}, mx::float32);
-    const int suffix_tokens = cfg.num_registers + 1;
-    const int n_total = n_spatial + suffix_tokens;
-    auto x = mx::concatenate({spatial_tokens, reg_tokens, cls_token}, 0);
-
-    const auto [rope_cos, rope_sin] = build_h3_vae_2d_rope(
-        h_lat, w_lat, suffix_tokens, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-    const int ffn_inner = cfg.hidden_size * cfg.ffn_mult;
-
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
-
-        // Pre-attention affine RMSNorm.
-        const auto h1 = mx::fast::rms_norm(
-            x, mx::astype(w.get(blk + ".norm1.weight"), mx::float32), cfg.norm_eps);
-
-        auto q = mx::reshape(linear_f32(w, h1, blk + ".attn.to_q"), {n_total, cfg.num_heads, cfg.head_dim});
-        auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_total, cfg.num_heads, cfg.head_dim});
-        const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {n_total, cfg.num_heads, cfg.head_dim});
-
-        // Weightless RMSNorm on Q and K (qk_norm_affine=false).
-        q = mx::fast::rms_norm(q, std::nullopt, cfg.norm_eps);
-        k = mx::fast::rms_norm(k, std::nullopt, cfg.norm_eps);
-        q = apply_partial_2d_rope(q, rope_cos, rope_sin);
-        k = apply_partial_2d_rope(k, rope_cos, rope_sin);
-
-        const auto attended = sdpa_bidirectional_f32(q, k, v, attn_scale);
-        auto attn_out = linear_f32(w, attended, blk + ".attn.to_out.0");
-        if (w.has(blk + ".scale1")) {
-            attn_out = attn_out * mx::astype(w.get(blk + ".scale1"), mx::float32);
+    if (h3_vae_pipe_stage_enabled()) {
+        std::vector<Array> prev_roots;
+        auto img = decode_tile_impl(w, tile_latent, cfg, &prev_roots);
+        if (!prev_roots.empty()) {
+            mx::eval(prev_roots);
         }
-        x = x + attn_out;
-
-        // Pre-FFN affine RMSNorm + Diffusers SwiGLU ([value, gate] split) + scale2.
-        const auto h2 = mx::fast::rms_norm(
-            x, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
-        const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
-        const auto val = mx::slice(uv, {0, 0}, {n_total, ffn_inner});
-        const auto gate = mx::slice(uv, {0, ffn_inner}, {n_total, 2 * ffn_inner});
-        auto ff_out = linear_f32(w, val * silu(gate), blk + ".ff.net.2");
-        if (w.has(blk + ".scale2")) {
-            ff_out = ff_out * mx::astype(w.get(blk + ".scale2"), mx::float32);
-        }
-        x = x + ff_out;
-        mx::eval(x);
+        return img;
     }
-
-    // Required final LayerNorm (decoder.norm_out) -> decoder.proj_out -> drop suffix tokens.
-    const auto nw = mx::astype(w.get("decoder.norm_out.weight"), mx::float32);
-    if (w.has("decoder.norm_out.bias")) {
-        const auto nb = mx::astype(w.get("decoder.norm_out.bias"), mx::float32);
-        x = mx::fast::layer_norm(x, nw, nb, cfg.norm_eps);
-    } else {
-        x = mx::fast::rms_norm(x, nw, cfg.norm_eps);
-    }
-
-    const auto spatial_out = mx::slice(x, {0, 0}, {n_spatial, cfg.hidden_size});
-    const auto patches = linear_f32(w, spatial_out, "decoder.proj_out");
-
-    // Unpatchify [h_lat * w_lat, 3 * p * p] -> [h_lat * p, w_lat * p, 3].
-    const int p = cfg.patch_pixels;
-    auto img = mx::reshape(patches, {h_lat, w_lat, 3, p, p});
-    img = mx::transpose(img, {0, 3, 1, 4, 2});
-    return mx::reshape(img, {h_lat * p, w_lat * p, 3});
+    return decode_tile_impl(w, tile_latent, cfg, nullptr);
 }
 
 Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cfg) {
@@ -384,20 +438,40 @@ Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cf
 
     std::vector<std::vector<Array>> rows;
     rows.reserve(y_plan.starts.size());
-    for (size_t yi = 0; yi < y_plan.starts.size(); ++yi) {
-        const int y0 = y_plan.starts[yi] / p;
-        const int y1 = y0 + y_plan.lengths[yi] / p;
-        std::vector<Array> row;
-        row.reserve(x_plan.starts.size());
-        for (size_t xi = 0; xi < x_plan.starts.size(); ++xi) {
-            const int x0 = x_plan.starts[xi] / p;
-            const int x1 = x0 + x_plan.lengths[xi] / p;
-            const auto tile_z = mx::slice(z, {0, 0, y0, x0}, {1, c, y1, x1});
-            auto decoded = h3_vae_decode_tile(w, tile_z, cfg);
-            mx::eval(decoded);
-            row.push_back(std::move(decoded));
+    if (h3_vae_pipe_stage_enabled()) {
+        std::vector<Array> prev_roots;
+        for (size_t yi = 0; yi < y_plan.starts.size(); ++yi) {
+            const int y0 = y_plan.starts[yi] / p;
+            const int y1 = y0 + y_plan.lengths[yi] / p;
+            std::vector<Array> row;
+            row.reserve(x_plan.starts.size());
+            for (size_t xi = 0; xi < x_plan.starts.size(); ++xi) {
+                const int x0 = x_plan.starts[xi] / p;
+                const int x1 = x0 + x_plan.lengths[xi] / p;
+                const auto tile_z = mx::slice(z, {0, 0, y0, x0}, {1, c, y1, x1});
+                row.push_back(decode_tile_impl(w, tile_z, cfg, &prev_roots));
+            }
+            rows.push_back(std::move(row));
         }
-        rows.push_back(std::move(row));
+        if (!prev_roots.empty()) {
+            mx::eval(prev_roots);
+        }
+    } else {
+        for (size_t yi = 0; yi < y_plan.starts.size(); ++yi) {
+            const int y0 = y_plan.starts[yi] / p;
+            const int y1 = y0 + y_plan.lengths[yi] / p;
+            std::vector<Array> row;
+            row.reserve(x_plan.starts.size());
+            for (size_t xi = 0; xi < x_plan.starts.size(); ++xi) {
+                const int x0 = x_plan.starts[xi] / p;
+                const int x1 = x0 + x_plan.lengths[xi] / p;
+                const auto tile_z = mx::slice(z, {0, 0, y0, x0}, {1, c, y1, x1});
+                auto decoded = decode_tile_impl(w, tile_z, cfg, nullptr);
+                mx::eval(decoded);
+                row.push_back(std::move(decoded));
+            }
+            rows.push_back(std::move(row));
+        }
     }
 
     const auto stitched = stitch_tiles(rows, y_plan.overlaps, x_plan.overlaps);

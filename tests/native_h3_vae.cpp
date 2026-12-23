@@ -15,12 +15,21 @@
 
 #include "h3_vae.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numbers>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
+
+namespace vf::h3 {
+uint64_t vae_pipe_stage_step_count() noexcept;
+} // namespace vf::h3
 
 namespace {
 
@@ -219,10 +228,213 @@ void test_imagenet_denormalize_and_half_rope() {
           "vae_half_2d_rope_suffix_tokens_unrotated");
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnvVar(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+
+    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+
+    ~ScopedDefaultDevice() {
+        mx::set_default_device(prev);
+    }
+
+    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
+    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
+};
+
+bool all_finite(const Array& a) {
+    const auto f = mx::all(mx::isfinite(a));
+    mx::eval(f);
+    return f.item<bool>();
+}
+
+bool bit_equal_f32(const Array& a, const Array& b) {
+    const auto ac = mx::contiguous(a);
+    const auto bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    mx::synchronize();
+    if (ac.shape() != bc.shape() || ac.dtype() != mx::float32 || bc.dtype() != mx::float32 ||
+        ac.nbytes() != bc.nbytes()) {
+        return false;
+    }
+    return std::memcmp(ac.data<float>(), bc.data<float>(), ac.nbytes()) == 0;
+}
+
+bool poison_metal_pool_qnan_and_verify_reuse(const mx::Shape& shape, int count = 4) {
+    mx::synchronize();
+    mx::clear_cache();
+
+    size_t nelems = 1;
+    for (int d : shape) {
+        nelems *= static_cast<size_t>(d);
+    }
+    const size_t nbytes = nelems * sizeof(uint32_t);
+
+    std::set<const void*> addrs;
+    {
+        std::vector<Array> junk;
+        junk.reserve(static_cast<size_t>(count));
+        for (int k = 0; k < count; ++k) {
+            auto buffer = mx::allocator::malloc(nbytes);
+            void* raw = buffer.buffer().raw_ptr();
+            Array a(std::move(buffer), shape, mx::float32);
+            const uint32_t pattern = 0x7fc0deadU + static_cast<uint32_t>(k);
+            auto* dst = static_cast<uint32_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return false;
+            }
+            addrs.insert(raw);
+            junk.push_back(std::move(a));
+        }
+        mx::synchronize();
+    }
+    if (addrs.size() != static_cast<size_t>(count)) {
+        return false;
+    }
+
+    // Verify a same-shape allocation actually recycles one of the poisoned pool addresses,
+    // then re-poison it before returning it to the pool without calling clear_cache().
+    bool reused = false;
+    {
+        auto probe = mx::allocator::malloc(nbytes);
+        void* raw = probe.buffer().raw_ptr();
+        Array a(std::move(probe), shape, mx::float32);
+        reused = addrs.contains(raw);
+        auto* dst = static_cast<uint32_t*>(raw);
+        std::fill_n(dst, nelems, 0x7fc0deadU);
+    }
+    return reused;
+}
+
+void test_vae_pipe_stage_0_ulp_and_gating() {
+    ScopedDefaultDevice gpu_dev(mx::Device::gpu);
+    const auto make_cfg = [](int num_layers) {
+        H3VaeConfig cfg{
+            .num_layers = num_layers,
+            .hidden_size = 64,
+            .num_heads = 4,
+            .head_dim = 16,
+            .ffn_mult = 4,
+            .latent_channels = 24,
+            .patch_pixels = 16,
+            .num_registers = 4,
+            .tile_px = 256,
+            .overlap_px = 64,
+            .norm_eps = 1e-5f,
+            .rope_theta = 100.0,
+            .rope_dim_ratio = 0.5,
+        };
+        cfg.latents_mean[0] = 0.25f;
+        cfg.latents_std[0] = 1.5f;
+        return cfg;
+    };
+
+    // 1. Table-driven GPU parity & step-count checks across single-tile and multi-tile
+    //    geometries (non-multiple-of-4 and exact multiple-of-4 layer counts).
+    struct PipeCase {
+        const char* name;
+        int num_layers;
+        int lat_h;
+        int lat_w;
+        bool multi_tile;
+        uint64_t expected_hits;
+        uint32_t seed;
+    };
+    const PipeCase cases[] = {
+        {"vae_pipe_stage_single_tile_6l_hits_and_0_ulp", 6, 8, 8, false, 2, 4301},
+        {"vae_pipe_stage_multi_tile_5l_hits_and_0_ulp", 5, 24, 24, true, 8, 4302},
+        {"vae_pipe_stage_multi_tile_8l_hits_and_0_ulp", 8, 16, 24, true, 4, 4303},
+    };
+    for (const auto& tc : cases) {
+        const H3VaeConfig cfg = make_cfg(tc.num_layers);
+        const Weights w = build_tiny_vae_weights(cfg);
+        const Array lat = synth_f32({1, cfg.latent_channels, tc.lat_h, tc.lat_w}, tc.seed, 0.4f);
+        mx::eval(lat);
+
+        const auto run_decode = [&]() {
+            return tc.multi_tile ? h3_vae_decode(w, lat, cfg) : h3_vae_decode_tile(w, lat, cfg);
+        };
+
+        Array stock_out(0.0f);
+        uint64_t stock_hits = 0;
+        {
+            ScopedEnvVar disable("VESPERFORGE_H3_VAE_PIPE_STAGE", "0");
+            const uint64_t c0 = vae_pipe_stage_step_count();
+            stock_out = run_decode();
+            mx::eval(stock_out);
+            stock_hits = vae_pipe_stage_step_count() - c0;
+        }
+
+        const bool pool_reused = poison_metal_pool_qnan_and_verify_reuse(stock_out.shape(), 4);
+        Array pipe_out(0.0f);
+        uint64_t pipe_hits = 0;
+        {
+            ScopedEnvVar enable("VESPERFORGE_H3_VAE_PIPE_STAGE", nullptr);
+            const uint64_t c0 = vae_pipe_stage_step_count();
+            pipe_out = run_decode();
+            mx::eval(pipe_out);
+            pipe_hits = vae_pipe_stage_step_count() - c0;
+        }
+
+        check(pool_reused && stock_hits == 0 && pipe_hits == tc.expected_hits &&
+                  all_finite(pipe_out) && bit_equal_f32(pipe_out, stock_out),
+              tc.name);
+    }
+
+    // 2. CPU default device must bypass GPU stage pipelining (0 hits) on single and multi-tile.
+    {
+        const H3VaeConfig cfg = make_cfg(5);
+        const Weights w = build_tiny_vae_weights(cfg);
+        const Array lat_single = synth_f32({1, cfg.latent_channels, 4, 4}, 4304, 0.4f);
+        const Array lat_multi = synth_f32({1, cfg.latent_channels, 16, 24}, 4305, 0.4f);
+        mx::eval(lat_single, lat_multi);
+
+        ScopedEnvVar enable("VESPERFORGE_H3_VAE_PIPE_STAGE", nullptr);
+        ScopedDefaultDevice cpu_dev(mx::Device::cpu);
+        const uint64_t c0 = vae_pipe_stage_step_count();
+        const Array out_single = h3_vae_decode_tile(w, lat_single, cfg);
+        const Array out_multi = h3_vae_decode(w, lat_multi, cfg);
+        mx::eval(out_single, out_multi);
+        const uint64_t cpu_hits = vae_pipe_stage_step_count() - c0;
+        check(cpu_hits == 0 && all_finite(out_single) && all_finite(out_multi),
+              "vae_pipe_stage_cpu_device_zero_hits");
+    }
+}
+
 } // namespace
 
 int main() {
     test_tiling_and_register_tokens();
     test_imagenet_denormalize_and_half_rope();
+    test_vae_pipe_stage_0_ulp_and_gating();
     return failures == 0 ? 0 : 1;
 }
