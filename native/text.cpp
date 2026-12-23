@@ -1,5 +1,6 @@
 #include "bailing_load.hpp"
 #include "inkling2.hpp"
+#include "inkling2_copy.hpp"
 #include "ernie55.hpp"
 #include "deepseek41.hpp"
 #include "deepseek41_block.hpp"
@@ -405,6 +406,8 @@ int deepseek_copy_ngram() {
         std::clamp<long>(val, flash_mtp::CopyHistory::min_ngram, flash_mtp::CopyHistory::max_ngram));
 }
 
+bool copy_draft_enabled();
+
 struct Session {
     const Model& model;
     int context_len;
@@ -417,6 +420,8 @@ struct Session {
     std::optional<bailing::BailingSession> bailing;
     std::optional<inkling2::Inkling2Session> inkling2;
     Inkling2DsparkStats inkling2_dspark_stats{};
+    // Committed trunk inputs that decode copies drafts from. Present when the DSpark head is loaded.
+    std::optional<inkling2::Inkling2CopyDraft> inkling2_copy;
     std::optional<ernie55::Ernie55Session> ernie55;
     Ernie55DsparkStats ernie55_dspark_stats{};
     transaction::Stack<ernie55::Ernie55Mark> ernie55_savepoints;
@@ -464,6 +469,27 @@ struct Session {
         if (bailing_copy) {
             bailing_copy->reset();
             bailing_copy_base = bailing ? bailing->position() : 0;
+        }
+    }
+
+    // Record a verified Inkling 2 step: `inputs` holds the current token and its drafts, and the
+    // first `committed` of them stay in the trunk.
+    void settle_inkling2_step(int copied, std::span<const int32_t> inputs, int accepted, size_t committed,
+                              bool dspark_ready = true) {
+        const int drafted = static_cast<int>(inputs.size()) - 1;
+        if (inkling2_copy) {
+            inkling2_copy->settle(copied, drafted, accepted);
+            std::array<uint32_t, dsv41::MAX_COPY_BATCH_EMIT> kept{};
+            std::copy_n(inputs.begin(), committed, kept.begin());
+            inkling2_copy->append({kept.data(), committed});
+        }
+        if (copied > 0) {
+            inkling2_copy->stats.committed += committed;
+        } else if (dspark_ready) {
+            ++inkling2_dspark_stats.steps;
+            inkling2_dspark_stats.draft_tokens += static_cast<uint64_t>(drafted);
+            inkling2_dspark_stats.accepted += static_cast<uint64_t>(accepted);
+            inkling2_dspark_stats.committed += committed;
         }
     }
 
@@ -592,6 +618,13 @@ struct Session {
                 inkling2.emplace(model.inkling2->config);
             }
             inkling2_dspark_stats = {};
+            // Set VESPERFORGE_COPY_DRAFT=0 to verify only the DSpark drafts.
+            if (inkling2_copy) {
+                inkling2_copy->restart(0);
+                inkling2_copy->stats = {};
+            } else if (model.inkling2->mtp && copy_draft_enabled()) {
+                inkling2_copy.emplace();
+            }
             return;
         }
         if (model.bailing) {
@@ -691,6 +724,7 @@ struct Session {
         }
         if (inkling2) {
             inkling2->rollback(id);
+            if (inkling2_copy) inkling2_copy->restart(inkling2->position());
             return;
         }
         if (bailing) {
@@ -1554,6 +1588,7 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
         : inkling2::forward_prefill(model, session, tokens, precision::exact, false, 0, want_readout);
+    if (state.inkling2_copy) state.inkling2_copy->append(ids);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2671,6 +2706,10 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             lanes.push_back({&*state->inkling2, tokens.back(), 0, want_readout});
         }
         const auto logits = inkling2::forward_prefill_cohort(*model.inkling2, lanes, plan);
+        for (const auto& segment : segments) {
+            auto& copy = static_cast<Session*>(segment.session)->inkling2_copy;
+            if (copy) copy->append({segment.tokens, segment.rows});
+        }
         for (size_t i = 0; i < seeds.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
                 seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
@@ -2951,6 +2990,9 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
         tokens[i] = static_cast<int32_t>(lane.token);
     }
     auto scores = inkling2::forward_decode_batch(*model.inkling2, sessions, {tokens.data(), lanes.size()}, plan);
+    for (const auto& lane : lanes) {
+        if (lane.session->inkling2_copy) lane.session->inkling2_copy->append({&lane.token, 1});
+    }
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.inkling2->config.unpadded_vocab_size, "Inkling 2", sample);
 }
@@ -8068,11 +8110,15 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
         vf::inkling2_validate(state, {&token, 1}, nullptr, 1);
         const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
         const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1, nax_sdpa);
-        const int draft_limit = std::min({model.config.mtp_block_size - 1, max_emit - 1,
-            capacity_rows - session.position() - 1, model.config.swa_ring_slack - 1, pos_cap});
+        const int row_limit = std::min({max_emit - 1, capacity_rows - session.position() - 1,
+                                        model.config.swa_ring_slack - 1});
+        const int draft_limit = std::min({model.config.mtp_block_size - 1, row_limit, pos_cap});
         std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
-        size_t rows = 1;
-        if (draft_limit > 0) {
+        const int copied = state.inkling2_copy ? state.inkling2_copy->propose(
+            token, session.position(), std::min(row_limit, vf::inkling2::inkling2_copy_cap(session.position(), 1)),
+            std::span{tokens}.subspan(1), [&](uint32_t next) { return state.stops(next); }) : 0;
+        size_t rows = 1 + static_cast<size_t>(copied);
+        if (copied == 0 && draft_limit > 0) {
             const auto draft =
                 vf::inkling2::forward_mtp_propose(model, session, tokens[0], vf::precision::exact, draft_limit);
             for (const int32_t next : draft.draft_tokens) {
@@ -8080,7 +8126,7 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
                 tokens[rows++] = next;
             }
         }
-        auto& stats = state.inkling2_dspark_stats;
+        int accepted = 0;
         if (rows == 1) {
             std::vector<vf::inkling2::Inkling2Session*> lanes{&session};
             out[0] = vf::read_scores(vf::inkling2::forward_decode_batch(model, lanes, {tokens.data(), 1}, plan), {});
@@ -8089,11 +8135,9 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
             const auto result = vf::inkling2::forward_mtp_verify(model, session, {tokens.data(), rows}, plan, state.stop_ids);
             for (size_t i = 0; i < result.emitted.size(); ++i) out[i] = static_cast<uint32_t>(result.emitted[i]);
             *count = result.emitted.size();
-            stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+            accepted = result.accepted_drafts;
         }
-        ++stats.steps;
-        stats.draft_tokens += rows - 1;
-        stats.committed += *count;
+        state.settle_inkling2_step(copied, {tokens.data(), rows}, accepted, *count);
     });
 }
 
@@ -8119,6 +8163,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         std::array<size_t, max_lanes> rows{};
         std::array<bool, max_lanes> lane_dspark_ready{};
         std::array<int, max_lanes> lane_draft_limit{};
+        std::array<int, max_lanes> copied{};
         std::array<vf::inkling2::PrefillLane, max_lanes> verify_lanes{};
         std::array<std::span<const uint32_t>, max_lanes> lane_stops{};
         std::vector<size_t> propose_indices;
@@ -8143,6 +8188,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         }
         const int batch_pos_cap =
             vf::inkling2::inkling2_dspark_pos_cap(batch_max_pos, static_cast<int>(count), nax_sdpa);
+        const int batch_copy_cap = vf::inkling2::inkling2_copy_cap(batch_max_pos, static_cast<int>(count));
 
         for (size_t i = 0; i < count; ++i) {
             const auto& lane = lanes[i];
@@ -8156,16 +8202,21 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
             if (ready && lane.max_emit >= 2) {
                 const int capacity_rows =
                     state.context_len > 0 ? state.context_len : inkling.config.max_position_embeddings;
-                const int draft_limit = std::min({
-                    inkling.config.mtp_block_size - 1,
+                const int row_limit = std::min({
                     lane.max_emit - 1,
                     per_lane_row_cap - 1,
                     capacity_rows - session.position() - 1,
                     inkling.config.swa_ring_slack - 1,
                     MAX_COPY_BATCH_EMIT - 1,
-                    batch_pos_cap,
                 });
-                if (draft_limit > 0) {
+                if (state.inkling2_copy) {
+                    copied[i] = state.inkling2_copy->propose(
+                        lane.token, session.position(), std::min(row_limit, batch_copy_cap),
+                        std::span{tokens[i]}.subspan(1), [&](uint32_t next) { return state.stops(next); });
+                    rows[i] += static_cast<size_t>(copied[i]);
+                }
+                const int draft_limit = std::min({inkling.config.mtp_block_size - 1, row_limit, batch_pos_cap});
+                if (copied[i] == 0 && draft_limit > 0) {
                     lane_draft_limit[i] = draft_limit;
                     propose_indices.push_back(i);
                     propose_lanes.push_back({&session, tokens[i][0], draft_limit});
@@ -8237,13 +8288,8 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
             step.accepted = static_cast<uint32_t>(res.accepted_drafts);
             step.nonfinite = false;
 
-            if (lane_dspark_ready[i]) {
-                auto& stats = lanes[i].session->inkling2_dspark_stats;
-                ++stats.steps;
-                stats.draft_tokens += step.drafted;
-                stats.accepted += step.accepted;
-                stats.committed += step.count;
-            }
+            lanes[i].session->settle_inkling2_step(copied[i], {tokens[i].data(), rows[i]}, res.accepted_drafts,
+                                                   step.count, lane_dspark_ready[i]);
         }
     });
 }
@@ -8260,6 +8306,15 @@ extern "C" void vf_inkling2_dspark_stats(const void* handle, uint64_t* out) noex
     out[2] = stats.accepted;
     out[3] = stats.committed;
     out[5] = state.model.inkling2->mtp ? 1 : 0;
+}
+
+extern "C" void vf_inkling2_copy_stats(const void* handle, uint64_t* out) noexcept {
+    const auto& copy = static_cast<const vf::Session*>(handle)->inkling2_copy;
+    const auto stats = copy ? copy->stats : vf::inkling2::Inkling2CopyStats{};
+    out[0] = stats.steps;
+    out[1] = stats.draft_tokens;
+    out[2] = stats.accepted;
+    out[3] = stats.committed;
 }
 
 extern "C" bool vf_ernie55_dspark_ready(const void* handle) noexcept {
@@ -10463,6 +10518,10 @@ extern "C" int vf_text_session_snapshot_finish(
         if (importer->inkling2) {
             try {
                 importer->inkling2->finish();
+                if (session.inkling2_copy) {
+                    session.inkling2_copy->restore({tokens, tokens ? static_cast<size_t>(length) : 0},
+                                                   session.inkling2->position());
+                }
             } catch (...) {
                 session.reset();
                 throw;

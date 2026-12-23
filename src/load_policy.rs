@@ -651,10 +651,10 @@ fn select_wired_bytes_up_to(candidates: &[u64], limits: [u64; 4], floor: u64, ma
         .find(|&requested| floor <= requested && requested <= max_requested && wired_admits(requested, limits))
 }
 
-/// Fixed host-side ring, slot chain and hash table retained per DeepSeek lane when CopyHistory
-/// is active. Matches `vf::flash_mtp::CopyHistory`
+/// Fixed host-side ring, slot chain and hash table retained per DeepSeek or Inkling 2 lane when
+/// CopyHistory is active. Matches `vf::flash_mtp::CopyHistory`
 /// (`(2 * 2^18 + 2^19) * sizeof(uint32_t) = 4,194,304 B`).
-pub const DEEPSEEK41_COPY_HISTORY_HOST_BYTES: u64 = (2 * (1u64 << 18) + (1u64 << 19)) * 4;
+pub const COPY_HISTORY_HOST_BYTES: u64 = (2 * (1u64 << 18) + (1u64 << 19)) * 4;
 
 /// Per-lane DeepSeek buffers for the checkpoint's supported native geometry.
 #[derive(Clone, Copy, Debug)]
@@ -837,7 +837,7 @@ fn deepseek41_lane_memory_with_chunk(
         chunk_rows,
         forward_row_bytes,
         cold_read_row_bytes,
-        copy_history_host_bytes: if copy_history { DEEPSEEK41_COPY_HISTORY_HOST_BYTES } else { 0 },
+        copy_history_host_bytes: if copy_history { COPY_HISTORY_HOST_BYTES } else { 0 },
     }
 }
 
@@ -1350,14 +1350,21 @@ pub fn inkling2_mtp_enabled() -> bool {
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
 }
 
+/// Matches `vf::copy_draft_enabled()` (`VESPERFORGE_COPY_DRAFT=0` disables it).
+fn copy_draft_enabled() -> bool {
+    std::env::var_os("VESPERFORGE_COPY_DRAFT").is_none_or(|v| v != "0")
+}
+
 /// Conservative per-lane estimate for the serving governor, including page rounding,
-/// two retained turn-boundary rings and one retained convolution state per savepoint.
+/// two retained turn-boundary rings, one retained convolution state per savepoint and the copy
+/// history of a lane with DSpark.
 pub fn inkling2_lane_memory(manifest: &Inkling2Manifest, mtp: bool) -> Result<(u64, u64), TextError> {
     let scratch = Inkling2Scratch::default();
     let empty = manifest.memory_budget(0, 1, mtp, scratch).map_err(TextError::other)?;
     let first_page = manifest.memory_budget(1, 1, mtp, scratch).map_err(TextError::other)?;
     let per_token = (first_page.kv_bytes - empty.kv_bytes) / 4096;
-    let base = 3 * (empty.kv_bytes + empty.sconv_bytes) + 4095 * per_token;
+    let copy_history = if mtp && copy_draft_enabled() { COPY_HISTORY_HOST_BYTES } else { 0 };
+    let base = 3 * (empty.kv_bytes + empty.sconv_bytes) + 4095 * per_token + copy_history;
     Ok((base, per_token))
 }
 

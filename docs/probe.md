@@ -243,7 +243,7 @@ The top-level document shares `schema`, `protocol`, `scope`, `tool`, `host`,
 | `run.wired` | Wired pool decision state (`no_candidate`, `rejected`, `applied` or `undetermined`), `policy_source`, `ladder_gib`, `admission`, `applied`, `reason` and `restore` (`ok` or `failed`) |
 | `totals` | Batch scheduler run totals (`completed`, `failed`, `decode_steps`, `decode_seconds`, `max_active_sessions`, `timed_decode_steps`, `timed_native_tg_active`, `cohort_prefill_steps`, `cohort_prefill_seconds`) |
 | `routes` | Run-level kernel and route counters (`scope: "run"`, `counts`) |
-| `speculative` | Run-level speculative counters (`mtp`, `flash_mtp`, `dspark`, `deepseek_copy`) |
+| `speculative` | Run-level speculative counters (`mtp`, `flash_mtp`, `dspark`, `deepseek_copy`, `inkling2_copy`) |
 | `weights` | File encodings (`source`), `disk_bytes`, `logical_source_bytes`, GGUF `import_layout` or SafeTensors `declared_quantization`, and `resident` (`bytes`, `method`, `streamed_at_load_bytes`, `layout`). `resident.layout` sums named arrays without storage deduplication, so aliases may share memory |
 | `cases[]` | Per-request records for `p1.8k` with `first_after_load`, `repeat`, token counts, token-id SHA-256 digests, raw `timestamps_ns`, `derived` metrics, `prefill_chunks`, `plan_bits`, `sentinel_fallback`, per-request `routes` diffs and `speculative` counts |
 | `summary` | Hot-sample `samples`, `median`, `mad`, `range` and `unstable` for `ttft_ns`, `prefill_tok_per_s`, `decode_tok_per_s`, `e2e_ns` and `decode_active_ns` under `p1.8k` |

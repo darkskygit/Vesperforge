@@ -364,6 +364,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         fn now(&self) -> std::time::Duration { self.inner.now() }
     }
 
+    const TOKENS: usize = 64;
     let model = TextModel::load_mtp(Path::new(&path)).unwrap();
     assert!(model.max_context() >= 8192);
     let snap_end = model.layout().prefill_boundaries(5000)[0];
@@ -371,8 +372,8 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
     for i in 0..(snap_end + 32) {
         prompt.push(65 + (i as u32 % 26));
     }
-    prompt.extend_from_slice(&[200010, 200001, 200004]);
-    let ctx_len = prompt.len() + 64;
+    // The open message makes the model continue the period, so decode copies from the prompt.
+    let ctx_len = prompt.len() + TOKENS;
     let boundaries = model.layout().prefill_boundaries(prompt.len());
     let weights = model.fingerprint_source_weights(None).unwrap();
 
@@ -403,13 +404,16 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
     cold.set_plan(Plan::EXACT).unwrap();
     let mut cold_tok = cold.prefill(&prompt).unwrap().token_id;
     let mut cold_seq = vec![cold_tok];
-    while cold_seq.len() < 9 {
-        let step = cold.copy_step(cold_tok, 9 - cold_seq.len()).unwrap();
+    while cold_seq.len() < TOKENS {
+        let step = cold.copy_step(cold_tok, TOKENS - cold_seq.len()).unwrap();
         for &tok in step.committed() {
             cold_seq.push(tok);
             cold_tok = tok;
         }
     }
+
+    let cold_copies = cold.inkling2_copy_stats().unwrap();
+    assert!(cold_copies.steps > 0, "the periodic prompt must produce history copies");
 
     // 2. Reopen SessionCache and restore into W=1 and W=4 TextEngine with DSpark.
     drop(exporter);
@@ -432,14 +436,15 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         }
     };
     let mut res_seq = vec![res_tok];
-    while res_seq.len() < 9 {
-        let step = resumed.copy_step(res_tok, 9 - res_seq.len()).unwrap();
+    while res_seq.len() < TOKENS {
+        let step = resumed.copy_step(res_tok, TOKENS - res_seq.len()).unwrap();
         for &tok in step.committed() {
             res_seq.push(tok);
             res_tok = tok;
         }
     }
     assert_eq!(res_seq, cold_seq, "restored W=1 Inkling2 DSpark must match cold prefill bit-for-bit");
+    assert_eq!(resumed.inkling2_copy_stats().unwrap(), cold_copies, "a restore must rebuild the copy history");
     drop(resumed);
 
     let ragged = model.layout().session_cache_domain(weights, Plan::EXACT, false, true);
@@ -471,7 +476,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
                     spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
                     mask: None,
                 },
-                limit: 9,
+                limit: TOKENS as u64,
             })
             .unwrap();
         assert_eq!(opened.cached_tokens, snap_end);
@@ -500,6 +505,71 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
         );
     }
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn inkling2_history_copies_match_plain_decode_when_provided() {
+    use std::path::Path;
+    use vesperforge::text::{TextModel, TextSession};
+
+    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
+        return;
+    };
+    const BATCH: usize = 32;
+    const ALONE: usize = 64;
+    let model = TextModel::load_mtp(Path::new(&path)).unwrap();
+    // Each lane repeats a period of its own length inside an open message.
+    let prompt = |lane: u32| -> Vec<u32> {
+        [200028, 200000, 200004].into_iter().chain((0..240).map(|i| 65 + i % (17 + 3 * lane))).collect()
+    };
+    let open = || model.session(512).unwrap();
+    let copy_alone = |session: &mut TextSession<'_>, tokens: &mut Vec<u32>, len: usize| {
+        while tokens.len() < len {
+            let step = session.copy_step(*tokens.last().unwrap(), len - tokens.len()).unwrap();
+            tokens.extend(step.committed());
+        }
+    };
+    for width in 1..=4u32 {
+        let mut expected = Vec::new();
+        let mut sessions = Vec::new();
+        for lane in 0..width {
+            let mut plain = open();
+            let mut tokens = vec![plain.prefill(&prompt(lane)).unwrap().token_id];
+            while tokens.len() < ALONE {
+                tokens.push(plain.decode(*tokens.last().unwrap()).unwrap().token_id);
+            }
+            expected.push(tokens);
+            let mut session = open();
+            let first = session.prefill(&prompt(lane)).unwrap().token_id;
+            sessions.push((session, vec![first]));
+        }
+        // Every lane decodes in the cohort until one reaches BATCH tokens.
+        while width > 1 && sessions.iter().all(|(_, tokens)| tokens.len() < BATCH) {
+            let mut lanes: Vec<_> = sessions
+                .iter_mut()
+                .map(|(session, tokens)| (session, *tokens.last().unwrap(), BATCH - tokens.len()))
+                .collect();
+            let steps = model.decode_copy_batch(&mut lanes).unwrap();
+            for ((_, tokens), step) in sessions.iter_mut().zip(&steps) {
+                tokens.extend(step.committed());
+            }
+        }
+        // Then each lane decodes alone, discards that stretch and decodes it again.
+        for (lane, (session, tokens)) in sessions.iter_mut().enumerate() {
+            let cohort = session.inkling2_copy_stats().unwrap().steps;
+            assert!(width == 1 || cohort > 0, "W={width} lane {lane} copied nothing in the cohort");
+            let id = session.savepoint().unwrap();
+            let kept = tokens.len();
+            copy_alone(session, tokens, ALONE);
+            assert_eq!(*tokens, expected[lane], "W={width} lane {lane}");
+            let alone = session.inkling2_copy_stats().unwrap().steps;
+            assert!(alone > cohort, "W={width} lane {lane} copied nothing alone");
+            session.rollback(id).unwrap();
+            tokens.truncate(kept);
+            copy_alone(session, tokens, ALONE);
+            assert_eq!(*tokens, expected[lane], "W={width} lane {lane} after a rollback");
+        }
+    }
 }
 
 #[test]
@@ -575,8 +645,53 @@ fn inkling2_cli_prompt_context_cache_round_trip_when_provided() {
     assert_eq!(restore["text"], save["text"]);
     assert!(save["dspark"]["steps"].as_u64().unwrap_or(0) > 0);
     assert_eq!(restore["dspark"], save["dspark"]);
+    assert_eq!(restore["inkling2_copy"], save["inkling2_copy"]);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn inkling2_copy_switch_keeps_cli_tokens_when_provided() {
+    use serde_json::{Value, json};
+    use std::process::Command;
+
+    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("inkling2-copy-switch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let requests = dir.join("requests.jsonl");
+    // An open message that repeats a period of 17 tokens, so the decode continues the period.
+    let prompt: Vec<u32> = [200028, 200000, 200004].into_iter().chain((0..240).map(|i| 65 + i % 17)).collect();
+    let request = json!({
+        "id": "period", "prompt_ids": prompt, "max_tokens": 64, "ignore_eos": true, "return_token_ids": true,
+    });
+    std::fs::write(&requests, request.to_string()).unwrap();
+    // Both runs prefill the same request without a context cache.
+    let run = |copy: &str| -> (Vec<Value>, u64, u64) {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .env("VESPERFORGE_COPY_DRAFT", copy)
+            .arg("--model").arg(&path)
+            .arg("--requests").arg(&requests)
+            .args(["--streams", "1"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let rows: Vec<Value> =
+            String::from_utf8(out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let [row, summary] = rows.as_slice() else { panic!("expected one request and one summary: {rows:?}") };
+        // The summary leaves the copy counters out of a run without copy steps.
+        let steps = |name: &str| summary[name]["steps"].as_u64().unwrap_or(0);
+        (row["token_ids"].as_array().unwrap().clone(), steps("inkling2_copy"), steps("dspark"))
+    };
+    let (copied, copy_steps, _) = run("1");
+    let (drafted, off_copy_steps, off_dspark_steps) = run("0");
+    assert!(copy_steps > 0, "the default must copy the repeated period");
+    assert_eq!(off_copy_steps, 0, "VESPERFORGE_COPY_DRAFT=0 must not copy");
+    assert!(off_dspark_steps > 0, "VESPERFORGE_COPY_DRAFT=0 must keep the DSpark drafts");
+    assert_eq!(copied.len(), 64);
+    assert_eq!(copied, drafted);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

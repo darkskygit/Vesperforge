@@ -1939,6 +1939,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     sink.finish(output)?;
 
     let dspark = session.dspark_stats();
+    let inkling2_copy = session.inkling2_copy_stats();
     let dflash2_receipt = loaded_dflash2.as_ref().map(|loaded| {
         let stats = session.dflash2_stats();
         vesperforge::dflash2::ExternalDraftReceipt::from_run(
@@ -1989,6 +1990,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
         if dspark.dspark_loaded {
             result["dspark"] = json!(dspark);
+            if let Some(copy) = inkling2_copy {
+                result["inkling2_copy"] = json!(copy);
+            }
         }
         if let Some(receipt) = &dflash2_receipt {
             result["external_draft"] = json!(receipt);
@@ -2013,6 +2017,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
         if dspark.dspark_loaded {
             eprintln!("dspark {}", json!(dspark));
+            if let Some(copy) = inkling2_copy {
+                eprintln!("inkling2_copy {}", json!(copy));
+            }
         }
         if let Some(receipt) = &dflash2_receipt {
             eprintln!("dflash2 {}", json!(receipt));

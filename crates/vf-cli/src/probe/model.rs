@@ -246,6 +246,7 @@ impl batch::Observer for Probe {
             "speculative": {
                 "mtp": mtp, "dspark": session.dspark_stats(),
                 "deepseek_copy": session.deepseek_copy_stats(),
+                "inkling2_copy": session.inkling2_copy_stats(),
             }
         }));
     }
@@ -404,7 +405,7 @@ fn worker_document(path: PathBuf) -> Value {
                 "qwen27_stock_m4_layers","precision","prefill_pipeline"
             ])
         },
-        "speculative": projection(totals, &["mtp","flash_mtp","dspark","deepseek_copy"]),
+        "speculative": projection(totals, &["mtp","flash_mtp","dspark","deepseek_copy","inkling2_copy"]),
         "weights": weights,
         "guard": projection(totals, &["physical_peak_bytes","mlx_peak_bytes"]),
         "cases": probe.cases,

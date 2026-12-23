@@ -8,6 +8,7 @@
 //   /tmp/native_inkling2
 
 #include "inkling2.hpp"
+#include "inkling2_copy.hpp"
 #include "inkling2_snapshot.hpp"
 
 #include <mlx/config.h>
@@ -990,6 +991,35 @@ void test_w1_page_binding_in_trunk() {
     std::cout << "PASS: w1_page_binding_in_trunk (max_ulp=0)\n";
 }
 
+void check_same_state(const Inkling2Config& cfg, const Inkling2Session& actual,
+                      const Inkling2Session& expected, int length) {
+    const auto compare_kv = [length](const HybridKvSlot& a, const HybridKvSlot& b) {
+        check(a.length() == length && b.length() == length, "incorrect kept KV length");
+        const auto view = [length](const HybridKvSlot& kv) {
+            return kv.is_global ? kv.global_pool.read_all(length) : kv.swa_ring.read_window(length);
+        };
+        const auto [a_k, a_v] = view(a);
+        const auto [b_k, b_v] = view(b);
+        check(bits_equal(a_k, b_k) && bits_equal(a_v, b_v), "kept KV differs from single-row decode");
+    };
+    check(actual.position() == length && expected.position() == length, "incorrect verification position");
+    for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+        compare_kv(actual.kv_slot(cid), expected.kv_slot(cid));
+        const auto& a = actual.sconv_state(cid);
+        const auto& b = expected.sconv_state(cid);
+        check(bits_equal(a.k_conv, b.k_conv) && bits_equal(a.v_conv, b.v_conv) &&
+              bits_equal(a.attn_conv, b.attn_conv) && bits_equal(a.mlp_conv, b.mlp_conv),
+              "kept convolution history differs from single-row decode");
+    }
+    for (int layer = 0; layer < cfg.mtp_num_layers; ++layer) {
+        compare_kv(actual.mtp_kv(layer), expected.mtp_kv(layer));
+    }
+    for (size_t tap = 0; tap < 4; ++tap) {
+        check(bits_equal(actual.last_target_hiddens()[tap], expected.last_target_hiddens()[tap]),
+              "kept MTP target differs from single-row decode");
+    }
+}
+
 void test_verify_retains_exact_prefix_across_ring_and_page_boundaries() {
     Inkling2Config cfg = Inkling2Config::mini_synthetic();
     cfg.sliding_window_size = 1024;
@@ -1004,16 +1034,6 @@ void test_verify_retains_exact_prefix_across_ring_and_page_boundaries() {
     const auto decode = [&](Inkling2Session& session, int32_t token) {
         std::vector<Inkling2Session*> lanes{&session};
         return forward_decode_batch(model, lanes, {&token, 1});
-    };
-    const auto compare_kv = [](const HybridKvSlot& actual, const HybridKvSlot& golden, int length) {
-        check(actual.length() == length && golden.length() == length, "incorrect kept KV length");
-        const auto view = [length](const HybridKvSlot& kv) {
-            return kv.is_global ? kv.global_pool.read_all(length) : kv.swa_ring.read_window(length);
-        };
-        const auto [actual_k, actual_v] = view(actual);
-        const auto [golden_k, golden_v] = view(golden);
-        check(bits_equal(actual_k, golden_k) && bits_equal(actual_v, golden_v),
-              "kept KV differs from single-row decode");
     };
 
     Inkling2Session base(cfg);
@@ -1045,27 +1065,344 @@ void test_verify_retains_exact_prefix_across_ring_and_page_boundaries() {
                   std::equal(result.emitted.begin(), result.emitted.end(), greedy.begin() + 1),
                   "verification did not keep the requested greedy prefix");
             for (int i = 0; i < kept; ++i) (void)decode(reference, greedy[i]);
-            check(speculative.position() == start + kept, "incorrect verification position");
-            for (int cid = 0; cid < cfg.num_visits(); ++cid) {
-                compare_kv(speculative.kv_slot(cid), reference.kv_slot(cid), start + kept);
-                const auto& actual = speculative.sconv_state(cid);
-                const auto& expected = reference.sconv_state(cid);
-                check(bits_equal(actual.k_conv, expected.k_conv) && bits_equal(actual.v_conv, expected.v_conv) &&
-                      bits_equal(actual.attn_conv, expected.attn_conv) && bits_equal(actual.mlp_conv, expected.mlp_conv),
-                      "kept convolution history differs from single-row decode");
-            }
-            for (int layer = 0; layer < cfg.mtp_num_layers; ++layer) {
-                compare_kv(speculative.mtp_kv(layer), reference.mtp_kv(layer), start + kept);
-            }
-            for (size_t tap = 0; tap < 4; ++tap) {
-                check(bits_equal(speculative.last_target_hiddens()[tap], reference.last_target_hiddens()[tap]),
-                      "kept MTP target differs from single-row decode");
-            }
+            check_same_state(cfg, speculative, reference, start + kept);
             check(bits_equal(decode(speculative, greedy[kept]), decode(reference, greedy[kept])),
                   "logits after partial or full acceptance differ from single-row decode");
         }
     }
     std::cout << "PASS: verify_retains_exact_prefix_across_ring_and_page_boundaries\n";
+}
+
+// A repeated span of 24 tokens that ends the committed history and also occurs earlier, where
+// `continuation` follows it.
+std::vector<uint32_t> repeated_history(std::span<const int32_t> continuation) {
+    std::vector<uint32_t> span(24);
+    for (size_t i = 0; i < span.size(); ++i) span[i] = 1000 + static_cast<uint32_t>(i);
+    auto history = span;
+    history.insert(history.end(), continuation.begin(), continuation.end());
+    history.push_back(2000);
+    history.insert(history.end(), span.begin(), span.end());
+    return history;
+}
+
+struct CopyLane {
+    Inkling2Session session;
+    std::vector<int32_t> greedy;  // greedy[0] is the current input.
+    int corrupt = 0;              // Index of the history token that differs from `greedy`, or 0.
+    uint32_t stop = UINT32_MAX;   // The copy must end before this token.
+    Inkling2CopyDraft copy{};
+    size_t done = 0;
+    int first_copy = -1;          // Tokens the first step copied.
+};
+
+// Decode every lane to the end of its `greedy` chain with copy drafts, and compare the emitted
+// tokens, the final state and the next logits with single-row decode.
+void check_copy_lanes(const Inkling2Model& model, std::vector<CopyLane>& lanes) {
+    const auto& cfg = model.config;
+    std::vector<Inkling2Session> reference;
+    for (auto& lane : lanes) {
+        reference.push_back(lane.session);
+        auto past = lane.greedy;
+        if (lane.corrupt) {
+            auto& token = past[static_cast<size_t>(lane.corrupt)];
+            token = (token + 1) % cfg.unpadded_vocab_size;
+        }
+        lane.copy.restore(repeated_history(past), lane.session.position());
+    }
+    const int width = static_cast<int>(lanes.size());
+    const auto unfinished = [&] {
+        return std::all_of(lanes.begin(), lanes.end(), [](const auto& lane) { return lane.done + 1 < lane.greedy.size(); });
+    };
+    while (unfinished()) {
+        std::vector<std::array<int32_t, 8>> inputs(lanes.size());
+        std::vector<PrefillLane> verify;
+        std::vector<int> copied;
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& lane = lanes[i];
+            inputs[i][0] = lane.greedy[lane.done];
+            const int left = static_cast<int>(lane.greedy.size() - lane.done) - 2;
+            const int limit = std::min(left, inkling2_copy_cap(lane.session.position(), width));
+            copied.push_back(lane.copy.propose(static_cast<uint32_t>(inputs[i][0]), lane.session.position(), limit,
+                                               std::span{inputs[i]}.subspan(1), [&](uint32_t t) { return t == lane.stop; }));
+            if (lane.first_copy < 0) lane.first_copy = copied[i];
+            verify.push_back({&lane.session, {inputs[i].data(), static_cast<size_t>(copied[i]) + 1}});
+        }
+        const auto results = width == 1 && copied[0] > 0
+            ? std::vector{forward_mtp_verify(model, *verify[0].session, verify[0].tokens)}
+            : forward_mtp_verify_batch(model, verify);
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& lane = lanes[i];
+            const auto& result = results[i];
+            check(std::equal(result.emitted.begin(), result.emitted.end(),
+                             lane.greedy.begin() + static_cast<std::ptrdiff_t>(lane.done) + 1),
+                  "copy step must emit the greedy tokens");
+            lane.copy.settle(copied[i], copied[i], result.accepted_drafts);
+            const std::vector<uint32_t> kept(inputs[i].begin(), inputs[i].begin() + result.kept_inputs);
+            lane.copy.append(kept);
+            lane.done += static_cast<size_t>(result.kept_inputs);
+        }
+    }
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& lane = lanes[i];
+        const auto decode = [&](Inkling2Session& session, int32_t token) {
+            std::vector<Inkling2Session*> one{&session};
+            return forward_decode_batch(model, one, {&token, 1});
+        };
+        for (size_t k = 0; k < lane.done; ++k) (void)decode(reference[i], lane.greedy[k]);
+        check_same_state(cfg, lane.session, reference[i], lane.session.position());
+        check(bits_equal(decode(lane.session, lane.greedy[lane.done]), decode(reference[i], lane.greedy[lane.done])),
+              "logits after copy steps differ from single-row decode");
+    }
+}
+
+std::vector<int32_t> greedy_chain(const Inkling2Model& model, Inkling2Session session, int32_t first, int count) {
+    std::vector<int32_t> chain{first};
+    for (int i = 0; i < count; ++i) {
+        std::vector<Inkling2Session*> one{&session};
+        auto next = mx::argmax(forward_decode_batch(model, one, {&chain.back(), 1}), -1);
+        mx::eval(next);
+        chain.push_back(static_cast<int32_t>(next.item<uint32_t>()));
+    }
+    return chain;
+}
+
+void test_copy_drafts_match_single_row_decode() {
+    const auto cfg = Inkling2Config::mini_synthetic();
+    const auto model = build_synthetic_model(cfg, 912);
+    for (int width = 1; width <= 4; ++width) {
+        const int cap = inkling2_copy_cap(0, width);
+        // Full acceptance, a rejection after two drafts, a rejected first draft and a stop token.
+        for (int first = 0; first < 4; ++first) {
+            std::vector<CopyLane> lanes;
+            for (int i = 0; i < width; ++i) {
+                Inkling2Session session(cfg);
+                std::vector<int32_t> prompt(static_cast<size_t>(7 + 6 * i));
+                for (size_t k = 0; k < prompt.size(); ++k) {
+                    prompt[k] = (i * 11 + static_cast<int>(k) * 5) % cfg.unpadded_vocab_size;
+                }
+                (void)forward_prefill(model, session, prompt);
+                auto greedy = greedy_chain(model, session, 30 + i, 18);
+                CopyLane lane{std::move(session), std::move(greedy)};
+                const int kind = (first + i) % 4;
+                if (kind == 1) lane.corrupt = 3;
+                if (kind == 2) lane.corrupt = 1;
+                if (kind == 3) lane.stop = static_cast<uint32_t>(lane.greedy[3]);
+                lanes.push_back(std::move(lane));
+            }
+            check_copy_lanes(model, lanes);
+            for (int i = 0; i < width; ++i) {
+                const auto& lane = lanes[static_cast<size_t>(i)];
+                const auto& stats = lane.copy.stats;
+                const int kind = (first + i) % 4;
+                const auto stop = std::find(lane.greedy.begin() + 1, lane.greedy.end(), static_cast<int32_t>(lane.stop));
+                const int until_stop = static_cast<int>(stop - lane.greedy.begin()) - 1;
+                check(lane.first_copy == std::min(cap, kind == 3 ? until_stop : cap),
+                      "the first step must copy up to the cap or the stop token");
+                if (kind == 0) {
+                    check(stats.steps >= 2 && stats.accepted == stats.draft_tokens,
+                          "a true continuation must keep every copied token");
+                } else if (kind == 1) {
+                    check(stats.accepted >= 2 && stats.accepted < stats.draft_tokens,
+                          "a wrong third token must keep two copied tokens");
+                } else if (kind == 2) {
+                    check(stats.steps >= 1 && stats.accepted < stats.draft_tokens,
+                          "a wrong first token must reject the copy");
+                }
+            }
+        }
+    }
+    std::cout << "PASS: copy_drafts_match_single_row_decode\n";
+}
+
+void test_copy_rejection_across_ring_and_page_boundaries() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.sliding_window_size = 1024;
+    cfg.swa_ring_slack = 16;
+    cfg.kv_page_rows = 4096;
+    cfg.num_hidden_layers = 4;
+    cfg.core_start = 2;
+    cfg.core_end = 4;
+    cfg.num_passes = 2;
+    cfg.nvfp4_layer_count = 2;
+    cfg.mtp_target_layer_ids = {1, 3, 5, 6};
+    const auto model = build_synthetic_model(cfg, 913);
+    Inkling2Session base(cfg);
+    for (int boundary : {cfg.swa_ring_capacity(), cfg.kv_page_rows}) {
+        const int start = boundary - 3;
+        while (base.position() < start) {
+            std::vector<int32_t> chunk(static_cast<size_t>(std::min(512, start - base.position())));
+            for (size_t i = 0; i < chunk.size(); ++i) {
+                chunk[i] = (base.position() + static_cast<int>(i)) % cfg.unpadded_vocab_size;
+            }
+            (void)forward_prefill(model, base, chunk);
+        }
+        const auto greedy = greedy_chain(model, base, 11, 12);
+        for (int corrupt : {0, 1, 2, 3, 6}) {
+            std::vector<CopyLane> lanes;
+            lanes.push_back({base, greedy, corrupt});
+            check_copy_lanes(model, lanes);
+            const auto& stats = lanes[0].copy.stats;
+            check(stats.steps > 0 && (corrupt == 0) == (stats.accepted == stats.draft_tokens),
+                  "the copy must cross the boundary with the requested rejection");
+        }
+    }
+    std::cout << "PASS: copy_rejection_across_ring_and_page_boundaries\n";
+}
+
+void test_copy_cap_by_position_and_width() {
+    constexpr std::array below{7, 7, 4, 3};
+    for (int width = 1; width <= 4; ++width) {
+        for (int position : {0, kInkling2DsparkLongContextPos - 1}) {
+            check(inkling2_copy_cap(position, width) == below[static_cast<size_t>(width - 1)], "copy cap below 256K");
+        }
+        for (int position : {kInkling2DsparkLongContextPos, 1000000}) {
+            check(inkling2_copy_cap(position, width) == 3, "copy cap from 256K");
+        }
+        check(width * (inkling2_copy_cap(0, width) + 1) <= 16, "a copy cohort must stay within 16 rows");
+    }
+    std::cout << "PASS: copy_cap_by_position_and_width\n";
+}
+
+void test_copy_match_threshold_and_pause() {
+    const std::array<int32_t, 8> next{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto never = [](uint32_t) { return false; };
+    // Copy after `matched` tokens, counting the current one, repeat an earlier span.
+    const auto propose = [&](Inkling2CopyDraft& copy, size_t matched) {
+        auto history = repeated_history(next);
+        history[history.size() - matched] = 3000;
+        copy.append(history);
+        std::array<int32_t, 7> out{};
+        return copy.propose(1, 100, 7, out, never);
+    };
+    // The history ends at trunk position 100.
+    const auto fresh = [&](int dspark_steps, int accepted) {
+        Inkling2CopyDraft copy;
+        copy.restart(100 - static_cast<int64_t>(repeated_history(next).size()));
+        for (int i = 0; i < dspark_steps; ++i) copy.settle(0, 7, accepted);
+        return copy;
+    };
+    struct Case { int steps, accepted; size_t matched; int drafts; };
+    for (const auto& c : {Case{0, 0, 11, 0}, Case{0, 0, 12, 7}, Case{4, 7, 12, 7}, Case{5, 7, 12, 0},
+                          Case{5, 7, 19, 0}, Case{5, 7, 20, 7}, Case{20, 4, 12, 7}}) {
+        auto copy = fresh(c.steps, c.accepted);
+        check(propose(copy, c.matched) == c.drafts,
+              "copy after " + std::to_string(c.steps) + " DSpark steps with " + std::to_string(c.matched) + " matched tokens");
+    }
+
+    auto copy = fresh(5, 7);
+    check(copy.confirmed_prefix() == 20, "a strong head must raise the threshold");
+    copy.settle(7, 7, 0);
+    check(copy.confirmed_prefix() == 20, "a copy step must not change the DSpark pass rate");
+    for (int i = 0; i < 2; ++i) copy.settle(0, 7, 0);
+    check(copy.confirmed_prefix() == 12, "a weak head must lower the threshold");
+    for (int i = 0; i < 9; ++i) copy.settle(0, 7, 7);
+    copy.restart(0);
+    check(copy.confirmed_prefix() == 12, "a restart must clear the pass rate");
+    for (int i = 0; i < 9; ++i) copy.settle(0, 7, 7);
+    const auto history = repeated_history(next);
+    copy.restore(history, 100);
+    check(copy.confirmed_prefix() == 12, "a restore must clear the pass rate");
+
+    std::array<int32_t, 7> out{};
+    const auto ready = [&] { return copy.propose(1, 100, 7, out, never) == 7; };
+    check(ready() && std::equal(out.begin(), out.end(), next.begin() + 1), "a restored history must copy");
+    check(copy.propose(1, 101, 7, out, never) == 0, "a history that misses trunk inputs must not copy");
+    check(copy.propose(1, 100, 7, out, [](uint32_t t) { return t == 4; }) == 2, "a copy must end before a stop token");
+    check(copy.propose(1, 100, 0, out, never) == 0, "a zero limit must not copy");
+    check(copy.propose(9, 100, 7, out, never) == 0, "a new token must not copy");
+    for (int i = 0; i < 3; ++i) copy.settle(7, 7, 0);
+    copy.settle(7, 7, 1);
+    for (int i = 0; i < 4; ++i) {
+        check(ready(), "three rejected copies must not pause");
+        copy.settle(7, 7, 0);
+    }
+    for (int i = 0; i < 8; ++i) {
+        check(!ready(), "four rejected copies must pause for eight steps");
+        copy.settle(0, 7, 0);
+    }
+    check(ready(), "copying must resume after eight steps");
+    std::cout << "PASS: copy_match_threshold_and_pause\n";
+}
+
+void test_copy_restore_past_the_history_window() {
+    constexpr int window = static_cast<int>(flash_mtp::CopyHistory::window);
+    constexpr int length = window + 64;
+    const std::array<int32_t, 8> next{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto never = [](uint32_t) { return false; };
+    const auto repeat = repeated_history(next);
+    // The span and its continuation start at `offset`, and the span ends the restored tokens.
+    struct Case { int offset, drafts; };
+    for (const auto& c : {Case{0, 0}, Case{64, 3}, Case{length / 2, 3}}) {
+        const auto label = " with a span at " + std::to_string(c.offset);
+        std::vector<uint32_t> tokens(static_cast<size_t>(length));
+        for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = 10000 + static_cast<uint32_t>(i);
+        std::copy_n(repeat.begin(), 24 + next.size(), tokens.begin() + c.offset);
+        std::copy_n(repeat.begin(), 24, tokens.end() - 24);
+        Inkling2CopyDraft copy;
+        copy.restore(tokens, length);
+        std::array<int32_t, 7> out{};
+        const auto propose = [&](uint32_t token, int position) {
+            return copy.propose(token, position, inkling2_copy_cap(position, 1), out, never);
+        };
+        // A copy needs the history to end at the trunk position.
+        for (int position : {64, window, length - 1, length + 1}) {
+            check(propose(1, position) == 0, "a restored history must end at the trunk position" + label);
+        }
+        check(propose(1, length) == c.drafts, "a restore must keep only the last window of tokens" + label);
+        if (c.drafts == 0) continue;
+        check(std::equal(out.begin(), out.begin() + 3, next.begin() + 1), "wrong copy after a restore" + label);
+        copy.append(std::vector<uint32_t>{1, 2, 3, 4});
+        check(propose(5, length) == 0 && propose(5, length + 4) == 3 &&
+              std::equal(out.begin(), out.begin() + 3, next.begin() + 5),
+              "committed tokens must continue the restored history" + label);
+    }
+    std::cout << "PASS: copy_restore_past_the_history_window\n";
+}
+
+void test_copy_history_isolated_by_session_reset() {
+    const auto cfg = Inkling2Config::mini_synthetic();
+    const auto model = build_synthetic_model(cfg, 914);
+    const std::array<int32_t, 8> old_next{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::array<int32_t, 8> new_next{1, 12, 13, 14, 15, 16, 17, 18};
+    const auto never = [](uint32_t) { return false; };
+    Inkling2Session session(cfg);
+    Inkling2CopyDraft copy;
+    std::array<int32_t, 7> out{};
+    const auto commit = [&](Inkling2Session& target, const std::vector<uint32_t>& tokens) {
+        std::vector<int32_t> ids;
+        for (const auto token : tokens) ids.push_back(static_cast<int32_t>(token) % cfg.unpadded_vocab_size);
+        (void)forward_prefill(model, target, ids);
+    };
+    const auto propose = [&] { return copy.propose(1, session.position(), 7, out, never); };
+
+    const auto before = repeated_history(old_next);
+    commit(session, before);
+    copy.append(before);
+    check(propose() == 7 && std::equal(out.begin(), out.end(), old_next.begin() + 1), "the first history must copy");
+    for (int i = 0; i < 5; ++i) copy.settle(0, 7, 7);
+
+    session.reset();
+    copy.restart(session.position());
+    check(session.position() == 0 && propose() == 0, "a reset session must not copy");
+    // Only the history before the reset continues this span.
+    const std::vector<uint32_t> span(before.begin(), before.begin() + 24);
+    commit(session, span);
+    copy.append(span);
+    check(propose() == 0, "a reset must drop the earlier history");
+
+    std::vector<uint32_t> rest;
+    for (const auto token : new_next) rest.push_back(static_cast<uint32_t>(token));
+    rest.push_back(2000);
+    rest.insert(rest.end(), span.begin(), span.end());
+    commit(session, rest);
+    copy.append(rest);
+    check(propose() == 7 && std::equal(out.begin(), out.end(), new_next.begin() + 1),
+          "a reset session must copy only its own history");
+    Inkling2Session fresh(cfg);
+    commit(fresh, span);
+    commit(fresh, rest);
+    check_same_state(cfg, session, fresh, session.position());
+    std::cout << "PASS: copy_history_isolated_by_session_reset\n";
 }
 
 void test_rejects_tokens_outside_unpadded_vocab() {
@@ -3253,6 +3590,12 @@ int main() {
     test_w1_page_binding_in_trunk();
     test_nax_candidate_plan_without_nax_is_exact();
     test_verify_retains_exact_prefix_across_ring_and_page_boundaries();
+    test_copy_drafts_match_single_row_decode();
+    test_copy_rejection_across_ring_and_page_boundaries();
+    test_copy_cap_by_position_and_width();
+    test_copy_match_threshold_and_pause();
+    test_copy_restore_past_the_history_window();
+    test_copy_history_isolated_by_session_reset();
     test_rejects_tokens_outside_unpadded_vocab();
     test_turn_savepoint_restores_swa_after_wrap();
     test_chunked_prefill_exceeding_swa_slack_matches_decode();

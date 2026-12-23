@@ -489,6 +489,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     pub(super) fn vf_inkling2_dspark_stats(session: *const c_void, out: *mut u64);
+    pub(super) fn vf_inkling2_copy_stats(session: *const c_void, out: *mut u64);
     pub(super) fn vf_text_session_cache_bytes(session: *const c_void) -> u64;
 }
 
@@ -496,7 +497,7 @@ unsafe extern "C" {
 impl TextModel {
     /// Builds a tiny 4-layer synthetic Inkling-2 model (MXFP8 experts, non-identity `embed_norm`)
     /// directly through the native C ABI for fast GPU multimodal end-to-end tests on 16 GiB hosts.
-    pub(super) fn synthetic_inkling2_for_test() -> Self {
+    pub(super) fn synthetic_inkling2_for_test(mtp: bool) -> Self {
         let d = 128i32;
         let vocab = 256i32;
         let unpadded = 240i32;
@@ -514,6 +515,7 @@ impl TextModel {
         let experts = 16i32;
         let topk = 4i32;
         let inter = 64i32;
+        let (mtp_layers, mtp_inter, mtp_rank) = if mtp { (3, 64, 16) } else { (0, 0, 0) };
         let cfg = NativeConfig {
             vocab_size: vocab,
             unpadded_vocab_size: unpadded,
@@ -539,12 +541,12 @@ impl TextModel {
             intermediate_size: inter,
             nvfp4_layer_count: 0,
             kv_page_rows: 16,
-            has_mtp: 0,
-            mtp_num_layers: 0,
-            mtp_intermediate_size: 0,
-            mtp_block_size: 0,
-            mtp_markov_rank: 0,
-            mtp_target_layer_ids: [0; 4],
+            has_mtp: mtp.into(),
+            mtp_num_layers: mtp_layers,
+            mtp_intermediate_size: mtp_inter,
+            mtp_block_size: if mtp { 8 } else { 0 },
+            mtp_markov_rank: mtp_rank,
+            mtp_target_layer_ids: if mtp { [1, 3, 5, 6] } else { [0; 4] },
             rms_norm_eps: 1e-6,
             final_logit_softcapping: 30.0,
             qk_l2_clip_threshold: 22.627417,
@@ -553,7 +555,7 @@ impl TextModel {
             route_scale: 8.0,
             mlp_gate_softcap: 4.0,
             mlp_up_softcap: 25.0,
-            mtp_rope_theta: 0.0,
+            mtp_rope_theta: if mtp { 10000.0 } else { 0.0 },
         };
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe { vf_inkling2_model_new(&cfg, &mut native, err, cap) })
@@ -581,10 +583,13 @@ impl TextModel {
                 dtype: 0,
                 borrowed: std::marker::PhantomData,
             };
-            native_call(|err, cap| unsafe {
-                vf_inkling2_text_load_tensor(native, cname.as_ptr(), &view, err, cap)
-            })
-            .unwrap_or_else(|e| panic!("load {name}: {e}"));
+            let load = if name.starts_with("model.llm.") {
+                vf_inkling2_text_load_tensor
+            } else {
+                vf_inkling2_text_load_mtp_tensor
+            };
+            native_call(|err, cap| unsafe { load(native, cname.as_ptr(), &view, err, cap) })
+                .unwrap_or_else(|e| panic!("load {name}: {e}"));
         };
         let push_f32 = |name: &str, shape: &[i32], scale: f32| {
             let elems: usize = shape.iter().map(|&x| x as usize).product();
@@ -699,6 +704,34 @@ impl TextModel {
                 .expect("load_expert_mxfp8");
             }
         }
+        if mtp {
+            push_bf16("fuse_weight", &[4, 4], 0.3, 0.0);
+            push_bf16("mask_embed", &[d], 0.2, 0.0);
+            push_bf16("norm.weight", &[d], 0.05, 1.0);
+            push_bf16("markov_head.dflare_norm.weight", &[d], 0.05, 1.0);
+            push_bf16("markov_head.markov_w1.weight", &[vocab, mtp_rank], 0.2, 0.0);
+            push_bf16("markov_head.rnn_proj.weight", &[3 * mtp_rank, 2 * mtp_rank + 2 * d], 0.05, 0.0);
+            push_bf16("markov_head.rnn_proj.bias", &[3 * mtp_rank], 0.05, 0.0);
+            push_bf16("markov_head.hidden_out.weight", &[d, mtp_rank], 0.05, 0.0);
+            push_bf16("markov_head.hidden_out.bias", &[d], 0.05, 0.0);
+        }
+        for layer in 0..mtp_layers {
+            let prefix = format!("layers.{layer}.");
+            for norm in ["dflare_norm", "input_layernorm", "post_attention_layernorm"] {
+                push_bf16(&format!("{prefix}{norm}.weight"), &[d], 0.05, 1.0);
+            }
+            for norm in ["q_norm", "k_norm", "k_norm_ctx"] {
+                push_bf16(&format!("{prefix}self_attn.{norm}.weight"), &[head_dim], 0.05, 1.0);
+            }
+            push_bf16(&format!("{prefix}self_attn.q_proj.weight"), &[q_dim, d], 0.05, 0.0);
+            for proj in ["k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx"] {
+                push_bf16(&format!("{prefix}self_attn.{proj}.weight"), &[kv_dim, d], 0.05, 0.0);
+            }
+            push_bf16(&format!("{prefix}self_attn.o_proj.weight"), &[d, q_dim], 0.05, 0.0);
+            push_bf16(&format!("{prefix}mlp.gate_proj.weight"), &[mtp_inter, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}mlp.up_proj.weight"), &[mtp_inter, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}mlp.down_proj.weight"), &[d, mtp_inter], 0.05, 0.0);
+        }
         native_call(|err, cap| unsafe { vf_inkling2_finish(native, err, cap) })
             .expect("vf_inkling2_finish");
 
@@ -726,7 +759,7 @@ impl TextModel {
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
             streams: 1,
-            mtp: false,
+            mtp,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
             _allocator_lease: None,

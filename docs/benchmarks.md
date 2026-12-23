@@ -133,8 +133,8 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    the original v0.0.22 Ling results because these runs served as diagnostics.
 
    The original v0.0.22 `Inkling-2-Mini` `1M W=1` run used DSpark.
-   Since v0.0.33, Inkling uses DSpark at `W=1` when eligible and skips it for
-   prompts of 262,144 tokens or more.
+   From v0.0.33 through v0.0.42, Inkling skipped DSpark for prompts of 262,144
+   tokens or more. Since v0.0.43, it drafts at every prompt length.
 5. **Historical oMLX baselines:** The default server runs disabled Lightning
    MTP. The separate oMLX Lightning runs enabled it.
 6. **Historical weight sources:** On M5 Ultra, Vesperforge used modified weights

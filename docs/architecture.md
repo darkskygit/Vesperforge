@@ -486,10 +486,25 @@ light-cone pruning, and intermediate chunk unembed skipping. The optional three
 layer DSpark head uses Split-K non-causal BF16 attention with a fixed
 16,384-token Pre-RoPE L1 sliding-window ring, a zero-sync rank 256 Markov RNN,
 and a 2-pass monotonic fused argmax readout. Batched DSpark proposes for `W=2..4` active streams together. The target
-verifies the retained neural and history drafts in one exact decode cohort. Prefill disables this head for prompts of 262,144
-tokens or more. Decode keeps the prefill decision as the sequence grows. Memory
-savepoints retain ring handles, and speculative rejection truncates KV and
-rebuilds convolution state from the accepted prefix. Disk prompt snapshots
+verifies the retained neural and history drafts in one exact decode cohort. From position 262,144 the exact plan
+verifies at most two DSpark drafts per lane at `W=1..2` and one at `W=3..4`.
+
+A lane first looks in its committed tokens (`flash_mtp::CopyHistory`, 3-gram
+index, 262,144-token window, 4 MiB of host memory) for an earlier span that
+repeats its newest tokens. A match that confirms 12 tokens replaces the DSpark
+proposal of that lane with the tokens that followed the span. While the moving
+share of accepted DSpark drafts is at least 0.7, a match must confirm 20 tokens,
+because a short match then often displaces a better draft. Four copies in a row
+whose first token fails pause copying for eight steps. A lane copies up to seven
+tokens at `W=1..2`, four at `W=3` and three at `W=4`, which keeps its rows within
+one eight-row attention pass and the cohort within 16 rows. From position 262,144
+the limit is three at every width, because each later row costs more there. A
+snapshot restore rebuilds the history from its tokens, and a rollback restarts
+it. A session with image input does not copy. `VESPERFORGE_COPY_DRAFT=0` selects
+DSpark alone.
+
+Memory savepoints retain ring handles, and speculative rejection truncates KV
+and rebuilds convolution state from the accepted prefix. Disk prompt snapshots
 stream 256-token global KV blocks (`VFB5`) directly into target pages and store
 the 40 SWA rings, 48 SConv states, DSpark MTP KV rings, target hiddens, and
 prefill DSpark state in the anchor (`VFA5`), relying on outer `ContextStore`
