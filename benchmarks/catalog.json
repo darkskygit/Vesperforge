@@ -353,7 +353,7 @@
           "weights": "SafeTensors",
           "context": "200K",
           "contextNote": "8K to 200K engineering sessions",
-          "checkpoint": "oQ2.5e-mtp SafeTensors",
+          "checkpoint": "oQ2.5h-ngram-mtp SafeTensors",
           "publicCheckpoints": {
             "vf": [
               "Jundot/DeepSeek-V4.1-Flash-1214-oQ2.5h-ngram-mtp",
@@ -376,7 +376,7 @@
           },
           "methodologyNotes": [
             "Prompts end at natural conversation boundaries.",
-            "Single-stream runs use the native DSpark drafter with bit-exact verification. Concurrent runs decode without drafting and measure the union of active decode windows.",
+            "Single-stream and concurrent runs use the native DSpark drafter with bit-exact verification and measure the union of active decode windows.",
             "oMLX did not serve this checkpoint."
           ],
           "readme": {

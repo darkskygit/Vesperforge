@@ -374,12 +374,12 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 2.5 | 2.5 | 3.9 | 90.6 | 90.6 | 128.4 |
-| 200K | 1 | Vesperforge | 93.5 | 93.5 | 95.2 | 71.3 | 71.3 | 128.5 |
-| 1M | 1 | Vesperforge | 1,293.5 | 1,293.5 | 1,296.6 | 41.5 | 41.5 | 134.8 |
-| 8K | 4 | Vesperforge | 9.4 | 9.4 | 12.7 | 152.4 | 152.2 | 128.3 |
-| 200K | 4 | Vesperforge | 374.2 | 374.2 | 378.7 | 114.0 | 113.4 | 132.6 |
-| 1M | 4 | Vesperforge | 5,176.6 | 5,176.6 | 5,187.1 | 48.8 | 48.3 | 161.1 |
+| 8K | 1 | Vesperforge | 2.3 | 2.3 | 3.8 | 85.2 | 85.1 | 128.4 |
+| 200K | 1 | Vesperforge | 90.5 | 90.5 | 92.2 | 76.2 | 76.2 | 128.4 |
+| 1M | 1 | Vesperforge | 1,296.6 | 1,296.6 | 1,299.4 | 45.6 | 45.6 | 134.1 |
+| 8K | 4 | Vesperforge | 8.4 | 8.4 | 11.6 | 162.5 | 162.3 | 128.3 |
+| 200K | 4 | Vesperforge | 375.5 | 375.5 | 379.2 | 137.6 | 136.8 | 132.8 |
+| 1M | 4 | Vesperforge | 5,148.8 | 5,148.8 | 5,158.9 | 51.1 | 50.6 | 160.9 |
 
 #### Inkling-2-Mini
 

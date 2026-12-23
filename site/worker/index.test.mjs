@@ -224,7 +224,7 @@ test("DeepSeek Flash four-session 200K peak agrees with the README", () => {
   assert.equal(model.scaling[4].vf.find((point) => point.ctx === "200K").memory, memory);
   const { summary, details } = model.scaling.note;
   assert.ok([summary, ...details].some((line) => line.includes("200K") && line.includes(num(memory) + " GiB")));
-  assert.ok(model.scaling.note.details.some((detail) => detail.includes("native DSpark drafter") && detail.includes("Concurrent runs decode without drafting")));
+  assert.ok(model.scaling.note.details.some((detail) => detail.includes("native DSpark drafter") && detail.includes("Single-stream and concurrent runs")));
   const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
   const row = readme.split("\n").find((line) => line.startsWith("| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge |"));
   assert.ok(row?.endsWith(`| ${num(memory)} |`));
