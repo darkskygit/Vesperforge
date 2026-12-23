@@ -4,9 +4,12 @@
 
 #include "image_text_encoder.hpp"
 #include "image_projection.hpp"
+#include "stream_sync.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <optional>
 #include <set>
@@ -17,6 +20,27 @@
 
 namespace vf::image_text {
 namespace {
+
+thread_local uint64_t g_image_text_pipe_steps = 0;
+
+// Set VESPERFORGE_IMAGE_TEXT_PIPE=0 to disable 1-lag pipelined GPU evaluation
+// across Qwen3 text encoder layers and fall back to per-layer synchronous eval.
+bool image_text_pipe_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_IMAGE_TEXT_PIPE");
+    return !(value && std::string_view(value) == "0");
+}
+
+void pipe_layer_step(std::optional<Array>& prev_root, const Array& cur) {
+    vf::async_eval(cur);
+    ++g_image_text_pipe_steps;
+    if (prev_root.has_value()) {
+        mx::eval(*prev_root);
+    }
+    prev_root = cur;
+}
 
 Array silu(const Array& x) {
     return x * mx::sigmoid(x);
@@ -198,6 +222,10 @@ Array sdpa_gqa(const Array& q, const Array& k, const Array& v, float scale) {
 
 } // namespace
 
+uint64_t image_text_pipe_step_count() noexcept {
+    return g_image_text_pipe_steps;
+}
+
 bool should_keep_qwen3_tensor(std::string_view name, int keep_layers, bool keep_final_norm) {
     if (name.starts_with("visual.") || name.starts_with("model.visual.") ||
         name.starts_with("lm_head.") || name == "lm_head.weight") {
@@ -333,6 +361,8 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
             : std::nullopt;
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const bool use_pipe = image_text_pipe_enabled();
+    std::optional<Array> prev_root;
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string layer = root + "layers." + std::to_string(i);
         const auto h = mx::fast::rms_norm(x, w.get(layer + ".input_layernorm.weight"), cfg.rms_eps);
@@ -376,7 +406,11 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
         const auto gate_in = vf::image_proj::linear_auto_shared(h2, mlp_shared, w, gate_prefix);
         const auto up = vf::image_proj::linear_auto_shared(h2, mlp_shared, w, up_prefix);
         x = x + vf::image_proj::linear_auto(silu_mul(gate_in, up), w, mlp + ".down_proj");
-        mx::eval(x);
+        if (use_pipe) {
+            pipe_layer_step(prev_root, x);
+        } else {
+            mx::eval(x);
+        }
 
         const int tap_idx = i + 1;
         if (wanted_taps.contains(tap_idx) && !(cfg.apply_final_norm && tap_idx == cfg.num_layers)) {
@@ -386,10 +420,20 @@ std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t>
 
     if (cfg.apply_final_norm) {
         x = mx::fast::rms_norm(x, w.get(root + "norm.weight"), cfg.rms_eps);
+        if (use_pipe) {
+            vf::async_eval(x);
+            if (prev_root.has_value()) {
+                mx::eval(*prev_root);
+                prev_root.reset();
+            }
+        }
         mx::eval(x);
         if (wanted_taps.contains(cfg.num_layers)) {
             captured.emplace(cfg.num_layers, x);
         }
+    } else if (prev_root.has_value()) {
+        mx::eval(*prev_root);
+        prev_root.reset();
     }
 
     std::vector<Array> out;

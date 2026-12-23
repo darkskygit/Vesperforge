@@ -16,9 +16,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
@@ -26,6 +29,7 @@
 
 namespace vf::image_text {
 Array silu_mul(const Array& gate, const Array& up);
+uint64_t image_text_pipe_step_count() noexcept;
 } // namespace vf::image_text
 
 namespace {
@@ -677,6 +681,33 @@ void check_text_fusions(mx::Dtype dtype, mx::Dtype uint_dtype, Bits negative_zer
     mx::set_default_device(mx::Device::gpu);
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnvVar(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
 void test_fusion_dispatch_and_peak() {
     if (!mx::is_available(mx::Device::gpu)) {
         check(false, "image text encoder fusion tests require a GPU");
@@ -731,6 +762,9 @@ void test_fusion_dispatch_and_peak() {
     }
 
     auto run_enc = [&](bool fused) {
+        // Keep per-layer sync eval so this fusion peak check compares apples-to-apples
+        // against stock_forward_ref without 1-lag overlap jitter.
+        ScopedEnvVar sync_pipe("VESPERFORGE_IMAGE_TEXT_PIPE", "0");
         auto out = fused ? encode_qwen3_text(w, tokens, cfg) : stock_forward_ref(w, root, tokens, cfg);
         mx::eval(out);
         mx::synchronize();
@@ -759,12 +793,208 @@ void test_fusion_dispatch_and_peak() {
     std::printf("text encoder L=512 stock peak=%zu fused peak=%zu bytes\n", stock_peak, fused_peak);
     constexpr size_t mib = 1024 * 1024;
     check(stock_peak >= fused_peak + 8 * mib, "full text encoder must save at least 8 MiB");
+
+    auto run_piped = [&]() {
+        ScopedEnvVar default_pipe("VESPERFORGE_IMAGE_TEXT_PIPE", nullptr);
+        auto out = encode_qwen3_text(w, tokens, cfg);
+        mx::eval(out);
+        mx::synchronize();
+        return out;
+    };
+    (void)run_piped();
+
+    mx::synchronize();
+    mx::clear_cache();
+    const size_t piped_active = mx::get_active_memory();
+    mx::reset_peak_memory();
+    const uint64_t steps_before = vf::image_text::image_text_pipe_step_count();
+    const auto piped = run_piped();
+    const uint64_t steps_delta = vf::image_text::image_text_pipe_step_count() - steps_before;
+    const size_t piped_peak_raw = mx::get_peak_memory();
+    check(piped_peak_raw >= piped_active, "piped text encoder MLX peak fell below active bytes");
+    const size_t piped_peak = piped_peak_raw - piped_active;
+    check(steps_delta == static_cast<uint64_t>(cfg.num_layers),
+          "full text encoder default pipeline must hit all 28 layers");
+    auto piped_finite = mx::all(mx::isfinite(piped));
+    mx::eval(piped_finite);
+    check(piped_finite.item<bool>() && stock.shape() == piped.shape() &&
+              std::memcmp(stock.data<uint16_t>(), piped.data<uint16_t>(), stock.nbytes()) == 0,
+          "full text encoder default pipeline must be finite and match stock bitwise");
+    const long long peak_delta =
+        static_cast<long long>(piped_peak) - static_cast<long long>(fused_peak);
+    std::printf("text encoder L=512 piped peak=%zu bytes (delta=%+lld bytes vs sync), steps=%llu\n",
+                piped_peak, peak_delta, static_cast<unsigned long long>(steps_delta));
+}
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+
+    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+
+    ~ScopedDefaultDevice() {
+        mx::set_default_device(prev);
+    }
+
+    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
+    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
+};
+
+bool poison_metal_pool_qnan_bf16(const mx::Shape& shape, int count = 4) {
+    mx::synchronize();
+    mx::clear_cache();
+
+    size_t nelems = 1;
+    for (int d : shape) {
+        nelems *= static_cast<size_t>(d);
+    }
+    const size_t nbytes = nelems * sizeof(uint16_t);
+
+    std::set<const void*> addrs;
+    {
+        std::vector<Array> junk;
+        junk.reserve(static_cast<size_t>(count));
+        for (int k = 0; k < count; ++k) {
+            auto buffer = mx::allocator::malloc(nbytes);
+            void* raw = buffer.buffer().raw_ptr();
+            Array a(std::move(buffer), shape, mx::bfloat16);
+            const uint16_t pattern = static_cast<uint16_t>(0x7fc1U + static_cast<uint16_t>(k));
+            auto* dst = static_cast<uint16_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return false;
+            }
+            addrs.insert(raw);
+            junk.push_back(std::move(a));
+        }
+        mx::synchronize();
+    }
+    if (addrs.size() != static_cast<size_t>(count)) {
+        return false;
+    }
+
+    bool reused = false;
+    {
+        auto probe = mx::allocator::malloc(nbytes);
+        void* raw = probe.buffer().raw_ptr();
+        Array a(std::move(probe), shape, mx::bfloat16);
+        reused = addrs.contains(raw);
+        auto* dst = static_cast<uint16_t*>(raw);
+        std::fill_n(dst, nelems, 0x7fc1U);
+    }
+    return reused;
+}
+
+void test_image_text_pipeline_modes() {
+    const Qwen3TextConfig cfg_pre{
+        .num_layers = 4,
+        .hidden_size = 64,
+        .num_heads = 4,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+        .ffn_size = 128,
+        .rms_eps = 1e-6f,
+        .rope_theta = 5000000.0f,
+        .mrope_section = {4, 2, 2},
+        .apply_final_norm = false,
+    };
+    auto cfg_post = cfg_pre;
+    cfg_post.apply_final_norm = true;
+
+    std::unordered_map<std::string, Array> map;
+    build_sentinel_checkpoint("model.language_model.", cfg_pre.num_layers, cfg_post, map);
+    Weights w;
+    w.tensors = std::move(map);
+    for (auto& [k, v] : w.tensors) {
+        mx::eval(v);
+    }
+    mx::synchronize();
+
+    const std::vector<uint32_t> tokens = {1, 5, 9, 13, 17, 21, 3, 7};
+    const auto p = mx::arange(static_cast<int>(tokens.size()), mx::int32);
+    const auto positions = mx::stack({p, p, p}, 1);
+    mx::eval(positions);
+
+    const std::vector<int> tap_last = {cfg_pre.num_layers};
+    const std::vector<int> tap_multi = {0, 2, cfg_pre.num_layers};
+
+    auto run_sync_ref = [&](const Qwen3TextConfig& cfg, const std::vector<int>& taps) {
+        ScopedEnvVar off("VESPERFORGE_IMAGE_TEXT_PIPE", "0");
+        auto outs = encode_qwen3_taps(w, tokens, positions, taps, cfg);
+        for (auto& t : outs) {
+            t = mx::contiguous(t);
+            mx::eval(t);
+        }
+        mx::synchronize();
+        return outs;
+    };
+
+    const auto ref_pre = run_sync_ref(cfg_pre, tap_last);
+    const auto ref_post_multi = run_sync_ref(cfg_post, tap_multi);
+
+    struct Case {
+        const char* name;
+        mx::Device device;
+        const char* env_value;
+        const Qwen3TextConfig* cfg;
+        const std::vector<int>* taps;
+        const std::vector<Array>* ref;
+        uint64_t expected_steps;
+        bool poison;
+    };
+    const Case cases[] = {
+        {"gpu_pre_norm_4L", mx::Device::gpu, nullptr, &cfg_pre, &tap_last, &ref_pre, 4, true},
+        {"gpu_post_norm_multi_tap_4L", mx::Device::gpu, nullptr, &cfg_post, &tap_multi, &ref_post_multi, 4, true},
+        {"gpu_pre_norm_off", mx::Device::gpu, "0", &cfg_pre, &tap_last, &ref_pre, 0, false},
+        {"gpu_post_norm_off", mx::Device::gpu, "0", &cfg_post, &tap_multi, &ref_post_multi, 0, false},
+        {"cpu_pre_norm_default", mx::Device::cpu, nullptr, &cfg_pre, &tap_last, nullptr, 0, false},
+    };
+
+    for (const auto& c : cases) {
+        ScopedDefaultDevice dev(c.device);
+        ScopedEnvVar env("VESPERFORGE_IMAGE_TEXT_PIPE", c.env_value);
+        if (c.poison && c.ref && !c.ref->empty()) {
+            check(poison_metal_pool_qnan_bf16(c.ref->back().shape()),
+                  (std::string(c.name) + "_poison_reuse").c_str());
+        }
+        const uint64_t before = image_text_pipe_step_count();
+        auto outs = encode_qwen3_taps(w, tokens, positions, *c.taps, *c.cfg);
+        for (auto& t : outs) {
+            t = mx::contiguous(t);
+            mx::eval(t);
+        }
+        mx::synchronize();
+        const uint64_t delta = image_text_pipe_step_count() - before;
+        check(delta == c.expected_steps, (std::string(c.name) + "_step_count").c_str());
+        bool all_finite = true;
+        bool all_eq = !c.ref || outs.size() == c.ref->size();
+        for (size_t i = 0; i < outs.size(); ++i) {
+            if (!mx::all(mx::isfinite(outs[i])).item<bool>()) {
+                all_finite = false;
+            }
+            if (c.ref && i < c.ref->size()) {
+                const auto& r = (*c.ref)[i];
+                if (outs[i].shape() != r.shape() || outs[i].dtype() != r.dtype() ||
+                    std::memcmp(outs[i].data<void>(), r.data<void>(), r.nbytes()) != 0) {
+                    all_eq = false;
+                }
+            }
+        }
+        check(all_finite, (std::string(c.name) + "_finite").c_str());
+        if (c.ref) {
+            check(all_eq, (std::string(c.name) + "_0ulp_memcmp").c_str());
+        }
+        std::printf("Image text encoder pipeline case %s: steps=%llu\n",
+                    c.name, static_cast<unsigned long long>(delta));
+    }
 }
 
 } // namespace
 
 int main() {
     test_fusion_dispatch_and_peak();
+    test_image_text_pipeline_modes();
     test_prefix_and_final_norm_parity();
     test_1d_and_mrope_0_ulp();
     test_sharded_index_and_traversal_guard();
