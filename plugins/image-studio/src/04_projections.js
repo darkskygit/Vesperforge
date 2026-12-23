@@ -215,119 +215,117 @@ function* workbenchProjection(data, catalog) {
   const draft = stageFor(data)
   let resolved
   let report
-  let length = 0
+  let generated
   try {
     resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
-    const generated = generationItems(data, catalog, recipe, draft, Math.random, true)
-    length = generated.cells.length
+    generated = generationItems(data, catalog, recipe, draft, Math.random, true)
     report = yield* planItems(generated)
   } catch (error) {
     report = { valid: false, reports: [], issues: [issue(error.message, "", "error")] }
     resolved ??= { request: {}, params: {}, active: [], adapters: [], build: [] }
   }
-  let issues = report.issues.map(issueActions)
-  if (catalog.error) issues = [issue(catalog.error, "", "error"), ...issues]
+  const issues = report.issues.map(issueActions)
+  if (catalog.error) issues.unshift(issue(catalog.error, "", "error"))
+  const length = generated?.cells.length ?? 0
   const effective = report.reports[0]?.effective
-  const defaultId = recipe.params?.model ?? recipe.model ?? models(catalog).find(model => model.default)?.id
-    ?? (models(catalog).length === 1 ? models(catalog)[0].id : undefined)
-  const controls = modelControls(catalog, resolved, draft, effective, models(catalog).find(model => model.id === defaultId))
-  const choice = value => ({ value, label: value })
-  const varyTargets = [
-    ...resolved.active.filter(slot => !slot.pinned).map(slot => ({ value: slot.key, label: slot.path })),
-    ...resolved.adapters.filter(adapter => adapter.enabled && adapter.scale !== 0)
-      .map(adapter => ({ value: `adapter:${adapter.file}`, label: adapter.label })),
-    ...SWEEP_PARAMETERS.map(parameter => ({ value: parameter, label: parameter === "cfg" ? "CFG" : parameter[0].toUpperCase() + parameter.slice(1) })),
-  ]
+  const controls = modelControls(catalog, resolved, draft, effective, defaultModelFor(catalog, recipe))
   const selectedTarget = draft.vary?.target
-  controls.vary_placeholder = selectedTarget === "prompt"
-    ? "2 to 16 prompts separated by |"
-    : "2 to 16 comma-separated values"
-  const varyOptions = resolved.active.find(slot => slot.key === selectedTarget)?.options
-    ?? (selectedTarget === "model" ? models(catalog).map(model => choice(model.id))
-      : selectedTarget === "sampler" ? controls.sampler_options : [])
   const blockers = issues.filter(note => note.severity === "error")
-  const blocked = blockers.length
-  const showNotes = issues.length > 1 || issues.length === 1 && blockers[0]?.message !== EMPTY_PROMPT_MESSAGE
-  const summary = blocked === 1 ? blockers[0].message : blocked > 1 ? `${blocked} problems`
+  const summary = blockers.length === 1 ? blockers[0].message : blockers.length > 1 ? `${blockers.length} problems`
     : `${length} ${length === 1 ? "image" : "images"}`
-  const detail = [
-    effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : null,
-    report.peak_bytes ? `${(report.peak_bytes / 1e9).toFixed(1)} GB peak` : null,
-    effective?.prompt_tokens != null ? `${effective.prompt_tokens} tokens` : null,
-  ].filter(Boolean)
   const adaptersModified = Object.keys(draft.adapter_overrides ?? {}).length > 0
   const embeddedBlocks = recipeEmbeddedBlockIds(data, recipe)
   const recipePicksModified = Object.keys(draft.picks ?? {}).some(key => !isOverlayPath(draft, key, embeddedBlocks) && !/\/region:/.test(key))
-  const modified = recipePicksModified || Object.keys(draft.param_overrides ?? {}).length > 0 || adaptersModified
-  const sampling = samplingProjection(resolved, controls, draft, effective)
+  const defaultsModified = recipePicksModified || Object.keys(draft.param_overrides ?? {}).length > 0
+  const modified = defaultsModified || adaptersModified || Boolean(draft.overlays?.length)
   const adapterRows = resolved.adapters.flatMap(row => {
-    const { file, label, enabled, weights, scale, modified, sources, prompt_sets, active_sets, subtitle, missing, on_disk, recommended_scale } = row
-    const rows = [adapterRow(file, "controls", {
+    const { file, label, enabled, weights, scale, modified, sources, missing, on_disk } = row
+    const { prompt_sets, active_sets, default_scale, recommended_scale } = row
+    const source = sources[0]
+    const fromSource = source && source.label !== "Recipe" && !source.path.startsWith("adapter:")
+    return [adapterRow(file, "controls", {
       label, enabled, weights: Boolean(weights ?? enabled), scale, modified,
-      subtitle: subtitle ?? (on_disk ? file : "Not on disk"), missing: Boolean(missing),
-      on_disk: Boolean(on_disk), recommended_scale: recommended_scale ?? null,
-    })]
-    if (missing) rows.push(adapterRow(file, "missing", { text: `${file} is not on disk.` }))
-    if (sources.length) rows.push(adapterRow(file, "sources", {
-      source_summary: sources.map(source => source.label.replaceAll(" · ", " / ")).join(", "),
-    }))
-    if (prompt_sets.length) rows.push(adapterRow(file, "words", {
-      active_sets, set_options: prompt_sets.map(set => ({ value: set.id, label: set.label })),
-    }))
-    return rows
+      source_summary: fromSource ? source.label.replace(/^(?:Part|Look) · /, "") : "",
+      has_words: active_sets.length > 0, missing: Boolean(missing), on_disk: Boolean(on_disk), removed: Boolean(draft.adapter_overrides?.[file]?.removed),
+      marks: [{ value: default_scale, label: "My default" }, { value: recommended_scale ?? sources.find(source => source.scale != null)?.scale ?? default_scale, label: "Recommended" }],
+    }), missing && adapterRow(file, "missing", { text: `${file} is not on disk.` }), prompt_sets.length > 0 && adapterRow(file, "words", {
+      active_sets, all_sets: prompt_sets.map(set => set.id), set_options: prompt_sets.map(set => ({ value: set.id, label: set.label })),
+    })].filter(Boolean)
   })
   // The page edits the words of this run in full. Next to long ones its previews get shorter.
-  const preview = utf8Size(`${draft.run_positive}${draft.run_negative}`) > 8 * 1024 ? 1024 : 12 * 1024
+  const preview = utf8Size(`${draft.run_positive}${draft.run_negative}`) > 8 * 1024 ? 1024 : 3072
   const keptByteLen = annotateKeptByteLen(resolved.build, report)
-  const buildRows = buildRowsFromResolved(resolved).map(row => ({ ...row, text: clipText(row.text, preview) }))
-  const sourceCount = resolved.build.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
+  let remaining = 5120
+  const buildRows = buildRowsFromResolved(resolved).map(row => {
+    const text = clipText(row.text, Math.max(0, Math.min(preview, remaining)))
+    remaining -= utf8Size(text)
+    return { ...row, text }
+  })
+  const cuts = buildRows.filter(row => row.truncated || row.cut_from_byte != null).length
+  const limit = effective?.max_prompt_tokens
+  const cutModel = modelLabel(resolved.model) ?? controls.active
+  const cutSource = cuts === 1 ? "1 source is cut." : `${cuts} sources are cut.`
+  const cutNotice = cuts ? (limit ? `${cutModel} reads the first ${limit} tokens. ${cutSource}` : `${cutModel}: ${cutSource}`) : ""
+  const compare = compareChoices(data, catalog, resolved, draft.vary)
+  const upscale = resolved.params.upscale || resolved.params.upscale_scale ? `${resolved.params.upscale_scale ?? 2}x` : "off"
+
+  const sourceCount = buildRows.filter(row => row.channel === "positive" && !row.caption && !row.deduped).length
   return {
     recipe_id: recipe.id ?? "-untitled", recipe_name: recipe.name,
-    modified, can_save_defaults: Boolean(recipe.id != null && modified),
-    adapters_modified: adaptersModified,
+    modified, can_save_defaults: recipe.id != null && defaultsModified,
     kept_byte_len: keptByteLen,
     skip_upscale_once: Boolean(draft.skip_upscale_once),
-    run_positive: draft.run_positive, run_negative: draft.run_negative,
-    sampling_summary: sampling.sampling_summary, sampling_modified: sampling.sampling_modified,
-    parts_token: (draft.overlays ?? []).join("/"),
-    part_rows: resolved.part_rows ?? [{ key: "part:new", value: "", label: "", depth: 0, note: null, can_remove: false }],
-    rows: resolved.rows ?? [],
+    run_positive: draft.run_positive, run_negative: draft.run_negative, tier: draft.tier ?? "standard",
+    recipe_label: [...(recipe.subject_ids ?? []).map(id => data.subjects[id]?.value.name).filter(Boolean), recipe.name].join(" / "),
+    footer_model: modelLabel(generated?.resolved.model ?? resolved.model) ?? controls.active,
+    footer_steps: effective?.steps ?? generated?.profile?.steps ?? resolved.request.steps ?? controls.fixed_steps ?? controls.steps_default,
+    draft_adapter: generated?.profile?.file ? `${generated.profile.file} ${generated.profile.scale.toFixed(1)}` : "",
+    upscale, upscale_missing: upscale !== "off" && !resolved.request.post_processors && !draft.skip_upscale_once,
+    cut_notice: cutNotice,
+    regions: resolved.request.regions?.map(({ id, rect: [x, y, right, bottom] }) => ({
+      id: `@${resolved.layout.block_id}/region:${id}`, x, y, w: right - x, h: bottom - y,
+      label: resolved.layout.regions.find(region => region.id === id)?.label ?? id, tone: right - x < 0.15 ? "warning" : null,
+    })) ?? [],
+    part_rows: resolved.part_rows ?? [],
+    rows: (resolved.rows ?? []).map(({ options, ...row }) => {
+      const available = options ?? []
+      const selected = available.filter(option => Array.isArray(row.value) ? row.value.includes(option.value) : row.value === option.value)
+      return { ...row, selected_label: selected[0]?.label ?? row.value, choices: row.row_kind === "single" && available.length >= 2 && available.length <= 4
+        ? available.map(({ value, label }) => ({ value, label })) : [],
+        locked: Boolean(draft.locked_from_image && !row.modified),
+        ...(row.row_kind === "multi" ? { chips: selected } : {}), ...(row.row_kind === "region" ? { options } : {}) }
+    }),
     layout_note: resolved.layout_note ?? "",
-    draft: {
-      mode: draft.mode, locked_from_image: draft.locked_from_image,
-      param_overrides: draft.param_overrides, vary: draft.vary,
-    },
-    controls, adapter_rows: adapterRows,
-    catalog_incomplete: catalog.loras_complete === false,
+    draft: { mode: draft.mode, locked_from_image: draft.locked_from_image, vary: draft.vary },
+    controls, adapter_rows: adapterRows, catalog_incomplete: catalog.loras_complete === false,
     build: buildRows,
     positive: clipText(resolved.request.prompt, preview), negative: clipText(resolved.request.negative_prompt, preview),
-    vary_targets: varyTargets, vary_options: varyOptions, vary_values: draft.vary?.values?.map(String) ?? [],
+    compare_target: compare.label ?? selectedTarget, compare_picker: compare.picker, vary_values: compare.chips.map(chip => chip.value),
     vary_text: draft.vary?.values?.join(selectedTarget === "prompt" ? " | " : ", ") ?? "",
     compare_count: draft.vary?.values?.length ? `${draft.vary.values.length} images` : "",
-    compare_seed: selectedTarget !== "seed" ? resolved.request.seed ?? draft.compare_seed : null,
-    build_summary: `${sourceCount} ${sourceCount === 1 ? "source" : "sources"} · ${(resolved.request.prompt ?? "").length} chars`,
-    adapters_summary: adaptersSummary(resolved.adapters),
+    prompt_summary: [
+      { text: `${sourceCount} ${sourceCount === 1 ? "source" : "sources"}`, modified: false },
+      ...(cuts ? [{ text: `${cuts} cut`, modified: true }] : []),
+    ],
+    model_words: clipText(resolved.build.filter(row => row.route?.startsWith("block:") && blockKind(data.blocks?.[row.route.slice(6)]?.value) === "model_default").map(row => row.text).join(", "), 160),
+    compare_chips: compare.chips,
+    adapter_summary_parts: adaptersSummary(resolved.adapters, adaptersModified),
     fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
-    summary, detail, issues, show_notes: showNotes, ready: report.valid && !catalog.error, length,
+    summary, issues, ready: report.valid && !catalog.error,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
   }
 }
-let adapterSearchState = { create: "", detail: "", files: "" }
+let adapterSearchState = { detail: "", files: "" }
 function* publishAdapterSearch(data, catalog, opts = {}) {
   const scope = opts.scope ?? null
   if (scope && Object.prototype.hasOwnProperty.call(adapterSearchState, scope) && opts.query != null) {
     adapterSearchState = { ...adapterSearchState, [scope]: typeof opts.query === "string" ? opts.query : "" }
   }
   const files = adapterFiles(data, catalog)
-  const recipe = activeRecipe(data)
-  const draft = stageFor(data)
-  const createModel = draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model
-    ?? models(catalog).find(m => m.default)?.id ?? (models(catalog).length === 1 ? models(catalog)[0].id : null)
   const detailModel = shownDetail?.target === "recipe" ? (data.recipes[shownDetail.path]?.value?.model ?? null) : null
   const state = {
-    create: searchAdapters(files, catalog, adapterSearchState.create, createModel, "create"),
-    detail: searchAdapters(files, catalog, adapterSearchState.detail, detailModel, "detail"),
-    files: searchAdapters(files, catalog, adapterSearchState.files, null, "files"),
+    detail: searchAdapters(files, adapterSearchState.detail, detailModel, "detail"),
+    files: searchAdapters(files, adapterSearchState.files, null, "files"),
   }
   yield rpc("state.publish", { entity_id: "adapter_search", state })
   return scope ? state[scope] : state

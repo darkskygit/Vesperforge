@@ -132,35 +132,25 @@ function pruneExitedSourceAdapters(data, catalog, recipe, draft) {
 function applyAdapterStageOp(data, catalog, recipe, draft, args) {
   const model = draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model ?? null
   const file = resolveAdapterKey(data, args.file ?? args.id, model).file
-  const fromSources = collectSourceAdapterFiles(data, catalog, recipe, draft)
   const prev = draft.adapter_overrides?.[file]
-  if (args.op === "remove_adapter") {
-    if (!fromSources.has(file) && !prev) return
-    if (prev?.standalone && !fromSources.has(file)) {
-      delete draft.adapter_overrides[file]
-      return
-    }
-    draft.adapter_overrides[file] = {
-      ...prev, weights: false, enabled: false, use_sets: [], keep_words: false, removed: true,
-      from_source: fromSources.has(file) || Boolean(prev?.from_source),
-      standalone: Boolean(prev?.standalone),
-    }
-    return
-  }
   if (args.op === "restore_adapter") {
     if (prev?.removed) delete draft.adapter_overrides[file]
     return
   }
-  const merged = adapterOptions(draft.adapter_overrides, [{ file, ...args.value }], data, model)
-  const next = merged[file]
-  if (fromSources.has(file) && !prev?.standalone) {
-    next.from_source = true
-    delete next.standalone
-  } else if (!fromSources.has(file) && !prev?.from_source) {
-    next.standalone = true
+  const fromSource = collectSourceAdapterFiles(data, catalog, recipe, draft).has(file)
+  if (args.op === "remove_adapter") {
+    if (fromSource || prev && !prev.standalone) draft.adapter_overrides[file] = {
+      ...prev, weights: false, enabled: false, use_sets: [], keep_words: false, removed: true,
+      from_source: fromSource || Boolean(prev?.from_source), standalone: Boolean(prev?.standalone),
+    }
+    else delete draft.adapter_overrides[file]
+    return
   }
+  draft.adapter_overrides = adapterOptions(draft.adapter_overrides, [{ file, ...args.value }], data, model)
+  const next = draft.adapter_overrides[file]
+  if (fromSource && !prev?.standalone) next.from_source = true
+  if (!fromSource && !prev?.from_source) next.standalone = true
   delete next.removed
-  draft.adapter_overrides = merged
 }
 
 function pushStageUndo(beforeStage, afterRev, label) {
@@ -176,6 +166,7 @@ function* resetOrClearStage(data, mutation, op, caller) {
   if (op === "reset_stage") {
     next.run_positive = prev.run_positive
     next.run_negative = prev.run_negative
+    next.tier = prev.tier
     next.overlay_memory = clone(prev.overlay_memory ?? {})
   }
   writeStage(mutation, next)
@@ -362,10 +353,10 @@ function picksWithDeleted(picks, orphans = []) {
     if (index < 0) rows.push(own)
     else {
       const items = [...rows[index].items]
-      added[path] = (added[path] ?? 0) + 1
-      items.splice(at + added[path] - 1, 0, ...own.items)
+      items.splice(at + (added[path] ?? 0), 0, ...own.items)
       rows[index] = { ...rows[index], items, selection_label: items.map(item => item.label).join(", ") }
     }
+    added[path] = (added[path] ?? 0) + own.items.length
     rows.push(...nested)
   }
   return rows
@@ -540,7 +531,18 @@ function orphanRow(orph, section, ownerKey, slotId) {
 
 function generationItems(data, catalog, recipe, draft, random = Math.random, preview = false) {
   // For model sweeps the selected model can make conditional slots appear or disappear.
-  const resolved = resolveGeneration(data, catalog, recipe, draft)
+  const standard = resolveGeneration(data, catalog, recipe, draft)
+  const profile = draft.tier === "draft" ? draftProfile(data, catalog, recipe, standard) : null
+  if (profile) {
+    const { model, steps, cfg, file, scale } = profile
+    const adapter_overrides = { ...draft.adapter_overrides }
+    if (file) adapter_overrides[file] = { ...adapter_overrides[file], weights: true, scale }
+    draft = { ...draft, adapter_overrides, param_overrides: {
+      ...draft.param_overrides, model, steps, ...(cfg == null ? {} : { cfg }),
+    } }
+  }
+  const resolved = profile ? resolveGeneration(data, catalog, recipe, draft) : standard
+  if (profile && resolved.request.steps !== profile.steps) fail("Draft steps do not match this model's fixed sampling")
   const issues = [...resolved.issues]
   let cells
   let summary = choiceTree(recipe, resolved.picks)
@@ -567,8 +569,29 @@ function generationItems(data, catalog, recipe, draft, random = Math.random, pre
         ? (preview ? undefined : randomSeed(random))
         : (original + index <= Number.MAX_SAFE_INTEGER ? original + index : index - (Number.MAX_SAFE_INTEGER - original) - 1)
       const request = { ...resolved.request, seed: value }
-      return { resolved, item: makeImageItem(data, recipe, draft, resolved, request, undefined, "single") }
+      const item = makeImageItem(data, recipe, draft, resolved, request, undefined, profile ? "draft" : "single")
+      if (profile) item.provenance.standard_request = { ...standard.request, seed: value }
+      return { resolved, item }
     })
   }
-  return { resolved, cells, summary, issues }
+  return { resolved, cells, summary, issues, profile }
+}
+
+function compareChoices(data, catalog, resolved, vary) {
+  const key = vary?.target ?? ""
+  const slot = resolved.active.find(row => row.key === key)
+  const part = key.startsWith("added_part:") && resolved.part_rows.find(row => row.key === key.slice(11))
+  const values = vary?.values ?? []
+  const label = slot?.label || part?.kind_label
+  const picker = slot ? { category: "slot_items", slot_id: slot.slot.id }
+    : part ? { category: "parts", kind: part.kind } : key === "model" ? { category: "models" } : null
+  const options = slot ? effectiveSlotItems(data, slot.slot) : []
+  const chips = values.map(value => ({
+    value: String(value),
+    label: options.find(entry => entry.candidate_id === value)?.item.label
+      ?? (part ? data.blocks[value]?.value.name : null)
+      ?? (key === "model" ? modelLabel(models(catalog).find(model => model.id === value)) : null)
+      ?? String(value),
+  }))
+  return { label, picker, chips }
 }

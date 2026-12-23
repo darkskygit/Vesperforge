@@ -109,6 +109,7 @@ struct Scripted {
     second_model: std::sync::atomic::AtomicBool,
     // One image model, 257 adapter files and square pixel sizes, as a real library has.
     real_scale: bool,
+    create_pressure: std::sync::atomic::AtomicBool,
     // A process that has no image service, and how many cancel requests fail. An even count gets no
     // answer and an odd one the answer of another job.
     offline: bool,
@@ -147,6 +148,7 @@ impl ImageBackend for &Scripted {
                 }});
             let mut models = vec![image(REAL_SCALE_MODEL, true)];
             if self.second_model.load(Ordering::Relaxed) { models.push(image(REAL_SCALE_SECOND_MODEL, false)); }
+            if self.create_pressure.load(Ordering::Relaxed) { models.push(json!({"id":"moss-offline","display_name":"MOSS-Image","kind":"image","family":"full"})); }
             models.push(json!({"id":"upscale-model","kind":"upscale","image_capabilities":{"operations":["upscale"]}}));
             return Box::pin(async move { Ok(Value::Array(models)) });
         }
@@ -184,7 +186,12 @@ impl ImageBackend for &Scripted {
     }
 
     fn plan<'a>(&'a self, request: &'a Value) -> BoxFuture<'a, Result<Value, BackendError>> {
-        Box::pin(async move { Ok(if self.real_scale {
+        Box::pin(async move { Ok(if request["model"] == "moss-offline" {
+            json!({"valid":false,"request":request,"issues":[
+                {"severity":"error","pointer":"/model","message":"Model 'MOSS-Image' is offline"},
+                {"severity":"warning","pointer":"/prompt","message":"The prompt exceeds the model limit","kept_byte_len":90}
+            ],"effective":{"width":896,"height":1152,"steps":28,"prompt_tokens":512,"max_prompt_tokens":512}})
+        } else if self.real_scale {
             let (width, height) = fixture_pixels(request);
             json!({"valid":true,"request":request,"issues":[],
                 "effective":{"width":width,"height":height,"steps":28,"prompt_tokens":42},
@@ -891,7 +898,7 @@ fn assert_reference_bindings(
                     }
                 }
                 if list {
-                    let source = eval(node["source"].as_str().unwrap(), ctx, path, cache);
+                    let source = node["source"].as_str().map_or(Value::Null, |source| eval(source, ctx, path, cache));
                     assert!(source.is_null() || source.is_array(), "{path}: list source is not an array");
                     for item in source.as_array().into_iter().flatten() {
                         let row = EvalContext { item: Some(item), ..*ctx };
@@ -950,11 +957,9 @@ fn assert_reference_bindings(
 
 fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &str, cache: &mut ExprParseCache) {
     let views = views.as_array().unwrap();
-    assert_eq!(views.len(), 10);
+    assert_eq!(views.len(), 6);
     for view in views {
         let param = match view["id"].as_str().unwrap() {
-            "issues" => Some("footer"),
-            "save-recipe" | "new-part" => Some("create"),
             "library-asset" => {
                 for asset in ["recipe:portraits", "slot:style", "adapter:fixture.safetensors", "block:window", "subject:mira", "all-adapters"] {
                     assert_reference_bindings(view, state, Some(asset), local, Some(false), cache);
@@ -962,7 +967,6 @@ fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &s
                 continue;
             }
             "asset-item" => Some("character=mira"),
-            "new-item" => Some("character"),
             "image" => Some(image),
             "create" | "library" | "gallery" => None,
             id => panic!("missing bindings case for {id}"),
@@ -1048,7 +1052,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     }).await;
     let untitled = &gallery_empty["live_state"]["workbench"];
     assert_eq!(untitled["summary"], "Enter a prompt or choose a slot with words");
-    assert_eq!(untitled["show_notes"], false);
+    assert_eq!(untitled["primary_issue"]["pointer"], "/prompt");
     assert_eq!(untitled["ready"], false);
     let mut serial = 0;
     studio_call(&kernel, &mut serial, "save", json!({"target":"adapter","path":"film","adapter":{
@@ -1117,9 +1121,9 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert_eq!(workbench["ready"], true);
     let adapter_rows = workbench["adapter_rows"].as_array().unwrap();
     assert_eq!(adapter_rows.iter().map(|row| row["row_kind"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["controls", "sources", "words"]);
+        ["controls", "words"]);
     assert_eq!(adapter_rows[0]["scale"], 0.85);
-    assert_eq!(adapter_rows[2]["active_sets"], json!(["film","mira"]));
+    assert_eq!(adapter_rows[1]["active_sets"], json!(["film","mira"]));
 
     let run = |op: &str, tool: &str, args: Value| KernelCommand::RunPluginTool {
         addr: addr.clone(), op: OpId(op.into()), plugin: STUDIO.into(), tool: format!("studio.{tool}"),
@@ -1208,13 +1212,13 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         state["live_state"]["workbench"]["primary_issue"]["pointer"] == "/steps"
     ).await;
     assert_eq!(blocked["live_state"]["workbench"]["summary"], "This model accepts at most 50 steps");
-    assert_eq!(blocked["live_state"]["workbench"]["show_notes"], true);
+    assert!(blocked["live_state"]["workbench"]["primary_issue"]["message"].is_string());
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"reset_param","field":"steps"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"mode","value":"compare"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_target","value":"Hat"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"vary_values","value":["beret","none"]})).await;
     studio_view(&kernel, &addr, |state|
-        state["live_state"]["workbench"]["length"] == 2 && state["live_state"]["workbench"]["ready"] == true
+        state["live_state"]["workbench"]["generate_label"] == "Generate 2" && state["live_state"]["workbench"]["ready"] == true
     ).await;
     kernel.dispatch(run("studio-compare", "generate", json!({"base":"workbench"}))).await.unwrap();
     next_done(&mut events).await;
@@ -1591,8 +1595,12 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     backend.stages.lock().unwrap().push_back(json!({"stage":"denoising","step":12,"total_steps":28}));
     start_studio(&kernel, &addr, &mut serial, "rs-four", 4).await;
     let generating = studio_view(&kernel, &addr, |state| state["active_tasks"][0]["stage"] == "denoising").await;
+    let pending_strip = studio_call(&kernel, &mut serial, "query",
+        json!({"op":"strip","limit":50,"tasks":generating["active_tasks"]})).await;
     next_done(&mut events).await;
     let four = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+    let strip = studio_call(&kernel, &mut serial, "query", json!({"op":"strip","limit":50})).await;
+    let strip: Value = serde_json::from_str(strip["content"].as_str().unwrap()).unwrap();
     let pending = generating["active_tasks"][0]["items"].as_array().unwrap();
     assert_eq!(pending.len(), 4);
     assert!(pending.iter().enumerate().all(|(slot, item)| item["pending"] == true && item["slot"] == slot
@@ -1615,8 +1623,8 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let live = &full["live_state"];
     assert_eq!(live["workbench"]["controls"]["size_choice"], "1:1");
     assert_eq!(live["workbench"]["controls"]["single_model"], REAL_SCALE_MODEL);
-    assert_eq!(live["adapter_search"]["create"]["total"], 257);
-    assert_eq!(live["adapter_search"]["create"]["results"].as_array().unwrap().len(), 50);
+    assert!(live["adapter_search"]["create"].is_null());
+    assert!(live["workbench"].to_string().len() < 24 * 1024);
     assert_eq!(live["library"]["adapters"].as_array().unwrap().len(), 1);
     assert_eq!(live["library"]["adapters"][0]["uses"], "1 use");
     assert_eq!(live["library"]["adapter_total"], 257);
@@ -1662,6 +1670,44 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     assert_eq!(models["recent_media_receipts"][0]["attachments"][0]["meta"]["result"]["effective"]["model"],
         REAL_SCALE_SECOND_MODEL);
     assert_eq!(models["live_state"]["pickers"]["models"].as_array().unwrap().len(), 2);
+    backend.create_pressure.store(true, Ordering::Relaxed);
+    let (narrow, blocked) = create_pressure(&kernel, &addr, &mut serial).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"licia-moss"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_adapter","file":"missing-portrait.safetensors","value":{"weights":true}})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"remove_adapter","file":"catalog-000.safetensors"})).await;
+    let recovery = studio_view(&kernel, &addr, |state| {
+        let rows = state["live_state"]["workbench"]["adapter_rows"].as_array();
+        rows.is_some_and(|rows| rows.iter().any(|row| row["row_kind"] == "missing")
+            && rows.iter().any(|row| row["removed"] == true))
+    }).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"clear_draft"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"seed","value":7301})).await;
+    let save_before = studio_view(&kernel, &addr, |state| state["live_state"]["workbench"]["can_save_defaults"] == true).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"save"})).await;
+    let save_after = studio_view(&kernel, &addr, |state| {
+        state["live_state"]["workbench"]["can_save_defaults"] == false &&
+            state["live_state"]["workbench"]["controls"]["params"]["seed"] == 7301
+    }).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open_drawer","value":{"route":"recipe:licia-moss"}})).await;
+    let drawer = studio_view(&kernel, &addr, |state| state["live_state"]["drawer"]["route"] == "recipe:licia-moss").await;
+    let picker = studio_call(&kernel, &mut serial, "query", json!({
+        "op":"picker","category":"recipes","scope":"recipe","group_by":"subject","selected":"licia-moss","limit":50
+    })).await;
+    let pressure_strip = studio_call(&kernel, &mut serial, "query", json!({"op":"strip","limit":50})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"close_drawer"})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_param","field":"count","value":4})).await;
+    *backend.stages.lock().unwrap() = vec![json!({"stage":"denoising","step":12,"total_steps":28}); 20].into();
+    let app = vf_harness::front::web::router(kernel.clone());
+    let (status, task) = host_request(&app, "POST", "/v1/plugins/image-studio/tasks", json!({
+        "op_id":"fixture-create-running","tool":"studio.generate","args":{"base":"workbench"}
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let running = studio_view(&kernel, &addr, |state| state["active_tasks"][0]["stage"] == "denoising"
+        && state["active_tasks"][0]["task_id"] == task["task_id"]).await;
+    let running_strip = studio_call(&kernel, &mut serial, "query",
+        json!({"op":"strip","limit":50,"tasks":running["active_tasks"]})).await;
+    let cancel_path = format!("/v1/plugins/image-studio/tasks/{}/cancel", task["task_id"].as_str().unwrap());
+    host_request(&app, "POST", &cancel_path, json!({})).await;
     kernel.shutdown().await;
 
     let overlay = |state: Value, sources: &[&str], media: bool| {
@@ -1683,7 +1729,134 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     overlays.insert("studio_rs_generating".into(), generating);
     overlays.insert("studio_rs_custom".into(), overlay(custom, &["workbench"], false));
     overlays.insert("studio_rs_models".into(), overlay(models, &["workbench", "pickers", "gallery"], true));
+    let query_data = |reply: Value| serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap();
+    let pressure_strip = canonical_strip(query_data(pressure_strip));
+    for (name, state) in [
+        ("studio_rs_narrow", narrow),
+        ("studio_rs_blocked", blocked),
+        ("studio_rs_recovery", recovery),
+        ("studio_rs_save_before", save_before),
+        ("studio_rs_save_after", save_after.clone()),
+        ("studio_rs_picker", save_after),
+        ("studio_rs_drawer", drawer),
+    ] {
+        let mut page = overlay(state, &["workbench", "drawer", "detail"], true);
+        page["demo_strip"] = pressure_strip.clone();
+        overlays.insert(name.into(), page);
+    }
+    let mut picker = query_data(picker);
+    picker.as_object_mut().unwrap().remove("rev");
+    overlays.get_mut("studio_rs_picker").unwrap()["demo_picker"] = picker;
+    overlays.get_mut("studio_rs_generating").unwrap()["demo_strip"] = canonical_strip(query_data(pending_strip));
+    let mut running_tasks = running["active_tasks"].clone();
+    canonical_tasks(&mut running_tasks, 1020);
+    let mut running = overlay(running, &["workbench"], true);
+    running["active_tasks"] = running_tasks;
+    running["demo_strip"] = canonical_strip(query_data(running_strip));
+    let task_id = task["task_id"].as_str().unwrap();
+    let running = serde_json::from_str(&running.to_string().replace(task_id, "studio-fixture-task")).unwrap();
+    overlays.insert("studio_rs_running".into(), running);
+    overlays.get_mut("studio_rs_four").unwrap()["demo_strip"] = canonical_strip(strip);
     overlays
+}
+
+fn canonical_strip(mut strip: Value) -> Value {
+    for row in strip["items"].as_array_mut().unwrap() {
+        if row["pending"] == true { continue; }
+        let ordinal = row["ordinal"].clone();
+        let hash = real_scale_hash(&json!({"meta":{"ordinal":ordinal,"result":{"effective":{"width":row["width"],"height":row["height"]}}}}));
+        row["hash"] = json!(hash);
+        row.as_object_mut().unwrap().remove("blob_hash");
+        row.as_object_mut().unwrap().remove("created_ms");
+        row.as_object_mut().unwrap().remove("date");
+    }
+    strip.as_object_mut().unwrap().remove("date_groups");
+    strip
+}
+
+async fn create_pressure(kernel: &SessionKernel, addr: &SessionAddr, serial: &mut u32) -> (Value, Value) {
+    let docs = kernel.plugin_documents(STUDIO, None).unwrap();
+    let put = |collection: &str, id: &str, mut value: Value| {
+        value["schema"] = json!(1);
+        value["id"] = json!(id);
+        docs.put(collection, id, None, value).unwrap();
+    };
+    put("subjects", "licia", json!({"name":"Licia de Novus"}));
+    put("subjects", "yurii", json!({"name":"Yurii"}));
+    for (id, label, file, scale) in [
+        ("gown","Gown v2","catalog-000.safetensors",0.8),
+        ("rain","Rain FX","catalog-001.safetensors",0.6),
+        ("moss","Moss style","catalog-002.safetensors",0.65),
+        ("detail","Detail tweaker","catalog-003.safetensors",0.35),
+    ] {
+        let mut adapter = json!({"label":label,"file":file,"default_scale":scale,"prompt_sets":[],"default_sets":[]});
+        if id == "moss" {
+            adapter["prompt_sets"] = json!([
+                {"id":"triggers","label":"Trigger words","positive":"moss texture"},
+                {"id":"style","label":"Illustration style","positive":"illustrated"},
+                {"id":"lighting","label":"Soft lighting","positive":"soft light"},
+                {"id":"lines","label":"Clean line art","positive":"clean line art"},
+                {"id":"color","label":"Earthy colors","positive":"earth tones"}
+            ]);
+            adapter["default_sets"] = json!(["triggers","style","lighting","lines","color"]);
+        }
+        put("adapters", id, adapter);
+    }
+    put("slots", "licia-look", json!({
+        "label":"Look","shared":true,"selection":"single","allow_none":false,"default":["gown"],"items":[
+            {"id":"gown","label":"Black gown and cane","positive":"black gown and cane","loras":[{"file":"catalog-000.safetensors","scale":0.8}]}
+        ]
+    }));
+    for (id, default, words) in [("licia-outfit", "Uniform", "navy uniform"), ("yurii-outfit", "Yurii’s default", "gray jacket")] {
+        put("slots", id, json!({
+            "label":"Outfit","shared":true,"selection":"single","allow_none":false,"default":["default"],"items":[
+                {"id":"default","label":default,"positive":words},{"id":"casual","label":"Casual","positive":format!("{id} casual")}
+            ]
+        }));
+    }
+    put("slots", "passerby", json!({
+        "label":"Passerby","shared":true,"selection":"single","allow_none":false,"default":["coat"],"items":[{"id":"coat","label":"Coat","positive":"a passerby in a coat"}]
+    }));
+    put("blocks", "train", json!({
+        "name":"Train station at night","kind":"scene","overlayable":true,"positive":"rain on the platform",
+        "slots":[{"slot_id":"passerby"}],"adapters":[{"file":"catalog-001.safetensors","scale":0.6}]
+    }));
+    put("recipes", "licia-moss", json!({
+        "name":"licia-de-novus-yurii-moss-comfy-v2-experimental","model":REAL_SCALE_MODEL,"subject_ids":["licia"],
+        "prefix":{"positive":"Licia portrait","loras":[{"file":"catalog-002.safetensors","scale":0.65}]},
+        "slots":[{"slot_id":"licia-look","mount_id":"look"},{"slot_id":"licia-outfit","mount_id":"outfit"}]
+    }));
+    put("recipes", "yurii-moss", json!({
+        "name":"moss-comfy","model":"moss-offline","subject_ids":["yurii"],"prefix":{"positive":"Yurii portrait"},
+        "slots":[{"slot_id":"yurii-outfit","mount_id":"outfit"}],"params":{"upscale":"missing-upscale-model"}
+    }));
+    let old_stage = docs.get("workbench", "stage").unwrap().unwrap();
+    let stage = json!({"schema":2,"active_recipe_id":"licia-moss","overlays":["train"],"adapter_overrides":{
+        "catalog-002.safetensors":{"weights":false,"keep_words":true,"scale":0.6,"from_source":true},
+        "catalog-003.safetensors":{"scale":0.35,"standalone":true}
+    }});
+    let current = docs.put("workbench", "stage", Some(old_stage.rev), stage.clone()).unwrap();
+    studio_call(kernel, serial, "workbench", json!({"op":"refresh"})).await;
+    let narrow = studio_view(kernel, addr, |state| state["live_state"]["workbench"]["recipe_id"] == "licia-moss").await;
+    let workbench = &narrow["live_state"]["workbench"];
+    assert_eq!(workbench["adapter_rows"].as_array().unwrap().iter().filter(|row| row["row_kind"] == "controls").count(), 4);
+    assert!(workbench.to_string().len() < 24 * 1024);
+    let mut stage = stage;
+    stage["picks"] = json!({"outfit":["casual"]});
+    stage["run_positive"] = json!("On a platform at night, with a long reflection running along the rails and through the station's windows.");
+    docs.put("workbench", "stage", Some(current.rev), stage).unwrap();
+    studio_call(kernel, serial, "workbench", json!({"op":"edit_field","target":"block","id":"train","field":"show_in_create","value":false})).await;
+    studio_call(kernel, serial, "workbench", json!({"op":"switch","value":"yurii-moss"})).await;
+    let blocked = studio_view(kernel, addr, |state| state["live_state"]["workbench"]["recipe_id"] == "yurii-moss").await;
+    let workbench = &blocked["live_state"]["workbench"];
+    assert_eq!(workbench["ready"], false);
+    assert_eq!(workbench["kept_byte_len"], 90);
+    assert_eq!(workbench["cut_notice"], "MOSS-Image reads the first 512 tokens. 1 source is cut.");
+    assert_eq!(workbench["upscale_missing"], true);
+    assert_eq!(workbench["part_rows"][0]["status"], "Hidden");
+    assert!(workbench["rows"].as_array().unwrap().iter().any(|row|
+        row["key"] == "outfit" && row["selected_label"] == "Yurii’s default" && row["note"]["text"].as_str().unwrap().contains("Casual")));
+    (narrow, blocked)
 }
 
 fn real_scale_overlay(mut state: Value, sources: &[&str], media: bool) -> Value {

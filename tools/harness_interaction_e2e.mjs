@@ -3185,6 +3185,17 @@ children = [
       assert.equal(result.is_error, false, JSON.stringify(result));
       return result;
     };
+    const clickStudioRow = async (label, target = "view:button") => {
+      const row = await until(`Image Studio action ${label}`, () => evaluate(`(() => {
+        const scene = vfObserved.frame?.scene;
+        const labels = [...(scene?.commands ?? []), ...(scene?.overlay ?? [])].filter(command => command.op === "text" && command.text === ${JSON.stringify(label)}) ?? [];
+        if (!labels.length) return null;
+        return scene.hit_regions.find(({ action, rect }) => action === ${JSON.stringify(target)} &&
+          labels.some(copy => copy.x >= rect.x && copy.x < rect.x + rect.w && copy.y >= rect.y && copy.y < rect.y + rect.h)) ?? null;
+      })()`));
+      await click(row.action, row.payload);
+    };
+    const workbench = async () => (await api(`${studio}/view-state`)).live_state.workbench;
     await studioTool("save", { target: "slot", path: "scene", slot: {
       label: "Scene", default: ["cafe"], items: [
         { label: "Café", id: "cafe", positive: "warm lamp" },
@@ -3195,9 +3206,37 @@ children = [
       name: "Portrait", model: "studio-image", prefix: { positive: "Reference portrait" },
       slots: [{ slot_id: "scene" }], params: { cfg: 9, seed: 8208 },
     } });
-    await studioTool("workbench", { op: "switch", value: "portrait" });
+    await click("view:picker", "head0/lead");
+    await clickStudioRow("Portrait", "view:picker_pick");
+    await until("the recipe Picker switches the workbench", async () => (await workbench()).recipe_id === "portrait");
+    log("PASS selecting Portrait in the recipe Picker switches Create to it");
     await studioTool("workbench", { op: "prompt", value: "Window light" });
-    await until("global Create page shows the composed recipe", () => hasText("Portrait"));
+    await clickStudioRow("Market");
+    await until("the scene differs from the recipe", async () => (await workbench()).rows.find(row => row.key === "scene")?.value === "market");
+    await clickStudioRow("Reset");
+    await until("Reset restores the recipe and preserves This run", async () => {
+      const draft = await workbench();
+      return draft.rows.find(row => row.key === "scene")?.value === "cafe" && draft.run_positive === "Window light";
+    });
+    // The Undo toast dispatches "plugin:undo" from its visible action button.
+    await clickStudioRow("Undo", "toast:action");
+    await until("Undo restores the scene that Reset removed", async () =>
+      (await workbench()).rows.find(row => row.key === "scene")?.value === "market");
+    log("PASS the Reset toast restores the stage edit and leaves This run intact");
+    await click("view:menu", "head0/a3/menu");
+    await until("the recipe menu shows Edit recipe", () => hasText("Edit recipe…"));
+    await click("view:button", "head0/a3/menu/1");
+    await until("the recipe drawer opens in Create", async () =>
+      (await api(`${studio}/view-state`)).live_state.drawer?.route === "recipe:portrait");
+    const closeDrawer = await until("the drawer shows its close button", async () =>
+      (await hits()).find(h => h.action === "view:dismiss_drawer" && h.rect.w < 100));
+    await click("view:dismiss_drawer", closeDrawer.payload);
+    await until("the recipe drawer closes in Create", async () =>
+      !(await api(`${studio}/view-state`)).live_state.drawer?.route);
+    log("PASS the fixed recipe menu opens the quick edit drawer and its close button clears the route");
+    await clickStudioRow("Café");
+    await until("the scene returns to Café", async () =>
+      (await workbench()).rows.find(row => row.key === "scene")?.value === "cafe");
     await until("Generate becomes available after planning", () => hit("view:button", "footer/primary"));
     await shot("studio-create");
 
@@ -3225,6 +3264,13 @@ children = [
     check(generated[0].attachments.length === 1 && generated[0].attachments[0].meta.ordinal === 1,
       "global Image Studio commits an ordinal and receipt");
     const firstImage = generated[0].attachments[0];
+    const zoom = await until("Create draws the stage zoom control", async () =>
+      (await hits()).find(h => h.action === "view:stage_button" && h.payload.endsWith("/zoom")));
+    await click("view:stage_button", zoom.payload);
+    await until("stage switches to actual size", () => hasText("100%"));
+    await click("view:stage_button", zoom.payload);
+    await until("stage returns to Fit", () => hasText("Fit"));
+    log("PASS the Create stage zoom switches to actual size and back to Fit");
     await click("global:tab", "image-studio/gallery");
     await until("Gallery shows the completed image from SSE", () => hasText("#1"));
     await shot("studio-gallery");
@@ -3235,16 +3281,6 @@ children = [
       `performance.getEntriesByName(location.origin + "/blob/${firstImage.blob_hash}")
         .some(entry => entry.initiatorType === "fetch" && entry.responseStatus === 200)`));
     await shot("studio-image");
-    const clickStudioRow = async label => {
-      const row = await until(`Image Studio action ${label}`, () => evaluate(`(() => {
-        const scene = vfObserved.frame?.scene;
-        const labels = scene?.commands.filter(command => command.op === "text" && command.text === ${JSON.stringify(label)}) ?? [];
-        if (!labels.length) return null;
-        return scene.hit_regions.find(({ action, rect }) => action === "view:button" &&
-          labels.some(copy => copy.x >= rect.x && copy.x < rect.x + rect.w && copy.y >= rect.y && copy.y < rect.y + rect.h)) ?? null;
-      })()`));
-      await click(row.action, row.payload);
-    };
     await click("view:button", "side0/a0");
     await until("Keep updates the image receipt", async () => (await api(imageReceipts))[0].attachments[0].pinned);
     await clickStudioRow("Use settings");
@@ -3266,7 +3302,10 @@ children = [
     await click("global:tab", "image-studio/create");
     await until("the left rail shows the steps of the task", () => railShows("Running", "12/28"));
     await shot("studio-task");
-    const cancelSlot = await until("each waiting image can be cancelled", async () =>
+    const waitingCell = await until("the strip shows a waiting image", async () =>
+      (await hits()).find(h => h.action === "view:media_cell" && h.payload.endsWith(":slot-01")));
+    await move(...center(waitingCell));
+    const cancelSlot = await until("the waiting image can be cancelled on hover", async () =>
       (await hits()).find(h => h.action === "view:cancel_slot" && JSON.parse(h.payload)[1] === "slot-01"));
     await click("view:cancel_slot", cancelSlot.payload);
     await until("the cancelled image leaves the page", async () => !await hit("view:cancel_slot", cancelSlot.payload));
@@ -3285,7 +3324,7 @@ children = [
       "tasks leave every conversation as it is");
     check(state.requests.length === requestsBeforeVary, "Vary does not call the chat model");
     await click("global:tab", "image-studio/create");
-    await until("Use settings locks the originating seed", () => hasText("Seed locked"));
+    await until("Use settings marks the source image", () => hasText("as #1"));
     state.referenceVariant = false;
     state.holdImages = true;
     await navigate("/?page=image-studio/create");

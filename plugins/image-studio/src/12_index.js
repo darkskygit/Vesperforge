@@ -266,6 +266,8 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
   const noSubject = data.subjects?.shared ? "-shared" : "shared"
   const groupOf = (ids, fixed) => bySubject ? ids.find(id => data.subjects?.[id]) ?? noSubject : fixed
   const rows = []
+  if (category === "models") return models(catalog).filter(model => matches(null, [model.id, modelLabel(model)]))
+    .map(model => ({ id: model.id, label: modelLabel(model), group_id: "models", key0: modelLabel(model).toLowerCase() }))
   if (category === "slot_items") {
     const slot = data.slots?.[args.slot_id]?.value
     if (!slot) fail(`Slot '${args.slot_id}' does not exist`)
@@ -284,7 +286,7 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
     for (const f of adapterFiles(data, catalog)) {
       if (args.scope === "adapter" && !filter.all_models && model && f.model && f.model !== model.id) continue
       if (filter.unregistered && f.registered) continue
-      if (filter.file_missing && !f.missing) continue
+      if (filter.file_missing && !f.missing || filter.on_disk && !f.on_disk) continue
       if (filter.unused && f.references > 0) continue
       if (filter.needs_info && f.registered && f.profile_label && STUDIO_INDEX.entries.adapters?.[f.profile_id]?.has_words) continue
       if (filter.subject && !(f.subject_ids ?? []).includes(filter.subject)) continue
@@ -330,7 +332,7 @@ function queryCollectionOrPicker(data, catalog, args) {
   const sort = args.sort ?? "name"
   const desc = sort === "uses"
   const rev = studioIndexRev()
-  const selectedIds = Array.isArray(args.selected) ? [...new Set(args.selected.filter(Boolean))] : []
+  const selectedIds = [...new Set([args.selected ?? []].flat().filter(Boolean))]
   const selectedSet = new Set(selectedIds)
   const collapsed = Array.isArray(args.collapsed_groups) ? [...new Set(args.collapsed_groups.map(String))].sort() : null
   const condHash = JSON.stringify([
@@ -378,7 +380,7 @@ function queryCollectionOrPicker(data, catalog, args) {
     // The page replaces its list with this reply, so the rows before the anchor come along.
     if (at > 0) end = at - at % limit + limit
   }
-  const strip = ({ key0: _k, rank: _r, ...item }) => item
+  const strip = ({ key0: _k, rank: _r, ...item }) => args.path && picker ? { ...item, binding_path: args.path } : item
   const slice = rows.slice(start, end)
   const last = slice[slice.length - 1]
   const hasMore = start + slice.length < rows.length
@@ -502,7 +504,7 @@ function* queryGallery(data, args) {
   const condHash = JSON.stringify([args.kept ? 1 : 0, args.source ?? null, args.recipe ?? null, args.model ?? null, args.adapter ?? null, queryText(args)])
   const parsed = args.cursor ? decodeGalleryCursor(args.cursor, condHash) : null
   const summary = !(args.recipe || args.model || queryText(args) || args.adapter)
-  const items = []
+  const items = args.op === "strip" && !args.cursor ? pendingStrip(args.tasks) : []
   const dateGroups = dict()
   let listCursor = parsed ? parsed.list : {}
   let skipRowKey = parsed?.row_key ?? null
@@ -540,7 +542,7 @@ function* queryGallery(data, args) {
         if (args.recipe && image.meta?.provenance?.recipe_id !== args.recipe) continue
         if (args.model && (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) !== args.model) continue
         if (!imageMatchesAdapter(image, args.adapter) || !imageMatchesQuery(image, queryText(args), data)) continue
-        if (items.length === limit) {
+        if (items.length >= limit && (items.length === 0 || items.at(-1)?.pending !== true)) {
           hasMore = true
           resumeCursor = { c: condHash, list: rowStartList, row_key: rowKey, seen }
           break scan
@@ -549,6 +551,12 @@ function* queryGallery(data, args) {
         const ms = row.created_ms ?? 0
         const date = new Date(ms).toISOString().slice(0, 10)
         items.push({
+          ...(args.op === "strip" ? {
+            id: image.meta?.ordinal != null ? `#${image.meta.ordinal}` : image.blob_hash, hash: image.blob_hash,
+            label: image.meta?.provenance?.cell_label ?? `#${image.meta?.ordinal}`, batch: rowKey, starred: Boolean(image.pinned),
+            width: image.meta?.result?.effective?.width ?? image.meta?.provenance?.width ?? 1,
+            height: image.meta?.result?.effective?.height ?? image.meta?.provenance?.height ?? 1,
+          } : {}),
           ordinal: image.meta?.ordinal ?? null, blob_hash: image.blob_hash, pinned: Boolean(image.pinned),
           created_ms: ms, call_node_id: row.call_node_id ?? null, task_id: row.task_id ?? null, date,
           source: isChat ? "chat" : "studio", provenance: imageDisplay(image.meta?.provenance ?? {}),
@@ -575,7 +583,7 @@ function* queryGallery(data, args) {
 function* queryTool(args) {
   const data = yield* ensureStudioIndex(Boolean(args.refresh))
   let payload
-  if (args.op === "gallery") payload = yield* queryGallery(data, args)
+  if (args.op === "gallery" || args.op === "strip") payload = yield* queryGallery(data, args)
   else {
     const catalog = yield* imageCatalog(true)
     if (args.op === "collection" || args.op === "picker") {

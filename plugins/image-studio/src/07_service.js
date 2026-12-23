@@ -1,31 +1,21 @@
 function* editWorkbench(data, args, caller) {
   if (caller !== "ui") fail("Workbench actions are available from Image Studio")
-  if (args.op === "open_change") {
-    const { payload } = yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id"))
-    const content = changeText(payload)
-    shownDetail = null
-    adapterLookup = null
-    yield rpc("state.publish", { entity_id: "detail", state: {} })
-    selectedChange = true
-    autoSelect = false
-    yield rpc("state.publish", { entity_id: "change", state: { title: payload.path, content } })
-    return { content: payload.path }
-  }
-  if (args.op === "show_changes" || args.op === "show_files") {
+  if (["open_change", "show_changes", "show_files"].includes(args.op)) {
+    const files = args.op === "show_files"
+    const { payload } = args.op === "open_change" ? yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id")) : {}
+    const state = payload ? { title: payload.path, content: changeText(payload) } : files ? { files: true } : { recent: true }
     shownDetail = null
     adapterLookup = null
     selectedChange = true
     autoSelect = false
     yield rpc("state.publish", { entity_id: "detail", state: {} })
-    yield rpc("state.publish", { entity_id: "change", state: args.op === "show_files" ? { files: true } : { recent: true } })
-    if (args.op === "show_files") yield* publishAdapterSearch(data, yield* imageCatalog(true), { query: "", scope: "files" })
-    return { content: args.op === "show_files" ? "All files" : "Recent changes" }
+    yield rpc("state.publish", { entity_id: "change", state })
+    if (files) yield* publishAdapterSearch(data, yield* imageCatalog(true), { query: "", scope: "files" })
+    return { content: payload?.path ?? (files ? "All files" : "Recent changes") }
   }
   if (args.op === "search_adapters") {
-    const res = yield* publishAdapterSearch(data, yield* imageCatalog(true), {
-      query: typeof args.value === "string" ? args.value : "",
-      scope: args.target ?? "create",
-    })
+    const opts = { query: typeof args.value === "string" ? args.value : "", scope: args.target ?? "detail" }
+    const res = yield* publishAdapterSearch(data, yield* imageCatalog(true), opts)
     return { content: `${res.total} matching adapters` }
   }
   if (args.op === "civitai_dismiss") {
@@ -40,36 +30,35 @@ function* editWorkbench(data, args, caller) {
     const { library } = resolveAdapterLibrary(data, catalog, key)
     const sha256 = library?.on_disk ? validSha256(library.checksum) : null
     if (!sha256) fail("This adapter file has no valid SHA-256 checksum")
-    if (args.op === "civitai_prepare") {
-      adapterLookup = { file: library.file, model: library.model ?? null, sha256, state: { stage: "confirm" } }
-      yield* detail(data, { target: "adapter", path: library.key }, catalog)
-      return { content: "Confirm Civitai lookup" }
-    }
-    if (args.op === "civitai_lookup") {
-      if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "confirm") {
-        fail("Confirm the Civitai lookup before sending this checksum")
-      }
-      let state
-      try {
-        const response = yield rpc("net.http", {
-          url: `https://civitai.com/api/v1/model-versions/by-hash/${sha256}`,
-          method: "GET",
-          headers: [["Accept", "application/json"]],
-        })
-        state = parseCivitaiResponse(response)
-      } catch (error) {
-        state = { stage: "error", message: civitaiErrorMessage(error) }
+    if (args.op !== "civitai_apply") {
+      let state = { stage: "confirm" }
+      if (args.op === "civitai_lookup") {
+        if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "confirm") {
+          fail("Confirm the Civitai lookup before sending this checksum")
+        }
+        try {
+          const response = yield rpc("net.http", {
+            url: `https://civitai.com/api/v1/model-versions/by-hash/${sha256}`, method: "GET",
+            headers: [["Accept", "application/json"]],
+          })
+          state = parseCivitaiResponse(response)
+        } catch (error) {
+          state = { stage: "error", message: civitaiErrorMessage(error) }
+        }
       }
       adapterLookup = { file: library.file, model: library.model ?? null, sha256, state }
       yield* detail(data, { target: "adapter", path: library.key }, catalog)
+      if (state.stage === "confirm") return { content: "Confirm Civitai lookup" }
       return { content: state.model_name ?? state.message ?? "Civitai lookup complete" }
     }
     if (!lookupMatchesAdapter(library, sha256) || adapterLookup.state.stage !== "result") {
       fail("Look up this adapter on Civitai first")
     }
+    const address = { target: "adapter", path: library.key }
+    const binding = { file: library.file, ...(library.model ? { model: library.model } : {}) }
     if (args.field === "label") {
       if (!adapterLookup.state.model_name) fail("No Civitai model name available")
-      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, label: adapterLookup.state.model_name, ...(library.model ? { model: library.model } : {}) } }, caller)
+      return yield* saveTool(data, { ...address, adapter: { ...binding, label: adapterLookup.state.model_name } }, caller)
     }
     if (args.field === "triggers") {
       if (!adapterLookup.state.trigger_words) fail("No Civitai trigger words available")
@@ -81,7 +70,7 @@ function* editWorkbench(data, args, caller) {
       const groups = [...adapter.prompt_sets]
       const id = freshId(slug("Civitai triggers"), candidate => groups.some(group => group.id === candidate))
       groups.push({ id, label: "Civitai triggers", positive: adapterLookup.state.trigger_words, negative: "" })
-      return yield* saveTool(data, { target: "adapter", path: library.key, adapter: { file: library.file, prompt_sets: groups, ...(library.model ? { model: library.model } : {}) } }, caller)
+      return yield* saveTool(data, { ...address, adapter: { ...binding, prompt_sets: groups } }, caller)
     }
     fail("Choose a Civitai field to apply")
   }
@@ -92,19 +81,21 @@ function* editWorkbench(data, args, caller) {
   }
   if (args.op === "edit_field") return yield* editDetailField(data, args, caller)
   if (["order", "order_add", "part_slots"].includes(args.op)) return yield* editStructure(data, args, caller)
-  if (args.op === "open") {
+  if (args.op === "open" || args.op === "open_drawer") {
     detailErrors = null
-    if (args.value?.route && typeof args.value.route === "string") {
-      const colon = args.value.route.indexOf(":")
-      if (colon > 0) {
-        const target = args.value.route.slice(0, colon)
-        const path = args.value.route.slice(colon + 1)
-        if (["recipe", "block", "slot", "item", "adapter", "subject"].includes(target)) return yield* detail(data, { target, path })
-      }
-      fail(`Unknown asset route '${args.value.route}'`)
-    }
-    return yield* detail(data, args.value)
+    const route = args.value?.route
+    const colon = typeof route === "string" ? route.indexOf(":") : -1
+    const target = colon > 0 ? route.slice(0, colon) : null
+    if (route && !["recipe", "block", "slot", "item", "adapter", "subject"].includes(target)) fail(`Unknown asset route '${route}'`)
+    const result = yield* detail(data, target ? { target, path: route.slice(colon + 1) } : args.value)
+    if (args.op === "open_drawer") yield rpc("state.publish", { entity_id: "drawer", state: { route } })
+    return result
   }
+  if (args.op === "close_drawer") {
+    yield rpc("state.publish", { entity_id: "drawer", state: {} })
+    return { content: "Closed" }
+  }
+  if (args.op === "focus_image") return yield* focusImage(args.image, caller)
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value }, imageScope(caller))
   if (["new_item", "add_mount", "move_item", "new_group", "preview_set", "edit_group", "set_group_defaults",
     "attach_adapter", "edit_attached_adapter", "detach_adapter", "new_slot"].includes(args.op)) {
@@ -185,7 +176,8 @@ function* editWorkbench(data, args, caller) {
     return yield* commit(mutation, { path: block.name, lines: [`~ ${block.name}`] }, caller)
   }
   const recipe = activeRecipe(data)
-  let draft = clone(stageFor(data))
+  const before = stageFor(data)
+  let draft = clone(before)
   switch (args.op) {
     case "add_part":
     case "set_part":
@@ -200,12 +192,21 @@ function* editWorkbench(data, args, caller) {
       if (!["single", "compare"].includes(args.value)) fail("Choose Single or Compare")
       draft.mode = args.value
       if (draft.mode === "compare") draft.compare_seed ??= randomSeed()
+      else draft.vary = null
+      break
+    case "unlock":
+      draft.locked_from_image = null
+      Object.assign(draft, { frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {} })
+      break
+    case "dismiss_slot_notice":
+      delete draft.switch_notes?.[args.path]
       break
     case "prompt":
     case "negative":
       if (typeof args.value !== "string") fail("Enter text")
       draft[args.op === "prompt" ? "run_positive" : "run_negative"] = args.value
       break
+    case "toggle_pick":
     case "set_pick": {
       const catalog = yield* imageCatalog(true)
       const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
@@ -219,6 +220,10 @@ function* editWorkbench(data, args, caller) {
       const row = choose(args.path, resolved.active, "slot")
       if (row.pinned) fail(`Slot '${row.path}' is pinned in this recipe`)
       if (draft.mode === "compare" && draft.vary?.target === row.key) fail("Use Compare to change this slot")
+      if (args.op === "toggle_pick") {
+        const ids = row.selectedIds
+        args = { ...args, value: ids.includes(args.value) ? ids.filter(id => id !== args.value) : [...ids, args.value] }
+      }
       const value = Array.isArray(args.value) && args.value.includes(NONE) ? [] : args.value
       draft = draftWithPicks(data, catalog, recipe, draft, { [row.key]: value })
       if (same(draft.picks[row.key], row.defaultIds)) delete draft.picks[row.key]
@@ -249,6 +254,10 @@ function* editWorkbench(data, args, caller) {
         setDraftParam(draft, "aspect", args.value)
       }
       break
+    case "tier":
+      if (!["draft", "standard"].includes(args.value)) fail("Choose Draft or Standard")
+      draft.tier = args.value
+      break
     case "set_seed_mode":
       if (!["random", "fixed"].includes(args.value)) fail("Choose Random or Fixed")
       setDraftParam(draft, "seed_policy", args.value)
@@ -256,12 +265,7 @@ function* editWorkbench(data, args, caller) {
       break
     case "set_param":
       setDraftParam(draft, args.field, args.value)
-      if (args.field === "model") {
-        const catalog = yield* imageCatalog(true)
-        const nextModel = models(catalog).find(m => m.id === (draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model))
-        draft.param_overrides = stripFixedSamplingParams(draft.param_overrides, nextModel)
-        pruneExitedSourceAdapters(data, catalog, recipe, draft)
-      }
+      if (args.field === "model") pruneExitedSourceAdapters(data, yield* imageCatalog(true), recipe, draft)
       break
     case "skip_upscale_once":
       draft.skip_upscale_once = Boolean(args.value)
@@ -275,31 +279,26 @@ function* editWorkbench(data, args, caller) {
       break
     case "set_adapter":
     case "remove_adapter":
-    case "restore_adapter":
-      applyAdapterStageOp(data, yield* imageCatalog(true), recipe, draft, args)
+    case "restore_adapter": {
+      const catalog = yield* imageCatalog(true)
+      if (args.op === "set_adapter" && args.path) applyAdapterStageOp(data, catalog, recipe, draft, { op: "remove_adapter", file: args.path })
+      applyAdapterStageOp(data, catalog, recipe, draft, args)
       break
+    }
     case "compare_adapter": {
       const catalog = yield* imageCatalog(true)
       const file = fileName(args.id ?? args.file)
       const activeModel = draft.param_overrides?.model ?? recipe.params?.model ?? recipe.model
       const { entry } = profileFor(data, catalog, file, activeModel)
       const defaultScale = Number.isFinite(entry.default_scale) && entry.default_scale > 0 ? entry.default_scale : 1
-      const round2 = value => Math.round(value * 100) / 100
+      const round = value => Math.round(value * 100) / 100
       const base = [0, 0.4, 0.7, 1]
-      let values
-      if (base.includes(round2(defaultScale))) {
-        values = base
-      } else if (defaultScale > 1) {
-        values = [...new Set([0, round2(defaultScale * 0.4), round2(defaultScale * 0.7), round2(defaultScale)])].sort((a, b) => a - b)
-      } else {
-        const scaled = round2(defaultScale)
-        const nonZero = [0.4, 0.7, 1]
-        let dropIndex = 0
-        for (let i = 1; i < nonZero.length; i++) {
-          if (Math.abs(nonZero[i] - scaled) < Math.abs(nonZero[dropIndex] - scaled)) dropIndex = i
-        }
-        nonZero.splice(dropIndex, 1, scaled)
-        values = [...new Set([0, ...nonZero])].sort((a, b) => a - b)
+      const scale = round(defaultScale)
+      let values = base
+      if (!base.includes(scale)) {
+        const presets = defaultScale > 1 ? [0.4, 0.7, 1].map(value => round(value * defaultScale)) : [0.4, 0.7, 1]
+        const nearest = presets.reduce((a, b) => Math.abs(b - scale) < Math.abs(a - scale) ? b : a)
+        values = [...new Set([0, ...presets.filter(value => value !== nearest), scale])].sort((a, b) => a - b)
       }
       draft.mode = "compare"
       draft.compare_seed ??= randomSeed()
@@ -317,20 +316,33 @@ function* editWorkbench(data, args, caller) {
       for (const row of resolved.adapters) draft.adapter_overrides[row.file] = { ...draft.adapter_overrides[row.file], weights: false, enabled: false, keep_words: false }
       break
     }
+    case "upscale_scale":
+      if (!["off", "2x", "4x"].includes(args.value)) fail("Choose Off, 2x or 4x")
+      if (args.value === "off") draft.param_overrides.upscale = null
+      draft.param_overrides.upscale_scale = args.value === "off" ? null : Number(args.value[0])
+      draft.skip_upscale_once = false
+      break
+    case "compare_row":
     case "vary_target": {
       const catalog = yield* imageCatalog(true)
       const resolved = resolveGeneration(data, catalog, recipe, draft, { allowEmpty: true })
       const target = varyTarget(resolved, args.value)
+      if (args.op === "compare_row") draft.mode = "compare"
       draft.vary = { target: target.key, values: [] }
       draft.compare_seed ??= randomSeed()
       break
     }
+    case "toggle_vary_value":
     case "vary_values": {
       if (!draft.vary) fail("Choose what to vary")
       const target = draft.vary.target
-      const values = typeof args.value === "string"
-        ? (target === "prompt" ? args.value.split("|").map(part => part.trim()).filter(Boolean) : splitClauses(args.value))
+      const current = draft.vary.values
+      const input = args.op === "toggle_vary_value"
+        ? (current.includes(args.value) ? current.filter(value => value !== args.value) : [...current, args.value])
         : args.value
+      const values = typeof input === "string"
+        ? (target === "prompt" ? input.split("|").map(part => part.trim()).filter(Boolean) : splitClauses(input))
+        : input
       if (!Array.isArray(values) || values.length > MAX_IMAGES) fail("Compare supports up to 16 values")
       const numeric = ["seed", "cfg", "steps"].includes(target) || target.startsWith("adapter:")
       draft.vary.values = numeric ? values.map(value => {
@@ -376,7 +388,10 @@ function* editWorkbench(data, args, caller) {
     default: fail(`Unknown workbench action '${args.op}'`)
   }
   writeStage(mutation, draft)
-  return yield* commit(mutation, { lines: ["Updated workbench"] }, caller, args.op === "recreate_item")
+  const result = yield* commit(mutation, { lines: ["Updated workbench"] }, caller, args.op === "recreate_item")
+  if (!(["remove_part", "remove_adapter"].includes(args.op) || args.op === "set_adapter" && args.path) || same(before, draft)) return result
+  const undo = pushStageUndo(before, data.workbench.stage.rev, args.op === "remove_part" ? "Remove part" : "Remove adapter")
+  return { ...result, content: JSON.stringify({ message: result.content, undo }), undo }
 }
 
 function* editLibrary(data, args, caller) {
@@ -474,7 +489,7 @@ function* toolCall(name, args, caller, sessionUid = null) {
   const activeSession = typeof sessionUid === "string" && sessionUid.trim() ? sessionUid.trim() : null
   if (name === "studio.upscale") {
     if (caller === "agent" && !activeSession) fail("Image upscale requires an active chat session")
-    return yield* upscaleImage(args, imageScope(caller, activeSession))
+    return yield* upscaleImage(args, imageScope(caller, activeSession), caller)
   }
   if (name === "studio.look") return yield* lookImages(args, activeSession)
   if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
@@ -532,7 +547,7 @@ function runNext() {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
-      !task.args.op?.startsWith("gallery_") && !["open", "open_change", "show_changes", "show_files", "search_adapters", "library_search", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
+      !task.args.op?.startsWith("gallery_") && !["open", "open_drawer", "close_drawer", "focus_image", "open_change", "show_changes", "show_files", "search_adapters", "library_search", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })
 }

@@ -1,6 +1,7 @@
 function* deleteImages(args, scope) {
-  if (!Array.isArray(args.ordinals) || !args.ordinals.length || args.ordinals.length > 64) fail("Select 1 to 64 images")
-  const ordinals = [...new Set(args.ordinals.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
+  const requested = args.ordinals ?? (scope.include_global && /^#[1-9]\d*$/.test(args.path) ? [Number(args.path.slice(1))] : [])
+  if (!Array.isArray(requested) || !requested.length || requested.length > 64) fail("Select 1 to 64 images")
+  const ordinals = [...new Set(requested.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
   const selectors = []
   const hashes = new Set()
   for (const ordinal of ordinals) {
@@ -12,6 +13,7 @@ function* deleteImages(args, scope) {
   }
   const deletedOrdinals = new Set(ordinals)
   yield rpc("receipts.delete_attachments", { selectors })
+  if (focusedImage && deletedOrdinals.has(Number(focusedImage.id.slice(1)))) yield* publishFocus(null)
   if (shownImage.some(row => row.ordinal != null ? deletedOrdinals.has(row.ordinal) : hashes.has(row.blob_hash))) {
     shownImage = []
     shownImageState = null
@@ -109,10 +111,11 @@ function* modifyItems(data, catalog, args, preview, scope) {
     fail(`modify_of edits the image's settings, so it cannot take ${conflicts.join(", ")}. Leave ${conflicts.length === 1 ? "it" : "them"} out, or generate without modify_of.`)
   }
   const image = yield* lookupImage(args.modify_of, scope)
-  const base = frozenRequest(image)
-  if (base.operation !== "generate") fail("Modify a generated image")
-  const issues = replayBlockers(image, catalog)
   const params = args.params ?? {}
+  const refine = params.refine === true
+  const base = refine ? image.provenance?.standard_request : frozenRequest(image)
+  if (!base || base.operation !== "generate") fail(refine ? "Select an image made with Draft" : "Modify a generated image")
+  const issues = refine ? [] : replayBlockers(image, catalog)
   const targetModelId = params.model ?? base.model
   const targetModel = models(catalog).find(model => model.id === targetModelId)
   const request = { ...base }
@@ -147,7 +150,7 @@ function* modifyItems(data, catalog, args, preview, scope) {
     }
     request.loras = [...loraMap.entries()].map(([path, scale]) => ({ path, scale }))
   }
-  const explicitSeed = params.seed != null ? seed(params.seed) : undefined
+  const explicitSeed = params.seed != null ? seed(params.seed) : refine ? base.seed : undefined
   const provBase = {
     ...image.provenance, parent_blob_hash: image.blob_hash,
     parent_ordinal: image.ordinal ?? null, source_ordinal: image.ordinal ?? null, derivation: "modify",
@@ -233,6 +236,7 @@ function* generateOrPlan(data, catalog, args, planOnly, caller = "agent") {
     ...droppedPicks.map(drop => `Dropped: ${drop.reason}`),
   ]
   const summary = extraLines.length ? `${generation.summary}\n${extraLines.join("\n")}` : generation.summary
+  if (caller === "ui" && focusedImage) yield* publishFocus(null)
   const task = backendTask(generation.cells.map(cell => cell.item), summary)
   return droppedPicks.length ? { ...task, dropped_picks: droppedPicks } : task
 }
@@ -260,7 +264,7 @@ function backendTask(items, summary) {
     idempotency_key: key, items, summary_header: summary,
   } }
 }
-function* upscaleImage(args, scope) {
+function* upscaleImage(args, scope, caller) {
   const hasSingle = owns(args, "image") && args.image != null
   const hasBatch = owns(args, "images") && args.images != null
   if (hasSingle && hasBatch) fail("Pass either image or images, not both")
@@ -303,6 +307,7 @@ function* upscaleImage(args, scope) {
   const title = images.length === 1
     ? `Upscale ${images[0].label}${args.scale ? ` ${args.scale}×` : ""}`
     : `Upscale ${images.length} images${args.scale ? ` ${args.scale}×` : ""}`
+  if (caller === "ui" && focusedImage) yield* publishFocus(null)
   return backendTask(items, title)
 }
 
@@ -322,6 +327,7 @@ function* keepImages(args, scope) {
     for (const image of olderGallery.images) if (hashes.has(image.blob_hash)) image.pinned = args.keep
     yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
   }
+  if (focusedImage && hashes.has(focusedImage.hash)) yield* publishFocus({ ...focusedImage, kept: args.keep })
   if (shownImageState && hashes.has(shownImageState.blob_hash)) {
     shownImageState = { ...shownImageState, pinned: args.keep }
     yield rpc("state.publish", { entity_id: "image", state: shownImageState })

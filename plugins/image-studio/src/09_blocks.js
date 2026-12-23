@@ -1,17 +1,11 @@
 function blockMountedIn(data, blockId) {
-  const refs = []
-  for (const { value: recipe } of Object.values(data.recipes ?? {})) {
-    if ((recipe.sequence ?? []).some(node => node.kind === "block" && node.block_id === blockId)) {
-      refs.push(recipe.name)
-    }
-  }
-  for (const { value: block } of Object.values(data.blocks ?? {})) {
-    if (block.id === blockId) continue
-    if ((block.sequence ?? []).some(node => node.kind === "block" && node.block_id === blockId)) {
-      refs.push(block.name)
-    }
-  }
-  return refs
+  const uses = nodes => nodes.some(node => node.kind === "block" && node.block_id === blockId)
+  const recipes = Object.values(data.recipes ?? {}).map(doc => doc.value)
+  const blocks = Object.values(data.blocks ?? {}).map(doc => doc.value)
+  return [
+    ...recipes.filter(recipe => uses(recipeSequence(recipe))).map(recipe => recipe.name),
+    ...blocks.filter(block => block.id !== blockId && uses(blockSequence(block))).map(block => block.name),
+  ]
 }
 
 function saveBlock(mutation, args) {
@@ -260,26 +254,6 @@ function detailFieldsProjection(target, asset, extra = null) {
   return {}
 }
 
-function samplingProjection(resolved, controls, draft, effective) {
-  const params = controls.params ?? {}
-  const caps = resolved.model?.image_capabilities ?? {}
-  const steps = effective?.steps ?? caps.steps?.fixed ?? params.steps ?? caps.steps?.default
-  const cfg = effective?.cfg ?? params.cfg ?? caps.cfg?.default
-  const imgCount = count(params.count)
-  const seedPart = controls.seed_mode === "fixed" && params.seed != null ? String(params.seed) : "Random"
-  const parts = [
-    params.upscale ? "2×" : null,
-    seedPart,
-    `${imgCount} ${imgCount === 1 ? "image" : "images"}`,
-    steps != null ? `${steps} steps` : null,
-    cfg != null && cfg !== caps.cfg?.default ? `CFG ${cfgText(cfg)}` : null,
-  ].filter(Boolean)
-  const overrides = draft.param_overrides ?? {}
-  const samplingModified = ["steps", "cfg", "sampler", "seed", "seed_policy", "count", "upscale"]
-    .some(key => overrides[key] != null && overrides[key] !== "")
-  return { sampling_summary: parts.join(" · "), sampling_modified: samplingModified }
-}
-
 function pickersProjection(data, catalog) {
   const recipeDocs = documents(data, "recipes")
   const blockDocs = documents(data, "blocks")
@@ -297,27 +271,13 @@ function pickersProjection(data, catalog) {
   if (galleryFilters.adapter && !galleryAdapters.has(galleryFilters.adapter)) {
     galleryAdapters.set(galleryFilters.adapter, { value: galleryFilters.adapter, label: galleryFilters.adapter })
   }
-  const partEntry = row => {
-    const entry = { value: row.id, label: row.label }
-    const badge = partSubjectBadge(data, row.doc.value)
-    if (badge) entry.badge = badge
-    return entry
-  }
+  const choice = ({ id, label }, badge) => badge ? { value: id, label, badge } : { value: id, label }
+  const partEntry = row => choice(row, partSubjectBadge(data, row.doc.value))
   return capLists({
-    recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => {
-      const entry = { value: row.id, label: row.label }
-      const badge = recipeSubjectBadge(data, row.doc.value)
-      if (badge) entry.badge = badge
-      return entry
-    })],
-    // Parts shown in Create, then the rest. Together they are every part.
+    recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => choice(row, recipeSubjectBadge(data, row.doc.value)))],
     parts: blockDocs.filter(row => isOverlayableKind(blockKind(row.doc.value))).map(partEntry),
     hidden_parts: blockDocs.filter(row => !isOverlayableKind(blockKind(row.doc.value))).map(partEntry),
-    shared_slots: sharedSlotDocs.map(row => {
-      const entry = { value: row.id, label: row.label }
-      if (row.doc.value.auto_attach) entry.badge = "every recipe"
-      return entry
-    }),
+    shared_slots: sharedSlotDocs.map(row => choice(row, row.doc.value.auto_attach && "every recipe")),
     subjects: documents(data, "subjects").map(row => ({
       value: row.id, label: row.path, badge: (row.doc.value.aliases ?? []).slice(0, 2).join(", "),
     })),
@@ -423,7 +383,6 @@ function diffLines(mutation, change) {
   return result
 }
 
-// Library index and search, and Order editing.
 let libraryQuery = ""
 // A detail edit the backend refused, shown under its control until the next open or edit.
 let detailErrors = null
@@ -564,6 +523,7 @@ function editOrder(mutation, args) {
     if (field === "allow_none") node.allow_none = Boolean(args.value)
     else asset.defaults = { ...asset.defaults, [mountId(node)]: Array.isArray(args.value) ? args.value : [args.value].filter(Boolean) }
   } else fail("Choose an Order setting")
+  delete asset.saved_parts
   asset.sequence = normalizeSequence(nodes, target === "block")
   if (legacy) Object.assign(asset, { prefix: {}, slots: [], suffix_positive: "" })
   mutation.set(target === "recipe" ? "recipes" : "blocks", asset.id, asset)

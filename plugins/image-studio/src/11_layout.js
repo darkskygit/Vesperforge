@@ -371,54 +371,27 @@ function resolveOverlayIds(data, list) {
 
 function* resolveBaseState(data, catalog, args, scope) {
   const base = args.base ?? "defaults"
-  let recipe
-  let draft
+  let origin = EMPTY_RECIPE
+  let draft = emptyStage()
   const droppedPicks = []
-
-  if (base === "defaults") {
-    recipe = args.recipe != null ? recipeByName(data, args.recipe) : EMPTY_RECIPE
-    draft = emptyStage(recipe.id)
-  } else if (base === "workbench") {
-    const active = activeRecipe(data)
-    const stage = clone(stageFor(data))
-    if (args.recipe != null) {
-      const nextRecipe = recipeByName(data, args.recipe)
-      recipe = nextRecipe
-      draft = nextRecipe.id === active.id
-        ? stage
-        : switchStageRecipe(data, catalog, active, stage, nextRecipe, droppedPicks)
-    } else {
-      recipe = active
-      draft = stage
-    }
-    if (args.lock_seed === false) {
-      delete draft.param_overrides.seed
-      delete draft.param_overrides.seed_policy
-      draft.locked_from_image = null
-    }
+  if (base === "workbench") {
+    origin = activeRecipe(data)
+    draft = stageFor(data)
   } else if (typeof base === "string" && (/^#[1-9]\d*$/.test(base.trim()) || /^[a-f\d]{64}$/i.test(base.trim()))) {
     const image = yield* lineageSource(yield* lookupImage(base.trim(), scope), scope)
-    const baseDraft = settingsFromImage(data, image)
-    const baseRecipe = data.recipes[baseDraft.active_recipe_id]?.value ?? EMPTY_RECIPE
-    if (args.lock_seed !== true) {
-      delete baseDraft.param_overrides.seed
-      delete baseDraft.param_overrides.seed_policy
-      baseDraft.locked_from_image = null
-    }
-    if (args.recipe != null) {
-      const nextRecipe = recipeByName(data, args.recipe)
-      recipe = nextRecipe
-      draft = nextRecipe.id === baseRecipe.id
-        ? baseDraft
-        : switchStageRecipe(data, catalog, baseRecipe, baseDraft, nextRecipe, droppedPicks)
-    } else {
-      recipe = baseRecipe
-      draft = baseDraft
-    }
-  } else {
+    draft = settingsFromImage(data, image)
+    origin = data.recipes[draft.active_recipe_id]?.value ?? EMPTY_RECIPE
+  } else if (base !== "defaults") {
     fail("Base must be 'defaults', 'workbench', or an image such as '#12'")
   }
-
+  if (base === "workbench" ? args.lock_seed === false : args.lock_seed !== true) {
+    delete draft.param_overrides.seed
+    delete draft.param_overrides.seed_policy
+    draft.locked_from_image = null
+  }
+  const recipe = args.recipe == null ? origin : recipeByName(data, args.recipe)
+  if (base === "defaults") draft = emptyStage(recipe.id)
+  else if (recipe.id !== origin.id) draft = switchStageRecipe(data, catalog, origin, draft, recipe, droppedPicks)
   if (owns(args, "overlays") && args.overlays !== undefined) {
     const nextOverlays = resolveOverlayIds(data, args.overlays)
     const allowed = new Set(nextOverlays)
@@ -448,10 +421,11 @@ function* resolveBaseState(data, catalog, args, scope) {
 
 function buildRowsFromResolved(resolved) {
   return (resolved?.build ?? []).map((row, index) => ({
-    key: `word-${index}`, channel: row.channel, label: row.label, text: row.text,
+    key: `word-${index}`, channel: row.channel, label: row.label, text: row.full_text ?? row.text, path: row.path,
     badge: row.badge ?? (row.once ? "once" : row.pinned ? "pinned" : null),
     once: Boolean(row.once), deduped: Boolean(row.deduped), depth: row.depth ?? 0, route: row.route ?? "",
     ...(row.byte_start != null ? { byte_start: row.byte_start, byte_end: row.byte_end } : {}),
+    join_prefix: row.byte_start > 0 ? (row.join_before ?? ", ") : "", rendered_cut: row.cut_from_byte == null ? null : row.cut_from_byte + (row.byte_start > 0 ? utf8Size(row.join_before ?? ", ") : 0),
     ...(row.truncated != null ? { truncated: row.truncated } : {}),
     ...(row.cut_from_byte != null ? { cut_from_byte: row.cut_from_byte } : {}),
     ...(row.caption ? { caption: true } : {}), ...(row.pinned ? { pinned: true } : {}),
@@ -481,12 +455,9 @@ function formatPlanResult(generation, report, droppedPicks = []) {
   for (const drop of droppedPicks) lines.push(`Dropped: ${drop.reason}`)
   for (const { resolved, item } of generation.cells) {
     if (item.label) lines.push(item.label)
-    if (resolved) {
-      for (const row of resolved.build) {
-        lines.push(`${"  ".repeat(row.depth)}${row.label} · ${row.channel === "negative" ? "Avoid: " : ""}${row.text}${row.deduped ? " (duplicate)" : ""}`)
-      }
-      for (const adapter of resolved.request.loras) lines.push(`  Adapter ${adapter.path} × ${adapter.scale}`)
-    }
+    if (!resolved) continue
+    lines.push(...resolved.build.map(row => `${"  ".repeat(row.depth)}${row.label} · ${row.channel === "negative" ? "Avoid: " : ""}${row.text}${row.deduped ? " (duplicate)" : ""}`))
+    lines.push(...resolved.request.loras.map(adapter => `  Adapter ${adapter.path} × ${adapter.scale}`))
   }
   return {
     content: lines.join("\n"),
@@ -535,4 +506,93 @@ function* readCompose(data, catalog, args, scope) {
     layout_execution: resolved.layout_execution,
     layout_note: resolved.layout_note,
   }
+}
+
+function pendingStrip(tasks) {
+  return (Array.isArray(tasks) ? tasks : []).flatMap(task => {
+    const batch = task.task_id ?? `node:${task.call_node_id}`
+    return (task.items ?? []).filter(item => item.pending).map(item => ({
+      id: `${batch}:${item.slot_id ?? item.slot}`, batch, task_id: task.task_id ?? item.task_id, slot_id: item.slot_id,
+      pending: true, progress_text: task.total ? `Step ${task.completed}/${task.total}` : "Queued",
+    }))
+  })
+}
+
+let focusedImage = null
+function* publishFocus(image) {
+  focusedImage = image
+  yield rpc("state.publish", { entity_id: "focus", state: image ? { images: [image] } : {} })
+}
+
+function* focusImage(ref, caller) {
+  const image = yield* lookupImage(ref, imageScope(caller))
+  const fields = imageSummaryFields(image)
+  yield* publishFocus({
+    id: image.label, hash: image.blob_hash, label: image.label, kept: fields.kept, seed: fields.seed,
+    width: image.width ?? image.result?.effective?.width ?? image.provenance?.width,
+    height: image.height ?? image.result?.effective?.height ?? image.provenance?.height,
+    derivation: fields.derivation, cfg: fields.cfg, steps: fields.steps,
+  })
+  return { content: image.label }
+}
+
+function saveDraft(mutation, recipe, draft, args) {
+  const params = { ...recipe.params, ...draft.param_overrides }
+  const model = params.model ?? recipe.model
+  delete params.model
+  if (params.size_mode === "custom") params.size_mode = "pixels"
+  const embeddedBlocks = recipeEmbeddedBlockIds(mutation.data, recipe)
+  const saveAs = args.name != null
+  const parts = saveAs ? draft.overlays.filter(id => mutation.data.blocks[id] && !embeddedBlocks.has(id)) : []
+  for (const id of parts) embeddedBlocks.add(id)
+  const isStageOnly = path => isOverlayPath(draft, path, embeddedBlocks) || /\/region:/.test(path)
+  const recipePicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => !isStageOnly(path)))
+  const overlayPicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => isStageOnly(path)))
+  const defaults = { ...recipe.defaults, ...recipePicks }
+  // A deleted image pick is temporary. Retain the persisted default for that path.
+  for (const orphan of draft.orphaned_picks ?? []) {
+    if (owns(recipe.defaults, orphan.path)) defaults[orphan.path] = recipe.defaults[orphan.path]
+    else delete defaults[orphan.path]
+  }
+  const name = saveAs ? text(args.name, "Recipe name") : recipe.name
+  if (saveAs && Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
+    fail("A recipe with that name already exists. Choose another name.")
+  }
+  const targetId = saveAs ? freshId(slug(name), id => owns(mutation.data.recipes, id)) : (recipe.id ?? slug(name))
+  const patch = {
+    name, model, defaults, params, draft: recipe.draft,
+    suppress_slots: recipe.suppress_slots ?? [], subject_ids: recipe.subject_ids ?? [],
+    ...(Array.isArray(recipe.sequence) ? { sequence: recipe.sequence }
+      : { prefix: recipe.prefix, slots: recipe.slots, suffix_positive: recipe.suffix_positive }),
+  }
+  saveRecipe(mutation, { path: targetId, recipe: patch })
+  let saved = mutation.data.recipes[targetId].value
+  const overrides = { ...draft.adapter_overrides }
+  if (saveAs) {
+    const node = recipeAdapterNode(saved)
+    const bindings = [...(node.adapters ?? node.loras ?? [])]
+    for (const [file, { standalone, scale, weights, keep_words, use_sets }] of Object.entries(overrides)) {
+      if (!standalone) continue
+      bindings.push({ file, scale, weights, use_sets: keep_words === false ? [] : use_sets })
+      delete overrides[file]
+    }
+    if (bindings.length) saved = { ...saved, ...recipeAdapterPatch(saved, normalizeBindings(bindings)) }
+    if (parts.length || recipe.saved_parts?.length) saved = { ...saved, saved_parts: [...(recipe.saved_parts ?? []), ...parts] }
+    mutation.set("recipes", saved.id, saved)
+  }
+  // Keep the edited picks of embedded parts so they return when a part is added on top of another recipe.
+  const overlayMemory = { ...draft.overlay_memory }
+  for (const id of embeddedBlocks) {
+    const edited = Object.entries(recipePicks).filter(([path]) => path.startsWith(`@${id}/`))
+    if (edited.length) overlayMemory[id] = { ...overlayMemory[id], ...clone(Object.fromEntries(edited)) }
+  }
+  const nextStage = {
+    ...stageFor(mutation.data), ...draft, active_recipe_id: saved.id, overlay_memory: overlayMemory,
+    overlays: draft.overlays.filter(id => !parts.includes(id)), adapter_overrides: overrides,
+    picks: overlayPicks, switch_notes: {}, param_overrides: {}, orphaned_picks: [],
+    frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
+  }
+  writeStage(mutation, nextStage)
+  if (saved.id !== recipe.id && recipe.id == null) mutation.set("workbench", draftKey(recipe.id), null)
+  return { path: saved.name, lines: [`+ Defaults for ${saved.name}`] }
 }

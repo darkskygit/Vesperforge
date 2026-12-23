@@ -195,25 +195,16 @@ function adapterFiles(data, catalog) {
   adapterFilesMemo.set(data, { catalog, files })
   return files
 }
-function searchAdapters(files, catalog, query = "", model = null, scope = "create") {
+function searchAdapters(files, query, model, scope) {
   const q = typeof query === "string" ? query.trim().toLowerCase() : ""
-  let pool
-  if (scope === "files") {
-    pool = [...files].sort((a, b) => byText(a.file_title, b.file_title))
-  } else {
-    const usable = new Set(catalog.loras.filter(row => !model || !row.model || row.model === model).map(row => fileName(row.name ?? row.file)))
-    const picked = new Map()
-    for (const row of files) {
-      const modelOk = !model || !row.model || row.model === model
-      const okDisk = row.file && usable.has(row.file) && modelOk
-      const okOffline = row.registered && modelOk
-      if (!okDisk && !okOffline) continue
-      const dedupeKey = row.file || row.key
-      const prev = picked.get(dedupeKey)
-      if (!prev || (model && row.model === model && prev.model !== model)) picked.set(dedupeKey, row)
-    }
-    pool = [...picked.values()]
+  const picked = new Map()
+  if (scope !== "files") for (const row of files) {
+    if (model && row.model && row.model !== model || !row.on_disk && !row.registered) continue
+    const id = row.file || row.key
+    const previous = picked.get(id)
+    if (!previous || row.model === model && previous.model !== model) picked.set(id, row)
   }
+  const pool = scope === "files" ? [...files].sort((a, b) => byText(a.file_title, b.file_title)) : [...picked.values()]
   const matched = q ? pool.filter(row =>
     [row.label, row.profile_label, row.file, row.file_title, row.model, row.trigger_words, ...(row.aliases ?? [])]
       .some(field => typeof field === "string" && field.toLowerCase().includes(q)))
@@ -228,13 +219,21 @@ function searchAdapters(files, catalog, query = "", model = null, scope = "creat
     if (row.uses != null) item.uses = row.uses
     return item
   })
-  const more = matched.length > 50
-  return { query: typeof query === "string" ? query : "", scope, total: matched.length, more, results: items }
+  return { query: typeof query === "string" ? query : "", scope, total: matched.length, more: matched.length > 50, results: items }
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
 }
 
+function upscaleWeights(catalog, params) {
+  const entries = models(catalog, "upscale")
+  const legacy = entries.find(model => model.id === params.upscale)
+  const factor = params.upscale_scale
+  if (factor == null) return legacy?.id
+  const matches = model => (model?.image_capabilities?.native_scale
+    ?? Number(/(?:^|[-_ ])(?:x([24])|([24])x)(?:$|[-_ ])/i.exec(modelLabel(model) ?? "")?.slice(1, 3).find(Boolean))) === factor
+  return (matches(legacy) ? legacy : entries.find(matches))?.id
+}
 function modelLabel(model) { return model?.display_name ?? model?.name ?? model?.id }
 // A recipe stores a model id. A display name resolves to its id. A blank value clears the model.
 // Without a catalog the id is kept as given.
@@ -260,6 +259,11 @@ function sizePresets(caps, params) {
     return { value: aspect, width: Math.floor(width / multiple) * multiple, height: Math.floor(height / multiple) * multiple }
   })
 }
+function defaultModelFor(catalog, recipe) {
+  const configured = models(catalog)
+  const wanted = recipe.params?.model ?? recipe.model
+  return wanted ? configured.find(model => model.id === wanted) : configured.find(model => model.default) ?? (configured.length === 1 ? configured[0] : null)
+}
 function modelControls(catalog, resolved, draft, effective, defaultModel) {
   const caps = resolved.model?.image_capabilities ?? {}
   const params = resolved.params
@@ -276,15 +280,15 @@ function modelControls(catalog, resolved, draft, effective, defaultModel) {
     single_model: configured.length === 1 ? modelLabel(configured[0]) : null,
     upscale_options: [{ value: "", label: "Off" }, ...models(catalog, "upscale").map(model => ({ value: model.id, label: modelLabel(model) }))],
     sampler_options: (caps.samplers ?? []).map(choice), aspect_options: [...presets.map(row => ({ value: row.value, label: `${row.value} · ${row.width} × ${row.height}` })), choice("Custom")],
+    width: effective?.width ?? width,
+    height: effective?.height ?? height,
     size: effective?.width && effective?.height ? `${effective.width} × ${effective.height}` : "",
     // Stored pixels name their preset. A size chosen as Custom stays Custom while it is edited.
     size_choice: draft.param_overrides?.size_mode === "custom" ? "Custom" : pixels ? preset?.value ?? "Custom" : params.aspect ?? "1:1",
-    seed_mode: params.seed_policy === "fixed" || params.seed_policy !== "random" && params.seed != null ? "fixed" : "random",
     supports_negative: caps.supports_negative_prompt !== false, supports_loras: caps.supports_loras !== false,
     has_cfg: caps.cfg != null && caps.cfg.min !== caps.cfg.max, has_steps: caps.steps?.fixed == null,
     has_sampler: (caps.samplers ?? []).length > 1, fixed_steps: caps.steps?.fixed,
     steps_default: caps.steps?.default, cfg_default: caps.cfg?.default == null ? null : cfgText(caps.cfg.default), sampler_default: caps.samplers?.[0],
-    selected: draft.param_overrides?.model ?? "",
     active: resolved.request.model ?? "Default",
     params: { count: 1, size_mode: params.width != null || params.height != null ? "pixels" : "aspect", ...params, upscale: params.upscale ?? "" },
   }
@@ -432,7 +436,7 @@ const DETAIL_FIELDS = {
 }
 // Fields each studio.save target accepts. Any other key fails instead of being dropped.
 const SAVE_FIELDS = {
-  recipe: ["id", "name", "model", "sequence", "prefix", "slots", "defaults", "params", "suffix_positive", "suppress_slots", "subject_ids"],
+  recipe: ["id", "name", "model", "sequence", "prefix", "slots", "defaults", "params", "suffix_positive", "suppress_slots", "subject_ids", "draft"],
   block: ["id", "name", "overlayable", "kind", "position", "positive", "negative", "sequence", "slots", "defaults", "adapters", "loras", "layout", "subject_ids", "model_families"],
   slot: ["id", "label", "shared", "selection", "allow_none", "none_label", "model_families", "default", "include_slots", "auto_attach", "subject_ids", "items", "move_item"],
   item: ["id", "label", "positive", "negative", "blocks", "after_positive", "loras", "slots", "index"],

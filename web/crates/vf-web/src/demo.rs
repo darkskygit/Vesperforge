@@ -1183,10 +1183,13 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-studio-pinned", "plugin-view-studio-recipe",
     "plugin-view-studio-recipe-confirm", "plugin-view-studio-recipes", "plugin-view-studio-recipes-empty",
     "plugin-view-studio-recipes-offline", "plugin-view-studio-restored",
-    "plugin-view-studio-rs-create-adapters", "plugin-view-studio-rs-create-custom", "plugin-view-studio-rs-create-four",
-    "plugin-view-studio-rs-create-generating", "plugin-view-studio-rs-create-one", "plugin-view-studio-rs-create-portrait",
+    "plugin-view-studio-rs-create-adapters", "plugin-view-studio-rs-create-blocked", "plugin-view-studio-rs-create-custom",
+    "plugin-view-studio-rs-create-drawer", "plugin-view-studio-rs-create-four", "plugin-view-studio-rs-create-generating",
+    "plugin-view-studio-rs-create-narrow", "plugin-view-studio-rs-create-narrow-top", "plugin-view-studio-rs-create-one",
+    "plugin-view-studio-rs-create-picker", "plugin-view-studio-rs-create-portrait", "plugin-view-studio-rs-create-recovery",
     "plugin-view-studio-rs-create-results-four", "plugin-view-studio-rs-create-results-generating",
-    "plugin-view-studio-rs-create-results-twice",
+    "plugin-view-studio-rs-create-results-twice", "plugin-view-studio-rs-create-running",
+    "plugin-view-studio-rs-create-save-after", "plugin-view-studio-rs-create-save-before",
     "plugin-view-studio-rs-create-twice", "plugin-view-studio-rs-create-two", "plugin-view-studio-rs-gallery",
     "plugin-view-studio-rs-gallery-models", "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery",
     "plugin-view-studio-rs-library", "plugin-view-studio-rs-library-files",
@@ -4021,7 +4024,7 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-fixed" => ("create", None, Some("studio_fixed")),
         "plugin-view-studio-blocked" | "plugin-view-studio-failure" => ("create", None, Some("studio_blocked")),
         "plugin-view-studio-compare" => ("create", None, Some("studio_compare")),
-        "plugin-view-studio-issues" => ("issues", Some("footer".into()), Some("studio_blocked")),
+        "plugin-view-studio-issues" => ("create", None, Some("studio_blocked")),
         "plugin-view-studio-pinned" => ("create", None, Some("studio_pinned")),
         "plugin-view-studio-restored" => ("create", None, Some("studio_restored")),
         "plugin-view-studio-multi" => ("create", None, Some("studio_multi")),
@@ -4041,6 +4044,14 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-gallery-empty" => ("gallery", None, Some("gallery_empty")),
         "plugin-view-studio-gallery-selected" => ("gallery", None, Some("gallery_selected")),
         "plugin-view-studio-image" => ("image", Some(STUDIO_DEMO_IMAGES[0].0.to_owned()), Some("studio_image")),
+        "plugin-view-studio-rs-create-blocked" => ("create", None, Some("studio_rs_blocked")),
+        "plugin-view-studio-rs-create-narrow" | "plugin-view-studio-rs-create-narrow-top" => ("create", None, Some("studio_rs_narrow")),
+        "plugin-view-studio-rs-create-recovery" => ("create", None, Some("studio_rs_recovery")),
+        "plugin-view-studio-rs-create-drawer" => ("create", None, Some("studio_rs_drawer")),
+        "plugin-view-studio-rs-create-picker" => ("create", None, Some("studio_rs_picker")),
+        "plugin-view-studio-rs-create-running" => ("create", None, Some("studio_rs_running")),
+        "plugin-view-studio-rs-create-save-before" => ("create", None, Some("studio_rs_save_before")),
+        "plugin-view-studio-rs-create-save-after" => ("create", None, Some("studio_rs_save_after")),
         "plugin-view-studio-rs-create-one" => ("create", None, Some("studio_rs_one")),
         "plugin-view-studio-rs-create-two" => ("create", None, Some("studio_rs_two")),
         "plugin-view-studio-rs-create-four" | "plugin-view-studio-rs-create-results-four" =>
@@ -4084,7 +4095,11 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
             .find_map(|(page, parent)| (view == page).then(|| parent.to_owned()))
     };
     let instance = crate::view_renderer::instance("image-studio", view, None);
-    if scene == "plugin-view-studio-rs-create-adapters" {
+    if scene.starts_with("plugin-view-studio-rs-create-narrow") {
+        app.page_interaction.inspector_width = Some(360.0);
+    } else if scene == "plugin-view-studio-rs-create-blocked" {
+        app.state.set_local_value(&instance, "side2", json!(true));
+    } else if scene == "plugin-view-studio-rs-create-adapters" {
         app.state.set_local_value(&instance, "side6", json!(true));
         app.state.set_local_value(&instance, "add_adapter", json!(true));
     } else if scene == "plugin-view-studio-rs-library-files-r12" {
@@ -4097,6 +4112,7 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         app.page_interaction.menu = Some(r#"side3/0/key:"character""#.into());
     }
     let scroll = match scene {
+        "plugin-view-studio-rs-create-narrow" => 195.0,
         "plugin-view-studio-build" => 350.0,
         "plugin-view-studio-parameters" => 620.0,
         "plugin-view-studio-fixed" => 620.0,
@@ -4116,6 +4132,49 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
     } else {
         ConnectionStatus::Connected
     };
+}
+
+/// Replay collection replies captured by the live worker for the offscreen demo.
+#[cfg(feature = "visual-fixture")]
+pub fn settle_studio_demo_queries(app: &mut crate::app::VfWebApp, frame: &crate::app::RenderedAppFrame, scene: &str) {
+    use crate::app::{UiEvent, plugin_pages::PluginRequest};
+    use crate::state::ClientIntent;
+    if scene.starts_with("plugin-view-studio-rs-create-narrow") {
+        app.page_interaction.inspector_width = Some(360.0);
+    }
+    if scene == "plugin-view-studio-rs-create-narrow" {
+        app.page_interaction.sidebar_scroll = 250.0;
+        if frame.scene.width < 760.0 {
+            app.global.scroll = 730.0;
+        }
+    }
+    if scene == "plugin-view-studio-rs-create-picker" && app.page_interaction.picker.is_none()
+        && let Some(hit) = frame.scene.hit_regions.iter().find(|hit| hit.action == "view:picker" && hit.payload == "head0/lead")
+    {
+        let x = hit.rect.x + hit.rect.w * 0.5;
+        let y = hit.rect.y + hit.rect.h * 0.5;
+        app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+        app.dispatch_ui_event(UiEvent::PointerUp { x, y });
+    }
+    if scene == "plugin-view-studio-rs-create-running"
+        && let Some(hit) = frame.scene.hit_regions.iter().find(|hit| hit.action == "view:media_cell" && hit.payload.ends_with(":slot-01"))
+    {
+        app.dispatch_ui_event(UiEvent::PointerMove { x: hit.rect.x + hit.rect.w * 0.5, y: hit.rect.y + hit.rect.h * 0.5 });
+    }
+    for intent in &frame.intents {
+        let ClientIntent::PluginQuery { plugin_id, request, args, .. } = intent else { continue };
+        if plugin_id != "image-studio" || args["cursor"].is_string() { continue; }
+        let key = match args["op"].as_str() {
+            Some("strip") => "demo_strip",
+            Some("picker") => "demo_picker",
+            _ => continue,
+        };
+        let Some(reply) = app.state.plugin_view_data.get(plugin_id).and_then(|data| data.get(key)) else { continue; };
+        app.dispatch_ui_event(UiEvent::PluginReply {
+            kind: PluginRequest::Query, plugin_id: plugin_id.clone(), request: request.clone(),
+            status: 200, payload: reply.to_string(),
+        });
+    }
 }
 
 fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
@@ -4604,63 +4663,44 @@ mod workbench_tests {
         }
     }
 
+    #[cfg(feature = "visual-fixture")]
     #[test]
-    fn pending_run_tiles_hold_the_exact_rects_their_results_land_in() {
+    fn strip_keeps_a_pending_batch_in_place_when_its_images_land() {
         use vf_gpui::layout::Rect;
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        use serde_json::Value;
+        let fixture: Value = serde_json::from_str(include_str!(
             "../../../fixtures/plugins/reference-plugins.json"
         )).unwrap();
-        let landed = &fixture["overlays"]["studio_rs_four"]["recent_media_receipts"];
-        let fresh: Vec<String> = landed[0]["attachments"].as_array().unwrap().iter()
-            .map(|image| image["blob_hash"].as_str().unwrap().to_owned()).collect();
-        let older: Vec<String> = fixture["overlays"]["studio_rs_generating"]["recent_media_receipts"].as_array().unwrap()
-            .iter().flat_map(|row| row["attachments"].as_array().unwrap())
-            .map(|image| image["blob_hash"].as_str().unwrap().to_owned()).collect();
-        assert_eq!((fresh.len(), older.len()), (4, 4));
-        let images = |frame: &vf_gpui::scene::SceneFrame| -> Vec<(String, Rect)> {
-            frame.commands.iter().filter_map(|command| match command {
-                DrawCommand::Image { hash, rect, .. } => Some((hash.clone(), *rect)), _ => None,
-            }).collect()
+        let overlays = &fixture["overlays"];
+        let done = &overlays["studio_rs_four"];
+        let pending = &overlays["studio_rs_generating"]["demo_strip"];
+        let pending_rows = pending["items"].as_array().unwrap();
+        let done_rows = done["demo_strip"]["items"].as_array().unwrap();
+        assert_eq!((pending_rows.len(), done_rows.len()), (8, 8));
+        assert!(pending_rows[..4].iter().all(|row| row["pending"] == true));
+        let cell = |scene: &vf_gpui::scene::SceneFrame, row: &Value| -> Option<Rect> {
+            let suffix = format!("/row/{}", row["id"].as_str().unwrap());
+            scene.hit_regions.iter().find(|hit| hit.action == "view:media_cell" && hit.payload.ends_with(&suffix))
+                .map(|hit| hit.rect)
         };
-        let rect_of = |drawn: &[(String, Rect)], hash: &str| drawn.iter()
-            .find(|(drawn, _)| drawn == hash).map(|(_, rect)| *rect)
-            .unwrap_or_else(|| panic!("no tile for {hash}"));
-        // Tall viewports keep the older batch on screen. The width sets the layout.
-        for (vw, vh) in [(1440.0, 3000.0), (1024.0, 3000.0), (390.0, 6000.0)] {
+        let name = "plugin-view-studio-rs-create-generating";
+        for (vw, vh) in [(1440.0, 1200.0), (1024.0, 1200.0), (390.0, 2000.0)] {
             let mut app = VfWebApp::new(ThemeMode::Light, false);
             app.set_now_ms(1_000);
-            app.load_demo_state("plugin-view-studio-rs-create-generating");
-            let _ = app.render_frame(vw, vh, 2.0);
-            app.set_now_ms(5_000);
-            let generating = app.render_frame(vw, vh, 2.0).scene;
-            let well = crate::tokens::Palette2026::light().well.to_css();
-            let placeholders: Vec<Rect> = generating.commands.iter().filter_map(|command| match command {
-                DrawCommand::FillRect { rect, color, radius } if *color == well && *radius == crate::tokens::R_CARD => Some(*rect),
-                _ => None,
-            }).collect();
-            let before = images(&generating);
-            // The receipt and the cleared task arrive in one patch.
+            app.load_demo_state(name);
+            let first = app.render_frame(vw, vh, 2.0);
+            super::settle_studio_demo_queries(&mut app, &first, name);
+            let before = app.render_frame(vw, vh, 2.0);
             let state = app.state.plugin_view_data.get_mut("image-studio").unwrap();
-            state["recent_media_receipts"] = landed.clone();
+            state["recent_media_receipts"] = done["recent_media_receipts"].clone();
+            state["demo_strip"] = done["demo_strip"].clone();
             state["active_tasks"] = serde_json::json!([]);
-            let after = images(&app.render_frame(vw, vh, 2.0).scene);
-            app.set_now_ms(9_000);
-            let settled = images(&app.render_frame(vw, vh, 2.0).scene);
-            for hash in &fresh {
-                let rect = rect_of(&after, hash);
-                assert!(placeholders.contains(&rect), "{hash} at {vw}: {rect:?} lands outside its placeholder");
-                assert!(!before.iter().any(|(_, drawn)| *drawn == rect), "{hash} at {vw}: its placeholder showed an image");
-                assert_eq!(rect_of(&settled, hash), rect, "{hash} at {vw} moves after it lands");
-            }
-            let top: Vec<Rect> = fresh.iter().map(|hash| rect_of(&after, hash)).collect();
-            assert!(top.iter().all(|rect| rect.w == top[0].w && rect.h == top[0].h), "{vw}: {top:?}");
-            let history: Vec<f32> = older.iter().map(|hash| rect_of(&after, hash).w).collect();
-            assert!(history.iter().all(|w| *w == history[0] && *w <= 280.0_f32.min(top[0].w)),
-                "{vw}: older tiles {history:?} differ or outgrow the latest {}px", top[0].w);
-            for hash in &older {
-                let rect = rect_of(&before, hash);
-                assert_eq!(rect_of(&after, hash), rect, "{hash} at {vw} moves when the run lands");
-                assert_eq!(rect_of(&settled, hash), rect, "{hash} at {vw} moves after the run lands");
+            let refresh = app.render_frame(vw, vh, 2.0);
+            super::settle_studio_demo_queries(&mut app, &refresh, name);
+            let after = app.render_frame(vw, vh, 2.0);
+            assert!(cell(&before.scene, &pending_rows[0]).is_some(), "{vw}: pending strip did not load");
+            for (old, new) in pending_rows.iter().zip(done_rows) {
+                assert_eq!(cell(&before.scene, old), cell(&after.scene, new), "{vw}: strip cell moved");
             }
         }
     }

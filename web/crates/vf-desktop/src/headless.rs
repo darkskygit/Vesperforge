@@ -230,6 +230,7 @@ pub fn run_capture_demos(args: &[String]) -> Result<usize, String> {
                 app.set_native_text_input(false);
                 let mut frame = app.render_frame(w as f32, h as f32, dpr);
                 for step in 1..=3u64 {
+                    vf_web::demo::settle_studio_demo_queries(&mut app, &frame, scene);
                     let now = 1000 + step * 1000;
                     app.set_now_ms(now);
                     app.set_local_clock_ms(wall_origin + now);

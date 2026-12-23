@@ -135,40 +135,19 @@ function checkSubjectGraph(data) {
 }
 
 function subjectLinksProjection(data, catalog, subjectId) {
-  const disk = catalog ? indexLoras(catalog).byFile : new Map()
-  const recipes = []
-  for (const { value } of Object.values(data.recipes ?? {})) {
-    if ((value.subject_ids ?? []).includes(subjectId)) {
-      recipes.push({ label: value.name, route: `recipe:${value.id}`, note: value.model ?? "" })
-    }
+  const links = (collection, kind, describe) => Object.values(data[collection] ?? {})
+    .map(doc => doc.value).filter(value => (value.subject_ids ?? []).includes(subjectId))
+    .map(value => ({ route: `${kind}:${value.id}`, ...describe(value) }))
+    .sort((a, b) => byText(a.label, b.label))
+  return {
+    recipes: links("recipes", "recipe", row => ({ label: row.name, note: row.model ?? "" })),
+    parts: links("blocks", "block", row => ({ label: row.name, note: row.layout ? "regions" : "" })),
+    slots: links("slots", "slot", row => ({ label: row.label, note: row.shared ? "" : "private" })),
+    adapters: links("adapters", "adapter", row => ({
+      label: row.label ?? row.file ?? row.id,
+      note: catalog && row.file && findCatalogLora(catalog, row.file, row.model) ? "" : "Not on disk",
+    })),
   }
-  const parts = []
-  for (const { value } of Object.values(data.blocks ?? {})) {
-    if ((value.subject_ids ?? []).includes(subjectId)) {
-      parts.push({ label: value.name, route: `block:${value.id}`, note: value.layout ? "regions" : "" })
-    }
-  }
-  const slots = []
-  for (const { value } of Object.values(data.slots ?? {})) {
-    if ((value.subject_ids ?? []).includes(subjectId)) {
-      slots.push({ label: value.label, route: `slot:${value.id}`, note: value.shared ? "" : "private" })
-    }
-  }
-  const adapters = []
-  for (const { value } of Object.values(data.adapters ?? {})) {
-    if (!(value.subject_ids ?? []).includes(subjectId)) continue
-    const onDisk = Boolean(value.file && (catalog ? findCatalogLora(catalog, value.file, value.model) : disk.has(value.file)))
-    adapters.push({
-      label: value.label ?? value.file ?? value.id,
-      route: `adapter:${value.id}`,
-      note: onDisk ? "" : "Not on disk",
-    })
-  }
-  recipes.sort((a, b) => byText(a.label, b.label))
-  parts.sort((a, b) => byText(a.label, b.label))
-  slots.sort((a, b) => byText(a.label, b.label))
-  adapters.sort((a, b) => byText(a.label, b.label))
-  return { recipes, parts, slots, adapters }
 }
 
 function assetLinksProjection(data, catalog, target, row, asset) {
@@ -177,7 +156,11 @@ function assetLinksProjection(data, catalog, target, row, asset) {
   const mounts = value => [...(value.slots ?? []), ...(value.sequence ?? []).filter(node => node.kind === "slot")].some(node => node.slot_id === row.id)
   const uses = {
     slot: value => mounts(value) || (value.layout?.regions ?? []).some(region => region.bind === `slot:${row.id}`),
-    block: value => value.id !== row.id && (value.sequence ?? []).some(node => node.kind === "block" && node.block_id === row.id),
+    block: (value, collection) => {
+      if (collection === "blocks" && value.id === row.id) return false
+      const sequence = collection === "recipes" ? recipeSequence(value) : blockSequence(value)
+      return sequence.some(node => node.kind === "block" && node.block_id === row.id)
+    },
     adapter: (value, collection) => bindingReferences(value, collection, file) > 0,
   }[target] ?? (() => false)
   const linked = (collection, kind) => Object.values(data[collection] ?? {}).filter(({ value }) => uses(value, collection))
@@ -374,7 +357,7 @@ function resolveAdapterKey(data, raw, model = null) {
   return { entry: null, file: fileName(raw) }
 }
 
-function adaptersSummary(adapters) {
+function adaptersSummary(adapters, modified) {
   let on = 0
   let wordsOnly = 0
   let missing = 0
@@ -388,28 +371,20 @@ function adaptersSummary(adapters) {
     missing ? `${missing} missing` : null,
     on ? `${on} on` : null,
     wordsOnly ? `${wordsOnly} words only` : null,
-  ].filter(Boolean).join(" · ")
+  ].filter(Boolean).map(text => ({ text, modified }))
 }
 
 function recipeSubjectBadge(data, recipe) {
   const bound = (recipe.subject_ids ?? []).map(id => data.subjects?.[id]?.value).filter(Boolean)
   if (!bound.length) return ""
   const series = [...new Set(bound.map(s => s.series).filter(Boolean))].join(", ")
-  const aliases = []
-  const seen = new Set()
-  for (const subject of bound) {
-    for (const alias of subject.aliases ?? []) {
-      const key = alias.toLowerCase()
-      if (!seen.has(key)) { seen.add(key); aliases.push(alias) }
-      if (aliases.length >= 2) break
-    }
-    if (aliases.length >= 2) break
+  const aliases = new Map()
+  for (const alias of bound.flatMap(subject => subject.aliases ?? [])) {
+    if (!aliases.has(alias.toLowerCase())) aliases.set(alias.toLowerCase(), alias)
+    if (aliases.size === 2) break
   }
-  const aliasPart = aliases.join(", ")
-  if (series && aliasPart) return `${series} · ${aliasPart}`
-  if (series) return series
-  if (aliasPart) return aliasPart
-  return bound.map(s => s.name).join(", ")
+  const badge = [series, [...aliases.values()].join(", ")].filter(Boolean).join(" · ")
+  return badge || bound.map(subject => subject.name).join(", ")
 }
 
 function partSubjectBadge(data, block) {
@@ -482,4 +457,18 @@ function imageSubjectTokens(image, data) {
     }
   }
   return tokens
+}
+
+function draftProfile(data, catalog, recipe, resolved) {
+  const profile = recipe.draft ?? resolved.model?.draft_profile
+  if (!profile) fail("Draft is not configured for this recipe or model")
+  const model = profile.model_id ?? resolved.request.model
+  if (!models(catalog).some(row => row.id === model)) fail(`Draft needs model '${model}', which is offline`)
+  const steps = integer(profile.steps, 1, 250, "Draft steps")
+  const file = profile.adapter_id == null ? null : resolveAdapterKey(data, profile.adapter_id, model).file
+  if (file && !findCatalogLora(catalog, file, model)) fail(`Draft needs '${file}' adapter, which is not on disk`)
+  const scale = profile.adapter_scale ?? 1
+  if (!Number.isFinite(scale) || scale <= 0 || scale > 2) fail("Draft adapter strength must be between 0 and 2")
+  if (profile.cfg != null && (!Number.isFinite(profile.cfg) || profile.cfg < 0)) fail("Draft CFG must be nonnegative")
+  return { model, steps, cfg: profile.cfg, file, scale }
 }

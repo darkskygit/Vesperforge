@@ -189,7 +189,7 @@ function saveRecipe(mutation, args, catalog = null) {
   const recipe = assignFields(current ? { ...current } : {
     schema: 1, id: row.id, name: input.name, model: null, prefix: {}, slots: [], defaults: {},
     suffix_positive: "", params: {}, suppress_slots: [], subject_ids: [],
-  }, input, ["name", "model", "suffix_positive", "subject_ids"])
+  }, input, ["name", "model", "suffix_positive", "subject_ids", "draft"])
   recipe.name = text(recipe.name, "Recipe name")
   if (owns(input, "model")) recipe.model = resolveModelId(catalog, input.model)
   if (owns(input, "subject_ids")) recipe.subject_ids = normalizeSubjectIds(input.subject_ids)
@@ -198,6 +198,7 @@ function saveRecipe(mutation, args, catalog = null) {
     recipe.suppress_slots = [...new Set(input.suppress_slots.map(idOf))]
   }
   if (owns(input, "sequence")) {
+    if (catalog) delete recipe.saved_parts
     if (input.sequence == null) delete recipe.sequence
     else {
       if (!Array.isArray(input.sequence)) fail("Sequence must be a list")
@@ -353,14 +354,12 @@ function saveAdapter(mutation, catalog, args) {
 
 function mountedIn(data, slotId) {
   const references = []
+  const hasMount = nodes => nodes.some(node => node.kind === "slot" && node.slot_id === slotId)
   for (const { value: recipe } of Object.values(data.recipes)) {
-    if ((recipe.slots ?? []).some(mount => mount.slot_id === slotId)
-      || (recipe.sequence ?? []).some(node => node.kind === "slot" && node.slot_id === slotId)) references.push(recipe.name)
+    if (hasMount(recipeSequence(recipe))) references.push(recipe.name)
   }
   for (const { value: block } of Object.values(data.blocks ?? {})) {
-    if ((block.slots ?? []).some(mount => mount.slot_id === slotId)
-      || (block.sequence ?? []).some(node => node.kind === "slot" && node.slot_id === slotId)
-      || (block.layout?.regions ?? []).some(region => region.bind === `slot:${slotId}`)) references.push(block.name)
+    if (hasMount(blockSequence(block)) || block.layout?.regions.some(region => region.bind === `slot:${slotId}`)) references.push(block.name)
   }
   for (const { value: slot } of Object.values(data.slots)) {
     if ((slot.include_slots ?? []).includes(slotId)) references.push(slot.label)
@@ -553,48 +552,3 @@ function pruneRemovedMountPaths(mutation, lines) {
     }
   }
 }
-
-function saveDraft(mutation, recipe, draft, args) {
-  const params = { ...recipe.params, ...draft.param_overrides }
-  const model = params.model ?? recipe.model
-  delete params.model
-  if (params.size_mode === "custom") params.size_mode = "pixels"
-  const embeddedBlocks = recipeEmbeddedBlockIds(mutation.data, recipe)
-  const isStageOnly = path => isOverlayPath(draft, path, embeddedBlocks) || /\/region:/.test(path)
-  const recipePicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => !isStageOnly(path)))
-  const overlayPicks = Object.fromEntries(Object.entries(draft.picks ?? {}).filter(([path]) => isStageOnly(path)))
-  const defaults = { ...recipe.defaults, ...recipePicks }
-  // A deleted image pick is temporary. Retain the persisted default for that path.
-  for (const orphan of draft.orphaned_picks ?? []) {
-    if (owns(recipe.defaults, orphan.path)) defaults[orphan.path] = recipe.defaults[orphan.path]
-    else delete defaults[orphan.path]
-  }
-  const saveAs = args.name != null
-  const name = saveAs ? text(args.name, "Recipe name") : recipe.name
-  if (saveAs && Object.values(mutation.data.recipes).some(doc => normalizedPath(doc.value.name) === normalizedPath(name))) {
-    fail("A recipe with that name already exists. Choose another name.")
-  }
-  const targetId = saveAs ? freshId(slug(name), id => owns(mutation.data.recipes, id)) : (recipe.id ?? slug(name))
-  const patch = {
-    name, model, defaults, params, suppress_slots: recipe.suppress_slots ?? [], subject_ids: recipe.subject_ids ?? [],
-    ...(Array.isArray(recipe.sequence) ? { sequence: recipe.sequence }
-      : { prefix: recipe.prefix, slots: recipe.slots, suffix_positive: recipe.suffix_positive }),
-  }
-  saveRecipe(mutation, { path: targetId, recipe: patch })
-  const saved = mutation.data.recipes[targetId].value
-  // Keep the edited picks of embedded parts so they return when a part is added on top of another recipe.
-  const overlayMemory = { ...draft.overlay_memory }
-  for (const id of embeddedBlocks) {
-    const edited = Object.entries(recipePicks).filter(([path]) => path.startsWith(`@${id}/`))
-    if (edited.length) overlayMemory[id] = { ...overlayMemory[id], ...clone(Object.fromEntries(edited)) }
-  }
-  const nextStage = {
-    ...stageFor(mutation.data), ...draft, active_recipe_id: saved.id, overlay_memory: overlayMemory,
-    picks: overlayPicks, switch_notes: {}, param_overrides: {}, orphaned_picks: [],
-    frozen_word_overrides: {}, frozen_adapters: {}, changed_picks: {}, locked_from_image: null, source_blob: null,
-  }
-  writeStage(mutation, nextStage)
-  if (saved.id !== recipe.id && recipe.id == null) mutation.set("workbench", draftKey(recipe.id), null)
-  return { path: saved.name, lines: [`+ Defaults for ${saved.name}`] }
-}
-

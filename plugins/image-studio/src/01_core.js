@@ -28,14 +28,6 @@ function utf8Size(value) {
 }
 
 function draftKey(id) { return `draft-${id ?? "-untitled"}` }
-function draftFor(data, id) {
-  return {
-    schema: 1, recipe_id: id, mode: "single", locked_from_image: null, picks: {},
-    frozen_word_overrides: {}, orphaned_picks: [], run_positive: "", run_negative: "",
-    param_overrides: {}, adapter_overrides: {}, vary: null,
-    ...data.workbench[draftKey(id)]?.value,
-  }
-}
 function activeRecipe(data) {
   const id = data.workbench?.stage ? data.workbench.stage.value?.active_recipe_id : data.workbench?.active?.value?.recipe_id
   return (id == null ? null : data.recipes[id]?.value) ?? EMPTY_RECIPE
@@ -369,24 +361,20 @@ function checkGraph(data) {
   }
   for (const id of Object.keys(data.blocks ?? {})) checkBlockGraph(data, id, [])
   for (const { value: recipe } of Object.values(data.recipes)) {
-    if (Array.isArray(recipe.sequence)) {
-      const mounts = []
-      const seenBlocks = new Set()
-      let runPromptCount = 0
-      let overlaysCount = 0
-      for (const node of recipe.sequence) {
-        if (node.kind === "run_prompt" && ++runPromptCount > 1) fail("Recipe order can contain at most one 'This run' node")
-        if (node.kind === "overlays" && ++overlaysCount > 1) fail("Recipe order can contain at most one 'Parts from Create' node")
-        if (node.kind === "block") {
-          if (seenBlocks.has(node.block_id)) fail(`Duplicate part '${node.block_id}' in recipe order`)
-          seenBlocks.add(node.block_id)
-          checkBlockGraph(data, node.block_id, [])
-        } else if (node.kind === "slot") mounts.push(node)
-      }
-      checkMounts(data, mounts, recipe)
-    } else {
-      checkMounts(data, recipe.slots ?? [], recipe)
+    const mounts = []
+    const blockIds = new Set()
+    let runPrompts = 0
+    let overlayAnchors = 0
+    for (const node of recipeSequence(recipe)) {
+      if (node.kind === "run_prompt" && ++runPrompts > 1) fail("Recipe order can contain at most one 'This run' node")
+      if (node.kind === "overlays" && ++overlayAnchors > 1) fail("Recipe order can contain at most one 'Parts from Create' node")
+      if (node.kind === "block") {
+        if (blockIds.has(node.block_id)) fail(`Duplicate part '${node.block_id}' in recipe order`)
+        blockIds.add(node.block_id)
+        checkBlockGraph(data, node.block_id, [])
+      } else if (node.kind === "slot") mounts.push(node)
     }
+    checkMounts(data, mounts, recipe)
     const paths = new Map(itemPaths(data, recipe).filter(entry => entry.type === "slot").map(entry => [entry.key, entry]))
     for (const [path, selected] of Object.entries(recipe.defaults ?? {})) {
       const entry = paths.get(path)

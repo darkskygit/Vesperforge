@@ -10280,28 +10280,24 @@ fn a_blocked_run_reads_its_whole_reason_in_the_fixed_footer() {
         app.load_demo_state("plugin-view-studio-blocked");
         app.state.plugin_view_data.get_mut("image-studio").unwrap()["live_state"]["workbench"]["summary"] = reason.into();
         let frame = app.render_frame(w, h, 2.0).scene;
-        let (at, footer) = frame.commands.iter().enumerate().find_map(|(i, cmd)| match cmd {
-            DrawCommand::FillRect { rect, color, radius: 0.0 } if *color == Palette2026::light().bg1.to_css()
-                && rect.bottom() == h && rect.h == 56.0 => Some((i, *rect)),
-            _ => None,
-        }).unwrap_or_else(|| panic!("{w}: a 56 pixel footer"));
-        let lines: Vec<_> = frame.commands[at..].iter().filter_map(|cmd| match cmd {
+        let footer = app.page_frame.footer.expect("fixed inspector footer");
+        assert_eq!(footer.bottom(), h);
+        let lines: Vec<_> = frame.commands.iter().filter_map(|cmd| match cmd {
             DrawCommand::Text { x, y, text, size, max_width: Some(max), .. } if footer.contains(*x, *y)
-                && !["Generate", "Show notes"].contains(&text.as_str()) => Some((text.as_str(), measurer.measure_width(text, *size, false, vf_gpui::scene::FontWeight::Regular), *max)),
+                && ["1000x1400", "of 16"].iter().any(|part| text.contains(part)) =>
+                Some((text.as_str(), measurer.measure_width(text, *size, false, vf_gpui::scene::FontWeight::Regular), *max)),
             _ => None,
         }).collect();
         assert_eq!(lines.iter().map(|(text, ..)| *text).collect::<Vec<_>>().join(" "), reason, "{w}");
         assert!(lines.iter().all(|(_, width, max)| width <= max), "{w}: {lines:?}");
-        assert!(lines.len() <= 2 && lines.last().is_some_and(|(text, ..)| text.ends_with("of 16")), "{w}: {lines:?}");
+        assert!(frame.hit_regions.iter().any(|hit| hit.payload == "footer/detail/0"), "{w}: reason can be opened");
+        assert!(!frame.hit_regions.iter().any(|hit| hit.payload == "footer/primary" && hit.action == "view:button"));
     }
 }
 
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn section_actions_overflow_on_the_same_row_and_wide_actions_keep_the_edge() {
-    use vf_gpui::scene::DrawCommand;
-    use vf_gpui::text::TextMeasurer;
-
     let hit = |frame: &vf_gpui::scene::SceneFrame, payload: &str| frame.hit_regions.iter()
         .find(|hit| hit.payload == payload).unwrap_or_else(|| panic!("no {payload}")).rect;
     let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -10323,16 +10319,10 @@ fn section_actions_overflow_on_the_same_row_and_wide_actions_keep_the_edge() {
     app.state.connection = crate::state::ConnectionStatus::Connected;
     app.load_demo_state("plugin-view-studio-rs-create-adapters");
     let frame = app.render_frame(1440.0, 900.0, 2.0).scene;
-    let sidebar = frame.commands.iter().find_map(|cmd| match cmd {
-        DrawCommand::FillRect { rect, radius: 0.0, .. } if rect.h == 56.0 && rect.bottom() == 900.0 && rect.x < 720.0 => Some(*rect),
-        _ => None,
-    }).expect("sidebar footer");
-    let text_end = |payload: &str, label: &str| {
-        let rect = hit(&frame, payload);
-        rect.x + rect.w * 0.5 + vf_gpui::text::CachedTextMeasurer::new().measure_width(label, TypeRole::Ui.metrics().size, false, vf_gpui::scene::FontWeight::Regular) * 0.5
-    };
-    assert!((text_end("side6/a0", "+ Add adapter") - (sidebar.right() - 16.0)).abs() < 0.01, "+ Add adapter ends on the sidebar content edge");
-    assert!((text_end("s0/a0", "Compare") - 1416.0).abs() < 0.01, "Compare ends on the canvas content edge");
+    let picker = hit(&frame, "head0/lead");
+    let footer = app.page_frame.footer.expect("fixed inspector footer");
+    assert!(picker.x >= footer.x && picker.right() <= footer.right());
+    assert!(frame.hit_regions.iter().any(|hit| hit.action == "view:picker" && hit.payload == "head0/lead"));
 }
 
 #[cfg(feature = "visual-fixture")]

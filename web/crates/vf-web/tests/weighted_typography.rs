@@ -65,20 +65,6 @@ const EXEMPTIONS: &[Exemption] = &[
     },
     Exemption {
         kind: ExemptionKind::FixedColumn,
-        scene: "*",
-        viewport_w: 390,
-        text: "Adapters",
-        reason: "view_renderer.rs:1138 fixed form label column width",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "*",
-        viewport_w: 390,
-        text: "Sampling",
-        reason: "view_renderer.rs:1138 fixed form label column width",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
         scene: "global-settings-menu",
         viewport_w: 0,
         text: "Workspace devices",
@@ -137,6 +123,34 @@ const EXEMPTIONS: &[Exemption] = &[
     // ui/toggle.rs:46 pointer_size(..., touch) 44px minimum touch segment width on 390px viewport
     Exemption {
         kind: ExemptionKind::FixedColumn,
+        scene: "plugin-view-studio-untitled",
+        viewport_w: 390,
+        text: "1:1",
+        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
+    },
+    Exemption {
+        kind: ExemptionKind::FixedColumn,
+        scene: "plugin-view-studio-untitled",
+        viewport_w: 390,
+        text: "3:4",
+        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
+    },
+    Exemption {
+        kind: ExemptionKind::FixedColumn,
+        scene: "plugin-view-studio-untitled",
+        viewport_w: 390,
+        text: "4:3",
+        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
+    },
+    Exemption {
+        kind: ExemptionKind::FixedColumn,
+        scene: "plugin-view-studio-untitled",
+        viewport_w: 390,
+        text: "9:16",
+        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
+    },
+    Exemption {
+        kind: ExemptionKind::FixedColumn,
         scene: "*",
         viewport_w: 390,
         text: "Active",
@@ -158,9 +172,9 @@ const EXEMPTIONS: &[Exemption] = &[
     },
     Exemption {
         kind: ExemptionKind::FixedColumn,
-        scene: "*",
+        scene: "plugin-view-studio-untitled",
         viewport_w: 390,
-        text: "Cape",
+        text: "Custom",
         reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
     },
     Exemption {
@@ -202,21 +216,7 @@ const EXEMPTIONS: &[Exemption] = &[
         kind: ExemptionKind::FixedColumn,
         scene: "*",
         viewport_w: 390,
-        text: "Mira",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "*",
-        viewport_w: 390,
         text: "None",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "*",
-        viewport_w: 390,
-        text: "Pip",
         reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
     },
     Exemption {
@@ -230,38 +230,24 @@ const EXEMPTIONS: &[Exemption] = &[
         kind: ExemptionKind::FixedColumn,
         scene: "*",
         viewport_w: 390,
-        text: "Rain coat",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "*",
-        viewport_w: 390,
-        text: "Reading",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
-    },
-    Exemption {
-        kind: ExemptionKind::FixedColumn,
-        scene: "*",
-        viewport_w: 390,
         text: "Standard",
         reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
     },
     Exemption {
         kind: ExemptionKind::FixedColumn,
         scene: "*",
-        viewport_w: 390,
-        text: "Star",
-        reason: "ui/toggle.rs:46 pointer_size 44px touch segment cell",
+        viewport_w: 800,
+        text: "Final prompt",
+        reason: "view_renderer.rs:1034 section_bar metrics.label fixed column alignment (clamps to 12px)",
+    },
+    Exemption {
+        kind: ExemptionKind::FixedColumn,
+        scene: "*",
+        viewport_w: 1440,
+        text: "Final prompt",
+        reason: "view_renderer.rs:1034 section_bar metrics.label fixed column alignment (clamps to 12px)",
     },
     // Intentional host ellipsis on narrow 390px titles
-    Exemption {
-        kind: ExemptionKind::IntentionalEllipsis,
-        scene: "plugin-view-studio-issues",
-        viewport_w: 390,
-        text: "Generation notes",
-        reason: "ui/row.rs:253 narrow 390px header title relies on host max_width ellipsis",
-    },
     Exemption {
         kind: ExemptionKind::IntentionalEllipsis,
         scene: "*",
@@ -951,7 +937,7 @@ fn apply_click_substate(
 }
 
 #[test]
-fn weighted_typography_all_306_scenes_ab_invariants() {
+fn weighted_typography_all_scenes_ab_invariants() {
     let start = Instant::now();
     let viewports = [
         (1440.0_f32, 900.0_f32, false),
@@ -1056,10 +1042,12 @@ fn weighted_typography_all_306_scenes_ab_invariants() {
         all
     });
 
-    assert_eq!(DEMO_SCENES.len() + CLICK_SUBSTATES.len(), 309);
+    let scenes = DEMO_SCENES.len() + CLICK_SUBSTATES.len();
+    assert_eq!(scenes, 318);
     let elapsed = start.elapsed();
     eprintln!(
-        "weighted_typography: 309 scenes x 3 viewports x 2 measurers = 1854 frames in {:.3}s",
+        "weighted_typography: {scenes} scenes x 3 viewports x 2 measurers = {} frames in {:.3}s",
+        scenes * 3 * 2,
         elapsed.as_secs_f64()
     );
 

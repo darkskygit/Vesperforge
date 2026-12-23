@@ -13,17 +13,16 @@ const SEQUENCE_FIELDS = {
 }
 function normalizeSequenceNode(node, forBlock = false) {
   if (!node || typeof node !== "object" || Array.isArray(node)) fail("Sequence entries must be objects")
-  const allowed = forBlock ? ["block", "slot", "inline"] : ["block", "slot", "inline", "run_prompt", "overlays"]
-  if (!allowed.includes(node.kind)) fail(`Invalid sequence node kind '${node.kind}'`)
+  if (!owns(SEQUENCE_FIELDS, node.kind) || forBlock && ["run_prompt", "overlays"].includes(node.kind)) {
+    fail(`Invalid sequence node kind '${node.kind}'`)
+  }
   rejectUnknownKeys(node, ["kind", "join_before", "neg_join_before", "allow_repeat", ...SEQUENCE_FIELDS[node.kind]], `${node.kind} sequence entry`)
   const out = { kind: node.kind }
-  if (node.join_before != null) {
-    if (typeof node.join_before !== "string") fail("join_before must be text")
-    out.join_before = node.join_before
-  }
-  if (node.neg_join_before != null) {
-    if (typeof node.neg_join_before !== "string") fail("neg_join_before must be text")
-    out.neg_join_before = node.neg_join_before
+  const strings = node.kind === "inline" ? ["join_before", "neg_join_before", "positive", "negative"] : ["join_before", "neg_join_before"]
+  for (const key of strings) {
+    if (node[key] == null) continue
+    if (typeof node[key] !== "string") fail(`${key} must be text`)
+    out[key] = node[key]
   }
   if (node.allow_repeat != null) out.allow_repeat = Boolean(node.allow_repeat)
   if (node.kind === "block") {
@@ -34,14 +33,6 @@ function normalizeSequenceNode(node, forBlock = false) {
   } else if (node.kind === "inline") {
     if (node.id != null) out.id = idOf(node.id)
     if (node.label != null) out.label = text(node.label, "Inline label")
-    if (node.positive != null) {
-      if (typeof node.positive !== "string") fail("positive must be text")
-      out.positive = node.positive
-    }
-    if (node.negative != null) {
-      if (typeof node.negative !== "string") fail("negative must be text")
-      out.negative = node.negative
-    }
     const rawAdapters = owns(node, "adapters") ? node.adapters : node.loras
     if (rawAdapters != null) out.adapters = normalizeBindings(rawAdapters)
   }
@@ -55,6 +46,7 @@ function normalizeSequence(nodes, forBlock) {
   return out
 }
 function recipeSequence(recipe) {
+  const parts = (recipe.saved_parts ?? []).map(block_id => ({ kind: "block", block_id }))
   if (Array.isArray(recipe.sequence)) {
     const nodes = recipe.sequence.map(node => ({ ...node }))
     if (!nodes.some(node => node.kind === "overlays")) {
@@ -62,6 +54,7 @@ function recipeSequence(recipe) {
       if (promptIdx >= 0) nodes.splice(promptIdx, 0, { kind: "overlays" })
       else nodes.push({ kind: "overlays" })
     }
+    nodes.splice(nodes.findIndex(node => node.kind === "overlays"), 0, ...parts)
     return nodes
   }
   const nodes = []
@@ -73,14 +66,9 @@ function recipeSequence(recipe) {
       adapters: prefix.loras ?? [],
     })
   }
-  for (const mount of (recipe.slots ?? []).filter(mount => !mount.after_prompt)) {
-    nodes.push({ kind: "slot", ...mount })
-  }
-  nodes.push({ kind: "overlays" })
-  nodes.push({ kind: "run_prompt" })
-  for (const mount of (recipe.slots ?? []).filter(mount => mount.after_prompt)) {
-    nodes.push({ kind: "slot", ...mount })
-  }
+  const slots = (recipe.slots ?? []).map(mount => ({ kind: "slot", ...mount }))
+  nodes.push(...slots.filter(mount => !mount.after_prompt), ...parts, { kind: "overlays" }, { kind: "run_prompt" })
+  nodes.push(...slots.filter(mount => mount.after_prompt))
   if (recipe.suffix_positive) {
     nodes.push({ kind: "inline", id: "suffix", label: "Recipe", positive: recipe.suffix_positive, negative: "" })
   }
@@ -199,7 +187,7 @@ function emptyStage(recipeId = null) {
 function stageFor(data) {
   const saved = data.workbench?.stage?.value
   const id = (saved ? saved.active_recipe_id : data.workbench?.active?.value?.recipe_id) ?? null
-  const { schema: _schema, recipe_id: _recipe, ...stage } = clone(saved ?? draftFor(data, id))
+  const { schema: _schema, recipe_id: _recipe, ...stage } = clone(saved ?? data.workbench?.[draftKey(id)]?.value ?? {})
   return { ...emptyStage(id), ...stage }
 }
 
@@ -271,43 +259,23 @@ function applyStagePartOp(data, stage, args) {
     }
     return overlays.indexOf(raw)
   }
-  const embedded = recipeEmbeddedBlockIds(data, activeRecipe(data))
-  if (args.op === "add_part") {
-    const block = assetPath(data, args.value, "block").doc.value
-    assertOverlayableBlock(block)
-    if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
-    if (overlays.includes(block.id)) return
-    overlays.push(block.id)
-    restoreOverlayPicks(stage, block.id)
-    return
-  }
-  if (args.op === "set_part") {
-    const idx = resolveIndex(args.path ?? args.index)
-    if (idx === overlays.length || idx < 0 && args.path === "part:new") {
-      if (!args.value) return
-      const block = assetPath(data, args.value, "block").doc.value
-      assertOverlayableBlock(block)
-      if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
-      if (overlays.includes(block.id)) fail(`Part '${block.name}' is already added`)
-      overlays.push(block.id)
-      restoreOverlayPicks(stage, block.id)
-      return
-    }
-    if (idx < 0 || idx >= overlays.length) fail("Choose a part to replace")
+  if (args.op === "add_part" || args.op === "set_part") {
+    const adding = args.op === "add_part"
+    const idx = adding ? overlays.length : resolveIndex(args.path ?? args.index)
+    if (idx < 0 || idx > overlays.length) fail("Choose a part to replace")
     const oldId = overlays[idx]
-    if (!args.value) {
-      saveOverlayPicks(stage, oldId)
-      overlays.splice(idx, 1)
-      return
+    const block = args.value ? assetPath(data, args.value, "block").doc.value : null
+    if (block) {
+      assertOverlayableBlock(block)
+      if (block.id === oldId || adding && overlays.includes(block.id)) return
+      if (recipeEmbeddedBlockIds(data, activeRecipe(data)).has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
+      if (overlays.includes(block.id)) fail(`Part '${block.name}' is already added`)
     }
-    const block = assetPath(data, args.value, "block").doc.value
-    assertOverlayableBlock(block)
-    if (block.id === oldId) return
-    if (embedded.has(block.id)) fail(`Part '${block.name}' is already in this recipe`)
-    if (overlays.includes(block.id)) fail(`Part '${block.name}' is already added`)
-    saveOverlayPicks(stage, oldId)
-    overlays[idx] = block.id
-    restoreOverlayPicks(stage, block.id)
+    if (oldId) saveOverlayPicks(stage, oldId)
+    if (block) {
+      overlays.splice(idx, 1, block.id)
+      restoreOverlayPicks(stage, block.id)
+    } else overlays.splice(idx, 1)
     return
   }
   if (args.op === "remove_part") {
@@ -419,7 +387,13 @@ function switchStageRecipe(data, catalog, prevRecipe, prevStage, nextRecipe, dro
       const targetPick = nextResolved.picks.find(p => p.path === target.key)
       const defLabel = targetPick?.items.map(i => i.label).join(", ") || "None"
       const reason = `${dropped[0].label} is not in ${nextRecipe.name}. Using ${defLabel}.`
-      nextStage.switch_notes[target.key] = { tone: "info", text: reason, action: null }
+      const subjectName = recipe => data.subjects[recipe.subject_ids?.[0]]?.value.name
+      const previous = subjectName(prevRecipe)
+      const next = subjectName(nextRecipe)
+      const text = previous && next && previous !== next
+        ? `${dropped[0].label} belongs to ${previous}. Using ${defLabel}.`
+        : reason
+      nextStage.switch_notes[target.key] = { tone: "info", text, action: null }
       if (droppedOut) {
         droppedOut.push({
           path: target.key, slot_label: target.label,
@@ -551,7 +525,7 @@ function settingsFromImage(data, image) {
         }
       } else {
         orphans.push({
-          key: `orphan:${entry.path}=${oldItem.id}`, path: entry.path, depth: entry.depth,
+          key: `orphan:${entry.path}=${oldItem.origin_slot_id ?? entry.slot_id}:${oldItem.id}`, path: entry.path, depth: entry.depth,
           slot_id: slot?.id ?? entry.slot_id, label: `${entry.slot_label} · ${oldItem.label}`, item: oldItem,
           at: selected.length, entries: [{ ...entry, items: [oldItem] }],
         })
@@ -560,4 +534,56 @@ function settingsFromImage(data, image) {
     if (match && !match.mount.pinned) picks[entry.path] = selected
   }
   return restored
+}
+
+const SWEEP_PARAMETERS = ["prompt", "cfg", "steps", "sampler", "model", "seed"]
+function varyTarget(resolved, target) {
+  if (SWEEP_PARAMETERS.includes(target)) return { key: target, label: target === "cfg" ? "CFG" : target === "prompt" ? "Prompt" : target }
+  if (target.startsWith("added_part:")) {
+    const part = resolved.part_rows.find(row => row.key === target.slice(11) && row.value)
+    if (!part) fail("Choose an added part")
+    return { key: target, part, label: part.kind_label }
+  }
+  if (target.startsWith("adapter:")) {
+    const file = fileName(target.slice(8))
+    const adapter = resolved.adapters.find(adapter => adapter.file === file && adapter.enabled && adapter.scale !== 0)
+    if (!adapter) fail(`Adapter '${file}' is not active`)
+    return { key: `adapter:${file}`, file, label: adapter.label }
+  }
+  const slot = choose(target, resolved.active, "slot")
+  if (slot.pinned) fail(`Slot '${slot.path}' is pinned in this recipe`)
+  return { key: slot.key, slot, label: slot.label }
+}
+function variedDraft(data, draft, target, value, sharedSeed) {
+  const params = { ...draft.param_overrides, seed: sharedSeed }
+  let label = String(value)
+  if (target.part) {
+    const copy = { ...draft, picks: { ...draft.picks }, overlay_memory: { ...draft.overlay_memory }, param_overrides: params }
+    applyStagePartOp(data, copy, { op: "set_part", path: target.part.key, value })
+    return { draft: copy, label: data.blocks[value]?.value.name ?? label }
+  }
+  if (target.slot) {
+    const { slot, mount, path, key } = target.slot
+    const entries = selectSlotEntries(slot, mount, value, path, data)
+    label = entries.map(e => e.item.label).join(", ") || (mount.none_label ?? slot.none_label ?? "None")
+    return {
+      draft: { ...draft, picks: { ...draft.picks, [key]: entries.map(e => e.candidate_id) }, param_overrides: params }, label,
+    }
+  }
+  if (target.file) {
+    if (!Number.isFinite(value)) fail("Adapter scale must be a number")
+    return { draft: { ...draft, param_overrides: params, adapter_overrides: {
+      ...draft.adapter_overrides, [target.file]: { ...draft.adapter_overrides?.[target.file], scale: value },
+    } }, label }
+  }
+  if (target.key === "prompt") {
+    const prompt = text(value, "Prompt")
+    return { draft: { ...draft, run_positive: prompt, param_overrides: params }, label: prompt }
+  }
+  if (target.key === "seed") seed(value)
+  if (target.key === "steps") integer(value, 1, 0xffffffff, "Steps")
+  if (target.key === "cfg" && !Number.isFinite(value)) fail("CFG must be a number")
+  if (["model", "sampler"].includes(target.key)) text(value, target.label)
+  params[target.key] = value
+  return { draft: { ...draft, param_overrides: params }, label }
 }
