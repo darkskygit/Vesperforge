@@ -24,12 +24,15 @@
 #include "text_readout.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include <mlx/mlx.h>
@@ -53,6 +56,14 @@ constexpr uint32_t flag_mask = 1;
 constexpr uint32_t flag_seen = 2;
 constexpr uint32_t top_p_one = 1u << 20;
 constexpr float mass_one = 16777216.0f;
+
+inline std::atomic<uint64_t> v2_calls{0};
+
+// Set VESPERFORGE_SAMPLING_READOUT_V2=0 to select the stock 256-thread readout kernel.
+inline bool v2_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_SAMPLING_READOUT_V2");
+    return !value || std::string_view(value) != "0";
+}
 
 inline std::array<uint32_t, 4> philox4x32_10(std::array<uint32_t, 4> c, std::array<uint32_t, 2> k) {
     for (int round = 0; round < 10; ++round) {
@@ -457,6 +468,407 @@ inline const char* kernel_source() {
     }
     )metal";
 }
+
+constexpr int threads_v2 = 1024;
+
+inline const char* kernel_v2_header() {
+    return R"metal(
+constant constexpr uint VF_S2_TPG = 1024;
+constant constexpr uint VF_S2_SGS = 32;
+
+template <typename T> struct vf_packed4 { using type = packed_float4; };
+template <> struct vf_packed4<half> { using type = packed_half4; };
+template <> struct vf_packed4<bfloat> { using type = packed_bfloat4; };
+
+inline uint vf_s2_key(float v) {
+    const uint b = as_type<uint>(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+#pragma clang fp reassociate(off) contract(off)
+template <typename SeenPtr>
+inline float vf_s2_logit(float raw, bool has_seen, SeenPtr seen, size_t sbase, uint col,
+                         float presence_penalty) {
+    if (has_seen && ((seen[sbase + (col >> 5)] >> (col & 31u)) & 1u) != 0) {
+        return raw - presence_penalty;
+    }
+    return raw;
+}
+
+inline uint vf_s2_philox0(uint c0, uint c1, uint c2, uint c3, uint k0, uint k1) {
+    for (uint round = 0; round < 10; ++round) {
+        if (round > 0) {
+            k0 += 0x9E3779B9u;
+            k1 += 0xBB67AE85u;
+        }
+        const uint hi0 = metal::mulhi(0xD2511F53u, c0);
+        const uint lo0 = 0xD2511F53u * c0;
+        const uint hi1 = metal::mulhi(0xCD9E8D57u, c2);
+        const uint lo1 = 0xCD9E8D57u * c2;
+        const uint n0 = hi1 ^ c1 ^ k0;
+        const uint n2 = hi0 ^ c3 ^ k1;
+        c0 = n0;
+        c1 = lo1;
+        c2 = n2;
+        c3 = lo0;
+    }
+    return c0;
+}
+
+inline ulong vf_s2_simd_sum_l(ulong v) {
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        const uint lo = simd_shuffle_down(uint(v & 0xfffffffful), offset);
+        const uint hi = simd_shuffle_down(uint(v >> 32), offset);
+        v += (ulong(hi) << 32) | ulong(lo);
+    }
+    return v;
+}
+
+inline uint vf_s2_sum_u(threadgroup uint* buf, uint v, uint tid) {
+    v = simd_sum(v);
+    const uint sg = tid >> 5;
+    const uint sgl = tid & 31u;
+    if (sgl == 0) {
+        buf[sg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint s = (sgl < VF_S2_SGS) ? buf[sgl] : 0u;
+        s = simd_sum(s);
+        if (sgl == 0) {
+            buf[0] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = buf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+inline ulong vf_s2_sum_l(threadgroup ulong* buf, ulong v, uint tid) {
+    v = vf_s2_simd_sum_l(v);
+    const uint sg = tid >> 5;
+    const uint sgl = tid & 31u;
+    if (sgl == 0) {
+        buf[sg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        ulong s = (sgl < VF_S2_SGS) ? buf[sgl] : 0ul;
+        s = vf_s2_simd_sum_l(s);
+        if (sgl == 0) {
+            buf[0] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong r = buf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+// Larger value wins, equal values keep the lower index. Result in slot 0.
+inline void vf_s2_argmax(threadgroup float* fv, threadgroup uint* iv, float v, uint idx, uint tid) {
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        const float ov = simd_shuffle_down(v, offset);
+        const uint oi = simd_shuffle_down(idx, offset);
+        if (oi != 0xffffffffu && (idx == 0xffffffffu || ov > v || (ov == v && oi < idx))) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    const uint sg = tid >> 5;
+    const uint sgl = tid & 31u;
+    if (sgl == 0) {
+        fv[sg] = v;
+        iv[sg] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float bv = (sgl < VF_S2_SGS) ? fv[sgl] : 0.0f;
+        uint bi = (sgl < VF_S2_SGS) ? iv[sgl] : 0xffffffffu;
+        for (ushort offset = 16; offset > 0; offset >>= 1) {
+            const float ov = simd_shuffle_down(bv, offset);
+            const uint oi = simd_shuffle_down(bi, offset);
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (sgl == 0) {
+            fv[0] = bv;
+            iv[0] = bi;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+)metal";
+}
+
+inline const char* kernel_v2_source() {
+    return R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint lane = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sgl = thread_index_in_simdgroup;
+    const size_t base = size_t(lane) * size_t(V);
+    const size_t mbase = size_t(lane) * size_t(W);
+    const size_t sbase = size_t(lane) * size_t(SW);
+    const size_t cbase = size_t(lane) * size_t(V) * 3ul;
+    const uint seed_lo = params[lane * 10 + 0];
+    const uint seed_hi = params[lane * 10 + 1];
+    const uint pos_lo = params[lane * 10 + 2];
+    const uint pos_hi = params[lane * 10 + 3];
+    const float temp = as_type<float>(params[lane * 10 + 4]);
+    const uint p20 = params[lane * 10 + 5];
+    const uint top_k = params[lane * 10 + 6];
+    const uint flags = params[lane * 10 + 7];
+    const float presence_penalty = as_type<float>(params[lane * 10 + 8]);
+    const bool has_mask = (flags & 1u) != 0;
+    const bool penalty_nonzero = (as_type<uint>(presence_penalty) & 0x7fffffffu) != 0u;
+    const bool has_seen = (flags & 2u) != 0 && penalty_nonzero;
+
+    threadgroup float tf[VF_S2_SGS];
+    threadgroup uint tu[VF_S2_SGS];
+    threadgroup ulong tl[VF_S2_SGS];
+
+    float m = 0.0f;
+    uint best = 0xffffffffu;
+    uint n = 0;
+    uint bad = (has_seen && (as_type<uint>(presence_penalty) & 0x7f800000u) == 0x7f800000u) ? 1u : 0u;
+    if constexpr ((V & 3) == 0 && V >= 8) {
+        using Packed4 = typename vf_packed4<T>::type;
+        const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp + base);
+        const uint n4 = uint(V / 4);
+        for (uint c4 = tid; c4 < n4; c4 += VF_S2_TPG) {
+            const Packed4 rv = inp4[c4];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = c4 * 4u + j;
+                if (has_mask && ((mask[mbase + (col >> 5)] >> (col & 31u)) & 1u) == 0) {
+                    continue;
+                }
+                const float raw = float(rv[j]);
+                if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1;
+                    continue;
+                }
+                const float z = vf_s2_logit(raw, has_seen, seen, sbase, col, presence_penalty);
+                if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1;
+                    continue;
+                }
+                n += 1;
+                if (best == 0xffffffffu || z > m) {
+                    m = z;
+                    best = col;
+                }
+            }
+        }
+    } else {
+        for (uint col = tid; col < uint(V); col += VF_S2_TPG) {
+            if (has_mask && ((mask[mbase + (col >> 5)] >> (col & 31u)) & 1u) == 0) {
+                continue;
+            }
+            const float raw = float(inp[base + col]);
+            if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1;
+                continue;
+            }
+            const float z = vf_s2_logit(raw, has_seen, seen, sbase, col, presence_penalty);
+            if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1;
+                continue;
+            }
+            n += 1;
+            if (best == 0xffffffffu || z > m) {
+                m = z;
+                best = col;
+            }
+        }
+    }
+    vf_s2_argmax(tf, tu, m, best, tid);
+    const float zmax = tf[0];
+    const uint arg = tu[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total_n = vf_s2_sum_u(tu, n, tid);
+    const uint total_bad = vf_s2_sum_u(tu, bad, tid);
+    if (total_bad != 0 || total_n == 0) {
+        if (tid == 0) {
+            out[2 * lane] = 0u;
+            out[2 * lane + 1] = 0u;
+        }
+        return;
+    }
+    if (!(temp > 0.0f)) {
+        if (tid == 0) {
+            out[2 * lane] = 1u;
+            out[2 * lane + 1] = arg;
+        }
+        return;
+    }
+
+    // Compact allowed tokens with (z - zmax) / T >= -20.5 into (col, key, mass) triples so
+    // top-k and top-p bisections avoid random logit reloads and repeated precise exp calls.
+    threadgroup atomic_uint cand_count;
+    if (tid == 0) {
+        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr ((V & 3) == 0 && V >= 8) {
+        using Packed4 = typename vf_packed4<T>::type;
+        const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp + base);
+        const uint n4 = uint(V / 4);
+        for (uint blk = 0; blk < n4; blk += VF_S2_TPG) {
+            const uint c4 = blk + tid;
+            const bool active = c4 < n4;
+            Packed4 rv = Packed4(0);
+            if (active) {
+                rv = inp4[c4];
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = c4 * 4u + j;
+                bool keep = false;
+                uint key = 0u;
+                uint mass = 0u;
+                if (active) {
+                    const bool ok_mask = !has_mask || ((mask[mbase + (col >> 5)] >> (col & 31u)) & 1u) != 0;
+                    if (ok_mask) {
+                        const float z = vf_s2_logit(float(rv[j]), has_seen, seen, sbase, col, presence_penalty);
+                        const float scaled = metal::precise::divide(z - zmax, temp);
+                        if (scaled >= -20.5f) {
+                            keep = true;
+                            key = vf_s2_key(z);
+                            mass = uint(metal::precise::exp(scaled) * 16777216.0f + 0.5f);
+                        }
+                    }
+                }
+                const uint mask32 = uint(static_cast<uint64_t>(simd_ballot(keep)) & 0xffffffffull);
+                const uint sg_cnt = popcount(mask32);
+                uint sg_base = 0u;
+                if (sgl == 0 && sg_cnt > 0u) {
+                    sg_base = atomic_fetch_add_explicit(&cand_count, sg_cnt, memory_order_relaxed);
+                }
+                sg_base = simd_broadcast_first(sg_base);
+                if (keep) {
+                    const uint rank = popcount(mask32 & ((1u << sgl) - 1u));
+                    const size_t dst = cbase + size_t(sg_base + rank) * 3ul;
+                    cand[dst] = col;
+                    cand[dst + 1ul] = key;
+                    cand[dst + 2ul] = mass;
+                }
+            }
+        }
+    } else {
+        for (uint blk = 0; blk < uint(V); blk += VF_S2_TPG) {
+            const uint col = blk + tid;
+            bool keep = false;
+            uint key = 0u;
+            uint mass = 0u;
+            if (col < uint(V)) {
+                const bool ok_mask = !has_mask || ((mask[mbase + (col >> 5)] >> (col & 31u)) & 1u) != 0;
+                if (ok_mask) {
+                    const float z = vf_s2_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
+                    const float scaled = metal::precise::divide(z - zmax, temp);
+                    if (scaled >= -20.5f) {
+                        keep = true;
+                        key = vf_s2_key(z);
+                        mass = uint(metal::precise::exp(scaled) * 16777216.0f + 0.5f);
+                    }
+                }
+            }
+            const uint mask32 = uint(static_cast<uint64_t>(simd_ballot(keep)) & 0xffffffffull);
+            const uint sg_cnt = popcount(mask32);
+            uint sg_base = 0u;
+            if (sgl == 0 && sg_cnt > 0u) {
+                sg_base = atomic_fetch_add_explicit(&cand_count, sg_cnt, memory_order_relaxed);
+            }
+            sg_base = simd_broadcast_first(sg_base);
+            if (keep) {
+                const uint rank = popcount(mask32 & ((1u << sgl) - 1u));
+                const size_t dst = cbase + size_t(sg_base + rank) * 3ul;
+                cand[dst] = col;
+                cand[dst + 1ul] = key;
+                cand[dst + 2ul] = mass;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    const uint nc = atomic_load_explicit(&cand_count, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint top = vf_s2_key(zmax);
+    uint thr = 0;
+    if (top_k > 0 && top_k < total_n && top_k <= nc) {
+        uint lo = 0;
+        uint hi = top;
+        while (lo < hi) {
+            const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
+            uint c = 0;
+            for (uint i = tid; i < nc; i += VF_S2_TPG) {
+                c += uint(cand[cbase + size_t(i) * 3ul + 1ul] >= mid);
+            }
+            if (vf_s2_sum_u(tu, c, tid) >= top_k) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        thr = lo;
+    }
+    if (p20 < 1048576u) {
+        ulong own = 0;
+        for (uint i = tid; i < nc; i += VF_S2_TPG) {
+            const size_t off = cbase + size_t(i) * 3ul;
+            if (cand[off + 1ul] >= thr) {
+                own += ulong(cand[off + 2ul]);
+            }
+        }
+        const ulong target = vf_s2_sum_l(tl, own, tid) * ulong(p20);
+        uint lo = thr;
+        uint hi = top;
+        while (lo < hi) {
+            const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
+            ulong mass = 0;
+            for (uint i = tid; i < nc; i += VF_S2_TPG) {
+                const size_t off = cbase + size_t(i) * 3ul;
+                if (cand[off + 1ul] >= mid) {
+                    mass += ulong(cand[off + 2ul]);
+                }
+            }
+            if (vf_s2_sum_l(tl, mass, tid) * 1048576ul >= target) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        thr = lo;
+    }
+
+    float bs = 0.0f;
+    uint bi = 0xffffffffu;
+    for (uint i = tid; i < nc; i += VF_S2_TPG) {
+        const size_t off = cbase + size_t(i) * 3ul;
+        if (cand[off + 1ul] < thr) {
+            continue;
+        }
+        const uint col = cand[off];
+        const float z = vf_s2_logit(float(inp[base + col]), has_seen, seen, sbase, col, presence_penalty);
+        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, 0u, seed_lo, seed_hi);
+        const float u = (float(word >> 8) + 0.5f) * (1.0f / 16777216.0f);
+        const float score = metal::precise::divide(z - zmax, temp) - metal::precise::log(-metal::precise::log(u));
+        if (bi == 0xffffffffu || score > bs || (score == bs && col < bi)) {
+            bs = score;
+            bi = col;
+        }
+    }
+    vf_s2_argmax(tf, tu, bs, bi, tid);
+    if (tid == 0) {
+        out[2 * lane] = 1u;
+        out[2 * lane + 1] = tu[0];
+    }
+    )metal";
+}
 } // namespace detail
 
 // Device readout of `scores` ([lanes, V] or [V]) with one Params per lane, optional
@@ -505,6 +917,9 @@ inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span
     static const auto kernel = vf::metal_kernel(
         "vf_sampling_readout", {"inp", "mask", "seen", "params"}, {"out", "cand"}, detail::kernel_source(),
         detail::kernel_header());
+    static const auto kernel_v2 = vf::metal_kernel(
+        "vf_sampling_readout_v2", {"inp", "mask", "seen", "params"}, {"out", "cand"},
+        detail::kernel_v2_source(), detail::kernel_v2_header());
     auto flat = mx::reshape(scores, {lanes, vocab});
     if (!flat.flags().row_contiguous) {
         flat = mx::contiguous(flat);
@@ -517,8 +932,32 @@ inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span
                          : mx::zeros({lanes, 1}, mx::uint32);
     auto seen = any_seen ? mx::array(seen_words.data(), {lanes, words}, mx::uint32)
                          : mx::zeros({lanes, 1}, mx::uint32);
+    auto param_arr = mx::array(param_words.data(), {lanes, 10}, mx::uint32);
+    static const bool v2_launchable = vf::launches("sampling_readout_v2", [&] {
+        auto probe_inp = mx::zeros({1, 8}, mx::float32);
+        auto probe_zero = mx::zeros({1, 1}, mx::uint32);
+        auto probe_params = mx::zeros({1, 10}, mx::uint32);
+        auto probe_out = kernel_v2({probe_inp, probe_zero, probe_zero, probe_params}, {{1, 2}, {8}},
+                                   {mx::uint32, mx::uint32}, {detail::threads_v2, 1, 1},
+                                   {detail::threads_v2, 1, 1},
+                                   {{"T", mx::float32}, {"V", 8}, {"W", 1}, {"SW", 1}},
+                                   std::nullopt, false, {})[0];
+        mx::eval(probe_out);
+    });
+    if (v2_enabled() && v2_launchable) {
+        const bool all_greedy = std::all_of(params.begin(), params.end(),
+                                            [](const Params& p) { return !(p.temperature > 0.0f); });
+        // Keep dummy candidate scratch at least 8 elements so MLX binds a device pointer.
+        const mx::Shape cand_shape = all_greedy ? mx::Shape{8} : mx::Shape{lanes, vocab, 3};
+        v2_calls.fetch_add(1, std::memory_order_relaxed);
+        return kernel_v2({flat, mask, seen, param_arr}, {{lanes, 2}, cand_shape},
+                         {mx::uint32, mx::uint32}, {detail::threads_v2, lanes, 1},
+                         {detail::threads_v2, 1, 1},
+                         {{"T", flat.dtype()}, {"V", vocab}, {"W", mask_width}, {"SW", seen_width}},
+                         std::nullopt, false, {})[0];
+    }
     // `cand` is per-lane scratch for the candidate list (never read back).
-    return kernel({flat, mask, seen, mx::array(param_words.data(), {lanes, 10}, mx::uint32)}, {{lanes, 2}, {lanes, vocab}},
+    return kernel({flat, mask, seen, param_arr}, {{lanes, 2}, {lanes, vocab}},
                   {mx::uint32, mx::uint32}, {detail::threads, lanes, 1}, {detail::threads, 1, 1},
                   {{"V", vocab}, {"W", mask_width}, {"SW", seen_width}}, std::nullopt, false, {})[0];
 }

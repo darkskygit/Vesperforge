@@ -405,6 +405,7 @@ bool check_up_mix() {
 bool check_narrow_row_qmv() {
     namespace mx = vf::mx;
     namespace nq = vf::narrow_row_qmv;
+    ScopedEnv on("VESPERFORGE_NARROW_ROW_QMV", "1");
     const auto sample = [](const mx::Shape& shape, uint64_t seed, float scale) {
         auto a = mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
                                                mx::random::key(seed)), mx::bfloat16);
@@ -412,9 +413,9 @@ bool check_narrow_row_qmv() {
         return a;
     };
 
-    for (int group : {32, 64}) {
-        for (int bits : {4, 8}) {
-            for (const auto [n, k] : std::array<std::pair<int, int>, 2>{{{4, 8192}, {1, 2048}}}) {
+    for (int group : {32, 64, 128}) {
+        for (int bits : {4, 5, 6, 8}) {
+            for (const auto [n, k] : std::array<std::pair<int, int>, 3>{{{4, 8192}, {1, 2048}, {4, 10240}}}) {
                 const auto w = sample({n, k}, 8000u + group + bits * 10 + n, 0.05f);
                 const auto packed = mx::quantize(w, group, bits);
                 mx::eval(packed);
@@ -442,8 +443,8 @@ bool check_narrow_row_qmv() {
         }
     }
 
-    // Dynamic env switch, CPU fallback, unsupported shapes, lazy slice,
-    // isolated per-row extremes, and qNaN buffer pool reuse on g=32.
+    // Dynamic env switch, CPU fallback, single-factor negative shapes, lazy strided slice,
+    // isolated per-row extremes, and qNaN buffer pool reuse across g32, g64 and g128.
     constexpr int n = 4, k = 8192;
     const auto w = sample({n, k}, 8500u, 0.05f);
     const auto packed = mx::quantize(w, 32, 4);
@@ -485,45 +486,173 @@ bool check_narrow_row_qmv() {
             return false;
         }
     }
-    {
-        const auto padded = sample({65, k + 32}, 8503u, 1.5f);
-        const auto lazy_x = mx::slice(padded, {0, 0}, {65, k});
-        if (lazy_x.is_available()) {
-            std::cerr << "expected unevaluated lazy slice for narrow_row_qmv\n";
-            return false;
-        }
+    for (int bad_bits : {2, 3}) {
+        const auto bp = mx::quantize(w, 64, bad_bits);
+        mx::eval(bp);
+        vf::Weights bw;
+        bw.overrides.emplace("p", vf::Quant{64, bad_bits});
+        bw.tensors.emplace("p.weight", bp[0]);
+        bw.tensors.emplace("p.scales", bp[1]);
+        bw.tensors.emplace("p.biases", bp[2]);
         const auto before = nq::calls;
-        const auto got = weights.linear_rows(lazy_x, "p");
-        const auto ref = nq::stock(lazy_x, packed[0], packed[1], packed[2], {32, 4});
-        if (nq::calls - before != 1u || !memcmp_equal(got, ref)) {
-            std::cerr << "narrow_row_qmv lazy slice parity failed\n";
+        const auto got = bw.linear_rows(x, "p");
+        const auto ref = nq::stock(x, bp[0], bp[1], bp[2], {64, bad_bits});
+        if (nq::calls != before || !memcmp_equal(got, ref)) {
+            std::cerr << "narrow_row_qmv unsupported bits fallback failed b=" << bad_bits << '\n';
             return false;
         }
     }
     {
-        const auto ext_x = isolated_extreme_bf16(16, k, 0x3f80u, 13);
+        const auto w5 = sample({5, k}, 8509u, 0.05f);
+        const auto p5 = mx::quantize(w5, 64, 4);
+        mx::eval(p5);
+        vf::Weights bw5;
+        bw5.overrides.emplace("p", vf::Quant{64, 4});
+        bw5.tensors.emplace("p.weight", p5[0]);
+        bw5.tensors.emplace("p.scales", p5[1]);
+        bw5.tensors.emplace("p.biases", p5[2]);
         const auto before = nq::calls;
-        const auto got = weights.linear_rows(ext_x, "p");
-        const auto ref = nq::stock(ext_x, packed[0], packed[1], packed[2], {32, 4});
-        if (nq::calls - before != 1u || !memcmp_equal(got, ref)) {
-            std::cerr << "narrow_row_qmv isolated extremes failed\n";
+        const auto got = bw5.linear_rows(x, "p");
+        const auto ref = nq::stock(x, p5[0], p5[1], p5[2], {64, 4});
+        if (nq::calls != before || !memcmp_equal(got, ref)) {
+            std::cerr << "narrow_row_qmv wide-output fallback failed\n";
+            return false;
+        }
+    }
+    for (const auto [group, bits] : std::array<std::pair<int, int>, 4>{{{32, 4}, {128, 4}, {128, 5}, {64, 6}}}) {
+        const auto gp = mx::quantize(w, group, bits);
+        mx::eval(gp);
+        vf::Weights gw;
+        gw.overrides.emplace("p", vf::Quant{group, bits});
+        gw.tensors.emplace("p.weight", gp[0]);
+        gw.tensors.emplace("p.scales", gp[1]);
+        gw.tensors.emplace("p.biases", gp[2]);
+        {
+            const auto wide = sample({65, k * 2}, 8503u + group + bits, 1.5f);
+            const auto lazy_x = mx::slice(wide, {0, 0}, {65, k * 2}, {1, 2});
+            if (lazy_x.is_available()) {
+                std::cerr << "expected unevaluated lazy slice for narrow_row_qmv\n";
+                return false;
+            }
+            const auto before = nq::calls;
+            const auto got = gw.linear_rows(lazy_x, "p");
+            const auto ref = nq::stock(lazy_x, gp[0], gp[1], gp[2], {group, bits});
+            if (nq::calls - before != 1u || !memcmp_equal(got, ref)) {
+                std::cerr << "narrow_row_qmv lazy slice parity failed g=" << group << " b=" << bits << '\n';
+                return false;
+            }
+            mx::eval(lazy_x);
+            if (lazy_x.flags().row_contiguous || lazy_x.strides().size() != 2 || lazy_x.strides()[1] != 2) {
+                std::cerr << "narrow_row_qmv lazy slice was not non-contiguous stride 2\n";
+                return false;
+            }
+        }
+        {
+            const auto ext_x = isolated_extreme_bf16(16, k, 0x3f80u, 13);
+            const auto before = nq::calls;
+            const auto got = gw.linear_rows(ext_x, "p");
+            const auto ref = nq::stock(ext_x, gp[0], gp[1], gp[2], {group, bits});
+            if (nq::calls - before != 1u || !memcmp_equal(got, ref)) {
+                std::cerr << "narrow_row_qmv isolated extremes failed g=" << group << " b=" << bits << '\n';
+                return false;
+            }
+        }
+        {
+            const auto ref = nq::stock(x, gp[0], gp[1], gp[2], {group, bits});
+            mx::eval(ref);
+            const auto poisoned = poison_bf16_pool({65, n});
+            const auto before = nq::calls;
+            auto got = gw.linear_rows(x, "p");
+            mx::eval(got);
+            if (nq::calls - before != 1u || !poisoned.contains(got.data<void>()) ||
+                !memcmp_equal(got, ref)) {
+                std::cerr << "narrow_row_qmv qNaN pool reuse failed g=" << group << " b=" << bits << '\n';
+                return false;
+            }
+        }
+    }
+    // FP16 parity coverage for generalized 5-bit and 6-bit projections across g32, g64 and g128.
+    for (int group : {32, 64, 128}) {
+        for (int bits : {5, 6}) {
+            auto w16 = mx::astype(sample({4, 2048}, 8600u + group + bits, 0.05f), mx::float16);
+            auto x16 = mx::astype(sample({65, 2048}, 8650u + group + bits, 1.5f), mx::float16);
+            const auto p16 = mx::quantize(w16, group, bits);
+            mx::eval(p16);
+            mx::eval(x16);
+            vf::Weights gw16;
+            gw16.overrides.emplace("p", vf::Quant{group, bits});
+            gw16.tensors.emplace("p.weight", p16[0]);
+            gw16.tensors.emplace("p.scales", p16[1]);
+            gw16.tensors.emplace("p.biases", p16[2]);
+            const auto before = nq::calls;
+            const auto got = gw16.linear_rows(x16, "p");
+            const auto ref = nq::stock(x16, p16[0], p16[1], p16[2], {group, bits});
+            if (nq::calls - before != 1u || !memcmp_equal(got, ref)) {
+                std::cerr << "narrow_row_qmv fp16 parity failed g=" << group << " b=" << bits << '\n';
+                return false;
+            }
+        }
+    }
+    // Single-factor negative guards: weight.size() < 8 (g32 K32 N1 b5 and b6),
+    // invalid group_size, and mismatched scales or biases shape must keep 0 hits.
+    for (int bits : {5, 6}) {
+        const auto wt = sample({1, 32}, 8700u + bits, 0.05f);
+        const auto xt = sample({16, 32}, 8710u + bits, 1.5f);
+        const auto pt = mx::quantize(wt, 32, bits);
+        mx::eval(pt);
+        mx::eval(xt);
+        vf::Weights tw;
+        tw.overrides.emplace("p", vf::Quant{32, bits});
+        tw.tensors.emplace("p.weight", pt[0]);
+        tw.tensors.emplace("p.scales", pt[1]);
+        tw.tensors.emplace("p.biases", pt[2]);
+        const auto before = nq::calls;
+        const auto got = tw.linear_rows(xt, "p");
+        const auto ref = nq::stock(xt, pt[0], pt[1], pt[2], {32, bits});
+        if (nq::calls != before || !memcmp_equal(got, ref)) {
+            std::cerr << "narrow_row_qmv tiny weight (<8 words) fallback failed b=" << bits << '\n';
             return false;
         }
     }
     {
-        const auto ref = nq::stock(x, packed[0], packed[1], packed[2], {32, 4});
-        mx::eval(ref);
-        const auto poisoned = poison_bf16_pool({65, n});
+        vf::Weights bad_g;
+        bad_g.overrides.emplace("p", vf::Quant{256, 4});
+        bad_g.tensors.emplace("p.weight", packed[0]);
+        bad_g.tensors.emplace("p.scales", mx::zeros({n, k / 256}, mx::bfloat16));
+        bad_g.tensors.emplace("p.biases", mx::zeros({n, k / 256}, mx::bfloat16));
         const auto before = nq::calls;
-        auto got = weights.linear_rows(x, "p");
-        mx::eval(got);
-        if (nq::calls - before != 1u || !poisoned.contains(got.data<void>()) ||
-            !memcmp_equal(got, ref)) {
-            std::cerr << "narrow_row_qmv qNaN pool reuse failed\n";
+        bool threw = false;
+        try {
+            auto out = bad_g.linear_rows(x, "p");
+            mx::eval(out);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        if (nq::calls != before || !threw) {
+            std::cerr << "narrow_row_qmv invalid group_size guard failed\n";
             return false;
         }
     }
-    std::cout << "{\"narrow_row_qmv_g32_g64_ok\":true}\n";
+    for (const bool corrupt_biases : {false, true}) {
+        vf::Weights bad_sb;
+        bad_sb.overrides.emplace("p", vf::Quant{32, 4});
+        bad_sb.tensors.emplace("p.weight", packed[0]);
+        bad_sb.tensors.emplace("p.scales", corrupt_biases ? packed[1] : mx::zeros({n, k / 64}, mx::bfloat16));
+        bad_sb.tensors.emplace("p.biases", corrupt_biases ? mx::zeros({n, k / 64}, mx::bfloat16) : packed[2]);
+        const auto before = nq::calls;
+        bool threw = false;
+        try {
+            auto out = bad_sb.linear_rows(x, "p");
+            mx::eval(out);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        if (nq::calls != before || !threw) {
+            std::cerr << "narrow_row_qmv mismatched scales/biases shape guard failed\n";
+            return false;
+        }
+    }
+    std::cout << "{\"narrow_row_qmv_g32_g64_g128_ok\":true}\n";
     return true;
 }
 

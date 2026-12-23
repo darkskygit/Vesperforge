@@ -1,5 +1,8 @@
 #pragma once
 
+// The 5-bit and 6-bit byte-mask unpacking and prescaled dot-product order in
+// narrow_row_qmv are adapted from Apple MLX 0.32.5 quantized.h (MIT).
+
 #include "stream_sync.hpp"
 #include "deepseek41_quant.hpp"
 #include "device_verdicts.hpp"
@@ -112,8 +115,8 @@ inline Array project(const Array& x, const Array& packed, const Array& scales, c
         const uint lane = thread_index_in_simdgroup;
         const uint row = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
         if (row >= uint(rows)) return;
-        // Match the narrow gather QMV: one packed word per lane per K step.
-        constexpr int values = 32 / Bits;
+        // Match the narrow gather QMV: one packed block per lane per K step.
+        constexpr int values = (Bits == 4 || Bits == 5) ? 8 : 4;
         float accum[N] = {};
         for (uint k = lane * values; k < K; k += 32 * values) {
             const auto input = x + size_t(row) * size_t(K) + k;
@@ -127,6 +130,23 @@ inline Array project(const Array& x, const Array& packed, const Array& scales, c
                     a[i + 2] = float(input[i + 2]) / 256.0f;
                     a[i + 3] = float(input[i + 3]) / 4096.0f;
                 }
+            } else if constexpr (Bits == 5) {
+                sum += float(input[0]) + float(input[1]) + float(input[2]) + float(input[3]) +
+                       float(input[4]) + float(input[5]) + float(input[6]) + float(input[7]);
+                a[0] = float(input[0]);
+                a[1] = float(input[1]) / 32.0f;
+                a[2] = float(input[2]) / 4.0f;
+                a[3] = float(input[3]) / 128.0f;
+                a[4] = float(input[4]) / 16.0f;
+                a[5] = float(input[5]) / 2.0f;
+                a[6] = float(input[6]) / 64.0f;
+                a[7] = float(input[7]) / 8.0f;
+            } else if constexpr (Bits == 6) {
+                sum += float(input[0]) + float(input[1]) + float(input[2]) + float(input[3]);
+                a[0] = float(input[0]);
+                a[1] = float(input[1]) / 64.0f;
+                a[2] = float(input[2]) / 16.0f;
+                a[3] = float(input[3]) / 4.0f;
             } else {
                 for (int i = 0; i < values; ++i) {
                     a[i] = float(input[i]);
@@ -134,18 +154,40 @@ inline Array project(const Array& x, const Array& packed, const Array& scales, c
                 }
             }
             for (int n = 0; n < N; ++n) {
-                const auto word = packed + (size_t(n) * size_t(K) + k) / values;
-                const size_t group = (size_t(n) * size_t(K) + k) / GS;
+                const size_t elem = size_t(n) * size_t(K) + k;
+                const size_t group = elem / GS;
                 float dot = 0;
                 if constexpr (Bits == 4) {
-                    const auto quad = reinterpret_cast<const device ushort*>(word);
+                    const auto quad = reinterpret_cast<const device ushort*>(packed + elem / values);
                     for (int i = 0; i < values; i += 4) {
                         const ushort q = quad[i / 4];
                         dot += a[i] * (q & 0x000f) + a[i + 1] * (q & 0x00f0) +
                                a[i + 2] * (q & 0x0f00) + a[i + 3] * (q & 0xf000);
                     }
+                } else if constexpr (Bits == 5) {
+                    const auto bytes = reinterpret_cast<const device uchar*>(packed) + (elem / 8) * 5;
+                    dot += (bytes[0] & 0x1f) * a[0];
+                    dot += (bytes[0] & 0xe0) * a[1];
+                    dot += (bytes[1] & 0x03) * (a[1] * 256.0f);
+                    dot += (bytes[1] & 0x7c) * a[2];
+                    dot += (bytes[1] & 0x80) * a[3];
+                    dot += (bytes[2] & 0x0f) * (a[3] * 256.0f);
+                    dot += (bytes[2] & 0xf0) * a[4];
+                    dot += (bytes[3] & 0x01) * (a[4] * 256.0f);
+                    dot += (bytes[3] & 0x3e) * a[5];
+                    dot += (bytes[3] & 0xc0) * a[6];
+                    dot += (bytes[4] & 0x07) * (a[6] * 256.0f);
+                    dot += (bytes[4] & 0xf8) * a[7];
+                } else if constexpr (Bits == 6) {
+                    const auto bytes = reinterpret_cast<const device uchar*>(packed) + (elem / 4) * 3;
+                    dot += (bytes[0] & 0x3f) * a[0];
+                    dot += (bytes[0] & 0xc0) * a[1];
+                    dot += (bytes[1] & 0x0f) * (a[1] * 256.0f);
+                    dot += (bytes[1] & 0xf0) * a[2];
+                    dot += (bytes[2] & 0x03) * (a[2] * 256.0f);
+                    dot += (bytes[2] & 0xfc) * a[3];
                 } else {
-                    const auto bytes = reinterpret_cast<const device uchar*>(word);
+                    const auto bytes = reinterpret_cast<const device uchar*>(packed + elem / values);
                     for (int i = 0; i < values; ++i) {
                         dot += a[i] * bytes[i];
                     }
@@ -158,7 +200,8 @@ inline Array project(const Array& x, const Array& packed, const Array& scales, c
             const float result = simd_sum(accum[n]);
             if (lane == 0) y[size_t(row) * size_t(N) + n] = T(result);
         }
-        )metal");
+        )metal",
+        "", true);
     const int rows = x.shape(0);
     const int output = packed.shape(0);
     return kernel({x, packed, scales, biases, Array(rows)}, {{rows, output}}, {x.dtype()},
@@ -172,9 +215,10 @@ inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream, in
     const auto sequence = mx::arange(rows * k, mx::float32, stream);
     const auto signal = mx::sin(mx::multiply(sequence, Array(0.071f), stream), stream);
     const auto x = mx::reshape(mx::astype(signal, dtype, stream), {rows, k}, stream);
-    auto packed = mx::arange(n * k * bits / 32, mx::uint32, stream);
+    const int packed_cols = static_cast<int>(int64_t(k) * bits / 32);
+    auto packed = mx::arange(static_cast<int>(int64_t(n) * packed_cols), mx::uint32, stream);
     packed = mx::add(mx::multiply(packed, Array(1664525u), stream), Array(1013904223u), stream);
-    packed = mx::reshape(packed, {n, k * bits / 32}, stream);
+    packed = mx::reshape(packed, {n, packed_cols}, stream);
     auto groups = mx::arange(n * k / group, mx::float32, stream);
     auto scale = mx::multiply(mx::add(mx::remainder(groups, Array(29.0f), stream),
                                      Array(1.0f), stream), Array(0.002f), stream);
@@ -783,13 +827,14 @@ public:
         if (narrow_row_qmv::enabled() && mx::default_device() == mx::Device::gpu &&
             x.ndim() == 2 && x.shape(0) >= 16 &&
             (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
-            weight.ndim() == 2 && weight.dtype() == mx::uint32 &&
+            weight.ndim() == 2 && weight.dtype() == mx::uint32 && weight.size() >= 8 &&
             weight.shape(0) >= 1 && weight.shape(0) <= 4 &&
-            (params.group_size == 32 || params.group_size == 64) &&
-            (params.bits == 4 || params.bits == 8)) {
+            (params.group_size == 32 || params.group_size == 64 || params.group_size == 128) &&
+            (params.bits == 4 || params.bits == 5 || params.bits == 6 || params.bits == 8)) {
             const int k = x.shape(1), n = weight.shape(0);
             const mx::Shape affine{n, k / params.group_size};
-            if (k > 0 && k % params.group_size == 0 && weight.shape(1) == int64_t(k) * params.bits / 32 &&
+            if (k > 0 && k % params.group_size == 0 && (int64_t(k) * params.bits) % 32 == 0 &&
+                weight.shape(1) == int64_t(k) * params.bits / 32 &&
                 scales.shape() == affine && biases.shape() == affine &&
                 scales.dtype() == x.dtype() && biases.dtype() == x.dtype() &&
                 narrow_row_qmv::qualified(k, n, params.bits, x.dtype(), params.group_size)) {

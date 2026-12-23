@@ -45,7 +45,10 @@ operators preserve the same within-segment ordering as a standalone run.
   reads the unrotated input.
 - **Hyper-connections and routers** fold adjacent stream mixes and fuse top-k
   normalization and dispatch-map construction. NAX can fuse affine prefill
-  up-mixes when the quantization group divides the projection rank.
+  up-mixes when the quantization group divides the projection rank. Narrow
+  one-to-four output row projections on GPU support group-32, group-64, and
+  group-128 4-bit, 5-bit, 6-bit, and 8-bit affine weights at `0 ULP`
+  (`VESPERFORGE_NARROW_ROW_QMV=0` selects the stock gathered projection).
 - **Qwen full attention** fuses Q and K RMSNorm, position-based partial RoPE
   and head-major layout conversion at `0 ULP` across prefill and decode.
 - **Qwen3.5 residual normalization** fuses post-attention BF16 addition and
