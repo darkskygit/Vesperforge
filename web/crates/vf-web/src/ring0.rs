@@ -1101,7 +1101,7 @@ fn render_popover_row(
     cy
 }
 
-/// Renders the non-blocking `plugin_reload` failure or success strip at the top of the Work Stream (Section 8.4).
+/// Renders the non-blocking `plugin_reload` failure or success strip at the top of the Work Stream (Section 8.3).
 #[allow(clippy::too_many_arguments)]
 pub fn render_reload_strip(
     state: &ClientState,

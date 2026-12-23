@@ -1,4 +1,4 @@
-//! Review findings drawn on the Changes drawer (design system section 16): the review key in the
+//! Review findings drawn on the Changes drawer (design system section 9.10): the review key in the
 //! drawer head, the dots in the line number gutter, the count on a file card head and the finding
 //! cards under their lines.
 

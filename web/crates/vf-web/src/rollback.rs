@@ -1,4 +1,4 @@
-//! Controlled file rollback (design system section 15): the review dialog and compare drawer,
+//! Controlled file rollback (design system section 14): the review dialog and compare drawer,
 //! their keyboard contract, the "What happens" sentences and the record card of the transcript.
 
 use std::collections::BTreeMap;
@@ -33,7 +33,7 @@ const ROW_H: f32 = 28.0;
 const DIFF_ROW_H: f32 = 18.0;
 const LIST_W: f32 = 280.0;
 
-/// The three compare tabs of the drawer (section 15.4).
+/// The three compare tabs of the drawer (section 14.4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiffTab {
     IfRestored,
@@ -85,7 +85,7 @@ pub enum RollbackFocus {
     Approve,
 }
 
-/// Dialog lifecycle (section 15.7).
+/// Dialog lifecycle (section 14.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RollbackPhase {
     Review,
@@ -166,7 +166,7 @@ fn default_choice(file: &FileRollbackPlanFile) -> Option<FileRollbackChoice> {
     }
 }
 
-/// Whether the client may ask for a text compare of this file (section 15.4 limits).
+/// Whether the client may ask for a text compare of this file (section 14.4 limits).
 pub fn text_compare_allowed(file: &FileRollbackPlanFile) -> bool {
     if file.binary {
         return false;
@@ -549,7 +549,7 @@ impl RollbackDialog {
         Some((path, tab))
     }
 
-    /// Routes one key press under the section 13 and 15.8 contract.
+    /// Routes one key press under the section 13 and 14.7 contract.
     pub fn handle_key(
         &mut self,
         key: &str,
@@ -722,7 +722,7 @@ impl RollbackDialog {
         }
     }
 
-    /// Text of a conflict kind with its step numbers (section 15.1).
+    /// Text of a conflict kind with its step numbers (section 14.1).
     pub fn conflict_text(&self, file: &FileRollbackPlanFile) -> String {
         let steps = self.file_steps.get(&file.path).copied().unwrap_or_default();
         match file.conflict {
@@ -743,7 +743,7 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     if n == 1 { one } else { many }
 }
 
-/// The "What happens" sentences of section 15.6, each shown only when its condition holds.
+/// The "What happens" sentences of section 14.6, each shown only when its condition holds.
 /// `with_untracked` adds the sentence about calls the rollback cannot undo. The small dialog
 /// shows that warning on its own line instead.
 pub fn what_happens(
@@ -2526,7 +2526,7 @@ fn no_text_compare(
     }
 }
 
-/// Outcome word of one record row and its color token (section 15.6).
+/// Outcome word of one record row and its color token (section 14.6).
 pub fn outcome_word(
     row: Option<&FileRollbackFileRow>,
     choice: FileRollbackChoice,

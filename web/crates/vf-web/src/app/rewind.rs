@@ -13,7 +13,7 @@ pub struct PendingPreflight {
 
 impl VfWebApp {
     /// Opens a rollback preflight for the range that ends at the head and starts after the parent
-    /// of `node_id` (section 15.2).
+    /// of `node_id` (section 14.2).
     pub(super) fn open_rollback_for_node(&mut self, node_id: i64, intents: &mut Vec<ClientIntent>) {
 
         if self.state.is_read_only_member() {

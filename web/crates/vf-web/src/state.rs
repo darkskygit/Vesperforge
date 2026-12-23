@@ -3513,7 +3513,7 @@ impl ClientState {
         self.set_local_value(instance_id, key, json!(!cur));
     }
 
-    /// Notes one failed instance in the open render pass (section 8.3.1 counting).
+    /// Notes one failed instance in the open render pass.
     pub fn record_slot_failure(
         &mut self,
         plugin_id: &str,

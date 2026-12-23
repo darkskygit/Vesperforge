@@ -562,7 +562,7 @@ pub struct RenderedAppFrame {
     pub next_timer_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_announcement: Option<String>,
-    /// Clip rect of the composer while a layout transition animates (section 14.5).
+    /// Clip rect of the composer while a layout transition animates (section 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_clip: Option<Rect>,
     /// The draft has more lines than the composer shows. Until then the composer never scrolls.
