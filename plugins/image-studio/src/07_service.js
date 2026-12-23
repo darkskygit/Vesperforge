@@ -1,22 +1,27 @@
 function* editWorkbench(data, args, caller) {
   if (caller !== "ui") fail("Workbench actions are available from Image Studio")
-  if (["open_change", "show_changes", "show_files"].includes(args.op)) {
-    const files = args.op === "show_files"
+  if (["open_change", "show_changes"].includes(args.op)) {
     const { payload } = args.op === "open_change" ? yield* findChange(integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Change id")) : {}
-    const state = payload ? { title: payload.path, content: changeText(payload) } : files ? { files: true } : { recent: true }
+    const state = payload ? { title: payload.path, content: changeText(payload) } : { recent: true }
     shownDetail = null
     adapterLookup = null
     selectedChange = true
     autoSelect = false
     yield rpc("state.publish", { entity_id: "detail", state: {} })
+    yield rpc("state.publish", { entity_id: "fill", state: {} })
     yield rpc("state.publish", { entity_id: "change", state })
-    if (files) yield* publishAdapterSearch(data, yield* imageCatalog(true), { query: "", scope: "files" })
-    return { content: payload?.path ?? (files ? "All files" : "Recent changes") }
+    return { content: payload?.path ?? "Recent changes" }
   }
-  if (args.op === "search_adapters") {
-    const opts = { query: typeof args.value === "string" ? args.value : "", scope: args.target ?? "detail" }
-    const res = yield* publishAdapterSearch(data, yield* imageCatalog(true), opts)
-    return { content: `${res.total} matching adapters` }
+  if (args.op === "gallery_dismiss") return yield* dismissGalleryFailure(data, args.value, caller)
+  if (args.op === "fill_preview" || args.op === "fill_dismiss") {
+    const view = args.op === "fill_preview" ? queryFillPreview(data, yield* imageCatalog(true), args) : null
+    if (view) {
+      selectedChange = false
+      yield rpc("state.publish", { entity_id: "change", state: {} })
+    }
+    const state = view ? { ids: args.ids, items: view.items, count: view.fill_count } : {}
+    yield rpc("state.publish", { entity_id: "fill", state })
+    return { content: view ? `${view.fill_count} empty fields` : "Dismissed" }
   }
   if (args.op === "civitai_dismiss") {
     adapterLookup = null
@@ -74,11 +79,6 @@ function* editWorkbench(data, args, caller) {
     }
     fail("Choose a Civitai field to apply")
   }
-  if (args.op === "library_search") {
-    libraryQuery = typeof args.value === "string" ? args.value : ""
-    yield rpc("state.publish", { entity_id: "library", state: libraryProjection(data, yield* imageCatalog(true)) })
-    return { content: libraryQuery }
-  }
   if (args.op === "edit_field") return yield* editDetailField(data, args, caller)
   if (["order", "order_add", "part_slots"].includes(args.op)) return yield* editStructure(data, args, caller)
   if (args.op === "open" || args.op === "open_drawer") {
@@ -86,7 +86,8 @@ function* editWorkbench(data, args, caller) {
     const route = args.value?.route
     const colon = typeof route === "string" ? route.indexOf(":") : -1
     const target = colon > 0 ? route.slice(0, colon) : null
-    if (route && !["recipe", "block", "slot", "item", "adapter", "subject"].includes(target)) fail(`Unknown asset route '${route}'`)
+    if (route && !["recipe", "block", "slot", "item", "adapter", "subject", "model"].includes(target)) fail(`Unknown asset route '${route}'`)
+    if (args.op === "open") yield rpc("state.publish", { entity_id: "fill", state: {} })
     const result = yield* detail(data, target ? { target, path: route.slice(colon + 1) } : args.value)
     if (args.op === "open_drawer") yield rpc("state.publish", { entity_id: "drawer", state: { route } })
     return result
@@ -96,6 +97,12 @@ function* editWorkbench(data, args, caller) {
     return { content: "Closed" }
   }
   if (args.op === "focus_image") return yield* focusImage(args.image, caller)
+  if (args.op === "toggle_subject") {
+    const asset = assetPath(data, args.id, args.target, activeRecipe(data)).doc.value
+    const ids = asset.subject_ids ?? []
+    const value = ids.includes(args.value) ? ids.filter(id => id !== args.value) : [...ids, args.value]
+    return yield* editWorkbench(data, { ...args, op: "edit_field", field: "subject_ids", value }, caller)
+  }
   if (args.op === "keep_image") return yield* keepImages({ images: [args.image], keep: args.value }, imageScope(caller))
   if (["new_item", "add_mount", "move_item", "new_group", "preview_set", "edit_group", "set_group_defaults",
     "attach_adapter", "edit_attached_adapter", "detach_adapter", "new_slot"].includes(args.op)) {
@@ -122,7 +129,9 @@ function* editWorkbench(data, args, caller) {
     return yield* makeOwnCopyOp(data, mutation, args, caller)
   }
   if (args.op === "fill_apply") {
-    return yield* fillApplyOp(data, yield* imageCatalog(true), mutation, args, caller)
+    const result = yield* fillApplyOp(data, yield* imageCatalog(true), mutation, args, caller)
+    yield rpc("state.publish", { entity_id: "fill", state: {} })
+    return result
   }
   if (args.op === "use_settings" || args.op === "save_as_recipe") {
     const image = yield* lineageSource(yield* lookupImage(args.image, imageScope(caller)), imageScope(caller))
@@ -492,7 +501,6 @@ function* toolCall(name, args, caller, sessionUid = null) {
     return yield* upscaleImage(args, imageScope(caller, activeSession), caller)
   }
   if (name === "studio.look") return yield* lookImages(args, activeSession)
-  if (name === "studio.workbench" && typeof args.op === "string" && args.op.startsWith("gallery_") && caller === "ui") return yield* editGallery(args, caller)
   if (name === "studio.save" && args.target === "keep") {
     if (caller === "agent" && !activeSession) fail("Keeping images requires an active chat session")
     return yield* keepImages(args, imageScope(caller, activeSession))
@@ -510,7 +518,12 @@ function* toolCall(name, args, caller, sessionUid = null) {
       }
       return yield* withCasRetry(function* (data) {
         const mutation = new Mutation(data)
-        const change = deleteAsset(mutation, args)
+        const ids = args.ids ?? [args.path]
+        if (!Array.isArray(ids) || !ids.length || ids.length > 64 || (args.ids && caller !== "ui")) fail("Select 1 to 64 assets")
+        const changes = [...new Set(ids)].map(path => deleteAsset(mutation, { ...args, path }))
+        const change = changes.length === 1 ? changes[0] : {
+          path: `Delete ${changes.length} assets`, lines: changes.flatMap(row => row.lines),
+        }
         const result = yield* commit(mutation, change, caller)
         yield rpc("state.publish", { entity_id: "delete_preview", state: {} })
         return result
@@ -547,7 +560,8 @@ function runNext() {
     emit({ id: task.id, result: { is_error: false, ...result } })
     running = false
     if ((changedTools.has(task.name) || (task.name === "studio.generate" && task.caller === "ui" && task.args?.base === "workbench")) && !result.is_error &&
-      !task.args.op?.startsWith("gallery_") && !["open", "open_drawer", "close_drawer", "focus_image", "open_change", "show_changes", "show_files", "search_adapters", "library_search", "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
+      !["open", "open_drawer", "close_drawer", "focus_image", "open_change", "show_changes", "fill_preview", "fill_dismiss",
+        "refresh", "delete_preview", "keep_image", "civitai_prepare", "civitai_lookup", "civitai_dismiss"].includes(task.args.op)) refreshQueued = true
     runNext()
   })
 }
@@ -561,8 +575,12 @@ exports.service = ({ id, method, params, result, error }) => {
     emit({ id, result: { ok: true } })
     if (method === "service.init") {
       invalidateStudioIndex()
-      refreshQueued = true
-      runNext()
+      running = true
+      drive(publishFocus(null), () => {
+        running = false
+        refreshQueued = true
+        runNext()
+      })
     }
     return
   }

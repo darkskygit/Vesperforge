@@ -240,13 +240,16 @@ function queryGroups(data, rows, bySubject) {
   return groups
 }
 
-function countAssetUses(data, col, id) {
-  if (col === "slots") return mountedIn(data, id).length
-  if (col !== "blocks") return 0
-  const count = (collection, hit) => Object.values(data[collection] ?? {}).filter(({ value }) => hit(value)).length
-  return count("recipes", recipe => recipeSequence(recipe).some(node => node.kind === "block" && node.block_id === id))
-    + count("blocks", block => block.id !== id && blockSequence(block).some(node => node.kind === "block" && node.block_id === id))
-    + count("slots", slot => (slot.items ?? []).some(item => (item.blocks ?? []).includes(id)))
+function partUses(data) {
+  const uses = new Map()
+  const add = ids => {
+    for (const id of new Set(ids)) uses.set(id, (uses.get(id) ?? 0) + 1)
+  }
+  const parts = nodes => nodes.filter(node => node.kind === "block").map(node => node.block_id)
+  for (const { value } of Object.values(data.recipes)) add(parts(recipeSequence(value)))
+  for (const { value } of Object.values(data.blocks)) add(parts(blockSequence(value)).filter(id => id !== value.id))
+  for (const { value } of Object.values(data.slots)) add((value.items ?? []).flatMap(item => item.blocks ?? []))
+  return uses
 }
 
 function queryCategory(args) {
@@ -259,7 +262,7 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
   const filter = args.filter && typeof args.filter === "object" ? args.filter : {}
   const modelId = args.model ?? filter.model
   const model = modelId ? (models(catalog).find(m => m.id === modelId) ?? { id: modelId }) : null
-  const needUses = args.sort === "uses"
+  const needUses = args.op === "collection" || args.sort === "uses"
   const col = category === "parts" ? "blocks" : category
   const matches = q ? wordMatcher(data, col, q) : () => true
   // A subject may itself have the id "shared".
@@ -267,7 +270,7 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
   const groupOf = (ids, fixed) => bySubject ? ids.find(id => data.subjects?.[id]) ?? noSubject : fixed
   const rows = []
   if (category === "models") return models(catalog).filter(model => matches(null, [model.id, modelLabel(model)]))
-    .map(model => ({ id: model.id, label: modelLabel(model), group_id: "models", key0: modelLabel(model).toLowerCase() }))
+    .map(model => ({ id: model.id, route: `model:${model.id}`, label: modelLabel(model), group_id: "models", key0: modelLabel(model).toLowerCase() }))
   if (category === "slot_items") {
     const slot = data.slots?.[args.slot_id]?.value
     if (!slot) fail(`Slot '${args.slot_id}' does not exist`)
@@ -277,14 +280,14 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
         id: e.candidate_id, label: e.item.label, group_id: e.is_included ? "shared" : "exclusive",
         origin_slot_id: e.origin_slot_id, item_id: e.item.id, is_included: e.is_included,
         preview: clipText(e.item.positive ?? "", 120), uses: 0,
-        key0: needUses ? 0 : e.item.label.toLowerCase(),
+        key0: args.sort === "uses" ? 0 : e.item.label.toLowerCase(),
       })
     }
     return rows
   }
   if (category === "adapters") {
     for (const f of adapterFiles(data, catalog)) {
-      if (args.scope === "adapter" && !filter.all_models && model && f.model && f.model !== model.id) continue
+      if ((args.scope === "adapter" || filter.model) && !filter.all_models && model && f.model && f.model !== model.id) continue
       if (filter.unregistered && f.registered) continue
       if (filter.file_missing && !f.missing || filter.on_disk && !f.on_disk) continue
       if (filter.unused && f.references > 0) continue
@@ -292,14 +295,15 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
       if (filter.subject && !(f.subject_ids ?? []).includes(filter.subject)) continue
       if (!matches(f.profile_id, [f.key, f.label, f.file, f.model, f.trigger_words, ...f.aliases], f.subject_ids)) continue
       rows.push({
-        id: f.key, file: f.file, label: f.label, group_id: groupOf(f.subject_ids, f.on_disk ? "on_disk" : "missing"),
+        id: f.key, route: f.route, file: f.file, label: f.label, group_id: groupOf(f.subject_ids, f.on_disk ? "on_disk" : "missing"),
         preview: f.groups || f.file, uses: f.references, on_disk: f.on_disk,
         registered: f.registered, missing: f.missing, model: f.model, subject_ids: f.subject_ids ?? [],
-        key0: needUses ? f.references : f.label.toLowerCase(),
+        key0: args.sort === "uses" ? f.references : f.label.toLowerCase(),
       })
     }
     return rows
   }
+  const partReferences = needUses && col === "blocks" ? partUses(data) : null
   for (const e of Object.values(STUDIO_INDEX.entries[col] ?? {})) {
     const doc = data[col]?.[e.id]?.value
     if (!doc) continue
@@ -313,11 +317,16 @@ function queryScopeCandidates(data, catalog, args, q, bySubject) {
     if (filter.subject && !(e.subject_ids ?? []).includes(filter.subject)) continue
     if (filter.needs_info && e.name && e.preview) continue
     if (!matches(e.id, [e.id, e.name, e.preview], e.subject_ids)) continue
-    const uses = needUses ? countAssetUses(data, col, e.id) : 0
+    if (filter.model && col === "recipes" && e.model && e.model !== modelId) continue
+    if (filter.model && col === "slots" && !blockMatchesModel(doc, model)) continue
+    const uses = !needUses ? 0 : col === "subjects" ? STUDIO_INDEX.bySubject.get(e.id)?.size ?? 0
+      : col === "slots" ? mountedIn(data, e.id).length : partReferences?.get(e.id) ?? 0
+    if (filter.unused && uses) continue
+    const target = { recipes: "recipe", blocks: "block", slots: "slot", subjects: "subject" }[col]
     rows.push({
-      id: e.id, label: e.name, kind: e.kind, group_id: groupOf(e.subject_ids, e.kind ?? col), preview: e.preview,
+      id: e.id, route: `${target}:${e.id}`, label: e.name, kind: e.kind, group_id: groupOf(e.subject_ids, e.kind ?? col), preview: e.preview,
       subject_ids: e.subject_ids, model: e.model,
-      key0: needUses ? uses : e.name_lower, uses,
+      key0: args.sort === "uses" ? uses : e.name_lower, uses,
     })
   }
   return rows
@@ -481,103 +490,18 @@ function queryFillPreview(data, catalog, args) {
       disk?.trigger_words?.join(", ") ?? "",
     )
     check("model", doc?.model ?? "", disk?.model ?? "")
+    check("recommended_scale", doc?.recommended_scale, disk?.recommended_scale)
+    check("default_scale", doc?.default_scale, null)
     if (fields.some(x => x.will_fill)) entries.push({ id: f.profile_id ?? f.key, file: f.file, model: f.model ?? null, fields })
   }
-  return { rev: studioIndexRev(), entries, fill_count: fillCount }
-}
-
-function decodeGalleryCursor(raw, expectedCond) {
-  let c
-  try { c = typeof raw === "string" ? JSON.parse(raw) : raw } catch { fail("Invalid gallery cursor") }
-  const list = c?.list
-  const validList = list && typeof list === "object"
-    && Number.isSafeInteger(list.before_ms)
-    && (Number.isSafeInteger(list.before_node_id) || typeof list.before_task_id === "string")
-  if (!c || c.c !== expectedCond || !validList || !Array.isArray(c.seen)) {
-    fail("Gallery cursor expired or does not match current filter")
-  }
-  return c
-}
-
-function* queryGallery(data, args) {
-  const limit = integer(args.limit ?? 50, 1, 200, "Gallery limit")
-  const condHash = JSON.stringify([args.kept ? 1 : 0, args.source ?? null, args.recipe ?? null, args.model ?? null, args.adapter ?? null, queryText(args)])
-  const parsed = args.cursor ? decodeGalleryCursor(args.cursor, condHash) : null
-  const summary = !(args.recipe || args.model || queryText(args) || args.adapter)
-  const items = args.op === "strip" && !args.cursor ? pendingStrip(args.tasks) : []
-  const dateGroups = dict()
-  let listCursor = parsed ? parsed.list : {}
-  let skipRowKey = parsed?.row_key ?? null
-  const returned = parsed?.seen ?? []
-  let hasMore = false
-  let resumeCursor = null
-  scan: for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
-    const page = yield rpc("receipts.list", {
-      with_attachments: true, include_global: true, pinned_only: Boolean(args.kept), limit: 64, summary, ...listCursor,
-    })
-    const rows = page.receipts ?? []
-    const lastPage = !page.next && rows.length < 64
-    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
-      const row = rows[rIdx]
-      const endOfPage = rIdx === rows.length - 1
-      const isTask = Boolean(row.task_id)
-      const rowKey = isTask ? `task:${row.task_id}` : `node:${row.call_node_id}`
-      const afterRowCursor = (endOfPage && page.next) ? page.next
-        : (isTask ? { before_ms: row.created_ms, before_node_id: 0, before_task_id: row.task_id } : { before_ms: row.created_ms, before_node_id: row.call_node_id })
-      const rowStartList = (rIdx === 0 && listCursor.after_slot != null) ? listCursor
-        : (isTask ? { before_ms: row.created_ms, before_node_id: 0, before_task_id: row.task_id, after_slot: "" } : { before_ms: row.created_ms, before_node_id: row.call_node_id + 1 })
-      // Images are known by number, so a page resumes at the right one after an earlier image leaves the list.
-      const seen = skipRowKey === rowKey ? [...returned] : []
-      const isChat = !isTask && Boolean(row.session_uid)
-      if ((args.source === "chat" && !isChat) || (args.source === "studio" && isChat)) {
-        listCursor = afterRowCursor
-        skipRowKey = null
-        continue
-      }
-      for (const raw of row.attachments ?? []) {
-        if (!raw.mime?.startsWith("image/")) continue
-        const image = hydrateImage(raw)
-        const imageKey = image.meta?.ordinal ?? image.blob_hash
-        if (seen.includes(imageKey)) continue
-        if (args.recipe && image.meta?.provenance?.recipe_id !== args.recipe) continue
-        if (args.model && (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) !== args.model) continue
-        if (!imageMatchesAdapter(image, args.adapter) || !imageMatchesQuery(image, queryText(args), data)) continue
-        if (items.length >= limit && (items.length === 0 || items.at(-1)?.pending !== true)) {
-          hasMore = true
-          resumeCursor = { c: condHash, list: rowStartList, row_key: rowKey, seen }
-          break scan
-        }
-        seen.push(imageKey)
-        const ms = row.created_ms ?? 0
-        const date = new Date(ms).toISOString().slice(0, 10)
-        items.push({
-          ...(args.op === "strip" ? {
-            id: image.meta?.ordinal != null ? `#${image.meta.ordinal}` : image.blob_hash, hash: image.blob_hash,
-            label: image.meta?.provenance?.cell_label ?? `#${image.meta?.ordinal}`, batch: rowKey, starred: Boolean(image.pinned),
-            width: image.meta?.result?.effective?.width ?? image.meta?.provenance?.width ?? 1,
-            height: image.meta?.result?.effective?.height ?? image.meta?.provenance?.height ?? 1,
-          } : {}),
-          ordinal: image.meta?.ordinal ?? null, blob_hash: image.blob_hash, pinned: Boolean(image.pinned),
-          created_ms: ms, call_node_id: row.call_node_id ?? null, task_id: row.task_id ?? null, date,
-          source: isChat ? "chat" : "studio", provenance: imageDisplay(image.meta?.provenance ?? {}),
-        })
-        dateGroups[date] = (dateGroups[date] ?? 0) + 1
-      }
-      listCursor = afterRowCursor
-      skipRowKey = null
-    }
-    if (lastPage) break
-    if (!rows.length) {
-      if (page.next) listCursor = page.next
-      else break
-    }
-    if (pageIdx === 15) {
-      hasMore = true
-      resumeCursor = { c: condHash, list: listCursor, row_key: null, seen: [] }
-    }
-  }
-  const nextCursor = hasMore && resumeCursor ? JSON.stringify(resumeCursor) : null
-  return { rev: studioIndexRev(), total: items.length, date_groups: dateGroups, items, next_cursor: nextCursor, has_more: hasMore }
+  const labels = { label: "Name", trigger_words: "Trigger words", model: "Model",
+    recommended_scale: "Suggested scale", default_scale: "My usual scale" }
+  const items = entries.flatMap(entry => entry.fields.map(f => ({
+    key: `${entry.id}:${f.field}`, label: labels[f.field], adapter: entry.file,
+    previous_value: f.will_fill ? String(f.current === "" || f.current == null ? "(empty)" : f.current) : "",
+    value: String((f.will_fill ? f.suggested : f.current) ?? ""), badge: f.will_fill ? "Fill" : "Keep",
+  })))
+  return { rev: studioIndexRev(), entries, items, fill_count: fillCount }
 }
 
 function* queryTool(args) {

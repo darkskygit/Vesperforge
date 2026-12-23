@@ -1,11 +1,3 @@
-let olderGallery = null
-let galleryFilters = { kept: false, recipe: "", model: "", query: "", adapter: "" }
-const gallerySelection = new Map()
-const galleryDismissed = new Set()
-
-function galleryFiltersActive(filters) {
-  return Boolean(filters.kept || filters.recipe || filters.model || filters.query || filters.adapter)
-}
 function safeFileName(raw) {
   if (typeof raw !== "string" || !raw.trim()) return ""
   try { return fileName(raw) } catch { return raw.trim() }
@@ -29,12 +21,15 @@ function imageMatchesQuery(image, query, data = null) {
   const q = (query ?? "").trim().toLowerCase()
   if (!q) return true
   const meta = image.meta ?? image
+  if (/^#(?:[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)$/.test(q))
+    return String(meta.ordinal) === q.slice(1).replace(/,/g, "")
   const prov = meta?.provenance ?? {}
   const effective = meta?.result?.effective ?? {}
   const saved = prov.frozen_request ?? {}
   const haystack = [
     effective.prompt, saved.prompt, effective.negative_prompt, saved.negative_prompt,
     prov.recipe_name, prov.cell_label, effective.model, saved.model,
+    ...(prov.sources ?? []).filter(source => source.route?.startsWith("block:")).map(source => source.label),
     ...imageAdapters(image).flatMap(item => [item.file, item.name]),
     ...imageSubjectTokens(image, data),
   ].filter(Boolean).join("\n").toLowerCase()
@@ -49,31 +44,52 @@ function dismissedIdsFrom(data) {
   const ids = data?.workbench?.gallery_dismissed?.value?.ids
   return Array.isArray(ids) ? ids.filter(isDismissKey) : []
 }
-function syncDismissed(data) {
-  galleryDismissed.clear()
-  for (const id of dismissedIdsFrom(data)) galleryDismissed.add(id)
-}
-function withDismissed(state) {
-  return galleryDismissed.size ? { ...state, dismissed_keys: `|${[...galleryDismissed].join("|")}|` } : state
+function* publishDismissed(data) {
+  const ids = dismissedIdsFrom(data)
+  yield rpc("state.publish", { entity_id: "dismissed", state: { keys: `|${ids.join("|")}|` } })
 }
 
-function* publishGallerySelection() {
-  const images = [...gallerySelection.values()]
-  const isProtected = images.some(image => image.pinned)
-  const hints = []
-  if (isProtected) hints.push("Kept images cannot be deleted. Unkeep them first.")
-  if (images.length > 4) hints.push("Discuss and compare take up to 4 images.")
-  if (images.length > MAX_IMAGES) hints.push("Upscale takes up to 16 images.")
-  yield rpc("state.publish", { entity_id: "gallery_selection", state: {
-    ordinals: images.map(image => image.ordinal),
-    refs: images.map(image => `#${image.ordinal}`),
-    ordinal_keys: `|${images.map(image => image.ordinal).join("|")}|`,
-    ordinals_text: images.map(image => `#${image.ordinal}`).join(" "),
-    hashes: images.map(image => image.blob_hash),
-    labels: images.map(image => image.provenance?.cell_label ? `${image.label} / ${image.provenance.cell_label}` : image.label),
-    protected: isProtected,
-    note: hints.join(" "),
-  } })
+function* dismissGalleryFailure(data, value, caller) {
+  if (!isDismissKey(value)) fail("Receipt id must be a non-empty id up to 64 chars without '|'")
+  const ids = dismissedIdsFrom(data).filter(id => id !== value)
+  const mutation = new Mutation(data)
+  mutation.set("workbench", "gallery_dismissed", { schema: 1, ids: [...ids, value].slice(-64) })
+  yield* commit(mutation, { lines: ["Dismissed"] }, caller, false)
+  yield* publishDismissed(data)
+  return { content: "Dismissed" }
+}
+
+function galleryImageKey(row, image, index) {
+  if (image.meta?.ordinal != null) return `#${image.meta.ordinal}`
+  return `${row.task_id ?? `node:${row.call_node_id}`}:${index}:${image.blob_hash}`
+}
+
+function imageDimensions(image) {
+  const meta = image.meta ?? image
+  const effective = meta.result?.effective ?? {}
+  const width = image.width ?? effective.width ?? meta.result?.width ?? meta.provenance?.width
+  const height = image.height ?? effective.height ?? meta.result?.height ?? meta.provenance?.height
+  return Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0
+    ? { width, height } : { width: 4, height: 3 }
+}
+
+function galleryItem(row, image, id, date) {
+  const ordinal = image.meta?.ordinal ?? null
+  const provenance = imageDisplay(image.meta?.provenance ?? {})
+  return {
+    id, key: id, ref: ordinal == null ? image.blob_hash : id, label: provenance.cell_label ?? (ordinal == null ? "Image" : id),
+    hash: image.blob_hash, batch: row.task_id ? `task:${row.task_id}` : `node:${row.call_node_id}`,
+    starred: Boolean(image.pinned), ...imageDimensions(image),
+    ordinal, date, source: row.session_uid && !row.task_id ? "chat" : "studio", provenance,
+  }
+}
+
+function imagePromptSegments(text, report, channel, limit) {
+  const display = clipText(text, limit)
+  if (!display) return []
+  const entry = { id: channel, text: display, channel, byte_start: 0, byte_end: utf8Size(display) }
+  annotateKeptByteLen([entry], report)
+  return [{ ...entry, muted: entry.truncated }]
 }
 
 const DISPLAY_FIELDS = ["group", "group_meta", "cell_label", "recipe_name", "derivation", "upscale_scale"]
@@ -96,120 +112,6 @@ function clipText(value, limit = 96) {
   }
   return `${value.slice(0, end)}…`
 }
-function galleryAttachment(image, row) {
-  const { ordinal, result = {}, provenance = {} } = image.meta ?? {}
-  return { ...image, receipt: {
-    call_node_id: row.call_node_id ?? null, task_id: row.task_id ?? null, session_uid: row.session_uid ?? null, branch_id: row.branch_id ?? null,
-    summary: { session_title: row.summary?.session_title ?? null },
-  }, meta: { ordinal, result: { seed: result?.seed, width: result?.width, height: result?.height,
-    effective: { model: result?.effective?.model } }, provenance: imageDisplay(provenance ?? {}) } }
-}
-
-function* galleryPage(cursor, filters = galleryFilters, liveCount = null) {
-  const limit = 16
-  if (cursor && (!Number.isSafeInteger(cursor.before_ms) || (!Number.isSafeInteger(cursor.before_node_id) && typeof cursor.before_task_id !== "string"))) {
-    fail("The gallery cursor is unavailable")
-  }
-  const { kept, recipe, model, query, adapter } = filters
-  const active = galleryFiltersActive(filters)
-  const queryData = query ? yield* assets(["recipes", "blocks", "slots", "adapters", "subjects"]) : null
-  let state = { ...filters, images: [], next: null }
-  // Search a bounded window even when a filter matches no recent receipts.
-  scan: for (let page = 0; page < 16; page++) {
-    const { receipts, next: rest = null } = yield rpc("receipts.list", {
-      ...cursor, with_attachments: true, include_global: true, pinned_only: kept, limit, summary: !(recipe || model || query || adapter),
-    })
-    const last = !rest && receipts.length < limit
-    for (const [index, row] of receipts.entries()) {
-      const end = index === receipts.length - 1
-      const next = end && rest || (row.task_id
-        ? { before_ms: row.created_ms, before_task_id: row.task_id }
-        : { before_ms: row.created_ms, before_node_id: row.call_node_id })
-      const matches = row.attachments.map(hydrateImage).filter(image => image.mime.startsWith("image/") &&
-        (!recipe || image.meta?.provenance?.recipe_id === recipe) &&
-        (!model || (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) === model) &&
-        imageMatchesAdapter(image, adapter) &&
-        imageMatchesQuery(image, query, queryData))
-      const batch = [...state.images, ...matches.map(image => galleryAttachment(image, row))]
-      if (state.images.length && utf8Size(JSON.stringify({ ...state, images: batch, next })) > 64 * 1024) break scan
-      cursor = next
-      state = { ...state, images: batch, next: last && end ? null : next }
-    }
-    if (last) {
-      state.next = null
-      break
-    }
-    if (state.images.length || !active || (kept && !recipe && !model && !query && !adapter)) break
-  }
-  if (liveCount != null) {
-    state.live_count = liveCount
-    state.total_count = liveCount + state.images.length
-  }
-  state = withDismissed(state)
-  yield rpc("state.publish", { entity_id: "gallery", state })
-  olderGallery = state
-  const count = state.images.length
-  return { content: count ? `Loaded ${count} images` : "No images found" }
-}
-
-function* editGallery(args, caller = "ui") {
-  if (args.op === "gallery_dismiss") {
-    const raw = typeof args.value === "string" ? args.value.trim() : args.value
-    const id = typeof raw === "string"
-      ? (isDismissKey(raw) ? raw : fail("Receipt id must be a non-empty id up to 64 chars without '|'"))
-      : integer(raw, 1, Number.MAX_SAFE_INTEGER, "Receipt id")
-    yield* withCasRetry(function* (data) {
-      const ids = dismissedIdsFrom(data).filter(existing => existing !== id)
-      ids.push(id)
-      const trimmed = ids.slice(-64)
-      const mutation = new Mutation(data)
-      mutation.set("workbench", "gallery_dismissed", { schema: 1, ids: trimmed })
-      yield* commit(mutation, { lines: ["Dismissed"] }, caller, false)
-      syncDismissed(data)
-      const state = withDismissed(olderGallery ?? galleryFilters)
-      if (olderGallery) olderGallery = state
-      yield rpc("state.publish", { entity_id: "gallery", state })
-      return { content: "Dismissed" }
-    })
-    return { content: "Dismissed" }
-  }
-  if (args.op === "gallery_more") {
-    if (!args.value) fail("The gallery cursor is unavailable")
-    const count = args.count == null ? null : integer(args.count, 0, 1024, "Recent image count")
-    return yield* galleryPage(args.value, galleryFilters, count)
-  }
-  if (args.op === "gallery_filter") {
-    if (!(args.field === "kept" && typeof args.value === "boolean"
-      || ["recipe", "model", "query", "adapter"].includes(args.field) && typeof args.value === "string")) fail("Choose a gallery filter")
-    const filters = { ...galleryFilters, [args.field]: args.value }
-    let reply
-    if (galleryFiltersActive(filters)) reply = yield* galleryPage(null, filters)
-    else {
-      yield rpc("state.publish", { entity_id: "gallery", state: withDismissed(filters) })
-      olderGallery = null
-      reply = { content: "Showing all images" }
-    }
-    galleryFilters = filters
-    gallerySelection.clear()
-    yield* publishGallerySelection()
-    return reply
-  }
-  if (args.op === "gallery_clear") {
-    gallerySelection.clear()
-  } else if (args.op === "gallery_select") {
-    const ordinal = integer(args.value, 1, Number.MAX_SAFE_INTEGER, "Image number")
-    if (gallerySelection.has(ordinal)) gallerySelection.delete(ordinal)
-    else {
-      if (gallerySelection.size === 64) fail("Select up to 64 images")
-      const image = yield* lookupImage(`#${ordinal}`, imageScope("ui"))
-      if (!image.mime.startsWith("image/")) fail("Select an image")
-      gallerySelection.set(ordinal, image)
-    }
-  } else fail("Choose a gallery action")
-  yield* publishGallerySelection()
-  return { content: `${gallerySelection.size} selected` }
-}
-
 function* workbenchProjection(data, catalog) {
   const recipe = activeRecipe(data)
   const draft = stageFor(data)
@@ -311,37 +213,25 @@ function* workbenchProjection(data, catalog) {
     compare_chips: compare.chips,
     adapter_summary_parts: adaptersSummary(resolved.adapters, adaptersModified),
     fixed_message: controls.fixed_steps == null ? null : `Fixed at ${controls.fixed_steps} steps`,
+    library_filters: [["", "All"], ["needs_info", "Needs info"], ["unused", "Unused"], ["file_missing", "File missing"], ["unregistered", "Unregistered"]].map(([value, label]) => ({ value, label })),
     summary, issues, ready: report.valid && !catalog.error,
     generate_label: `Generate${length > 1 ? ` ${length}` : ""}`, primary_issue: issues[0] ?? null,
   }
 }
-let adapterSearchState = { detail: "", files: "" }
-function* publishAdapterSearch(data, catalog, opts = {}) {
-  const scope = opts.scope ?? null
-  if (scope && Object.prototype.hasOwnProperty.call(adapterSearchState, scope) && opts.query != null) {
-    adapterSearchState = { ...adapterSearchState, [scope]: typeof opts.query === "string" ? opts.query : "" }
-  }
-  const files = adapterFiles(data, catalog)
-  const detailModel = shownDetail?.target === "recipe" ? (data.recipes[shownDetail.path]?.value?.model ?? null) : null
-  const state = {
-    detail: searchAdapters(files, adapterSearchState.detail, detailModel, "detail"),
-    files: searchAdapters(files, adapterSearchState.files, null, "files"),
-  }
-  yield rpc("state.publish", { entity_id: "adapter_search", state })
-  return scope ? state[scope] : state
-}
 function changeText(payload) {
   return (payload.diff_lines ?? []).filter(line => !line.startsWith("~ ")).join("\n").replaceAll(" · ", ": ")
 }
-
 function* refreshViews() {
   const data = yield* assets()
   const catalog = yield* imageCatalog(true)
   const workbench = yield* workbenchProjection(data, catalog)
   yield rpc("state.publish", { entity_id: "workbench", state: workbench })
-  yield rpc("state.publish", { entity_id: "pickers", state: pickersProjection(data, catalog) })
-  yield rpc("state.publish", { entity_id: "library", state: libraryProjection(data, catalog) })
-  yield* publishAdapterSearch(data, catalog)
+  yield rpc("state.publish", { entity_id: "counts", state: {
+    recipes: Object.keys(data.recipes).length, parts: Object.keys(data.blocks).length,
+    slots: Object.values(data.slots).filter(doc => doc.value.shared).length,
+    adapters: adapterFiles(data, catalog).length, models: models(catalog).length,
+    subjects: Object.keys(data.subjects).length,
+  } })
   const records = yield* readRecords()
   const undone = new Set(records.filter(row => row.payload.type === "undone").map(row => row.payload.undone_of))
   const changes = records.filter(row => row.payload.type === "change").map(row => ({
@@ -350,12 +240,7 @@ function* refreshViews() {
     undo_available: !row.payload.undo_unavailable && !undone.has(row.id), undone: undone.has(row.id),
   }))
   yield rpc("state.publish", { entity_id: "changes", state: changes })
-  syncDismissed(data)
-  if (galleryDismissed.size > 0) {
-    const state = withDismissed(olderGallery ?? galleryFilters)
-    if (olderGallery) olderGallery = state
-    yield rpc("state.publish", { entity_id: "gallery", state })
-  }
+  yield* publishDismissed(data)
   if (!autoSelect && shownDetail) {
     try { yield* detail(data, shownDetail, catalog) } catch (error) {
       if (!isMissingAsset(error)) throw error
@@ -405,6 +290,15 @@ let adapterLookup = null
 
 function* detail(data, args, catalog) {
   const { target, path } = args
+  if (target === "model") {
+    catalog ??= yield* imageCatalog(true)
+    const model = models(catalog).find(model => model.id === path)
+    if (!model) fail("Model is unavailable")
+    shownDetail = { target, path }
+    autoSelect = false
+    yield rpc("state.publish", { entity_id: "detail", state: { target, path, title: modelLabel(model), route: `model:${path}` } })
+    return { content: modelLabel(model) }
+  }
   if (target !== "adapter" && target !== "image") adapterLookup = null
   let value
   if (target === "image") {
@@ -431,8 +325,9 @@ function* detail(data, args, catalog) {
       label: `${row.name ?? row.path} × ${row.scale}`,
     }))
     const receipt = image.receipt ?? {}
-    const batch = receipt.attachments ?? []
-    const compareHashes = batch.length >= 2 ? batch.slice(0, 4).map(row => row.blob_hash) : []
+    const batch = (receipt.attachments ?? []).slice(0, 4)
+    const compareHashes = batch.length >= 2 ? batch.map(row => row.blob_hash) : []
+    const viewerIndex = batch.findIndex(row => image.ordinal == null ? row.blob_hash === image.blob_hash : row.meta?.ordinal === image.ordinal)
     const sessionTitle = receipt.summary?.session_title || "New session"
     const promptText = saved.prompt ?? originReq.prompt ?? ""
     const negText = saved.negative_prompt ?? originReq.negative_prompt ?? ""
@@ -443,13 +338,23 @@ function* detail(data, args, catalog) {
     value = {
       ...shown,
       rows: imageRows(data, image), frozen: frozenProjection(data, image),
+      stage: [{ id: path, hash: image.blob_hash, label: image.label, ...imageDimensions(image) }],
+      navigation: args.filters ? yield* galleryNeighbors(data, args.filters, path) : null,
+      changed_since: computeChangedSince(data, catalog, image).map((row, index) => ({
+        key: String(index), label: row.label, previous_value: row.was == null ? "" : clipText(String(row.was), 256),
+        value: row.now == null ? ({ deleted: "Deleted", file_missing: "File missing" }[row.status] ?? "") : clipText(String(row.now), 256),
+        badge: row.field.replaceAll("_", " "),
+      })),
+      prompt_segments: imagePromptSegments(promptText, image.result, "positive", 12 * 1024),
+      negative_segments: imagePromptSegments(negText, image.result, "negative", 4 * 1024),
       replay_note: notes.join("\n"),
       ref: image.ordinal != null ? `#${image.ordinal}` : image.blob_hash,
       title: image.ordinal != null ? `#${image.ordinal}` : "",
       recipe_name: provenance.recipe_name ?? "Image",
-      summary_badge: `${image.ordinal != null ? `#${image.ordinal}` : ""}${upscale ? ` / ${scale}×` : ""}`,
-      is_upscale: upscale,
+      is_upscale: upscale, continued_from: provenance.derivation === "continue" && provenance.parent_ordinal ? `#${provenance.parent_ordinal}` : null,
       upscale_scale: scale,
+      retry_upscale: !upscale && provenance.retry_upscale ? { image: path, ...provenance.retry_upscale } : null,
+      viewer_index: viewerIndex,
       footer_summary: upscale && !(parentAvailable && settingsAvailable) ? "Original image unavailable" : "",
       session_title: sessionTitle,
       call_node_id: receipt.call_node_id ?? null,
@@ -475,7 +380,6 @@ function* detail(data, args, catalog) {
       compare_hashes: compareHashes,
       ...imageDetailLayout(provenance),
     }
-    value = capLists(value, [["frozen"], ["rows"]], () => false, 48 * 1024)
     shownImageState = value
   } else if (target === "subject") {
     catalog ??= yield* imageCatalog(true)
@@ -583,6 +487,107 @@ function* detail(data, args, catalog) {
     }
   }
   yield rpc("state.publish", { entity_id: target === "image" ? "image" : "detail", state: value })
-  if (target === "recipe" || target === "item" || target === "block") yield* publishAdapterSearch(data, catalog ?? (yield* imageCatalog(true)))
   return { content: value.label }
+}
+
+function* galleryNeighbors(data, filters, ref) {
+  let prev = null
+  let cursor = null
+  let reached = false
+  do {
+    const page = yield* queryGallery(data, { ...filters, op: "gallery", cursor, limit: 100 })
+    for (const row of page.items) {
+      if (reached) return { prev, next: row.ref, filters }
+      if (row.ref === ref) reached = true
+      else prev = row.ref
+    }
+    cursor = page.next_cursor
+  } while (cursor)
+  return reached ? { prev, filters } : null
+}
+
+function decodeGalleryCursor(raw, expectedCond) {
+  let c
+  try { c = typeof raw === "string" ? JSON.parse(raw) : raw } catch { fail("Invalid gallery cursor") }
+  const list = c?.list
+  const validList = list && typeof list === "object"
+    && Number.isSafeInteger(list.before_ms)
+    && (Number.isSafeInteger(list.before_node_id) || typeof list.before_task_id === "string")
+  if (!c || c.c !== expectedCond || !validList || !Array.isArray(c.seen)) {
+    fail("Gallery cursor expired or does not match current filter")
+  }
+  return c
+}
+
+function* queryGallery(data, args) {
+  const limit = integer(args.limit ?? 50, 1, 200, "Gallery limit")
+  const q = queryText(args)
+  const condHash = JSON.stringify([Boolean(args.kept), args.source, args.recipe, args.model, args.adapter, args.subject, q])
+  const parsed = args.cursor ? decodeGalleryCursor(args.cursor, condHash) : null
+  const summary = !(args.recipe || args.model || queryText(args) || args.adapter || args.subject)
+  const items = args.cursor || args.kept || args.source === "chat" || !summary ? [] : pendingStrip(args.tasks)
+  const anchorOrdinal = Number(String(args.anchor_item_key ?? "").slice(1)) || null
+  const anchor = args.cursor ? null : args.anchor_item_key
+  let anchorReached = !anchor
+  let found = parsed?.total ?? 0
+  let listCursor = parsed ? parsed.list : {}
+  let skipRowKey = parsed?.row_key ?? null
+  const returned = parsed?.seen ?? []
+  let resumeCursor = null
+  scan: for (let pageIdx = 0; pageIdx < 16; pageIdx++) {
+    const page = yield rpc("receipts.list", {
+      with_attachments: true, include_global: true, pinned_only: Boolean(args.kept), limit: 64, summary, ...listCursor,
+    })
+    const rows = page.receipts ?? []
+    const lastPage = !page.next && rows.length < 64
+    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+      const row = rows[rIdx]
+      const isTask = Boolean(row.task_id)
+      const rowKey = isTask ? `task:${row.task_id}` : `node:${row.call_node_id}`
+      const position = receiptPosition(row)
+      const afterRowCursor = rIdx === rows.length - 1 && page.next ? page.next : position
+      const rowStartList = rIdx === 0 && listCursor.after_slot != null ? listCursor
+        : isTask ? { ...position, after_slot: "" } : { ...position, before_node_id: row.call_node_id + 1 }
+      // Images are known by number, so a page resumes at the right one after an earlier image leaves the list.
+      const seen = skipRowKey === rowKey ? [...returned] : []
+      const isChat = !isTask && Boolean(row.session_uid)
+      if ((args.source === "chat" && !isChat) || (args.source === "studio" && isChat)) {
+        listCursor = afterRowCursor
+        skipRowKey = null
+        continue
+      }
+      for (const [index, raw] of (row.attachments ?? []).entries()) {
+        if (!raw.mime?.startsWith("image/")) continue
+        const image = hydrateImage(raw)
+        const imageKey = galleryImageKey(row, image, index)
+        if (seen.includes(imageKey)) continue
+        if (args.recipe && image.meta?.provenance?.recipe_id !== args.recipe) continue
+        if (args.model && (image.meta?.result?.effective?.model ?? image.meta?.provenance?.frozen_request?.model) !== args.model) continue
+        if (args.subject && !imageSubjectTokens(image, data, true).has(args.subject)) continue
+        if (!imageMatchesAdapter(image, args.adapter) || !imageMatchesQuery(image, q, data)) continue
+        if (imageKey === anchor || (anchorOrdinal && image.meta?.ordinal < anchorOrdinal)) anchorReached = true
+        if (found - (parsed?.total ?? 0) >= limit && (anchorReached || items.length >= 200)) {
+          resumeCursor = { c: condHash, list: rowStartList, row_key: rowKey, seen }
+          break scan
+        }
+        seen.push(imageKey)
+        const ms = row.created_ms ?? 0
+        const date = new Date(ms).toISOString().slice(0, 10)
+        items.push(galleryItem(row, image, imageKey, date))
+        found++
+      }
+      listCursor = afterRowCursor
+      skipRowKey = null
+    }
+    if (lastPage) break
+    if (!rows.length) {
+      if (page.next) listCursor = page.next
+      else break
+    }
+    if (pageIdx === 15) {
+      resumeCursor = { c: condHash, list: listCursor, row_key: null, seen: [] }
+    }
+  }
+  const nextCursor = resumeCursor ? JSON.stringify({ ...resumeCursor, total: found }) : null
+  return { rev: studioIndexRev(), total: found, items, next_cursor: nextCursor, has_more: Boolean(nextCursor) }
 }

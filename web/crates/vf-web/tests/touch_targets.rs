@@ -325,7 +325,7 @@ fn pg8_coarse_pointer_targets() {
             "active-process-popover" => &["proc:locate", "proc:stop", "proc:stop_all"],
             "model-menu-3-states" => &["composer:select_model", "composer:select_effort"],
             "plugin-view-studio-gallery" => &["view:button"],
-            "plugin-view-studio-image" => &["view:image", "global:back", "global:return"],
+            "plugin-view-studio-image" => &["view:stage_image", "view:stage_button", "global:back", "global:return"],
             "global-draft-replaced" => &["toast:action", "toast:dismiss"],
             "global-rail-safe" | "global-settings-empty" => &["global:settings"],
             "global-page-return" => &["global:return", "view:compose_new"],
@@ -395,7 +395,7 @@ fn pg8_coarse_pointer_targets() {
                 if !regions.iter().any(|hit| {
                     let visible = hit.rect.intersect(viewport);
                     hit.action == *action
-                        && hit.cursor == CursorKind::Pointer
+                        && (hit.cursor == CursorKind::Pointer || hit.action == "view:stage_image")
                         && visible.w > 0.0
                         && visible.h > 0.0
                 }) {

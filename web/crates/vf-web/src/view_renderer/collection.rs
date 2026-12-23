@@ -42,7 +42,11 @@ impl Draw<'_, '_> {
         let can_select = cache.can_select(&plan);
         let selected = cache.selected.len();
         let selectable = !selection_bar.is_empty() || selection_id.is_some();
-        let batch = (selected > 0 && !selection_bar.is_empty()).then(|| json!({"keys":cache.selected[..]}));
+        let batch = (selected > 0 && !selection_bar.is_empty()).then(|| {
+            let hashes: Vec<_> = cache.selected.iter().filter_map(|key| cache.entries[*cache.indices.get(key)?].item.as_ref()?["hash"].as_str())
+                .filter(|hash| !hash.trim().is_empty()).collect();
+            json!({"keys":cache.selected[..], "hashes":hashes})
+        });
         let note = collection_note(cache);
         let gutter = if selection_bar.is_empty() { 0.0 } else if self.touch() { 44.0 } else { 30.0 };
         let expanded_rect = Rect { x: rect.x + gutter + 8.0, w: (rect.w - gutter - 8.0).max(0.0), ..rect };
@@ -198,7 +202,7 @@ impl Draw<'_, '_> {
             page: self.page, pal: self.pal, measure: self.measure, doc: Arc::clone(&self.doc), local: self.local,
             instance: self.instance.clone(), body: self.body, page_body: self.page_body, menu: None, title: self.title.clone(),
             picker: None, item_title: None, plugin_title: self.plugin_title, in_scroll_column: self.in_scroll_column,
-            canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, compact_stage: self.compact_stage,
+            canvas: self.canvas, queries: None, collection_row: None, query_sidebar: false, compact_stage: self.compact_stage, solo_stage: false,
         };
         nodes.iter().enumerate().fold(0.0, |height, (i, node)|
             height + draw.node(node, Rect { y: rect.y + height, h: 32.0, ..rect }, &format!("{id}/{i}"), Some(item), metrics))

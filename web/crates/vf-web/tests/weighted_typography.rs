@@ -213,13 +213,6 @@ const EXEMPTIONS: &[Exemption] = &[
         reason: "view_renderer.rs:1034 section_bar metrics.label fixed column alignment (clamps to 12px)",
     },
     // Intentional host ellipsis on narrow 390px titles
-    Exemption {
-        kind: ExemptionKind::IntentionalEllipsis,
-        scene: "*",
-        viewport_w: 390,
-        text: "Winter Portraits",
-        reason: "ui/row.rs:253 narrow 390px header title relies on host max_width ellipsis",
-    },
 ];
 
 struct ScaledWeightMeasurer {
@@ -1009,7 +1002,7 @@ fn weighted_typography_all_scenes_ab_invariants() {
     });
 
     let scenes = DEMO_SCENES.len() + CLICK_SUBSTATES.len();
-    assert_eq!(scenes, 318);
+    assert_eq!(scenes, 324);
     let elapsed = start.elapsed();
     eprintln!(
         "weighted_typography: {scenes} scenes x 3 viewports x 2 measurers = {} frames in {:.3}s",

@@ -209,7 +209,7 @@ fn a_gallery_heading_stays_on_top_until_the_next_one_pushes_it() {
 
 fn batch(call: &str) -> Value {
     let actions = ["Compare", "Export sheet", "Move to folder", "Remove"].map(|label| json!({"kind":"button","label":label,
-        "action":{"kind":"invoke","tool":call,"args":"object(\"keys\", $item.keys)"}}));
+        "action":{"kind":"invoke","tool":call,"args":"object(\"keys\", $item.keys, \"hashes\", $item.hashes)"}}));
     json!({"selection_bar":actions})
 }
 
@@ -229,20 +229,27 @@ fn refresh(app: &mut VfWebApp) {
 
 #[test]
 fn a_batch_call_sends_rows_in_list_order_and_keeps_them_until_it_succeeds() {
-    let mut app = loaded(batch("compare"), false, SIZE, rows((0..2_000).rev()));
+    let mut records = rows((0..2_000).rev());
+    records[1990]["hash"] = json!("");
+    let mut app = loaded(batch("compare"), false, SIZE, records);
     for key in ["r1", "r10", "r9"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
     let sent = |app: &mut VfWebApp| call(click(app, SIZE, "view:button", "s0/0/selection/0"));
     for (status, payload) in [(409, json!({"code":"confirm_required","reason":"Always asks"})), (500, json!({"message":"Busy"}))] {
         let (op, args, _) = sent(&mut app);
+        assert_eq!(args["hashes"], json!([format!("{:064x}", 10), format!("{:064x}", 1)]));
         assert_eq!((&args["keys"], selected(&app).len()), (&json!(["r10", "r9", "r1"]), 3), "the call is still on its way");
+        app.page_frame.narrow_detail = true;
         settle(&mut app, &op, status, payload);
+        assert!(app.page_interaction.detail_back.is_none());
         app.handle_hit_action("view:cancel", "", &mut Vec::new());
         assert_eq!(selected(&app).len(), 3, "a canceled or failed call keeps the rows: {status}");
     }
     let (op, ..) = sent(&mut app);
     frame(&mut app, SIZE);
     app.toggle_query_selection("s0/0/row/r2");
+    app.page_frame.narrow_detail = true;
     settle(&mut app, &op, 200, json!({"content":"ok"}));
+    assert!(app.page_interaction.detail_back.take().is_some());
     assert_eq!(selected(&app), ["r2"], "a row picked during the call stays");
     app.toggle_query_selection("s0/0/row/r2");
     for (row, shift) in [(1_999, false), (0, true), (5, false)] { app.select_query_pointer(&format!("s0/0/row/r{row}"), shift); }
@@ -272,6 +279,18 @@ fn a_batch_call_sends_rows_in_list_order_and_keeps_them_until_it_succeeds() {
     frame(&mut app, SIZE);
     app.toggle_query_selection("s0/0/row/r4");
     assert_eq!(selected(&app), ["r5", "r4", "r2"]);
+}
+
+#[test]
+fn a_picker_opens_from_a_narrow_section_overflow() {
+    let mut actions = vec![json!({"kind":"button","label":"Choose a long description","action":set("opened")}); 3];
+    actions.push(json!({"kind":"picker","trigger":"button","selected_label":"Browse","query":{"tool":"lookup"},"on_select":set("opened")}));
+    let size = (390.0, 844.0);
+    let mut app = catalog(json!([{"kind":"section","actions":actions}]), true);
+    click(&mut app, size, "view:menu", "s0/more");
+    click(&mut app, size, "view:picker", "s0/more/a3");
+    let (scene, query) = frame(&mut app, size);
+    assert!(query.is_some() && scene.hit_regions.iter().any(|hit| hit.action == "view:picker_close"));
 }
 
 #[test]
@@ -384,9 +403,10 @@ fn arrow_keys_step_a_stage_that_shows_an_image_and_follow_a_click_on_it() {
     let key = |app: &mut VfWebApp, key: &str| { frame(app, size); app.route_key_down(false, false, false, false, key.into(), "", "main"); };
     for (images, menu, name, value) in [(vec![], None, "ArrowRight", Value::Null), (rows([1]), None, "ArrowRight", json!("next")),
         (rows([1]), None, "ArrowLeft", json!("prev")), (rows([1]), Some("menu".to_owned()), "ArrowRight", Value::Null)] {
-        let mut app = page(json!({}), json!(images));
+        let mut app = page(json!({}), if images.is_empty() { Value::Null } else { json!(images) });
         app.page_interaction.menu = menu;
         key(&mut app, name);
+        if images.is_empty() { assert!(app.page_frame.stage_steps.is_empty()); }
         assert_eq!((local(&app, "opened"), local(&app, "step")), (&Value::Null, &value), "{name}");
     }
     for part in ["view:stage_image", "view:stage_button"] {

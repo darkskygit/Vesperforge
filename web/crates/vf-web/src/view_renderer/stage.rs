@@ -154,6 +154,7 @@ impl Draw<'_, '_> {
             images = data.as_array().into_iter().flatten().filter(|row| descriptor(row)).take(4).collect();
         }
         let count = images.len();
+        if selection_list.is_some() && count == 0 && data.is_null() { return 0.0; }
         let samples = *mode == StageMode::Samples;
         let stage_id = format!("{}/{id}", self.instance);
         // The compared images follow the selection, so no single image is current.
@@ -167,8 +168,13 @@ impl Draw<'_, '_> {
         let state = self.page.interaction.stages.get(&stage_id).unwrap_or(&default);
         let bar = if self.touch() { 44.0 } else { 32.0 };
         let toolbar = !samples && count > 0;
-        let natural = if self.compact_stage { (rect.w * 0.62).min(COMPACT_STAGE_H) } else { rect.w * 0.62 };
-        let height = natural.clamp(1.0, (self.body.h - bar - 24.0).max(1.0));
+        let available = (self.body.h - bar - 24.0).max(1.0);
+        let height = match (self.solo_stage, self.compact_stage) {
+            (true, false) => available,
+            (true, true) => (rect.w * 0.78).clamp(1.0, 300.0).min(available),
+            (false, true) => (rect.w * 0.62).clamp(1.0, COMPACT_STAGE_H).min(available),
+            (false, false) => (rect.w * 0.62).clamp(1.0, available),
+        };
         let area = Rect { y: rect.y + if toolbar { bar } else { 0.0 }, h: height, ..rect };
         let wipe = !samples && count == 2 && state.wipe;
         let clips = wipe_clips(area, state.split);

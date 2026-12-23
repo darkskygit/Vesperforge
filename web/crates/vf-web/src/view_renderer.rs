@@ -501,7 +501,7 @@ impl Page<'_> {
         frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
             scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, page_body: body, menu: None,
-            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false, compact_stage: false,
+            in_scroll_column: false, canvas: false, queries, picker: None, collection_row: None, query_sidebar: false, compact_stage: false, solo_stage: false,
             title, item_title: None, plugin_title,
         };
         if !matches!(spec.layout, vf_harness_proto::view::ViewLayout::Default) {
@@ -509,7 +509,7 @@ impl Page<'_> {
         }
         let mut sidebar = Rect { w: form_w.unwrap_or(body.w), ..body };
         let footer = spec.footer.as_ref().map(|footer| {
-            let height = sidebar.h.min(draw.footer_height(footer, 56.0));
+            let height = sidebar.h.min(draw.footer_height(footer, sidebar.w, 56.0));
             sidebar.h -= height;
             (footer, Rect { y: sidebar.bottom(), h: height, ..sidebar })
         });
@@ -792,6 +792,7 @@ struct Draw<'a, 'b> {
     collection_row: Option<bool>,
     query_sidebar: bool,
     compact_stage: bool,
+    solo_stage: bool,
 }
 
 impl Draw<'_, '_> {
@@ -1180,14 +1181,24 @@ impl Draw<'_, '_> {
         (x + w <= column.right()).then_some(Rect { x, w, ..row })
     }
 
-    /// The height of the copy row when a visible choice moves the footer controls to a second row.
-    fn footer_copy_height(&self, footer: &ViewFooter) -> Option<f32> {
-        footer.secondary.iter().any(|node| matches!(node, ViewNode::Choice { .. }) && self.visible(node, None))
-            .then(|| if self.touch() { 48.0 } else { 36.0 })
+    fn footer_rows(&self, footer: &ViewFooter, width: f32) -> (Option<f32>, bool) {
+        let copy = if self.touch() { 48.0 } else { 36.0 };
+        if let [second @ ViewNode::Button { .. }] = footer.secondary.as_slice()
+            && matches!(footer.primary.as_ref(), ViewNode::Button { .. })
+            && self.visible(&footer.primary, None) && self.visible(second, None)
+            && footer.issue_action.is_none()
+        {
+            let minimum = if self.touch() { 44.0 } else { 24.0 };
+            let need = self.footer_control_width(&footer.primary).max(minimum) + self.footer_control_width(second).max(minimum) + 44.0;
+            return ((need + 76.0 > width).then_some(copy), need > width);
+        }
+        (footer.secondary.iter().any(|node| matches!(node, ViewNode::Choice { .. }) && self.visible(node, None))
+            .then_some(copy), false)
     }
 
-    fn footer_height(&self, footer: &ViewFooter, single_row: f32) -> f32 {
-        self.footer_copy_height(footer).map_or(single_row, |copy| copy + 48.0)
+    fn footer_height(&self, footer: &ViewFooter, width: f32, single_row: f32) -> f32 {
+        let (copy, stack) = self.footer_rows(footer, width);
+        copy.map_or(single_row, |copy| copy + if stack { 96.0 } else { 48.0 })
     }
 
     fn footer_control_width(&self, node: &ViewNode) -> f32 {
@@ -1204,7 +1215,7 @@ impl Draw<'_, '_> {
         let touch = self.touch();
         let h = if touch { 44.0 } else { 32.0 };
         let pad = 16.0;
-        let copy_h = self.footer_copy_height(footer);
+        let (copy_h, stack) = self.footer_rows(footer, rect.w);
         let row = copy_h.map_or(rect, |top| Rect { y: rect.y + top, h: (rect.h - top).max(0.0), ..rect });
         let controls: Vec<_> = std::iter::once(("footer/primary".to_owned(), footer.primary.as_ref()))
             .chain(footer.secondary.iter().enumerate().map(|(i, node)| (format!("footer/secondary/{i}"), node)))
@@ -1218,7 +1229,12 @@ impl Draw<'_, '_> {
         let copy_min = if copy_h.is_some() { 0.0 } else { 76.0 };
         let room = rect.w - 2.0 * pad - copy_min - controls.len() as f32 * (minimum + 6.0);
         let scale = (room / extra.iter().sum::<f32>().max(1.0)).clamp(0.0, 1.0);
-        for ((id, control), width) in controls.into_iter().zip(widths) {
+        for (index, ((id, control), width)) in controls.into_iter().zip(widths).enumerate() {
+            if stack {
+                let lane = row.h * 0.5;
+                self.control(control, Rect::new(left, row.y + index as f32 * lane + (lane - h) * 0.5, (right - left).max(0.0), h), &id, None);
+                continue;
+            }
             let w = if scale < 1.0 { minimum + scale * (width - minimum) } else { width };
             let x = if copy_h.is_some() && id.starts_with("footer/secondary/") {
                 left += w + 6.0;
@@ -2265,6 +2281,12 @@ impl Draw<'_, '_> {
             menu == id || menu.strip_prefix(id).is_some_and(|tail| tail.starts_with('/')));
         let target = ui::row::page_control_target(rect, self.touch());
         let hit = ButtonHit { target: Some(target), ..ButtonHit::new("view:menu", id) };
+        if let Some(picker) = &self.page.interaction.picker
+            && let Some((key, node @ ViewNode::Picker { .. })) = controls.iter().find(|(key, _)| *key == picker.id)
+            && scroll_hit_visible(self.touch(), self.body, target)
+        {
+            self.picker = Some(picker::Picker { node: node.clone(), id: key.clone(), anchor: target, item: item.cloned() });
+        }
         let style = ButtonKind::Ghost.style().focused(self.page.interaction.focus.as_deref() == Some(id));
         if icon.is_some() && scroll_hit_visible(self.touch(), self.body, target) {
             ui::button::page_icon_button(self.scene, self.pal, rect, style, icon, hit, "More actions");
@@ -2340,7 +2362,7 @@ impl Draw<'_, '_> {
                 let lead = matches!(placement, ControlPlacement::Lead | ControlPlacement::LeadModified);
                 let tm = TypeRole::Ui.metrics();
                 let dropdown = if lead {
-                    crate::tokens::pointer_size(self.measure.measure_width(&selected, tm.size, false, FontWeight::Medium) + ui::chip::CHOICE_CHROME_WIDTH, touch)
+                    crate::tokens::pointer_size(self.measure.measure_width(&selected, tm.size, false, FontWeight::Medium) + ui::chip::CHOICE_CHROME_WIDTH, touch).ceil()
                 } else {
                     (self.measure.measure_width(&selected, tm.size, false, FontWeight::Regular) + ui::chip::CHOICE_CHROME_WIDTH).max(114.0)
                 };
@@ -4898,6 +4920,20 @@ mod tests {
                 app.handle_hit_action("view:menu", &id, &mut Vec::new());
             }
         }
+    }
+
+    #[test]
+    fn two_footer_buttons_keep_their_labels_when_each_needs_its_own_row() {
+        let button = |label| json!({"kind":"button","label":label,"action":{"kind":"set_local","key":"picked"}});
+        let labels = ["Apply my saved settings", "Apply these current settings"];
+        let view = serde_json::from_value(json!({"id":"example","title":"Example","spec":{"footer":{
+            "summary":"Settings","primary":button(labels[0]),"secondary":[button(labels[1])]},
+            "sections":[{"kind":"section","title":"Example"}]}})).unwrap();
+        let scene = draw_at_width(&mut VfWebApp::new(ThemeMode::Light, false), view, false, 300.0);
+        let first = payload_rect(&scene, "view:button", "footer/primary");
+        let second = payload_rect(&scene, "view:button", "footer/secondary/0");
+        assert!(first.bottom() <= second.y && first.h >= 44.0 && second.h >= 44.0);
+        assert!(labels.iter().all(|label| shows(&scene, label)));
     }
 
     #[test]

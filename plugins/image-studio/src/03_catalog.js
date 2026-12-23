@@ -38,6 +38,7 @@ function imageScope(caller, sessionUid = null) {
 function* lookupImageOptional(image, scope) {
   if (typeof image === "number") return yield* lookupImageOptional(`#${seed(image)}`, scope)
   if (typeof image !== "string") fail("Enter an image number or blob hash")
+  if (scope.include_global && /:[a-f\d]{64}$/i.test(image)) image = image.slice(-64)
   const ordinal = /^#([1-9]\d*)$/.exec(image)
   if (!ordinal && !/^[a-f\d]{64}$/i.test(image)) fail("Use an image number such as #1284 or a blob hash")
   const selector = ordinal ? { ordinal: seed(Number(ordinal[1])) } : { blob_hash: image.toLowerCase() }
@@ -102,21 +103,20 @@ function* lineageSource(image, scope) {
   if (!origin) fail("Original image is unavailable")
   return origin
 }
-function* imageCount(scope) {
-  let cursor = {}
-  let images = 0
-  for (;;) {
-    const page = yield rpc("receipts.list", { with_attachments: true, summary: true, limit: 64, ...scope, ...cursor })
-    const rows = page.receipts
-    images += rows.reduce((total, row) => total + row.attachments.filter(item => item.mime.startsWith("image/")).length, 0)
-    if (!page.next && rows.length < 64) return images
-    const last = rows[rows.length - 1]
-    cursor = page.next ?? (last.task_id
-      ? { before_ms: last.created_ms, before_task_id: last.task_id }
-      : { before_ms: last.created_ms, before_node_id: last.call_node_id })
-  }
+function receiptPosition(row) {
+  return { before_ms: row.created_ms, before_node_id: row.call_node_id ?? 0, before_task_id: row.task_id }
 }
 
+function* imageCount(scope) {
+  let cursor = {}
+  let count = 0
+  for (;;) {
+    const { receipts, next } = yield rpc("receipts.list", { with_attachments: true, summary: true, limit: 64, ...scope, ...cursor })
+    for (const row of receipts) for (const item of row.attachments) if (item.mime.startsWith("image/")) count++
+    if (!next && receipts.length < 64) return count
+    cursor = next ?? receiptPosition(receipts.at(-1))
+  }
+}
 function issueActions(note) {
   if (note.action === false) return { ...note, action: null }
   if (note.action) return note
@@ -194,32 +194,6 @@ function adapterFiles(data, catalog) {
   files.sort((a, b) => b.references - a.references || byText(a.label, b.label) || byText(a.file, b.file) || byText(a.model ?? "", b.model ?? ""))
   adapterFilesMemo.set(data, { catalog, files })
   return files
-}
-function searchAdapters(files, query, model, scope) {
-  const q = typeof query === "string" ? query.trim().toLowerCase() : ""
-  const picked = new Map()
-  if (scope !== "files") for (const row of files) {
-    if (model && row.model && row.model !== model || !row.on_disk && !row.registered) continue
-    const id = row.file || row.key
-    const previous = picked.get(id)
-    if (!previous || row.model === model && previous.model !== model) picked.set(id, row)
-  }
-  const pool = scope === "files" ? [...files].sort((a, b) => byText(a.file_title, b.file_title)) : [...picked.values()]
-  const matched = q ? pool.filter(row =>
-    [row.label, row.profile_label, row.file, row.file_title, row.model, row.trigger_words, ...(row.aliases ?? [])]
-      .some(field => typeof field === "string" && field.toLowerCase().includes(q)))
-    : pool
-  const items = matched.slice(0, 50).map(row => {
-    const item = {
-      file: row.file, route: row.route, label: row.profile_label ?? row.label,
-      on_disk: row.on_disk, model: row.model ?? null,
-    }
-    if (row.key !== row.file) item.key = row.key
-    if (row.file_title !== row.file) item.file_title = row.file_title
-    if (row.uses != null) item.uses = row.uses
-    return item
-  })
-  return { query: typeof query === "string" ? query : "", scope, total: matched.length, more: matched.length > 50, results: items }
 }
 function adapterRow(file, rowKind, fields) {
   return { file, key: `${file}:${rowKind}`, row_kind: rowKind, ...fields }
@@ -471,7 +445,6 @@ function reconcileSequence(input, asset, label, cleared) {
 function orderLines(data, nodes, asset) {
   return orderProjection(data, nodes, asset).map(row => `  ${row.label}${row.value ? `: ${row.value}` : ""}`)
 }
-// One edit of one detail field. A slot shown in every recipe needs None as its default, so that edit waits.
 function* editDetailField(data, args, caller) {
   const { target, field } = args
   detailErrors = null
@@ -510,7 +483,6 @@ function* editDetailField(data, args, caller) {
   return yield* saveTool(data, { target, path: saveAt, [target]: patch }, caller)
 }
 
-// Values the detail page reads that come from more than one asset.
 function detailExtras(data, catalog, value) {
   const groups = value.target === "subject"
     ? [["Recipes", "recipes"], ["Parts", "parts"], ["Shared slots", "slots"], ["Adapters", "adapters"]]

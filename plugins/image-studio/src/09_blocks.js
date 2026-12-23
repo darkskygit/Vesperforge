@@ -23,27 +23,10 @@ function saveBlock(mutation, args) {
   for (const key of ["positive", "negative"]) {
     if (block[key] != null && typeof block[key] !== "string") fail(`${key} must be text`)
   }
-  if (owns(input, "adapters") || owns(input, "loras")) {
-    block.adapters = normalizeBindings(owns(input, "adapters") ? input.adapters : input.loras)
-  } else {
-    block.adapters = normalizeBindings(block.adapters ?? [])
-  }
-  if (owns(input, "defaults")) {
-    block.defaults = current ? mergeObject(current.defaults, input.defaults) : mergeObject({}, input.defaults)
-  }
-  if (owns(input, "slots")) {
-    if (!Array.isArray(input.slots)) fail("Slots must be a list")
-    rejectUnknownEntries(input.slots, "slot mount")
-    block.slots = current
-      ? mergeMounts(current.slots, input.slots, definition => {
-        const key = mountId(definition)
-        const existing = (current.slots ?? []).find(mount => mountId(mount) === key)
-        return mountFrom({ ...existing, ...definition })
-      })
-      : input.slots.map(mountFrom)
-  } else {
-    block.slots = (block.slots ?? []).map(mountFrom)
-  }
+  block.adapters = normalizeBindings(owns(input, "adapters") ? input.adapters
+    : owns(input, "loras") ? input.loras : block.adapters ?? [])
+  if (owns(input, "defaults")) block.defaults = mergeObject(current?.defaults, input.defaults)
+  block.slots = savedMounts(input, current)
   if (owns(input, "sequence")) {
     if (input.sequence == null) block.sequence = null
     else {
@@ -103,25 +86,6 @@ function blockSlotPaths(data, block, prefix = "", seenBlocks = new Set()) {
   return paths
 }
 
-function pruneBlockPicks(map, itemId, slotId, data, block, prefix, lines) {
-  const next = dict(map)
-  const known = new Map(blockSlotPaths(data, block, prefix).map(row => [row.key, row]))
-  const removed = new Set([itemId, `${slotId}:${itemId}`])
-  for (const [path, ids] of Object.entries(map ?? {})) {
-    const mount = known.get(path)
-    if (!mount) continue
-    const matches = mount.id === slotId || (mount.doc.value.include_slots ?? []).includes(slotId)
-    if (matches && ids.some(id => removed.has(id))) {
-      const filtered = ids.filter(id => !removed.has(id))
-      const allowNone = mount.mount.allow_none ?? mount.doc.value.allow_none
-      next[path] = filtered.length || allowNone ? filtered : (mount.mount.default ?? mount.doc.value.default ?? [])
-      if (next[path].some(id => removed.has(id))) next[path] = mount.doc.value.default
-      lines.push(`- ${block.name} / ${path} default ${itemId}${!next[path].length ? " → None" : ""}`)
-    }
-  }
-  return next
-}
-
 function pruneStageAfterItemDelete(mutation, itemId, slotId) {
   const data = mutation.data
   for (const [key, { value: draft }] of Object.entries(data.workbench)) {
@@ -136,12 +100,12 @@ function pruneStageAfterItemDelete(mutation, itemId, slotId) {
   let picks = prunePicks(stage.picks, itemId, slotId, data, recipe, [])
   for (const blockId of stage.overlays ?? []) {
     const block = data.blocks?.[blockId]?.value
-    if (block) picks = pruneBlockPicks(picks, itemId, slotId, data, block, `@${blockId}/`, [])
+    if (block) picks = prunePicks(picks, itemId, slotId, data, block, [], `@${blockId}/`)
   }
   const memory = clone(stage.overlay_memory ?? {})
   for (const [blockId, saved] of Object.entries(memory)) {
     const block = data.blocks?.[blockId]?.value
-    if (block) memory[blockId] = pruneBlockPicks(saved, itemId, slotId, data, block, `@${blockId}/`, [])
+    if (block) memory[blockId] = prunePicks(saved, itemId, slotId, data, block, [], `@${blockId}/`)
   }
   if (!same(picks, stage.picks) || !same(memory, stage.overlay_memory ?? {})) {
     mutation.set("workbench", "stage", { ...stage, picks, overlay_memory: memory })
@@ -254,69 +218,6 @@ function detailFieldsProjection(target, asset, extra = null) {
   return {}
 }
 
-function pickersProjection(data, catalog) {
-  const recipeDocs = documents(data, "recipes")
-  const blockDocs = documents(data, "blocks")
-  const sharedSlotDocs = documents(data, "slots").filter(row => row.doc.value.shared)
-  const files = adapterFiles(data, catalog)
-  const galleryAdapters = new Map()
-  for (const row of files) {
-    if (row.references <= 0 && (!galleryFilters.adapter || row.file !== galleryFilters.adapter)) continue
-    if (galleryAdapters.has(row.file)) continue
-    if (galleryAdapters.size >= 200) break
-    const entry = { value: row.file, label: row.profile_label ?? row.label }
-    if (row.uses) entry.badge = row.uses
-    galleryAdapters.set(row.file, entry)
-  }
-  if (galleryFilters.adapter && !galleryAdapters.has(galleryFilters.adapter)) {
-    galleryAdapters.set(galleryFilters.adapter, { value: galleryFilters.adapter, label: galleryFilters.adapter })
-  }
-  const choice = ({ id, label }, badge) => badge ? { value: id, label, badge } : { value: id, label }
-  const partEntry = row => choice(row, partSubjectBadge(data, row.doc.value))
-  return capLists({
-    recipes: [{ value: "-untitled", label: "Untitled" }, ...recipeDocs.map(row => choice(row, recipeSubjectBadge(data, row.doc.value)))],
-    parts: blockDocs.filter(row => isOverlayableKind(blockKind(row.doc.value))).map(partEntry),
-    hidden_parts: blockDocs.filter(row => !isOverlayableKind(blockKind(row.doc.value))).map(partEntry),
-    shared_slots: sharedSlotDocs.map(row => choice(row, row.doc.value.auto_attach && "every recipe")),
-    subjects: documents(data, "subjects").map(row => ({
-      value: row.id, label: row.path, badge: (row.doc.value.aliases ?? []).slice(0, 2).join(", "),
-    })),
-    models: models(catalog).map(model => ({ value: model.id, label: modelLabel(model) })),
-    gallery_adapters: [{ value: "", label: "All adapters" }, ...galleryAdapters.values()],
-  }, [["subjects", "shared_slots", "hidden_parts"], ["parts", "recipes"]],
-  (key, row) => key === "recipes" ? row.value === "-untitled" || row.value === (activeRecipe(data).id ?? "-untitled")
-    : (key === "parts" || key === "hidden_parts") && (stageFor(data).overlays ?? []).includes(row.value))
-}
-
-const PUBLISH_LIMIT = 60000
-// Trim lists, one group at a time and evenly within a group, until the published state fits the host limit.
-// `keep` names rows that stay in any case. `capped` maps each trimmed list to its full length.
-function capLists(state, groups, keep = () => false, limit = PUBLISH_LIMIT) {
-  if (utf8Size(JSON.stringify(state)) <= limit) return state
-  const full = Object.fromEntries(groups.flat().map(key => [key, state[key]]))
-  const capped = {}
-  for (const group of groups) {
-    const fits = ratio => {
-      for (const key of group) {
-        const count = Math.floor(full[key].length * ratio)
-        state[key] = full[key].filter((row, index) => index < count || keep(key, row))
-      }
-      return utf8Size(JSON.stringify({ ...state, capped: { ...capped, ...Object.fromEntries(group.map(key => [key, full[key].length])) } })) <= limit
-    }
-    let [low, high] = [0, 1]
-    for (let step = 0; step < 12; step++) {
-      const mid = (low + high) / 2
-      if (fits(mid)) low = mid
-      else high = mid
-    }
-    fits(low)
-    for (const key of group) if (state[key].length < full[key].length) capped[key] = full[key].length
-    state.capped = capped
-    if (utf8Size(JSON.stringify(state)) <= limit) return state
-  }
-  fail("State is too large to display")
-}
-
 function diffLines(mutation, change) {
   const result = [...change.lines]
   const data = mutation.data
@@ -383,44 +284,8 @@ function diffLines(mutation, change) {
   return result
 }
 
-let libraryQuery = ""
 // A detail edit the backend refused, shown under its control until the next open or edit.
 let detailErrors = null
-
-function subjectWords(data, ids) {
-  return (ids ?? []).flatMap(id => {
-    const subject = data.subjects?.[id]?.value
-    return subject ? [subject.name, subject.series, ...(subject.aliases ?? [])] : []
-  })
-}
-function libraryMatch(fields) {
-  const query = libraryQuery.trim().toLowerCase()
-  return !query || fields.some(field => typeof field === "string" && field.toLowerCase().includes(query))
-}
-
-// Each group lists the rows that match the query. `totals` counts them before any row is left out.
-function libraryProjection(data, catalog) {
-  const countLabel = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`
-  const slotCount = value => countLabel(Array.isArray(value.sequence)
-    ? value.sequence.filter(node => node.kind === "slot").length : (value.slots ?? []).length, "slot")
-  const rows = (collection, keep, row) => documents(data, collection).filter(entry => keep(entry.doc.value)
-    && libraryMatch([entry.label, entry.path, ...entry.aliases, entry.doc.value.series, ...subjectWords(data, entry.doc.value.subject_ids)]))
-    .map(entry => ({ key: entry.id, label: entry.path, ...row(entry.id, entry.doc.value) }))
-  const groups = {
-    recipes: rows("recipes", () => true, (id, value) => ({ route: `recipe:${id}`, count: slotCount(value) })),
-    parts: rows("blocks", () => true, (id, value) => ({ route: `block:${id}`, count: slotCount(value) })),
-    slots: rows("slots", value => value.shared, (id, value) => ({ route: `slot:${id}`, count: countLabel(value.items.length, "item") })),
-    subjects: rows("subjects", () => true, id => ({ route: `subject:${id}`, count: countLabel(subjectAssetCount(data, id), "asset") })),
-  }
-  const files = adapterFiles(data, catalog)
-  const adapters = files.filter(row => (row.references > 0 || row.registered)
-    && libraryMatch([row.label, row.file, ...row.aliases, ...subjectWords(data, row.subject_ids)]))
-  const totals = { ...Object.fromEntries(Object.entries(groups).map(([key, list]) => [key, list.length])), adapters: adapters.length }
-  return capLists({
-    ...groups, query: libraryQuery, totals, adapter_total: files.length, catalog_incomplete: catalog.loras_complete === false,
-    adapters: adapters.slice(0, 28).map(({ key, file, route, label, uses, missing, relink }) => ({ key, file, route, label, uses, count: uses, missing, relink })),
-  }, [["recipes", "subjects", "parts", "slots", "adapters"]])
-}
 
 function orderKey(node, index) {
   if (node.kind === "block") return `block:${node.block_id}`
@@ -545,6 +410,33 @@ function editPartSlots(mutation, args) {
   return { path: block.name, lines: [`~ ${block.name} / Slots`] }
 }
 
+function* makeOwnCopyOp(data, mutation, args, caller) {
+  const row = assetPath(data, args.path, "item", activeRecipe(data))
+  const slot = row.doc.value
+  const item = row.item
+  if (!item.blocks?.length) return { content: "No shared fragments to copy" }
+  const posParts = [item.positive]
+  const negParts = [item.negative]
+  for (const bid of new Set(item.blocks)) {
+    const block = data.blocks?.[bid]?.value
+    if (!block) continue
+    posParts.push(block.positive)
+    negParts.push(block.negative)
+  }
+  posParts.push(item.after_positive)
+  const next = {
+    ...item,
+    positive: posParts.filter(Boolean).join(", "),
+    negative: negParts.filter(Boolean).join(", "),
+  }
+  delete next.blocks
+  delete next.after_positive
+  const idx = slot.items.indexOf(item)
+  itemEdit(mutation, slot, next, idx, item, idx)
+  checkGraph(data)
+  return yield* commit(mutation, { path: row.path, lines: [`~ Own copy ${row.path}`] }, caller)
+}
+
 function* editStructure(data, args, caller) {
   const mutation = new Mutation(data)
   const change = args.op === "part_slots" ? editPartSlots(mutation, args) : editOrder(mutation, args)
@@ -553,4 +445,40 @@ function* editStructure(data, args, caller) {
   checkGraph(data)
   change.lines = diffLines(mutation, change)
   return yield* commit(mutation, change, caller)
+}
+
+function frozenRecipeWords(provenance) {
+  const route = `recipe:${provenance.recipe_id}`
+  const words = dict()
+  for (const row of provenance.sources ?? []) {
+    if (row.route === route && row.path && !row.region) (words[row.path] ??= {})[row.channel] = row.text
+  }
+  return words
+}
+
+function frozenWords(data, provenance) {
+  const frozen = dict()
+  const sources = provenance.sources ?? []
+  if (provenance.recipe_id) frozen[`recipe:${provenance.recipe_id}`] = frozenRecipeWords(provenance)
+  const blockIds = new Set(sources.filter(src => src.route?.startsWith("block:")).map(src => src.route.slice(6)))
+  for (const { path, slot_id, items } of imagePicks(provenance)) {
+    for (const item of items) {
+      const live = findLiveSlotEntry(data, data.slots[slot_id]?.value, item)
+      if (live) (frozen[path] ??= dict())[wordKey(live)] = item.payload
+      for (const id of item.payload.blocks) blockIds.add(id)
+    }
+  }
+  for (const id of blockIds) {
+    const block = data.blocks[id]?.value
+    // Rows do not say which text of an ordered part they are, so such a part keeps its current words.
+    if (block?.sequence?.some(node => node.kind === "inline")) continue
+    // Region rows hold the background and region words, which the layout adds again by itself.
+    const rows = sources.filter(src => src.route === `block:${id}` && !src.region)
+    const once = rows.filter((src, at) => rows.findIndex(row => row.channel === src.channel && row.text === src.text) === at)
+    frozen[`block:${id}`] = {
+      name: rows[0]?.label.replace("Part · ", "") ?? block?.name ?? id,
+      positive: joinSegmentList(once, "positive"), negative: joinSegmentList(once, "negative"),
+    }
+  }
+  return frozen
 }

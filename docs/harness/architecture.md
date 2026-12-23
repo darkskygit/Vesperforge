@@ -469,6 +469,7 @@ or `layout = { kind = "justified_rows", target_height_px = 180 }` for a gallery.
 or a click action. The strip keeps cells at least 64 px high and separates groups by 12 px and entries in the same group by 4 px.
 A `pending = true` row stays outside selection and can supply `progress_text` and a `task_id`
 with optional `slot_id` for cancellation. A `selection_id` or `selection_bar` enables selection.
+Batch controls receive `$item.keys` and the available `$item.hashes` in the list's visual order.
 The strip allows four selected cells. The gallery pins headings, marks `starred` rows and supports
 Shift-click ranges. A gallery cell shows the first button of its template in a corner, and that button does not open the image. It is disabled while the list refreshes or after the refresh fails. A pending cell offers only its cancel button. On a refresh with the same arguments, `anchor_item_key` lets the tool include the visible item.
 
@@ -493,7 +494,7 @@ Sections start open. A section can set `open = false` when it is collapsible.
 A section with a lead button, choice or picker, or with `title` emphasis, stays noncollapsible.
 A lead picker fills the width beside the actions and shortens its label at the end. Actions that do
 not fit move to the More menu.
-Inputs and choices accept a `when` binding and can appear in section actions.
+Inputs, choices and pickers accept a `when` binding and can appear in section actions.
 Buttons accept `secondary`, `primary` and `ghost` variants, and can bind `disabled`.
 The legacy `primary` flag counts toward the same single-primary limit as the variant.
 A ghost button rejects the legacy primary flag. An icon button uses a built-in icon
@@ -513,7 +514,8 @@ segments, or an array of one to four text templates. Up to six `detail_items` re
 and can carry actions, which stay available while the primary button is disabled. Footer `secondary`
 accepts buttons and choices. A visible choice gives the footer two rows. The first row shows the
 detail items, or the summary and detail without them. The second row puts `secondary` on the left
-and the issue and primary buttons on the right. A page can consume the `receipts.media` feed. Live media receipts update by call node ID and stay separate
+and the issue and primary buttons on the right. When two buttons need that space, the footer moves
+the copy above them and stacks the buttons if needed. A page can consume the `receipts.media` feed. Live media receipts update by call node ID and stay separate
 from plugin UI call receipts.
 
 A canvas page declares a relative `surfaces/*.html` entry. The manifest loader checks that the
@@ -889,7 +891,7 @@ Create combines the active recipe with the workbench draft, previews the image j
 and runs it directly through the host. Compare mode sweeps a slot, adapter, parameter,
 or `Prompt` axis across a batch. Library edits recipes, reusable slots and
 adapter word groups. Adapter details can look up a local file SHA-256 on civitai.com after inline confirmation. It records changes for undo. Gallery shows images across
-sessions. It filters by text search, recipe, model, adapter or Keep state, opens two to four selected
+sessions. It filters by text search, subject, recipe, model, adapter or Keep state, opens two to four selected
 images in the comparison viewer, sends up to four selected images to `Discuss in chat`,
 and runs batch upscale on 1 to 16 selected images. The Image page links back to the source
 conversation and can load the frozen settings into Create. Create reads job

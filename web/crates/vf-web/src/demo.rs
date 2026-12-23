@@ -1191,9 +1191,13 @@ pub const DEMO_SCENES: &[&str] = &[
     "plugin-view-studio-rs-create-results-twice", "plugin-view-studio-rs-create-running",
     "plugin-view-studio-rs-create-save-after", "plugin-view-studio-rs-create-save-before",
     "plugin-view-studio-rs-create-twice", "plugin-view-studio-rs-create-two", "plugin-view-studio-rs-gallery",
-    "plugin-view-studio-rs-gallery-models", "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery",
-    "plugin-view-studio-rs-library", "plugin-view-studio-rs-library-files",
-    "plugin-view-studio-rs-library-files-page", "plugin-view-studio-rs-library-files-r12", "plugin-view-studio-slot-menu",
+    "plugin-view-studio-rs-gallery-models", "plugin-view-studio-rs-gallery-sparse",
+    "plugin-view-studio-rs-gallery-twins", "plugin-view-studio-rs-gallery-two", "plugin-view-studio-rs-image-continue",
+    "plugin-view-studio-rs-image-create", "plugin-view-studio-rs-image-gallery",
+    "plugin-view-studio-rs-library", "plugin-view-studio-rs-library-bottom", "plugin-view-studio-rs-library-files",
+    "plugin-view-studio-rs-library-files-page", "plugin-view-studio-rs-library-files-r12", "plugin-view-studio-rs-library-fill",
+    "plugin-view-studio-rs-library-pressure",
+    "plugin-view-studio-slot-menu",
     "plugin-view-studio-untitled", "plugin-view-tabs-overflow",
     "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
     "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
@@ -4032,9 +4036,9 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-library-recipe" => ("library", None, Some("studio_library_recipe")),
         "plugin-view-studio-library-slot" => ("library", None, Some("studio_library_slot")),
         "plugin-view-studio-library-profile" => ("library", None, Some("studio_library_adapter")),
-        "plugin-view-studio-library-single" => ("library-asset", Some("recipe:portraits".into()), Some("studio_library_recipe")),
+        "plugin-view-studio-library-single" => ("library", None, Some("studio_library_recipe")),
         "plugin-view-studio-library-agent" => ("library", None, Some("studio_library_agent")),
-        "plugin-view-studio-recipe-confirm" => ("library-asset", Some("recipe:portraits".into()), Some("studio_library_delete")),
+        "plugin-view-studio-recipe-confirm" => ("library", None, Some("studio_library_delete")),
         "plugin-view-studio-library" | "plugin-view-studio-library-adapter" |
         "plugin-view-studio-recipes" | "plugin-view-studio-recipes-offline" =>
             ("library", None, Some("studio_library")),
@@ -4042,7 +4046,7 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-gallery" | "plugin-view-studio-gallery-full" =>
             ("gallery", None, Some("gallery")),
         "plugin-view-studio-gallery-empty" => ("gallery", None, Some("gallery_empty")),
-        "plugin-view-studio-gallery-selected" => ("gallery", None, Some("gallery_selected")),
+        "plugin-view-studio-gallery-selected" => ("gallery", None, Some("studio_rs")),
         "plugin-view-studio-image" => ("image", Some(STUDIO_DEMO_IMAGES[0].0.to_owned()), Some("studio_image")),
         "plugin-view-studio-rs-create-blocked" => ("create", None, Some("studio_rs_blocked")),
         "plugin-view-studio-rs-create-narrow" | "plugin-view-studio-rs-create-narrow-top" => ("create", None, Some("studio_rs_narrow")),
@@ -4065,18 +4069,22 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
         "plugin-view-studio-rs-create-adapters" => ("create", None, Some("studio_rs")),
         "plugin-view-studio-rs-gallery" => ("gallery", None, Some("studio_rs")),
         "plugin-view-studio-rs-gallery-two" => ("gallery", None, Some("studio_rs_two")),
+        "plugin-view-studio-rs-gallery-sparse" => ("gallery", None, Some("studio_rs_sparse")),
+        "plugin-view-studio-rs-gallery-twins" => ("gallery", None, Some("studio_rs_twins")),
         "plugin-view-studio-rs-gallery-models" => ("gallery", None, Some("studio_rs_models")),
         // The fifth real-scale image is the first of the latest R12 Harbor batch.
-        "plugin-view-studio-rs-image-create" | "plugin-view-studio-rs-image-gallery" =>
+        "plugin-view-studio-rs-image-continue" | "plugin-view-studio-rs-image-create" | "plugin-view-studio-rs-image-gallery" =>
             ("image", Some(STUDIO_DEMO_IMAGES[5].0.to_owned()), Some("studio_rs_image")),
         "plugin-view-studio-rs-library" => ("library", None, Some("studio_rs")),
-        "plugin-view-studio-rs-library-files" | "plugin-view-studio-rs-library-files-r12" =>
+        "plugin-view-studio-rs-library-fill" => ("library", None, Some("studio_rs_fill")),
+        "plugin-view-studio-rs-library-pressure" | "plugin-view-studio-rs-library-bottom" =>
+            ("library", None, Some("studio_rs_library_pressure")),
+        "plugin-view-studio-rs-library-files" | "plugin-view-studio-rs-library-files-r12" | "plugin-view-studio-rs-library-files-page" =>
             ("library", None, Some("studio_rs_files")),
-        "plugin-view-studio-rs-library-files-page" => ("library-asset", Some("all-adapters".into()), Some("studio_rs")),
         _ => ("create", None, None),
     };
     let mut state = fixture["view_state"]["image-studio"].clone();
-    let base = scene.starts_with("plugin-view-studio-rs-").then_some("studio_rs");
+    let base = (scene.starts_with("plugin-view-studio-rs-") || overlay == Some("studio_rs")).then_some("studio_rs");
     for key in base.into_iter().chain(overlay.filter(|key| *key != "studio_rs")) {
         for (field, value) in fixture["overlays"][key].as_object().expect("studio fixture overlay") {
             if field == "live_state" {
@@ -4091,8 +4099,7 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
     app.global.route = Some(GlobalRoute::Page { plugin: "image-studio".into(), view: view.into(), param });
     app.global.origin = app.active_rail_uid().map(str::to_owned);
     app.global.parent_view = if scene == "plugin-view-studio-rs-image-create" { Some("create".into()) } else {
-        [("image", "gallery"), ("library-asset", "library")].into_iter()
-            .find_map(|(page, parent)| (view == page).then(|| parent.to_owned()))
+        (view == "image").then(|| "gallery".into())
     };
     let instance = crate::view_renderer::instance("image-studio", view, None);
     if scene.starts_with("plugin-view-studio-rs-create-narrow") {
@@ -4102,8 +4109,15 @@ fn studio_reference_demo(app: &mut crate::app::VfWebApp, scene: &str, fixture: &
     } else if scene == "plugin-view-studio-rs-create-adapters" {
         app.state.set_local_value(&instance, "side6", json!(true));
         app.state.set_local_value(&instance, "add_adapter", json!(true));
-    } else if scene == "plugin-view-studio-rs-library-files-r12" {
-        app.state.set_local_value(&instance, "file_query", json!("r12"));
+    } else if scene.starts_with("plugin-view-studio-rs-library-files") {
+        app.state.set_local_value(&instance, "category", json!("adapters"));
+    } else if matches!(scene, "plugin-view-studio-rs-library-pressure" | "plugin-view-studio-rs-library-bottom") {
+        app.state.set_local_value(&instance, "category", json!("parts"));
+        app.state.set_local_value(&instance, "library_query", json!("Harbor part"));
+    } else if scene == "plugin-view-studio-rs-gallery-sparse" {
+        app.state.set_local_value(&instance, "gallery_query", json!("#1,031"));
+    } else if scene == "plugin-view-studio-rs-gallery-twins" {
+        app.state.set_local_value(&instance, "gallery_query", json!("twinned pixels"));
     } else if scene == "plugin-view-studio-build" {
         app.state.set_local_value(&instance, "side4", json!(true));
     } else if scene == "plugin-view-studio-adapters-open" {
@@ -4163,17 +4177,52 @@ pub fn settle_studio_demo_queries(app: &mut crate::app::VfWebApp, frame: &crate:
     }
     for intent in &frame.intents {
         let ClientIntent::PluginQuery { plugin_id, request, args, .. } = intent else { continue };
-        if plugin_id != "image-studio" || args["cursor"].is_string() { continue; }
+        if plugin_id != "image-studio" { continue; }
+        let Some(data) = app.state.plugin_view_data.get(plugin_id) else { continue; };
         let key = match args["op"].as_str() {
             Some("strip") => "demo_strip",
             Some("picker") => "demo_picker",
+            Some("gallery") if args["kept"] == true => "demo_kept",
+            Some("gallery") => "demo_gallery",
+            Some("collection") => "demo_collection",
             _ => continue,
         };
-        let Some(reply) = app.state.plugin_view_data.get(plugin_id).and_then(|data| data.get(key)) else { continue; };
+        let cursor = args["cursor"].as_str();
+        let pages = data.get(format!("{key}_pages")).and_then(Value::as_array);
+        let reply = match (pages, cursor) {
+            (Some(pages), Some(cursor)) => pages.windows(2)
+                .find(|pair| pair[0]["next_cursor"] == cursor).map(|pair| &pair[1]),
+            (Some(pages), None) => pages.first(),
+            (None, None) => data.get(key),
+            (None, Some(_)) => None,
+        };
+        let Some(reply) = reply else { continue; };
         app.dispatch_ui_event(UiEvent::PluginReply {
             kind: PluginRequest::Query, plugin_id: plugin_id.clone(), request: request.clone(),
             status: 200, payload: reply.to_string(),
         });
+    }
+    if scene == "plugin-view-studio-gallery-selected"
+        && let Some((id, page)) = app.plugin_views.queries.iter().find(|(_, page)| page.selection_id() == Some("gallery"))
+        && page.selected.is_empty()
+    {
+        let hits: Vec<_> = page.entries.iter().filter(|row| row.item.is_some())
+            .take(2).map(|row| format!("{id}/row/{}", row.key)).collect();
+        for hit in hits {
+            app.toggle_query_selection(&hit);
+        }
+    }
+    if scene == "plugin-view-studio-rs-library-bottom" && let Some(page) = app.plugin_views.queries.values().next()
+    {
+        if page.cursor.is_none() {
+            app.global.scroll = app.scroll_router_regions.iter().find(|region| region.id.as_str() == "global_stage")
+                .map_or(0.0, |region| region.max_y);
+        } else if let Some(row) = page.entries.last() {
+            app.global.scroll = row.top;
+        }
+    }
+    if scene == "plugin-view-studio-rs-image-continue" && let Some((_, max)) = app.page_frame.sidebar_scroll {
+        app.page_interaction.sidebar_scroll = max;
     }
 }
 
@@ -4661,6 +4710,88 @@ mod workbench_tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn studio_replays_worker_collection_and_image_replies() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let library = "plugin-view-studio-rs-library-pressure";
+        app.load_demo_state(library);
+        let initial = app.render_frame(1440.0, 900.0, 2.0);
+        super::settle_studio_demo_queries(&mut app, &initial, library);
+        for expected in (50..2000).step_by(50) {
+            let page = app.plugin_views.queries.values().next().unwrap();
+            assert_eq!(page.indices.len(), expected);
+            app.global.scroll = page.entries.last().unwrap().top;
+            let frame = app.render_frame(1440.0, 900.0, 2.0);
+            assert!(frame.intents.iter().any(|intent| matches!(intent,
+                crate::state::ClientIntent::PluginQuery { args, .. } if args["cursor"].is_string())));
+            super::settle_studio_demo_queries(&mut app, &frame, library);
+        }
+        let page = app.plugin_views.queries.values().next().unwrap();
+        assert_eq!((page.indices.len(), page.total), (2000, Some(2000)));
+        assert!(page.indices.contains_key("harbor-part-1999"));
+
+        let render = |app: &mut crate::app::VfWebApp, name: &str| {
+            app.load_demo_state(name);
+            let mut frame = app.render_frame(1440.0, 900.0, 2.0);
+            for _ in 0..9 {
+                super::settle_studio_demo_queries(app, &frame, name);
+                frame = app.render_frame(1440.0, 900.0, 2.0);
+            }
+            frame
+        };
+        let sparse_scene = "plugin-view-studio-rs-gallery-sparse";
+        let mut sparse = render(&mut app, sparse_scene);
+        let more = sparse.scene.hit_regions.iter().find(|hit| hit.action == "view:query_retry").expect("sparse search pauses");
+        app.handle_hit_action(&more.action, &more.payload, &mut Vec::new());
+        sparse = app.render_frame(1440.0, 900.0, 2.0);
+        super::settle_studio_demo_queries(&mut app, &sparse, sparse_scene);
+        let sparse = app.render_frame(1440.0, 900.0, 2.0);
+        let cell = |frame: &crate::app::RenderedAppFrame, key: &str| {
+            frame.scene.hit_regions.iter().any(|hit| hit.action == "view:media_cell" && hit.payload.ends_with(key))
+        };
+        assert!(cell(&sparse, "/row/#1031"));
+        let twins = render(&mut app, "plugin-view-studio-rs-gallery-twins");
+        assert!(cell(&twins, "/row/#3031") && cell(&twins, "/row/#3030"));
+        let selected = render(&mut app, "plugin-view-studio-gallery-selected");
+        assert!(selected.scene.hit_regions.iter().any(|hit| hit.action == "view:selection_bar"));
+        for action in ["Compare", "Upscale", "Discuss in chat", "Delete"] {
+            assert!(selected.scene.all_commands().any(|cmd| matches!(cmd, DrawCommand::Text { text, .. } if text == action)));
+        }
+        app.load_demo_state(library);
+        let narrow = app.render_frame(390.0, 844.0, 2.0);
+        assert!(narrow.scene.all_commands().any(|cmd| matches!(cmd,
+            DrawCommand::Text { text, .. } if text == "Parts · 2002")));
+
+        app.load_demo_state("plugin-view-studio-compare");
+        let samples = app.render_frame(1440.0, 900.0, 2.0);
+        let second = samples.scene.hit_regions.iter().find(|hit|
+            hit.action == "view:button" && hit.payload.ends_with("/image/1")).expect("second sample");
+        let mut intents = Vec::new();
+        app.handle_hit_action(&second.action, &second.payload, &mut intents);
+        assert!(intents.iter().any(|intent| matches!(intent, crate::state::ClientIntent::PluginUiCall { tool, args, .. }
+            if tool == "studio.workbench" && args["op"] == "focus_image" && args["image"] == "#5")));
+
+        let image = render(&mut app, "plugin-view-studio-rs-image-gallery");
+        let shown = |expected: &str| image.scene.commands.iter().chain(&image.scene.overlay).any(|command| {
+            match command {
+                DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => text.contains(expected),
+                _ => false,
+            }
+        });
+        assert!(image.scene.hit_regions.iter().any(|hit| hit.action == "view:stage_image" && hit.rect.h >= 650.0));
+        assert!(app.render_frame(390.0, 900.0, 2.0).scene.hit_regions.iter()
+            .any(|hit| hit.action == "view:stage_image" && hit.rect.h >= 250.0));
+        for text in ["Changed since", "harbor at dusk", "harbor after sunrise", "Raincoat fabric", "Harbor Style"] { assert!(shown(text)); }
+
+        let prompt = render(&mut app, "plugin-view-studio-rs-image-continue");
+        let text: String = prompt.scene.all_commands().filter_map(|cmd| match cmd {
+            DrawCommand::Text { text, .. } | DrawCommand::TextRun { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(text.contains("雪 [cut] , 山"), "{text}");
     }
 
     #[cfg(feature = "visual-fixture")]

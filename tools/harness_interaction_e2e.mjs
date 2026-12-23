@@ -619,7 +619,7 @@ async function main() {
     const hasText = async needle => (await texts()).some(t => t.includes(needle));
     const move = async (x, y) => cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     const center = r => [r.rect.x + r.rect.w / 2, r.rect.y + r.rect.h / 2];
-    const click = async (action, payload, overlapsComposer = false) => {
+    const click = async (action, payload, overlapsComposer = false, modifiers = 0) => {
       // Waits until the control holds still for two frames, so a click never lands where the
       // control was before a layout change.
       const region = await until(`settled ${action}`, async () => {
@@ -627,7 +627,14 @@ async function main() {
         if (!first) return null;
         await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
         const second = await hit(action, payload);
-        return second && JSON.stringify(second.rect) === JSON.stringify(first.rect) ? second : null;
+        if (!second || JSON.stringify(second.rect) !== JSON.stringify(first.rect)) return null;
+        if (modifiers) {
+          const [x, y] = center(second);
+          const top = await evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(h =>
+            ${x} >= h.rect.x && ${x} <= h.rect.x + h.rect.w && ${y} >= h.rect.y && ${y} <= h.rect.y + h.rect.h)?.id`);
+          if (top !== second.id) return null;
+        }
+        return second;
       }, 5000);
       let [x, y] = center(region);
       if (overlapsComposer) {
@@ -657,8 +664,8 @@ async function main() {
       }
       const topHit = await evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(h => ${x} >= h.rect.x && ${x} <= h.rect.x + h.rect.w && ${y} >= h.rect.y && ${y} <= h.rect.y + h.rect.h)?.action ?? null`);
       if (topHit !== action) log(`NOTE ${action} at ${x},${y} is under hit ${topHit}`);
-      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x, y });
-      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x, y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x, y, modifiers });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x, y, modifiers });
       await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
       return region;
     };
@@ -3281,28 +3288,42 @@ children = [
     await click("view:stage_button", zoom.payload);
     await until("stage returns to Fit", () => hasText("Fit"));
     log("PASS the Create stage zoom switches to actual size and back to Fit");
+    const galleryCell = ordinal => until(`Gallery shows image #${ordinal}`, async () =>
+      (await hits()).find(h => h.action === "view:media_cell" && h.payload.endsWith(`/row/#${ordinal}`)));
+    const openStudioImage = async ordinal => {
+      const row = await galleryCell(ordinal);
+      await click(row.action, row.payload);
+      await until("the viewer opens with frozen controls", () => hasText("Continue as it was"));
+    };
     await click("global:tab", "image-studio/gallery");
-    await until("Gallery shows the completed image from SSE", () => hasText("#1"));
+    const firstGalleryCell = await galleryCell(1);
+    await click("view:query_header");
+    check(!await hasText("Continue as it was"), "a Gallery date header keeps the gallery open");
+    await move(...center(firstGalleryCell));
+    const badge = await click("view:button", `${firstGalleryCell.payload}/control/0`);
+    await until("Gallery Keep pins the image in place", async () =>
+      (await api(imageReceipts))[0].attachments[0].pinned &&
+      await evaluate(`vfObserved.frame?.scene.tooltips?.[${JSON.stringify(badge.id)}]?.label`) === "Unkeep");
     await shot("studio-gallery");
-    const tile = await until("gallery exposes an image page action", () => hit("view:button", "s2/0/key:1"));
-    await click(tile.action, tile.payload);
-    await until("single image page shows replay control", () => hasText("Replay exactly"));
+    await openStudioImage(1);
     await until("image page requests the stored blob", () => evaluate(
       `performance.getEntriesByName(location.origin + "/blob/${firstImage.blob_hash}")
         .some(entry => entry.initiatorType === "fetch" && entry.responseStatus === 200)`));
     await shot("studio-image");
-    await click("view:button", "side0/a0");
-    await until("Keep updates the image receipt", async () => (await api(imageReceipts))[0].attachments[0].pinned);
-    await clickStudioRow("Use settings");
-    await until("Use settings adopts the first image", async () =>
+    await click("global:back", "image-studio");
+    await openStudioImage(1);
+    await click("view:button", "footer/primary");
+    await until("Continue as it was adopts the first image", async () =>
       (await api(`${studio}/view-state`)).live_state.workbench?.draft?.locked_from_image === "#1");
+    await click("global:tab", "image-studio/gallery");
+    await openStudioImage(1);
     state.referenceVariant = true;
     state.holdImages = true;
     const sessionList = async () => JSON.stringify((await api("/v1/sessions?limit=200")).sessions.map(row => row.uid).sort());
     const sessionsBefore = await sessionList();
     const chatNodes = (await api(pluginBranch)).nodes.length;
     const requestsBeforeVary = state.requests.length;
-    await click("view:button", "footer/secondary/0");
+    await clickStudioRow("Vary");
     const railShows = (tip, progress) => evaluate(`(() => {
       const scene = vfObserved.frame?.scene;
       const row = scene?.hit_regions.find(h => h.action === "global:plugin" && h.payload === "image-studio");
@@ -3334,7 +3355,7 @@ children = [
       "tasks leave every conversation as it is");
     check(state.requests.length === requestsBeforeVary, "Vary does not call the chat model");
     await click("global:tab", "image-studio/create");
-    await until("Use settings marks the source image", () => hasText("as #1"));
+    await until("Continue as it was marks the source image", () => hasText("as #1"));
     state.referenceVariant = false;
     state.holdImages = true;
     await navigate("/?page=image-studio/create");
@@ -3360,24 +3381,38 @@ children = [
     await click("global:plugin", "image-studio");
     const kept = async () => (await api(imageReceipts)).flatMap(row => row.attachments).find(image => image.meta.ordinal === ordinal)?.pinned;
     await click("global:tab", "image-studio/gallery");
-    await click("view:button", `s2/0/key:${ordinal}`);
-    await until("the image of a task opens", async () => await hasText("Replay exactly") && await hasText(`#${ordinal}`));
+    await openStudioImage(ordinal);
+    await until("the image of a task shows its number", () => hasText(`#${ordinal}`));
+    const viewed = async () => (await api(`${studio}/view-state`)).live_state.image;
+    const viewerReady = async ref => (await viewed()).ref === ref && await hasText(ref) && await hit("view:stage_image");
+    const next = (await viewed()).navigation.next;
+    check(Boolean(next) && next !== `#${ordinal}`, "Viewer has an older image in Gallery order");
+    await key("ArrowRight", "ArrowRight", 39);
+    await until("Viewer moves to the next Gallery image", () => viewerReady(next));
+    await key("ArrowLeft", "ArrowLeft", 37);
+    await until("Viewer returns to the previous Gallery image", () => viewerReady(`#${ordinal}`));
     await shot("studio-task-image");
     for (const pinned of [false, true, false]) { // It has the pixels of the first image, so it starts kept.
-      const { id } = await click("view:button", "side0/a0");
+      const { id } = await click("view:button", "head0/a0");
       await until("Keep and Unkeep reach the image of a task", async () => await kept() === pinned &&
         await evaluate(`vfObserved.frame?.scene.tooltips?.[${JSON.stringify(id)}]?.label`) === (pinned ? "Unkeep" : "Keep"));
     }
     state.referenceVariant = true;
-    await click("view:button", "footer/secondary/0");
+    await clickStudioRow("Vary");
     await until("Vary starts from the image of a task", async () => (await after(single)).attachments?.length === 4);
     await click("global:tab", "image-studio/gallery");
-    await move(...center(await until("the image of a task has a tile", () => hit("view:button", `s2/0/key:${ordinal}`))));
-    await click("view:button", `s2/0/key:${ordinal}/control/0`);
+    const selectedImage = await galleryCell(ordinal);
+    await move(...center(selectedImage));
+    const selection = await until("Gallery shows the selection affordance", async () =>
+      (await hits()).find(h => h.action === "view:query_select" && h.payload === selectedImage.payload));
+    await click(selection.action, selection.payload);
+    await click("view:query_clear");
+    await move(...center(await galleryCell(ordinal)));
+    await click(selection.action, selection.payload);
     await clickStudioRow("Delete");
     await until("Delete asks first", () => hit("view:confirm"));
     await key("Enter", "Enter", 13, mac ? 4 : 2);
-    await until("Delete removes the image of a task", async () => await kept() === undefined && !await hit("view:button", `s2/0/key:${ordinal}`));
+    await until("Delete removes the image of a task", async () => await kept() === undefined && !((await hits()).some(h => h.action === "view:media_cell" && h.payload.endsWith(`/row/#${ordinal}`))));
     Object.assign(state, { referenceVariant: false, failImages: true });
     await click("global:tab", "image-studio/create");
     await click("view:button", "footer/primary");
@@ -3386,22 +3421,68 @@ children = [
     await shot("studio-task-failed");
     await clickStudioRow("Dismiss");
     await until("Dismiss hides the failed task", async () => !await hasText("Image generation failed"));
+    for (const [path, name] of [["catalog-alpha", "Catalog Alpha"], ["catalog-beta", "Catalog Beta"]]) {
+      await studioTool("save", { target: "recipe", path, recipe: { name } });
+    }
+    await studioTool("workbench", { op: "refresh" });
+    await evaluate(`(() => {
+      const original = window.fetch;
+      window.__vfRestoreLibraryFetch = () => { window.fetch = original; delete window.__vfRestoreLibraryFetch; };
+      window.fetch = (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.url, location.href);
+        if (url.pathname === "/v1/plugins/image-studio/ui-call" && typeof init?.body === "string") {
+          const { tool, args } = JSON.parse(init.body);
+          if (tool === "studio.query" && args.op === "collection" && args.category === "recipes")
+            return Promise.resolve(new Response('{"error":{"message":"Fixture query unavailable"}}', { status: 503 }));
+        }
+        return original(input, init);
+      };
+    })()`);
     await click("global:tab", "image-studio/library");
-    await until("Library shows the saved recipe", () => hasText("Portrait"));
+    await until("Library shows a retry for its failed collection", () => hit("view:query_retry"));
+    await waitIdleFrames("failed Library collection");
+    await evaluate("window.__vfRestoreLibraryFetch()");
+    await click("view:query_retry");
+    const rows = await until("Library shows all three recipes together", async () => {
+      const frame = await hits();
+      const rows = ["catalog-alpha", "catalog-beta", "portrait"].map(id => frame.find(h =>
+        h.action === "view:query_row" && h.payload.endsWith(`/row/${id}`)));
+      return rows.every(Boolean) ? rows : null;
+    });
+    for (const [row, modifiers, expected] of [[rows[0], mac ? 4 : 2, "1 selected"], [rows[2], 8, "3 selected"]]) {
+      await click(row.action, row.payload, false, modifiers);
+      await until(`Library shows ${expected}`, () => hasText(expected));
+    }
+    await click("view:query_clear");
+    await key("/", "Slash", 191);
+    await cdp.send("Input.insertText", { text: "Catalog Alpha" });
+    await until("Slash opens the Library search", async () => await hasText("Catalog Alpha") && !await hasText("Catalog Beta"));
+    await key("a", "KeyA", 65, mac ? 4 : 2);
+    await key("Backspace", "Backspace", 8);
+    await key("Enter", "Enter", 13);
+    await until("Clearing Library search restores the results", () => hasText("Catalog Beta"));
+    for (const path of ["catalog-alpha", "catalog-beta"])
+      await studioTool("delete", { target: "recipe", path }, true);
+    await until("Library returns to the original recipe", async () => await hasText("Portrait") && !await hasText("Catalog Beta"));
+    await clickStudioRow("By subject");
+    await click("view:query_group");
+    await until("Library hides the folded group rows", async () => !await hit("view:query_row"));
+    await click("view:query_group");
+    await until("Library restores the group rows", () => hit("view:query_row"));
     for (const width of [640, 390]) {
       await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 2, mobile: false });
       await until(`the ${width}px frame is active`, () => evaluate(`vfObserved.frame?.scene.width === ${width}`));
-      await clickStudioRow("Portrait");
+      await clickStudioRow("Portrait", "view:query_row");
       await until(`Library opens recipe details at the top at ${width}px`, () => hasText("Order"));
       await shot(`studio-library-detail-${width}`);
-      await click("global:back", "image-studio");
+      await click("view:detail_back");
       await until("Library returns to its recipe list", async () =>
         await hasText("Portrait") && !await hasText("Order"));
     }
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
     await studioTool("workbench", { op: "delete_preview", target: "recipe", path: "portrait" });
     await studioTool("delete", { target: "recipe", path: "portrait" }, true);
-    await until("recipe deletion is reflected in Library", () => hasText("No recipes yet"));
+    await until("recipe deletion is reflected in Library", () => hasText("No matches"));
     assert.deepEqual((await api(`${studio}/view-state`)).live_state.delete_preview, {});
     const deleted = (await api(`${studio}/view-state`)).recent_records.changes.find(row => row.payload.type === "change");
     await studioTool("save", { target: "undo", change_id: deleted.id });

@@ -883,7 +883,7 @@ fn check_node(node: &ViewNode, path: &str, allowed: &[&str], depth: usize,
             text(summary.as_deref(), "summary")?;
             if let Some(segments) = summary_segments { binding(segments, "summary_segments")?; }
             if let Some(modified) = modified { binding(modified, "modified")?; }
-            check_controls_limit(actions, 4, &format!("{path}/actions"), &["button", "choice", "toggle", "input"],
+            check_controls_limit(actions, 4, &format!("{path}/actions"), &["button", "choice", "toggle", "input", "picker"],
                 depth + 1, counts, tools)?;
             for (i, node) in children.iter().enumerate() {
                 child(node, &format!("children/{i}"), &["list", "item", "field", "image", "stage", "aspect_box", "input", "picker", "notice", "text", "segmented_text", "caption", "tag_group"], counts)?;

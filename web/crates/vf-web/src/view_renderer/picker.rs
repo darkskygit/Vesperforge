@@ -15,10 +15,10 @@ pub(crate) struct PickerState {
 }
 
 pub(super) struct Picker {
-    node: ViewNode,
-    id: String,
-    anchor: Rect,
-    item: Option<Value>,
+    pub(super) node: ViewNode,
+    pub(super) id: String,
+    pub(super) anchor: Rect,
+    pub(super) item: Option<Value>,
 }
 
 fn bounds(view: Rect, anchor: Rect, groups: bool, preview: bool) -> Rect {

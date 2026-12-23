@@ -182,6 +182,15 @@ function saveItem(mutation, args) {
   const displayPath = target?.path ?? `${slot.label} / ${value.label}`
   return { path: displayPath, lines: [`${previous ? "~" : "+"} ${displayPath}`] }
 }
+function savedMounts(input, current) {
+  if (!owns(input, "slots")) return (current?.slots ?? []).map(mountFrom)
+  if (!Array.isArray(input.slots)) fail("Slots must be a list")
+  rejectUnknownEntries(input.slots, "slot mount")
+  if (!current) return input.slots.map(mountFrom)
+  const existing = new Map((current.slots ?? []).map(mount => [mountId(mount), mount]))
+  return mergeMounts(current.slots, input.slots, definition => mountFrom({ ...existing.get(mountId(definition)), ...definition }))
+}
+
 function saveRecipe(mutation, args, catalog = null) {
   const input = args.recipe ?? {}
   const row = findOrCreate(mutation.data, args.path ?? input.id, "recipes", input.name)
@@ -207,25 +216,10 @@ function saveRecipe(mutation, args, catalog = null) {
   }
   if (owns(input, "prefix")) rejectUnknownKeys(input.prefix ?? {}, NESTED_FIELDS.prefix, "prefix")
   recipe.prefix = normalizedPayload({}, owns(input, "prefix") ? mergeObject(current?.prefix, input.prefix) : recipe.prefix ?? {})
-  if (owns(input, "params")) {
-    recipe.params = current ? mergeObject(current.params, input.params) : mergeObject({}, input.params)
+  for (const field of ["params", "defaults"]) {
+    if (owns(input, field)) recipe[field] = mergeObject(current?.[field], input[field])
   }
-  if (owns(input, "defaults")) {
-    recipe.defaults = current ? mergeObject(current.defaults, input.defaults) : mergeObject({}, input.defaults)
-  }
-  if (owns(input, "slots")) {
-    if (!Array.isArray(input.slots)) fail("Slots must be a list")
-    rejectUnknownEntries(input.slots, "slot mount")
-    recipe.slots = current
-      ? mergeMounts(current.slots, input.slots, definition => {
-        const key = mountId(definition)
-        const existing = current.slots.find(mount => mountId(mount) === key)
-        return mountFrom({ ...existing, ...definition })
-      })
-      : input.slots.map(mountFrom)
-  } else {
-    recipe.slots = recipe.slots.map(mountFrom)
-  }
+  recipe.slots = savedMounts(input, current)
   reconcileSequence(input, recipe, "Recipes", { prefix: {}, slots: [], suffix_positive: "" })
   mutation.set("recipes", recipe.id, recipe)
   return { path: recipe.name, lines: [`${current ? "~" : "+"} ${recipe.name}`] }
@@ -369,25 +363,25 @@ function mountedIn(data, slotId) {
   }
   return references
 }
-function prunePicks(map, itemId, slotId, data, recipe, lines) {
-  const next = dict(map)
-  const known = new Map(itemPaths(data, recipe).filter(row => row.type === "slot").map(row => [row.key, row]))
+function prunePicks(map, itemId, slotId, data, asset, lines, partPrefix) {
+  const isPart = partPrefix != null
+  const paths = isPart ? blockSlotPaths(data, asset, partPrefix) : itemPaths(data, asset)
+  const known = new Map(paths.filter(row => row.type === "slot").map(row => [row.key, row]))
   const removed = new Set([itemId, `${slotId}:${itemId}`])
+  const next = dict(map)
   for (const [path, ids] of Object.entries(map ?? {})) {
-    const mount = known.get(path)
-    if (!mount) {
-      if (path.startsWith("@")) continue
-      delete next[path]
+    const row = known.get(path)
+    if (!row) {
+      if (!isPart && !path.startsWith("@")) delete next[path]
       continue
     }
-    const matches = mount.id === slotId || (mount.doc.value.include_slots ?? []).includes(slotId)
-    if (matches && ids.some(id => removed.has(id))) {
-      const filtered = ids.filter(id => !removed.has(id))
-      const allowNone = mount.mount.allow_none ?? mount.doc.value.allow_none
-      next[path] = filtered.length || allowNone ? filtered : defaultsFor(recipe, mount.doc.value, mount.mount, path)
-      if (next[path].some(id => removed.has(id))) next[path] = mount.doc.value.default
-      lines.push(`- ${recipe.name} / ${path} default ${itemId}${!next[path].length ? " → None" : ""}`)
-    }
+    const slot = row.doc.value
+    if (row.id !== slotId && !slot.include_slots?.includes(slotId) || !ids.some(id => removed.has(id))) continue
+    const remaining = ids.filter(id => !removed.has(id))
+    const fallback = isPart ? row.mount.default ?? slot.default ?? [] : defaultsFor(asset, slot, row.mount, path)
+    next[path] = remaining.length || (row.mount.allow_none ?? slot.allow_none) ? remaining : fallback
+    if (next[path].some(id => removed.has(id))) next[path] = slot.default
+    lines.push(`- ${asset.name} / ${path} default ${itemId}${next[path].length ? "" : " → None"}`)
   }
   return next
 }
@@ -422,7 +416,7 @@ function deleteItem(mutation, target, lines) {
   for (const [id, { value }] of Object.entries(data.blocks ?? {})) {
     const block = { ...value, slots: resetMounts(value.slots, value.name) }
     if (Array.isArray(value.sequence)) block.sequence = resetSeq(value.sequence, value.name)
-    block.defaults = pruneBlockPicks(value.defaults, itemId, slot.id, data, block, "", lines)
+    block.defaults = prunePicks(value.defaults, itemId, slot.id, data, block, lines, "")
     if (!same(block, value)) mutation.set("blocks", id, block)
   }
   for (const [id, { value }] of Object.entries(data.recipes)) {

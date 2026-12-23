@@ -48,7 +48,7 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     if (!frozen) return entry
     const sets = (entry.prompt_sets ?? []).map(set => frozen.prompt_sets.find(old => old.id === set.id) ?? set)
     for (const old of frozen.prompt_sets) if (!sets.includes(old)) sets.push(old)
-    return { ...entry, default_sets: frozen.default_sets, prompt_sets: sets }
+    return { ...entry, default_scale: frozen.default_scale ?? entry.default_scale, default_sets: frozen.default_sets, prompt_sets: sets }
   }
 
   function binding(bind, source, recordSource = true, opts = {}) {
@@ -326,7 +326,8 @@ function resolveGeneration(data, catalog, recipe, draft, options = {}) {
     if (node.kind === "inline") {
       const label = node.label ?? "Recipe"
       const route = recipe.id ? `recipe:${recipe.id}` : ""
-      payload(node, { path: node.id ?? "inline", depth: 0, label, route, scope: "recipe" }, {
+      const frozen = draft.frozen_word_overrides?.[route]?.[node.id ?? "inline"]
+      payload(frozen ? { ...node, ...frozen } : node, { path: node.id ?? "inline", depth: 0, label, route, scope: "recipe" }, {
         originKey: null, allowRepeat: true, joinBefore: node.join_before, negJoinBefore: node.neg_join_before, scope: "recipe",
       })
     } else if (node.kind === "block") {
@@ -490,6 +491,9 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
     const doc = data.blocks?.[id]
     return { id, name: doc?.value.name ?? id, rev: doc?.rev ?? null }
   })
+  const { upscale: upscaleModel, upscale_scale: upscaleScale } = resolved.params
+  const retryUpscale = !request.post_processors?.length && (upscaleModel || upscaleScale)
+    ? { model: upscaleModel || undefined, scale: upscaleScale ?? undefined } : undefined
   return {
     request, label, provenance: {
       recipe_id: recipe.id, recipe_name: recipe.name, recipe_rev: data.recipes[recipe.id]?.rev ?? null,
@@ -497,7 +501,7 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
       run_positive: draft.run_positive, run_negative: draft.run_negative,
       param_overrides: draft.param_overrides, adapter_overrides: draft.adapter_overrides,
       adapters, adapter_words: resolved.adapters.map(row => ({
-        file: row.file, default_sets: row.default_sets, prompt_sets: row.prompt_sets.filter(set => row.active_sets.includes(set.id)),
+        file: row.file, default_scale: row.default_scale, default_sets: row.default_sets, prompt_sets: row.prompt_sets.filter(set => row.active_sets.includes(set.id)),
       })), frozen_request: request, parent_blob_hash: draft.source_blob ?? null, derivation,
       // Words a region took in stay listed, so Frozen settings and Save as recipe still see them.
       sources: [...resolved.consumed ?? [], ...resolved.build].filter(row => !row.deduped && !row.caption && row.full_text).map(row => ({
@@ -505,6 +509,9 @@ function makeImageItem(data, recipe, draft, resolved, request, label, derivation
         ...(row.path ? { path: row.path } : {}), ...(row.region ? { region: true } : {}),
       })),
       cell_label: label ?? choiceLabel(resolved.picks),
+      retry_upscale: retryUpscale,
+      parent_ordinal: draft.source_ordinal ?? null,
+      ...(draft.source_ordinal != null && derivation === "single" ? { derivation: "continue" } : {}),
     },
   }
 }

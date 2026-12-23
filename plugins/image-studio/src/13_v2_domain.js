@@ -191,6 +191,15 @@ function* applyStageUndo(data, mutation, token, caller) {
 function computeChangedSince(data, catalog, image) {
   const prov = image.provenance ?? {}
   const changes = []
+  const recipe = data.recipes?.[prov.recipe_id]
+  if (prov.recipe_rev != null && recipe?.rev !== prov.recipe_rev) {
+    const words = Object.values(frozenRecipeWords(prov)).map(row => row.positive).filter(Boolean)
+    const current = recipe && recipeSequence(recipe.value).filter(node => node.kind === "inline")
+      .map(node => node.positive).filter(Boolean)
+    changes.push({ kind: "recipe", id: prov.recipe_id, label: prov.recipe_name, field: "recipe",
+      was: words.join(", ") || prov.recipe_name, now: current?.join(", ") || recipe?.value.name || null,
+      status: recipe ? "changed" : "deleted" })
+  }
   const seenFrags = new Set()
   const seenDeleted = new Set()
   const modelId = image.result?.effective?.model ?? prov.frozen_request?.model ?? null
@@ -235,6 +244,10 @@ function computeChangedSince(data, catalog, image) {
       const now = entry.prompt_sets.find(live => live.id === set.id)?.[field] ?? ""
       if (now !== (set[field] ?? "")) changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field, was: set[field] ?? "", now, status: "changed" })
     }
+    if (old.default_scale != null && old.default_scale !== entry.default_scale) {
+      changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "default_scale",
+        was: old.default_scale, now: entry.default_scale, status: "changed" })
+    }
     // Rows of an older image show only groups that have words.
     const worded = ids => prov.adapter_words ? ids : ids.filter(id => entry.prompt_sets.some(set => set.id === id && (set.positive || set.negative)))
     const [was, now] = [worded(old.default_sets), worded(entry.default_sets ?? [])]
@@ -245,6 +258,11 @@ function computeChangedSince(data, catalog, image) {
   for (const a of prov.adapters ?? []) {
     const file = safeFileName(a.path ?? a.name ?? "")
     const { entry, adapter } = profileFor(data, catalog, file, modelId)
+    const checksum = image.result?.loras?.find(row => [row.name, row.path].includes(file))?.sha256
+    if (adapter?.sha256 && checksum && adapter.sha256 !== checksum) {
+      changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "checksum",
+        was: checksum, now: adapter.sha256, status: "changed" })
+    }
     if (!adapter && catalog.loras_complete !== false) {
       changes.push({ kind: "adapter", id: entry.id ?? file, label: entry.label ?? file, field: "file", was: file, now: null, status: "file_missing" })
     }
@@ -317,33 +335,6 @@ function frozenAdapters(data, catalog, provenance, modelId) {
   return out
 }
 
-// The words of each part and chosen item in an image. Composing the stage puts them back in their first order.
-function frozenWords(data, provenance) {
-  const frozen = dict()
-  const sources = provenance.sources ?? []
-  const blockIds = new Set(sources.filter(src => src.route?.startsWith("block:")).map(src => src.route.slice(6)))
-  for (const { path, slot_id, items } of imagePicks(provenance)) {
-    for (const item of items) {
-      const live = findLiveSlotEntry(data, data.slots[slot_id]?.value, item)
-      if (live) (frozen[path] ??= dict())[wordKey(live)] = item.payload
-      for (const id of item.payload.blocks) blockIds.add(id)
-    }
-  }
-  for (const id of blockIds) {
-    const block = data.blocks[id]?.value
-    // Rows do not say which text of an ordered part they are, so such a part keeps its current words.
-    if (block?.sequence?.some(node => node.kind === "inline")) continue
-    // Region rows hold the background and region words, which the layout adds again by itself.
-    const rows = sources.filter(src => src.route === `block:${id}` && !src.region)
-    const once = rows.filter((src, at) => rows.findIndex(row => row.channel === src.channel && row.text === src.text) === at)
-    frozen[`block:${id}`] = {
-      name: rows[0]?.label.replace("Part · ", "") ?? block?.name ?? id,
-      positive: joinSegmentList(once, "positive"), negative: joinSegmentList(once, "negative"),
-    }
-  }
-  return frozen
-}
-
 // An image also stores the deleted items whose words it used, at the place of those words.
 function picksWithDeleted(picks, orphans = []) {
   const rows = [...picks]
@@ -367,6 +358,7 @@ function* continueFromImage(data, catalog, mutation, imageRef, mode, caller) {
   const scope = imageScope(caller)
   const image = yield* lineageSource(yield* lookupImage(imageRef, scope), scope)
   const base = settingsFromImage(data, image)
+  base.source_ordinal = image.ordinal ?? null
   const model = models(catalog).find(m => m.id === base.param_overrides?.model)
   base.param_overrides = stripFixedSamplingParams(base.param_overrides, model)
   const changedSince = computeChangedSince(data, catalog, image)
@@ -427,41 +419,20 @@ function joinSegmentList(list, channel) {
 }
 
 function annotateKeptByteLen(build, report) {
-  const issueRow = (report?.issues ?? []).find(row => row.pointer === "/prompt" && typeof row.kept_byte_len === "number")
-  const kept = issueRow ? issueRow.kept_byte_len : null
+  const lengths = dict()
+  for (const issue of report?.issues ?? []) {
+    const channel = { "/prompt": "positive", "/negative_prompt": "negative" }[issue.pointer]
+    if (channel && Number.isSafeInteger(issue.kept_byte_len) && issue.kept_byte_len >= 0) {
+      lengths[channel] ??= issue.kept_byte_len
+    }
+  }
   for (const row of build ?? []) {
-    if (row.channel !== "positive" || row.byte_start == null) continue
+    if (row.byte_start == null) continue
+    const kept = lengths[row.channel]
     row.truncated = kept != null && row.byte_start >= kept
-    row.cut_from_byte = kept != null && row.byte_start < kept && kept < row.byte_end ? kept - row.byte_start : null
+    row.cut_from_byte = row.byte_start < kept && kept < row.byte_end ? kept - row.byte_start : null
   }
-  return kept
-}
-
-function* makeOwnCopyOp(data, mutation, args, caller) {
-  const row = assetPath(data, args.path, "item", activeRecipe(data))
-  const slot = row.doc.value
-  const item = row.item
-  if (!item.blocks?.length) return { content: "No shared fragments to copy" }
-  const posParts = [item.positive]
-  const negParts = [item.negative]
-  for (const bid of new Set(item.blocks)) {
-    const block = data.blocks?.[bid]?.value
-    if (!block) continue
-    posParts.push(block.positive)
-    negParts.push(block.negative)
-  }
-  posParts.push(item.after_positive)
-  const next = {
-    ...item,
-    positive: posParts.filter(Boolean).join(", "),
-    negative: negParts.filter(Boolean).join(", "),
-  }
-  delete next.blocks
-  delete next.after_positive
-  const idx = slot.items.indexOf(item)
-  itemEdit(mutation, slot, next, idx, item, idx)
-  checkGraph(data)
-  return yield* commit(mutation, { path: row.path, lines: [`~ Own copy ${row.path}`] }, caller)
+  return lengths.positive ?? null
 }
 
 function resolveLiveAdapterDoc(data, entry) {
@@ -483,13 +454,13 @@ function* fillApplyOp(data, catalog, mutation, args, caller) {
     const patch = { file: entry.file }
     for (const f of entry.fields ?? []) {
       if (!f.will_fill) continue
-      const liveFilled = f.field === "trigger_words" ? adapterHasTriggerWords(doc) : Boolean(doc?.[f.field])
+      const liveFilled = f.field === "trigger_words" ? adapterHasTriggerWords(doc) : doc?.[f.field] != null && doc[f.field] !== ""
       if (liveFilled) {
         conflicts.push({ id: liveId ?? entry.id, field: f.field, reason: "already_filled" })
         continue
       }
       if (f.field === "label") patch.label = f.suggested
-      else if (f.field === "model") patch.model = f.suggested
+      else if (f.field === "model" || f.field === "recommended_scale") patch[f.field] = f.suggested
       else if (f.field === "trigger_words") {
         if (doc?.prompt_sets?.length) {
           const sets = clone(doc.prompt_sets)

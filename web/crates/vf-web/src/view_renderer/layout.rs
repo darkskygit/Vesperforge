@@ -9,13 +9,18 @@ impl Draw<'_, '_> {
                 let min = f32::from(*min_width);
                 let max = f32::from(*max_width);
                 let width = self.page.interaction.inspector_width.unwrap_or(f32::from(*default_width)).clamp(min, max);
-                let footer = spec.footer.as_ref().map(|footer| (footer, body.h.min(self.footer_height(footer, 76.0))));
+                let footer = spec.footer.as_ref().map(|footer| (footer, body.h.min(self.footer_height(footer, if compact { body.w } else { width }, 76.0))));
                 let view = Rect { h: body.h - footer.map_or(0.0, |(_, h)| h), ..body };
-                let mut canvas = if compact { Rect { y: body.y - scroll, ..view } } else { Rect { w: body.w - width, ..body } };
+                let mut canvas = if compact { Rect { y: body.y - scroll, ..view } } else { Rect { w: body.w - width, ..view } };
                 let stage_scroll = if compact { 0.0 } else { scroll };
                 self.compact_stage = compact;
+                let mut children = spec.sections.iter().filter(|node| self.visible(node, None))
+                    .flat_map(|node| if let ViewNode::Section { children, .. } = node { children.as_slice() } else { std::slice::from_ref(node) })
+                    .filter(|node| self.visible(node, None));
+                self.solo_stage = matches!(children.next(), Some(ViewNode::Stage { .. })) && children.next().is_none();
                 let stage_end = self.column(&spec.sections, if compact { view } else { canvas }, canvas.y + 16.0 - stage_scroll, "s", false);
                 self.compact_stage = false;
+                self.solo_stage = false;
                 let mut panel = if compact {
                     canvas.h = stage_end + 8.0 - canvas.y;
                     Rect { y: canvas.bottom(), h: (view.bottom() - canvas.bottom()).max(0.0), ..view }
@@ -171,9 +176,12 @@ impl Draw<'_, '_> {
             self.control_width(node, item).max(44.0)
         };
         let face = Rect { w: width, y: rect.y + 6.0, h: (rect.h - 12.0).max(0.0), ..rect };
-        if face.x < self.body.right() && face.right() > self.body.x {
+        let visible_w = face.intersect(self.body).w;
+        if visible_w > 0.0 {
+            let first_hit = self.scene.hit_count();
             if matches!(node, ViewNode::Item { .. }) { self.item(node, face, id, item); }
             else { self.control(node, face, id, item); }
+            if self.touch() && visible_w < 44.0 { self.scene.retain_hits_from(first_hit, |_| false); }
         }
         width + 4.0
     }
@@ -184,6 +192,40 @@ impl Draw<'_, '_> {
 mod tests {
     use super::*;
     use crate::{app::UiEvent, global_stage::GlobalRoute, state::{ConnectionStatus, PluginRegistration}};
+
+    #[test]
+    fn clipped_touch_categories_wait_for_a_full_target() {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let categories: Vec<_> = (0..8).map(|i| json!({"kind":"item","title":format!("Category {i}"),
+            "action":{"kind":"set_local","key":"category","value":i.to_string()}})).collect();
+        let view = serde_json::from_value(json!({"id":"library","title":"Library","spec":{
+            "layout":{"kind":"three_pane"}, "sidebar":[{"kind":"section","children":categories}],
+            "sections":[{"kind":"section","title":"Records"}]
+        }})).unwrap();
+        app.state.register_plugin_entry(PluginRegistration { plugin_id:"catalog".into(), views: vec![view],
+            origin:vf_harness_proto::ext::Origin::UserGlobal, ..Default::default() });
+        app.global.catalog_loaded = true;
+        app.state.connection = ConnectionStatus::Connected;
+        app.set_input_modality(crate::state::InputModality { coarse_pointer: true, can_hover: false });
+        app.dispatch_ui_event(UiEvent::GlobalRoute { route: Some(GlobalRoute::Page {
+            plugin: "catalog".into(), view: "library".into(), param: None,
+        }) });
+        let _ = app.render_frame(390.0, 844.0, 1.0);
+        let (strip, end, _) = app.page_frame.category_scroll.unwrap();
+        app.page_interaction.category_offset = end;
+        let full = app.render_frame(390.0, 844.0, 1.0);
+        let last = "nav0/7";
+        let face = full.scene.hit_regions.iter().find(|hit| hit.payload == last).unwrap().rect;
+        app.page_interaction.category_offset = end - (strip.right() - face.x - 32.0);
+        let clipped = app.render_frame(390.0, 844.0, 1.0);
+        let shown = clipped.scene.all_commands().any(|cmd| matches!(cmd,
+            vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Category 7"));
+        assert!(shown && !clipped.scene.hit_regions.iter().any(|hit| hit.payload == last));
+        app.dispatch_ui_event(UiEvent::Wheel { x: strip.x + 30.0, y: strip.y + 18.0,
+            delta_x: 12.0, delta_y: 0.0, delta_mode: 0 });
+        let scrolled = app.render_frame(390.0, 844.0, 1.0);
+        assert!(scrolled.scene.hit_regions.iter().any(|hit| hit.payload == last && hit.rect.w >= 44.0));
+    }
 
     #[test]
     fn plugin_layout_resizes_dismisses_drawer_and_drills_into_details() {

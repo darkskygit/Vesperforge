@@ -513,6 +513,7 @@ function pendingStrip(tasks) {
     const batch = task.task_id ?? `node:${task.call_node_id}`
     return (task.items ?? []).filter(item => item.pending).map(item => ({
       id: `${batch}:${item.slot_id ?? item.slot}`, batch, task_id: task.task_id ?? item.task_id, slot_id: item.slot_id,
+      key: `${batch}:${item.slot_id ?? item.slot}`, width: 4, height: 3, date: "In progress",
       pending: true, progress_text: task.total ? `Step ${task.completed}/${task.total}` : "Queued",
     }))
   })

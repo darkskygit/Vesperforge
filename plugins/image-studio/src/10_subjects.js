@@ -374,35 +374,6 @@ function adaptersSummary(adapters, modified) {
   ].filter(Boolean).map(text => ({ text, modified }))
 }
 
-function recipeSubjectBadge(data, recipe) {
-  const bound = (recipe.subject_ids ?? []).map(id => data.subjects?.[id]?.value).filter(Boolean)
-  if (!bound.length) return ""
-  const series = [...new Set(bound.map(s => s.series).filter(Boolean))].join(", ")
-  const aliases = new Map()
-  for (const alias of bound.flatMap(subject => subject.aliases ?? [])) {
-    if (!aliases.has(alias.toLowerCase())) aliases.set(alias.toLowerCase(), alias)
-    if (aliases.size === 2) break
-  }
-  const badge = [series, [...aliases.values()].join(", ")].filter(Boolean).join(" · ")
-  return badge || bound.map(subject => subject.name).join(", ")
-}
-
-function partSubjectBadge(data, block) {
-  if (block.layout?.regions?.length) return "regions"
-  const names = (block.subject_ids ?? []).map(id => data.subjects?.[id]?.value?.name).filter(Boolean)
-  return names.join(", ")
-}
-
-function subjectAssetCount(data, subjectId) {
-  let total = 0
-  for (const collection of ["recipes", "blocks", "slots", "adapters"]) {
-    for (const doc of Object.values(data[collection] ?? {})) {
-      if ((doc.value.subject_ids ?? []).includes(subjectId)) total++
-    }
-  }
-  return total
-}
-
 function applyAdapterMeta(adapter, input) {
   if (owns(input, "recommended_scale")) {
     if (input.recommended_scale != null && !Number.isFinite(input.recommended_scale)) fail("Recommended scale must be a number")
@@ -419,7 +390,7 @@ function applyAdapterMeta(adapter, input) {
   if (!owns(adapter, "recommended_scale")) adapter.recommended_scale = null
 }
 
-function imageSubjectTokens(image, data) {
+function imageSubjectTokens(image, data, idsOnly = false) {
   const meta = image.meta ?? image
   const prov = meta?.provenance ?? {}
   const tokens = []
@@ -448,6 +419,7 @@ function imageSubjectTokens(image, data) {
         for (const sid of entry.subject_ids ?? []) subjectIds.add(sid)
       }
     }
+    if (idsOnly) return subjectIds
     for (const sid of subjectIds) {
       const subject = data.subjects?.[sid]?.value
       if (!subject) continue
@@ -456,7 +428,7 @@ function imageSubjectTokens(image, data) {
       for (const alias of subject.aliases ?? []) tokens.push(alias)
     }
   }
-  return tokens
+  return idsOnly ? subjectIds : tokens
 }
 
 function draftProfile(data, catalog, recipe, resolved) {

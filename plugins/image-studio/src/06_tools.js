@@ -1,32 +1,30 @@
 function* deleteImages(args, scope) {
-  const requested = args.ordinals ?? (scope.include_global && /^#[1-9]\d*$/.test(args.path) ? [Number(args.path.slice(1))] : [])
-  if (!Array.isArray(requested) || !requested.length || requested.length > 64) fail("Select 1 to 64 images")
-  const ordinals = [...new Set(requested.map(value => integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")))]
+  const refs = args.images ?? args.ordinals?.map(value => `#${integer(value, 1, Number.MAX_SAFE_INTEGER, "Image number")}`)
+    ?? (scope.include_global && args.path ? [args.path] : [])
+  if (!Array.isArray(refs) || !refs.length || refs.length > 64) fail("Select 1 to 64 images")
   const selectors = []
   const hashes = new Set()
-  for (const ordinal of ordinals) {
-    const image = yield* lookupImage(`#${ordinal}`, scope)
+  const deletedOrdinals = new Set()
+  for (const ref of new Set(refs)) {
+    const image = yield* lookupImage(ref, scope)
     if (!image.mime.startsWith("image/")) fail("Select an image")
     if (image.pinned) fail("Kept images cannot be deleted. Unkeep them first.")
-    selectors.push({ ordinal, ...scope })
-    hashes.add(image.blob_hash)
+    if (image.ordinal != null) {
+      selectors.push({ ordinal: image.ordinal, ...scope })
+      deletedOrdinals.add(image.ordinal)
+    } else {
+      selectors.push({ blob_hash: image.blob_hash, ...scope })
+      hashes.add(image.blob_hash)
+    }
   }
-  const deletedOrdinals = new Set(ordinals)
   yield rpc("receipts.delete_attachments", { selectors })
-  if (focusedImage && deletedOrdinals.has(Number(focusedImage.id.slice(1)))) yield* publishFocus(null)
+  if (focusedImage && (deletedOrdinals.has(Number(focusedImage.id.slice(1))) || hashes.has(focusedImage.hash))) yield* publishFocus(null)
   if (shownImage.some(row => row.ordinal != null ? deletedOrdinals.has(row.ordinal) : hashes.has(row.blob_hash))) {
     shownImage = []
     shownImageState = null
     yield rpc("state.publish", { entity_id: "image", state: {} })
   }
-  for (const ordinal of ordinals) gallerySelection.delete(ordinal)
-  yield* publishGallerySelection()
-  if (olderGallery) {
-    olderGallery.images = olderGallery.images.filter(image => !ordinals.includes(image.meta.ordinal))
-    if (olderGallery.live_count != null) olderGallery.total_count = olderGallery.live_count + olderGallery.images.length
-    yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
-  }
-  return { content: `Deleted ${ordinals.length} ${ordinals.length === 1 ? "image" : "images"}` }
+  return { content: `Deleted ${selectors.length} ${selectors.length === 1 ? "image" : "images"}` }
 }
 
 const HISTORICAL_CONFLICTS = ["prompt", "negative_prompt", "picks", "recipe", "adapters", "vary", "base", "overlays", "lock_seed"]
@@ -318,15 +316,6 @@ function* keepImages(args, scope) {
   for (const reference of args.images) images.push(yield* lookupImage(reference, scope))
   for (const image of images) yield rpc("blobs.pin", { blob_hash: image.blob_hash, pinned: args.keep })
   const hashes = new Set(images.map(image => image.blob_hash))
-  const selected = [...gallerySelection.values()].filter(image => hashes.has(image.blob_hash))
-  for (const image of selected) image.pinned = args.keep
-  if (selected.length) yield* publishGallerySelection()
-  // A chat only marks the images already listed. The page loads the rest, because it can reach every image.
-  if (galleryFilters.kept && scope.include_global) yield* galleryPage()
-  else if (olderGallery?.images.some(image => hashes.has(image.blob_hash))) {
-    for (const image of olderGallery.images) if (hashes.has(image.blob_hash)) image.pinned = args.keep
-    yield rpc("state.publish", { entity_id: "gallery", state: olderGallery })
-  }
   if (focusedImage && hashes.has(focusedImage.hash)) yield* publishFocus({ ...focusedImage, kept: args.keep })
   if (shownImageState && hashes.has(shownImageState.blob_hash)) {
     shownImageState = { ...shownImageState, pinned: args.keep }

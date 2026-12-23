@@ -10304,16 +10304,19 @@ fn section_actions_overflow_on_the_same_row_and_wide_actions_keep_the_edge() {
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
     app.state.connection = crate::state::ConnectionStatus::Connected;
-    app.load_demo_state("plugin-view-studio-rs-gallery-models");
+    app.load_demo_state("plugin-view-studio-rs-create-narrow");
+    let workbench = &mut app.state.plugin_view_data.get_mut("image-studio").unwrap()["live_state"]["workbench"];
+    workbench["modified"] = json!(true);
+    workbench["can_save_defaults"] = json!(true);
+    workbench["draft"]["locked_from_image"] = json!("#1284");
     let frame = app.render_frame(390.0, 844.0, 2.0).scene;
-    let more = hit(&frame, "s0/more");
-    let lead = frame.hit_regions.iter().find(|hit| hit.payload.starts_with("s0/lead")).unwrap().rect;
+    let more = hit(&frame, "head0/more");
+    let lead = hit(&frame, "head0/lead");
     assert!((more.y + more.h * 0.5 - lead.y - lead.h * 0.5).abs() < 0.01);
-    assert_eq!(more.right(), 366.0);
-    assert!(!frame.hit_regions.iter().any(|hit| hit.payload == "s0/a0"));
-    assert!(app.handle_hit_action("view:menu", "s0/more", &mut Vec::new()));
+    assert_eq!(more.right(), 390.0 - 16.0);
+    assert!(app.handle_hit_action("view:menu", "head0/more", &mut Vec::new()));
     let opened = app.render_frame(390.0, 844.0, 2.0).scene;
-    assert!(opened.hit_regions.iter().any(|hit| hit.payload.starts_with("s0/more/a0") && !hit.action.is_empty()));
+    assert!(opened.hit_regions.iter().any(|hit| hit.payload.starts_with("head0/more/a") && !hit.action.is_empty()));
 
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.set_reduced_motion(true);
@@ -10339,10 +10342,14 @@ fn an_image_page_opens_its_batch_with_labels_sizes_and_compare() {
         app.set_reduced_motion(true);
         app.load_demo_state(scene);
         let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
-        let hit = frame.hit_regions.iter().find(|hit| hit.action == "view:image").expect("image hit").clone();
-        assert!(app.handle_hit_action("view:image", &hit.payload, &mut Vec::new()));
-        let item = app.viewer.current().cloned().expect("open viewer");
-        assert_eq!((item.hash.as_str(), item.name.as_str(), item.size), (hit.payload.as_str(), name, Some(size)), "{scene}");
+        assert!(frame.hit_regions.iter().any(|hit| hit.action == "view:stage_image"));
+        assert!(app.handle_hit_action("view:menu", "head0/a3/menu", &mut Vec::new()));
+        let menu = app.render_frame(1440.0, 900.0, 1.0).scene;
+        assert!(menu.hit_regions.iter().any(|hit| hit.action == "view:button" && hit.payload == "head0/a3/menu/0"));
+        assert!(app.handle_hit_action("view:button", "head0/a3/menu/0", &mut Vec::new()));
+        let item = app.viewer.current().cloned().unwrap_or_else(|| panic!("open viewer for {scene}"));
+        let image = &app.state.plugin_view_data["image-studio"]["live_state"]["image"];
+        assert_eq!((Some(item.hash.as_str()), item.name.as_str(), item.size), (image["blob_hash"].as_str(), name, Some(size)), "{scene}");
         let frame = app.render_frame(1440.0, 900.0, 1.0).scene;
         let texts: Vec<_> = frame.overlay.iter().filter_map(|cmd| match cmd {
             DrawCommand::Text { text, .. } => Some(text.as_str()),

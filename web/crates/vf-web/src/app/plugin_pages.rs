@@ -473,6 +473,9 @@ impl VfWebApp {
                 } else {
                     self.arm_plugin_undo(&call, &payload);
                     self.settle_batch(&call);
+                    if !confirmed && (call.action.starts_with("nav") || call.action.contains("/selection/")) {
+                        self.open_collection_detail();
+                    }
                     if let Some((view_id, param)) = call.then_open {
                         let current = match &self.global.route {
                             Some(crate::global_stage::GlobalRoute::Page { plugin: active, view, param })

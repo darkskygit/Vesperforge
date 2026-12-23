@@ -173,7 +173,7 @@ impl ImageBackend for &Scripted {
                 let mut files: Vec<_> = (0..256).map(|index| json!({
                     "name":format!("catalog-{index:03}.safetensors"),"model":model,"sha256":format!("catalog-{index:03}"),
                 })).collect();
-                files.push(json!({"name":"r12-style.safetensors","model":model,"sha256":"r12-style","trigger_words":["harbor light"]}));
+                files.push(json!({"name":"r12-style.safetensors","model":model,"sha256":"r12-style","recommended_scale":0.9,"trigger_words":["harbor light"]}));
                 return Ok(Value::Array(files));
             }
             let file = if self.adapter_renamed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -237,9 +237,12 @@ impl ImageBackend for &Scripted {
                             json!({"name":layer["path"], "scale":layer["scale"], "sha256":sha})
                         }).collect::<Vec<_>>();
                         let (width, height) = if self.real_scale { fixture_pixels(&request) } else { (2, 3) };
+                        let issues = if request["negative_prompt"] == "雪, 山" {
+                            json!([{"pointer":"/negative_prompt","severity":"warning","kept_byte_len":3}])
+                        } else { json!([]) };
                         json!({"id":id,"status":"completed","asset_id":asset_id,
                             "result":{"elapsed_ms":320 + self.queued,"queued_ms":self.queued,
-                                "seed":request["seed"],"weights_digest":"fixture-weights","loras":loras,
+                                "seed":request["seed"],"weights_digest":"fixture-weights","loras":loras,"issues":issues,
                                 "effective":{"model":request["model"],"width":width,"height":height,
                                     "steps":request["steps"],"cfg":if self.real_scale { request["cfg"].as_f64().map_or(Value::Null, |cfg| json!(cfg)) } else { request["cfg"].clone() },"sampler":request["sampler"]}}})
                     }
@@ -818,6 +821,21 @@ async fn studio_call(kernel: &SessionKernel, serial: &mut u32, tool: &str, args:
     reply
 }
 
+async fn studio_query(kernel: &SessionKernel, serial: &mut u32, args: Value) -> Value {
+    let reply = studio_call(kernel, serial, "query", args).await;
+    serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
+}
+
+fn fixture_query(mut reply: Value) -> Value {
+    reply.as_object_mut().unwrap().remove("rev");
+    if let Some(cursor) = reply["next_cursor"].as_str() {
+        let mut cursor: Value = serde_json::from_str(cursor).unwrap();
+        if let Some(revision) = cursor.get_mut("r") { *revision = json!("fixture"); }
+        reply["next_cursor"] = json!(cursor.to_string());
+    }
+    reply
+}
+
 async fn reference_view(
     kernel: &SessionKernel,
     addr: &SessionAddr,
@@ -957,16 +975,9 @@ fn assert_reference_bindings(
 
 fn assert_studio_bindings(views: &Value, state: &Value, local: &Value, image: &str, cache: &mut ExprParseCache) {
     let views = views.as_array().unwrap();
-    assert_eq!(views.len(), 6);
+    assert_eq!(views.len(), 4);
     for view in views {
         let param = match view["id"].as_str().unwrap() {
-            "library-asset" => {
-                for asset in ["recipe:portraits", "slot:style", "adapter:fixture.safetensors", "block:window", "subject:mira", "all-adapters"] {
-                    assert_reference_bindings(view, state, Some(asset), local, Some(false), cache);
-                }
-                continue;
-            }
-            "asset-item" => Some("character=mira"),
             "image" => Some(image),
             "create" | "library" | "gallery" => None,
             id => panic!("missing bindings case for {id}"),
@@ -1047,7 +1058,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let gallery_empty = studio_view(&kernel, &addr, |state| {
         let live = &state["live_state"];
         live["workbench"]["recipe_name"] == "Untitled"
-            && live["library"].is_object()
+            && live["counts"].is_object()
             && live["changes"].as_array().is_some_and(Vec::is_empty)
     }).await;
     let untitled = &gallery_empty["live_state"]["workbench"];
@@ -1237,20 +1248,9 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         state["live_state"]["detail"]["adapter_rows"][0]["scale"] == 0.7
     ).await;
     assert_eq!(library["live_state"]["detail"]["adapter_rows"][1]["words_mode"], "custom");
-    let cursor = compare["recent_media_receipts"][0].clone();
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_more","value":{
-        "before_ms":cursor["created_ms"],"before_node_id":cursor["call_node_id"]
-    }})).await;
-    let older = kernel.global_plugin_view_state(STUDIO).await.unwrap();
-    assert!(older["live_state"]["gallery"]["images"].as_array().unwrap().iter().any(|row|
-        row["blob_hash"] == hash && row["meta"]["provenance"]["group"].is_string() && row["meta"]["provenance"]["picks"].is_null()));
-
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_select","value":1})).await;
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_select","value":4})).await;
-    let selected = kernel.global_plugin_view_state(STUDIO).await.unwrap();
-    let selection = &selected["live_state"]["gallery_selection"];
-    assert_eq!(selection["labels"], json!(["#1 / Night market", "#4 / Beret"]));
-    assert_eq!(selection["protected"], true);
+    let gallery = studio_query(&kernel, &mut serial, json!({"op":"gallery"})).await;
+    assert!(gallery["items"].as_array().unwrap().iter().any(|row|
+        row["hash"] == hash && row["provenance"]["group"].is_string() && row["provenance"]["picks"].is_null()));
     let delete = |op_id: &str, confirmed, ordinals: Value| vf_harness::kernel::plugin_views::UiCall {
         tool: "studio.delete".into(), op_id: op_id.into(), args: json!({"target":"images","ordinals":ordinals}), confirmed,
     };
@@ -1259,10 +1259,9 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     assert!(protected["content"].as_str().unwrap().contains("Kept images"));
     assert_eq!(kernel.global_plugin_view_state(STUDIO).await.unwrap()["recent_media_receipts"], compare["recent_media_receipts"]);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"keep_image","image":"#4","value":true})).await;
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_filter","field":"kept","value":true})).await;
-    let filtered = kernel.global_plugin_view_state(STUDIO).await.unwrap();
-    let kept_ordinals: Vec<_> = filtered["live_state"]["gallery"]["images"].as_array().unwrap().iter()
-        .map(|row| row["meta"]["ordinal"].as_u64().unwrap()).collect();
+    let filtered = studio_query(&kernel, &mut serial, json!({"op":"gallery","kept":true})).await;
+    let kept_ordinals: Vec<_> = filtered["items"].as_array().unwrap().iter()
+        .map(|row| row["ordinal"].as_u64().unwrap()).collect();
     assert_eq!(kept_ordinals, [4, 1]);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"keep_image","image":"#4","value":false})).await;
     let deleted = kernel.global_plugin_ui_call(STUDIO.into(), delete("studio-delete-unkept", true, json!([4,5]))).await.unwrap();
@@ -1270,7 +1269,6 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let after_delete = kernel.global_plugin_view_state(STUDIO).await.unwrap();
     assert!(!after_delete["recent_media_receipts"].as_array().unwrap().iter()
         .flat_map(|row| row["attachments"].as_array().unwrap()).any(|row| matches!(row["meta"]["ordinal"].as_u64(), Some(4 | 5))));
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"gallery_filter","field":"kept","value":false})).await;
 
     for args in [
         json!({"target":"subject","path":"mira","subject":{"name":"Mira","series":"Harbor Tales","aliases":["Tide"]}}),
@@ -1295,17 +1293,14 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
         }
         let state = kernel.global_plugin_view_state(STUDIO).await.unwrap();
         assert_eq!(state["live_state"]["detail"]["target"], target);
-        library_details.insert(format!("studio_library_{name}"), studio_overlay(state, Some(&hash), &["library", "pickers", "changes", "detail"], false));
+        library_details.insert(format!("studio_library_{name}"), studio_overlay(state, Some(&hash), &["counts", "changes", "detail"], false));
     }
     assert_eq!(library_details["studio_library_slot"]["live_state"]["detail"]["errors"], json!(["A slot shown in every recipe must default to None."]));
     assert_eq!(library_details["studio_library_subject"]["live_state"]["detail"]["link_rows"].as_array().unwrap().len(), 5);
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"library_search","value":"tide"})).await;
-    let search = kernel.global_plugin_view_state(STUDIO).await.unwrap();
-    for group in ["recipes", "parts", "slots", "adapters", "subjects"] {
-        assert!(!search["live_state"]["library"][group].as_array().unwrap().is_empty(), "{group}");
+    for category in ["recipes", "parts", "slots", "adapters", "subjects"] {
+        let matches = studio_query(&kernel, &mut serial, json!({"op":"collection","category":category,"q":"tide"})).await;
+        assert!(!matches["items"].as_array().unwrap().is_empty(), "{category}");
     }
-    library_details.insert("studio_library_search".into(), studio_overlay(search, Some(&hash), &["library", "pickers", "detail"], false));
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"library_search","value":""})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"portraits"})).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"add_part","value":"window"})).await;
     kernel.dispatch(run("studio-regions", "generate", json!({"base":"workbench"}))).await.unwrap();
@@ -1408,19 +1403,16 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
     let view_state = json!({"home-assistant":ha, "image-studio":canonical_studio_state(kept, None, demo_color)});
     let mut overlays = json!({
         "gallery": studio_overlay(compare.clone(), Some(&hash), &[], true),
-        "gallery_empty": studio_overlay(gallery_empty, None, &["workbench", "library", "changes"], true),
+        "gallery_empty": studio_overlay(gallery_empty, None, &["workbench", "counts", "changes"], true),
         "studio_fixed": studio_overlay(fixed, Some(&hash), &["workbench"], false),
         "studio_pinned": studio_overlay(pinned, Some(&hash), &["workbench"], false),
         "studio_blocked": studio_overlay(blocked, Some(&hash), &["workbench"], false),
         "studio_compare": studio_overlay(compare, Some(&hash), &["workbench"], true),
-        "studio_library": studio_overlay(library, Some(&hash), &["library", "changes", "detail"], false),
-        "studio_library_delete": studio_overlay(deletion, Some(&hash), &["library", "changes", "detail", "delete_preview"], false),
-        "studio_library_agent": studio_overlay(agent, Some(&hash), &["library", "changes", "detail", "change"], false),
+        "studio_library": studio_overlay(library, Some(&hash), &["counts", "changes", "detail"], false),
+        "studio_library_delete": studio_overlay(deletion, Some(&hash), &["counts", "changes", "detail", "delete_preview"], false),
+        "studio_library_agent": studio_overlay(agent, Some(&hash), &["counts", "changes", "detail", "change"], false),
         "studio_multi": studio_overlay(multi, Some(&hash), &["workbench"], false),
         "studio_image": studio_overlay(image, Some(&hash), &["image"], false),
-        "gallery_older": studio_overlay(older, Some(&hash), &["gallery"], false),
-        "gallery_selected": studio_overlay(selected, Some(&hash), &["gallery_selection"], true),
-        "gallery_kept": studio_overlay(filtered, Some(&hash), &["gallery", "gallery_selection"], true),
         "studio_restored": studio_overlay(restored, Some(&hash), &["workbench"], false),
         "offline": {"service_health": {"state": "starting"}},
         "isolated": {"service_health": {"state":"quarantined", "crash_count":5, "span_s":21,
@@ -1447,8 +1439,7 @@ async fn reference_plugins_match_canonical_fixture_and_bindings() {
             assert_studio_bindings(views, &state, &local, &real_scale_hash(&json!({"meta":{"ordinal":5}})), &mut expr_cache);
             continue;
         }
-        let mut state = apply_reference_overlay(studio, overlay);
-        if name == "gallery_older" { state["recent_media_receipts"] = json!([]); }
+        let state = apply_reference_overlay(studio, overlay);
         assert_studio_bindings(views, &state, &local, &image, &mut expr_cache);
     }
     let home = plugins.iter().find(|entry| entry["plugin_id"] == HOME).unwrap();
@@ -1501,8 +1492,8 @@ fn write_studio_plugin(dir: &Path, prefix_first: &str) {
     }
 }
 
-const STUDIO_SOURCES: [&str; 11] = ["workbench", "pickers", "library", "adapter_search", "changes", "detail",
-    "change", "gallery", "gallery_selection", "image", "delete_preview"];
+const STUDIO_SOURCES: [&str; 8] = ["workbench", "counts", "changes", "detail",
+    "change", "dismissed", "image", "delete_preview"];
 
 /// Ordinal `n` of a real-scale run shows the square demo image `f{n - 1}` (hex). A portrait run shows `e0`.
 /// The second model's images after the portrait show `d{n - 18}`.
@@ -1542,7 +1533,7 @@ async fn run_studio(kernel: &SessionKernel, addr: &SessionAddr, events: &mut vf_
 }
 
 /// Builds the library and runs that a person has after some weeks of use: 257 adapter files with one in use,
-/// three recipes and sixteen square images. Each overlay applies on top of `studio_rs`.
+/// three recipes and sixteen images. Each overlay applies on top of `studio_rs`.
 async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let data = home.join("data-real-scale");
     let root = home.join("workspace-real-scale");
@@ -1552,27 +1543,33 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     let host = PluginHost::for_workspaces(trust).with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
     let backend = Arc::new(Scripted { distinct_images: true, real_scale: true, ..Scripted::default() });
     let kernel = SessionKernel::start_with_plugin_host(KernelConfig {
-        data_dir: data, model: backend.clone(), streams: None, log_poll: None,
+        data_dir: data.clone(), model: backend.clone(), streams: None, log_poll: None,
         registry: Arc::new(Registry::new(builtin::core_contributions(PermissionMode::FullAccess))),
     }, Arc::new(host)).unwrap();
     let addr = kernel.open(root, HostInjection::default()).await.unwrap();
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
-    studio_view(&kernel, &addr, |state| state["live_state"]["library"]["adapter_total"] == 257).await;
+    studio_view(&kernel, &addr, |state| state["live_state"]["counts"]["adapters"] == 257).await;
     let mut serial = 0;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"block","path":"coat-fabric","block":{
+        "name":"Raincoat fabric","kind":"fragment","positive":"yellow rain coat"
+    }})).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"adapter","path":"r12-style","adapter":{
+        "file":"r12-style.safetensors","label":"Harbor Style","default_scale":0.7
+    }})).await;
     studio_call(&kernel, &mut serial, "save", json!({"target":"slot","path":"outfit","slot":{
         "label":"Outfit","default":["coat"],"allow_none":false,"items":[
-            {"id":"coat","label":"Rain coat","positive":"yellow rain coat"},
+            {"id":"coat","label":"Rain coat","blocks":["coat-fabric"]},
             {"id":"cape","label":"Cape","positive":"navy wool cape"}
         ]
     }})).await;
     studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":"r12","recipe":{
         "name":"R12 Harbor","model":REAL_SCALE_MODEL,
-        "prefix":{"positive":"harbor at dusk","loras":[{"file":"r12-style.safetensors","scale":0.7}]},
+        "prefix":{"positive":"harbor at dusk","negative":"雪, 山","loras":[{"file":"r12-style.safetensors","scale":0.7}]},
         "slots":[{"slot_id":"outfit"}],"params":{"width":1024,"height":1024,"cfg":1}
     }})).await;
-    for (id, name, prompt) in [("pier", "Pier Study", "wooden pier at noon"), ("ferry", "Night Ferry", "ferry deck at night")] {
+    for (id, name, prompt, aspect) in [("pier", "Pier Study", "wooden pier at noon", "3:4"), ("ferry", "Night Ferry", "ferry deck at night", "16:9")] {
         studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":id,"recipe":{
-            "name":name,"model":REAL_SCALE_MODEL,"prefix":{"positive":prompt},"params":{"aspect":"1:1"}
+            "name":name,"model":REAL_SCALE_MODEL,"prefix":{"positive":prompt},"params":{"aspect":aspect}
         }})).await;
     }
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"r12"})).await;
@@ -1620,26 +1617,49 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
         live["workbench"]["recipe_id"] == "r12" && live["detail"]["key"] == "r12"
             && live["workbench"]["controls"]["params"]["count"] == 4
     }).await;
+    {
+        let sql = rusqlite::Connection::open(data.join("harness.sqlite")).unwrap();
+        for (index, receipt) in full["recent_media_receipts"].as_array().unwrap().iter().enumerate() {
+            sql.execute("UPDATE plugin_receipt_index SET created_ms=?1 WHERE call_node_id=?2",
+                [1_735_689_600_000_i64 - (index / 2) as i64 * 86_400_000, receipt["call_node_id"].as_i64().unwrap()]).unwrap();
+        }
+    }
+    for image in ["#16", "#15"] {
+        studio_call(&kernel, &mut serial, "workbench", json!({"op":"keep_image","image":image,"value":true})).await;
+    }
+    let gallery_page = studio_query(&kernel, &mut serial, json!({"op":"gallery"})).await;
+    assert_eq!(gallery_page["items"].as_array().unwrap().iter().filter(|row| row["starred"] == true).count(), 2);
+    let gallery_kept = studio_query(&kernel, &mut serial, json!({"op":"gallery","kept":true})).await;
+    let recipes_page = studio_query(&kernel, &mut serial, json!({"op":"collection","category":"recipes"})).await;
     let live = &full["live_state"];
     assert_eq!(live["workbench"]["controls"]["size_choice"], "1:1");
     assert_eq!(live["workbench"]["controls"]["single_model"], REAL_SCALE_MODEL);
-    assert!(live["adapter_search"]["create"].is_null());
     assert!(live["workbench"].to_string().len() < 24 * 1024);
-    assert_eq!(live["library"]["adapters"].as_array().unwrap().len(), 1);
-    assert_eq!(live["library"]["adapters"][0]["uses"], "1 use");
-    assert_eq!(live["library"]["adapter_total"], 257);
+    let files = studio_query(&kernel, &mut serial, json!({"op":"collection","category":"adapters"})).await;
+    assert_eq!(files["total"], 257);
+    let style = studio_query(&kernel, &mut serial, json!({"op":"collection","category":"adapters","q":"r12-style"})).await;
+    assert_eq!(style["items"][0]["uses"], 1);
     assert_eq!(live["detail"]["auto"], true);
     assert_eq!(full["recent_media_receipts"].as_array().unwrap().iter()
         .map(|row| row["attachments"].as_array().unwrap().len()).sum::<usize>(), 16);
-    for source in ["workbench", "pickers", "library", "detail", "adapter_search"] {
+    for source in ["workbench", "counts", "detail"] {
         assert!(live[source].to_string().len() <= vf_harness_proto::limits::MAX_PLUGIN_LIVE_STATE_BYTES, "{source} exceeds a state publish");
     }
-    let image = four["recent_media_receipts"][0]["attachments"][0]["blob_hash"].as_str().unwrap().to_owned();
-    assert_eq!(four["recent_media_receipts"][0]["attachments"][0]["meta"]["ordinal"], 5);
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"image","path":image}})).await;
-    let opened = studio_view(&kernel, &addr, |state| state["live_state"]["image"]["blob_hash"] == image.as_str()).await;
-    studio_call(&kernel, &mut serial, "workbench", json!({"op":"show_files"})).await;
-    let files = studio_view(&kernel, &addr, |state| state["live_state"]["change"]["files"] == true).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"recipe","path":"r12","recipe":{
+        "prefix":{"positive":"harbor after sunrise"}
+    }})).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"block","path":"coat-fabric","block":{
+        "positive":"red rain coat"
+    }})).await;
+    studio_call(&kernel, &mut serial, "save", json!({"target":"adapter","path":"r12-style","adapter":{
+        "default_scale":0.8
+    }})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"target":"image","path":"#5","filters":{}}})).await;
+    let opened = studio_view(&kernel, &addr, |state| state["live_state"]["image"]["ref"] == "#5").await;
+    let changes = &opened["live_state"]["image"]["changed_since"];
+    assert_eq!(each(changes, "/previous_value"), ["harbor at dusk", "yellow rain coat", "0.7"]);
+    assert_eq!(opened["live_state"]["image"]["viewer_index"], 0);
+    assert_eq!(opened["live_state"]["image"]["negative_segments"][0]["cut_from_byte"], 3);
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"set_size","value":"3:4"})).await;
     run_studio(&kernel, &addr, &mut events, &mut serial, "rs-portrait", 1).await;
     let portrait = studio_view(&kernel, &addr, |state|
@@ -1669,7 +1689,7 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     }).await;
     assert_eq!(models["recent_media_receipts"][0]["attachments"][0]["meta"]["result"]["effective"]["model"],
         REAL_SCALE_SECOND_MODEL);
-    assert_eq!(models["live_state"]["pickers"]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(models["live_state"]["counts"]["models"], 2);
     backend.create_pressure.store(true, Ordering::Relaxed);
     let (narrow, blocked) = create_pressure(&kernel, &addr, &mut serial).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"switch","value":"licia-moss"})).await;
@@ -1686,7 +1706,8 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"save"})).await;
     let save_after = studio_view(&kernel, &addr, |state| {
         state["live_state"]["workbench"]["can_save_defaults"] == false &&
-            state["live_state"]["workbench"]["controls"]["params"]["seed"] == 7301
+            state["live_state"]["workbench"]["controls"]["params"]["seed"] == 7301 &&
+            state["live_state"]["detail"]["asset"]["params"]["seed"] == 7301
     }).await;
     studio_call(&kernel, &mut serial, "workbench", json!({"op":"open_drawer","value":{"route":"recipe:licia-moss"}})).await;
     let drawer = studio_view(&kernel, &addr, |state| state["live_state"]["drawer"]["route"] == "recipe:licia-moss").await;
@@ -1708,27 +1729,63 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
         json!({"op":"strip","limit":50,"tasks":running["active_tasks"]})).await;
     let cancel_path = format!("/v1/plugins/image-studio/tasks/{}/cancel", task["task_id"].as_str().unwrap());
     host_request(&app, "POST", &cancel_path, json!({})).await;
+    let docs = kernel.plugin_documents(STUDIO, None).unwrap();
+    for i in 0..2000 {
+        let id = format!("harbor-part-{i:04}");
+        docs.put("blocks", &id, None, json!({"id":id,"schema":1,"name":format!("Harbor part {i:04}"),
+            "kind":"scene","positive":"Harbor lanterns","overlayable":true})).unwrap();
+    }
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"open","value":{"route":"block:harbor-part-0000"}})).await;
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"refresh"})).await;
+    let parts = studio_view(&kernel, &addr, |state| {
+        let live = &state["live_state"];
+        live["detail"]["path"] == "harbor-part-0000" && live["counts"]["parts"].as_u64().unwrap_or_default() >= 2000
+    }).await;
+    let mut parts_pages = Vec::new();
+    let mut args = json!({"op":"collection","category":"parts","q":"Harbor part","limit":50,"refresh":true});
+    loop {
+        let found = studio_query(&kernel, &mut serial, args.clone()).await;
+        args["refresh"] = json!(false);
+        args["cursor"] = found["next_cursor"].clone();
+        parts_pages.push(fixture_query(found));
+        if args["cursor"].is_null() { break; }
+    }
+    assert_eq!(parts_pages.last().unwrap()["items"][49]["id"], "harbor-part-1999");
+
+    studio_call(&kernel, &mut serial, "workbench", json!({"op":"fill_preview","ids":["r12-style.safetensors"]})).await;
+    let fill = studio_view(&kernel, &addr, |state| state["live_state"]["fill"]["count"].is_number()).await;
+    let (sparse, twins) = studio_gallery_pressure(&kernel, &data, &mut serial).await;
     kernel.shutdown().await;
 
     let overlay = |state: Value, sources: &[&str], media: bool| {
         real_scale_overlay(canonical_studio_state(state, None, real_scale_hash), sources, media)
     };
     let mut overlays = serde_json::Map::new();
-    overlays.insert("studio_rs".into(), overlay(full, &STUDIO_SOURCES, true));
+    let mut base = overlay(full, &STUDIO_SOURCES, true);
+    base["demo_gallery"] = canonical_gallery(gallery_page, &base["recent_media_receipts"]);
+    base["demo_kept"] = canonical_gallery(gallery_kept, &base["recent_media_receipts"]);
+    base["demo_collection"] = fixture_query(recipes_page);
+    overlays.insert("studio_rs".into(), base);
+    let mut library = overlay(parts, &["counts", "detail"], false);
+    library["demo_collection_pages"] = json!(parts_pages);
+    overlays.insert("studio_rs_library_pressure".into(), library);
     for (name, state) in [("studio_rs_two", two), ("studio_rs_one", one), ("studio_rs_twice", twice), ("studio_rs_four", four)] {
         overlays.insert(name.into(), overlay(state, &[], true));
     }
     overlays.insert("studio_rs_image".into(), overlay(opened, &["image"], false));
-    overlays.insert("studio_rs_files".into(), overlay(files, &["change", "detail", "adapter_search"], false));
+    overlays.insert("studio_rs_files".into(), json!({"demo_collection":fixture_query(files)}));
+    overlays.insert("studio_rs_fill".into(), overlay(fill, &["fill"], false));
     overlays.insert("studio_rs_portrait".into(), overlay(portrait, &["workbench"], true));
     // The pending batch takes the ID its receipt gets: its first ordinal follows the four images before it.
     let mut tasks = generating["active_tasks"].clone();
     canonical_tasks(&mut tasks, 1005);
     let mut generating = overlay(generating, &[], true);
     generating["active_tasks"] = tasks;
+    overlays.insert("studio_rs_sparse".into(), json!({"demo_gallery_pages":sparse}));
+    overlays.insert("studio_rs_twins".into(), json!({"demo_gallery":twins}));
     overlays.insert("studio_rs_generating".into(), generating);
     overlays.insert("studio_rs_custom".into(), overlay(custom, &["workbench"], false));
-    overlays.insert("studio_rs_models".into(), overlay(models, &["workbench", "pickers", "gallery"], true));
+    overlays.insert("studio_rs_models".into(), overlay(models, &["workbench", "counts"], true));
     let query_data = |reply: Value| serde_json::from_str::<Value>(reply["content"].as_str().unwrap()).unwrap();
     let pressure_strip = canonical_strip(query_data(pressure_strip));
     for (name, state) in [
@@ -1758,6 +1815,75 @@ async fn real_scale_studio(home: PathBuf) -> serde_json::Map<String, Value> {
     overlays.insert("studio_rs_running".into(), running);
     overlays.get_mut("studio_rs_four").unwrap()["demo_strip"] = canonical_strip(strip);
     overlays
+}
+
+async fn studio_gallery_pressure(kernel: &SessionKernel, data: &Path, serial: &mut u32) -> (Vec<Value>, Value) {
+    {
+        let sql = rusqlite::Connection::open(data.join("harness.sqlite")).unwrap();
+        sql.execute_batch("
+            BEGIN;
+            CREATE TEMP TABLE archive AS WITH RECURSIVE n(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8193
+            ) SELECT i, 10000+i AS task, CASE i WHEN 1 THEN 1031 ELSE 2000+i END AS ordinal FROM n;
+            INSERT INTO plugin_task SELECT task, 'archive-'||task, 'image-studio', 'archive-'||task,
+                'fixture', 'done', 'fixture', '', 2000000000000+i+CASE WHEN i IN (1030,1031) THEN 10000 ELSE 0 END,
+                2000000000000+i+CASE WHEN i IN (1030,1031) THEN 10000 ELSE 0 END,
+                'studio.generate', '{}', '{}' FROM archive;
+            INSERT INTO plugin_task_slot(task,slot_id,status,preview_json,item_json)
+                SELECT task,'slot-00','done','{}','{}' FROM archive;
+            CREATE TEMP TABLE source AS SELECT b.recipe_hash,b.content_hash,b.mime,b.byte_len,
+                m.summary_json,m.meta_json FROM node_blob b JOIN node_blob_meta m USING(node_id,slot)
+                WHERE json_extract(m.meta_json,'$.ordinal')=5 LIMIT 1;
+            INSERT INTO plugin_task_blob SELECT task,'slot-00',ordinal,recipe_hash,content_hash,mime,byte_len,
+                json_set(summary_json,'$.ordinal',ordinal),
+                json_set(meta_json,'$.ordinal',ordinal,'$.provenance.recipe_id','archive-'||i,
+                    '$.provenance.recipe_name','Archive '||i,'$.result.effective.prompt',
+                    CASE i WHEN 1 THEN 'rare harbor marker' WHEN 1030 THEN 'twinned pixels'
+                        WHEN 1031 THEN 'twinned pixels' ELSE 'Archive sketch' END)
+                FROM archive,source;
+            COMMIT;
+        ").unwrap();
+    }
+    let mut pages = Vec::new();
+    let mut cursor = Value::Null;
+    for _ in 0..8 {
+        let page = studio_query(kernel, serial, json!({"op":"gallery","q":"#1,031","cursor":cursor})).await;
+        assert_eq!(page["items"], json!([]));
+        cursor = page["next_cursor"].clone();
+        pages.push(fixture_query(page));
+    }
+    let tail = studio_query(kernel, serial, json!({"op":"gallery","q":"#1,031","cursor":cursor})).await;
+    assert_eq!(tail["items"][0]["key"], "#1031");
+    let twins = studio_query(kernel, serial, json!({"op":"gallery","q":"twinned pixels"})).await;
+    assert_eq!(each(&twins["items"], "/key"), ["#3031", "#3030"]);
+    assert_eq!(twins["items"][0]["hash"], twins["items"][1]["hash"]);
+    for (ref_, name) in [("#3031", "Archive 1031"), ("#3030", "Archive 1030")] {
+        studio_call(kernel, serial, "workbench", json!({"op":"open","value":{"target":"image","path":ref_}})).await;
+        let view = kernel.global_plugin_view_state(STUDIO).await.unwrap();
+        assert_eq!(view["live_state"]["image"]["recipe_name"], name);
+    }
+    let remap = |mut reply: Value| {
+        for row in reply["items"].as_array_mut().unwrap() {
+            row["hash"] = json!("f4".repeat(32));
+        }
+        fixture_query(reply)
+    };
+    pages.push(remap(tail));
+    (pages, remap(twins))
+}
+
+fn canonical_gallery(mut reply: Value, receipts: &Value) -> Value {
+    for row in reply["items"].as_array_mut().unwrap() {
+        if let Some(image) = receipts.as_array().unwrap().iter()
+            .flat_map(|receipt| receipt["attachments"].as_array().into_iter().flatten())
+            .find(|image| image["meta"]["ordinal"] == row["ordinal"])
+        {
+            row["hash"] = image["blob_hash"].clone();
+            row["width"] = image["meta"]["result"]["effective"]["width"].clone();
+            row["height"] = image["meta"]["result"]["effective"]["height"].clone();
+        }
+    }
+    fixture_query(reply)
 }
 
 fn canonical_strip(mut strip: Value) -> Value {
@@ -1837,7 +1963,8 @@ async fn create_pressure(kernel: &SessionKernel, addr: &SessionAddr, serial: &mu
     }});
     let current = docs.put("workbench", "stage", Some(old_stage.rev), stage.clone()).unwrap();
     studio_call(kernel, serial, "workbench", json!({"op":"refresh"})).await;
-    let narrow = studio_view(kernel, addr, |state| state["live_state"]["workbench"]["recipe_id"] == "licia-moss").await;
+    let narrow = studio_view(kernel, addr, |state| state["live_state"]["workbench"]["recipe_id"] == "licia-moss"
+        && state["live_state"]["detail"]["path"] == "licia-moss").await;
     let workbench = &narrow["live_state"]["workbench"];
     assert_eq!(workbench["adapter_rows"].as_array().unwrap().iter().filter(|row| row["row_kind"] == "controls").count(), 4);
     assert!(workbench.to_string().len() < 24 * 1024);
@@ -1847,7 +1974,8 @@ async fn create_pressure(kernel: &SessionKernel, addr: &SessionAddr, serial: &mu
     docs.put("workbench", "stage", Some(current.rev), stage).unwrap();
     studio_call(kernel, serial, "workbench", json!({"op":"edit_field","target":"block","id":"train","field":"show_in_create","value":false})).await;
     studio_call(kernel, serial, "workbench", json!({"op":"switch","value":"yurii-moss"})).await;
-    let blocked = studio_view(kernel, addr, |state| state["live_state"]["workbench"]["recipe_id"] == "yurii-moss").await;
+    let blocked = studio_view(kernel, addr, |state| state["live_state"]["workbench"]["recipe_id"] == "yurii-moss"
+        && state["live_state"]["detail"]["path"] == "yurii-moss").await;
     let workbench = &blocked["live_state"]["workbench"];
     assert_eq!(workbench["ready"], false);
     assert_eq!(workbench["kept_byte_len"], 90);
@@ -1939,18 +2067,15 @@ fn canonical_studio_state(mut state: Value, hash: Option<&str>, image_hash: fn(&
             }
         }
     }
-    if let Some(images) = state["live_state"]["gallery"]["images"].as_array_mut() {
-        for (index, image) in images.iter_mut().enumerate() {
-            image["receipt"]["call_node_id"] = json!(100 - index);
-            if image.get("call_node_id").is_some() { image["call_node_id"] = json!(100 - index); }
-            image["receipt"]["session_uid"] = json!("studio-fixture");
-            if image["receipt"]["summary"].is_object() {
-                image["receipt"]["summary"] = json!({"session_title":"Studio session"});
-            }
-        }
-    }
     if state["live_state"]["image"].is_object() {
         let image = &mut state["live_state"]["image"];
+        if let (Some(w), Some(h)) = (image["width"].as_u64(), image["height"].as_u64()) {
+            image["size_text"] = json!(format!("{w} × {h}"));
+            for row in image["stage"].as_array_mut().into_iter().flatten() {
+                row["width"] = json!(w);
+                row["height"] = json!(h);
+            }
+        }
         image["receipt"] = json!({"call_node_id":100,"session_uid":"studio-fixture","branch_id":"main"});
         if image.get("call_node_id").is_some() { image["call_node_id"] = json!(100); }
         if image.get("session_uid").is_some() { image["session_uid"] = json!("studio-fixture"); }
@@ -2952,7 +3077,6 @@ fn studio_gallery_failure_expressions_match_contract() {
         .find(|view| view["id"] == "gallery")
         .unwrap();
     let failure_section = &gallery["spec"]["sections"][1];
-    let section_when = failure_section["when"].as_str().unwrap();
     let failure_list = failure_section["children"]
         .as_array()
         .unwrap()
@@ -3024,12 +3148,10 @@ fn studio_gallery_failure_expressions_match_contract() {
         (&partial_fail, "warning", vec!["Dismiss"]),
     ] {
         let doc = json!({
-            "selection": { "ordinals": [] },
-            "gallery": { "dismissed_keys": "|99|" },
+            "dismissed": { "keys": "|99|" },
             "receipts": [receipt, cancelled_run, dismissed_fail, validation_err]
         });
         let ctx = EvalContext { doc: &doc, local: &local, item: None };
-        assert_eq!(eval_expr(section_when, &ctx, &budget).unwrap(), json!(true));
         let rows = eval_expr(list_source, &ctx, &budget).unwrap();
         let rows = rows.as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -3040,12 +3162,10 @@ fn studio_gallery_failure_expressions_match_contract() {
     }
 
     let hidden_doc = json!({
-        "selection": { "ordinals": [] },
-        "gallery": { "dismissed_keys": "|99|" },
+        "dismissed": { "keys": "|99|" },
         "receipts": [cancelled_run, dismissed_fail, validation_err]
     });
     let hidden_ctx = EvalContext { doc: &hidden_doc, local: &local, item: None };
-    assert_eq!(eval_expr(section_when, &hidden_ctx, &budget).unwrap(), json!(false));
     assert_eq!(eval_expr(list_source, &hidden_ctx, &budget).unwrap(), json!([]));
 }
 
@@ -4210,14 +4330,12 @@ async fn history_merges_chat_and_global_images_and_chats_never_reach_global_ones
         INSERT INTO plugin_task_slot SELECT i,slot_id,status,cancel,job_id,error,preview_json,item_json,input_mime FROM plugin_task_slot, n WHERE task=2;
         INSERT INTO plugin_task_blob SELECT i,slot_id,1000+i,recipe_hash,content_hash,mime,byte_len,summary_json,meta_json
             FROM plugin_task_blob, n WHERE task=2;").unwrap();
-    let studio: Value = toml::from_str(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
-    let gallery = studio["view"].as_array().unwrap().iter().find(|view| view["id"] == "gallery").unwrap();
-    let button = &gallery["spec"]["sections"][2]["actions"][0];
-    let doc = json!({"media":host.state().await["recent_media_receipts"],"gallery":{}});
-    assert_eq!((&button["label"], doc["media"].as_array().unwrap().len()), (&json!("Load older"), 64));
-    let mut older = vf_harness_proto::expr::eval_expr(button["action"]["args"].as_str().unwrap(),
-        &vf_harness_proto::expr::EvalContext { doc: &doc, local: &Value::Null, item: None }, &Default::default()).unwrap()["value"].take();
-    older["include_global"] = json!(true);
+    let page = host.state().await;
+    let rows_page = page["recent_media_receipts"].as_array().unwrap();
+    assert_eq!(rows_page.len(), 64);
+    let last = rows_page.last().unwrap();
+    let older = json!({"before_ms":last["created_ms"],"before_node_id":last["call_node_id"],
+        "before_task_id":last["task_id"],"include_global":true});
     assert_eq!(each(&rpc("receipts.list", older).await["receipts"], "/summary/args/key"), ["first"]);
     sql.execute_batch("DELETE FROM plugin_task WHERE seq>=100").unwrap();
 

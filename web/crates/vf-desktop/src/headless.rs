@@ -12,7 +12,7 @@ use vf_gpui::{scene::DrawCommand, theme::ThemeMode};
 #[cfg(feature = "visual-fixture")]
 use vf_web::{
     app::{UiEvent, VfWebApp},
-    state::InputModality,
+    state::{ClientIntent::PluginQuery, InputModality},
 };
 
 use crate::core_text::CoreTextMeasurer;
@@ -229,12 +229,16 @@ pub fn run_capture_demos(args: &[String]) -> Result<usize, String> {
                 app.load_demo_state(scene);
                 app.set_native_text_input(false);
                 let mut frame = app.render_frame(w as f32, h as f32, dpr);
-                for step in 1..=3u64 {
+                let query = |intent: &_| matches!(intent, PluginQuery { .. });
+                for step in 1..=42 {
                     vf_web::demo::settle_studio_demo_queries(&mut app, &frame, scene);
                     let now = 1000 + step * 1000;
                     app.set_now_ms(now);
                     app.set_local_clock_ms(wall_origin + now);
                     frame = app.render_frame(w as f32, h as f32, dpr);
+                    if step >= 3 && !frame.intents.iter().any(query) {
+                        break;
+                    }
                 }
                 ensure_demo_images(&mut surface.renderer, &frame)?;
                 surface.renderer.invalidate_content_cache();
