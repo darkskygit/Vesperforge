@@ -3412,6 +3412,280 @@ void test_indexer_tile_pipeline_and_nax_guards() {
     }
 }
 
+void test_splitk_chunked_pipe_0ulp_nan_pool_and_peak() {
+    std::cout << "[test] splitk chunked tile 1-lag pipeline: counters, 0-ULP, qNaN pool, peak\n";
+
+    struct ScopedEnv {
+        const char* name;
+        bool had_prev = false;
+        std::string prev;
+        explicit ScopedEnv(const char* n) : name(n) {
+            if (const char* cur = std::getenv(name)) {
+                had_prev = true;
+                prev = cur;
+            }
+        }
+        void set(const char* val) const { setenv(name, val, 1); }
+        void unset() const { unsetenv(name); }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name, prev.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    struct ScopedDevice {
+        mx::Device prev;
+        explicit ScopedDevice(mx::Device d) : prev(mx::default_device()) { mx::set_default_device(d); }
+        ~ScopedDevice() { mx::set_default_device(prev); }
+    };
+
+    ScopedEnv pipe_env("VESPERFORGE_ERNIE55_SPLITK_PIPE");
+
+    // 1. CPU device guard for splitk_pipe_enabled() gate only (underlying HCA/MLA Split-K
+    //    kernels are Metal GPU-only, so no CPU multi-tile kernel loop is executed here).
+    {
+        pipe_env.unset();
+        const uint64_t hca_before = detail::hca_splitk_pipe_fences;
+        const uint64_t mla_before = detail::mla_splitk_pipe_fences;
+        ScopedDevice cpu_guard(mx::Device::cpu);
+        check(!detail::splitk_pipe_enabled(), "splitk_pipe_enabled gate must return false on CPU device");
+        check(detail::hca_splitk_pipe_fences == hca_before, "HCA splitk pipe counter unchanged by CPU gate check");
+        check(detail::mla_splitk_pipe_fences == mla_before, "MLA splitk pipe counter unchanged by CPU gate check");
+    }
+
+    // 2. HCA chunked splitk multi-tile (ctx=200K -> max_global=1600, n_sp=13, q_step=39, seq=1024 -> 27 tiles).
+    {
+        Ernie55AttnConfig cfg;
+        const int H = cfg.num_attention_heads;
+        const int D = cfg.head_dim;
+        const int page_rows = cfg.hca_global_page_rows;
+        const int ctx = 204800;
+        const int seq = 1024;
+        const int start_pos = ctx - seq;
+        const int max_global = ctx / cfg.compress_ratio;
+        const int n_pages = (max_global + page_rows - 1) / page_rows;
+        const int n_sp_total = std::max(1, (max_global + 127) / 128);
+        const int q_step = std::max(1, 512 / n_sp_total);
+        const uint64_t expected_fences = static_cast<uint64_t>((seq + q_step - 1) / q_step - 1);
+
+        mx::random::seed(55121);
+        Array q_rot = mx::astype(mx::random::normal({seq, H, D}) * 0.1f, mx::bfloat16);
+        Array sink_f32 = mx::zeros({H}, mx::float32);
+        std::vector<int32_t> pos_v(seq), lq_v(seq, 0);
+        for (int i = 0; i < seq; ++i) pos_v[static_cast<size_t>(i)] = start_pos + i;
+        Array pos_arr(pos_v.data(), {seq}, mx::int32);
+        Array lq_arr(lq_v.data(), {seq}, mx::int32);
+
+        const int swa_len = cfg.sliding_window - 1 + seq;
+        Array swa_src = mx::astype(mx::random::normal({swa_len, D}) * 0.1f, mx::bfloat16);
+        const int32_t sm_v[2] = {0, start_pos - (cfg.sliding_window - 1)};
+        Array swa_meta_arr(sm_v, {2}, mx::int32);
+        std::vector<Array> swa_arrs{swa_src};
+
+        std::vector<Array> page_arrays;
+        page_arrays.reserve(static_cast<size_t>(n_pages));
+        for (int p = 0; p < n_pages; ++p) {
+            page_arrays.push_back(mx::astype(mx::random::normal({page_rows, D}) * 0.1f, mx::bfloat16));
+        }
+        const int32_t lpo_v[2] = {0, n_pages};
+        Array lane_page_off(lpo_v, {2}, mx::int32);
+        mx::eval({q_rot, sink_f32, pos_arr, lq_arr, swa_src, swa_meta_arr, lane_page_off});
+        mx::eval(page_arrays);
+        mx::synchronize();
+
+        auto run_hca = [&]() {
+            return hca_run_chunked_splitk_swa(
+                cfg, q_rot, sink_f32, pos_arr, lq_arr, swa_meta_arr, swa_arrs,
+                page_arrays, lane_page_off, page_rows, 0, max_global);
+        };
+
+        // Baseline: VESPERFORGE_ERNIE55_SPLITK_PIPE=0
+        pipe_env.set("0");
+        check(!detail::splitk_pipe_enabled(), "HCA splitk_pipe_enabled must be false when env=0");
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const uint64_t f_base_before = detail::hca_splitk_pipe_fences;
+        Array ref = run_hca();
+        mx::eval(ref);
+        mx::synchronize();
+        const uint64_t base_peak = mx::get_peak_memory();
+        check(detail::hca_splitk_pipe_fences == f_base_before,
+              "HCA splitk pipe fences must stay 0 when VESPERFORGE_ERNIE55_SPLITK_PIPE=0");
+
+        // True qNaN buffer-pool poisoning before candidate run (no clear_cache after poison).
+        pipe_env.unset();
+        check(detail::splitk_pipe_enabled(), "HCA splitk_pipe_enabled must be true by default on GPU");
+        mx::synchronize();
+        mx::clear_cache();
+        const void* poisoned_out = nullptr;
+        const size_t out_elems = static_cast<size_t>(seq) * static_cast<size_t>(H) * static_cast<size_t>(D);
+        {
+            Array b_out = mx::zeros({seq, H, D}, mx::bfloat16);
+            mx::eval(b_out);
+            mx::synchronize();
+            poisoned_out = static_cast<const void*>(b_out.data<uint16_t>());
+        }
+        {
+            const std::vector<uint16_t> qnan_out(out_elems, 0x7fc1u);
+            Array p_out = mx::view(Array(qnan_out.data(), {seq, H, D}, mx::uint16), mx::bfloat16);
+            mx::eval(p_out);
+            mx::synchronize();
+            check(static_cast<const void*>(p_out.data<uint16_t>()) == poisoned_out,
+                  "HCA qNaN pool probe reuses poisoned output buffer address");
+        }
+        check(mx::get_cache_memory() >= out_elems * sizeof(uint16_t),
+              "HCA qNaN buffer remains in MLX cache before candidate run");
+
+        const uint64_t f_pipe_before = detail::hca_splitk_pipe_fences;
+        Array got_poison = run_hca();
+        mx::eval(got_poison);
+        mx::synchronize();
+        check(detail::hca_splitk_pipe_fences == f_pipe_before + expected_fences,
+              "HCA default GPU run must hit exact 1-lag fence count");
+        check(got_poison.data<void>() == poisoned_out,
+              "HCA 1-lag candidate output must reuse qNaN-poisoned pool buffer");
+        check(memcmp_equal(got_poison, ref),
+              "HCA 1-lag pipeline matches env=0 at 0 ULP after qNaN pool poisoning");
+
+        // Peak memory hard assertion on clean pool.
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        Array got_peak = run_hca();
+        mx::eval(got_peak);
+        mx::synchronize();
+        const uint64_t pipe_peak = mx::get_peak_memory();
+        check(memcmp_equal(got_peak, ref), "HCA 1-lag peak run matches env=0 at 0 ULP");
+        check(pipe_peak + (128ull << 20) < base_peak,
+              "HCA 1-lag pipeline must reduce multi-tile peak memory by > 128 MiB");
+    }
+
+    // 3. MLA sparse splitk multi-tile (ctx=200K -> 50 pages, n_batches=4, splits=9, q_step=14, seq=560 -> 40 tiles).
+    {
+        Ernie55AttnConfig cfg;
+        const int H = cfg.mla_num_attention_heads;
+        const int r_kv = cfg.mla_kv_lora_rank;
+        const int rope_dim = cfg.mla_qk_rope_head_dim;
+        const int topk_w = cfg.index_topk;
+        const int near_w = cfg.mla_sliding_window;
+        const int m_sel = topk_w + near_w;
+        const int page_rows = kDefaultMlaPageRows;
+        const int ctx = 204800;
+        const int seq = 560;
+        const int start_pos = ctx - seq;
+        const int n_pages = (ctx + page_rows - 1) / page_rows;
+        const int splits_per_batch = std::max(1, (m_sel + 255) / 256);
+        const int n_batches = std::max(1, (n_pages + 13) / 14);
+        const int q_step = std::max(1, 512 / (n_batches * splits_per_batch));
+        const uint64_t expected_fences = static_cast<uint64_t>((seq + q_step - 1) / q_step - 1);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(cfg.mla_qk_nope_head_dim + rope_dim));
+
+        mx::random::seed(55122);
+        Array q_abs = mx::astype(mx::random::normal({seq, H, r_kv}) * 0.1f, mx::bfloat16);
+        Array q_rope = mx::astype(mx::random::normal({seq, H, rope_dim}) * 0.1f, mx::bfloat16);
+        Array sink_f32 = mx::zeros({H}, mx::float32);
+
+        std::vector<int32_t> pos_v(seq);
+        std::vector<int32_t> sel_v(static_cast<size_t>(seq) * static_cast<size_t>(m_sel));
+        for (int i = 0; i < seq; ++i) {
+            const int pos = start_pos + i;
+            pos_v[static_cast<size_t>(i)] = pos;
+            const int old_lim = std::max(1, pos - near_w);
+            const int stride = std::max(1, old_lim / topk_w);
+            for (int j = 0; j < topk_w; ++j) {
+                sel_v[static_cast<size_t>(i) * static_cast<size_t>(m_sel) + static_cast<size_t>(j)] =
+                    std::min(old_lim - 1, j * stride);
+            }
+            for (int j = 0; j < near_w; ++j) {
+                sel_v[static_cast<size_t>(i) * static_cast<size_t>(m_sel) + static_cast<size_t>(topk_w + j)] =
+                    pos - near_w + 1 + j;
+            }
+        }
+        Array pos_arr(pos_v.data(), {seq}, mx::int32);
+        Array sel_arr(sel_v.data(), {seq, m_sel}, mx::int32);
+        Array proto = mx::astype(mx::random::normal({page_rows, r_kv + rope_dim}) * 0.1f, mx::bfloat16);
+        mx::eval({q_abs, q_rope, sink_f32, pos_arr, sel_arr, proto});
+        mx::synchronize();
+
+        std::vector<std::unique_ptr<PagedBf16Page>> owned_pages;
+        std::vector<const PagedBf16Page*> page_ptrs;
+        owned_pages.reserve(static_cast<size_t>(n_pages));
+        page_ptrs.reserve(static_cast<size_t>(n_pages));
+        for (int p = 0; p < n_pages; ++p) {
+            auto pg = std::make_unique<PagedBf16Page>(page_rows, r_kv + rope_dim);
+            pg->rows = proto;
+            page_ptrs.push_back(pg.get());
+            owned_pages.push_back(std::move(pg));
+        }
+
+        auto run_mla = [&]() {
+            return detail::run_mla_sparse_splitk_decode(
+                q_abs, q_rope, sink_f32, sel_arr, pos_arr, page_ptrs,
+                page_rows, ctx, topk_w, r_kv, rope_dim, sm_scale);
+        };
+
+        // Baseline: VESPERFORGE_ERNIE55_SPLITK_PIPE=0
+        pipe_env.set("0");
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        const uint64_t f_base_before = detail::mla_splitk_pipe_fences;
+        Array ref = run_mla();
+        mx::eval(ref);
+        mx::synchronize();
+        const uint64_t base_peak = mx::get_peak_memory();
+        check(detail::mla_splitk_pipe_fences == f_base_before,
+              "MLA splitk pipe fences must stay 0 when VESPERFORGE_ERNIE55_SPLITK_PIPE=0");
+
+        // True qNaN buffer-pool poisoning before candidate run (no clear_cache after poison).
+        pipe_env.unset();
+        mx::synchronize();
+        mx::clear_cache();
+        const void* poisoned_out = nullptr;
+        const size_t out_elems = static_cast<size_t>(seq) * static_cast<size_t>(H) * static_cast<size_t>(r_kv);
+        {
+            Array b_out = mx::zeros({seq, H, r_kv}, mx::bfloat16);
+            mx::eval(b_out);
+            mx::synchronize();
+            poisoned_out = static_cast<const void*>(b_out.data<uint16_t>());
+        }
+        {
+            const std::vector<uint16_t> qnan_out(out_elems, 0x7fc1u);
+            Array p_out = mx::view(Array(qnan_out.data(), {seq, H, r_kv}, mx::uint16), mx::bfloat16);
+            mx::eval(p_out);
+            mx::synchronize();
+            check(static_cast<const void*>(p_out.data<uint16_t>()) == poisoned_out,
+                  "MLA qNaN pool probe reuses poisoned output buffer address");
+        }
+        check(mx::get_cache_memory() >= out_elems * sizeof(uint16_t),
+              "MLA qNaN buffer remains in MLX cache before candidate run");
+
+        const uint64_t f_pipe_before = detail::mla_splitk_pipe_fences;
+        Array got_poison = run_mla();
+        mx::eval(got_poison);
+        mx::synchronize();
+        check(detail::mla_splitk_pipe_fences == f_pipe_before + expected_fences,
+              "MLA default GPU run must hit exact 1-lag fence count");
+        check(got_poison.data<void>() == poisoned_out,
+              "MLA 1-lag candidate output must reuse qNaN-poisoned pool buffer");
+        check(memcmp_equal(got_poison, ref),
+              "MLA 1-lag pipeline matches env=0 at 0 ULP after qNaN pool poisoning");
+
+        // Peak memory hard assertion on clean pool.
+        mx::synchronize();
+        mx::clear_cache();
+        mx::reset_peak_memory();
+        Array got_peak = run_mla();
+        mx::eval(got_peak);
+        mx::synchronize();
+        const uint64_t pipe_peak = mx::get_peak_memory();
+        check(memcmp_equal(got_peak, ref), "MLA 1-lag peak run matches env=0 at 0 ULP");
+        check(pipe_peak + (128ull << 20) < base_peak,
+              "MLA 1-lag pipeline must reduce multi-tile peak memory by > 128 MiB");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3433,6 +3707,7 @@ int main() {
     test_fused_vha_q_rms_rope_and_gate_mul();
     test_vec_decode_and_indexer_bk32_0ulp();
     test_indexer_tile_pipeline_and_nax_guards();
+    test_splitk_chunked_pipe_0ulp_nan_pool_and_peak();
 
     mx::synchronize();
 

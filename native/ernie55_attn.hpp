@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -31,6 +32,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1575,6 +1577,18 @@ namespace detail {
 inline thread_local uint64_t hca_global_vec_dispatches = 0;
 inline thread_local uint64_t hca_swa_vec_dispatches = 0;
 inline thread_local uint64_t mla_sparse_vec_dispatches = 0;
+inline thread_local uint64_t hca_splitk_pipe_fences = 0;
+inline thread_local uint64_t mla_splitk_pipe_fences = 0;
+
+// Set VESPERFORGE_ERNIE55_SPLITK_PIPE=0 to disable one-lag pipelined async_eval
+// in chunked HCA and MLA Split-K attention tile loops for A/B comparison.
+inline bool splitk_pipe_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_ERNIE55_SPLITK_PIPE");
+    return value == nullptr || std::string_view(value) != "0";
+}
 
 inline bool all_bf16_vec4_aligned_2d(const std::vector<Array>& arrays, int expected_cols, int min_rows = 1) {
     if (arrays.empty()) return false;
@@ -2087,11 +2101,24 @@ inline Array hca_run_chunked_splitk_swa(const Ernie55AttnConfig& cfg,
     };
     if (seq <= q_step) return run_sub(q_rot, pos_arr, lq_arr);
     std::vector<Array> parts;
+    const bool use_pipe = detail::splitk_pipe_enabled();
+    std::optional<Array> prev_part;
     for (int q0 = 0; q0 < seq; q0 += q_step) {
         const int q1 = std::min(seq, q0 + q_step);
         parts.push_back(run_sub(mx::slice(q_rot, {q0, 0, 0}, {q1, cfg.num_attention_heads, cfg.head_dim}),
                                 mx::slice(pos_arr, {q0}, {q1}), mx::slice(lq_arr, {q0}, {q1})));
         vf::async_eval(parts.back());
+        if (use_pipe) {
+            if (prev_part.has_value()) {
+                mx::eval(*prev_part);
+                ++detail::hca_splitk_pipe_fences;
+            }
+            prev_part = parts.back();
+        }
+    }
+    if (prev_part.has_value()) {
+        mx::eval(*prev_part);
+        prev_part.reset();
     }
     return mx::concatenate(parts, 0);
 }
@@ -2701,6 +2728,8 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
     const int q_step = std::max(1, 512 / (n_batches * splits_per_batch));
     if (seq > q_step) {
         std::vector<Array> parts;
+        const bool use_pipe = splitk_pipe_enabled();
+        std::optional<Array> prev_part;
         for (int q0 = 0; q0 < seq; q0 += q_step) {
             const int q1 = std::min(seq, q0 + q_step);
             parts.push_back(run_mla_sparse_splitk_decode(
@@ -2709,6 +2738,17 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                 sink_f32, mx::slice(selected_ids, {q0, 0}, {q1, m_sel}),
                 mx::slice(positions, {q0}, {q1}), pages, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale));
             vf::async_eval(parts.back());
+            if (use_pipe) {
+                if (prev_part.has_value()) {
+                    mx::eval(*prev_part);
+                    ++mla_splitk_pipe_fences;
+                }
+                prev_part = parts.back();
+            }
+        }
+        if (prev_part.has_value()) {
+            mx::eval(*prev_part);
+            prev_part.reset();
         }
         return mx::concatenate(parts, 0);
     }

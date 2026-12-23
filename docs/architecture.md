@@ -149,6 +149,10 @@ comparison. Multi-tile MLA-DSA prefill index selection pipelines tile
 evaluation with a one-tile lag on GPU to bound peak uint32 score memory at
 0-ULP parity with unpipelined tile scheduling.
 `VESPERFORGE_ERNIE55_INDEXER_PIPE=0` disables one-tile lag pipelining for
+comparison. Chunked HCA and MLA Split-K attention tile loops pipeline tile
+submission with one-lag double-buffered `async_eval` backpressure on GPU to
+bound transient Split-K accumulator peak memory at 0-ULP parity.
+`VESPERFORGE_ERNIE55_SPLITK_PIPE=0` disables that one-lag pipeline for
 comparison.
 
 DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
