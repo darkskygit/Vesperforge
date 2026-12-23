@@ -3045,6 +3045,300 @@ void test_bailing_fused_ops_parity() {
     std::cout << "PASS test_bailing_fused_ops_parity\n";
 }
 
+void test_yarn_rope_strided_zero_copy_parity() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::cout << "SKIP test_yarn_rope_strided_zero_copy_parity (non-GPU default device)\n";
+        return;
+    }
+    std::mt19937 rng(20261224u);
+    auto cfg = BailingV3Config::ling32_air();
+
+    auto exact_memcmp = [](const Array& a_in, const Array& b_in) -> bool {
+        Array a = mx::contiguous(a_in);
+        Array b = mx::contiguous(b_in);
+        mx::eval({a, b});
+        if (a.shape() != b.shape() || a.dtype() != b.dtype() || a.nbytes() != b.nbytes()) {
+            return false;
+        }
+        return a.nbytes() == 0 ||
+               std::memcmp(a.data<void>(), b.data<void>(), a.nbytes()) == 0;
+    };
+
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string old_val;
+        mx::Device prev_dev;
+        explicit ScopedEnv(const char* k) : name(k), prev_dev(mx::default_device()) {
+            if (const char* v = std::getenv(name)) {
+                had = true;
+                old_val = v;
+            }
+        }
+        void set(const char* v) { setenv(name, v, 1); }
+        ~ScopedEnv() {
+            mx::set_default_device(prev_dev);
+            if (had) {
+                setenv(name, old_val.c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    };
+    ScopedEnv env_guard("VESPERFORGE_BAILING_FUSED_OPS");
+
+    // (a) Raw uint16_t bit-pattern extremes on non-contiguous q_pe [T, H, 64] from [T, H, 192].
+    {
+        constexpr int T = 4;
+        constexpr int H = 4;
+        constexpr int W = 192;
+        std::vector<uint16_t> raw_bits(static_cast<size_t>(T * H * W), 0x3f80u);
+        const std::array<uint16_t, 6> extremes{0x7f7fu, 0x8000u, 0x0001u, 0xff7fu, 0x7f80u, 0x7fc0u};
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < H; ++h) {
+                const size_t base = (static_cast<size_t>(t) * H + h) * W + 128u;
+                for (size_t i = 0; i < extremes.size(); ++i) {
+                    raw_bits[base + i] = extremes[i];
+                }
+            }
+        }
+        Array full = mx::view(Array(raw_bits.data(), {T, H, W}, mx::uint16), mx::bfloat16);
+        Array q_pe = mx::slice(full, {0, 0, 128}, {T, H, W});
+        mx::eval(q_pe);
+        check(!q_pe.flags().row_contiguous, "evaluated q_pe slice must remain non-contiguous");
+
+        Array q_pe_u16 = mx::contiguous(mx::view(q_pe, mx::uint16));
+        mx::eval(q_pe_u16);
+        const uint16_t* u16_ptr = q_pe_u16.data<uint16_t>();
+        check(u16_ptr[0] == 0x7f7fu && u16_ptr[1] == 0x8000u && u16_ptr[2] == 0x0001u,
+              "raw uint16_t extremes readback must preserve 0x7f7f, -0.0, and 0x0001");
+
+        Array q_pe_contig = mx::contiguous(q_pe);
+        mx::eval(q_pe_contig);
+        for (bool tr : std::array<bool, 2>{false, true}) {
+            env_guard.set("0");
+            Array ref = apply_interleaved_yarn_rope(q_pe_contig, 17, cfg, tr);
+            env_guard.set("1");
+            const uint64_t s0 = bailing_yarn_rope_strided_dispatch_count();
+            Array got = apply_interleaved_yarn_rope(q_pe, 17, cfg, tr);
+            mx::eval({ref, got});
+            check(bailing_yarn_rope_strided_dispatch_count() == s0 + 1u,
+                  "evaluated non-contiguous q_pe must hit strided yarn_rope kernel");
+            check(exact_memcmp(got, ref), "strided yarn_rope extremes 0-ULP mismatch");
+        }
+    }
+
+    // (b) 8-block qNaN physical poison pool address reuse verification.
+    {
+        constexpr int T = 64;
+        constexpr int H = 8;
+        constexpr int D = 64;
+        Array full = rand_bf16({T, H, 192}, rng, 2.0f);
+        Array q_pe = mx::slice(full, {0, 0, 128}, {T, H, 192});
+        mx::eval(q_pe);
+
+        env_guard.set("0");
+        Array ref_tr = apply_interleaved_yarn_rope(q_pe, 128, cfg, true);
+        mx::eval(ref_tr);
+
+        mx::synchronize();
+        mx::clear_cache();
+        std::set<const void*> poisoned;
+        {
+            std::vector<Array> trash;
+            trash.reserve(8);
+            for (int i = 0; i < 8; ++i) {
+                Array t = mx::view(mx::full({H, T, D}, uint16_t(0x7fc0u), mx::uint16), mx::bfloat16);
+                mx::eval(t);
+                poisoned.insert(t.data<void>());
+                trash.push_back(std::move(t));
+            }
+        }
+        mx::synchronize();
+
+        env_guard.set("1");
+        const uint64_t s0 = bailing_yarn_rope_strided_dispatch_count();
+        Array got_tr = apply_interleaved_yarn_rope(q_pe, 128, cfg, true);
+        mx::eval(got_tr);
+        mx::synchronize();
+        check(bailing_yarn_rope_strided_dispatch_count() == s0 + 1u,
+              "qNaN pool strided yarn_rope must hit strided kernel");
+        check(poisoned.contains(got_tr.data<void>()),
+              "qNaN pool strided yarn_rope output must reuse a poisoned pool buffer");
+        check(exact_memcmp(got_tr, ref_tr), "qNaN pool strided yarn_rope 0-ULP mismatch");
+    }
+
+    // (c) Lazy non-contiguous slices: q_pe [T, H, 64] from [T, H, 192] and stride {1, 2}.
+    {
+        constexpr int T = 32;
+        constexpr int H = 8;
+        Array q_full = rand_bf16({T, H, 192}, rng, 2.0f);
+        Array k_wide = rand_bf16({T, 128}, rng, 2.0f);
+        mx::eval({q_full, k_wide});
+
+        Array q_pe_lazy = mx::slice(q_full, {0, 0, 128}, {T, H, 192});
+        Array k_s2_lazy = mx::slice(k_wide, {0, 0}, {T, 128}, {1, 2});
+        check(!q_pe_lazy.is_available(), "q_pe_lazy must be unevaluated before dispatch");
+        check(!k_s2_lazy.is_available(), "k_s2_lazy must be unevaluated before dispatch");
+
+        env_guard.set("1");
+        const uint64_t s0 = bailing_yarn_rope_strided_dispatch_count();
+        Array q_got = apply_interleaved_yarn_rope(q_pe_lazy, 512, cfg, true);
+        check(bailing_yarn_rope_strided_dispatch_count() == s0 + 1u,
+              "lazy q_pe slice with unit last stride must hit strided yarn_rope kernel");
+        const uint64_t s1 = bailing_yarn_rope_strided_dispatch_count();
+        Array k_got = apply_interleaved_yarn_rope(k_s2_lazy, 512, cfg, false);
+        check(bailing_yarn_rope_strided_dispatch_count() == s1,
+              "lazy stride {1, 2} slice must fall back to contiguous with 0 strided hits");
+        mx::eval({q_got, k_got, q_pe_lazy, k_s2_lazy});
+
+        check(!q_pe_lazy.flags().row_contiguous, "evaluated q_pe_lazy must be non-contiguous");
+        check(q_pe_lazy.strides().size() == 3u &&
+                  q_pe_lazy.strides()[0] == H * 192 &&
+                  q_pe_lazy.strides()[1] == 192 &&
+                  q_pe_lazy.strides()[2] == 1,
+              "q_pe_lazy strides must match {H*192, 192, 1}");
+        check(!k_s2_lazy.flags().row_contiguous, "evaluated k_s2_lazy must be non-contiguous");
+        check(k_s2_lazy.strides().size() == 2u &&
+                  k_s2_lazy.strides()[0] == 128 &&
+                  k_s2_lazy.strides()[1] == 2,
+              "k_s2_lazy strides must match {128, 2}");
+
+        Array q_ref_in = mx::contiguous(q_pe_lazy);
+        Array k_ref_in = mx::contiguous(k_s2_lazy);
+        env_guard.set("0");
+        Array q_ref = apply_interleaved_yarn_rope(q_ref_in, 512, cfg, true);
+        Array k_ref = apply_interleaved_yarn_rope(k_ref_in, 512, cfg, false);
+        mx::eval({q_ref, k_ref});
+        check(exact_memcmp(q_got, q_ref), "lazy q_pe strided yarn_rope 0-ULP mismatch");
+        check(exact_memcmp(k_got, k_ref), "lazy stride {1, 2} yarn_rope 0-ULP mismatch");
+    }
+
+    // (d) Negative guards, disabled env, CPU fallback, and 0-stride broadcast hit.
+    {
+        constexpr int T = 8;
+        constexpr int H = 4;
+        Array q_base = rand_bf16({T, H, 64}, rng, 1.5f);
+        Array k_wide = rand_bf16({T, 128}, rng, 1.5f);
+        Array k_row = rand_bf16({1, 64}, rng, 1.5f);
+        mx::eval({q_base, k_wide, k_row});
+
+        // Unevaluated lazy negative stride must fall back to contiguous (0 strided hits).
+        Array q_neg_lazy = mx::slice(q_base, {T - 1, 0, 0}, {-T - 1, H, 64}, {-1, 1, 1});
+        check(!q_neg_lazy.is_available(), "q_neg_lazy must be unevaluated before dispatch");
+
+        // Negative stride on evaluated tensor must fall back to contiguous (0 strided hits).
+        Array q_neg = mx::slice(q_base, {T - 1, 0, 0}, {-T - 1, H, 64}, {-1, 1, 1});
+        mx::eval(q_neg);
+        check(!q_neg.flags().row_contiguous && q_neg.strides()[0] < 0,
+              "q_neg must have a negative leading stride");
+
+        // Evaluated non-unit last stride must fall back to contiguous (0 strided hits).
+        Array k_s2_eval = mx::slice(k_wide, {0, 0}, {T, 128}, {1, 2});
+        mx::eval(k_s2_eval);
+        check(!k_s2_eval.flags().row_contiguous && k_s2_eval.strides().back() == 2,
+              "k_s2_eval must have last stride 2");
+
+        // Broadcast 0-stride must hit strided kernel.
+        Array k_bcast = mx::broadcast_to(k_row, {T, 64});
+        mx::eval(k_bcast);
+        check(!k_bcast.flags().row_contiguous && k_bcast.strides()[0] == 0 &&
+                  k_bcast.strides()[1] == 1,
+              "k_bcast must have strides {0, 1}");
+
+        env_guard.set("0");
+        const uint64_t off_tot = bailing_yarn_rope_dispatch_count();
+        const uint64_t off_str = bailing_yarn_rope_strided_dispatch_count();
+        Array neg_ref = apply_interleaved_yarn_rope(q_neg, 5, cfg, true);
+        Array s2_ref = apply_interleaved_yarn_rope(k_s2_eval, 5, cfg, false);
+        Array bc_ref = apply_interleaved_yarn_rope(k_bcast, 5, cfg, false);
+        mx::eval({neg_ref, s2_ref, bc_ref});
+        check(bailing_yarn_rope_dispatch_count() == off_tot &&
+                  bailing_yarn_rope_strided_dispatch_count() == off_str,
+              "disabled env must dispatch 0 yarn_rope kernels");
+
+        env_guard.set("1");
+        const uint64_t neg_str0 = bailing_yarn_rope_strided_dispatch_count();
+        Array neg_lazy_got = apply_interleaved_yarn_rope(q_neg_lazy, 5, cfg, true);
+        Array neg_got = apply_interleaved_yarn_rope(q_neg, 5, cfg, true);
+        Array s2_got = apply_interleaved_yarn_rope(k_s2_eval, 5, cfg, false);
+        mx::eval({neg_lazy_got, neg_got, s2_got});
+        check(bailing_yarn_rope_strided_dispatch_count() == neg_str0,
+              "lazy/evaluated negative stride and last-stride!=1 must dispatch 0 strided kernels");
+        check(exact_memcmp(neg_lazy_got, neg_ref), "lazy negative stride fallback 0-ULP mismatch");
+        check(exact_memcmp(neg_got, neg_ref), "negative stride fallback 0-ULP mismatch");
+        check(exact_memcmp(s2_got, s2_ref), "evaluated stride {1, 2} fallback 0-ULP mismatch");
+
+        const uint64_t bc_str0 = bailing_yarn_rope_strided_dispatch_count();
+        Array bc_got = apply_interleaved_yarn_rope(k_bcast, 5, cfg, false);
+        mx::eval(bc_got);
+        check(bailing_yarn_rope_strided_dispatch_count() == bc_str0 + 1u,
+              "0-stride broadcast must hit strided yarn_rope kernel");
+        check(exact_memcmp(bc_got, bc_ref), "0-stride broadcast 0-ULP mismatch");
+
+        // Lazy singleton-leading slice [1, 576] -> [1, 64] is row-contiguous under MLX rules,
+        // so it must route to contig_kernel (total + 1, strided + 0).
+        Array kv_single = rand_bf16({1, 576}, rng, 1.5f);
+        mx::eval(kv_single);
+        Array k_single_lazy = mx::slice(kv_single, {0, 512}, {1, 576});
+        check(!k_single_lazy.is_available(), "k_single_lazy must be unevaluated before dispatch");
+        env_guard.set("1");
+        const uint64_t sg_tot0 = bailing_yarn_rope_dispatch_count();
+        const uint64_t sg_str0 = bailing_yarn_rope_strided_dispatch_count();
+        Array k_single_got = apply_interleaved_yarn_rope(k_single_lazy, 23, cfg, false);
+        check(bailing_yarn_rope_dispatch_count() == sg_tot0 + 1u &&
+                  bailing_yarn_rope_strided_dispatch_count() == sg_str0,
+              "lazy singleton [1, 64] slice must hit contig_kernel with 0 strided dispatches");
+        mx::eval({k_single_got, k_single_lazy});
+        check(k_single_lazy.flags().row_contiguous,
+              "evaluated singleton [1, 64] slice must be row-contiguous");
+        env_guard.set("0");
+        Array k_single_ref = apply_interleaved_yarn_rope(k_single_lazy, 23, cfg, false);
+        mx::eval(k_single_ref);
+        check(exact_memcmp(k_single_got, k_single_ref),
+              "lazy singleton [1, 64] slice 0-ULP mismatch");
+
+        // Lazy AsType over transposed FP32 [128, 8] -> [8, 128] sliced to [8, 64] preserves
+        // transposed strides, so it must route to contig_kernel (total + 1, strided + 0).
+        Array f32_src = rand_f32({128, 8}, rng, 1.5f);
+        mx::eval(f32_src);
+        Array tr_cast_slice = mx::slice(
+            mx::astype(mx::transpose(f32_src, {1, 0}), mx::bfloat16), {0, 0}, {8, 64});
+        check(!tr_cast_slice.is_available(), "tr_cast_slice must be unevaluated before dispatch");
+        env_guard.set("1");
+        const uint64_t tc_tot0 = bailing_yarn_rope_dispatch_count();
+        const uint64_t tc_str0 = bailing_yarn_rope_strided_dispatch_count();
+        Array tr_got = apply_interleaved_yarn_rope(tr_cast_slice, 23, cfg, false);
+        check(bailing_yarn_rope_dispatch_count() == tc_tot0 + 1u &&
+                  bailing_yarn_rope_strided_dispatch_count() == tc_str0,
+              "lazy transposed AsType slice must hit contig_kernel with 0 strided dispatches");
+        mx::eval({tr_got, tr_cast_slice});
+        check(!tr_cast_slice.flags().row_contiguous && tr_cast_slice.strides().back() != 1,
+              "evaluated transposed AsType slice must keep non-unit trailing stride");
+        env_guard.set("0");
+        Array tr_ref = apply_interleaved_yarn_rope(tr_cast_slice, 23, cfg, false);
+        mx::eval(tr_ref);
+        check(exact_memcmp(tr_got, tr_ref), "lazy transposed AsType slice 0-ULP mismatch");
+
+        // CPU fallback must dispatch 0 strided and 0 total kernels, matching CPU stock.
+        mx::set_default_device(mx::Device::cpu);
+        env_guard.set("0");
+        Array cpu_ref = apply_interleaved_yarn_rope(k_bcast, 5, cfg, false);
+        env_guard.set("1");
+        const uint64_t cpu_tot = bailing_yarn_rope_dispatch_count();
+        const uint64_t cpu_str = bailing_yarn_rope_strided_dispatch_count();
+        Array cpu_out = apply_interleaved_yarn_rope(k_bcast, 5, cfg, false);
+        mx::eval({cpu_ref, cpu_out});
+        check(bailing_yarn_rope_dispatch_count() == cpu_tot &&
+                  bailing_yarn_rope_strided_dispatch_count() == cpu_str,
+              "CPU device must dispatch 0 yarn_rope kernels");
+        check(exact_memcmp(cpu_out, cpu_ref), "CPU fallback 0-ULP mismatch");
+        mx::set_default_device(env_guard.prev_dev);
+    }
+
+    std::cout << "PASS test_yarn_rope_strided_zero_copy_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -3074,6 +3368,7 @@ int main() {
     test_moe_weighted_sum_fused_parity();
     test_kda_fused_prework_recurrence_parity();
     test_bailing_fused_ops_parity();
+    test_yarn_rope_strided_zero_copy_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

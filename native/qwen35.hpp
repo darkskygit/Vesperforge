@@ -5,16 +5,22 @@
 #include "attention.hpp"
 #include "qwen27_pair_sdpa.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace vf::qwen35 {
 
@@ -1117,12 +1123,362 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
                           name + (linear ? ".out_proj" : ".o_proj"));
 }
 
+inline std::atomic<uint64_t>& residual_rms_norm_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t residual_rms_norm_dispatch_count() {
+    return residual_rms_norm_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+// Set VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM=0 to select the stock residual add and RMSNorm path.
+inline bool residual_rms_norm_enabled() {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const auto* value = std::getenv("VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM");
+    return !value || std::string_view(value) != "0";
+}
+
+inline int residual_rms_norm_tg(int d) {
+    const int needed = ((d / 4) + 31) / 32 * 32;
+    return std::min(1024, std::max(32, needed));
+}
+
+inline std::pair<Array, Array> residual_rms_norm_bf16_launch(
+    const Array& x, const Array& y, const Array& weight, float eps,
+    int rows, int d) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qwen35_residual_rms_norm_bf16",
+        {"x", "y", "w", "params", "eps_buf"},
+        {"h_out", "norm_out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint rows = uint(params[0]);
+        const uint D = uint(params[1]);
+        const uint TG = threads_per_threadgroup.x;
+        if (row >= rows) return;
+
+        const size_t base = size_t(row) * size_t(D);
+        float4 vals[2];
+        float acc = 0.0f;
+        uint it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const float4 xv = float4(*(const device packed_bfloat4*)(x + base + col));
+            const float4 yv = float4(*(const device packed_bfloat4*)(y + base + col));
+            const float4 s_f32 = xv + yv;
+            const packed_bfloat4 h_bf = packed_bfloat4(
+                bfloat16_t(s_f32.x), bfloat16_t(s_f32.y),
+                bfloat16_t(s_f32.z), bfloat16_t(s_f32.w));
+            *(device packed_bfloat4*)(h_out + base + col) = h_bf;
+            const float4 v = float4(h_bf);
+            vals[it] = v;
+            acc = metal::fma(v.x, v.x, acc);
+            acc = metal::fma(v.y, v.y, acc);
+            acc = metal::fma(v.z, v.z, acc);
+            acc = metal::fma(v.w, v.w, acc);
+        }
+
+        acc = simd_sum(acc);
+        threadgroup float sg_sums[32];
+        if (lane == 0u) {
+            sg_sums[sg] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint num_sg = TG / 32u;
+        if (sg == 0u) {
+            float s = (lane < num_sg) ? sg_sums[lane] : 0.0f;
+            s = simd_sum(s);
+            if (lane == 0u) {
+                sg_sums[0] = metal::precise::rsqrt(s / float(D) + eps_buf[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv = sg_sums[0];
+        it = 0u;
+        for (uint col = tid * 4u; col < D; col += TG * 4u, ++it) {
+            const packed_bfloat4 w_bf = *(const device packed_bfloat4*)(w + col);
+            const float4 v = vals[it];
+            const packed_bfloat4 o_bf = packed_bfloat4(
+                w_bf.x * bfloat16_t(v.x * inv),
+                w_bf.y * bfloat16_t(v.y * inv),
+                w_bf.z * bfloat16_t(v.z * inv),
+                w_bf.w * bfloat16_t(v.w * inv));
+            *(device packed_bfloat4*)(norm_out + base + col) = o_bf;
+        }
+        )metal");
+
+    const int tg = residual_rms_norm_tg(d);
+    const std::array<int32_t, 2> p{rows, d};
+    Array params(p.data(), {2}, mx::int32);
+    Array eps_buf(&eps, {1}, mx::float32);
+    Array x_c = mx::contiguous(x);
+    Array y_c = mx::contiguous(y);
+    Array w_c = mx::contiguous(weight);
+    auto outs = kernel({x_c, y_c, w_c, params, eps_buf}, {x.shape(), x.shape()},
+                       {mx::bfloat16, mx::bfloat16},
+                       {rows * tg, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, {});
+    return {outs[0], outs[1]};
+}
+
+inline bool residual_rms_norm_1024_launches() {
+    static const bool launched = vf::launches("Qwen35 residual RMSNorm 1024-thread", [] {
+        Array z = mx::zeros({1, 4096}, mx::bfloat16);
+        auto [h, n] = residual_rms_norm_bf16_launch(z, z, mx::ones({4096}, mx::bfloat16),
+                                                    attention_detail::eps, 1, 4096);
+        mx::eval({h, n});
+    });
+    return launched;
+}
+
+// Self-proving wide-row probe for D > 4096 on the real bfloat16 rms_norm pipeline.
+inline bool residual_rms_norm_wide_qualified(int d) {
+    if (d < 8 || (d % 4) != 0 || d > 8192) {
+        return false;
+    }
+    if (d <= 4096) {
+        return residual_rms_norm_tg(d) <= 512 || residual_rms_norm_1024_launches();
+    }
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::mutex cache_mu;
+    static std::unordered_map<int, bool> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (const auto it = cache.find(d); it != cache.end()) {
+            return it->second;
+        }
+    }
+
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto f32_bits = [](float f) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        return u;
+    };
+    auto f32_to_bf16_rne = [&](float f) -> uint16_t {
+        const uint32_t u = f32_bits(f);
+        const uint32_t rounding = 0x7fffu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>((u + rounding) >> 16);
+    };
+    auto shift_ulp = [&](float f, int delta) -> float {
+        const uint32_t u = static_cast<uint32_t>(
+            static_cast<int64_t>(f32_bits(f)) + static_cast<int64_t>(delta));
+        float out = 0.0f;
+        std::memcpy(&out, &u, sizeof(out));
+        return out;
+    };
+
+    bool ok = false;
+    try {
+        constexpr int kCapRows = 31;
+        constexpr int kRowA = 31;
+        constexpr int kRowB = 32;
+        constexpr int kProbeRows = 33;
+        constexpr size_t kWitnessStart = 8;
+        constexpr size_t kWitnessCount = 120;
+        const float eps = attention_detail::eps;
+        const size_t stride_d = static_cast<size_t>(d);
+
+        struct ProbeCandidate {
+            float big = 0.0f;
+            float bal = 0.0f;
+            float inv_a = 0.0f;
+            bool valid = false;
+        };
+        constexpr int kTargetOffsets[9] = {0, -1, 1, -2, 2, -3, 3, -4, 4};
+        constexpr int kCandidateSlots = 9;
+        ProbeCandidate candidates[kCandidateSlots]{};
+        int found_slots = 0;
+
+        float witness_vals[128];
+        for (int m = 0; m < 128; ++m) {
+            witness_vals[m] = bf16_to_f32(static_cast<uint16_t>(0x3300u | static_cast<uint16_t>(m)));
+        }
+
+        const float fd = static_cast<float>(d);
+        for (uint16_t b1 = 0x4580u; b1 <= 0x4590u && found_slots < kCandidateSlots; ++b1) {
+            const float big = bf16_to_f32(b1);
+            const float big2 = big * big;
+            for (uint16_t b2 = 0x4400u; b2 <= 0x4560u && found_slots < kCandidateSlots; ++b2) {
+                const float bal = bf16_to_f32(b2);
+                const float s_fma = std::fmaf(bal, bal, big2);
+                const float s_add = big2 + bal * bal;
+                if (s_fma != s_add || s_fma < 16777216.0f || s_fma >= 33554432.0f) {
+                    continue;
+                }
+                if ((f32_bits(s_fma) & 1u) != 0u) {
+                    continue;
+                }
+                const float mean_a = s_fma / fd + eps;
+                const float mean_b = (s_fma + 4.0f) / fd + eps;
+                const float inv_a = static_cast<float>(1.0 / std::sqrt(static_cast<double>(mean_a)));
+                const float inv_b = static_cast<float>(1.0 / std::sqrt(static_cast<double>(mean_b)));
+                bool pair_used = false;
+                for (int m = 0; m < 128 && found_slots < kCandidateSlots && !pair_used; ++m) {
+                    const float pa = witness_vals[m] * inv_a;
+                    const float pb = witness_vals[m] * inv_b;
+                    for (int slot = 0; slot < kCandidateSlots; ++slot) {
+                        if (!candidates[slot].valid &&
+                            f32_to_bf16_rne(shift_ulp(pa, kTargetOffsets[slot])) !=
+                                f32_to_bf16_rne(shift_ulp(pb, kTargetOffsets[slot]))) {
+                            candidates[slot] = {big, bal, inv_a, true};
+                            ++found_slots;
+                            pair_used = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        const Array w_ones = mx::ones({d}, mx::bfloat16);
+        const Array zeros = mx::zeros({kProbeRows, d}, mx::bfloat16);
+        for (const auto& cand : candidates) {
+            if (!cand.valid) {
+                continue;
+            }
+            std::vector<int> order(128);
+            for (int m = 0; m < 128; ++m) {
+                order[static_cast<size_t>(m)] = m;
+            }
+            std::sort(order.begin(), order.end(), [&](int lhs, int rhs) {
+                const int dl = std::abs(
+                    static_cast<int>(f32_bits(witness_vals[lhs] * cand.inv_a) & 0xffffu) - 0x8000);
+                const int dr = std::abs(
+                    static_cast<int>(f32_bits(witness_vals[rhs] * cand.inv_a) & 0xffffu) - 0x8000);
+                return dl < dr;
+            });
+
+            std::vector<float> x_vals(static_cast<size_t>(kProbeRows) * stride_d, 0.0f);
+            auto fill_base = [&](size_t row_off) {
+                x_vals[row_off + 0] = cand.big;
+                x_vals[row_off + 1] = cand.bal;
+                for (size_t w = 0; w < kWitnessCount; ++w) {
+                    x_vals[row_off + kWitnessStart + w] = witness_vals[order[w]];
+                }
+            };
+            for (int k = 0; k < kCapRows; ++k) {
+                const int cap_threads = 32 * (k + 1);
+                const size_t row_off = static_cast<size_t>(k) * stride_d;
+                fill_base(row_off);
+                const size_t stride_col = static_cast<size_t>(4 * cap_threads);
+                for (size_t j = 0; j < 4; ++j) {
+                    x_vals[row_off + stride_col + j] = 1.0f;
+                }
+            }
+            fill_base(static_cast<size_t>(kRowA) * stride_d);
+            fill_base(static_cast<size_t>(kRowB) * stride_d);
+            x_vals[static_cast<size_t>(kRowB) * stride_d + 4] = 2.0f;
+
+            const Array x_probe = mx::astype(
+                Array(x_vals.data(), {kProbeRows, d}, mx::float32), mx::bfloat16);
+            const Array ref_norm = mx::contiguous(mx::fast::rms_norm(x_probe, w_ones, eps));
+            const Array ref_raw = mx::view(ref_norm, mx::uint16);
+            mx::eval(ref_raw);
+            mx::synchronize();
+
+            const uint16_t* ref_ptr = ref_raw.data<uint16_t>();
+            size_t witness_col = stride_d;
+            uint16_t bits_b = 0;
+            for (size_t w = 0; w < kWitnessCount; ++w) {
+                const size_t col = kWitnessStart + w;
+                const uint16_t ba = ref_ptr[static_cast<size_t>(kRowA) * stride_d + col];
+                const uint16_t bb = ref_ptr[static_cast<size_t>(kRowB) * stride_d + col];
+                if (ba != bb) {
+                    witness_col = col;
+                    bits_b = bb;
+                    break;
+                }
+            }
+            if (witness_col == stride_d) {
+                continue;
+            }
+
+            bool all_caps_full = true;
+            for (int k = 0; k < kCapRows; ++k) {
+                if (ref_ptr[static_cast<size_t>(k) * stride_d + witness_col] != bits_b) {
+                    all_caps_full = false;
+                    break;
+                }
+            }
+            if (!all_caps_full) {
+                ok = false;
+                break;
+            }
+
+            auto [got_h, got_norm] = residual_rms_norm_bf16_launch(
+                x_probe, zeros, w_ones, eps, kProbeRows, d);
+            const Array got_h_c = mx::contiguous(got_h);
+            const Array got_n_c = mx::contiguous(got_norm);
+            const Array ref_h_c = mx::contiguous(x_probe);
+            mx::eval({got_h_c, got_n_c, ref_h_c});
+            mx::synchronize();
+            ok = got_h_c.nbytes() == ref_h_c.nbytes() &&
+                 got_n_c.nbytes() == ref_norm.nbytes() &&
+                 std::memcmp(got_h_c.data<void>(), ref_h_c.data<void>(), ref_h_c.nbytes()) == 0 &&
+                 std::memcmp(got_n_c.data<void>(), ref_norm.data<void>(), ref_norm.nbytes()) == 0;
+            break;
+        }
+    } catch (...) {
+        ok = false;
+    }
+
+    std::lock_guard<std::mutex> lock(cache_mu);
+    cache[d] = ok;
+    return ok;
+}
+
+inline std::pair<Array, Array> residual_rms_norm_bf16(
+    const Array& x, const Array& y, const Array& weight, float eps) {
+    if (residual_rms_norm_enabled() &&
+        x.dtype() == mx::bfloat16 && y.dtype() == mx::bfloat16 &&
+        weight.dtype() == mx::bfloat16 &&
+        x.shape() == y.shape() &&
+        (x.ndim() == 2 || x.ndim() == 3)) {
+        const int d = x.shape(-1);
+        const bool weight_ok = weight.ndim() == 1 && weight.shape(0) == d;
+        if (weight_ok && d >= 8 && (d % 4) == 0 && d <= 8192) {
+            const size_t rows_sz = x.ndim() == 2
+                ? static_cast<size_t>(x.shape(0))
+                : static_cast<size_t>(x.shape(0)) * static_cast<size_t>(x.shape(1));
+            const int tg = residual_rms_norm_tg(d);
+            if (rows_sz > 0 &&
+                rows_sz <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                rows_sz * static_cast<size_t>(tg) <=
+                    static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                residual_rms_norm_wide_qualified(d)) {
+                residual_rms_norm_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+                return residual_rms_norm_bf16_launch(
+                    x, y, weight, eps, static_cast<int>(rows_sz), d);
+            }
+        }
+    }
+    Array h = x + y;
+    Array normed = mx::fast::rms_norm(h, weight, eps);
+    return {std::move(h), std::move(normed)};
+}
+
 template<class Attend>
 inline Array block_with_attention(const Weights& weights, const std::string& prefix,
                                   const Array& x, Attend&& attend, bool exact_lanes = false) {
     auto input = norm(weights, x, prefix + ".input_layernorm.weight");
-    auto h = x + attend(input);
-    auto feed = norm(weights, h, prefix + ".post_attention_layernorm.weight");
+    auto [h, feed] = residual_rms_norm_bf16(
+        x, attend(input), weights.get(prefix + ".post_attention_layernorm.weight"),
+        attention_detail::eps);
     return h + mlp(weights, prefix + ".mlp", feed, exact_lanes);
 }
 

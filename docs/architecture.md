@@ -28,7 +28,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 ### Ragged Cohort Prefill (`vf_text_cohort_prefill_p`)
 - **Sorted NAX MoE (`seg_nax`)**: Both `GLM-5.3-Flash` (`BM=64/96/128`, `4/5/6/8-bit` affine with group sizes `32/64/128` across prefill and decode routed and shared experts) and `Qwen4-35B-A3B` / `Qwen3.8-Flash-Next` (`BM=64/96/128` selected by average expert density, `4/5/6/8-bit` affine including block Hadamard rotated routed experts) build a single counting-sort expert tile schedule per layer and reuse it across `gate_up` and `down_proj`. A rotated `GLM-5.3-Flash` bank feeds its rotated input to the kernels. With a rotated `down_proj` it runs the `gate_up` kernel, rotates the activations and runs the stock `down_proj`. Its fused decode kernels bind the rotations in their plan and never fuse the shared expert, which reads the unrotated input.
 - **Fused HC and Routers**: Multi-stream hyper-connections fold pre/post mixing across adjacent sites in register-resident chains. MoE routers fuse `logits + top-k + normalization` and counting-sort dispatch maps. On NAX GPUs, prefill hyper-connection up-mix fuses 4-bit, 5-bit, 6-bit, and 8-bit group-32, group-64, and group-128 affine projections where `rank % group_size == 0` with sigmoid gating and four-stream averaging at `0 ULP` (`VESPERFORGE_FLASH_HC_UP_MIX=0` selects the stock path). Narrow one-to-four output row projections on GPU support group-32 and group-64 4-bit and 8-bit affine weights at `0 ULP` (`VESPERFORGE_NARROW_ROW_QMV=0` selects the stock gathered projection).
-- **Fused Qwen3.5 full-attention Q/K norm and RoPE**: Full-attention layers in `native/qwen35.hpp` fuse Q and K RMSNorm, inline position-based partial RoPE (both standard and YaRN modes), and head-major output transpose inside a single `vf_qwen35_qk_norm_rope` dispatch at `0 ULP` across prefill, decode, pair, and batched paths. Set `VESPERFORGE_QWEN35_FUSED_QK_ROPE=0` to select the stock MLX Q/K norm and RoPE path for comparison.
+- **Fused Qwen3.5 full-attention Q/K norm, RoPE, and residual RMSNorm**: Full-attention layers in `native/qwen35.hpp` fuse Q and K RMSNorm, inline position-based partial RoPE (both standard and YaRN modes), and head-major output transpose inside a single `vf_qwen35_qk_norm_rope` dispatch at `0 ULP` across prefill, decode, pair, and batched paths (`VESPERFORGE_QWEN35_FUSED_QK_ROPE=0` selects the stock path). Transformer blocks also fuse post-attention BF16 residual addition and RMSNorm inside `vf_qwen35_residual_rms_norm_bf16` at `0 ULP` for widths up to `8,192`, with a first-use real-`bfloat16` wide-row reduction-order probe above `4,096` (`VESPERFORGE_QWEN35_FUSED_RESIDUAL_NORM=0` selects the stock path).
 
 ### Concurrent Decode and `2W`-Row Batched MTP
 - **Cross-lane weight sharing (`row_exact_qmv`)**: Ready lanes (`W = 1..4`) evaluate dense, shared-expert, GDN/KDA, QSA/MLA, and readout projections in one weight pass while preserving per-row reduction order (`0 ULP` vs single-lane decode), with register-tiled BF16 kernels for 4-, 6-, and 8-bit projections at 4, 6, 8, 12, and 16 rows.
@@ -114,8 +114,9 @@ snapshots, including chunks that skip readout. NextN lanes keep all query
 rows because their prefix cache consumes the full sequence of hidden rows.
 `VESPERFORGE_BAILING_PRUNE_FINAL_MLA=0` runs all query tiles for comparison.
 Fused Metal kernels handle residual RMSNorm, asymmetric ClipSwiGLU, interleaved
-YaRN RoPE, paged Flash-MLA output scaling, and the MoE routed-plus-shared
-epilogue at 0-ULP parity with the reference path.
+YaRN RoPE (including zero-copy strided reads on non-contiguous slices), paged
+Flash-MLA output scaling, and the MoE routed-plus-shared epilogue at 0-ULP
+parity with the reference path.
 `VESPERFORGE_BAILING_FUSED_OPS=0` runs the unfused reference path for comparison.
 Streaming disk prompt snapshots cover KDA recurrent state,
 paged latent MLA blocks and NextN prefix caches in both BF16 and Q8 modes. Disk

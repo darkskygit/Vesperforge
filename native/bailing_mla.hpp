@@ -16,6 +16,7 @@
 #include "bailing_state.hpp"
 
 #include <mlx/mlx.h>
+#include <mlx/primitives.h>
 
 #include <algorithm>
 #include <cmath>
@@ -199,10 +200,168 @@ inline uint64_t bailing_yarn_rope_dispatch_count() {
     return bailing_yarn_rope_dispatch_counter().load(std::memory_order_relaxed);
 }
 
+inline std::atomic<uint64_t>& bailing_yarn_rope_strided_dispatch_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline uint64_t bailing_yarn_rope_strided_dispatch_count() {
+    return bailing_yarn_rope_strided_dispatch_counter().load(std::memory_order_relaxed);
+}
+
+inline std::vector<int64_t> bailing_yarn_rope_make_row_contig_strides(const mx::Shape& shape) {
+    std::vector<int64_t> out(shape.size(), 1);
+    int64_t running = 1;
+    for (size_t i = shape.size(); i-- > 0;) {
+        out[i] = running;
+        running *= static_cast<int64_t>(shape[i]);
+    }
+    return out;
+}
+
+inline bool bailing_yarn_rope_is_row_contiguous(const mx::Shape& shape,
+                                                const std::vector<int64_t>& strides) {
+    if (shape.size() != strides.size()) {
+        return false;
+    }
+    int64_t expected = 1;
+    for (size_t i = shape.size(); i-- > 0;) {
+        if (shape[i] == 1) {
+            continue;
+        }
+        if (strides[i] != expected) {
+            return false;
+        }
+        expected *= static_cast<int64_t>(shape[i]);
+    }
+    return true;
+}
+
+inline bool bailing_yarn_rope_lazy_base_contiguous(const Array& a, int depth) {
+    if (depth > 4) {
+        return false;
+    }
+    if (a.is_available()) {
+        return a.flags().row_contiguous;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Reshape" && a.inputs().size() == 1) {
+        return bailing_yarn_rope_lazy_base_contiguous(a.inputs()[0], depth + 1);
+    }
+    return op == "Matmul" || op == "QuantizedMatmul" || op == "GatherQMM" ||
+           op == "CustomKernel" || op == "Concatenate" || op == "Load" || op == "Full";
+}
+
+inline bool bailing_yarn_rope_synthesize_strides(const Array& a,
+                                                 std::vector<int64_t>& out_strides,
+                                                 int depth) {
+    if (depth > 4) {
+        return false;
+    }
+    if (a.is_available()) {
+        const auto& strides = a.strides();
+        if (strides.size() != static_cast<size_t>(a.ndim()) || strides.empty() ||
+            strides.back() != 1) {
+            return false;
+        }
+        for (size_t i = 0; i + 1 < strides.size(); ++i) {
+            if (strides[i] < 0) {
+                return false;
+            }
+        }
+        out_strides.assign(strides.begin(), strides.end());
+        return true;
+    }
+    if (!a.has_primitive()) {
+        return false;
+    }
+    const std::string_view op = a.primitive().name();
+    if (op == "Slice") {
+        if (a.inputs().size() != 1) {
+            return false;
+        }
+        const auto* sl = static_cast<const mx::Slice*>(&a.primitive());
+        const auto [starts, ends, step] = sl->state();
+        (void)starts;
+        (void)ends;
+        if (step.size() != static_cast<size_t>(a.ndim()) || step.empty() || step.back() != 1) {
+            return false;
+        }
+        for (size_t i = 0; i < step.size(); ++i) {
+            if (step[i] <= 0) {
+                return false;
+            }
+        }
+        std::vector<int64_t> base_strides;
+        if (!bailing_yarn_rope_synthesize_strides(a.inputs()[0], base_strides, depth + 1) ||
+            base_strides.size() != step.size()) {
+            return false;
+        }
+        out_strides.resize(step.size());
+        for (size_t i = 0; i < step.size(); ++i) {
+            out_strides[i] = base_strides[i] * static_cast<int64_t>(step[i]);
+        }
+        return true;
+    }
+    if (op == "Broadcast" && a.inputs().size() == 1) {
+        const Array& base = a.inputs()[0];
+        std::vector<int64_t> base_strides;
+        if (!bailing_yarn_rope_synthesize_strides(base, base_strides, depth + 1)) {
+            return false;
+        }
+        const size_t out_nd = static_cast<size_t>(a.ndim());
+        const size_t in_nd = base_strides.size();
+        if (in_nd > out_nd || out_nd == 0) {
+            return false;
+        }
+        out_strides.assign(out_nd, 0);
+        const size_t pad = out_nd - in_nd;
+        for (size_t i = 0; i < in_nd; ++i) {
+            const int in_dim = base.shape(static_cast<int>(i));
+            const int out_dim = a.shape(static_cast<int>(pad + i));
+            if (in_dim == 1 && out_dim > 1) {
+                out_strides[pad + i] = 0;
+            } else if (in_dim == out_dim) {
+                out_strides[pad + i] = base_strides[i];
+            } else {
+                return false;
+            }
+        }
+        return out_strides.back() == 1;
+    }
+    if (bailing_yarn_rope_lazy_base_contiguous(a, depth)) {
+        out_strides = bailing_yarn_rope_make_row_contig_strides(a.shape());
+        return true;
+    }
+    return false;
+}
+
+inline bool bailing_yarn_rope_strided_eligible(const Array& x) {
+    if ((x.ndim() != 2 && x.ndim() != 3) || x.size() < 8) {
+        return false;
+    }
+    std::vector<int64_t> strides;
+    if (!bailing_yarn_rope_synthesize_strides(x, strides, 0)) {
+        return false;
+    }
+    if (strides.size() != static_cast<size_t>(x.ndim()) || strides.back() != 1) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < strides.size(); ++i) {
+        if (strides[i] < 0) {
+            return false;
+        }
+    }
+    return !bailing_yarn_rope_is_row_contiguous(x.shape(), strides);
+}
+
 inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
                                                const Array& inv_freq, float cos_sin_scale,
                                                bool transpose_ht) {
-    static const auto kernel = vf::metal_kernel(
+    static const auto contig_kernel = vf::metal_kernel(
         "vf_bailing_yarn_rope_bf16",
         {"x", "inv_freq", "params_i", "params_f"},
         {"out"},
@@ -240,6 +399,51 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
         out[dst + 1u] = bfloat16_t(r_odd);
         )metal");
 
+    static const auto strided_kernel = vf::metal_kernel(
+        "vf_bailing_yarn_rope_strided_bf16",
+        {"x", "inv_freq", "params_i", "params_f"},
+        {"out"},
+        R"metal(
+        #pragma clang fp contract(off)
+        const uint k = thread_position_in_threadgroup.x;
+        const uint t = threadgroup_position_in_grid.x;
+        const uint h = threadgroup_position_in_grid.y;
+        const uint T = uint(params_i[0]);
+        const uint H = uint(params_i[1]);
+        const uint half_d = uint(params_i[2]);
+        const int start_pos = params_i[3];
+        if (t >= T || h >= H || k >= half_d) return;
+
+        const float pos = float(start_pos + int(t));
+        const float angle = pos * inv_freq[k];
+        const float cs = params_f[0];
+        const float c = metal::precise::cos(angle) * cs;
+        const float s = metal::precise::sin(angle) * cs;
+
+        const int64_t s_t = int64_t(x_strides[0]);
+        const int64_t s_h = (NDIM == 3) ? int64_t(x_strides[1]) : 0;
+        const int64_t s_d = (NDIM == 3) ? int64_t(x_strides[2]) : int64_t(x_strides[1]);
+        const int64_t src_base = int64_t(t) * s_t + int64_t(h) * s_h;
+        const int64_t src_even = src_base + int64_t(k * 2u) * s_d;
+        const int64_t src_odd = src_base + int64_t(k * 2u + 1u) * s_d;
+        const float x_even = float(x[src_even]);
+        const float x_odd = float(x[src_odd]);
+        const float r_even = x_even * c - x_odd * s;
+        const float r_odd = x_odd * c + x_even * s;
+
+        const uint D = half_d * 2u;
+        size_t dst;
+        if constexpr (TRANSPOSE_HT) {
+            dst = (size_t(h) * size_t(T) + size_t(t)) * size_t(D) + size_t(k) * 2u;
+        } else {
+            dst = (size_t(t) * size_t(H) + size_t(h)) * size_t(D) + size_t(k) * 2u;
+        }
+        out[dst] = bfloat16_t(r_even);
+        out[dst + 1u] = bfloat16_t(r_odd);
+        )metal",
+        "",
+        false);
+
     const int seq_len = x.shape(0);
     const int num_heads = x.ndim() == 3 ? x.shape(1) : 1;
     const int rope_dim = x.shape(-1);
@@ -247,17 +451,26 @@ inline Array apply_interleaved_yarn_rope_metal(const Array& x, int start_pos,
     const std::array<int32_t, 4> pi{seq_len, num_heads, half_d, start_pos};
     Array params_i(pi.data(), {4}, mx::int32);
     Array params_f(&cos_sin_scale, {1}, mx::float32);
-    Array x_c = mx::contiguous(x);
     Array inv_c = mx::contiguous(inv_freq);
 
     mx::Shape out_shape = (transpose_ht && x.ndim() == 3)
         ? mx::Shape{num_heads, seq_len, rope_dim}
         : x.shape();
     bailing_yarn_rope_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
-    return kernel({x_c, inv_c, params_i, params_f}, {out_shape}, {mx::bfloat16},
-                  {seq_len * half_d, num_heads, 1}, {half_d, 1, 1},
-                  {{"TRANSPOSE_HT", transpose_ht && x.ndim() == 3}},
-                  std::nullopt, false, {})[0];
+    if (bailing_yarn_rope_strided_eligible(x)) {
+        bailing_yarn_rope_strided_dispatch_counter().fetch_add(1, std::memory_order_relaxed);
+        return strided_kernel({x, inv_c, params_i, params_f}, {out_shape}, {mx::bfloat16},
+                              {seq_len * half_d, num_heads, 1}, {half_d, 1, 1},
+                              {{"TRANSPOSE_HT", transpose_ht && x.ndim() == 3},
+                               {"NDIM", static_cast<int>(x.ndim())}},
+                              std::nullopt, false, {})[0];
+    }
+
+    Array x_c = mx::contiguous(x);
+    return contig_kernel({x_c, inv_c, params_i, params_f}, {out_shape}, {mx::bfloat16},
+                         {seq_len * half_d, num_heads, 1}, {half_d, 1, 1},
+                         {{"TRANSPOSE_HT", transpose_ht && x.ndim() == 3}},
+                         std::nullopt, false, {})[0];
 }
 
 // Apply odd-even interleaved YaRN RoPE to x [T, ..., rope_dim] at positions
