@@ -975,15 +975,18 @@ async fn lead_run_that_fails_before_waiting_is_woken_once_its_member_finishes_un
                     ("l-start" | "l-ask", _) => unavailable(),
                     ("w-1", _) => call("w-2", "wait_for", json!({ "message": 999_999 })),
                     ("", _) if user(&last) == "lead" => start("tester", "check the build"),
-                    ("", _) if user(&last).ends_with("check the build") => {
-                        let _ = lead_down.wait_for(|down| *down).await;
+                    ("", _)
+                        if user(&last).ends_with("check the build")
+                            || user(&last).ends_with("run the tests") =>
+                    {
+                        // The ask can already be the last input on the member's first step.
+                        lead_down.wait_for(|down| *down).await.unwrap();
                         if budget {
                             call("w-1", "wait_for", json!({ "message": 999_999 }))
                         } else {
                             text("on it")
                         }
                     }
-                    ("", _) if user(&last).ends_with("run the tests") => text("on it"),
                     ("", _) if user(&last).starts_with("The run reached its budget") => text("stopped"),
                     ("", _) if user(&last).contains("without replying to message") => text("finished"),
                     _ => text("unexpected"),
@@ -992,6 +995,7 @@ async fn lead_run_that_fails_before_waiting_is_woken_once_its_member_finishes_un
         });
         let mut team = team_with(dir.path(), step, budget.then_some(1)).await;
         assert_eq!(ended_after(&mut team.events, "l-start").await, RunPhase::Failed);
+        assert_eq!(team.all_notices(), 0);
         down.send_replace(true);
         assert_eq!(ended_after(&mut team.events, "finished").await, RunPhase::Done);
 
@@ -1191,11 +1195,13 @@ async fn lead_run_that_ends_cleanly_without_waiting_gets_no_notice() {
                     ("l-start", _) if asks => ask("tester", "run the tests"),
                     ("l-start" | "l-ask", _) => text("delegated"),
                     ("", _) if user(&last) == "lead" => start("tester", "check the build"),
-                    ("", _) if user(&last).ends_with("check the build") => {
-                        let _ = lead_down.wait_for(|down| *down).await;
+                    ("", _)
+                        if user(&last).ends_with("check the build")
+                            || user(&last).ends_with("run the tests") =>
+                    {
+                        lead_down.wait_for(|down| *down).await.unwrap();
                         text("on it")
                     }
-                    ("", _) if user(&last).ends_with("run the tests") => text("on it"),
                     _ => text("unexpected"),
                 }
             })
