@@ -506,6 +506,17 @@ struct VisionBlock {
           fc1(weights, prefix + ".mlp.linear_fc1", hidden_size, intermediate_size),
           fc2(weights, prefix + ".mlp.linear_fc2", intermediate_size, hidden_size) {}
 
+    static mx::array apply_rope(const mx::array& x, const mx::array& cosine, const mx::array& sine) {
+        const auto rotated = rotate_half(x);
+        if (mx::default_device() != mx::Device::gpu) {
+            return mx::astype(x * cosine + rotated * sine, x.dtype());
+        }
+        static const auto compiled = mx::compile([](const std::vector<mx::array>& input) {
+            return std::vector{mx::astype(input[0] * input[2] + input[1] * input[3], input[0].dtype())};
+        }, true);
+        return compiled({x, rotated, cosine, sine})[0];
+    }
+
     mx::array operator()(const mx::array& x, const mx::array& cosine, const mx::array& sine,
                          int frames) const {
         const int frame_rows = x.shape(1);
@@ -516,8 +527,7 @@ struct VisionBlock {
             state = mx::squeeze(state, 0);
         }
         for (int i = 0; i < 2; ++i) {
-            const auto& state = parts[i];
-            parts[i] = mx::astype(state * cosine + rotate_half(state) * sine, state.dtype());
+            parts[i] = apply_rope(parts[i], cosine, sine);
         }
         for (auto& state : parts) {
             state = mx::pad(state, {-1}, {0}, {attention_head_dim - head_dim});
@@ -679,6 +689,22 @@ struct QwenVision final : VfVision {
         return total_weight_bytes;
     }
 
+    static mx::array forward_blocks(const std::vector<VisionBlock>& blocks, mx::array hidden,
+                                   const mx::array& cosine, const mx::array& sine, int frames) {
+        const size_t rows = static_cast<size_t>(hidden.shape(0)) * static_cast<size_t>(hidden.shape(1));
+        const size_t interval = rows >= 2048 && mx::default_device() == mx::Device::gpu
+                              ? (rows >= 6144 ? 1 : 2) : 0;
+        // Wait between groups of large blocks so earlier command buffers can release their inputs.
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            hidden = blocks[i](hidden, cosine, sine, frames);
+            const size_t completed = i + 1;
+            if (interval && completed < blocks.size() && completed % interval == 0) {
+                mx::eval(hidden);
+            }
+        }
+        return hidden;
+    }
+
     mx::array operator()(const PreparedImage& image) const override {
         const int frames = image.grid_t;
         const int frame_rows = image.grid_h * image.grid_w;
@@ -697,9 +723,7 @@ struct QwenVision final : VfVision {
             mx::concatenate({phase, phase}, -1), {frames, 1, frame_rows, head_dim});
         const auto cosine = mx::cos(rotary);
         const auto sine = mx::sin(rotary);
-        for (const auto& block : blocks) {
-            hidden = block(hidden, cosine, sine, frames);
-        }
+        hidden = forward_blocks(blocks, std::move(hidden), cosine, sine, frames);
         const int merged_rows = frame_rows / (merge_size * merge_size);
         auto merged = merge_out(
             gelu({merge_in(mx::reshape(merge_norm(hidden), {frames, merged_rows, merged_size}))})[0]);

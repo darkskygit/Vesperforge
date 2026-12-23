@@ -978,6 +978,29 @@ void check_vision_elementwise(const std::string& label, const std::vector<mx::ar
                 label.c_str());
 }
 
+mx::array stock_qwen_rope(const mx::array& x, const mx::array& cosine, const mx::array& sine) {
+    const auto halves = mx::split(x, 2, -1);
+    return mx::astype(x * cosine + mx::concatenate({-halves[1], halves[0]}, -1) * sine, x.dtype());
+}
+
+void test_qwen_rope_dispatch() {
+    constexpr int seq = 64;
+    std::vector<uint16_t> bits(seq * heads * head_dim);
+    for (size_t i = 0; i < bits.size(); ++i) {
+        bits[i] = i % 3 == 0 ? 0xbe80 : 0x3e00;
+    }
+    bits[0] = 0x8000;
+    bits[head_dim / 2] = 0x0000;
+    const auto input = mx::view(mx::array(bits.data(), {1, heads, seq, head_dim}, mx::uint16), mx::bfloat16);
+    const auto phase = mx::reshape(mx::arange(seq * head_dim, mx::float32) * 0.013f, {1, 1, seq, head_dim});
+    const auto cosine = mx::cos(phase);
+    const auto sine = mx::sin(phase);
+    mx::eval(input, cosine, sine);
+    check_vision_elementwise("Qwen RoPE", {input},
+        [&](const auto& x) { return VisionBlock::apply_rope(x[0], cosine, sine); },
+        [&](const auto& x) { return stock_qwen_rope(x[0], cosine, sine); });
+}
+
 void test_inkling_fusion_dispatch() {
     require(mx::default_device() == mx::Device::gpu, "Inkling fusion tests require a GPU");
     constexpr int count = 65536;
@@ -1114,7 +1137,7 @@ mx::array stock_deepseek_block(const DeepSeekV41Vision::Block& block, const mx::
 }
 
 template <typename Chain>
-void check_vision_block_peak(const char* model, int seq, Chain chain) {
+void check_vision_block_peak(const char* model, int seq, Chain chain, size_t minimum_drop = 1) {
     const auto run = [&](bool fused) {
         auto out = chain(fused);
         mx::eval(out);
@@ -1141,7 +1164,131 @@ void check_vision_block_peak(const char* model, int seq, Chain chain) {
     require(finite.item<bool>(), std::string(model) + " four-layer output must be finite");
     std::printf("%s four layers seq=%d stock peak=%zu fused peak=%zu bytes memcmp=0 finite=1\n",
                 model, seq, stock_peak, fused_peak);
-    require(stock_peak > fused_peak, std::string(model) + " four layers must reduce the MLX peak");
+    require(stock_peak >= fused_peak && stock_peak - fused_peak >= minimum_drop,
+            std::string(model) + " four layers did not reduce the MLX peak by the required bytes");
+}
+
+mx::array stock_qwen_block(const VisionBlock& block, const mx::array& x,
+                          const mx::array& cosine, const mx::array& sine) {
+    const int frames = x.shape(0);
+    const int rows = x.shape(1);
+    const auto qkv_states = mx::transpose(
+        mx::reshape(block.qkv(block.norm1(x)), {frames, rows, 3, heads, head_dim}), {2, 0, 3, 1, 4});
+    auto parts = mx::split(qkv_states, 3, 0);
+    for (auto& state : parts) {
+        state = mx::squeeze(state, 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+        parts[i] = stock_qwen_rope(parts[i], cosine, sine);
+    }
+    for (auto& state : parts) {
+        state = mx::pad(state, {-1}, {0}, {attention_head_dim - head_dim});
+    }
+    auto attention = mx::fast::scaled_dot_product_attention(
+        parts[0], parts[1], parts[2], 1.0f / std::sqrt(float(head_dim)));
+    attention = mx::slice(attention, {0, 0, 0, 0}, {frames, heads, rows, head_dim});
+    attention = mx::reshape(mx::transpose(attention, {0, 2, 1, 3}), {frames, rows, hidden_size});
+    const auto residual = x + block.projection(attention);
+    return residual + block.fc2(gelu_tanh({block.fc1(block.norm2(residual))})[0]);
+}
+
+std::vector<VisionBlock> synthetic_qwen_blocks() {
+    Weights weights;
+    uint32_t seed = 2048;
+    const auto linear = [&](const std::string& name, int in, int out) {
+        weights.emplace(name + ".weight", synth_bf16({out, in}, 0.9f / std::sqrt(float(in)), seed++));
+        weights.emplace(name + ".bias", synth_bf16({out}, 0.01f, seed++));
+    };
+    std::vector<VisionBlock> blocks;
+    for (int i = 0; i < 4; ++i) {
+        const auto p = "blocks." + std::to_string(i);
+        for (const auto* name : {".norm1", ".norm2"}) {
+            auto scale = mx::array(1.f, mx::bfloat16) + synth_bf16({hidden_size}, 0.03f, seed++);
+            mx::eval(scale);
+            weights.emplace(p + name + ".weight", std::move(scale));
+            weights.emplace(p + name + ".bias", synth_bf16({hidden_size}, 0.01f, seed++));
+        }
+        linear(p + ".attn.qkv", hidden_size, 3 * hidden_size);
+        linear(p + ".attn.proj", hidden_size, hidden_size);
+        linear(p + ".mlp.linear_fc1", hidden_size, intermediate_size);
+        linear(p + ".mlp.linear_fc2", intermediate_size, hidden_size);
+        blocks.emplace_back(weights, p);
+    }
+    return blocks;
+}
+
+void test_qwen_four_block_peak(const std::vector<VisionBlock>& blocks) {
+    for (int seq : {4096, 8192}) {
+        const auto input = synth_bf16({1, seq, hidden_size}, 1.f, 2048);
+        const auto half_phase = mx::astype(synth_bf16({1, 1, seq, head_dim / 2}, 3.f, 71), mx::float32);
+        const auto phase = mx::concatenate({half_phase, half_phase}, -1);
+        const auto cosine = mx::cos(phase);
+        const auto sine = mx::sin(phase);
+        mx::eval(cosine, sine);
+        mx::synchronize();
+        check_vision_block_peak("Qwen", seq, [&](bool fused) {
+            if (fused) {
+                return QwenVision::forward_blocks(blocks, input, cosine, sine, 1);
+            }
+            auto x = input;
+            for (const auto& block : blocks) {
+                x = stock_qwen_block(block, x, cosine, sine);
+            }
+            return x;
+        }, 64 * 1024 * 1024);
+    }
+}
+
+void test_qwen_video_eval_schedule(const std::vector<VisionBlock>& blocks) {
+    constexpr int frames = 2;
+    struct Case {
+        int rows;
+        std::array<size_t, 3> lazy_blocks;
+    };
+    const std::array cases{Case{1024, {2, 1, 2}}, Case{3072, {1, 1, 1}}};
+    for (const auto& [rows, lazy_blocks] : cases) {
+        const auto input = synth_bf16({frames, rows, hidden_size}, 1.f, 2048);
+        const auto half_phase = mx::astype(synth_bf16({frames, 1, rows, head_dim / 2}, 3.f, 71), mx::float32);
+        const auto phase = mx::concatenate({half_phase, half_phase}, -1);
+        const auto cosine = mx::cos(phase);
+        const auto sine = mx::sin(phase);
+        mx::eval(cosine, sine);
+
+        const auto label = "Qwen video rows per frame " + std::to_string(rows);
+        std::vector<VisionBlock> prefix;
+        mx::array fused = input;
+        for (const auto& block : blocks) {
+            prefix.push_back(block);
+            if (prefix.size() < 2) {
+                continue;
+            }
+            fused = QwenVision::forward_blocks(prefix, input, cosine, sine, frames);
+            auto state = fused;
+            // Follow each block's two residual adds back to the previous hidden state.
+            for (size_t i = 0; i < lazy_blocks[prefix.size() - 2]; ++i) {
+                require(state.has_primitive() && state.inputs().size() == 2,
+                        label + " expected a lazy block");
+                auto residual = state.inputs()[0];
+                require(residual.has_primitive() && residual.inputs().size() == 2,
+                        label + " expected a lazy attention residual");
+                state = residual.inputs()[0];
+            }
+            require(state.is_available(), label + " missing sync after the expected block");
+        }
+
+        auto stock = input;
+        for (const auto& block : blocks) {
+            stock = stock_qwen_block(block, stock, cosine, sine);
+        }
+        mx::eval(stock, fused);
+        mx::synchronize();
+        require_vision_bits(stock, fused, label);
+        const auto finite = mx::all(mx::isfinite(fused));
+        mx::eval(finite);
+        require(finite.item<bool>(), label + " must produce finite outputs");
+        std::printf("Qwen video frames=%d rows=%d lazy blocks after 2/3/4 layers=%zu/%zu/%zu memcmp=0 finite=1\n",
+                    frames, rows, lazy_blocks[0], lazy_blocks[1], lazy_blocks[2]);
+    }
 }
 
 Weights synthetic_glm_deepseek_blocks(bool glm) {
@@ -1704,6 +1851,12 @@ int main(int argc, char** argv) {
     try {
         require(mx::is_available(mx::Device::gpu), "native vision tests require a GPU");
         mx::set_default_device(mx::Device::gpu);
+        test_qwen_rope_dispatch();
+        {
+            const auto blocks = synthetic_qwen_blocks();
+            test_qwen_four_block_peak(blocks);
+            test_qwen_video_eval_schedule(blocks);
+        }
         test_inkling_fusion_dispatch();
         test_glm_deepseek_fusion_dispatch();
         test_glm_deepseek_four_block_peak();
