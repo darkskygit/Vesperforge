@@ -25,6 +25,7 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -878,7 +879,7 @@ mx::array stock_inkling_rope(const mx::array& x, const mx::array& cosine, const 
                       x.dtype());
 }
 
-void require_inkling_compile_device(const mx::array& output, mx::Device device) {
+void require_vision_compile_device(const mx::array& output, mx::Device device) {
     bool compiled = false;
     std::vector<mx::array> stack{output};
     while (!stack.empty()) {
@@ -888,15 +889,15 @@ void require_inkling_compile_device(const mx::array& output, mx::Device device) 
             continue;
         }
         if (std::string_view(node.primitive().name()).starts_with("Compiled")) {
-            require(node.primitive().stream().device == device, "Inkling compiled primitive uses the wrong device");
+            require(node.primitive().stream().device == device, "Vision compiled primitive uses the wrong device");
             compiled = true;
         }
         stack.insert(stack.end(), node.inputs().begin(), node.inputs().end());
     }
-    require(compiled == (device == mx::Device::gpu), "Inkling fusion must compile only on the GPU");
+    require(compiled == (device == mx::Device::gpu), "Vision fusion must compile only on the GPU");
 }
 
-std::vector<const void*> poison_inkling_pool(const mx::Shape& shape) {
+std::vector<const void*> poison_vision_pool(const mx::Shape& shape) {
     mx::synchronize();
     mx::clear_cache();
     size_t count = 1;
@@ -913,7 +914,7 @@ std::vector<const void*> poison_inkling_pool(const mx::Shape& shape) {
         auto raw = mx::view(poisoned, mx::uint16);
         mx::eval(raw);
         require(raw.data<uint16_t>()[0] == qnan && raw.data<uint16_t>()[count - 1] == qnan,
-                "Inkling pool requires BF16 qNaN bits");
+                "Vision pool requires BF16 qNaN bits");
         addresses.push_back(raw.data<uint16_t>());
         buffers.push_back(std::move(raw));
     }
@@ -921,41 +922,60 @@ std::vector<const void*> poison_inkling_pool(const mx::Shape& shape) {
     return addresses;
 }
 
-template <typename Fused, typename Stock>
-void check_inkling_elementwise(const mx::array& input, Fused fused, Stock stock) {
-    auto bits = mx::view(input, mx::uint16);
-    mx::eval(bits);
-    mx::synchronize();
-    std::vector<uint16_t> before(bits.data<uint16_t>(), bits.data<uint16_t>() + bits.size());
-    auto snapshot = mx::view(mx::array(before.data(), input.shape(), mx::uint16), mx::bfloat16);
-    mx::eval(snapshot);
-    const mx::array expected = stock(snapshot);
-    auto sibling_ref = mx::negative(snapshot);
-    mx::eval(expected, sibling_ref);
-    mx::synchronize();
+void require_vision_bits(const mx::array& stock, const mx::array& fused, const std::string& label) {
+    require(stock.shape() == fused.shape() && stock.dtype() == mx::bfloat16 &&
+                fused.dtype() == mx::bfloat16 && stock.flags().row_contiguous && fused.flags().row_contiguous,
+            label + " must produce contiguous BF16 outputs of the same shape");
+    require(std::memcmp(stock.data<uint16_t>(), fused.data<uint16_t>(), stock.nbytes()) == 0,
+            label + " must match stock bitwise");
+}
 
+template <typename Fused, typename Stock>
+void check_vision_elementwise(const std::string& label, const std::vector<mx::array>& inputs,
+                              Fused fused, Stock stock) {
+    std::vector<mx::array> snapshots;
+    for (const auto& input : inputs) {
+        auto raw = mx::view(input, mx::uint16);
+        mx::eval(raw);
+        mx::synchronize();
+        snapshots.push_back(mx::view(mx::array(raw.data<uint16_t>(), input.shape(), mx::uint16),
+                                     mx::bfloat16));
+    }
+    mx::eval(snapshots);
+    mx::synchronize();
     for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
         mx::set_default_device(device);
-        auto addresses = device == mx::Device::gpu ? poison_inkling_pool(input.shape())
-                                                   : std::vector<const void*>{};
-        mx::array result = fused(input);
-        auto sibling = mx::negative(input);
-        require_inkling_compile_device(result, device);
-        mx::eval(result, sibling);
+        const auto expected = stock(snapshots);
+        std::vector<mx::array> siblings_ref;
+        for (const auto& snapshot : snapshots) {
+            siblings_ref.push_back(mx::negative(snapshot));
+        }
+        mx::eval(expected);
+        mx::eval(siblings_ref);
         mx::synchronize();
-        require(result.flags().row_contiguous && sibling.flags().row_contiguous,
-                "Inkling shared consumers must produce contiguous results");
-        require(std::memcmp(input.data<uint16_t>(), before.data(), input.nbytes()) == 0,
-                "Inkling fusion must preserve shared input bits");
-        require(std::memcmp(result.data<uint16_t>(), expected.data<uint16_t>(), result.nbytes()) == 0 &&
-                    std::memcmp(sibling.data<uint16_t>(), sibling_ref.data<uint16_t>(), sibling.nbytes()) == 0,
-                "Inkling shared consumers must match stock bitwise");
-        require(result.data<uint16_t>()[0] == 0x8000, "Inkling fusion must preserve output negative zero");
+        auto addresses = device == mx::Device::gpu ? poison_vision_pool(expected.shape())
+                                                   : std::vector<const void*>{};
+        const mx::array result = fused(inputs);
+        require_vision_compile_device(result, device);
+        std::vector<mx::array> all_results{result};
+        for (const auto& input : inputs) {
+            all_results.push_back(mx::negative(input));
+        }
+        mx::eval(all_results);
+        mx::synchronize();
+        require_vision_bits(expected, result, label);
+        require(result.data<uint16_t>()[0] == 0x8000, label + " must preserve output negative zero");
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            require_vision_bits(snapshots[i], inputs[i], label + " shared input");
+            require_vision_bits(siblings_ref[i], all_results[i + 1], label + " sibling output");
+        }
         if (device == mx::Device::gpu) {
             require(std::find(addresses.begin(), addresses.end(), result.data<uint16_t>()) != addresses.end(),
-                    "Inkling fused output must reuse a poisoned pool address");
+                    label + " must reuse a poisoned pool address");
         }
     }
+    std::printf("%s GPU/CPU/GPU routing, signed zero, shared inputs and qNaN pool reuse passed\n",
+                label.c_str());
 }
 
 void test_inkling_fusion_dispatch() {
@@ -973,18 +993,229 @@ void test_inkling_fusion_dispatch() {
     auto cosine = mx::array(ones.data(), {1, 1, 64, 64}, mx::float32);
     auto sine = mx::array(ones.data(), {1, 1, 64, 64}, mx::float32);
     mx::eval(input, cosine, sine);
-    check_inkling_elementwise(input,
-        [&](const mx::array& x) { return Inkling2Vision::Block::apply_rope(x, cosine, sine); },
-        [&](const mx::array& x) { return stock_inkling_rope(x, cosine, sine); });
+    check_vision_elementwise("Inkling RoPE", {input},
+        [&](const auto& x) { return Inkling2Vision::Block::apply_rope(x[0], cosine, sine); },
+        [&](const auto& x) { return stock_inkling_rope(x[0], cosine, sine); });
 
     auto residual = mx::reshape(input, {64, 1024});
     auto gamma = mx::astype(mx::array(ones.data(), {1024}, mx::float32), mx::bfloat16);
     auto projection = mx::copy(residual);
     mx::eval(residual, gamma, projection);
-    check_inkling_elementwise(residual,
-        [&](const mx::array& x) { return Inkling2Vision::Block::layer_scale_residual(x, gamma, projection); },
-        [&](const mx::array& x) { return x + gamma * projection; });
-    std::puts("Inkling fusion GPU/CPU/GPU routing, signed zero, shared inputs and qNaN pool reuse passed");
+    check_vision_elementwise("Inkling residual", {residual, projection},
+        [&](const auto& x) { return Inkling2Vision::Block::layer_scale_residual(x[0], gamma, x[1]); },
+        [&](const auto& x) { return x[0] + gamma * x[1]; });
+}
+
+mx::array stock_glm_rope(const mx::array& x, const mx::array& c, const mx::array& s) {
+    const int rows = x.shape(0);
+    auto f = mx::astype(x, mx::float32);
+    auto lo = mx::slice(f, {0, 0, 0}, {rows, 16, 32});
+    auto hi = mx::slice(f, {0, 0, 32}, {rows, 16, 64});
+    return mx::astype(f * c + mx::concatenate({-hi, lo}, -1) * s, x.dtype());
+}
+
+mx::array stock_deepseek_rope(const mx::array& x, const mx::array& c, const mx::array& s) {
+    auto h = mx::split(mx::astype(x, mx::float32), 2, -1);
+    return mx::astype(mx::concatenate({h[0] * c - h[1] * s, h[1] * c + h[0] * s}, -1), x.dtype());
+}
+
+mx::array stock_glm_swiglu(mx::array gate, mx::array up) {
+    gate = mx::minimum(gate, mx::array(10.f, gate.dtype()));
+    up = mx::clip(up, mx::array(-10.f, up.dtype()), mx::array(10.f, up.dtype()));
+    return (gate * mx::sigmoid(gate)) * up;
+}
+
+void test_glm_deepseek_fusion_dispatch() {
+    constexpr int seq = 64;
+    constexpr size_t count = seq * 16 * 64;
+    const std::vector<float> ones(seq * 64, 1.0f);
+    const auto glm_trig = mx::array(ones.data(), {seq, 1, 64}, mx::float32);
+    const auto ds_trig = mx::array(ones.data(), {1, 1, seq, 32}, mx::float32);
+    const auto make_rope_input = [](const mx::Shape& shape) {
+        std::vector<uint16_t> bits(count);
+        for (size_t i = 0; i < count; ++i) {
+            bits[i] = i % 3 == 0 ? 0xbe80 : 0x3e00;
+        }
+        bits[0] = 0x8000;
+        bits[32] = 0;
+        return mx::view(mx::array(bits.data(), shape, mx::uint16), mx::bfloat16);
+    };
+    mx::eval(glm_trig, ds_trig);
+    check_vision_elementwise("GLM RoPE", {make_rope_input({seq, 16, 64})},
+        [&](const auto& x) { return GlmVision::apply_rope(x[0], glm_trig, glm_trig); },
+        [&](const auto& x) { return stock_glm_rope(x[0], glm_trig, glm_trig); });
+    check_vision_elementwise("DeepSeek RoPE", {make_rope_input({1, 16, seq, 64})},
+        [&](const auto& x) { return DeepSeekV41Vision::Block::apply_rope_half_split(x[0], ds_trig, ds_trig); },
+        [&](const auto& x) { return stock_deepseek_rope(x[0], ds_trig, ds_trig); });
+
+    constexpr std::array<uint16_t, 4> gates{0xbe80, 0x4160, 0x4180, 0x3f80};
+    constexpr std::array<uint16_t, 4> ups{0x3f80, 0x4180, 0xc180, 0x3e00};
+    for (const auto& shape : {mx::Shape{seq, 4096}, mx::Shape{2, seq / 2, 4096},
+                              mx::Shape{seq / 4, 10240}}) {
+        size_t size = 1;
+        for (int dim : shape) {
+            size *= static_cast<size_t>(dim);
+        }
+        std::vector<uint16_t> gate(size), up(size);
+        for (size_t i = 0; i < size; ++i) {
+            gate[i] = gates[i % gates.size()];
+            up[i] = ups[i % ups.size()];
+        }
+        gate[0] = 0x8000;
+        auto g = mx::view(mx::array(gate.data(), shape, mx::uint16), mx::bfloat16);
+        auto u = mx::view(mx::array(up.data(), shape, mx::uint16), mx::bfloat16);
+        const auto label = "GLM clamp/SwiGLU rank " + std::to_string(shape.size()) +
+                           " width " + std::to_string(shape.back());
+        check_vision_elementwise(label, {g, u},
+            [](const auto& x) { return GlmVision::apply_swiglu(x[0], x[1]); },
+            [](const auto& x) { return stock_glm_swiglu(x[0], x[1]); });
+    }
+}
+
+mx::array stock_glm_block(const GlmVision& model, const mx::array& x, const mx::array& cos,
+                          const mx::array& sin, int layer) {
+    constexpr float eps = 1e-5f;
+    const int rows = x.shape(0);
+    const auto p = "blocks." + std::to_string(layer);
+    auto norm = mx::fast::rms_norm(x, model.at(p + ".norm1.weight"), eps);
+    auto qkv = mx::reshape(model.linear(norm, p + ".attn.qkv"), {rows, 3, 16, 64});
+    const auto lane = [&](int part) {
+        auto q = mx::squeeze(mx::slice(qkv, {0, part, 0, 0}, {rows, part + 1, 16, 64}), 1);
+        if (part != 2) {
+            q = mx::fast::rms_norm(q, model.at(p + (part == 0 ? ".attn.q_norm.weight" : ".attn.k_norm.weight")),
+                                  eps);
+            q = stock_glm_rope(q, cos, sin);
+        }
+        return mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0);
+    };
+    auto a = mx::fast::scaled_dot_product_attention(lane(0), lane(1), lane(2), .125f);
+    a = mx::reshape(mx::transpose(mx::squeeze(a, 0), {1, 0, 2}), {rows, 1024});
+    const auto residual = x + model.linear(a, p + ".attn.proj");
+    auto h = mx::fast::rms_norm(residual, model.at(p + ".norm2.weight"), eps);
+    auto gate = model.linear(h, p + ".mlp.gate_proj");
+    auto up = model.linear(h, p + ".mlp.up_proj");
+    return residual + model.linear(stock_glm_swiglu(gate, up), p + ".mlp.down_proj");
+}
+
+mx::array stock_deepseek_block(const DeepSeekV41Vision::Block& block, const mx::array& x,
+                               const mx::array& cos, const mx::array& sin) {
+    const int rows = x.shape(0);
+    auto h = mx::fast::rms_norm(x, block.norm1, 1e-6f);
+    auto qkv = mx::split(block.wqkv(h), 3, -1);
+    const auto lane = [&](int i) { return mx::transpose(mx::reshape(qkv[i], {1, rows, 16, 64}), {0, 2, 1, 3}); };
+    auto q = stock_deepseek_rope(lane(0), cos, sin);
+    auto k = stock_deepseek_rope(lane(1), cos, sin);
+    auto a = mx::fast::scaled_dot_product_attention(q, k, lane(2), .125f);
+    a = mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {rows, 1024});
+    const auto res = x + block.wo(a);
+    auto h2 = mx::fast::rms_norm(res, block.norm2, 1e-6f);
+    auto gu = mx::split(mx::matmul(h2, mx::transpose(block.w1_w)), 2, -1);
+    return res + mx::matmul((gu[0] * mx::sigmoid(gu[0])) * gu[1], mx::transpose(block.w2_w));
+}
+
+template <typename Chain>
+void check_vision_block_peak(const char* model, int seq, Chain chain) {
+    const auto run = [&](bool fused) {
+        auto out = chain(fused);
+        mx::eval(out);
+        mx::synchronize();
+        return out;
+    };
+    (void)run(false);
+    (void)run(true);
+    const auto measure = [&](bool fused) {
+        mx::synchronize();
+        mx::clear_cache();
+        const size_t active = mx::get_active_memory();
+        mx::reset_peak_memory();
+        auto out = run(fused);
+        const size_t peak = mx::get_peak_memory();
+        require(peak >= active, std::string(model) + " MLX peak fell below active bytes");
+        return std::pair{std::move(out), peak - active};
+    };
+    const auto [stock, stock_peak] = measure(false);
+    const auto [fused, fused_peak] = measure(true);
+    require_vision_bits(stock, fused, std::string(model) + " four layers");
+    const mx::array finite = mx::all(mx::isfinite(mx::astype(fused, mx::float32)));
+    mx::eval(finite);
+    require(finite.item<bool>(), std::string(model) + " four-layer output must be finite");
+    std::printf("%s four layers seq=%d stock peak=%zu fused peak=%zu bytes memcmp=0 finite=1\n",
+                model, seq, stock_peak, fused_peak);
+    require(stock_peak > fused_peak, std::string(model) + " four layers must reduce the MLX peak");
+}
+
+Weights synthetic_glm_deepseek_blocks(bool glm) {
+    Weights w;
+    uint32_t seed = 3107;
+    const auto weight = [&](const std::string& name, const mx::Shape& shape, float scale, float bias = 0.f) {
+        auto tensor = synth_bf16(shape, scale, seed++);
+        if (bias != 0.f) {
+            tensor = tensor + mx::array(bias, mx::bfloat16);
+            mx::eval(tensor);
+        }
+        w.emplace(name, std::move(tensor));
+    };
+    const auto linear = [&](const std::string& name, int in, int out, bool bias = true) {
+        weight(name + ".weight", {out, in}, 0.9f / std::sqrt(float(in)));
+        if (bias) {
+            weight(name + ".bias", {out}, 0.01f);
+        }
+    };
+    for (int i = 0; i < 4; ++i) {
+        const auto p = "blocks." + std::to_string(i);
+        weight(p + ".norm1.weight", {1024}, 0.03f, 1.f);
+        weight(p + ".norm2.weight", {1024}, 0.03f, 1.f);
+        if (glm) {
+            linear(p + ".attn.qkv", 1024, 3072);
+            linear(p + ".attn.proj", 1024, 1024);
+            weight(p + ".attn.q_norm.weight", {64}, 0.03f, 1.f);
+            weight(p + ".attn.k_norm.weight", {64}, 0.03f, 1.f);
+            linear(p + ".mlp.gate_proj", 1024, 4096);
+            linear(p + ".mlp.up_proj", 1024, 4096);
+            linear(p + ".mlp.down_proj", 4096, 1024);
+        } else {
+            linear(p + ".attn.wqkv", 1024, 3072);
+            linear(p + ".attn.wo", 1024, 1024);
+            linear(p + ".ffn.w1", 1024, 5632, false);
+            linear(p + ".ffn.w2", 2816, 1024, false);
+        }
+    }
+    return w;
+}
+
+void test_glm_deepseek_four_block_peak() {
+    const auto glm = GlmVision(synthetic_glm_deepseek_blocks(true));
+    const auto weights = synthetic_glm_deepseek_blocks(false);
+    std::vector<DeepSeekV41Vision::Block> blocks;
+    for (int i = 0; i < 4; ++i) {
+        blocks.emplace_back(weights, "blocks." + std::to_string(i));
+    }
+    for (int seq : {4096, 8192}) {
+        const auto input = synth_bf16({seq, 1024}, 1.f, 2048);
+        const auto phase = mx::astype(synth_bf16({seq, 32}, 3.0f, 71), mx::float32);
+        const auto glm_phase = mx::expand_dims(mx::concatenate({phase, phase}, -1), 1);
+        const auto ds_phase = mx::reshape(phase, {1, 1, seq, 32});
+        const auto glm_cos = mx::cos(glm_phase), glm_sin = mx::sin(glm_phase);
+        const auto ds_cos = mx::cos(ds_phase), ds_sin = mx::sin(ds_phase);
+        mx::eval(glm_cos, glm_sin, ds_cos, ds_sin);
+        mx::synchronize();
+        check_vision_block_peak("GLM", seq, [&](bool fused) {
+            auto x = input;
+            for (int i = 0; i < 4; ++i) {
+                x = fused ? glm.forward_block(x, glm_cos, glm_sin, i)
+                          : stock_glm_block(glm, x, glm_cos, glm_sin, i);
+                mx::eval(x);
+            }
+            return x;
+        });
+        check_vision_block_peak("DeepSeek", seq, [&](bool fused) {
+            auto x = input;
+            for (const auto& block : blocks) {
+                x = fused ? block(x, ds_cos, ds_sin) : stock_deepseek_block(block, x, ds_cos, ds_sin);
+            }
+            return x;
+        });
+    }
 }
 
 mx::array stock_inkling_block(const Inkling2Vision::Block& block, const mx::array& x,
@@ -1405,11 +1636,6 @@ void test_deepseek41_vision_zero_ulp(const std::filesystem::path& work) {
         auto s = [&](float v) { return mx::array(v, x.dtype()); };
         return x * (s(1.0f) + mx::erf(x / s(1.4142135623730951f))) / s(2.0f);
     };
-    auto rope_hs = [](const mx::array& t, const mx::array& c, const mx::array& s) {
-        auto tf = mx::astype(t, mx::float32);
-        auto h = mx::split(tf, 2, -1);
-        return mx::astype(mx::concatenate({h[0] * c - h[1] * s, h[1] * c + h[0] * s}, -1), t.dtype());
-    };
     auto x = lin_b(
         mx::astype(mx::array(patches.data(), {n_seq, 588}, mx::float32),
                    w.at("vision.patch_embed.proj.weight").dtype()),
@@ -1431,9 +1657,9 @@ void test_deepseek41_vision_zero_ulp(const std::filesystem::path& work) {
         const std::string p = "vision.blocks." + std::to_string(i);
         auto h = mx::fast::rms_norm(x, w.at(p + ".norm1.weight"), rms_eps);
         auto qkv = mx::split(lin_b(h, p + ".attn.wqkv"), 3, -1);
-        auto q = rope_hs(mx::transpose(mx::reshape(qkv[0], {1, n_seq, heads, head_dim}), {0, 2, 1, 3}),
+        auto q = stock_deepseek_rope(mx::transpose(mx::reshape(qkv[0], {1, n_seq, heads, head_dim}), {0, 2, 1, 3}),
                          cos_r, sin_r);
-        auto k = rope_hs(mx::transpose(mx::reshape(qkv[1], {1, n_seq, heads, head_dim}), {0, 2, 1, 3}),
+        auto k = stock_deepseek_rope(mx::transpose(mx::reshape(qkv[1], {1, n_seq, heads, head_dim}), {0, 2, 1, 3}),
                          cos_r, sin_r);
         auto v = mx::transpose(mx::reshape(qkv[2], {1, n_seq, heads, head_dim}), {0, 2, 1, 3});
         auto a = mx::fast::scaled_dot_product_attention(q, k, v, 0.125f);
@@ -1479,6 +1705,8 @@ int main(int argc, char** argv) {
         require(mx::is_available(mx::Device::gpu), "native vision tests require a GPU");
         mx::set_default_device(mx::Device::gpu);
         test_inkling_fusion_dispatch();
+        test_glm_deepseek_fusion_dispatch();
+        test_glm_deepseek_four_block_peak();
         test_memory_decode_and_exif();
         test_checkerboard_rgba_decode();
         test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));

@@ -708,6 +708,11 @@ struct QwenVision final : VfVision {
 };
 
 struct GlmVision final : VfVision {
+    static constexpr int kHidden = 1024;
+    static constexpr int kHeads = 16;
+    static constexpr int kHeadDim = 64;
+    static constexpr float kRmsEps = 1e-5f;
+
     Weights weights;
     uint64_t total_weight_bytes = 0;
 
@@ -736,61 +741,92 @@ struct GlmVision final : VfVision {
         return bias == weights.end() ? mx::matmul(x, w) : mx::addmm(bias->second, x, w);
     }
 
+    static mx::array clamp_swiglu(mx::array gate, mx::array up) {
+        gate = mx::minimum(gate, mx::array(10.f, gate.dtype()));
+        up = mx::clip(up, mx::array(-10.f, up.dtype()), mx::array(10.f, up.dtype()));
+        return gate * mx::sigmoid(gate) * up;
+    }
+
+    static mx::array apply_swiglu(const mx::array& gate, const mx::array& up) {
+        if (mx::default_device() != mx::Device::gpu) {
+            return clamp_swiglu(gate, up);
+        }
+        static const auto compiled = mx::compile([](const std::vector<mx::array>& input) {
+            return std::vector{clamp_swiglu(input[0], input[1])};
+        }, true);
+        return compiled({gate, up})[0];
+    }
+
     mx::array mlp(const mx::array& x, const std::string& name) const {
         auto gate = linear(x, name + ".gate_proj");
         auto up = linear(x, name + ".up_proj");
-        gate = mx::minimum(gate, mx::array(10.f, gate.dtype()));
-        up = mx::clip(up, mx::array(-10.f, up.dtype()), mx::array(10.f, up.dtype()));
-        return linear(gate * mx::sigmoid(gate) * up, name + ".down_proj");
+        return linear(apply_swiglu(gate, up), name + ".down_proj");
+    }
+
+    static mx::array apply_rope(const mx::array& q, const mx::array& cosine, const mx::array& sine) {
+        const int rows = q.shape(0);
+        auto f = mx::astype(q, mx::float32);
+        auto lo = mx::slice(f, {0, 0, 0}, {rows, kHeads, kHeadDim / 2});
+        auto hi = mx::slice(f, {0, 0, kHeadDim / 2}, {rows, kHeads, kHeadDim});
+        auto rotated = mx::concatenate({-hi, lo}, -1);
+        if (mx::default_device() != mx::Device::gpu) {
+            return mx::astype(f * cosine + rotated * sine, q.dtype());
+        }
+        static const auto compiled = mx::compile([](const std::vector<mx::array>& input) {
+            const auto& q = input[0];
+            return std::vector{mx::astype(mx::astype(q, mx::float32) * input[2] +
+                                             input[1] * input[3],
+                                         q.dtype())};
+        }, true);
+        return compiled({q, rotated, cosine, sine})[0];
+    }
+
+    mx::array forward_block(const mx::array& x, const mx::array& cosine, const mx::array& sine,
+                            int block) const {
+        const int rows = x.shape(0);
+        const auto p = "blocks." + std::to_string(block);
+        const auto n = mx::fast::rms_norm(x, at(p + ".norm1.weight"), kRmsEps);
+        const auto qkv = mx::reshape(linear(n, p + ".attn.qkv"), {rows, 3, kHeads, kHeadDim});
+        const auto lane = [&](int part) {
+            auto q = mx::squeeze(mx::slice(qkv, {0, part, 0, 0}, {rows, part + 1, kHeads, kHeadDim}), 1);
+            if (part != 2) {
+                q = mx::fast::rms_norm(q, at(p + (part == 0 ? ".attn.q_norm.weight" : ".attn.k_norm.weight")),
+                                      kRmsEps);
+                q = apply_rope(q, cosine, sine);
+            }
+            return mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0);
+        };
+        auto attn = mx::fast::scaled_dot_product_attention(lane(0), lane(1), lane(2), .125f);
+        attn = mx::reshape(mx::transpose(mx::squeeze(attn, 0), {1, 0, 2}), {rows, kHidden});
+        const auto residual = x + linear(attn, p + ".attn.proj");
+        return residual + mlp(mx::fast::rms_norm(residual, at(p + ".norm2.weight"), kRmsEps), p + ".mlp");
     }
 
     mx::array operator()(const PreparedImage& image) const override {
         if (image.grid_t != 1) {
             throw std::invalid_argument("GLM vision requires grid_t == 1");
         }
-        constexpr int width = 1024;
-        constexpr int heads = 16;
-        constexpr int dims = 64;
-        constexpr float eps = 1e-5f;
         const int rows = image.grid_h * image.grid_w;
         auto patch = mx::transpose(at("patch_embed.proj.weight"), {0,2,3,4,1});
         auto input = mx::astype(image.patches, mx::bfloat16);
         auto x = mx::reshape(mx::conv3d(input, patch, {2,14,14}) +
-                             at("patch_embed.proj.bias"), {rows,width});
+                             at("patch_embed.proj.bias"), {rows,kHidden});
         auto inv = mx::reciprocal(mx::power(mx::array(10000.f),
-                           mx::arange(0,dims/2,2,mx::float32) / float(dims/2)));
+                           mx::arange(0,kHeadDim/2,2,mx::float32) / float(kHeadDim/2)));
         auto xy = mx::concatenate({mx::outer(image.y,inv),mx::outer(image.x,inv)},-1);
         auto phase = mx::expand_dims(mx::concatenate({xy,xy},-1),1);
         auto cosine = mx::cos(phase);
         auto sine = mx::sin(phase);
         for (int block = 0; block < 24; ++block) {
-            const auto p = "blocks." + std::to_string(block);
-            auto n = mx::fast::rms_norm(x,at(p+".norm1.weight"),eps);
-            auto qkv = mx::reshape(linear(n,p+".attn.qkv"),{rows,3,heads,dims});
-            auto lane = [&](int part) {
-                auto q = mx::squeeze(mx::slice(qkv,{0,part,0,0},{rows,part+1,heads,dims}),1);
-                if (part != 2) {
-                    q = mx::fast::rms_norm(q, at(p+(part == 0 ? ".attn.q_norm.weight" : ".attn.k_norm.weight")),eps);
-                    auto f = mx::astype(q,mx::float32);
-                    auto lo = mx::slice(f,{0,0,0},{rows,heads,dims/2});
-                    auto hi = mx::slice(f,{0,0,dims/2},{rows,heads,dims});
-                    auto rotated = mx::concatenate({-hi,lo},-1);
-                    q = mx::astype(f*cosine + rotated*sine,q.dtype());
-                }
-                return mx::expand_dims(mx::transpose(q,{1,0,2}),0);
-            };
-            auto attn = mx::fast::scaled_dot_product_attention(lane(0),lane(1),lane(2),.125f);
-            attn = mx::reshape(mx::transpose(mx::squeeze(attn,0),{1,0,2}),{rows,width});
-            x = x + linear(attn,p+".attn.proj");
-            x = x + mlp(mx::fast::rms_norm(x,at(p+".norm2.weight"),eps),p+".mlp");
+            x = forward_block(x, cosine, sine, block);
             mx::eval(x);
         }
-        x = mx::fast::rms_norm(x,at("post_layernorm.weight"),eps);
+        x = mx::fast::rms_norm(x,at("post_layernorm.weight"),kRmsEps);
         auto down = mx::transpose(at("downsample.weight"),{0,2,3,1});
-        x = mx::reshape(mx::conv2d(mx::reshape(x,{-1,2,2,width}),down,{2,2}) +
+        x = mx::reshape(mx::conv2d(mx::reshape(x,{-1,2,2,kHidden}),down,{2,2}) +
                         at("downsample.bias"),{-1,4096});
         x = mx::fast::layer_norm(linear(x,"merger.proj"),at("merger.post_projection_norm.weight"),
-                                 at("merger.post_projection_norm.bias"),eps);
+                                 at("merger.post_projection_norm.bias"),kRmsEps);
         auto f = mx::astype(x,mx::float32);
         x = mx::astype(0.5f*f*(1.f+mx::erf(f*0.7071067811865475f)),x.dtype());
         return mlp(x,"merger");
@@ -1135,9 +1171,20 @@ struct DeepSeekV41Vision final : VfVision {
             const mx::array& t, const mx::array& cos_r, const mx::array& sin_r) {
             auto tf = mx::astype(t, mx::float32);
             auto halves = mx::split(tf, 2, -1);
-            auto r1 = halves[0] * cos_r - halves[1] * sin_r;
-            auto r2 = halves[1] * cos_r + halves[0] * sin_r;
-            return mx::astype(mx::concatenate({r1, r2}, -1), t.dtype());
+            if (mx::default_device() != mx::Device::gpu) {
+                auto r1 = halves[0] * cos_r - halves[1] * sin_r;
+                auto r2 = halves[1] * cos_r + halves[0] * sin_r;
+                return mx::astype(mx::concatenate({r1, r2}, -1), t.dtype());
+            }
+            static const auto compiled_first = mx::compile([](const std::vector<mx::array>& input) {
+                return std::vector{input[0] * input[2] - input[1] * input[3]};
+            }, true);
+            static const auto compiled_second = mx::compile([](const std::vector<mx::array>& input) {
+                return std::vector{input[1] * input[2] + input[0] * input[3]};
+            }, true);
+            const std::vector args{halves[0], halves[1], cos_r, sin_r};
+            return mx::astype(mx::concatenate({compiled_first(args)[0], compiled_second(args)[0]}, -1),
+                              t.dtype());
         }
 
         mx::array operator()(
