@@ -3,9 +3,12 @@
 // Numerical reference: huggingface/diffusers AutoencoderKLQwenImage (Apache-2.0).
 
 #include "image_vae_qwen16.hpp"
+#include "stream_sync.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -16,6 +19,26 @@ namespace vf::image_vae16 {
 namespace {
 
 constexpr int kSpatialCompression = 8;
+thread_local uint64_t g_qwen16_vae_pipe_steps = 0;
+
+// Set VESPERFORGE_QWEN16_VAE_PIPE=0 to disable 1-lag pipelined GPU evaluation
+// for BF16 decoding and fall back to synchronous stage and tile evaluation.
+bool qwen16_vae_pipe_enabled(mx::Dtype vae_dtype) {
+    if (vae_dtype != mx::bfloat16 || mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    const char* value = std::getenv("VESPERFORGE_QWEN16_VAE_PIPE");
+    return !(value && std::string_view(value) == "0");
+}
+
+void pipe_stage_step(std::vector<Array>& prev_roots, std::vector<Array> cur) {
+    vf::async_eval(cur);
+    ++g_qwen16_vae_pipe_steps;
+    if (!prev_roots.empty()) {
+        mx::eval(prev_roots);
+    }
+    prev_roots = std::move(cur);
+}
 
 void validate_config(const Qwen16VaeConfig& cfg) {
     if (cfg.z_dim <= 0 || cfg.base_dim <= 0 || cfg.num_res_blocks < 0) {
@@ -368,11 +391,15 @@ Array conv2d_nhwc(const Array& x, const Weights& w, const std::string& prefix, i
     return y;
 }
 
-Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix) {
+Array resblock_2d(const Array& x, const Weights& w, const std::string& prefix,
+                  std::vector<Array>* pipe_prev = nullptr) {
     const std::string sc = prefix + ".conv_shortcut";
     const Array residual = w.has(sc + ".weight") ? conv2d_nhwc(x, w, sc, 0) : x;
     auto h = silu(rms_norm_nhwc(x, w, prefix + ".norm1.gamma"));
     h = conv2d_nhwc(h, w, prefix + ".conv1", 1);
+    if (pipe_prev && int64_t{x.shape(1)} * x.shape(2) >= 512LL * 512LL) {
+        pipe_stage_step(*pipe_prev, {h});
+    }
     h = silu(rms_norm_nhwc(h, w, prefix + ".norm2.gamma"));
     h = conv2d_nhwc(h, w, prefix + ".conv2", 1);
     return h + residual;
@@ -397,7 +424,8 @@ Array mid_attention_2d(const Array& x, const Weights& w, const std::string& pref
     return x + conv2d_nhwc(attn_nhwc, w, prefix + ".proj", 0);
 }
 
-Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool eval_stages) {
+Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool eval_stages,
+                       std::vector<Array>* pipe_prev = nullptr) {
     const auto& w = vae.weights;
     const auto& cfg = vae.config;
 
@@ -406,9 +434,12 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
     x = conv2d_nhwc(x, w, "post_quant_conv", 0);
     x = conv2d_nhwc(x, w, "decoder.conv_in", 1);
 
-    x = resblock_2d(x, w, "decoder.mid_block.resnets.0");
+    x = resblock_2d(x, w, "decoder.mid_block.resnets.0", pipe_prev);
     x = mid_attention_2d(x, w, "decoder.mid_block.attentions.0");
-    x = resblock_2d(x, w, "decoder.mid_block.resnets.1");
+    x = resblock_2d(x, w, "decoder.mid_block.resnets.1", pipe_prev);
+    if (pipe_prev) {
+        pipe_stage_step(*pipe_prev, {x});
+    }
 
     const int num_stages = static_cast<int>(cfg.dim_mult.size());
     for (int b = 0; b < num_stages; ++b) {
@@ -416,16 +447,21 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
         const bool eval_blocks = eval_stages &&
             int64_t{x.shape(0)} * x.shape(1) * x.shape(2) > 256 * 256;
         for (int r = 0; r <= cfg.num_res_blocks; ++r) {
-            x = resblock_2d(x, w, up + ".resnets." + std::to_string(r));
-            if (eval_blocks && (r < cfg.num_res_blocks || b + 1 < num_stages)) {
+            x = resblock_2d(x, w, up + ".resnets." + std::to_string(r), pipe_prev);
+            if (pipe_prev) {
+                pipe_stage_step(*pipe_prev, {x});
+            } else if (eval_blocks && (r < cfg.num_res_blocks || b + 1 < num_stages)) {
                 mx::eval(x);
             }
         }
         if (b + 1 < num_stages) {
             x = mx::repeat(mx::repeat(x, 2, 1), 2, 2);
             x = conv2d_nhwc(x, w, up + ".upsamplers.0.resample.1", 1);
+            if (pipe_prev) {
+                pipe_stage_step(*pipe_prev, {x});
+            }
         }
-        if (eval_stages) {
+        if (eval_stages && !pipe_prev) {
             mx::eval(x);
         }
     }
@@ -482,6 +518,10 @@ Array blend_nchw_axis(const Array& a, const Array& b, int blend_extent, int axis
 }
 
 } // namespace
+
+uint64_t vae_pipe_stage_step_count() noexcept {
+    return g_qwen16_vae_pipe_steps;
+}
 
 Qwen16VaeWeights load_qwen16_vae_from_weights(const Weights& raw, const Qwen16VaeConfig& cfg) {
     validate_config(cfg);
@@ -556,8 +596,18 @@ Array decode_qwen16_latent(const Qwen16VaeWeights& vae, const Array& latent_nchw
         z = mx::astype(z, vae_dtype);
     }
 
+    const bool use_pipe = qwen16_vae_pipe_enabled(vae_dtype);
     if (cfg.tile_size == 0 || (out_h <= cfg.tile_size && out_w <= cfg.tile_size)) {
-        auto out = decode_tile_nchw(vae, z, true);
+        Array out(0.0f);
+        if (use_pipe) {
+            std::vector<Array> prev_roots;
+            out = decode_tile_nchw(vae, z, true, &prev_roots);
+            if (!prev_roots.empty()) {
+                mx::eval(prev_roots);
+            }
+        } else {
+            out = decode_tile_nchw(vae, z, true, nullptr);
+        }
         const auto finite_ok = mx::all(mx::isfinite(out));
         mx::eval(out, finite_ok);
         if (!finite_ok.item<bool>()) {
@@ -572,22 +622,47 @@ Array decode_qwen16_latent(const Qwen16VaeWeights& vae, const Array& latent_nchw
     const int stride_px = cfg.tile_size - cfg.tile_overlap;
 
     std::vector<std::vector<Array>> rows;
-    for (int i = 0; i < h_lat; i += stride_lat) {
-        const int i_end = std::min(i + tile_lat, h_lat);
-        std::vector<Array> row;
-        for (int j = 0; j < w_lat; j += stride_lat) {
-            const int j_end = std::min(j + tile_lat, w_lat);
-            const auto tile_z = mx::slice(z, {0, 0, i, j}, {batch, cfg.z_dim, i_end, j_end});
-            auto decoded = decode_tile_nchw(vae, tile_z, false);
-            mx::eval(decoded);
-            row.push_back(std::move(decoded));
-            if (j_end == w_lat) {
+    if (use_pipe) {
+        std::vector<Array> prev_roots;
+        for (int i = 0; i < h_lat; i += stride_lat) {
+            const int i_end = std::min(i + tile_lat, h_lat);
+            std::vector<Array> row;
+            for (int j = 0; j < w_lat; j += stride_lat) {
+                const int j_end = std::min(j + tile_lat, w_lat);
+                const auto tile_z = mx::slice(z, {0, 0, i, j}, {batch, cfg.z_dim, i_end, j_end});
+                auto decoded = decode_tile_nchw(vae, tile_z, false, nullptr);
+                pipe_stage_step(prev_roots, {decoded});
+                row.push_back(std::move(decoded));
+                if (j_end == w_lat) {
+                    break;
+                }
+            }
+            rows.push_back(std::move(row));
+            if (i_end == h_lat) {
                 break;
             }
         }
-        rows.push_back(std::move(row));
-        if (i_end == h_lat) {
-            break;
+        if (!prev_roots.empty()) {
+            mx::eval(prev_roots);
+        }
+    } else {
+        for (int i = 0; i < h_lat; i += stride_lat) {
+            const int i_end = std::min(i + tile_lat, h_lat);
+            std::vector<Array> row;
+            for (int j = 0; j < w_lat; j += stride_lat) {
+                const int j_end = std::min(j + tile_lat, w_lat);
+                const auto tile_z = mx::slice(z, {0, 0, i, j}, {batch, cfg.z_dim, i_end, j_end});
+                auto decoded = decode_tile_nchw(vae, tile_z, false, nullptr);
+                mx::eval(decoded);
+                row.push_back(std::move(decoded));
+                if (j_end == w_lat) {
+                    break;
+                }
+            }
+            rows.push_back(std::move(row));
+            if (i_end == h_lat) {
+                break;
+            }
         }
     }
 

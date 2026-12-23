@@ -6,7 +6,12 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace mx = mlx::core;
 using vf::Array;
@@ -294,6 +299,200 @@ bool check_attention_without_silu() {
     return true;
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnvVar(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+
+    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+
+    ~ScopedDefaultDevice() {
+        mx::set_default_device(prev);
+    }
+
+    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
+    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
+};
+
+bool poison_metal_pool_qnan_f32(const mx::Shape& shape, int count = 4) {
+    mx::synchronize();
+    mx::clear_cache();
+
+    size_t nelems = 1;
+    for (int d : shape) {
+        nelems *= static_cast<size_t>(d);
+    }
+    const size_t nbytes = nelems * sizeof(uint32_t);
+
+    std::set<const void*> addrs;
+    {
+        std::vector<Array> junk;
+        junk.reserve(static_cast<size_t>(count));
+        for (int k = 0; k < count; ++k) {
+            auto buffer = mx::allocator::malloc(nbytes);
+            void* raw = buffer.buffer().raw_ptr();
+            Array a(std::move(buffer), shape, mx::float32);
+            const uint32_t pattern = 0x7fc0deadU + static_cast<uint32_t>(k);
+            auto* dst = static_cast<uint32_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return false;
+            }
+            addrs.insert(raw);
+            junk.push_back(std::move(a));
+        }
+        mx::synchronize();
+    }
+    if (addrs.size() != static_cast<size_t>(count)) {
+        return false;
+    }
+
+    bool reused = false;
+    {
+        auto probe = mx::allocator::malloc(nbytes);
+        void* raw = probe.buffer().raw_ptr();
+        Array a(std::move(probe), shape, mx::float32);
+        reused = addrs.contains(raw);
+        auto* dst = static_cast<uint32_t*>(raw);
+        std::fill_n(dst, nelems, 0x7fc0deadU);
+    }
+    return reused;
+}
+
+Weights build_compact_diffusers_vae(mx::Dtype dtype) {
+    Fixture f{Weights{}, Weights{}, dtype};
+    const std::string prefix = "decoder.";
+    f.add("bn.running_mean", "bn.running_mean", {128}, 0.1f);
+    f.add("bn.running_var", "bn.running_var", {128}, 0.1f, 0.7f);
+    f.convolution("decoder.post_quant_conv", "post_quant_conv", 32, 32, 1);
+    f.convolution("decoder.conv_in", prefix + "conv_in", 32, 32, 3);
+    f.residual("decoder.mid.block_1", prefix + "mid_block.resnets.0", 32, 32);
+    const std::string a = "decoder.mid.attn_1.";
+    const auto b = prefix + "mid_block.attentions.0.";
+    f.norm(a + "norm", b + "group_norm", 32);
+    for (const auto* key : {"q", "k", "v"}) {
+        f.convolution(a + key, b + "to_" + key, 32, 32, 1, true);
+    }
+    f.convolution(a + "proj_out", b + "to_out.0", 32, 32, 1, true);
+    f.residual("decoder.mid.block_2", prefix + "mid_block.resnets.1", 32, 32);
+
+    for (int stage = 0; stage < 4; ++stage) {
+        const auto ldm = "decoder.up." + std::to_string(3 - stage);
+        const auto diffusers = prefix + "up_blocks." + std::to_string(stage);
+        for (int block = 0; block < 3; ++block) {
+            f.residual(ldm + ".block." + std::to_string(block),
+                       diffusers + ".resnets." + std::to_string(block), 32, 32);
+        }
+        if (stage != 3) {
+            f.convolution(ldm + ".upsample.conv", diffusers + ".upsamplers.0.conv", 32, 32, 3);
+        }
+    }
+    f.norm("decoder.norm_out", prefix + "conv_norm_out", 32);
+    f.convolution("decoder.conv_out", prefix + "conv_out", 32, 3, 3);
+    return std::move(f.diffusers);
+}
+
+bool check_vae_pipeline_modes() {
+    const auto w = build_compact_diffusers_vae(mx::float32);
+    const auto lat_small = mx::random::normal({1, 2, 3, 128}, mx::float32, mx::random::key(101));
+    const auto lat_512 = mx::random::normal({1, 32, 32, 128}, mx::float32, mx::random::key(202));
+    mx::eval(lat_small, lat_512);
+
+    auto run_sync_ref = [&](const Array& lat) {
+        ScopedEnvVar off("VESPERFORGE_MOSS_VAE_PIPE", "0");
+        auto d = vf::moss::decode_image(w, lat);
+        auto img = mx::contiguous(d.image);
+        mx::eval(img, d.finite);
+        mx::synchronize();
+        return std::pair{img, d.finite.item<bool>()};
+    };
+    const auto [ref_small, ref_small_ok] = run_sync_ref(lat_small);
+    const auto [ref_512, ref_512_ok] = run_sync_ref(lat_512);
+    if (!ref_small_ok || !ref_512_ok) {
+        std::fputs("MOSS VAE sync reference returned non-finite\n", stderr);
+        return false;
+    }
+
+    struct Case {
+        const char* name;
+        mx::Device device;
+        const char* env_value;
+        const Array* latent;
+        const Array* ref;
+        uint64_t expected_steps;
+        bool poison_pool;
+    };
+    const Case cases[] = {
+        {"gpu_default_small", mx::Device::gpu, nullptr, &lat_small, &ref_small, 16, true},
+        {"gpu_default_512x512", mx::Device::gpu, nullptr, &lat_512, &ref_512, 19, true},
+        {"gpu_disabled_small", mx::Device::gpu, "0", &lat_small, &ref_small, 0, false},
+        {"gpu_disabled_512x512", mx::Device::gpu, "0", &lat_512, &ref_512, 0, false},
+        {"cpu_default_small", mx::Device::cpu, nullptr, &lat_small, nullptr, 0, false},
+    };
+
+    for (const auto& c : cases) {
+        ScopedDefaultDevice dev(c.device);
+        ScopedEnvVar env("VESPERFORGE_MOSS_VAE_PIPE", c.env_value);
+        if (c.poison_pool) {
+            if (!poison_metal_pool_qnan_f32(c.ref->shape())) {
+                std::fprintf(stderr, "%s: poisoned pool reuse check failed\n", c.name);
+                return false;
+            }
+        }
+        const uint64_t before = vf::moss::vae_pipe_stage_step_count();
+        const auto decoded = vf::moss::decode_image(w, *c.latent);
+        const auto img = mx::contiguous(decoded.image);
+        mx::eval(img, decoded.finite);
+        mx::synchronize();
+        const uint64_t delta = vf::moss::vae_pipe_stage_step_count() - before;
+        if (delta != c.expected_steps) {
+            std::fprintf(stderr, "%s: expected %llu pipe steps, got %llu\n",
+                         c.name, static_cast<unsigned long long>(c.expected_steps),
+                         static_cast<unsigned long long>(delta));
+            return false;
+        }
+        if (!decoded.finite.item<bool>()) {
+            std::fprintf(stderr, "%s: decoded image was non-finite\n", c.name);
+            return false;
+        }
+        if (c.ref && (img.shape() != c.ref->shape() || img.dtype() != c.ref->dtype() ||
+                      std::memcmp(img.data<void>(), c.ref->data<void>(), img.nbytes()) != 0)) {
+            std::fprintf(stderr, "%s: memcmp != 0 against sync reference\n", c.name);
+            return false;
+        }
+        std::printf("MOSS VAE pipeline case %s: steps=%llu, 0-ULP + finite PASS\n",
+                    c.name, static_cast<unsigned long long>(delta));
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +505,7 @@ int main() {
         if (!check_group_norm_peak(activate) || !check_group_norm(activate)) return 1;
     }
     if (!check_attention_without_silu()) return 1;
+    if (!check_vae_pipeline_modes()) return 1;
     for (const auto dtype : {mx::bfloat16, mx::float32}) {
         for (const auto* prefix : {"", "decoder."}) {
             if (!check(dtype, prefix)) {

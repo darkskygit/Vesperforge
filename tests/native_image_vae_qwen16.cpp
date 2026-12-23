@@ -15,6 +15,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <set>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -703,6 +709,180 @@ void test_tiled_256_consistency_and_rgb8() {
     check(nan_tiled_threw, "nan_latent_tiled_rgb8_fails_closed");
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::optional<std::string> prev;
+
+    ScopedEnvVar(const char* key, const char* value) : name(key) {
+        if (const char* cur = std::getenv(key)) {
+            prev = std::string(cur);
+        }
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (prev) {
+            setenv(name.c_str(), prev->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
+struct ScopedDefaultDevice {
+    mx::Device prev;
+
+    explicit ScopedDefaultDevice(mx::Device target) : prev(mx::default_device()) {
+        mx::set_default_device(target);
+    }
+
+    ~ScopedDefaultDevice() {
+        mx::set_default_device(prev);
+    }
+
+    ScopedDefaultDevice(const ScopedDefaultDevice&) = delete;
+    ScopedDefaultDevice& operator=(const ScopedDefaultDevice&) = delete;
+};
+
+bool poison_metal_pool_qnan_bf16(const mx::Shape& shape, int count = 4) {
+    mx::synchronize();
+    mx::clear_cache();
+
+    size_t nelems = 1;
+    for (int d : shape) {
+        nelems *= static_cast<size_t>(d);
+    }
+    const size_t nbytes = nelems * sizeof(uint16_t);
+
+    std::set<const void*> addrs;
+    {
+        std::vector<Array> junk;
+        junk.reserve(static_cast<size_t>(count));
+        for (int k = 0; k < count; ++k) {
+            auto buffer = mx::allocator::malloc(nbytes);
+            void* raw = buffer.buffer().raw_ptr();
+            Array a(std::move(buffer), shape, mx::bfloat16);
+            const uint16_t pattern = static_cast<uint16_t>(0x7fc1U + static_cast<uint16_t>(k));
+            auto* dst = static_cast<uint16_t*>(raw);
+            std::fill_n(dst, nelems, pattern);
+            if (dst[0] != pattern || dst[nelems - 1] != pattern) {
+                return false;
+            }
+            addrs.insert(raw);
+            junk.push_back(std::move(a));
+        }
+        mx::synchronize();
+    }
+    if (addrs.size() != static_cast<size_t>(count)) {
+        return false;
+    }
+
+    bool reused = false;
+    {
+        auto probe = mx::allocator::malloc(nbytes);
+        void* raw = probe.buffer().raw_ptr();
+        Array a(std::move(probe), shape, mx::bfloat16);
+        reused = addrs.contains(raw);
+        auto* dst = static_cast<uint16_t*>(raw);
+        std::fill_n(dst, nelems, 0x7fc1U);
+    }
+    return reused;
+}
+
+void test_qwen16_vae_pipeline_modes() {
+    Qwen16VaeConfig cfg_untiled{};
+    cfg_untiled.base_dim = 4;
+    cfg_untiled.dim_mult = {1, 2, 4, 4};
+    cfg_untiled.num_res_blocks = 2;
+    cfg_untiled.tile_size = 0;
+    cfg_untiled.tile_overlap = 0;
+
+    Qwen16VaeConfig cfg_tiled = cfg_untiled;
+    cfg_tiled.tile_size = 256;
+    cfg_tiled.tile_overlap = 64;
+
+    const auto bf16_maps = build_synthetic_vae_maps(cfg_untiled, 515, mx::bfloat16);
+    const auto f32_maps = build_synthetic_vae_maps(cfg_untiled, 616, mx::float32);
+    Weights raw_bf16;
+    raw_bf16.tensors = bf16_maps.diffusers;
+    Weights raw_f32;
+    raw_f32.tensors = f32_maps.diffusers;
+
+    const auto vae_bf16_untiled = load_qwen16_vae_from_weights(raw_bf16, cfg_untiled);
+    const auto vae_bf16_tiled = load_qwen16_vae_from_weights(raw_bf16, cfg_tiled);
+    const auto vae_f32_untiled = load_qwen16_vae_from_weights(raw_f32, cfg_untiled);
+    const auto vae_f32_tiled = load_qwen16_vae_from_weights(raw_f32, cfg_tiled);
+
+    const auto lat_small = mx::random::normal({1, 16, 8, 8}, mx::float32, 0.0f, 1.0f, mx::random::key(701));
+    const auto lat_512 = mx::random::normal({1, 16, 64, 64}, mx::float32, 0.0f, 1.0f, mx::random::key(702));
+    const auto lat_tiled = mx::random::normal({1, 16, 35, 37}, mx::float32, 0.0f, 1.0f, mx::random::key(703));
+    mx::eval(lat_small, lat_512, lat_tiled);
+
+    auto run_sync_ref = [](const Qwen16VaeWeights& vae, const Array& lat) {
+        ScopedEnvVar off("VESPERFORGE_QWEN16_VAE_PIPE", "0");
+        auto out = mx::contiguous(decode_qwen16_latent(vae, lat));
+        mx::eval(out);
+        mx::synchronize();
+        return out;
+    };
+    const auto ref_bf16_small = run_sync_ref(vae_bf16_untiled, lat_small);
+    const auto ref_bf16_512 = run_sync_ref(vae_bf16_untiled, lat_512);
+    const auto ref_bf16_tiled = run_sync_ref(vae_bf16_tiled, lat_tiled);
+    const auto ref_f32_small = run_sync_ref(vae_f32_untiled, lat_small);
+    const auto ref_f32_tiled = run_sync_ref(vae_f32_tiled, lat_tiled);
+
+    struct Case {
+        const char* name;
+        mx::Device device;
+        const char* env_value;
+        const Qwen16VaeWeights* vae;
+        const Array* latent;
+        const Array* ref;
+        uint64_t expected_steps;
+        bool poison_bf16;
+    };
+    const Case cases[] = {
+        {"gpu_bf16_untiled_small", mx::Device::gpu, nullptr, &vae_bf16_untiled, &lat_small, &ref_bf16_small, 16, true},
+        {"gpu_bf16_untiled_512", mx::Device::gpu, nullptr, &vae_bf16_untiled, &lat_512, &ref_bf16_512, 19, true},
+        {"gpu_bf16_tiled_2x2", mx::Device::gpu, nullptr, &vae_bf16_tiled, &lat_tiled, &ref_bf16_tiled, 4, true},
+        {"gpu_bf16_untiled_off", mx::Device::gpu, "0", &vae_bf16_untiled, &lat_small, &ref_bf16_small, 0, false},
+        {"gpu_bf16_tiled_off", mx::Device::gpu, "0", &vae_bf16_tiled, &lat_tiled, &ref_bf16_tiled, 0, false},
+        {"gpu_f32_untiled_default", mx::Device::gpu, nullptr, &vae_f32_untiled, &lat_small, &ref_f32_small, 0, false},
+        {"gpu_f32_tiled_default", mx::Device::gpu, nullptr, &vae_f32_tiled, &lat_tiled, &ref_f32_tiled, 0, false},
+        {"cpu_bf16_untiled_default", mx::Device::cpu, nullptr, &vae_bf16_untiled, &lat_small, nullptr, 0, false},
+    };
+
+    for (const auto& c : cases) {
+        ScopedDefaultDevice dev(c.device);
+        ScopedEnvVar env("VESPERFORGE_QWEN16_VAE_PIPE", c.env_value);
+        if (c.poison_bf16) {
+            check(poison_metal_pool_qnan_bf16(c.ref->shape()),
+                  (std::string(c.name) + "_poison_reuse").c_str());
+        }
+        const uint64_t before = vae_pipe_stage_step_count();
+        const auto out = mx::contiguous(decode_qwen16_latent(*c.vae, *c.latent));
+        mx::eval(out);
+        mx::synchronize();
+        const uint64_t delta = vae_pipe_stage_step_count() - before;
+        check(delta == c.expected_steps, (std::string(c.name) + "_step_count").c_str());
+        check(mx::all(mx::isfinite(out)).item<bool>(), (std::string(c.name) + "_finite").c_str());
+        if (c.ref) {
+            const bool eq = out.shape() == c.ref->shape() && out.dtype() == c.ref->dtype() &&
+                            std::memcmp(out.data<void>(), c.ref->data<void>(), out.nbytes()) == 0;
+            check(eq, (std::string(c.name) + "_0ulp_memcmp").c_str());
+        }
+        std::printf("Qwen16 VAE pipeline case %s: steps=%llu\n",
+                    c.name, static_cast<unsigned long long>(delta));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -719,5 +899,6 @@ int main() {
     test_large_resblocks_match_lazy_decode();
     test_fail_closed_and_conv_norm_out_alias();
     test_tiled_256_consistency_and_rgb8();
+    test_qwen16_vae_pipeline_modes();
     return failures == 0 ? 0 : 1;
 }
