@@ -7,20 +7,19 @@ at `GET /vf/v1/assets/{id}`. `DELETE /vf/v1/image-jobs/{id}` cancels queued
 and running work. An already terminal row retains its result. A caller can
 close its connection after receiving 202 and collect the result later.
 
-`POST /v1/images/generations`, `POST /v1/images/edits` and
-`POST /vf/v1/images/upscale` wait for the same job engine. A transport
-disconnect cancels the synchronous job. Compatible responses return one
-image in `data` as `b64_json` by default. With `response_format: "url"`,
-the response contains an absolute asset URL. Its query token authorizes
-`GET` and `HEAD` on that asset for up to 15 minutes, bounded by the asset
-TTL. A valid server Bearer token can also download the asset throughout
-its lifetime. Configure `public_base_url` for a TLS proxy or path prefix. `POST /v1/images/edits` parses JSON or multipart `image` or
-`base` and an optional `mask` (normalizing multipart image bytes to data URLs),
-but no bundled image backend supports base-image editing, masked inpainting,
-references or strength yet: `MOSS-Image` rejects those slots with `501 Not
-Implemented` (`base_image = false`), and staged families (`Anima`, `Krea 2`,
-`MiniMax-H3-Image`) reject them with `400 Bad Request`. Upscale accepts one
-input image and a model-specific scale.
+`POST /v1/images/generations`, `POST /v1/images/edits` and `POST /vf/v1/images/upscale` wait for the same job
+engine. A transport disconnect cancels the synchronous job. Compatible responses return one image in `data` as
+`b64_json` by default. With `response_format: "url"`, the response contains an absolute asset URL. Its query
+token authorizes `GET` and `HEAD` on that asset for up to 15 minutes, bounded by the asset TTL. A valid server
+Bearer token can also download the asset throughout its lifetime.
+
+Configure `public_base_url` for a TLS proxy or path prefix. `POST /v1/images/edits` parses JSON or multipart
+`image` or `base` and an optional `mask` (normalizing multipart image bytes to data URLs), but no bundled
+image backend supports base-image editing, masked inpainting, references or strength yet: `MOSS-Image` rejects
+those slots with `501 Not Implemented` (`base_image = false`), and staged families (`Anima`, `Krea 2`,
+`MiniMax-H3-Image`) reject them with `400 Bad Request`.
+
+Upscale accepts one input image and a model-specific scale.
 
 ## Capabilities and planning
 
@@ -37,18 +36,39 @@ trigger words from file metadata. `complete` is `false` when the server could
 not read part of an adapter directory, such as a directory it cannot open or a
 file it cannot read. The list still holds every adapter it could read.
 
-`POST /vf/v1/image-jobs/plan` accepts the same JSON as job submission. It
-reports `valid`, the `effective` settings, and `estimated_memory` with
-`wired_bytes` and `peak_bytes`. Each item in `issues` has a JSON Pointer,
-severity, code and message. For example, an unsupported adapter produces an
-error at `/loras`. Prompt truncation and an ineffective negative prompt
-produce warnings. A valid JSON request that fails validation returns HTTP
-200 with `valid: false` and the first validation error. Planning uses CPU
-preparation and creates no job. It never waits for the device thread, so it
-answers while an image step runs. It checks the request against the last
-published model state. When the checkpoint of a model that can reload changed
-on disk, the plan reads the new files but leaves the served model as it is
-until a job or a load takes them over. Admission checks the memory budget again.
+`POST /vf/v1/image-jobs/plan` accepts the same JSON as job submission. It reports `valid`, the `effective`
+settings, and `estimated_memory` with `wired_bytes` and `peak_bytes`. Each item in `issues` has a JSON
+Pointer, severity, code and message. For example, an unsupported adapter produces an error at `/loras`. Prompt
+truncation and an ineffective negative prompt produce warnings. A valid JSON request that fails validation
+returns HTTP 200 with `valid: false` and the first validation error.
+
+Planning uses CPU preparation and creates no job. It never waits for the device thread, so it answers while an
+image step runs. It checks the request against the last published model state. When the checkpoint of a model
+that can reload changed on disk, the plan reads the new files but leaves the served model as it is until a job
+or a load takes them over. The estimate covers the largest stage and checks handoff limits. Admission checks
+the memory budget again.
+
+The image API maps `size: "auto"` to `1024x1024`. Generation can feed a
+configured upscaler. Discover the loaded model's limits before submitting.
+
+| Model | Dimensions per side | Steps | CFG and sampler |
+| --- | --- | --- | --- |
+| MOSS-Image | 256 to 2048, multiples of 16 | 50 | CFG 3.0, `flow_euler` |
+| Anima | 16 to 4096, multiples of 16 | 1 to 1000 | Finite CFG >= 0, `euler` or `er_sde` |
+| Krea 2 | 16 to 4096, multiples of 16 | 1 to 1000 | Finite CFG >= 1, `euler` or `er_sde` |
+| MiniMax-H3-Image | 32 to 4096, multiples of 32 | Six PDD steps | Any `cfg` returns HTTP 400. The only accepted sampler is `pdd`. |
+
+MOSS-Image accepts its fixed settings for replay and up to eight LoRA
+adapters. It encodes the full prompt and reports `max_prompt_tokens: null`
+in capabilities and plans. MiniMax-H3-Image rejects LoRA, negative prompts
+and prompts over 4096 tokens. Adapter paths must stay inside the configured
+`lora_dir`.
+
+When Anima (512 tokens) or Krea 2 (473 user tokens) truncates a prompt,
+`prompt_truncated.kept_byte_len` gives the UTF-8 byte offset where omitted
+text begins in the original field named by the warning's JSON Pointer.
+If that offset lands inside a character, it moves back to the character's
+start. Anima reports the earlier offset from its two encoders.
 
 ## Retries and progress
 
@@ -58,14 +78,13 @@ existing job ID and current status until the job expires. The server hashes
 the request before assigning a seed. Reusing a live key for a different
 request returns HTTP 409 with `idempotency_key_conflict`.
 
-While a job is active, its status response includes `progress` with `stage`,
-`step`, `total_steps` and a one-based `queue_position` for queued work.
-Completed jobs return `result` with the output dimensions, seed, effective
-settings, checkpoint and adapter digests, timings and warnings. The server
-measures `elapsed_ms` from submission through execution and `queued_ms` from
-submission until the job starts running. Both values use milliseconds.
-The result and asset survive restart until expiry. A queued or running job
-interrupted by a restart reports `failed` with `server_restarted`.
+While a job is active, its status response includes `progress` with `stage`, `step`, `total_steps` and a
+one-based `queue_position` for queued work. Completed jobs return `result` with the output dimensions, seed,
+effective settings, checkpoint and adapter digests, timings and warnings. The server measures `elapsed_ms`
+from submission through execution and `queued_ms` from submission until the job starts running. Both values
+use milliseconds. SQLite stores each result and its asset together. The job TTL also bounds idempotency.
+
+A queued or running job interrupted by a restart reports `failed` with `server_restarted`.
 
 ## Pipeline
 
@@ -92,20 +111,57 @@ fuses each recognized LoRA tensor in FP32. Unknown keys fail planning. A
 variant is immutable while its generation has readers. Switching variants
 requires the previous readers to reach their completion fences.
 
-The implementation is AGPL-3.0-only. Checkpoint and adapter weights retain
-their own distribution terms. The `vesperforge image` subcommand accepts
-`-m` / `--model`, `-p` / `--prompt-file` / piped stdin, `-o`,
-`--flag=value`, `--seed N|random` (default `42`), `--no-metadata` (disabling the
-embedded PNG `iTXt` chunk under keyword `vesperforge`), `-q` / `--quiet`, warns
-when Anima (`512` tokens) or Krea 2 (`473` user tokens) truncates a prompt or
-when `--negative` is paired with `cfg <= 1.0`, and automatically scans unique
-`DiffusionModels/`, `TextEncoders/`, `VAE/` and `tokenizer.json` files under a
-MOSS-Image root. The standalone daemon builds its native image
-backends directly from `vesperforge.toml`. In `vesperforge serve`, `MOSS-Image`
-accepts up to `8` LoRA adapters and dimensions from `256` to `2048` pixels
-(multiples of `16`), while staged families follow the per-family limits in
-`docs/operations.md`.
+The implementation is AGPL-3.0-only. Checkpoints and adapters retain their
+own distribution terms. Vesperforge does not distribute weights.
 
 Image receipts preserve UTF-8 paths as JSON strings. A path with non-UTF-8
 bytes starts with a JSON `\u0000` escape followed by the path bytes as ASCII
 escapes such as `\xff`. Omitted optional paths appear as `null`.
+
+## Image CLI
+
+```sh
+vesperforge image --model /path/to/MOSS-Image --prompt 'A red sphere on gray felt' \
+  --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 --seed 42 --output sphere.png
+vesperforge image --model /path/to/Krea-2 --variant turbo --prompt 'A coastal lighthouse' \
+  --width 1024 --height 1024 --steps 8 --cfg 1 --output lighthouse.png
+```
+
+Use `-m` or `--model` for automatic family detection. See [checkpoint layouts](models.md#image-and-upscaling-checkpoints) for weight directories. Component overrides
+include `--transformer`, `--text-encoder`, `--tokenizer`, `--t5-tokenizer`
+and `--vae`. Read a prompt from `-p` / `--prompt`, `--prompt-file`, or stdin.
+Use `-o` / `--output` for the PNG and `--seed random` to override
+the default seed of 42. Options accept `--flag=value`. Results are JSON
+on stdout. Use `--no-metadata` to omit the UTF-8 `vesperforge` PNG
+`iTXt` record and `-q` / `--quiet` to suppress stderr warnings.
+
+- MOSS-Image discovers components under `DiffusionModels/`, `TextEncoders/`
+  and `VAE/`. Its CLI defaults to 50-step Euler. `--sampler unipc` uses
+  a second-order predictor-corrector with a different trajectory. Use
+  `--precision exact` for TF32/FP32 weights.
+- MiniMax-H3-Image uses the official Diffusers `text_encoder/`,
+  `transformer_diffusers/`, `vae_diffusers/` and `tokenizer/` directories.
+- Anima accepts Diffusers directories or single-file SafeTensors and
+  supports `--schedule simple|linspace`. Krea 2 accepts Diffusers or
+  single-file and split SafeTensors with `--variant raw|turbo`. Krea's
+  internal guidance is `cfg - 1`. Both accept `euler` or `er_sde`.
+- MOSS-Image, Anima and Krea 2 accept `--lora path[:scale]`. MOSS can
+  render `--queue jobs.json` with shared prompt and schedule and per-job
+  `output`, `seed` and optional `noise`. Use `--noise` for a reference
+  float32 noise tensor or `--dry-run` for token IDs and the sigma schedule.
+- Anima and Krea 2 warn on prompt truncation. The CLI warns when a
+  negative prompt has no effect at CFG 1. Use `--dump-stages DIR`
+  for stage tensors on MiniMax-H3-Image, Anima or Krea 2.
+
+## Upscale CLI
+
+```sh
+vesperforge upscale --weights /path/to/RealESRGAN_x4plus.safetensors \
+  --input input.png --output output_4x.png --tile 512
+vesperforge upscale --self-test
+```
+
+Use SafeTensors or PyTorch ZIP weights, or legacy PyTorch weights for
+Real-CUGAN. Real-ESRGAN supports `x4plus`, `x2plus`, `anime_6B` and
+`realesr-general-x4v3`. Real-CUGAN supports standard 2x, 3x and 4x and
+pro 2x and 3x. The CLI uses FP16 unless you pass `--fp32`.

@@ -1,10 +1,8 @@
 # Kernel and model probe
 
-`vesperforge probe` measures the memory system, the stock MLX operators and the
-engine's own Metal kernels on the Mac it runs on. With `--model PATH`, it
-measures one local checkpoint through the single-stream CLI batch path. The
-kernel probe needs no model, no network, no compiler and no source tree. Both
-modes ship in the release archive and in the Homebrew package.
+`vesperforge probe` measures memory, MLX operators and engine kernels without
+weights, network or a compiler. With `--model PATH`, it measures a checkpoint
+through the single-stream batch path. Both modes ship in release packages.
 
 ```sh
 vesperforge probe                       # run every kernel case and write one JSON result
@@ -14,12 +12,9 @@ vesperforge probe --only ID [--only ID] # rerun single cases (an id, or a prefix
 vesperforge probe compare A.json B.json # Markdown table of changes relative to A.json
 ```
 
-The kernel run prints a summary and the path of the result,
-`vesperforge-probe-<chip>-<UTC time>.json` in the current directory unless
-`--out` names another path. The model run writes
-`vesperforge-probe-model-<chip>-<UTC time>.json` unless `--out` names another
-path. Either mode exits with status 1 when a run fails or the memory guard stops
-it.
+The probe prints a summary and writes `vesperforge-probe-<chip>-<UTC time>.json`
+or `vesperforge-probe-model-<chip>-<UTC time>.json` in the current directory.
+Use `--out` to override the path. Failure or a memory-guard stop exits with 1.
 
 ## What runs
 
@@ -57,15 +52,11 @@ in the time. `qmv.row` cases with four rows take the paired path the engine uses
 non-NAX sparse attention kernel. Compare them across releases with
 `vesperforge probe compare`.
 
-The probe calls the kernel entry points the engine uses, and `hw.nax41` calls the hardware ruler primitives in `native/metal41_nax.hpp`. It builds no kernels of
-its own and changes no process setting other than the MLX memory limit of its
-workers. Some entry points build their Metal pipelines directly, as they do in the
-engine. The parent starts each worker without `VESPERFORGE_*` and `MLX_*`
-variables. Engine helpers in the worker still read the environment and keep their
-qualification caches, so with those variables removed every helper takes its
-default. The QSA cases name their route explicitly, and the 8, 12, 20 and 32 head
-counts are outside the production gate, so a case can take a route the engine's
-automatic choice would not. Inputs are synthetic and come from fixed seeds.
+The probe calls engine kernels and the hardware primitives in
+`native/metal41_nax.hpp`. Synthetic inputs use fixed seeds. Workers strip
+`VESPERFORGE_*` and `MLX_*` settings and set their own MLX memory limit.
+Entry points keep their qualification checks. QSA cases request explicit
+routes, including head counts outside the production gate.
 
 ## Protocol
 
@@ -89,17 +80,10 @@ A group counts only when its worker writes its end line and exits cleanly.
 Otherwise its cases fail with `worker_exit`. A timing that is not a positive
 finite number, or a line that does not parse, makes its case `incomplete`.
 
-The choices come from 4,226 points measured on five Macs, four hosted runners
-of two sizes each from two providers and one M4 Mac, each with one first call,
-one warmup and 7 timed rounds. The four runners present a virtual GPU.
-
-| Choice | Value | Evidence |
-| --- | --- | --- |
-| First call | reported as `first_ns`, never in the samples | first call over the median: 1.21 to 1.42 at p50, 5.4 to 57 at p90 |
-| Warmup | 1 round, discarded | the second call differs from the median by 3.3% to 4.0% at p50 and 21% to 37% at p90 |
-| Timed rounds | 7 | between two runners of the same size, the median of the first 3, 5 and 7 rounds differs by 4.62%, 4.04% and 4.51% at p50, so process to process noise dominates |
-| Statistic | median, with MAD, range and every sample | between the same two runners, median 4.51% and minimum 3.53% at p50, 24.80% and 25.38% at p90. The median does not follow a single fast round |
-| Order | alternating per round | paired variants see the same clock and thermal state |
+Calibration covered 4,226 points on five Macs, including four virtual GPU
+runners. The first call counts compilation, then one discarded warmup and
+seven alternating timed rounds limit first-call and thermal bias. Report the
+median with MAD, range and every sample.
 
 Compare one id across processes only when the change is larger than twice the
 larger MAD of the two runs. `compare` marks smaller changes with `~`, and every
@@ -107,18 +91,16 @@ change of a case whose group the memory guard ended.
 
 ## Memory guard
 
-A group runs only when the guard can read the host counters (`guard_unavailable`
-otherwise) and when its memory estimate fits the budget, the smaller of 25%
-of the host memory and 65% of the Metal working set, and leaves 512 MiB free on
-the host. Larger groups are skipped with `memory_budget`, so a Mac with more
-memory runs larger shapes without an option. While a worker runs, the parent
-process samples swap use, swap-outs and memory pressure every 100 ms. Swap
-growth or critical pressure ends the worker and marks its unfinished cases
-`swap_growth` or `memory_pressure`. After three stopped groups the run stops and
-marks the rest `run_stopped`. Swap that grew between the last sample and the end
-of a group also counts as a stopped group. Each worker sets the MLX memory limit
-to the budget, which is a soft limit: the parent's guard is the protection. The
-parent never opens a Metal device.
+The guard skips groups if host counters are unreadable (`guard_unavailable`) or if estimated memory exceeds
+the smaller of 25% of RAM and 65% of the Metal working set (`memory_budget`).
+Less than 512 MiB of free memory causes `low_free_memory`.
+While a worker runs, the parent process samples swap use, swap-outs and memory pressure every 100 ms. Swap
+growth or critical pressure ends the worker and marks its unfinished cases `swap_growth` or `memory_pressure`.
+After three stopped groups the run stops and marks the rest `run_stopped`.
+
+Swap that grew between the last sample and the end of a group also counts as a stopped group. Each worker sets
+the MLX memory limit to the budget, which is a soft limit: the parent's guard is the protection. The parent
+never opens a Metal device.
 
 ## Result schema
 
@@ -140,25 +122,24 @@ that did not pass has a reason from a fixed list.
 | `kernels[]` | one entry per case of the run |
 | `summary` | timing of each case that passed, keyed by its id |
 
-Each `kernels[]` entry has `id`, `route`, `shape`, `status` (`ok`, `skipped` or
-`failed`), `reason` when the case did not pass and `memory_estimate_bytes` of its
-group. A case that ran also has `check` (`finite`, `max_abs`, `max_ref_abs`,
-`bit_diff_count`, `elements`, `reference_elements`, `passed`) and
-`worker_mlx_peak_bytes`. A case whose group the memory guard stopped, or saw swap
-grow in, has `group_aborted`, and its cases that had finished keep their result.
-A case that passed has `first_ns`, the main operand `bytes` or
-`flops`, its rate `rate_bytes_per_s` or `rate_flops_per_s` at the median, and
-`roof_ratio` against the same Mac's ruler. `bytes` counts the main operands once
-and is not a hardware counter.
+Each `kernels[]` entry has `id`, `route`, `shape`, `status` (`ok`, `skipped` or `failed`), `reason` when the
+case did not pass and `memory_estimate_bytes` of its group. A case that ran also has `check` (`finite`,
+`max_abs`, `max_ref_abs`, `bit_diff_count`, `elements`, `reference_elements`, `passed`) and
+`worker_mlx_peak_bytes`. A case whose group the memory guard stopped, or saw swap grow in, has
+`group_aborted`, and its cases that had finished keep their result.
 
-A case may add `metrics`, named values beside its timing. `quantize.dsv41_gptq`
-reports the mean stage times of a timed round (`amx_chol_ms`, `panel_ms`,
-`trail_gemm_ms`, `pack_ms`), `layer_gptq_s` (one round scaled to the 384 experts of
-a layer), `peak_metal_mib` of the checked first call and `mse_ratio_*`, the output
-error of GPTQ over round to nearest for each projection and width. Its check
-requires the packed weights to dequantize through `mx::dequantize` to the exact
-values the solver used and every `mse_ratio_*` to stay below 0.65. Its groups need
-9 to 33 GiB, so a Mac runs only the batches its memory budget admits.
+A case that passed has `first_ns`, the main operand `bytes` or `flops`, its rate `rate_bytes_per_s` or
+`rate_flops_per_s` at the median, and `roof_ratio` against the same Mac's ruler. `bytes` counts the main
+operands once and is not a hardware counter.
+
+A case may add `metrics`, named values beside its timing. `quantize.dsv41_gptq` reports the mean stage times
+of a timed round (`amx_chol_ms`, `panel_ms`, `trail_gemm_ms`, `pack_ms`), `layer_gptq_s` (one round scaled to
+the 384 experts of a layer), `peak_metal_mib` of the checked first call and `mse_ratio_*`, the output error of
+GPTQ over round to nearest for each projection and width.
+
+Its check requires the packed weights to dequantize through `mx::dequantize` to the exact values the solver
+used and every `mse_ratio_*` to stay below 0.65. Its groups need 9 to 33 GiB, so a Mac runs only the batches
+its memory budget admits.
 
 Each `summary` entry has `unit` (`ns`), every timed sample in `samples`, and
 `median`, `mad`, `range` (slowest minus fastest) and `unstable`. A set is
@@ -172,15 +153,12 @@ was below 5.9% to 8.8%, and 94 to 144 points of each Mac had a spread above
 | `skipped` | `requires_nax`, `not_qualified` (the kernel failed its own qualification probe on this GPU), `shape_unsupported`, `memory_budget`, `low_free_memory`, `swap_growth`, `memory_pressure`, `run_stopped`, `guard_unavailable` |
 | `failed` | `check_failed`, `kernel_error`, `worker_error`, `worker_exit`, `timeout`, `incomplete` |
 
-The terminal summary prints the error text of failed cases. The file does not.
+The terminal prints failed-case errors.
 
 A virtual GPU such as `Apple Paravirtual device` sets `host.virtual_gpu`. The
 probe and `compare` print a notice that its numbers show direction only.
 
 ## Cases outside the default run
-
-These need a specific Mac, real weights or more memory than the default budget
-allows. Ask for them by name when a report needs them.
 
 | Case | Why it is not in the default run |
 | --- | --- |
@@ -200,11 +178,8 @@ CLI batch path with `auto` precision and the checkpoint's default speculative
 head. Single-prompt runs and `vesperforge serve` can pick different speculative
 heads, caches or wired pool policies, so this report does not speak for them.
 
-The model probe reuses the batch scheduler with a read-only observer at batch
-boundaries and never modifies native forward, submission or synchronization
-code. It takes no extra tuning flags, runs in a guarded worker process with
-`VESPERFORGE_*` and `MLX_*` variables cleared, and stops the worker if swap
-grows or memory pressure turns critical.
+A read-only batch observer measures the run. The guarded worker clears
+`VESPERFORGE_*` and `MLX_*` and stops on swap growth or critical pressure.
 
 ### Model protocol
 

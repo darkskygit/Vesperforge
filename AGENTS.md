@@ -1,7 +1,7 @@
-# Working on Vesperforge (for agents)
+# Working on Vesperforge
 
-These rules apply to the whole repository. `README.md` is the user manual. `docs/architecture.md` and the other
-files in `docs/` are the subsystem specifications. Read the section you touch before you change its code.
+These rules apply to the whole repository. [README.md](README.md) is the entry point.
+The complete manual lives in `docs/`. Read the relevant section before changing code.
 
 ## The parts
 
@@ -39,7 +39,7 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 - If a change makes a path, command, flag or invariant in this file, `README.md`, `docs/` or `site/README.md` false,
   update that file in the same commit.
 - Put a rule here once, short, with its reason. Do not repeat code or comments. Do not add dates or names.
-- Keep code, comments, docs and commit messages free of internal process words: iteration numbers, review roles,
+- Keep code, comments, docs and commits free of internal process words: iteration numbers, review roles,
   agent or tool names, machine names, private paths and private checkpoint names.
 
 ## Engine rules
@@ -56,56 +56,22 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 ### Exact by default
 
-- `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
-  shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. The decode
-  exceptions are the `AUTO_CERTIFIED` plans `C_VERIFY_NAX_QMV` and `C_VERIFY_NAX_SDPA`. Two to four greedy lanes on Qwen3.8-27B
-  or Qwen4-35B-A3B use affine NAX decode projections (`C_VERIFY_NAX_QMV`), and one to four greedy lanes on Qwen3.8-27B
-  use Metal 4 NAX 4-SG Split-D BF16 decode SDPA (`C_VERIFY_NAX_SDPA`) at every context length on NAX GPUs.
-  Native `2W` MTP and external DFlash2 verification both support this attention route (`docs/runtime.md`).
-  A single greedy Qwen3.8-27B lane with a Q4 DFlash2 draft that supplies eight rows and supported affine target
-  projections also uses `C_VERIFY_NAX_QMV` for eight-row verification.
-  A fused kernel enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows
-  `0 ULP` against the stock MLX graph, with seven approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
-  bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
-  stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to native `BF16` block projections with an
-  `FP32` residual trunk (while `--precision exact` keeps `TF32`/`FP32` and `VESPERFORGE_MOSS_FP16_PROJ=1` or
-  `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), Ling-3.2 fused Metal kernels, ERNIE-5.5
-  prefill kernels (`Plan::C_ERNIE55_PREFILL`), DeepSeek-V4.1 sparse prefill attention
-  (`Plan::C_DS41_PREFILL`), affine NAX decode projections for Qwen3.8-27B and Qwen4-35B-A3B
-  (`Plan::C_VERIFY_NAX_QMV`), and Metal 4 NAX 4-SG Split-D BF16 decode SDPA for Qwen3.8-27B (`Plan::C_VERIFY_NAX_SDPA`).
-  Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
-  `auto` and `fast`, and reference prefill for long chunks in `exact`. The 2-pass paged MLA decode
-  path keeps bit-exact single-row, batched-decode, and NextN verify self-consistency in every mode,
-  with outputs verified against the FP32 reference within tolerance. ERNIE-5.5 uses Metal 4 NAX 4-SG Split-D prefill
-  attention and BF16 absorbed MLA matmul in `auto` and `fast` (verified within tolerance against the FP32 reference),
-  while `--precision exact`, single-row and batched decode, and DSpark verification keep bit-exact FP32/reference paths.
-  `C_VERIFY_NAX_QMV` on both models verifies projections against the FP32 reference within tolerance, with structural
-  rollback and width parity, native MTP parity or external DFlash2 verification, and a paired session benchmark
-  without accuracy loss. `C_VERIFY_NAX_SDPA` on
-  Qwen3.8-27B runs for one to four greedy lanes at every context length on NAX GPUs and verifies decode attention
-  against the FP32 reference within tolerance, with structural rollback and width parity, native MTP parity or
-  external DFlash2 verification, and a paired session benchmark without accuracy loss. `--precision exact`,
-  sampled or constrained lanes, Qwen4-35B-A3B at `W = 1` and GPUs without NAX keep bit-exact paths.
-  DeepSeek-V4.1 uses `AUTO_CERTIFIED` `C_DS41_PREFILL` for compatible sparse attention
-  on NAX GPUs with at least 16 rows per prefill chunk. The kernel matches the FP32
-  reference within tolerance. Decode, shorter chunks and `--precision exact` use
-  exact kernels. For DeepSeek-V4.1 checkpoints whose 40-layer `ffn.gate.bias` BF16
-  SHA-256 matches the known BOS sink fingerprint with `bos_token_id == 0`,
-  `--precision auto` and `--precision fast` apply a `-1e4` routing bias penalty to the
-  22 known BOS sink experts across 19 layers on non-BOS text tokens, while
-  `--precision exact` keeps the unmodified checkpoint graph at `0 ULP`.
-  Flash-Next uses `C_VERIFY_NAX_QMV` only with an explicit candidate plan.
-- Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
-  `native/precision_env.hpp`. That header is for test and probe harnesses only.
-- Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated
-  from lossy requests.
-- A lossy plan is an explicit `Plan` bit. It enters `AUTO_CERTIFIED` only after `tools/lossy_gate.py` (which drives
-  `vesperforge-lossy-gate`) and the paired real-session check `tools/session_bench_eval.py` both pass, or as a named
-  FP32 reference tolerance exception above with an all-green structural rollback and width receipt, speculative
-  verification evidence where applicable, and a paired session benchmark without accuracy loss. Never relax the
-  `tools/lossy_gate.py` thresholds to admit a plan. A lossy lane must roll back to the exact plan through `SessionTransaction` (`native/session_transaction.hpp`) without a copy.
-- `VESPERFORGE_*` variables select the stock control in an A/B run. The default is the qualified path. Document each
-  one next to the code that reads it.
+- `--precision exact` (`Plan::EXACT`) is bit-exact across widths and runs.
+  A fused kernel enters the default path only after `tests/native_*.cpp` shows
+  `0 ULP` against the stock MLX graph, subject to the named tolerance exceptions below.
+- Approved reference-tolerance exceptions: QSA sparse prefill attention, MOSS-Image BF16 block projections, Ling-3.2 fused Metal kernels (`C_BAILING_PREFILL`), ERNIE-5.5 prefill (`C_ERNIE55_PREFILL`), DeepSeek-V4.1 sparse prefill (`C_DS41_PREFILL`), affine NAX decode projections (`C_VERIFY_NAX_QMV`), and NAX BF16 decode SDPA (`C_VERIFY_NAX_SDPA`).
+- See [precision plans and certification](docs/architecture.md#4-transactional-state-precision-plans-and-memory-residency)
+  for the scope of each exception.
+- Rust parses the plan in `src/precision.rs` and passes it per FFI call. Never latch it in
+  a process-wide static. Only test and probe harnesses use `native/precision_env.hpp`.
+- Promote an explicit lossy plan only after `tools/lossy_gate.py` and the paired
+  `tools/session_bench_eval.py` pass, or through a named tolerance exception with
+  passing rollback and width checks, applicable speculative verification, and a
+  paired session benchmark without accuracy loss. Keep the lossy thresholds fixed.
+- A lossy lane must roll back to the exact plan through `SessionTransaction`
+  without a copy.
+- `VESPERFORGE_*` variables select stock controls for A/B runs. Keep the qualified
+  route as the default and document each variable where the code reads it.
 
 ### Delete what does not pay
 
@@ -122,14 +88,11 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   off MTP to make batching work.
 - Batched decode reads each weight once for all ready lanes (`native/row_exact_qmv.hpp`). On exact routes it keeps
   each row's reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
-  Two to four greedy lanes on Qwen3.8-27B or Qwen4-35B-A3B use the certified `C_VERIFY_NAX_QMV` affine NAX
-  projections on NAX GPUs, and one to four greedy lanes on Qwen3.8-27B use the certified `C_VERIFY_NAX_SDPA` decode
-  attention on NAX GPUs. These widths describe native MTP.
 - Build every custom kernel in `native/` with `vf::metal_kernel` (`native/metal_kernel.hpp`), never
   `mx::fast::metal_kernel`. On an older GPU without NAX a pipeline can allow fewer threads than a launch asks for,
   and MLX then refuses the launch.
 - Design a kernel from the unified-memory limits: bandwidth, SLC reuse, register pressure and sync fences
-  (`docs/architecture.md`, section 5).
+  ([M5 roofline](docs/architecture.md#7-apple-m5-roofline-reference)).
 - A run must not swap. Do not trade throughput for a fixed memory line without a measured cost per GiB. The wired and
   admission budgets live in `src/load_policy.rs` and `src/governor.rs`.
 
@@ -157,26 +120,24 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 - A new native translation unit goes into the file list in `build.rs`.
 - Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide
   a flaky result. Find the uncontrolled input and remove it.
-- A test waits on an event, a channel, a pipe or the paused tokio clock, never on the wall clock.
-  `crates/vf-harness/tests/architecture.rs` rejects thread sleeps, unpaused tokio timers, shell `sleep` and behavioral
-  `delay`/`setTimeout` waits across Rust tests (`vf-harness`, `vf-harness-proto`, `vf-web`, `vf-gpui`, `vf-desktop`) and browser E2E
-  and transport test scripts discovered under `tools/` and `web/`. Run each discovered script in
-  `.github/workflows/harness-ci.yml`. The offline visual fixture capture is the exception. Before asserting layout,
-  animation or wrapping in browser E2E scripts, wait on a settled predicate such as `waitIdleFrames` instead of adding
-  fixed `waitFrames` waits.
+- Synchronize tests with events, channels, pipes or paused Tokio clocks.
+  `crates/vf-harness/tests/architecture.rs` rejects wall-clock waits in the Rust
+  suites and browser scripts under `tools/` and `web/`. Run the discovered
+  scripts in `.github/workflows/harness-ci.yml`. Offline fixtures may wait for
+  rendering. Browser tests must wait on a settled predicate such as
+  `waitIdleFrames`.
 - Give each test a name that matches what it asserts. Put similar cases in one table-driven test.
 
 ### Tiered verification and benchmark discipline
 
 Run the narrowest check that proves or falsifies a change before escalating to full builds or long-context benchmarks:
 
-1. **Tier 0 (local iteration, under 90s):** Build only the touched binary (`cargo build --release -p vf-cli --no-default-features --locked`)
+1. **Tier 0 (local check, under 90s):** Build only the touched binary (`cargo build --release -p vf-cli --no-default-features --locked`)
    and run filtered unit tests (`cargo test --release <filter>`). For changes to `vf-serve` or the `serve`
    subcommand, run `cargo test --release --locked -p vf-serve` or `cargo test --release --locked -p vf-cli`
    for the affected package. Keep default features enabled so the CLI includes `serve`.
-   Compile and run only the `tests/native_*.cpp` suites
-   whose `#include` graph touches the edited headers. Keep correctness suites free of millisecond wall-clock assertions
-   that flake on shared hosts; measure speed in dedicated benchmark probes.
+   Run only native suites that include the edited headers. Keep millisecond wall-clock
+   assertions out of correctness tests. Measure speed in benchmark probes.
 2. **Tier 1 (short-window signal gate, 1 to 3 min):** Never test a decode, MTP, sampling or MoE dispatch change by
    prefilling 200K or 1M tokens first. Measure acceptance rate and decode speed on a 4K to 16K prompt (256 generated
    tokens) or restore a saved `ContextStore` segment snapshot for zero-prefill long-context decode. Measure prefill
@@ -185,7 +146,7 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 3. **Tier 2 (targeted cell re-run):** When a batch of changes trims a branch or tunes one model's kernel, re-run only
    the benchmark cells whose code path changed. Key benchmark caches by per-model source inputs or explicit cell
    filters rather than whole-binary hashes, so CLI, docs, `site/` or single-model edits never invalidate unrelated
-   model baselines. Run a single 200K or 1M cell mid-iteration only when the change targets full-window paging, memory
+   model baselines. Run a single 200K or 1M cell during development only when the change targets full-window paging, memory
    watermarks or cross-chunk attention.
 4. **Tier 3 (release gate, once per batch):** Run the full workspace build and test suite, all `tests/native_*.cpp`
    parity suites and the full 8-cell 200K/1M matrix once, after all positive changes are locked, zero-gain branches are
@@ -234,5 +195,5 @@ Run the narrowest check that proves or falsifies a change before escalating to f
   The release tag uses `v<version>`.
 - Push the tag `v<version>` to build, test, package and publish the archive. After the release, set the new URL and
   `sha256` in `Formula/vesperforge.rb` in a separate `chore(release)` commit.
-- The MLX pin lives in `tools/release.sh` (`MLX_VERSION`, `MLX_WHEEL_SHA256`). Change `README.md`, `THIRD_PARTY.md`
+- The MLX pin lives in `tools/release.sh` (`MLX_VERSION`, `MLX_WHEEL_SHA256`). Change `THIRD_PARTY.md`
   and the release notes in `.github/workflows/release.yml` with it.

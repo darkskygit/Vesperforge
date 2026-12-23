@@ -1,13 +1,12 @@
 # Text API
 
-`GET /v1/models` lists the configured model IDs with their
-`max_position_embeddings`, `kind`, `family`, `state`, `residency_tier`,
-`pinned`, byte counts (`resident_wired_bytes`, `resident_peak_bytes`, `estimated_wired_bytes` for the load-envelope estimate rather than steady-state resident memory, `measurement`), and `load_count`,
-alongside the top-level `wired_limit_bytes` matching `vf_arbiter_wired_limit_bytes` on `/metrics`.
-The token window comes from the checkpoint configuration. `GET /v1/models/{id}` returns one model object.
-`created` records the server start time. Use `capabilities.chat` to select
-chat models from a catalog that also contains image and upscale models. The backend accounts for the fully rendered input,
-history and output reservation within that window.
+`GET /v1/models` lists configured model IDs with `max_position_embeddings`,
+`kind`, `family`, `state`, `residency_tier`, `pinned`, `load_count`,
+`measurement`, `resident_wired_bytes`, `resident_peak_bytes` and the load
+envelope `estimated_wired_bytes`. Top-level `wired_limit_bytes` matches
+`vf_arbiter_wired_limit_bytes` on `/metrics`. `GET /v1/models/{id}` returns
+one model. `created` is server start time. Select chat via `capabilities.chat`.
+The checkpoint window covers rendered input, history and reserved output.
 
 ## Responses
 
@@ -17,23 +16,22 @@ accept message text, image parts, function calls and function outputs.
 checkpoint weights digest matches. Keep the returned response ID to continue a
 stored turn. Requests default to `store: true`, `parallel_tool_calls: true`, and
 `tool_choice: "auto"`, with `max_output_tokens` bounded by
-`max_position_embeddings`. When a request omits `temperature` (valid `0..=2`),
-`top_p` (valid `[0, 1]`), `top_k` or `presence_penalty` (valid `[-2, 2]`,
-subtracted from logits of committed output tokens of the current turn without
-penalizing prompt tokens), the server inherits those values from the
-checkpoint's `generation_config.json` (falling back to `temperature: 0.0`,
-`top_p: 1.0`, no `top_k` and `presence_penalty: 0.0` when absent, or greedy
-`0.0 / 1.0 / None / 0.0` when `do_sample` is `false`). Invalid or out-of-range
-values in `generation_config.json`, including `top_p: 0`, are ignored. Passing
-`temperature: 0` or `top_p: 0` in the request forces greedy decoding
-(`temperature: 0.0`, `top_p: 1.0`, `top_k: None`), and passing `top_k: 0`
-disables a checkpoint default `top_k`. When the effective
-`temperature > 0` and `seed` is omitted, the server chooses a nonzero random
-seed up to `2^53 - 1` per request (supplying `seed` keeps sampling
-deterministic). HTTP `POST /v1/responses` rejects `generate: false`.
-Requests with `store: false` leave no durable response record. Instructions
-apply to the current request. When `model` is omitted, the server uses the
-configured `default_for = ["text"]` model or returns HTTP 400.
+`max_position_embeddings`.
+
+When a request omits `temperature` (valid `0..=2`), `top_p` (valid `[0, 1]`), `top_k` or `presence_penalty`
+(valid `[-2, 2]`, subtracted from logits of committed output tokens of the current turn without penalizing
+prompt tokens), the server inherits those values from the checkpoint's `generation_config.json` (falling back
+to `temperature: 0.0`, `top_p: 1.0`, no `top_k` and `presence_penalty: 0.0` when absent, or greedy `0.0 / 1.0
+/ None / 0.0` when `do_sample` is `false`).
+
+Invalid or out-of-range values in `generation_config.json`, including `top_p: 0`, are ignored. Passing
+`temperature: 0` or `top_p: 0` in the request forces greedy decoding (`temperature: 0.0`, `top_p: 1.0`,
+`top_k: None`), and passing `top_k: 0` disables a checkpoint default `top_k`. When the effective `temperature
+> 0` and `seed` is omitted, the server chooses a nonzero random seed up to `2^53 - 1` per request (supplying
+`seed` keeps sampling deterministic). HTTP `POST /v1/responses` rejects `generate: false`.
+
+Requests with `store: false` leave no durable response record. Instructions apply to the current request. When
+`model` is omitted, the server uses the configured `default_for = ["text"]` model or returns HTTP 400.
 
 `GET /v1/responses/{id}` returns the terminal object for a stored response.
 `DELETE /v1/responses/{id}` deletes its response record. A missing or expired
@@ -48,33 +46,30 @@ streaming holds a possible stop prefix until the match resolves. Chat
 Completions reports `finish_reason: "stop"`. Both endpoints accept `n: 1`
 and reject other values or `logprobs: true` with HTTP 400.
 
-Function definitions use `tools`. `parallel_tool_calls` controls whether the
-backend may produce more than one call. `text.format` accepts `text`,
-`json_object` or `json_schema`. A schema format includes a name and a schema
-object. Local references under `#/$defs/` and `#/definitions/` can use
-JSON Pointer escapes. Remote, missing and recursive references return
-HTTP 400. By default all object properties are required and closed to
-additional properties. Set `strict: false` to honor the schema's own
-`required` and `additionalProperties` settings. The JSON grammar begins
-after the reasoning block on supported thinking templates.
+Function definitions use `tools`. `parallel_tool_calls` controls whether the backend may produce more than one
+call. `text.format` accepts `text`, `json_object` or `json_schema`. A schema format includes a name and a
+schema object. Local references under `#/$defs/` and `#/definitions/` can use JSON Pointer escapes. Remote,
+missing and recursive references return HTTP 400. By default all object properties are required and closed to
+additional properties.
 
-Without streaming, the server returns the terminal response object. With
-`stream: true`, it sends SSE events with increasing `sequence_number` values
-starting at zero. Creation and in-progress events precede item additions.
-Text, reasoning and function argument deltas carry item indexes. Function
-argument completion precedes its item completion. The terminal event is
-`response.completed`, `response.incomplete` or `response.failed`. Interrupt
-terminals discard the partial output. When a memory reservation fails after generation starts, `response.incomplete`
-preserves the partial output and sets `incomplete_details.reason` to
-`memory_pressure` (other `incomplete_details.reason` values are
-`max_output_tokens` and `cancelled`). The same failure before any output
-produces `response.failed` with code `memory_pressure`.
-Non-truncated malformed tool calls produce `response.failed` with code
-`output_parse_error`, discarding partial output so the failed turn cannot be
-replayed. If generation hits `max_output_tokens` mid-tool-call, the turn ends
-as truncated (`incomplete_details.reason: "max_output_tokens"`, or
-`finish_reason: "length"` on Chat Completions) instead of `output_parse_error`.
-The server emits argument completion only for validated calls.
+Set `strict: false` to honor the schema's own `required` and `additionalProperties` settings. The JSON grammar
+begins after the reasoning block on supported thinking templates.
+
+Without streaming, the server returns the terminal response object. With `stream: true`, it sends SSE events
+with increasing `sequence_number` values starting at zero. Creation and in-progress events precede item
+additions. Text, reasoning and function argument deltas carry item indexes. Function argument completion
+precedes its item completion. The terminal event is `response.completed`, `response.incomplete` or
+`response.failed`. Interrupt terminals discard the partial output.
+
+When a memory reservation fails after generation starts, `response.incomplete` preserves the partial output
+and sets `incomplete_details.reason` to `memory_pressure` (other `incomplete_details.reason` values are
+`max_output_tokens` and `cancelled`). The same failure before any output produces `response.failed` with code
+`memory_pressure`. Non-truncated malformed tool calls produce `response.failed` with code
+`output_parse_error`, discarding partial output so the failed turn cannot be replayed.
+
+If generation hits `max_output_tokens` mid-tool-call, the turn ends as truncated (`incomplete_details.reason:
+"max_output_tokens"`, or `finish_reason: "length"` on Chat Completions) instead of `output_parse_error`. The
+server emits argument completion only for validated calls.
 
 ### Timings and prefill progress
 
@@ -110,32 +105,25 @@ prefill, the next event comes once the lane passes the last reported count.
 These events carry no `sequence_number`. Responses and Chat Completions streams
 both send them. Without the header the server sends none.
 
-Concurrent requests share batched device steps. Greedy unconstrained requests
-prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
-constrained requests read one row each. Multimodal image and video requests (inline `data:` URLs for images on Qwen,
-`Ling-3.2-air`, `Inkling-2-Mini`, and `DeepSeek-V4.1-Flash` vision checkpoints, plus ordered `frames` sequences with optional `fps` for
-`input_video` on Qwen and `Ling-3.2-air`, reported in `/v1/models` `input_modalities` as `["text", "image", "video"]`
-or `["text", "image"]`) run on `Plan::EXACT`
-without MTP, prefill outside shared cohorts, and skip context snapshots. Images and
-videos are accepted only in `user` and `tool` messages (at most 1,280 visual tokens
-per image, 512 for `detail: "low"`, up to 32 uniform-size frames and 4,096 tokens per video, and
-16,384 visual tokens per request), while remote URLs and media on text-only models
-return HTTP 400. Audio inputs (`input_audio`) are not supported by current checkpoints
-and return HTTP 400.
-In `exact` mode a request never changes
-the tokens of another request. In `auto` mode concurrent lanes share ragged
-cohort prefill tails while batched decode stays row-exact. The exceptions are
-greedy lanes on `Qwen3.8-27B` or `Qwen4-35B-A3B` on a NAX GPU at any context
-length: one to four greedy `Qwen3.8-27B` lanes use the certified
-`C_VERIFY_NAX_SDPA` decode attention, and two to four greedy lanes on
-`Qwen3.8-27B` or `Qwen4-35B-A3B` use the certified `C_VERIFY_NAX_QMV` decode
-projections, keeping MTP pair verification active. On these models,
-`Qwen4-35B-A3B` at one lane, sampled or constrained requests, GPUs without NAX
-and `exact` mode keep bit-exact decode (`docs/runtime.md`). The CLI's
-`--draft-model` also uses certified `C_VERIFY_NAX_SDPA` for one to four
-greedy Qwen3.8-27B lanes on NAX GPUs in `auto`. An eligible single greedy lane
-also uses `C_VERIFY_NAX_QMV` for eight-row external verification with a Q4
-draft and supported affine target projections. The server uses native MTP.
+### Batching, sessions and isolation
+
+Greedy unconstrained requests share prefill and may verify MTP pairs together.
+Sampled and constrained requests read one row each.
+
+In `exact` mode a request never changes another request's tokens.
+In `auto` mode lanes keep independent state and share ragged prefill and decode
+under the [precision contract](architecture.md#4-transactional-state-precision-plans-and-memory-residency)
+and [scheduler rules](runtime.md#text-scheduler).
+
+### Multimodal input
+
+Vision checkpoints accept inline `data:` images (JPEG, PNG or WebP) in `user` and `tool` messages. Qwen and Ling-3.2-air also
+accept ordered `frames` with optional `fps` in `input_video`. Inkling-2-Mini and DeepSeek-V4.1-Flash accept
+still images. Check `input_modalities` on `/v1/models` for each configured model. Images use up to 1,280
+visual tokens (512 at `detail: "low"`). Videos accept up to 32 uniform-size frames and 4,096 tokens. Frame
+pairs use up to 256 tokens (128 at low detail). Each request allows at most 16,384 visual tokens.
+
+Remote URLs, audio and media on text-only checkpoints return HTTP 400.
 
 ## WebSocket
 
@@ -152,58 +140,53 @@ connection. Temporary history and cache hints are scoped to that connection.
 A persisted turn cannot reference a temporary parent. Reconnect with the full
 input when a temporary parent is unavailable.
 
-Send `response.interrupt` or `response.cancel` with the active `response_id`.
-The optional mode is `discard_partial_items`. The server acknowledges a
-confirmed rollback with `response.interrupt.accepted` followed by a terminal
-`response.incomplete`, or returns `response.interrupt.failed` if the rollback
-cannot apply. Repeating the latest successful interruption acknowledges it
-again without creating another terminal. Unsupported named streams, background
-requests (`unsupported_background`), unknown events (`unsupported_event`),
-steering and realtime requests (`GET /v1/realtime` returns 501) return
-structured errors.
+Send `response.interrupt` or `response.cancel` with the active `response_id`. The optional mode is
+`discard_partial_items`. The server acknowledges a confirmed rollback with `response.interrupt.accepted`
+followed by a terminal `response.incomplete`, or returns `response.interrupt.failed` if the rollback cannot
+apply. Repeating the latest successful interruption acknowledges it again without creating another terminal.
+
+Unsupported named streams, background requests (`unsupported_background`), unknown events
+(`unsupported_event`), steering and realtime requests (`GET /v1/realtime` returns 501) return structured
+errors.
 
 ## Chat Completions and CLI
 
-`POST /v1/chat/completions` maps messages, tools and response formatting to
-the same text request and semantic event source, forcing `store: false` and
-supporting `stream_options.include_usage`. Tool messages accept string
-content or an array of text parts, which are joined in order. Streaming chunks include
-incremental `tool_calls` and `reasoning_content` and end with `[DONE]`.
-A `memory_pressure` stop after partial output maps to `finish_reason: "length"`,
-while a failure before any output returns the matching HTTP status on
-non-streaming calls (such as `400 context_length_exceeded` for over-context
-prompts, `503` for admission memory pressure, or `500` for internal execution
-errors) or an `error` chunk followed by `[DONE]` once streaming has started.
-HTTP `429` and `503` error objects, plus matching WebSocket error frames, carry
-`retryable`, `retry_after_seconds` and `stage` alongside `code`, `message` and
-`type`. Valid `stage` values are `admission_preflight`, `l3_exhausted`,
-`queue_wait`, `queue_full`, `model_load`, `unload_barrier`, `lane_growth`,
-`server_draining`, `device_fault` and `runtime_execution`. Retryable overload
-responses include the `Retry-After` HTTP header. Non-retryable `503` responses
-set `retryable` to `false`, set `retry_after_seconds` to `null` and omit
-`Retry-After`.
-Chat history is supplied through `messages` on each call. The synchronous
-`vesperforge` CLI continues to invoke checkpoint execution directly.
+`POST /v1/chat/completions` maps messages, tools and response formatting to the same text request and semantic
+event source, forcing `store: false` and supporting `stream_options.include_usage`. Tool messages accept
+string content or an array of text parts, which are joined in order. Streaming chunks include incremental
+`tool_calls` and `reasoning_content` and end with `[DONE]`.
+
+A `memory_pressure` stop after partial output maps to `finish_reason: "length"`, while a failure before any
+output returns the matching HTTP status on non-streaming calls (such as `400 context_length_exceeded` for
+over-context prompts, `503` for admission memory pressure, or `500` for internal execution errors) or an
+`error` chunk followed by `[DONE]` once streaming has started.
+
+HTTP `429` and `503` error objects, plus matching WebSocket error frames, carry `retryable`,
+`retry_after_seconds` and `stage` alongside `code`, `message` and `type`. Valid `stage` values are
+`admission_preflight`, `l3_exhausted`, `queue_wait`, `queue_full`, `model_load`, `unload_barrier`,
+`lane_growth`, `server_draining`, `device_fault` and `runtime_execution`. Retryable overload responses include
+the `Retry-After` HTTP header.
+
+Non-retryable `503` responses set `retryable` to `false`, set `retry_after_seconds` to `null` and omit
+`Retry-After`. Supply history through `messages` on every call.
 
 ## Cache probe
 
-`POST /vf/v1/cache/probe` estimates how much of a request's prompt a stored
-snapshot would restore if the request ran now. The body is
-`{"api": "responses" | "chat_completions", "request": {...}}`, where `request`
-is the body that would go to `POST /v1/responses` or
-`POST /v1/chat/completions`. The route uses the same authentication and body
-limit as those routes. It parses the request, reads the history that
-`previous_response_id` makes visible and renders the prompt the same way. It
-reads only state the server already holds: the resident model's plan and the
-context store index, plus the small record that locates a shared snapshot
-prefix. It validates a JSON Schema format but does not compile the output
-grammar. It does not load a model, check streamed weight files, read snapshot
-payloads, take a lane or memory grant, mark history or snapshots as used, or
-write either store. It reads the parent chain in one read transaction on a
-separate read-only database connection. Probes take no preparation permit and
-run under their own limit of `max_preparations` concurrent probes. A probe
-beyond that limit returns 429 `queue_full`. Probes still share CPU and the
-blocking thread pool with real requests.
+`POST /vf/v1/cache/probe` estimates how much of a request's prompt a stored snapshot would restore if the
+request ran now. The body is `{"api": "responses" | "chat_completions", "request": {...}}`, where `request` is
+the body that would go to `POST /v1/responses` or `POST /v1/chat/completions`. The route uses the same
+authentication and body limit as those routes. It parses the request, reads the history that
+`previous_response_id` makes visible and renders the prompt the same way.
+
+It reads only state the server already holds: the resident model's plan and the context store index, plus the
+small record that locates a shared snapshot prefix. It validates a JSON Schema format but does not compile the
+output grammar. It does not load a model, check streamed weight files, read snapshot payloads, take a lane or
+memory grant, mark history or snapshots as used, or write either store. It reads the parent chain in one read
+transaction on a separate read-only database connection.
+
+Probes take no preparation permit and run under their own limit of `max_preparations` concurrent probes. A
+probe beyond that limit returns 429 `queue_full`. Probes still share CPU and the blocking thread pool with
+real requests.
 
 The response is `{"status", "input_tokens", "reusable_tokens"}`:
 
@@ -241,19 +224,18 @@ Thinking is on unless the request turns it off. A request that omits
 `reasoning`, or sends an object without `effort`, keeps the model's default
 thinking. `reasoning: false` or an `effort` of `none` or `off` turns it off.
 
-The text dialects interpret control tokens by token ID. The active
-template decides whether historical reasoning is kept, dropped or rendered as
-an empty pair relative to the last real user query. Content and tool call
-segments may replay server-issued token IDs only when the item hash verifies
-structural equivalence. Tool schemas are canonicalized before rendering.
-DeepSeek-V4.1 uses DSML tool syntax and maps the request's reasoning effort
-into the prompt. Tool-result turns preserve relevant assistant reasoning, and
-with thinking off no earlier reasoning is rendered. Its prompt encodes only
-template markers as control IDs. Control spellings in system, user, tool and
-schema text encode as ordinary text, and the eight grounding markers such as
-`<｜box｜>` keep their IDs only in assistant content, reasoning and tool call
-arguments. A message's `content_blocks` stands in for `content` on a `user`
-message, and on other roles when `content` is not a string.
+The dialect interprets control IDs. Templates can retain, drop or empty historical
+reasoning. Item hashes guard replay of server-issued tokens. The renderer
+canonicalizes tool schemas first.
+
+DeepSeek-V4.1 uses DSML tool syntax and maps the request's reasoning effort into the prompt. Tool-result turns
+preserve relevant assistant reasoning, and with thinking off no earlier reasoning is rendered. Its prompt
+encodes only template markers as control IDs. Control spellings in system, user, tool and schema text encode
+as ordinary text, and the eight grounding markers such as `<｜box｜>` keep their IDs only in assistant content,
+reasoning and tool call arguments.
+
+A message's `content_blocks` stands in for `content` on a `user` message, and on other roles when `content` is
+not a string.
 
 The constrained path masks tokens by grammar state and applies
 position-keyed sampling. The token selection key includes the seed, absolute
