@@ -78,6 +78,14 @@ struct AffineProjection {
 
 namespace narrow_row_qmv {
 
+inline thread_local uint64_t calls = 0;
+
+// Set VESPERFORGE_NARROW_ROW_QMV=0 to select the stock gathered projection.
+inline bool enabled() {
+    const auto* value = std::getenv("VESPERFORGE_NARROW_ROW_QMV");
+    return !value || std::string_view(value) != "0";
+}
+
 inline Array stock(const Array& x, const Array& weight, const Array& scales,
                    const std::optional<Array>& biases, Quant params,
                    QuantMode mode = QuantMode::affine,
@@ -97,18 +105,18 @@ inline Array stock(const Array& x, const Array& weight, const Array& scales,
 }
 
 inline Array project(const Array& x, const Array& packed, const Array& scales, const Array& biases,
-                     int bits, mx::StreamOrDevice stream = {}) {
+                     int bits, mx::StreamOrDevice stream = {}, int group = 64) {
     static const auto kernel = vf::metal_kernel(
         "vf_narrow_row_qmv", {"x", "packed", "scales", "biases", "rows"}, {"y"},
         R"metal(
         const uint lane = thread_index_in_simdgroup;
-        const uint row = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
+        const uint row = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
         if (row >= uint(rows)) return;
         // Match the narrow gather QMV: one packed word per lane per K step.
         constexpr int values = 32 / Bits;
         float accum[N] = {};
         for (uint k = lane * values; k < K; k += 32 * values) {
-            const auto input = x + row * K + k;
+            const auto input = x + size_t(row) * size_t(K) + k;
             float a[values];
             float sum = 0;
             if constexpr (Bits == 4) {
@@ -126,8 +134,8 @@ inline Array project(const Array& x, const Array& packed, const Array& scales, c
                 }
             }
             for (int n = 0; n < N; ++n) {
-                const auto word = packed + (n * K + k) / values;
-                const uint group = (n * K + k) / 64;
+                const auto word = packed + (size_t(n) * size_t(K) + k) / values;
+                const size_t group = (size_t(n) * size_t(K) + k) / GS;
                 float dot = 0;
                 if constexpr (Bits == 4) {
                     const auto quad = reinterpret_cast<const device ushort*>(word);
@@ -148,18 +156,18 @@ inline Array project(const Array& x, const Array& packed, const Array& scales, c
         }
         for (int n = 0; n < N; ++n) {
             const float result = simd_sum(accum[n]);
-            if (lane == 0) y[row * N + n] = T(result);
+            if (lane == 0) y[size_t(row) * size_t(N) + n] = T(result);
         }
         )metal");
     const int rows = x.shape(0);
     const int output = packed.shape(0);
     return kernel({x, packed, scales, biases, Array(rows)}, {{rows, output}}, {x.dtype()},
-                  {128 * ((rows + 3) / 4), 1, 1}, {128, 1, 1},
-                  {{"T", x.dtype()}, {"Bits", bits}, {"K", x.shape(1)}, {"N", output}},
+                  {128, (rows + 3) / 4, 1}, {128, 1, 1},
+                  {{"T", x.dtype()}, {"Bits", bits}, {"GS", group}, {"K", x.shape(1)}, {"N", output}},
                   std::nullopt, false, stream)[0];
 }
 
-inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream) {
+inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream, int group = 64) {
     constexpr int rows = 67;
     const auto sequence = mx::arange(rows * k, mx::float32, stream);
     const auto signal = mx::sin(mx::multiply(sequence, Array(0.071f), stream), stream);
@@ -167,24 +175,24 @@ inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream) {
     auto packed = mx::arange(n * k * bits / 32, mx::uint32, stream);
     packed = mx::add(mx::multiply(packed, Array(1664525u), stream), Array(1013904223u), stream);
     packed = mx::reshape(packed, {n, k * bits / 32}, stream);
-    auto groups = mx::arange(n * k / 64, mx::float32, stream);
+    auto groups = mx::arange(n * k / group, mx::float32, stream);
     auto scale = mx::multiply(mx::add(mx::remainder(groups, Array(29.0f), stream),
                                      Array(1.0f), stream), Array(0.002f), stream);
-    const auto scales = mx::reshape(mx::astype(scale, dtype, stream), {n, k / 64}, stream);
+    const auto scales = mx::reshape(mx::astype(scale, dtype, stream), {n, k / group}, stream);
     const auto biases = mx::reshape(mx::astype(mx::multiply(scale, Array(-7.25f), stream),
-                                              dtype, stream), {n, k / 64}, stream);
-    const auto ref = stock(x, packed, scales, biases, {64, bits}, QuantMode::affine, std::nullopt,
+                                              dtype, stream), {n, k / group}, stream);
+    const auto ref = stock(x, packed, scales, biases, {group, bits}, QuantMode::affine, std::nullopt,
                            stream);
-    const auto fast = project(x, packed, scales, biases, bits, stream);
+    const auto fast = project(x, packed, scales, biases, bits, stream, group);
     return mx::array_equal(mx::view(ref, mx::uint16, stream), mx::view(fast, mx::uint16, stream),
                            false, stream).item<bool>();
 }
 
-inline bool qualified(int k, int n, int bits, mx::Dtype dtype) {
-    static DeviceVerdicts<std::tuple<int, int, int, int>, bool> verdicts;
-    return verdicts.get({k, n, bits, static_cast<int>(dtype.val())}, [&] {
+inline bool qualified(int k, int n, int bits, mx::Dtype dtype, int group = 64) {
+    static DeviceVerdicts<std::tuple<int, int, int, int, int>, bool> verdicts;
+    return verdicts.get({k, n, bits, group, static_cast<int>(dtype.val())}, [&] {
         try {
-            return probe(k, n, bits, dtype, vf::new_stream(mx::default_device()));
+            return probe(k, n, bits, dtype, vf::new_stream(mx::default_device()), group);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: narrow row QMV probe failed: %s\n", error.what());
         }
@@ -772,18 +780,22 @@ public:
         const auto& scales = get(prefix + ".scales");
         const auto& biases = get(prefix + ".biases");
         const auto params = quant(prefix);
-        if (mx::default_device() == mx::Device::gpu && x.ndim() == 2 && x.shape(0) >= 16 &&
+        if (narrow_row_qmv::enabled() && mx::default_device() == mx::Device::gpu &&
+            x.ndim() == 2 && x.shape(0) >= 16 &&
             (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
             weight.ndim() == 2 && weight.dtype() == mx::uint32 &&
             weight.shape(0) >= 1 && weight.shape(0) <= 4 &&
-            params.group_size == 64 && (params.bits == 4 || params.bits == 8)) {
+            (params.group_size == 32 || params.group_size == 64) &&
+            (params.bits == 4 || params.bits == 8)) {
             const int k = x.shape(1), n = weight.shape(0);
-            const mx::Shape affine{n, k / 64};
-            if (k > 0 && k % 64 == 0 && weight.shape(1) == int64_t(k) * params.bits / 32 &&
+            const mx::Shape affine{n, k / params.group_size};
+            if (k > 0 && k % params.group_size == 0 && weight.shape(1) == int64_t(k) * params.bits / 32 &&
                 scales.shape() == affine && biases.shape() == affine &&
                 scales.dtype() == x.dtype() && biases.dtype() == x.dtype() &&
-                narrow_row_qmv::qualified(k, n, params.bits, x.dtype())) {
-                return narrow_row_qmv::project(x, weight, scales, biases, params.bits);
+                narrow_row_qmv::qualified(k, n, params.bits, x.dtype(), params.group_size)) {
+                ++narrow_row_qmv::calls;
+                return narrow_row_qmv::project(x, weight, scales, biases, params.bits, {},
+                                               params.group_size);
             }
         }
         return narrow_row_qmv::stock(x, weight, scales, biases, params);

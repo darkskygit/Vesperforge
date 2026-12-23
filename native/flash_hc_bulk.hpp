@@ -93,13 +93,13 @@ inline constexpr auto mix_up_mean_source = R"metal(
         vec<X, 4> result;
         for (uint c = 0; c < 4; ++c) {
             if (MODE == 1) {
-                const X acc = ((p[0][c] + p[1][c]) + p[2][c]) + p[3][c];
+                const X acc = (((static_cast<X>(0) + p[0][c]) + p[1][c]) + p[2][c]) + p[3][c];
                 result[c] = acc * static_cast<X>(0.25f);
             } else if (MODE == 2) {
-                const float acc = ((float(p[0][c]) + float(p[1][c])) + float(p[2][c])) + float(p[3][c]);
+                const float acc = (((0.0f + float(p[0][c])) + float(p[1][c])) + float(p[2][c])) + float(p[3][c]);
                 result[c] = static_cast<X>(acc) * static_cast<X>(0.25f);
             } else {
-                const float acc = ((float(p[0][c]) + float(p[1][c])) + float(p[2][c])) + float(p[3][c]);
+                const float acc = (((0.0f + float(p[0][c])) + float(p[1][c])) + float(p[2][c])) + float(p[3][c]);
                 result[c] = static_cast<X>(acc * 0.25f);
             }
         }
@@ -405,7 +405,7 @@ inline bool inject_scale_qualified() {
     return ok;
 }
 
-inline bool up_mix_probe(int h, int rank, int group_size, int mode) {
+inline bool up_mix_probe(int h, int rank, int group_size, int mode, int bits = 8) {
     try {
         const auto stream = vf::new_stream(mx::Device::gpu);
         const auto sample = [&](const mx::Shape& shape, uint64_t seed, float scale) {
@@ -413,15 +413,15 @@ inline bool up_mix_probe(int h, int rank, int group_size, int mode) {
                                                 mx::random::key(seed), stream),
                               mx::bfloat16, stream);
         };
-        const int rows = group_size == 64 ? 16 : 65;
+        const int rows = group_size == 64 ? 64 : 65;
         const auto input = sample({rows, rank}, 17431u, 0.4f);
         const auto normed = sample({rows, streams * h}, 19423u, 1.f);
         const auto weight = sample({streams * h, rank}, 28791u, 0.05f);
-        const auto packed = mx::quantize(weight, group_size, 8, "affine", std::nullopt, stream);
+        const auto packed = mx::quantize(weight, group_size, bits, "affine", std::nullopt, stream);
         const auto up = mx::quantized_matmul(input, packed[0], packed[1], packed[2],
-                                             true, group_size, 8, "affine", stream);
+                                             true, group_size, bits, "affine", stream);
         return equal_bits(flash_hc_nax::up_mix(input, normed, packed[0], packed[1], packed[2],
-                                               group_size, mode, stream),
+                                               group_size, mode, stream, bits),
                           reference_mix_up_mean(up, normed, stream), stream);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Flash HC up-mix probe failed: %s\n", error.what());
@@ -429,13 +429,13 @@ inline bool up_mix_probe(int h, int rank, int group_size, int mode) {
     }
 }
 
-template <int Group>
+template <int Group, int Bits = 8>
 inline bool up_mix_qualified(int h, int mode) {
     if (h == 2048) {
-        static const bool narrow = up_mix_probe(2048, 256, Group, mode);
+        static const bool narrow = up_mix_probe(2048, 256, Group, mode, Bits);
         return narrow;
     }
-    static const bool wide = up_mix_probe(2560, 320, Group, mode);
+    static const bool wide = up_mix_probe(2560, 320, Group, mode, Bits);
     return wide;
 }
 
@@ -479,10 +479,9 @@ inline bool up_mix_dense_qualified(int h, int mode) {
 
 inline std::optional<Array> project_up_mix(const Weights& weights, const std::string& prefix,
                                           const Array& input, const Array& normed) {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("VESPERFORGE_FLASH_HC_UP_MIX");
-        return !value || std::string_view(value) == "1";
-    }();
+    // Set VESPERFORGE_FLASH_HC_UP_MIX=0 to use standalone up projection and mixing.
+    const auto* env_value = std::getenv("VESPERFORGE_FLASH_HC_UP_MIX");
+    const bool enabled = !env_value || std::string_view(env_value) != "0";
     if (!enabled || mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
         input.ndim() != 2 || input.shape(0) < 64 || input.dtype() != mx::bfloat16 ||
         normed.dtype() != input.dtype() || normed.ndim() != 2 ||
@@ -517,14 +516,16 @@ inline std::optional<Array> project_up_mix(const Weights& weights, const std::st
         return flash_hc_nax::up_mix_dense(input, normed, weight, mode);
     }
     const auto q = weights.quant(prefix);
-    if (q.bits != 8 || (q.group_size != 32 && q.group_size != 64) || !weights.has(prefix + ".biases")) {
+    if ((q.bits != 4 && q.bits != 8) || (q.group_size != 32 && q.group_size != 64) ||
+        !weights.has(prefix + ".biases")) {
         return std::nullopt;
     }
     const auto& weight = weights.get(prefix + ".weight");
     const auto& scales = weights.get(prefix + ".scales");
     const auto& biases = weights.get(prefix + ".biases");
+    const int packed_cols = rank * q.bits / 32;
     const mx::Shape affine_shape{streams * h, rank / q.group_size};
-    if (weight.dtype() != mx::uint32 || weight.shape() != mx::Shape{streams * h, rank / 4} ||
+    if (weight.dtype() != mx::uint32 || weight.shape() != mx::Shape{streams * h, packed_cols} ||
         scales.dtype() != input.dtype() || biases.dtype() != input.dtype() ||
         scales.shape() != affine_shape || biases.shape() != affine_shape) {
         return std::nullopt;
@@ -533,13 +534,14 @@ inline std::optional<Array> project_up_mix(const Weights& weights, const std::st
     if (!mode) {
         return std::nullopt;
     }
-    const bool qualified = q.group_size == 32
-        ? up_mix_qualified<32>(h, mode) : up_mix_qualified<64>(h, mode);
+    const bool qualified = q.bits == 4
+        ? (q.group_size == 32 ? up_mix_qualified<32, 4>(h, mode) : up_mix_qualified<64, 4>(h, mode))
+        : (q.group_size == 32 ? up_mix_qualified<32, 8>(h, mode) : up_mix_qualified<64, 8>(h, mode));
     if (!qualified) {
         return std::nullopt;
     }
     ++mix_calls;
-    return flash_hc_nax::up_mix(input, normed, weight, scales, biases, q.group_size, mode);
+    return flash_hc_nax::up_mix(input, normed, weight, scales, biases, q.group_size, mode, {}, q.bits);
 }
 
 inline Array mix_up_mean(const Array& up, const Array& normed) {

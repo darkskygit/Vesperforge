@@ -21,9 +21,9 @@ inline std::string up_mix_source(const char* before, const char* load_right) {
         for (int k = 0; k < K; k += tile) {
             NAXTile<T, 2, 2> left;
             if (row + tile <= rows) {
-                left.load(input + row * K + k, K);
+                left.load(input + size_t(row) * size_t(K) + size_t(k), K);
             } else {
-                left.load_safe(input + row * K + k, K, short2(tile, rows - row));
+                left.load_safe(input + size_t(row) * size_t(K) + size_t(k), K, short2(tile, rows - row));
             }
 )metal" + load_right + R"metal(            tile_matmad_nax(sum, left, metal::bool_constant<false>{},
                             right, metal::bool_constant<true>{});
@@ -41,7 +41,7 @@ inline std::string up_mix_source(const char* before, const char* load_right) {
                             const T tail = T(1) / (T(1) + metal::precise::exp(metal::abs(projected)));
                             const T gate = projected < T(0) ? tail : T(1) - tail;
                             products[group * tile * tile + r * tile + c + j] =
-                                gate * normed[(row + r) * (groups * H) + weight_col + c + j];
+                                gate * normed[size_t(row + r) * size_t(groups * H) + size_t(weight_col + c + j)];
                         }
                     }
                 }
@@ -55,16 +55,16 @@ inline std::string up_mix_source(const char* before, const char* load_right) {
                 const T b = products[tile * tile + e];
                 const T c = products[2 * tile * tile + e];
                 const T d = products[3 * tile * tile + e];
-                const float total = ((float(a) + float(b)) + float(c)) + float(d);
+                const float total = (((0.0f + float(a)) + float(b)) + float(c)) + float(d);
                 T result;
                 if (MODE == 1) {
-                    result = T(((a + b) + c) + d) * T(0.25f);
+                    result = T((((T(0) + a) + b) + c) + d) * T(0.25f);
                 } else if (MODE == 2) {
                     result = T(total) * T(0.25f);
                 } else {
                     result = T(total * 0.25f);
                 }
-                out[r * H + col + e % tile] = result;
+                out[size_t(r) * size_t(H) + size_t(col + e % tile)] = result;
             }
         }
         )metal";
@@ -72,7 +72,7 @@ inline std::string up_mix_source(const char* before, const char* load_right) {
 
 inline Array up_mix(const Array& input, const Array& normed, const Array& weight,
                     const Array& scale, const Array& bias, int group_size, int mode,
-                    mx::StreamOrDevice stream = {}) {
+                    mx::StreamOrDevice stream = {}, int bits = 8) {
     static const auto kernel = vf::metal_kernel(
         "vf_flash_hc_up_mix_nax", {"input", "normed", "weight", "scale", "bias", "size"}, {"out"},
         up_mix_source("", R"metal(            NAXTile<T, 2, 2> right;
@@ -81,13 +81,22 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
                     for (short h = 0; h < 2; ++h) {
                         const int c = weight_col + n * 16 + h * 8 + coord.y;
                         const int v = k + kk * 16 + coord.x;
-                        const int affine = c * (K / G) + k / G;
-                        const auto packed = reinterpret_cast<const device uchar4*>(weight);
-                        const uchar4 q = packed[(c * K + v) / 4];
+                        const size_t affine = size_t(c) * size_t(K / G) + size_t(k / G);
                         const float s = float(scale[affine]);
                         const float b = float(bias[affine]);
-                        for (short j = 0; j < 4; ++j) {
-                            right.frag_at(n, kk)[h * 4 + j] = T(s * float(q[j]) + b);
+                        if constexpr (BITS == 8) {
+                            const auto packed = reinterpret_cast<const device uchar4*>(weight);
+                            const uchar4 q = packed[(size_t(c) * size_t(K) + size_t(v)) / 4];
+                            for (short j = 0; j < 4; ++j) {
+                                right.frag_at(n, kk)[h * 4 + j] = T(s * float(q[j]) + b);
+                            }
+                        } else {
+                            const auto packed = reinterpret_cast<const device ushort*>(weight);
+                            const ushort q = packed[(size_t(c) * size_t(K) + size_t(v)) / 4];
+                            for (short j = 0; j < 4; ++j) {
+                                const uint nib = (q >> (j * 4)) & 0xFu;
+                                right.frag_at(n, kk)[h * 4 + j] = T(s * float(nib) + b);
+                            }
                         }
                     }
                 }
@@ -98,7 +107,7 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
     return kernel({input, normed, weight, scale, bias, Array({rows})},
                   {{rows, hidden}}, {normed.dtype()}, {128 * (hidden / 32), (rows + 31) / 32, 1},
                   {128, 1, 1}, {{"T", normed.dtype()}, {"K", input.shape(1)}, {"H", hidden},
-                                   {"G", group_size}, {"MODE", mode}},
+                                   {"G", group_size}, {"BITS", bits}, {"MODE", mode}},
                   std::nullopt, false, stream)[0];
 }
 
