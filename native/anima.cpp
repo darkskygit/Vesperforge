@@ -845,6 +845,7 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         sinks = mx::full({h}, std::log(static_cast<float>(cross_kv.pad_tokens)), mx::float32);
     }
 
+    std::optional<Array> prev_eval;
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string blk = "blocks." + std::to_string(i);
 
@@ -949,10 +950,15 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
             const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
             x = add_gated(x, gate, ff);
         }
-        if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
+        if (i + 1 < cfg.num_layers) {
             vf::async_eval(x);
+            if (prev_eval.has_value()) {
+                mx::eval(*prev_eval);
+            }
+            prev_eval = x;
         }
     }
+    prev_eval.reset();
 
     // Final non-affine LayerNorm + AdaLN + linear + asymmetric unpatchify
     const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
@@ -1843,10 +1849,14 @@ Array exact_gelu(const Array& x) {
     return compiled({x})[0];
 }
 
-Array apply_1d_rope_fp32(const Array& x, double theta) {
-    // x: [T, H, D_h]
-    const int seq = x.shape(0);
-    const int dh = x.shape(2);
+struct Rope1DTable {
+    Array cos;
+    Array sin;
+
+    Rope1DTable(Array c, Array s) : cos(std::move(c)), sin(std::move(s)) {}
+};
+
+Rope1DTable build_1d_rope_trig(int seq, int dh, double theta) {
     if (dh % 2 != 0) {
         throw std::runtime_error("1D RoPE requires even head_dim");
     }
@@ -1862,16 +1872,45 @@ Array apply_1d_rope_fp32(const Array& x, double theta) {
             sin_buf[idx] = static_cast<float>(std::sin(angle));
         }
     }
-    const Array cos_arr(cos_buf.data(), {seq, 1, half}, mx::float32);
-    const Array sin_arr(sin_buf.data(), {seq, 1, half}, mx::float32);
+    return {Array(cos_buf.data(), {seq, 1, half}, mx::float32),
+            Array(sin_buf.data(), {seq, 1, half}, mx::float32)};
+}
 
-    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    const auto u1 = mx::slice(x32, {0, 0, 0}, {seq, x.shape(1), half});
-    const auto u2 = mx::slice(x32, {0, 0, half}, {seq, x.shape(1), dh});
-    const auto r1 = u1 * cos_arr - u2 * sin_arr;
-    const auto r2 = u2 * cos_arr + u1 * sin_arr;
-    const auto out = mx::concatenate({r1, r2}, -1);
-    return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
+Array apply_1d_rope_trig(const Array& x, const Rope1DTable& rope) {
+    const int seq = x.shape(0);
+    const int h = x.shape(1);
+    const int dh = x.shape(2);
+    const int half = dh / 2;
+    const auto u1_raw = mx::slice(x, {0, 0, 0}, {seq, h, half});
+    const auto u2_raw = mx::slice(x, {0, 0, half}, {seq, h, dh});
+    if (mx::default_device() != mx::Device::gpu) {
+        const auto u1 = u1_raw.dtype() == mx::float32 ? u1_raw : mx::astype(u1_raw, mx::float32);
+        const auto u2 = u2_raw.dtype() == mx::float32 ? u2_raw : mx::astype(u2_raw, mx::float32);
+        const auto r1 = u1 * rope.cos - u2 * rope.sin;
+        const auto r2 = u2 * rope.cos + u1 * rope.sin;
+        const auto r1_out = x.dtype() == mx::float32 ? r1 : mx::astype(r1, x.dtype());
+        const auto r2_out = x.dtype() == mx::float32 ? r2 : mx::astype(r2, x.dtype());
+        return mx::concatenate({r1_out, r2_out}, -1);
+    }
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto dt = inputs[0].dtype();
+        const auto a = dt == mx::float32 ? inputs[0] : mx::astype(inputs[0], mx::float32);
+        const auto b = dt == mx::float32 ? inputs[1] : mx::astype(inputs[1], mx::float32);
+        const auto& c = inputs[2];
+        const auto& s = inputs[3];
+        const auto r1 = a * c - b * s;
+        const auto r2 = b * c + a * s;
+        return std::vector<Array>{dt == mx::float32 ? r1 : mx::astype(r1, dt),
+                                  dt == mx::float32 ? r2 : mx::astype(r2, dt)};
+    }, true);
+    const auto rots = compiled({u1_raw, u2_raw, rope.cos, rope.sin});
+    return mx::concatenate({rots[0], rots[1]}, -1);
+}
+
+Array apply_1d_rope_fp32(const Array& x, double theta) {
+    // x: [T, H, D_h]
+    const auto rope = build_1d_rope_trig(x.shape(0), x.shape(2), theta);
+    return apply_1d_rope_trig(x, rope);
 }
 
 Array run_conditioner(const Weights& w, const Array& qwen_hidden,
@@ -1933,6 +1972,8 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
 
     const auto self_key_mask = build_key_mask(t5_mask);
     const auto cross_key_mask = build_key_mask(qwen_mask);
+    const auto t5_rope = build_1d_rope_trig(t_t5, dh, cfg.rope_theta);
+    const auto qwen_rope = (s_qwen == t_t5) ? t5_rope : build_1d_rope_trig(s_qwen, dh, cfg.rope_theta);
 
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string blk = "llm_adapter.blocks." + std::to_string(i);
@@ -1959,8 +2000,8 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
                                    cfg.rms_eps);
             k = mx::fast::rms_norm(k, mx::astype(w.get(blk + ".self_attn.k_norm.weight"), mx::float32),
                                    cfg.rms_eps);
-            q = apply_1d_rope_fp32(q, cfg.rope_theta);
-            k = apply_1d_rope_fp32(k, cfg.rope_theta);
+            q = apply_1d_rope_trig(q, t5_rope);
+            k = apply_1d_rope_trig(k, t5_rope);
 
             const auto attn = sdpa_with_optional_mask(q, k, v, scale, self_key_mask);
             x = x + linear_fp32(w, attn, blk + ".self_attn.o_proj", nullptr, bypasses);
@@ -1978,8 +2019,8 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
                                    cfg.rms_eps);
             k = mx::fast::rms_norm(k, mx::astype(w.get(blk + ".cross_attn.k_norm.weight"), mx::float32),
                                    cfg.rms_eps);
-            q = apply_1d_rope_fp32(q, cfg.rope_theta);
-            k = apply_1d_rope_fp32(k, cfg.rope_theta);
+            q = apply_1d_rope_trig(q, t5_rope);
+            k = apply_1d_rope_trig(k, qwen_rope);
 
             const auto attn = sdpa_with_optional_mask(q, k, v, scale, cross_key_mask);
             x = x + linear_fp32(w, attn, blk + ".cross_attn.o_proj", nullptr, bypasses);

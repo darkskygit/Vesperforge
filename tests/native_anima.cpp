@@ -9,6 +9,9 @@
 #include "anima.cpp"
 #include "weights_fixture.hpp"
 
+#include <mlx/primitives.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1803,9 +1806,367 @@ void test_fused_qk_norm_3d_ntk_rope_0ulp() {
     }
 }
 
+void check_anima_compile_device(const Array& output, mx::Device device, const char* label) {
+    bool compiled = false;
+    std::vector<Array> stack{output};
+    while (!stack.empty()) {
+        auto node = std::move(stack.back());
+        stack.pop_back();
+        if (!node.has_primitive()) {
+            continue;
+        }
+        if (std::string_view(node.primitive().name()).starts_with("Compiled")) {
+            check(node.primitive().stream().device == device, label);
+            compiled = true;
+        }
+        stack.insert(stack.end(), node.inputs().begin(), node.inputs().end());
+    }
+    check(compiled == (device == mx::Device::gpu), label);
+}
+
+template <typename Bits>
+std::vector<const void*> poison_anima_pool(const Array& proto, mx::Dtype uint_dtype, Bits qnan) {
+    mx::synchronize();
+    mx::clear_cache();
+    std::vector<Array> buffers;
+    std::vector<const void*> addresses;
+    for (int i = 0; i < 8; ++i) {
+        Array bits(mx::allocator::malloc(proto.nbytes()), proto.shape(), uint_dtype);
+        std::fill_n(bits.data<Bits>(), proto.size(), qnan);
+        auto raw = mx::view(mx::view(bits, proto.dtype()), uint_dtype);
+        mx::eval(raw);
+        check(raw.data<Bits>()[0] == qnan && raw.data<Bits>()[proto.size() - 1] == qnan,
+              "anima pool requires raw qNaN bits");
+        addresses.push_back(raw.data<Bits>());
+        buffers.push_back(std::move(raw));
+    }
+    mx::synchronize();
+    return addresses;
+}
+
+Array stock_1d_rope_ref(const Array& x, double theta) {
+    const int seq = x.shape(0);
+    const int dh = x.shape(2);
+    const int half = dh / 2;
+    std::vector<float> cos_buf(static_cast<size_t>(seq * half));
+    std::vector<float> sin_buf(static_cast<size_t>(seq * half));
+    for (int p = 0; p < seq; ++p) {
+        for (int i = 0; i < half; ++i) {
+            const double omega = std::pow(theta, -2.0 * static_cast<double>(i) / static_cast<double>(dh));
+            const double angle = static_cast<double>(p) * omega;
+            const size_t idx = static_cast<size_t>(p * half + i);
+            cos_buf[idx] = static_cast<float>(std::cos(angle));
+            sin_buf[idx] = static_cast<float>(std::sin(angle));
+        }
+    }
+    const Array cos_arr(cos_buf.data(), {seq, 1, half}, mx::float32);
+    const Array sin_arr(sin_buf.data(), {seq, 1, half}, mx::float32);
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto u1 = mx::slice(x32, {0, 0, 0}, {seq, x.shape(1), half});
+    const auto u2 = mx::slice(x32, {0, 0, half}, {seq, x.shape(1), dh});
+    const auto out = mx::concatenate({u1 * cos_arr - u2 * sin_arr, u2 * cos_arr + u1 * sin_arr}, -1);
+    return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
+}
+
+template <typename Bits>
+void check_conditioner_1d_rope_fusion(mx::Dtype dtype, mx::Dtype uint_dtype,
+                                      Bits negative_zero, Bits qnan,
+                                      Bits positive, Bits negative) {
+    const int seq = 32;
+    const int heads = 16;
+    const int dim = 64;
+    const int half = dim / 2;
+    const mx::Shape shape{seq, heads, dim};
+    const mx::Shape half_shape{seq, heads, half};
+    const size_t n = static_cast<size_t>(seq) * heads * dim;
+    std::vector<Bits> x_before(n);
+    for (size_t i = 0; i < n; ++i) {
+        x_before[i] = i % 3 == 0 ? positive : negative;
+    }
+    // At p=0, cos=1 and sin=0, so setting x[half] positive gives (-0.0)*1 - (+val)*0 = -0.0
+    // and (+0.0)*1 - (+val)*0 = +0.0 without sign cancellation.
+    x_before[0] = negative_zero;
+    x_before[static_cast<size_t>(half)] = positive;
+    x_before[1] = 0;
+    x_before[static_cast<size_t>(half + 1)] = positive;
+    if constexpr (std::is_same_v<Bits, uint32_t>) {
+        auto pack_f32 = [](float v) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            return bits;
+        };
+        // At p=1, i=0 (angle=1.0), exact product cancellation catches one-sided FMA contraction
+        // on both r1 (head 0) and r2 (head 1).
+        const float s1 = static_cast<float>(std::sin(1.0));
+        const float c1 = static_cast<float>(std::cos(1.0));
+        const size_t row1_h0 = static_cast<size_t>(heads) * static_cast<size_t>(dim);
+        const size_t row1_h1 = row1_h0 + static_cast<size_t>(dim);
+        x_before[row1_h0] = pack_f32(s1);
+        x_before[row1_h0 + static_cast<size_t>(half)] = pack_f32(c1);
+        x_before[row1_h1] = pack_f32(c1);
+        x_before[row1_h1 + static_cast<size_t>(half)] = pack_f32(-s1);
+    }
+    const Array x = mx::view(Array(x_before.data(), shape, uint_dtype), dtype);
+    const Array x_snap = mx::view(Array(x_before.data(), shape, uint_dtype), dtype);
+    const Array half_proto = mx::contiguous(mx::slice(x_snap, {0, 0, 0}, {seq, heads, half}));
+    mx::eval(x, x_snap, half_proto);
+
+    constexpr double theta = 10000.0;
+    for (auto device : {mx::Device::gpu, mx::Device::cpu, mx::Device::gpu}) {
+        mx::set_default_device(device);
+        auto ref = stock_1d_rope_ref(x_snap, theta);
+        auto ref_rot1 = mx::contiguous(mx::slice(ref, {0, 0, 0}, {seq, heads, half}));
+        auto ref_rot2 = mx::contiguous(mx::slice(ref, {0, 0, half}, {seq, heads, dim}));
+        auto sibling_ref = mx::negative(x_snap);
+        mx::eval(ref, ref_rot1, ref_rot2, sibling_ref);
+        mx::synchronize();
+        check(ref_rot1.data<Bits>()[0] == negative_zero && ref_rot1.data<Bits>()[1] == 0,
+              "anima 1d rope reference must preserve signed zeros at p=0");
+        auto half_addresses = device == mx::Device::gpu ? poison_anima_pool(half_proto, uint_dtype, qnan)
+                                                        : std::vector<const void*>{};
+
+        auto result = apply_1d_rope_fp32(x, theta);
+        auto sibling = mx::negative(x);
+        const bool has_two_inputs = result.inputs().size() == 2;
+        check(has_two_inputs, "anima 1d rope concatenate must take two half-width tensors");
+        if (!has_two_inputs) {
+            mx::set_default_device(mx::Device::gpu);
+            return;
+        }
+        auto rot1 = result.inputs()[0];
+        auto rot2 = result.inputs()[1];
+        check(rot1.shape() == half_shape && rot2.shape() == half_shape,
+              "anima 1d rope compiled outputs must have half-width shape");
+        if (device == mx::Device::gpu) {
+            check_anima_compile_device(rot1, device, "anima 1d rope rot1 must compile on the GPU");
+            check_anima_compile_device(rot2, device, "anima 1d rope rot2 must compile on the GPU");
+        } else {
+            check_anima_compile_device(result, device, "anima 1d rope must not compile on the CPU");
+        }
+        mx::eval(rot1, rot2, result, sibling);
+        mx::synchronize();
+        check(rot1.flags().row_contiguous && rot2.flags().row_contiguous &&
+                  result.flags().row_contiguous && sibling.flags().row_contiguous,
+              "anima 1d rope shared consumers must produce contiguous results");
+        check(std::memcmp(x.data<Bits>(), x_before.data(), x.nbytes()) == 0,
+              "anima 1d rope must preserve shared input bits");
+        check(std::memcmp(rot1.data<Bits>(), ref_rot1.data<Bits>(), ref_rot1.nbytes()) == 0 &&
+                  std::memcmp(rot2.data<Bits>(), ref_rot2.data<Bits>(), ref_rot2.nbytes()) == 0,
+              "anima 1d rope half-width outputs must match stock bitwise");
+        check(std::memcmp(result.data<Bits>(), ref.data<Bits>(), ref.nbytes()) == 0 &&
+                  std::memcmp(sibling.data<Bits>(), sibling_ref.data<Bits>(), sibling_ref.nbytes()) == 0,
+              "anima 1d rope full-width output must match stock bitwise");
+        if (device == mx::Device::gpu) {
+            check(std::find(half_addresses.begin(), half_addresses.end(), rot1.data<Bits>()) !=
+                          half_addresses.end() &&
+                      std::find(half_addresses.begin(), half_addresses.end(), rot2.data<Bits>()) !=
+                          half_addresses.end() &&
+                      rot1.data<Bits>() != rot2.data<Bits>(),
+                  "anima 1d rope half-width compiled outputs must reuse distinct poisoned pool addresses");
+        }
+    }
+    mx::set_default_device(mx::Device::gpu);
+}
+
+Array dit_forward_stock_async4_ref(const Weights& w, const Array& latent_nchw,
+                                   const CrossKvCache& cross_kv, const Rope3DTable& rope,
+                                   const TimestepCond& tc, const DitConfig& cfg) {
+    const int lat_h = latent_nchw.shape(2);
+    const int lat_w = latent_nchw.shape(3);
+    const int d = cfg.hidden_size;
+    const int h = cfg.num_heads;
+    const int dh = cfg.head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.self_attn.q_proj.weight"));
+    const auto patches = patchify_latent_64(latent_nchw, cfg.patch_h, cfg.patch_w);
+    const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
+    Array x = vf::image_proj::linear_auto(patches_typed, w, "x_embedder.proj.1", {});
+    const int l_img = x.shape(0);
+
+    std::optional<Array> sinks;
+    if (cross_kv.use_sink && cross_kv.pad_tokens > 0) {
+        sinks = mx::full({h}, std::log(static_cast<float>(cross_kv.pad_tokens)), mx::float32);
+    }
+    const auto pack = [](const Array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        {
+            const auto [shift, sc, gate] =
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d, nullptr);
+            const auto h1 = modulate_norm(
+                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
+            auto q = mx::reshape(vf::image_proj::linear_auto(h1, w, blk + ".self_attn.q_proj", {}), {l_img, h, dh});
+            auto k = mx::reshape(vf::image_proj::linear_auto(h1, w, blk + ".self_attn.k_proj", {}), {l_img, h, dh});
+            const auto v = mx::reshape(vf::image_proj::linear_auto(h1, w, blk + ".self_attn.v_proj", {}), {l_img, h, dh});
+            auto [qp, kp] = qk_norm_3d_ntk_rope_fused(
+                q, k, w.get(blk + ".self_attn.q_norm.weight"), w.get(blk + ".self_attn.k_norm.weight"),
+                rope, cfg.norm_eps, true);
+            const auto attn = mx::fast::scaled_dot_product_attention(
+                qp, kp, pack(v), scale, -1, "", std::nullopt, std::nullopt);
+            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+            x = add_gated(x, gate, vf::image_proj::linear_auto(attn_flat, w, blk + ".self_attn.output_proj", {}));
+        }
+        {
+            const auto [shift, sc, gate] =
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, nullptr);
+            const auto h2 = modulate_norm(
+                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
+            auto q = mx::reshape(vf::image_proj::linear_auto(h2, w, blk + ".cross_attn.q_proj", {}), {l_img, h, dh});
+            auto q32 = q_norm_pack_fp32_fused(q, w.get(blk + ".cross_attn.q_norm.weight"), cfg.norm_eps);
+            const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
+            auto attn = mx::fast::scaled_dot_product_attention(q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
+            if (attn.dtype() != trunk_dtype) {
+                attn = mx::astype(attn, trunk_dtype);
+            }
+            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+            x = add_gated(x, gate, vf::image_proj::linear_auto(attn_flat, w, blk + ".cross_attn.output_proj", {}));
+        }
+        {
+            const auto [shift, sc, gate] =
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, nullptr);
+            const auto h3 = modulate_norm(
+                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
+            const auto ff_mid = exact_gelu(vf::image_proj::linear_auto(h3, w, blk + ".mlp.layer1", {}));
+            const auto ff = vf::image_proj::linear_auto(ff_mid, w, blk + ".mlp.layer2", {});
+            x = add_gated(x, gate, ff);
+        }
+        if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
+            vf::async_eval(x);
+        }
+    }
+
+    const auto final_mid = vf::image_proj::linear_auto(tc.silu_et, w, "final_layer.adaln_modulation.1", {});
+    const auto final_delta = vf::image_proj::linear_auto(final_mid, w, "final_layer.adaln_modulation.2", {});
+    const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
+    const auto shift_f = mx::slice(final_mod, {0, 0}, {1, d});
+    const auto scale_f = mx::slice(final_mod, {0, d}, {1, 2 * d});
+    const auto h_final = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
+                             (Array(1.0f, trunk_dtype) + scale_f) +
+                         shift_f;
+    const auto out_tokens = vf::image_proj::linear_auto(h_final, w, "final_layer.linear", {});
+    const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
+    return unpatchify_latent_asymmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+}
+
+void test_fusion_dispatch_and_pipelined_eval() {
+    if (!mx::is_available(mx::Device::gpu)) {
+        check(false, "anima fusion and pipelined eval tests require a GPU");
+        return;
+    }
+    mx::set_default_device(mx::Device::gpu);
+
+    check_conditioner_1d_rope_fusion<uint16_t>(mx::float16, mx::uint16, 0x8000, 0x7e05, 0x3d4d, 0xbdab);
+    check_conditioner_1d_rope_fusion<uint16_t>(mx::bfloat16, mx::uint16, 0x8000, 0x7fc5, 0x3fa7, 0xbfb5);
+    check_conditioner_1d_rope_fusion<uint32_t>(mx::float32, mx::uint32, 0x80000000, 0x7fc51234, 0x3fa7ae14, 0xbfb4cccd);
+
+    // Verify 0-layer, 1-layer, and 8-layer DiT pipelined eval parity (0-ULP + finite)
+    // with matched local tensor lifetimes for stock vs pipelined peak comparison.
+    ScopedEnvVar fused_rope_env("VESPERFORGE_ANIMA_FUSED_ROPE", nullptr);
+    uint32_t seed = 91000;
+    for (int num_layers : {0, 1, 8}) {
+        DitConfig cfg;
+        cfg.num_layers = num_layers > 0 ? num_layers : 1;
+        cfg.hidden_size = 512;
+        cfg.num_heads = 4;
+        cfg.head_dim = 128;
+        cfg.text_dim = 256;
+        cfg.ffn_size = 1024;
+        cfg.adaln_rank = 64;
+        cfg.context_pad_len = 16;
+
+        auto raw = build_raw_dit_single(cfg, "net.", false, false, seed++);
+        for (auto& [key, arr] : raw) {
+            if (arr.dtype() != mx::bfloat16) {
+                arr = mx::astype(arr, mx::bfloat16);
+            }
+        }
+        Weights w;
+        DitConfig inferred{};
+        normalize_anima_tensors(raw, &w, nullptr, &inferred, nullptr);
+        inferred.context_pad_len = cfg.context_pad_len;
+        inferred.num_layers = num_layers;
+
+        const int lat_h = (num_layers == 8) ? 32 : 8;
+        const int lat_w = (num_layers == 8) ? 32 : 8;
+        const Array latent = synth_f32({1, 16, lat_h, lat_w}, seed++, 0.35f);
+        const Array ctx = synth_f32({6, cfg.text_dim}, seed++, 0.25f);
+        const auto rope = build_3d_ntk_rope(lat_h / 2, lat_w / 2, inferred);
+        const auto kv = precompute_cross_kv(w, ctx, inferred, true);
+        const auto tc = compute_timestep_cond(w, 0.5f, inferred, mx::bfloat16, nullptr);
+        mx::eval(latent, rope.cos, rope.sin, tc.t_lora, tc.silu_et);
+        mx::synchronize();
+
+        auto run_stock = [&]() {
+            auto out = dit_forward_stock_async4_ref(w, latent, kv, rope, tc, inferred);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        };
+        auto run_pipelined = [&]() {
+            auto out = dit_forward_with_tc(w, latent, kv, rope, tc, inferred, nullptr);
+            mx::eval(out);
+            mx::synchronize();
+            return out;
+        };
+
+        // Warmup both paths before measuring.
+        (void)run_stock();
+        (void)run_pipelined();
+
+        auto measure = [&](auto&& fn) {
+            mx::synchronize();
+            mx::clear_cache();
+            const size_t active = mx::get_active_memory();
+            mx::reset_peak_memory();
+            auto out = fn();
+            const size_t peak = mx::get_peak_memory();
+            check(peak >= active, "anima dit peak fell below active bytes");
+            return std::pair{std::move(out), peak - active};
+        };
+
+        size_t stock_peak = 0;
+        mx::Shape ref_shape;
+        mx::Dtype ref_dtype = mx::float32;
+        std::vector<uint8_t> ref_bytes;
+        {
+            const auto [ref_out, peak] = measure(run_stock);
+            stock_peak = peak;
+            auto ref_c = mx::contiguous(ref_out);
+            mx::eval(ref_c);
+            mx::synchronize();
+            ref_shape = ref_c.shape();
+            ref_dtype = ref_c.dtype();
+            ref_bytes.resize(ref_c.nbytes());
+            std::memcpy(ref_bytes.data(), ref_c.data<void>(), ref_bytes.size());
+        }
+        const auto [pipe_out, pipe_peak] = measure(run_pipelined);
+        auto pipe_c = mx::contiguous(pipe_out);
+        auto finite = mx::all(mx::isfinite(pipe_c));
+        mx::eval(pipe_c, finite);
+        mx::synchronize();
+        const bool exact = pipe_c.shape() == ref_shape && pipe_c.dtype() == ref_dtype &&
+                           pipe_c.nbytes() == ref_bytes.size() &&
+                           std::memcmp(pipe_c.data<void>(), ref_bytes.data(), ref_bytes.size()) == 0;
+        const std::string tag = "dit_pipelined_eval_layers_" + std::to_string(num_layers) + "_0ulp_finite";
+        check(finite.item<bool>() && exact, tag.c_str());
+        if (num_layers == 8) {
+            std::printf("anima dit 8L stock peak=%zu pipelined peak=%zu bytes\n", stock_peak, pipe_peak);
+            check(pipe_peak <= stock_peak, "anima dit 8L pipelined peak must not exceed stock");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    test_fusion_dispatch_and_pipelined_eval();
+    if (!mx::is_available(mx::Device::gpu)) {
+        return 1;
+    }
     mx::set_default_device(mx::Device::gpu);
     test_conditioner_dual_rope_exact_gelu_and_empty_prompt();
     test_standalone_diffusers_text_conditioner_without_prefix();
