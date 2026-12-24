@@ -112,6 +112,7 @@ impl Draw<'_, '_> {
             doc: Arc::clone(&self.doc), local: self.local.clone(),
             near_end: scroll + 5.0 * h >= max, anchor: None, scroll_anchor: None, expansion: None, sidebar: false,
             sources: self.page.view.data.values().cloned().collect(),
+            viewport_bottom: 0.0,
         };
         let ready = !state.composing && state.due.is_none() && !self.page.invokes_disabled() && !self.page.obscured;
         let can_select = ready && cache.is_some_and(|page| page.can_select(&plan));

@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet, HashSet}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, sync::Arc};
 use serde::Deserialize;
 use crate::tokens::RectExt;
 use vf_harness_proto::view::ListLayout;
@@ -17,6 +17,7 @@ pub(crate) struct QueryPlan {
     pub doc: Arc<Value>,
     pub local: Value,
     pub near_end: bool,
+    pub viewport_bottom: f32,
     pub anchor: Option<(String, f32)>,
     pub scroll_anchor: Option<(f32, f32, f32)>,
     pub expansion: Option<(String, f32)>,
@@ -34,6 +35,7 @@ pub(crate) struct QueryPage {
     selection_anchor: Option<String>,
     plan: Option<QueryPlan>,
     origin_y: Option<f32>,
+    pub(crate) anchor_min_height: Option<f32>,
     dirty: bool,
     pub failed: Option<bool>,
     retry: bool,
@@ -54,7 +56,11 @@ pub(crate) struct QueryPage {
 
 /// The selected keys in list order, with a set for lookups. A key on a page that is not loaded keeps its place.
 #[derive(Default)]
-pub(crate) struct Selected { keys: Vec<String>, set: HashSet<String> }
+pub(crate) struct Selected {
+    keys: Vec<String>,
+    set: HashSet<String>,
+    items: HashMap<String, Value>,
+}
 
 impl std::ops::Deref for Selected {
     type Target = [String];
@@ -69,6 +75,7 @@ impl Selected {
     fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.keys.retain(|key| keep(key));
         self.set.retain(|key| keep(key));
+        self.items.retain(|key, _| keep(key));
     }
 }
 
@@ -88,6 +95,11 @@ impl QueryEntry {
 impl QueryPage {
     pub(crate) fn selection_id(&self) -> Option<&str> {
         self.plan.as_ref()?.selection_id.as_deref()
+    }
+
+    pub(crate) fn selected_item(&self, key: &str) -> Option<&Value> {
+        self.indices.get(key).and_then(|&i| self.entries[i].item.as_ref())
+            .or_else(|| self.selected.items.get(key))
     }
 
     pub(super) fn invalidate_media(&mut self) {
@@ -145,9 +157,15 @@ impl QueryPage {
     }
 
     fn select(&mut self, keys: impl IntoIterator<Item = String>) {
-        let Selected { keys: selected, set } = &mut self.selected;
+        let Selected { keys: selected, set, items } = &mut self.selected;
         let at = selected.iter().rposition(|key| self.indices.contains_key(key)).map_or(0, |i| i + 1);
-        selected.splice(at..at, keys.into_iter().filter(|key| set.insert(key.clone())));
+        selected.splice(at..at, keys.into_iter().filter(|key| {
+            if !set.insert(key.clone()) { return false; }
+            if let Some(item) = self.indices.get(key).and_then(|&i| self.entries[i].item.as_ref()) {
+                items.insert(key.clone(), item.clone());
+            }
+            true
+        }));
         self.order_selected();
     }
 
@@ -232,6 +250,17 @@ impl QueryPage {
         self.cursor = reply.next_cursor.filter(|cursor| !append || self.cursor.as_ref() != Some(cursor));
         self.empty_pages = if self.indices.len() > loaded + pinned_rows { 0 } else { self.empty_pages.saturating_add(1) };
         self.order_selected();
+        for key in &self.selected.keys {
+            if let Some(item) = self.indices.get(key).and_then(|&i| self.entries[i].item.as_ref()) {
+                self.selected.items.insert(key.clone(), item.clone());
+            }
+        }
+        if self.cursor.is_none() {
+            self.anchor_min_height = None;
+            if self.collapsed.is_empty() {
+                self.selected.retain(|key| self.indices.contains_key(key));
+            }
+        }
     }
 }
 
@@ -343,7 +372,10 @@ impl VfWebApp {
                     && cache.empty_pages < MAX_EMPTY_PAGES;
             if send {
                 cache.failed = None;
-                if append { self.needs_rerender = true; } else { cache.empty_pages = 0; }
+                if append { self.needs_rerender = true; } else {
+                    cache.empty_pages = 0;
+                    cache.anchor_min_height = None;
+                }
                 let request = self.state.next_op_id();
                 let mut args = plan.args.clone();
                 if append { args["cursor"] = json!(cache.cursor); }
@@ -352,6 +384,9 @@ impl VfWebApp {
                 self.frame_intents.push(ClientIntent::PluginQuery {
                     session_uid: address.0.clone(), plugin_id: plugin_id.clone(), request, tool: plan.tool.clone(), args,
                 });
+            }
+            if let Some(height) = &mut cache.anchor_min_height {
+                *height = height.min(plan.viewport_bottom);
             }
             cache.plan = Some(plan);
         }
@@ -391,8 +426,11 @@ impl VfWebApp {
                 .filter(|at| *at < index).map(|_| *height)).unwrap_or_default();
             let new_top = plan.media.and_then(|media| cache.media_cells(media).face(*index))
                 .map_or_else(|| cache.entries[*index].top + extra, |face| face.y);
+            cache.anchor_min_height = cache.cursor.as_ref()
+                .map(|_| (new_top + (plan.viewport_bottom - old_top)).max(0.0));
             self.scroll_query_by(plan.sidebar, new_top - old_top);
         }
+        self.reset_empty_selection(&plan.id);
         self.needs_rerender = true;
     }
 
@@ -754,7 +792,7 @@ fn plugin_query_groups_follow_reply_order_across_pinned_items_and_pages() {
     let plan = QueryPlan {
         id: "catalog".into(), tool: "lookup".into(), args: json!({}), height: 32.0, media: None,
         key: None, selection_id: None, group_by: Some("$item.group".into()), doc: Arc::new(Value::Null), local: Value::Null,
-        near_end: false, anchor: None, scroll_anchor: None, expansion: None, sidebar: false, sources: Vec::new(),
+        near_end: false, viewport_bottom: 0.0, anchor: None, scroll_anchor: None, expansion: None, sidebar: false, sources: Vec::new(),
     };
     let mut page = QueryPage { collapsed: BTreeSet::from(["B".into(), "D".into()]), ..Default::default() };
     let groups = json!([{"group":"A","count":2},{"group":"B","count":3},{"group":"C","count":2},{"group":"D","count":2}]);
@@ -862,8 +900,9 @@ fn plugin_query_pages_are_windowed_and_late_replies_stay_discarded() {
     let old_top = app.plugin_views.queries["s0/0"].plan.as_ref().unwrap().anchor.as_ref().unwrap().1;
     let before = old_top - app.global.scroll;
     let fresh_items: Vec<_> = std::iter::once(json!({"id":anchor,"name":"Kept","group":"Group"}))
+        .chain([json!({"id":"item-0","name":"Row 0","group":"Group"})])
         .chain((0..40).map(|i| json!({"id":format!("fresh-{i}"),"name":"New","group":"Group"}))).collect();
-    reply(&mut app, &fresh, 200, json!({"content":{"items":fresh_items,"total":41}}));
+    reply(&mut app, &fresh, 200, json!({"content":{"items":fresh_items,"total":42}}));
     let refreshed = &app.plugin_views.queries["s0/0"];
     assert_eq!(refreshed.entries[refreshed.indices[anchor]].top - app.global.scroll, before);
     app.queue_plugin_patch(serde_json::from_value(json!({"plugin_id":"catalog","task_receipts":[{"task_id":"t1","tool_name":"studio.generate","status":"done","created_ms":1,"summary":{},"attachments":[]}]})).unwrap());
@@ -1508,6 +1547,10 @@ fn gallery_progress_keeps_the_deep_anchor_and_compare_until_filters_change() {
     move_to_row(&mut app, KEY);
     for key in ["#151", "#150"] { app.toggle_query_selection(&format!("{GALLERY}/row/{key}")); }
     render(&mut app);
+    app.toggle_query_selection(&format!("{GALLERY}/row/#150"));
+    assert!(!app.plugin_views.queries[GALLERY].selected.items.contains_key("#150"),
+        "deselecting a row releases its snapshot");
+    app.toggle_query_selection(&format!("{GALLERY}/row/#150"));
     let compare = |app: &mut VfWebApp| {
         app.handle_hit_action("view:button", &format!("{GALLERY}/selection/0"), &mut Vec::new());
         render(app);
@@ -1533,6 +1576,8 @@ fn gallery_progress_keeps_the_deep_anchor_and_compare_until_filters_change() {
         panic!("anchor offscreen at {} viewport {:?}, visible {hits:?}",
             app.global.scroll, app.page_frame.collection_viewports[GALLERY]);
     });
+    let batch_top = |scene: &SceneFrame| target(scene, "view:query_clear", GALLERY).unwrap().y;
+    let batch_before = batch_top(&initial);
     let address = instance(PLUGIN, "gallery", None);
     for step in 1..=30 {
         let tasks = json!([task(step)]);
@@ -1570,12 +1615,50 @@ fn gallery_progress_keeps_the_deep_anchor_and_compare_until_filters_change() {
     assert_eq!(args["anchor_item_key"], KEY);
     let refreshed: Vec<_> = [image(203), image(202)].into_iter().chain(items).collect();
     assert_eq!(refreshed[52]["key"], KEY);
-    app.query_reply(&request, 200, &json!({"items":refreshed,"total":refreshed.len()}));
+    assert_eq!(refreshed[53]["key"], "#150");
+    app.query_reply(&request, 200, &json!({"items":refreshed[..53],"total":53,"next_cursor":"after-151"}));
     let (scene, queries) = render(&mut app);
-    assert!(queries.is_empty());
     assert_eq!(app.plugin_views.queries[GALLERY].selected.len(), 2);
     assert_eq!(app.state.local_states[&address]["compare_gallery"], true);
-    assert!((row_top(&scene).expect("the deep anchor is visible after completion") - before).abs() <= 1.0);
+    assert_eq!(
+        app.page_frame.stages.values().filter(|stage| stage.rect.h > 0.0 && stage.cells.len() == 2).count(),
+        1, "Compare needs both images while the second page is unloaded",
+    );
+    let batch = app.page_frame.actions.iter()
+        .find(|action| action.id.starts_with(&format!("{GALLERY}/selection/")))
+        .and_then(|action| action.item.as_ref()).expect("the selection bar binds the batch");
+    assert_eq!(batch["hashes"], json!([image(151)["hash"], image(150)["hash"]]),
+        "the batch includes the selected image on the unloaded page");
+    assert!((row_top(&scene).expect("the deep anchor is visible on the first page") - before).abs() <= 1.0);
+    assert!((batch_top(&scene) - batch_before).abs() <= 1.0, "the first page keeps the batch bar at the bottom");
+    let [(request, args)] = queries.try_into().unwrap();
+    assert_eq!(args["cursor"], "after-151");
+    assert_eq!(app.plugin_views.queries[GALLERY].pending, Some((request.clone(), true)));
+    let (in_flight, queries) = render(&mut app);
+    assert!(queries.is_empty());
+    assert!((row_top(&in_flight).unwrap() - before).abs() <= 1.0, "the in-flight frame keeps the anchor");
+    assert!((batch_top(&in_flight) - batch_before).abs() <= 1.0);
+    app.query_reply(&request, 200, &json!({"items":refreshed[53..],"total":72}));
+    let (scene, queries) = render(&mut app);
+    assert!(queries.is_empty());
+    let page = &app.plugin_views.queries[GALLERY];
+    assert_eq!(page.entries.iter().filter(|entry| entry.item.is_some()).count(), 72);
+    assert_eq!(page.indices.len(), 72);
+    assert!((row_top(&scene).expect("the deep anchor is visible after append") - before).abs() <= 1.0);
+
+    app.plugin_views.queries.get_mut(GALLERY).unwrap().invalidate_media();
+    let [(request, args)] = render(&mut app).1.try_into().unwrap();
+    assert_eq!(args["anchor_item_key"], KEY);
+    app.query_reply(&request, 200, &json!({"items":refreshed[..53],"total":53,"next_cursor":"after-151"}));
+    let [(request, _)] = render(&mut app).1.try_into().unwrap();
+    let reserve = app.plugin_views.queries[GALLERY].anchor_min_height.unwrap();
+    let user_scroll = app.global.scroll - 100.0;
+    app.global.scroll = user_scroll;
+    assert!(render(&mut app).1.is_empty());
+    let shrunk = app.plugin_views.queries[GALLERY].anchor_min_height.unwrap();
+    assert!((reserve - shrunk - 100.0).abs() <= 1.0);
+    app.query_reply(&request, 200, &json!({"items":refreshed[53..],"total":72}));
+    assert_eq!(app.global.scroll, user_scroll, "append preserves user scroll between pages");
 
     progress(&mut app, json!([task(1)]));
     app.global.scroll = app.global.max_scroll;
@@ -1584,6 +1667,43 @@ fn gallery_progress_keeps_the_deep_anchor_and_compare_until_filters_change() {
     progress(&mut app, json!([]));
     assert!(app.global.max_scroll < running_max);
     assert_eq!(app.global.scroll, app.global.max_scroll, "removing progress keeps the bottom pinned");
+
+    app.plugin_views.queries.get_mut(GALLERY).unwrap().invalidate_media();
+    let [(request, _)] = render(&mut app).1.try_into().unwrap();
+    let remaining: Vec<_> = refreshed.iter().filter(|item| item["key"] != "#150").collect();
+    app.query_reply(&request, 200, &json!({"items":remaining,"total":remaining.len()}));
+    assert!(app.plugin_views.queries[GALLERY].selected_item("#150").is_none(),
+        "the final page releases the missing item's snapshot");
+    app.global.scroll = 0.0;
+    assert!(render(&mut app).1.is_empty());
+    assert!(app.page_frame.stages.is_empty());
+    let batch = app.page_frame.actions.iter()
+        .find(|action| action.id.starts_with(&format!("{GALLERY}/selection/")))
+        .and_then(|action| action.item.as_ref()).expect("the selection bar binds surviving images");
+    assert_eq!(batch["keys"], json!(["#151"]));
+    assert_eq!(batch["hashes"], json!([image(151)["hash"]]));
+    assert!(app.escape_query_layer(&mut Vec::new()));
+    let page = &app.plugin_views.queries[GALLERY];
+    assert!(page.selected.is_empty());
+    assert!(page.selected.items.is_empty(), "clearing the selection releases its snapshots");
+    assert_eq!(app.state.local_states[&address]["compare_gallery"], false);
+    assert!(render(&mut app).1.is_empty());
+
+    for key in ["#152", "#153"] { app.toggle_query_selection(&format!("{GALLERY}/row/{key}")); }
+    render(&mut app);
+    compare(&mut app);
+    assert_eq!(app.state.local_states[&address]["compare_gallery"], true);
+
+    app.plugin_views.queries.get_mut(GALLERY).unwrap().invalidate_media();
+    let [(request, _)] = render(&mut app).1.try_into().unwrap();
+    app.query_reply(&request, 200, &json!({"items":[],"total":0}));
+    let page = &app.plugin_views.queries[GALLERY];
+    assert!(page.selected.is_empty());
+    assert!(page.selected.items.is_empty());
+    assert_eq!(app.state.local_states[&address]["compare_gallery"], false);
+    let (scene, queries) = render(&mut app);
+    assert!(queries.is_empty());
+    assert!(!shows(&scene, "2 selected"));
 
     app.state.set_local_value(&address, "kept", json!("kept"));
     let [(request, args)] = render(&mut app).1.try_into().unwrap();

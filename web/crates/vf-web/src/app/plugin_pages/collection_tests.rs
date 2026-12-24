@@ -436,9 +436,9 @@ fn escape_clears_selection_when_refresh_leaves_one_available_image() {
     click(&mut app, SIZE, "view:button", "s0/0/selection/0");
     assert_eq!(local(&app, "show"), true);
     refresh(&mut app);
-    answer(&mut app, SIZE, json!({"items":rows([0]),"total":2,"next_cursor":"next"}));
+    answer(&mut app, SIZE, json!({"items":rows([0]),"total":1}));
     frame(&mut app, SIZE);
-    assert_eq!(selected(&app), ["r0", "r1"]);
+    assert_eq!(selected(&app), ["r0"]);
     app.global.scroll = 12.0;
     app.page_interaction.local_scroll = Some(crate::view_renderer::LocalScroll {
         instance: ADDRESS.into(), key:"show".into(), before: [80.0, 0.0], landed: Some((false, 12.0)),
@@ -448,6 +448,26 @@ fn escape_clears_selection_when_refresh_leaves_one_available_image() {
     assert_eq!(local(&app, "show"), false);
     assert_eq!(app.global.scroll, 12.0);
     assert!(app.page_interaction.local_scroll.is_none());
+}
+
+#[test]
+fn escape_closes_compare_before_clearing_a_selection_across_pages() {
+    let mut app = loaded(json!({"selection_bar":[{
+        "kind":"button","label":"Batch","selected":"$local.show == true && len($item.hashes) >= 2",
+        "action":{"kind":"set_local","key":"show","value":"!$local.show"}
+    }]}), false, SIZE, rows([0, 1]));
+    for key in ["r0", "r1"] { app.toggle_query_selection(&format!("s0/0/row/{key}")); }
+    click(&mut app, SIZE, "view:button", "s0/0/selection/0");
+    assert_eq!(local(&app, "show"), true);
+    refresh(&mut app);
+    answer(&mut app, SIZE, json!({"items":rows([0]),"total":2,"next_cursor":"next"}));
+    frame(&mut app, SIZE);
+    assert!(app.escape_query_layer(&mut Vec::new()));
+    assert_eq!(local(&app, "show"), false);
+    assert_eq!(selected(&app), ["r0", "r1"]);
+    frame(&mut app, SIZE);
+    assert!(app.escape_query_layer(&mut Vec::new()));
+    assert!(selected(&app).is_empty());
 }
 
 #[test]

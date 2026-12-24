@@ -147,7 +147,7 @@ impl Draw<'_, '_> {
         let data = self.value(images_expr, item);
         let descriptor = |row: &Value| row["hash"].as_str().map(str::trim).is_some_and(|hash| !hash.is_empty());
         let mut images: Vec<_> = selection_list.as_deref().and_then(|id| self.queries?.values().find(|page| page.selection_id() == Some(id))).into_iter()
-            .flat_map(|page| page.selected.iter().filter_map(|key| page.entries[*page.indices.get(key)?].item.as_ref()))
+            .flat_map(|page| page.selected.iter().filter_map(|key| page.selected_item(key)))
             .filter(|row| descriptor(row)).take(4).collect();
         let compares = images.len() >= 2;
         if !compares {

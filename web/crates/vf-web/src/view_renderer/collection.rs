@@ -32,7 +32,7 @@ impl Draw<'_, '_> {
             id: id.into(), tool: query.tool.clone(), args, height: row, key: key.clone(), selection_id: selection_id.clone(),
             group_by: group_by.clone().or_else(|| collapsible_groups.then(|| "$item.group".into())),
             doc: Arc::clone(&self.doc), local: self.local.clone(),
-            near_end: false, anchor: None, scroll_anchor: None, expansion: None, sidebar: self.query_sidebar,
+            near_end: false, viewport_bottom: (bounds.bottom() - rect.y).max(0.0), anchor: None, scroll_anchor: None, expansion: None, sidebar: self.query_sidebar,
             media: layout.is_media().then_some((*layout, rect.w.max(1.0))),
             sources: self.page.view.data.values().cloned().collect(),
         };
@@ -50,7 +50,7 @@ impl Draw<'_, '_> {
         let selected = cache.selected.len();
         let selectable = !selection_bar.is_empty() || selection_id.is_some();
         let batch = (selected > 0 && !selection_bar.is_empty()).then(|| {
-            let hashes: Vec<_> = cache.selected.iter().filter_map(|key| cache.entries[*cache.indices.get(key)?].item.as_ref()?["hash"].as_str())
+            let hashes: Vec<_> = cache.selected.iter().filter_map(|key| cache.selected_item(key)?["hash"].as_str())
                 .filter(|hash| !hash.trim().is_empty()).collect();
             json!({"keys":cache.selected[..], "hashes":hashes})
         });
@@ -84,7 +84,9 @@ impl Draw<'_, '_> {
         let offset = |i: usize| cache.entries[i].top + if expanded.is_some_and(|at| i > at) { extra } else { 0.0 };
         let limit = rect.y + height + extra;
         let more = if cache.loading_more() && !self.page.invokes_disabled() { NOTE_H } else { 0.0 };
-        let full = Rect { h: height + extra + more + reserve, ..rect }.intersect(bounds);
+        let natural = height + extra + more + reserve;
+        let reserved = natural.max(cache.anchor_min_height.unwrap_or(0.0));
+        let full = Rect { h: natural, ..rect }.intersect(bounds);
         let clip = Rect { h: (full.h - reserve).max(0.0), ..full };
         let first = if plan.group_by.is_none() && expanded.is_none() { ((top / row) as usize).min(cache.entries.len()) }
             else { cache.entries.partition_point(|entry| {
@@ -140,12 +142,14 @@ impl Draw<'_, '_> {
         if let Some(note) = note.filter(|_| full.h >= NOTE_H) {
             self.collection_note(Rect { y: full.bottom() - NOTE_H - batch_height.min(full.h - NOTE_H), h: NOTE_H, ..rect }, id, note);
         }
-        if batch.is_some() && full.h >= reserve { self.selection_bar(full, id, selected, controls, batch.as_ref(), can_select); }
+        let batch_bounds = Rect { h: reserved, ..rect }.intersect(bounds);
+        if batch.is_some() && batch_bounds.h >= reserve {
+            self.selection_bar(batch_bounds, id, selected, controls, batch.as_ref(), can_select);
+        }
         plan.near_end = limit - bounds.bottom() <= 5.0 * row && rect.y < bounds.bottom();
         if !self.page.invokes_disabled() && !self.page.interaction.edit_composing { self.frame.queries.push(plan); }
         self.frame.collection_viewports.insert(id.to_owned(), (clip, rect.y, row, expanded, extra));
-        if blank { rect.h.max(reserve) }
-        else { height + extra + more + reserve }
+        if blank { rect.h.max(reserve).max(reserved) } else { reserved }
     }
 
     /// Fills a list without rows and returns whether it drew something: that a search runs, or that nothing matched.
@@ -346,7 +350,9 @@ impl Draw<'_, '_> {
         let cells = cache.media_cells(plan.media.unwrap());
         let more = if cache.loading_more() && !self.page.invokes_disabled() { NOTE_H } else { 0.0 };
         let height = if horizontal { cells.band } else { cells.extent + more };
-        let full = Rect { h: height + reserve, ..rect }.intersect(self.body);
+        let natural = height + reserve;
+        let reserved = if horizontal { natural } else { natural.max(cache.anchor_min_height.unwrap_or(0.0)) };
+        let full = Rect { h: natural, ..rect }.intersect(self.body);
         let clip = Rect { h: (full.h - reserve).max(0.0), ..full };
         let max = (cells.extent + 2.0 * more - rect.w).max(0.0);
         let scroll = self.page.interaction.strip_offsets.get(id).copied().unwrap_or(0.0).min(max);
@@ -386,13 +392,16 @@ impl Draw<'_, '_> {
         let blank = self.collection_blank(cache, rect, empty.as_deref());
         if full.h >= reserve {
             if let Some(note) = collection_note(cache) { self.collection_note(Rect { y: full.bottom() - reserve, h: NOTE_H, ..rect }, id, note); }
-            if batch.is_some() { self.selection_bar(full, id, cache.selected.len(), controls, batch, enabled); }
+        }
+        let batch_bounds = Rect { h: reserved, ..rect }.intersect(self.body);
+        if batch.is_some() && batch_bounds.h >= reserve {
+            self.selection_bar(batch_bounds, id, cache.selected.len(), controls, batch, enabled);
         }
         if horizontal { self.frame.strips.push((id.into(), clip, scroll, max)); }
         self.frame.collection_viewports.insert(id.into(), (clip, rect.y, 0.0, None, 0.0));
         plan.near_end = if cells.faces.is_empty() { rect.y < self.body.bottom() } else { clip.w > 0.0 && clip.h > 0.0 && cells.extent - end <= cells.band };
         if !self.page.invokes_disabled() && !self.page.interaction.edit_composing { self.frame.queries.push(plan); }
-        if blank { (height + reserve).max(rect.h) } else { height + reserve }
+        if blank { reserved.max(rect.h) } else { reserved }
     }
 
     fn media_cell(&mut self, face: Rect, key: &str, item: &Value, template: Option<&ViewNode>, selectable: bool, selected: bool, enabled: bool) {
