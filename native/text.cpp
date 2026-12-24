@@ -6364,6 +6364,18 @@ void prewarm_qwen27_decode(const Model& model) {
             roots.push_back(q);
             roots.push_back(k);
         }
+        // An append updates the KV buffer in place, or copies it first while a finished step still
+        // holds it. MLX copies buffers below 64 rows, which only a short context limit allocates,
+        // with another pipeline. Hold a scratch buffer of each kind to build both.
+        const auto kv_row = mx::zeros({qwen35::kv_heads, 1, qwen35::head_dim}, mx::bfloat16);
+        for (const int limit : {0, 32}) {
+            std::optional<Array> cache;
+            qwen35::append_kv(cache, kv_row, 0, limit);
+            mx::eval(*cache);
+            const Array held = *cache;
+            qwen35::append_kv(cache, kv_row, 1, limit);
+            mx::eval(*cache);
+        }
         if (model.mtp_requested) {
             // One lane folds an accepted pair with the stock two-row projections.
             for (const auto* leaf : {".fc", ".layers.0.self_attn.k_proj", ".layers.0.self_attn.v_proj"}) {

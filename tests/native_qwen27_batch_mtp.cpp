@@ -482,6 +482,48 @@ void require_no_pipeline(const std::string& description) {
     require(built.empty(), description + " built a Metal pipeline");
 }
 
+// Keep the KV buffers of the first lanes alive across a step. The step then copies each buffer
+// before its append, as it does when a finished command buffer has not released it yet.
+std::vector<Array> hold_kv(const Run& run, size_t width) {
+    std::vector<Array> held;
+    const auto hold = [&](const vf::qwen35::Cache& cache) {
+        if (cache.keys) {
+            held.push_back(*cache.keys);
+            held.push_back(*cache.values);
+        }
+    };
+    for (size_t n = 0; n < width; ++n) {
+        const auto& session = *run.sessions[n];
+        for (const auto& layer : session.layers) {
+            hold(layer.dense);
+        }
+        if (session.mtp) {
+            hold(session.mtp->kv);
+        }
+    }
+    require(!held.empty(), "a lane must hold KV buffers");
+    return held;
+}
+
+// Call after the decode prewarm and before any step, which could build a copy pipeline by chance.
+void check_held_append() {
+    using namespace vf::qwen35;
+    const auto block = mx::ones({kv_heads, 2, head_dim}, mx::bfloat16);
+    mx::eval(block);
+    // A context limit below 64 rows allocates a buffer that MLX copies with another pipeline.
+    for (const int limit : {0, 32}) {
+        std::optional<Array> cache;
+        append_kv(cache, block, 0, limit);
+        mx::eval(*cache);
+        pipeline_counter::take();
+        const Array held = *cache;
+        append_kv(cache, block, 2, limit);
+        mx::eval(*cache);
+        require(cache->buffer().ptr() != held.buffer().ptr(), "a held KV buffer must be copied");
+        require_no_pipeline("the append to a held KV buffer of " + std::to_string(held.shape(1)) + " rows");
+    }
+}
+
 // The plan of a batch and the plan of a single lane.
 struct TailPlan {
     std::string name;
@@ -525,6 +567,7 @@ void check_narrow_tail(const vf::Model& model, const TailPlan& plan) {
             const auto next = probe.steps[n].tokens[0];
             drafts[n] = n < accepted ? next : (next + 1) % vocab;
         }
+        const auto held = lanes < width ? hold_kv(run, lanes) : std::vector<Array>{};
         tail_step(run, drafts, plan);
         history.push_back(drafts);
         for (size_t n = 0; n < lanes; ++n) {
@@ -549,6 +592,7 @@ void check_narrow_tail(const vf::Model& model, const TailPlan& plan) {
     auto& last = run.lanes.front();
     const auto pos = positions(last.position, 1);
     uint32_t next = 0;
+    const auto held = hold_kv(run, 1);
     check(vf_text_decode_p(last.session, &last.tok0, pos.data(), 1, nullptr, 0, nullptr, vocab, &next,
                            plan.lane, nullptr, error, sizeof error));
     require_no_pipeline(plan.name + " W=1 single-row decode");
@@ -576,6 +620,7 @@ void check_narrow_tail_pipelines() {
     require(statistics() == before, "the second decode prewarm changed request statistics");
     require_no_pipeline("the second decode prewarm");
     require(mx::get_active_memory() <= active, "decode prewarm kept scratch arrays");
+    check_held_append();
 
     // Run NAX first, so the exact steps cannot build a pipeline that one NAX lane is missing.
     if (vf::nax_verify_qmv::available()) {
@@ -595,6 +640,7 @@ void check_narrow_decode_pipelines() {
     fixture.mix_formats();
     vf::prewarm_qwen27_decode(fixture.model);
     mx::synchronize();
+    check_held_append();
     Run run(fixture.model, 4, false, 15, false, 2048, false);
     const auto decode = [&](size_t width) {
         std::vector<uint32_t> next(width);
@@ -619,6 +665,7 @@ void check_narrow_decode_pipelines() {
     decode(4);
     require(!pipeline_counter::take().empty(), "the pipeline counter saw no pipeline");
     for (const size_t width : {3, 2, 1}) {
+        const auto held = hold_kv(run, width);
         decode(width);
         require_no_pipeline("W=" + std::to_string(width) + " decode without MTP");
     }
