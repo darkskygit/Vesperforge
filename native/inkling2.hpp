@@ -90,8 +90,8 @@ Array forward_prefill_multimodal(const Inkling2Model& model,
                                  int remaining_after = 0,
                                  bool want_readout = true);
 
-// Compile the decode kernels whose choice depends on the lane, row or page count, so a batch that
-// narrows after load builds no Metal pipeline.
+// Compile the decode kernels whose choice depends on the lane, row or page count, and the copies of
+// held KV buffers, so a batch that narrows after load builds no Metal pipeline.
 void prewarm_decode(const Inkling2Model& model);
 
 // Share embedding, norms, BlockAttnRes, MessageController, MoE and readout across ragged lanes.

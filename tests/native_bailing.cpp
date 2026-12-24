@@ -3780,7 +3780,10 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     cfg.qk_rope_dim = 64;
     cfg.v_head_dim = 128;
     cfg.mrope_section = {8, 12, 12};
-    cfg.kv_page_rows = 32;
+    // The context ends in a 32-row page, which MLX copies with its small-array pipeline.
+    constexpr int short_page_rows = 32;
+    cfg.kv_page_rows = kDefaultKvPageRows;
+    cfg.max_position_embeddings = kDefaultKvPageRows + short_page_rows;
     cfg.num_nextn_layers = draft ? 1 : 0;
     std::vector<BailingModel> models;
     for (const bool affine_experts : {false, true}) {
@@ -3799,12 +3802,56 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     const auto collect = [&](const std::string& step) {
         for (const auto& name : pipeline_counter::take()) built.push_back(step + " built " + name);
     };
+    // A snapshot or an unfinished step can hold a latent page, so the next append copies it.
+    const auto append_to_held = [&](const std::string& label, PagedLatentKvPool pool) {
+        const Array c_kv = mx::ones({1, cfg.kv_lora_rank}, mx::bfloat16);
+        const Array k_pe = mx::ones({1, cfg.qk_rope_dim}, mx::bfloat16);
+        const auto append = [&] {
+            std::vector<Array> roots;
+            const int start = pool.length();
+            pool.append(c_kv, k_pe);
+            pool.retain_append_roots(start, roots);
+            mx::eval(roots);
+            return roots.at(0);
+        };
+        append();
+        (void)pipeline_counter::take();
+        const PagedLatentKvPool held = pool;
+        std::vector<Array> shared;
+        held.retain_append_roots(held.length() - 1, shared);
+        const Array copied = append();
+        check(copied.data<void>() != shared.at(0).data<void>(), "an append to a held page must copy it");
+        collect("append to a held " + label);
+    };
+    for (const int rows : {kDefaultKvPageRows, short_page_rows}) {
+        for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            append_to_held(std::to_string(rows) + "-row page " + (mode == LatentKvMode::bf16 ? "bf16" : "q8"),
+                           PagedLatentKvPool(cfg.kv_lora_rank, cfg.qk_rope_dim, rows, rows, mode));
+        }
+    }
+
     bool counted = false;
     // One page, several pages, more pages than one dispatch binds, and mixed lengths where the
     // longest lane finishes first.
     const std::vector<std::array<int, 4>> contexts{
         {40, 35, 30, 25}, {130, 120, 110, 100}, {760, 750, 740, 730}, {40, 100, 300, 760}};
-    for (const auto plan : {vf::precision::c_bailing_prefill, vf::precision::exact}) {
+    // Production pages run first, because short pages split a context over several pages.
+    struct Case {
+        LatentKvMode mode;
+        int page_rows;
+        vf::precision::Plan plan;
+    };
+    std::vector<Case> cases;
+    for (const int page_rows : {kDefaultKvPageRows, short_page_rows}) {
+        for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            for (const auto plan : {vf::precision::c_bailing_prefill, vf::precision::exact}) {
+                cases.push_back({mode, page_rows, plan});
+            }
+        }
+    }
+    for (const auto& [mode, page_rows, plan] : cases) {
+        cfg.kv_page_rows = page_rows;
+        for (auto& model : models) model.config.kv_page_rows = page_rows;
         for (size_t run = 0; run < 2 * contexts.size(); ++run) {
             const auto& model = models[run / contexts.size()];
             const auto& lengths = contexts[run % contexts.size()];
@@ -3817,7 +3864,7 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
                     prompt[j] = static_cast<int32_t>((11 * i + 5 * j) % static_cast<size_t>(cfg.vocab_size));
                 }
                 prompts.push_back(std::move(prompt));
-                sessions.emplace_back(cfg, LatentKvMode::bf16);
+                sessions.emplace_back(cfg, mode);
                 sessions.back().mtp_enabled = draft;
             }
             // One shared prefill builds none of the pipelines that only a single lane needs.
@@ -3885,10 +3932,16 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
             steps(4);
             counted = !pipeline_counter::take().empty() || counted;
             const std::string label = std::string(plan == vf::precision::exact ? " exact" : " auto") +
-                (run < contexts.size() ? " fp8" : " affine") + " at " + std::to_string(lengths[0]) + " rows";
+                (run < contexts.size() ? " fp8" : " affine") + (mode == LatentKvMode::bf16 ? " bf16" : " q8") +
+                " KV in " + std::to_string(page_rows) + "-row pages at " + std::to_string(lengths[0]) + " rows";
             for (const size_t width : {3, 2, 1}) {
                 steps(width);
                 collect("W=" + std::to_string(width) + label);
+                {
+                    const std::vector<BailingSession> held(sessions.begin(), sessions.begin() + static_cast<std::ptrdiff_t>(width));
+                    steps(width);
+                    collect("W=" + std::to_string(width) + " with held KV" + label);
+                }
                 if (draft) {
                     // A lane near its token limit makes the whole batch decode plain rows.
                     decode(width);

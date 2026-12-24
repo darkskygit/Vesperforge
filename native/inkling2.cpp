@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -1338,6 +1339,21 @@ void prewarm_decode(const Inkling2Model& model) {
             roots.push_back(detail::merge_bound_partials({paged, batch[0]}, sink, 1, heads, hd));
         }
         mx::eval(roots);
+
+        // An append copies the whole page or ring when a snapshot or an unfinished step holds it.
+        // MLX copies buffers below 65536 elements with another pipeline, so cap the rows of each
+        // capacity that a session allocates at the first count that reaches 65536. `held` must
+        // outlive the evaluation, or the update runs in place.
+        const int limit = cfg.max_position_embeddings;
+        const int cap = 65535 / (kv_heads * hd) + 1;
+        const std::set<int> held_rows{
+            std::min({cfg.kv_page_rows, limit, cap}), std::min(limit % cfg.kv_page_rows, cap),
+            std::min(cfg.swa_ring_capacity(), cap), std::min(kMtpLongWindow + cfg.swa_ring_slack, cap)};
+        for (const int rows : held_rows) {
+            if (rows < 2) continue;
+            const Array held = mx::zeros({rows, kv_heads, hd}, mx::bfloat16);
+            mx::eval(mx::slice_update(held, kv, {0, 0, 0}, {1, kv_heads, hd}));
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Inkling2 decode prewarm failed: %s\n", error.what());
     }

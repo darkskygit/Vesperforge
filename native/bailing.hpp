@@ -72,8 +72,8 @@ struct BailingModel {
     void validate() const;
 };
 
-// Compile at load the decode pipeline that only a single lane needs, so a batch that narrows
-// to one lane builds none.
+// Compile at load the decode pipeline that only a single lane needs and the copies of held KV
+// pages, so a batch that narrows to one lane builds none.
 void prewarm_decode(const BailingModel& model);
 
 // Prefill a single session over tokens[0..S-1].

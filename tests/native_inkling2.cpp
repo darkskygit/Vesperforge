@@ -4956,6 +4956,8 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     cfg.rel_extent = 64;
     cfg.kv_page_rows = 256;
     cfg.has_mtp = draft;
+    // The last page of the context keeps 32 rows, which MLX copies with its small-array pipeline.
+    cfg.max_position_embeddings = 16384 + 32;
     const Inkling2Model model = build_synthetic_model(cfg, 2101);
     const auto statistics = [] {
         return std::tuple{dense_linear_wide_calls, qkv_r_prep_1p_calls.load(), kv_prep_1p_calls.load(),
@@ -4969,6 +4971,42 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
     const auto collect = [&](const std::string& step) {
         for (const auto& name : pipeline_counter::take()) built.push_back(step + " built " + name);
     };
+    // A snapshot or an unfinished step can hold a page or a ring, so the next append copies it.
+    const auto append_to_held = [&](const std::string& label, HybridKvSlot slot) {
+        const Array row = mx::ones({1, cfg.num_key_value_heads, cfg.head_dim}, mx::bfloat16);
+        const auto append = [&] {
+            std::vector<Array> roots;
+            const int start = slot.length();
+            slot.append(row, row);
+            slot.retain_roots(start, roots);
+            mx::eval(roots);
+            return roots;
+        };
+        append();
+        (void)pipeline_counter::take();
+        const HybridKvSlot held = slot;
+        std::vector<Array> shared;
+        held.retain_roots(held.length() - 1, shared);
+        const auto copied = append();
+        for (size_t i = 0; i < copied.size(); ++i) {
+            check(copied[i].data<void>() != shared[i].data<void>(), "an append to a held buffer must copy it");
+        }
+        collect("append to a held " + label);
+    };
+    for (const int rows : {cfg.kv_page_rows, kDefaultKvPageRows}) {
+        HybridKvSlot page{.is_global = true, .global_pool = {}, .swa_ring = {}};
+        page.global_pool = PagedKvPool(cfg.num_key_value_heads, cfg.head_dim, rows, rows + 32);
+        append_to_held(std::to_string(rows) + "-row page", page);
+        page.global_pool.ensure_capacity(rows + 1);
+        page.global_pool.set_length(rows);
+        append_to_held("32-row last page", std::move(page));
+    }
+    for (const int window : {cfg.sliding_window_size, kDefaultSwaWindow, kMtpLongWindow}) {
+        HybridKvSlot ring;
+        ring.swa_ring = SwaRingKvCache(cfg.num_key_value_heads, cfg.head_dim, window, cfg.swa_ring_slack);
+        append_to_held(std::to_string(window) + "-row window ring", ring);
+    }
+
     // One split, two pages, many pages, and mixed lengths where the longest lane finishes first.
     const std::vector<std::array<int, 4>> contexts{
         {40, 45, 50, 55}, {290, 300, 310, 320}, {900, 910, 920, 930}, {40, 300, 700, 1200}};
@@ -5035,6 +5073,9 @@ void test_narrowing_batch_builds_no_pipeline(bool draft) {
         for (const size_t width : {3, 2, 1}) {
             steps(width);
             collect("W=" + std::to_string(width) + label);
+            const std::vector<Inkling2Session> held(sessions.begin(), sessions.begin() + static_cast<std::ptrdiff_t>(width));
+            steps(width);
+            collect("W=" + std::to_string(width) + " with held KV" + label);
         }
         // The last lane drafts fewer rows as it nears its token limit.
         for (int drafts = draft ? 6 : 0; drafts > 0; --drafts) {

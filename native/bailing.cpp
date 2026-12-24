@@ -3,6 +3,7 @@
 
 #include <mlx/config.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -581,6 +582,21 @@ void prewarm_decode(const BailingModel& model) {
         mx::eval(kv_a, norm);
         auto [c_kv, k_pe] = mla_kv_prep_fused(kv_a, norm, 0, cfg);
         mx::eval(c_kv, k_pe);
+
+        // An append copies the whole latent page when a snapshot or an unfinished step holds it.
+        // MLX picks the copy pipeline by type and element count, so copy the full page and the
+        // shorter last page of both KV modes. `held` must outlive the evaluation, or the update
+        // runs in place.
+        const int limit = cfg.max_position_embeddings;
+        for (const int rows : {std::min(cfg.kv_page_rows, limit), limit % cfg.kv_page_rows}) {
+            if (rows < 2) continue;
+            for (const auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+                const LatentKvPage page(rows, cfg.kv_lora_rank, cfg.qk_rope_dim, mode);
+                const Array& held = mode == LatentKvMode::bf16 ? page.bf16_latent : page.q8_packed;
+                const int width = held.shape(1);
+                mx::eval(mx::slice_update(held, mx::zeros({1, width}, held.dtype()), {0, 0}, {1, width}));
+            }
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Bailing decode prewarm failed: %s\n", error.what());
     }
