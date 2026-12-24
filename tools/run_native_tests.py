@@ -60,6 +60,8 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
         ([], {}),
         (["narrow-tail"], {}),
         (["narrow-tail"], {"VESPERFORGE_COPY_DRAFT": "0"}),
+        (["inflight-draft"], {}),
+        (["inflight-draft", "--geometry", "80b"], {}),
     ],
     "native_flash_prefill_moe": [
         (["--check-headers"], {}),

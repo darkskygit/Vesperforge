@@ -3804,6 +3804,25 @@ Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Ar
     return draft;
 }
 
+// The K/V and index buffers that a Flash draft appends to. The append copies a whole buffer that an
+// earlier command still holds, 2 GiB for K/V at 1M rows. Watch the buffers before the draft graph is
+// built and wait after, when that command has usually finished.
+struct FlashHeadBuffers {
+    std::vector<std::weak_ptr<Array::Data>> held;
+
+    void watch(const AttentionCache& cache) {
+        for (const auto* bank : {&cache.keys, &cache.values, &cache.index_keys, &cache.index_keys_f32}) {
+            if (*bank) held.push_back((*bank)->data_shared_ptr());
+        }
+    }
+
+    void wait() const {
+        if (std::any_of(held.begin(), held.end(), [](const auto& data) { return data.use_count() > 1; })) {
+            mx::synchronize();
+        }
+    }
+};
+
 // Head drafts for W lanes in one head-layer pass: per lane the fused input and the history
 // fold match `flash_mtp_draft_token` bit for bit, the last row of every lane shares batched
 // attention projections, router and fused MoE, and one W-row output head (using DraftShortlist
@@ -3819,6 +3838,8 @@ Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* con
             throw std::logic_error("Flash MTP head timeline is invalid");
         }
     }
+    FlashHeadBuffers buffers;
+    for (const auto* head : heads) buffers.watch(head->attention);
     const auto attn_hc = layout.layer + ".attn_hyper_connection";
     auto fused_lanes = flash_mtp::fuse_batch(w, layout, embedding_name, hidden, tokens);
     std::vector<Array> history_rows;
@@ -3862,6 +3883,7 @@ Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* con
     const auto readout = hc_v2 ? flash_hc_v2::project(w, layout.mixer, x, false) : std::nullopt;
     auto mixed = readout ? readout->mixed
                          : hc_mix(w, layout.mixer, hc_norm(x, w.get(layout.mixer + ".hc_norm.weight")), true);
+    buffers.wait();
 
     for (int n = 0; n < width; ++n) {
         ++heads[n]->stats.draft_rows;
@@ -3940,10 +3962,13 @@ uint32_t flash_mtp_draft(Session& session, uint32_t token) {
     auto& head = *session.flash_mtp;
     auto shortlist = head.shortlist;
     if (model.flash_mtp->shortlist) shortlist.commit({&token, 1}, head.pending_position + 1);
+    FlashHeadBuffers buffers;
+    buffers.watch(head.attention);
     auto draft = flash_mtp_draft_token(model, head, *head.pending, Array(&token, {1}, mx::uint32), shortlist.tier());
     head.consumed = true;
     std::vector<Array> roots{draft};
     flash_mtp::retain(roots, head);
+    buffers.wait();
     const bool early_ple = ple_detail::early_prefetch_enabled() && !session.stops(token);
     if (early_ple) {
         vf::async_eval(roots);

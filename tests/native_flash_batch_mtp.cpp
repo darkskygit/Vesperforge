@@ -13,6 +13,7 @@
 //   mtp-nonfinite [--layers L] [--ctx N]        non-finite lane rollback and sibling isolation
 //   mtp [--layers L] [--ctx N]                 batched MTP verification == one-lane verification
 //   narrow-tail                                 a shrinking MTP batch builds no Metal pipeline
+//   inflight-draft [--geometry a3b|80b]         a draft keeps head buffers that a running command holds
 //   qsa [--layers L] [--ctx N]                 cross-lane sparse QSA decode == one-lane (kernels + ticks)
 //   seg [--geometry a3b|80b]                   NAX prefill MoE shared-tile route == stock (M5)
 //   qmv [--ticks T]                             row-exact QMV tile shapes: 0-ULP and timing
@@ -2497,6 +2498,142 @@ void run_narrow_tail(const Geo& g) {
     std::puts("   checked widths 4 to 1 for new pipelines");
 }
 
+// Draft while a GPU command that reads the head K/V and index bank still runs. The appends must stay
+// in place. The single drafts run first, and a batch draft then folds an accepted pair per lane.
+void run_inflight_draft(const Geo& g) {
+    constexpr int width = 4, capacity = 4096;
+    using Sessions = std::array<vf::Session*, width>;
+    using Tokens = std::array<uint32_t, width>;
+    trunk_layers = 4;
+    mx::set_cache_limit(size_t{512} << 20);
+    auto* handle = make_model(g, true);
+    const auto& model = *static_cast<vf::Model*>(handle);
+    CHECK(model.flash_mtp->shortlist, "the draft head has no shortlist");
+    Sessions busy{}, idle{};
+    Tokens seeds{};
+    std::vector<float> logits(vf::vocabulary);
+    for (int n = 0; n < width; ++n) {
+        // The single draft of an even lane and the batch draft of an odd lane complete an index block.
+        const auto ids = prompt(2112 + 8 * n + (n % 2 ? 2 : 0), 70 + n);
+        for (auto* sessions : {&busy, &idle}) {
+            void* raw = nullptr;
+            ok(vf_text_session_new_bounded(handle, capacity, &raw, error_buffer, sizeof(error_buffer)), "session");
+            ok(vf_text_mtp_enable(raw, error_buffer, sizeof(error_buffer)), "mtp enable");
+            seeds[n] = prefill(raw, ids, logits);
+            (*sessions)[n] = static_cast<vf::Session*>(raw);
+        }
+    }
+    const auto weight = mx::full({2048, 2048}, 1.0f / 2048, mx::float32);
+    mx::eval(weight);
+
+    const auto buffers = [](std::span<vf::Session* const> sessions) {
+        std::vector<const Array*> out;
+        for (const auto* session : sessions) {
+            const auto& cache = session->flash_mtp->attention;
+            for (const auto* bank : {&cache.keys, &cache.values, &cache.index_keys}) out.push_back(&bank->value());
+        }
+        return out;
+    };
+    const auto pointers = [&](const Sessions& sessions) {
+        std::vector<const void*> out;
+        for (const auto* buffer : buffers(sessions)) out.push_back(buffer->buffer().ptr());
+        return out;
+    };
+    // The reads need the last product, so their command holds the buffers until all the work is done.
+    const auto hold = [&](std::span<vf::Session* const> sessions) {
+        mx::synchronize();
+        const auto held = buffers(sessions);
+        for (const auto* buffer : held) {
+            CHECK(buffer->data_shared_ptr().use_count() == 1, "an idle head buffer has another owner");
+        }
+        auto product = weight;
+        for (int n = 0; n < 256; ++n) product = mx::matmul(product, weight);
+        const auto scale = mx::astype(mx::max(product), mx::bfloat16);
+        auto read = scale;
+        for (const auto* buffer : held) read = read + mx::sum(*buffer * scale);
+        vf::async_eval(read);
+        for (const auto* buffer : held) {
+            CHECK(!read.is_available() && buffer->data_shared_ptr().use_count() > 1,
+                  "a running command must hold every head buffer");
+        }
+    };
+    const auto scope = [&](int lanes) {
+        return vf::call_context(&model, vf::precision::exact, vf::precision::Phase::decode, nullptr, lanes);
+    };
+    // Fold one more row on a copy of each head. Its scores read the rows that the draft appended.
+    const auto next_logits = [&](const vf::Session& session, uint32_t token) {
+        const vf::precision::Scope route(scope(1));
+        auto head = *session.flash_mtp;
+        std::optional<Array> mixed;
+        vf::flash_mtp_draft_token(model, head, *head.pending, Array(&token, {1}, mx::uint32),
+                                  vf::flash_mtp::DraftTier::a, &mixed);
+        return model.weights.linear(mixed.value(), vf::head_name);
+    };
+    const auto compare = [&](const char* name, const std::vector<const void*>& before, const Tokens& actual,
+                             const Tokens& expected) {
+        const auto after = pointers(busy);
+        constexpr std::array banks{"keys", "values", "index keys"};
+        for (size_t i = 0; i < before.size(); ++i) {
+            CHECK(after[i] == before[i], "%s draft copied the held head %s of lane %zu", name, banks[i % 3], i / 3);
+        }
+        for (int n = 0; n < width; ++n) {
+            CHECK(actual[n] == expected[n], "%s draft token of lane %d differs", name, n);
+            check_spec_state(*busy[n], *idle[n]);
+            CHECK(mismatches(next_logits(*busy[n], actual[n]), next_logits(*idle[n], expected[n])) == 0,
+                  "%s draft logits of lane %d differ", name, n);
+        }
+        std::printf("   %s draft: compared head buffers, tokens, state and logits of %d lanes\n", name, width);
+    };
+
+    // The idle sessions draft first and build every pipeline, so a busy draft appends long before the
+    // running command ends.
+    const auto single = [&](const Sessions& sessions, int n) {
+        uint32_t draft = 0;
+        ok(vf_text_mtp_draft(sessions[n], seeds[n], &draft, error_buffer, sizeof(error_buffer)), "draft");
+        return draft;
+    };
+    Tokens expected{}, actual{};
+    for (int n = 0; n < width; ++n) expected[n] = single(idle, n);
+    const auto before_single = pointers(busy);
+    for (int n = 0; n < width; ++n) {
+        hold(std::span(busy).subspan(n, 1));
+        actual[n] = single(busy, n);
+    }
+    compare("single", before_single, actual, expected);
+
+    const auto hidden = normal({2, 4 * g.hidden}, 90, 1.0f);
+    mx::eval(hidden);
+    const auto batch = [&](const Sessions& sessions) {
+        const vf::precision::Scope route(scope(width));
+        std::vector<vf::flash_mtp::State*> heads;
+        std::vector<Array> rows, tokens;
+        for (int n = 0; n < width; ++n) {
+            heads.push_back(&*sessions[n]->flash_mtp);
+            rows.push_back(hidden);
+            const std::array pair{expected[n], seeds[n]};
+            tokens.push_back(Array(pair.data(), {2}, mx::uint32));
+        }
+        const auto drafts = vf::flash_mtp_draft_tokens(model, heads, rows, tokens);
+        std::vector<Array> roots{drafts};
+        for (const auto* head : heads) vf::flash_mtp::retain(roots, *head);
+        mx::eval(std::move(roots));
+        Tokens out{};
+        std::copy_n(drafts.data<uint32_t>(), width, out.begin());
+        return out;
+    };
+    const auto batch_expected = batch(idle);
+    const auto before_batch = pointers(busy);
+    hold(busy);
+    const auto batch_actual = batch(busy);
+    compare("batch", before_batch, batch_actual, batch_expected);
+
+    for (int n = 0; n < width; ++n) {
+        vf_text_session_free(busy[n]);
+        vf_text_session_free(idle[n]);
+    }
+    vf_text_model_free(handle);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2562,6 +2699,8 @@ int main(int argc, char** argv) {
             run_mtp(g, ctx, command == "mtp-mxfp4");
         } else if (command == "narrow-tail") {
             run_narrow_tail(g);
+        } else if (command == "inflight-draft") {
+            run_inflight_draft(g);
         } else if (command == "qmv") {
             run_qmv(ticks);
         }
