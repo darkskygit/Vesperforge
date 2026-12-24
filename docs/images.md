@@ -80,7 +80,7 @@ It selects the projection route and the schedule for that request only.
 | `exact` | TF32/FP32 | `flow_euler` | 50 | Uniform | Reference output |
 | `auto` | BF16 | `flow_euler` | 50 | Uniform | Default |
 | `fast` | BF16 | `unipc` | 30 | Uniform | Fewer steps with a different trajectory |
-| `veryfast` | BF16 | `unipc` | 15 | Beta(0.6, 0.6) | Preview |
+| `veryfast` | BF16 | `unipc` | 15 | Beta(0.6, 0.6) | Fewest steps, with a larger difference from `auto` than `fast` |
 
 The uniform schedule spaces its sigmas evenly before the flow shift. The Beta(0.6, 0.6) schedule takes them from the
 quantiles of that distribution, which places more steps near both ends. Both apply a flow shift of 5. HTTP requests

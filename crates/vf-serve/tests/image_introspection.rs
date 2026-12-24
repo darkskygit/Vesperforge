@@ -236,7 +236,7 @@ async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
                 {"name": "exact", "steps": 50, "sampler": "flow_euler", "preview": false},
                 {"name": "auto", "steps": 50, "sampler": "flow_euler", "preview": false},
                 {"name": "fast", "steps": 30, "sampler": "unipc", "preview": false},
-                {"name": "veryfast", "steps": 15, "sampler": "unipc", "preview": true},
+                {"name": "veryfast", "steps": 15, "sampler": "unipc", "preview": false},
             ]}));
         } else {
             assert_eq!(caps["precision"], Value::Null);

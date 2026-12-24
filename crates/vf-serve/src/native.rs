@@ -4749,7 +4749,7 @@ pub(crate) fn image_capabilities(
                 let plan = ImagePlan::new(precision);
                 json!({
                     "name": precision, "steps": plan.steps, "sampler": moss_sampler_name(plan.sampler),
-                    "preview": precision == ImagePrecision::VeryFast,
+                    "preview": false,
                 })
             });
             precision = json!({"default": moss_precision, "modes": modes});
