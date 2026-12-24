@@ -8,80 +8,125 @@
       "streams": {
         "1": {
           "512×512": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 17.2,
-              "memory": 16
+              "seconds": 17.026803875,
+              "memory": 16.00928896665573
             },
+            "status": "ok",
+            "engineVersion": "0.0.69",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.69",
+              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
+              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 17.452739417087287,
+              "measuredAt": "2026-12-24T07:44:07.690906Z",
+              "cellDigest": "3686c59a8bb9d574f47d16ac378e23fb5cd90c0c982e6f0a7cb7734cc645fcef"
             }
           },
           "768×768": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 31.6,
-              "memory": 16
+              "seconds": 30.230238083,
+              "memory": 16.00265134871006
             },
+            "status": "ok",
+            "engineVersion": "0.0.69",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.69",
+              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
+              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 30.772778416983783,
+              "measuredAt": "2026-12-24T07:45:08.542064Z",
+              "cellDigest": "2a41444221ea665220ad61a8d1e821933416c4c080e8901d95294a5ba0cc75ec"
             }
           },
           "1024×1024": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 58.4,
-              "memory": 16
+              "seconds": 55.958122708,
+              "memory": 16.008083499968052
             },
+            "status": "ok",
+            "engineVersion": "0.0.69",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.69",
+              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
+              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 56.457999458070844,
+              "measuredAt": "2026-12-24T07:46:05.072810Z",
+              "cellDigest": "25d947fd8bc862742a38b9669b77194fe533e3be5bc0dca7eef7e99d1bcf0901"
             }
           },
           "1536×1536": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 156.3,
-              "memory": 31.6
+              "seconds": 155.010457791,
+              "memory": 28.21257148683071
             },
+            "status": "ok",
+            "engineVersion": "0.0.69",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.69",
+              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
+              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 155.39184504235163,
+              "measuredAt": "2026-12-24T07:48:40.534679Z",
+              "cellDigest": "1d56a3aa0dfff753c6fecfc684595d4940d6b60f13570e5c3d749900aee956de"
             }
           },
           "2048×2048": {
-            "status": "ok",
-            "engineVersion": "0.0.24",
             "metrics": {
-              "seconds": 357.3,
-              "memory": 43.9
+              "seconds": 357.223352459,
+              "memory": 39.879227980971336
             },
+            "status": "ok",
+            "engineVersion": "0.0.69",
+            "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.69",
+              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
+              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 357.493056749925,
+              "measuredAt": "2026-12-24T07:54:38.090574Z",
+              "cellDigest": "d1acc2df053e4ed3904f56bb4742bf5589656e1c45b05993fbc1f693f041cc4d"
             }
           }
         },
         "4": {
           "1024×1024": {
             "metrics": {
-              "seconds": 57.47275720825,
-              "memory": 20.55191855877638
+              "seconds": 55.98136096875,
+              "memory": 20.79917213320732
             },
             "status": "ok",
-            "engineVersion": "0.0.35",
+            "engineVersion": "0.0.69",
             "checkpoint": "Comfy-Org/MOSS-Image + OpenMOSS-Team/MOSS-Image-SFT",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.35",
-              "tarballSha256": "1b7851ed8d7ce3b9a027bdbf4c5cc74e567fa083b6089f6fe6626c2d85bc8d8c",
-              "binarySha256": "3b45208af9626014e87c3a3487ac978a14bc6989fc7341bac19666d0ff469911",
+              "releaseTag": "v0.0.69",
+              "tarballSha256": "71647c61ded01aca1bda6328a7002ff9359f7a1172440dcf2b5978d191fe494b",
+              "binarySha256": "8b93ce01c5864a2dd2938359faaef700cc262e358d2883e123a382c788932c01",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 230.65487279114313,
-              "measuredAt": "2026-12-12T00:44:59.790024Z",
-              "cellDigest": "12771be4b8f1c0ee836483241185a43a80c4f1c042757bb3d96d162bdbe3e87a"
+              "wallSeconds": 224.14305454213172,
+              "measuredAt": "2026-12-24T07:58:22.277146Z",
+              "cellDigest": "eb5a92df159ae9365ef7b97e2c32ec5f33885b7548df1802229b2987ffcf5915"
             }
           }
         }
