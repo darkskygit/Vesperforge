@@ -4,12 +4,13 @@
 #include "precision.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <stdexcept>
-#include <cstdlib>
 #include <string_view>
 
 #include <mlx/mlx.h>
@@ -263,21 +264,156 @@ inline HealthArrays health_arrays(const mlx::core::array& scores) {
             mx::argmax(scores, -1)};
 }
 
+// Single-pass 1024-thread verify readout is enabled by default and disabled when
+// VESPERFORGE_VERIFY_READOUT_V2=0 requests the two-pass 256-thread fallback.
+inline bool verify_readout_v2_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_VERIFY_READOUT_V2");
+    return !value || std::string_view(value) != "0";
+}
+
+inline std::atomic<uint64_t> verify_readout_v2_calls{0};
+
+inline const auto& verify_readout_v2_kernel() {
+    static const auto kernel = vf::metal_kernel(
+        "vf_verify_readout_v2", {"inp"}, {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint lane = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint sl = thread_index_in_simdgroup;
+        const size_t base = size_t(lane) * size_t(V);
+
+        float m = 0.0f;
+        uint best = 0xffffffffu;
+        uint ok = 1u;
+
+        if constexpr (V >= 8) {
+            using Packed4 = typename vf_vr2_packed4<T>::type;
+            const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp + base);
+            const uint n4 = uint(V) / 4u;
+            for (uint c4 = tid; c4 < n4; c4 += 1024u) {
+                const Packed4 rv = inp4[c4];
+                const uint col0 = c4 * 4u;
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) {
+                    const float v = float(rv[j]);
+                    const bool finite = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+                    ok &= uint(finite);
+                    if (finite && (best == 0xffffffffu || v > m)) {
+                        m = v;
+                        best = col0 + j;
+                    }
+                }
+            }
+            const uint tail = n4 * 4u + tid;
+            if (tail < uint(V)) {
+                const float v = float(inp[base + tail]);
+                const bool finite = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+                ok &= uint(finite);
+                if (finite && (best == 0xffffffffu || v > m)) {
+                    m = v;
+                    best = tail;
+                }
+            }
+        } else {
+            for (uint col = tid; col < uint(V); col += 1024u) {
+                const float v = float(inp[base + col]);
+                const bool finite = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+                ok &= uint(finite);
+                if (finite && (best == 0xffffffffu || v > m)) {
+                    m = v;
+                    best = col;
+                }
+            }
+        }
+
+        for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+            const float om = simd_shuffle_down(m, offset);
+            const uint ob = simd_shuffle_down(best, offset);
+            if (ob != 0xffffffffu && (best == 0xffffffffu || om > m || (om == m && ob < best))) {
+                m = om;
+                best = ob;
+            }
+        }
+        ok = simd_min(ok);
+
+        threadgroup float sm[32];
+        threadgroup uint sb[32];
+        threadgroup uint so[32];
+        if (sl == 0u) {
+            sm[sg] = m;
+            sb[sg] = best;
+            so[sg] = ok;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float fm = sm[sl];
+            uint fb = sb[sl];
+            uint fok = so[sl];
+            for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+                const float om = simd_shuffle_down(fm, offset);
+                const uint ob = simd_shuffle_down(fb, offset);
+                if (ob != 0xffffffffu && (fb == 0xffffffffu || om > fm || (om == fm && ob < fb))) {
+                    fm = om;
+                    fb = ob;
+                }
+            }
+            fok = simd_min(fok);
+            if (sl == 0u) {
+                const size_t dst = size_t(lane) * 2ul;
+                out[dst] = fok;
+                out[dst + 1ul] = fb == 0xffffffffu ? 0u : fb;
+            }
+        }
+        )metal",
+        R"metal(
+        template <typename T> struct vf_vr2_packed4 { using type = packed_float4; };
+        template <> struct vf_vr2_packed4<half> { using type = packed_half4; };
+        template <> struct vf_vr2_packed4<bfloat> { using type = packed_bfloat4; };
+        )metal");
+    return kernel;
+}
+
+inline bool verify_readout_v2_launchable() {
+    namespace mx = mlx::core;
+    static const bool ok = vf::launches("verify_readout_v2", [&] {
+        auto probe = mx::zeros({1, 8}, mx::float32);
+        auto out = verify_readout_v2_kernel()(
+            {probe}, {{1, 2}}, {mx::uint32}, {1024, 1, 1}, {1024, 1, 1},
+            {{"V", 8}, {"T", mx::float32}}, std::nullopt, false, {})[0];
+        mx::eval(out);
+    });
+    return ok;
+}
+
 // Verify readout without a host copy of the logits: per lane an all-finite flag and the
 // lowest-index maximum, the same token std::max_element picks over the FP32 copy of a
-// finite row (+0 and -0 compare equal; any NaN or Inf clears the flag). Two reduction
-// levels; the result is [lanes, 2] uint32 {finite, argmax}: 8 bytes per lane.
+// finite row (+0 and -0 compare equal, any NaN or Inf clears the flag). The result is
+// [lanes, 2] uint32 {finite, argmax}: 8 bytes per lane.
 inline mlx::core::array verify_readout(const mlx::core::array& scores) {
     namespace mx = mlx::core;
     const int vocab = scores.shape(-1);
-    const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
-    if (mx::default_device() != mx::Device::gpu || lanes < 1 || vocab < 1 ||
+    const int64_t lanes64 = vocab > 0 ? static_cast<int64_t>(scores.size()) / vocab : 0;
+    const int lanes = static_cast<int>(lanes64);
+    if (mx::default_device() != mx::Device::gpu || lanes64 < 1 ||
+        lanes64 > std::numeric_limits<int>::max() || vocab < 1 ||
         !(scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 ||
           scores.dtype() == mx::float16)) {
         auto finite = mx::astype(mx::all(mx::isfinite(mx::reshape(scores, {lanes, vocab})), -1), mx::uint32);
         auto best = mx::astype(mx::argmax(mx::reshape(scores, {lanes, vocab}), -1), mx::uint32);
         return mx::stack({finite, best}, 1);
     }
+
+    auto reshaped = mx::reshape(scores, {lanes, vocab});
+    auto flat = reshaped.flags().row_contiguous ? reshaped : mx::contiguous(reshaped);
+    if (verify_readout_v2_enabled() && verify_readout_v2_launchable()) {
+        verify_readout_v2_calls.fetch_add(1, std::memory_order_relaxed);
+        return verify_readout_v2_kernel()(
+            {flat}, {{lanes, 2}}, {mx::uint32}, {1024, lanes, 1}, {1024, 1, 1},
+            {{"V", vocab}, {"T", flat.dtype()}}, std::nullopt, false, {})[0];
+    }
+
     constexpr int chunks = 64;
     constexpr int threads = 256;
     static const auto part_kernel = vf::metal_kernel(
@@ -373,8 +509,6 @@ inline mlx::core::array verify_readout(const mlx::core::array& scores) {
             out[2 * lane + 1] = best == 0xffffffffu ? 0u : best;
         }
         )metal");
-    auto reshaped = mx::reshape(scores, {lanes, vocab});
-    auto flat = reshaped.flags().row_contiguous ? reshaped : mx::contiguous(reshaped);
     auto parts = part_kernel({flat}, {{lanes, chunks}, {lanes, chunks}, {lanes, chunks}},
                              {mx::float32, mx::uint32, mx::uint32}, {chunks * threads, lanes, 1},
                              {threads, 1, 1}, {{"V", vocab}, {"CHUNKS", chunks}, {"TPG", threads}},
@@ -421,6 +555,18 @@ inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float
             eval(health.argmax, health.top1, health.margin, health.lse, health.finite);
             store_health(health, context.health, context.health_lanes);
             return health.argmax.item<uint32_t>();
+        }
+        if (mx::default_device() == mx::Device::gpu && scores.ndim() >= 1 &&
+            scores.size() == static_cast<size_t>(scores.shape(-1)) && scores.shape(-1) >= 1 &&
+            (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 ||
+             scores.dtype() == mx::float16)) {
+            auto readout = verify_readout(scores);
+            eval(readout);
+            const auto* out = readout.data<uint32_t>();
+            if (out[0] == 0u) {
+                throw NonFiniteTextLogits();
+            }
+            return out[1];
         }
         auto best = mx::argmax(scores);
         auto finite = mx::all(mx::isfinite(scores));

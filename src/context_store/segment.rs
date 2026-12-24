@@ -11,7 +11,7 @@ use crate::quantize::writer::{self, FileLock};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IoSlice, IoSliceMut};
+use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
@@ -80,16 +80,18 @@ impl Payload {
 
     /// A page-aligned copy of `bytes`.
     pub(super) fn copied(bytes: &[u8]) -> Self {
-        let mut pages = AlignedPages::new(padded(bytes.len()).max(PAGE_BYTES));
-        pages.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
-        Self { pages, length: bytes.len() }
+        Self {
+            pages: AlignedPages::from_bytes(bytes),
+            length: bytes.len(),
+        }
     }
 
     /// A page-aligned copy of `bytes`, or `None` when the allocation fails.
     pub(super) fn try_copied(bytes: &[u8]) -> Option<Self> {
-        let mut pages = AlignedPages::try_new(padded(bytes.len()).max(PAGE_BYTES))?;
-        pages.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
-        Some(Self { pages, length: bytes.len() })
+        Some(Self {
+            pages: AlignedPages::try_from_bytes(bytes)?,
+            length: bytes.len(),
+        })
     }
 }
 
@@ -116,18 +118,72 @@ impl AlignedPages {
         Self(unsafe { Box::<[Page]>::new_zeroed_slice(bytes / PAGE_BYTES).assume_init() })
     }
 
-    /// Like [`Self::new`], but `None` when the allocation fails.
-    pub fn try_new(bytes: usize) -> Option<Self> {
-        assert!(bytes.is_multiple_of(PAGE_BYTES) && bytes > 0);
-        let count = bytes / PAGE_BYTES;
+    /// Allocate unzeroed pages, copy `bytes`, and zero only the trailing alignment padding.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let total = padded(bytes.len()).max(PAGE_BYTES);
+        let count = total / PAGE_BYTES;
+        let layout = std::alloc::Layout::array::<Page>(count).expect("aligned page layout");
+        // SAFETY: layout is nonzero. Every byte in 0..total is initialized before exposing slices.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw, bytes.len());
+            }
+            if total > bytes.len() {
+                std::ptr::write_bytes(raw.add(bytes.len()), 0, total - bytes.len());
+            }
+            Self(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                raw.cast::<Page>(),
+                count,
+            )))
+        }
+    }
+
+    /// Like [`Self::from_bytes`], returning `None` when the allocation fails.
+    pub fn try_from_bytes(bytes: &[u8]) -> Option<Self> {
+        let total = padded(bytes.len()).max(PAGE_BYTES);
+        let count = total / PAGE_BYTES;
         let layout = std::alloc::Layout::array::<Page>(count).ok()?;
-        // SAFETY: the layout is nonzero, and a zeroed Page is valid.
-        let pages = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Page>();
-        if pages.is_null() {
+        // SAFETY: layout is nonzero. Every byte in 0..total is initialized before exposing slices.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        if raw.is_null() {
             return None;
         }
-        // SAFETY: the global allocator returned `count` zeroed Pages with this layout.
-        Some(Self(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pages, count)) }))
+        unsafe {
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw, bytes.len());
+            }
+            if total > bytes.len() {
+                std::ptr::write_bytes(raw.add(bytes.len()), 0, total - bytes.len());
+            }
+            Some(Self(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                raw.cast::<Page>(),
+                count,
+            ))))
+        }
+    }
+
+    /// Allocate unzeroed pages and populate every byte through `fill` before returning.
+    ///
+    /// # Safety
+    /// When `fill` returns `Ok(())`, it must have initialized every byte of its slice.
+    unsafe fn read_with(
+        bytes: usize,
+        fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        assert!(bytes.is_multiple_of(PAGE_BYTES) && bytes > 0);
+        let count = bytes / PAGE_BYTES;
+        let mut pages = Box::<[Page]>::new_uninit_slice(count);
+        // SAFETY: Page is padding-free with size PAGE_BYTES and MaybeUninit<u8> allows uninit bytes.
+        let view = unsafe {
+            std::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), bytes)
+        };
+        fill(view)?;
+        // SAFETY: caller guarantees a successful `fill` initialized all `bytes` bytes of `pages`.
+        Ok(Self(unsafe { pages.assume_init() }))
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -207,9 +263,10 @@ fn read_small_at(file: &File, offset: u64, buffer: &mut [MaybeUninit<u8>]) -> io
     })
 }
 
-fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+// The destination may be uninitialized. A successful read initializes every byte.
+fn read_at(file: &File, offset: u64, buffer: &mut [MaybeUninit<u8>]) -> io::Result<()> {
     if buffer.len() <= 4 * 1024 * 1024 {
-        return read_small_at(file, offset, uninit_view(buffer));
+        return read_small_at(file, offset, buffer);
     }
     exact_at(offset, |offset, consumed| {
         if consumed == buffer.len() {
@@ -217,15 +274,18 @@ fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         }
         let remaining = &mut buffer[consumed..];
         // Break large reads into a single vectored transfer with page-aligned lanes.
-        let mut buffers: Vec<_> = remaining
+        let mut buffers: Vec<libc::iovec> = remaining
             .chunks_mut(4 * 1024 * 1024)
-            .map(IoSliceMut::new)
+            .map(|chunk| libc::iovec {
+                iov_base: chunk.as_mut_ptr().cast(),
+                iov_len: chunk.len(),
+            })
             .collect();
-        // SAFETY: Darwin IoSliceMut has iovec ABI and all slices remain live.
+        // SAFETY: each iovec points into `remaining` which stays live for the duration of preadv.
         checked_io(unsafe {
             libc::preadv(
                 file.as_raw_fd(),
-                buffers.as_mut_ptr().cast(),
+                buffers.as_mut_ptr(),
                 buffers.len() as i32,
                 offset as i64,
             )
@@ -357,22 +417,42 @@ impl SegmentFile {
             let hot_length = hot_length(record.length, record.cell_count)
                 .expect("validated context write layout");
             let (hot, cells) = record.pages.split_at(padded(hot_length));
+            let cell_digests: Box<[[u8; DIGEST_BYTES]]> =
+                if record.cell_count >= 4 && rayon::current_thread_index().is_none() {
+                    match cell_digest_pool(record.cell_count) {
+                        Some(pool) => pool.install(|| {
+                            use rayon::prelude::*;
+                            cells
+                                .par_chunks_exact(CELL_BYTES)
+                                .enumerate()
+                                .map(|(index, cell)| self.cell_digest(record.id.key, index, cell))
+                                .collect::<Vec<_>>()
+                                .into_boxed_slice()
+                        }),
+                        None => cells
+                            .chunks_exact(CELL_BYTES)
+                            .enumerate()
+                            .map(|(index, cell)| self.cell_digest(record.id.key, index, cell))
+                            .collect(),
+                    }
+                } else {
+                    cells
+                        .chunks_exact(CELL_BYTES)
+                        .enumerate()
+                        .map(|(index, cell)| self.cell_digest(record.id.key, index, cell))
+                        .collect()
+                };
             let entry = DirectoryEntry {
                 id: record.id,
                 offset: end,
                 length: record.length,
                 hot_length,
                 hot_digest: self.digest(hot),
-                cell_digests: cells
-                    .chunks_exact(CELL_BYTES)
-                    .enumerate()
-                    .map(|(index, cell)| self.cell_digest(record.id.key, index, cell))
-                    .collect(),
+                cell_digests,
             };
             let (mut directory, mut commit) = entry.encode(self);
             if self.crypto.is_some() {
-                let mut payload = AlignedPages::new(record.pages.len());
-                payload.bytes_mut().copy_from_slice(record.pages);
+                let mut payload = AlignedPages::from_bytes(record.pages);
                 self.transform(end, &mut directory.0)?;
                 self.transform(end + PAGE, payload.bytes_mut())?;
                 self.transform(entry.next() - PAGE, &mut commit.0)?;
@@ -439,10 +519,18 @@ impl SegmentFile {
     }
 
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.read_uninit(offset, uninit_view(bytes))
+    }
+
+    fn read_uninit(&self, offset: u64, bytes: &mut [MaybeUninit<u8>]) -> io::Result<()> {
         let start = Instant::now();
         read_at(&self.file, offset, bytes)?;
         self.record_read(start, bytes.len());
-        self.transform(offset, bytes)
+        // SAFETY: read_at initialized every byte in `bytes`.
+        let init = unsafe {
+            std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u8>(), bytes.len())
+        };
+        self.transform(offset, init)
     }
 
     fn record_read(&self, start: Instant, bytes: usize) {
@@ -544,8 +632,12 @@ impl SegmentFile {
     }
 
     fn read_hot(&self, entry: &DirectoryEntry) -> io::Result<Payload> {
-        let mut pages = AlignedPages::new(padded(entry.hot_length));
-        self.read(entry.offset + PAGE, pages.bytes_mut())?;
+        // SAFETY: read_uninit initializes the entire buffer on Ok(()).
+        let pages = unsafe {
+            AlignedPages::read_with(padded(entry.hot_length), |buf| {
+                self.read_uninit(entry.offset + PAGE, buf)
+            })
+        }?;
         self.verify_hot(entry, pages.bytes())?;
         Ok(Payload {
             pages,
@@ -554,8 +646,12 @@ impl SegmentFile {
     }
 
     fn read_cell(&self, entry: &DirectoryEntry, index: usize) -> io::Result<Payload> {
-        let mut pages = AlignedPages::new(CELL_BYTES);
-        self.read_cell_into(entry, index, uninit_view(pages.bytes_mut()))?;
+        // SAFETY: read_cell_into initializes the entire CELL_BYTES slice on Ok(()).
+        let pages = unsafe {
+            AlignedPages::read_with(CELL_BYTES, |buf| {
+                self.read_cell_into(entry, index, buf)
+            })
+        }?;
         Ok(Payload {
             pages,
             length: CELL_BYTES,
@@ -606,12 +702,33 @@ impl SegmentFile {
         if entry.cell_digests.is_empty() {
             return self.read_hot(entry);
         }
-        let mut pages = AlignedPages::new(entry.length);
-        self.read(entry.offset + PAGE, pages.bytes_mut())?;
+        // SAFETY: read_uninit initializes all entry.length bytes on Ok(()).
+        let pages = unsafe {
+            AlignedPages::read_with(entry.length, |buf| {
+                self.read_uninit(entry.offset + PAGE, buf)
+            })
+        }?;
         let (hot, cells) = pages.bytes().split_at(entry.hot_length);
         self.verify_hot(entry, hot)?;
-        for (index, cell) in cells.chunks_exact(CELL_BYTES).enumerate() {
-            self.verify_cell(entry, index, cell)?;
+        let cell_count = entry.cell_digests.len();
+        if cell_count >= 4 && rayon::current_thread_index().is_none() {
+            if let Some(pool) = cell_digest_pool(cell_count) {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    cells
+                        .par_chunks_exact(CELL_BYTES)
+                        .enumerate()
+                        .try_for_each(|(index, cell)| self.verify_cell(entry, index, cell))
+                })?;
+            } else {
+                for (index, cell) in cells.chunks_exact(CELL_BYTES).enumerate() {
+                    self.verify_cell(entry, index, cell)?;
+                }
+            }
+        } else {
+            for (index, cell) in cells.chunks_exact(CELL_BYTES).enumerate() {
+                self.verify_cell(entry, index, cell)?;
+            }
         }
         Ok(Payload {
             pages,
@@ -914,6 +1031,17 @@ fn cell_read_pool(count: usize) -> Option<&'static rayon::ThreadPool> {
         return None;
     }
     READERS
+        .get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(CELL_READ_WORKERS).build().ok())
+        .as_ref()
+}
+
+// Dedicated lock-free pool for pure cell hashing so digest workers never contend with cell_read_pool.
+fn cell_digest_pool(count: usize) -> Option<&'static rayon::ThreadPool> {
+    static DIGESTERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if count <= 1 {
+        return None;
+    }
+    DIGESTERS
         .get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(CELL_READ_WORKERS).build().ok())
         .as_ref()
 }
@@ -1912,6 +2040,146 @@ mod tests {
         assert!(reopened.peek(id0.key).is_none());
         assert!(reopened.restore(id0.key).unwrap().is_none());
         assert!(!reopened.contains(id0.key));
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn payload_copied_zeroes_trailing_page_padding() {
+        for len in [0usize, 1, 37, PAGE_BYTES - 1, PAGE_BYTES, PAGE_BYTES + 13] {
+            let input: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            for payload in [Payload::copied(&input), Payload::try_copied(&input).unwrap()] {
+                assert_eq!(payload.as_ref(), input.as_slice());
+                let padded = payload.padded_bytes();
+                assert_eq!(padded.len(), super::padded(len).max(PAGE_BYTES));
+                assert!(
+                    padded[len..].iter().all(|&b| b == 0),
+                    "trailing padding must be zeroed for len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_cell_digests_roundtrip_and_detect_tampering() {
+        let nonce = crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("context-par-cells-{:016x}", u64::from_ne_bytes(nonce)));
+        let id = RecordId {
+            key: BlockKey([77; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 256,
+        };
+        const CELLS: usize = 8;
+        let mut raw = vec![0u8; PAGE_BYTES + CELLS * CELL_BYTES];
+        for (i, byte) in raw.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8;
+        }
+        let rec = AlignedPages::from_bytes(&raw);
+
+        let (seg_path, target_offset) = {
+            let store = ContextStore::open(&path).unwrap();
+            store
+                .capture(&[WriteRecord {
+                    id,
+                    length: rec.bytes().len(),
+                    cell_count: CELLS,
+                    pages: rec.bytes(),
+                }])
+                .unwrap();
+            let restored = store.restore(id.key).unwrap().unwrap();
+            assert_eq!((*restored).as_ref(), rec.bytes());
+            let set = store.set.lock().unwrap();
+            let entry = &set.index[&id.key];
+            let offset = entry.entry.offset + PAGE + (PAGE_BYTES + 5 * CELL_BYTES + 123) as u64;
+            (entry.segment.path.clone(), offset)
+        };
+
+        // Reopen and verify all 8 cells pass parallel verification.
+        let reopened = ContextStore::open(&path).unwrap();
+        assert_eq!((*reopened.restore(id.key).unwrap().unwrap()).as_ref(), rec.bytes());
+
+        // Flip one byte in cell 5 and confirm parallel verification rejects it.
+        {
+            let file = OpenOptions::new().read(true).write(true).open(&seg_path).unwrap();
+            let mut byte = [0u8; 1];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut byte, target_offset).unwrap();
+            byte[0] ^= 0xff;
+            std::os::unix::fs::FileExt::write_all_at(&file, &byte, target_offset).unwrap();
+            writer::full_sync(&file).unwrap();
+        }
+        assert!(reopened.restore(id.key).unwrap().is_none());
+        assert!(!reopened.contains(id.key));
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn large_payload_exceeding_4mib_uses_preadv_and_matches_serial_digests() {
+        let nonce = crypto::random::<8>().unwrap();
+        let path = std::env::temp_dir()
+            .join(format!("context-large-preadv-{:016x}", u64::from_ne_bytes(nonce)));
+        let id = RecordId {
+            key: BlockKey([91; 32]),
+            kind: super::super::PayloadKind::Attention,
+            end: 512,
+        };
+        // 70 cells plus 1 hot page is 4.45 MiB, exceeding the 4 MiB preadv threshold.
+        const CELLS: usize = 70;
+        let total = PAGE_BYTES + CELLS * CELL_BYTES;
+        assert!(total > 4 * 1024 * 1024);
+        let mut raw = vec![0u8; total];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for byte in &mut raw {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *byte = (state >> 56) as u8;
+        }
+        let rec = AlignedPages::from_bytes(&raw);
+
+        // Compute independent serial reference digests for every cold cell.
+        let expected_digests: Vec<[u8; DIGEST_BYTES]> = raw[PAGE_BYTES..]
+            .chunks_exact(CELL_BYTES)
+            .enumerate()
+            .map(|(index, cell)| {
+                let mut binding = [0u8; 80];
+                binding[..8].copy_from_slice(b"VFCTXCEL");
+                binding[8..40].copy_from_slice(&id.key.0);
+                binding[40..48].copy_from_slice(&(index as u64).to_le_bytes());
+                binding[48..].copy_from_slice(&crypto::sha256(cell));
+                crypto::sha256(&binding)
+            })
+            .collect();
+
+        {
+            let store = ContextStore::open(&path).unwrap();
+            store
+                .capture(&[WriteRecord {
+                    id,
+                    length: rec.bytes().len(),
+                    cell_count: CELLS,
+                    pages: rec.bytes(),
+                }])
+                .unwrap();
+            {
+                let set = store.set.lock().unwrap();
+                let entry = &set.index[&id.key].entry;
+                assert_eq!(entry.cell_digests.as_ref(), expected_digests.as_slice());
+            }
+            let restored = store.restore(id.key).unwrap().unwrap();
+            assert_eq!((*restored).as_ref(), raw.as_slice());
+        }
+
+        // Reopen and verify restore works both outside and inside an external Rayon worker thread.
+        let reopened = ContextStore::open(&path).unwrap();
+        assert_eq!((*reopened.restore(id.key).unwrap().unwrap()).as_ref(), raw.as_slice());
+        let inside_rayon = rayon::join(
+            || reopened.restore(id.key).unwrap().unwrap(),
+            || reopened.restore(id.key).unwrap().unwrap(),
+        );
+        assert_eq!((*inside_rayon.0).as_ref(), raw.as_slice());
+        assert_eq!((*inside_rayon.1).as_ref(), raw.as_slice());
 
         drop(reopened);
         fs::remove_dir_all(path).unwrap();

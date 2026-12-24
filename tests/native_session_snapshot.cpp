@@ -1202,47 +1202,70 @@ void test_fastpath_byte_parity() {
     const auto fast_bytes = block_record(fields, 512, cold);
 
     // Reference legacy serializer (unconditional contiguous+eval + resize + qsa_paged::read_cell).
-    Writer legacy;
-    legacy.put<uint32_t>(block_magic);
-    legacy.put<uint32_t>(version);
-    legacy.put<uint64_t>(512);
-    const uint32_t cells = static_cast<uint32_t>(cold.size() * qsa::pages_per_block);
-    legacy.put<uint32_t>(0);
-    legacy.put<uint32_t>(cells);
-    for (const auto& field : fields) {
-        legacy.put<uint8_t>(field ? 1 : 0);
-        if (!field) continue;
-        Array st = mx::contiguous(field->storage);
-        mx::eval(st);
-        const int first = field->map.rows(512 - block_tokens);
-        const int last = field->map.rows(512);
-        auto shape = st.shape();
-        const int cap = shape[field->axis];
-        shape[field->axis] = last - first;
-        legacy.header(st.dtype(), shape);
-        const auto [outer, inner] = split(shape, field->axis);
-        const size_t rb = inner * st.dtype().size();
-        const auto* base_p = st.data<uint8_t>();
-        for (size_t o = 0; o < outer; ++o) {
-            legacy.bytes(base_p + (o * cap + first) * rb, (last - first) * rb);
+    auto legacy_block = [&](int64_t end, bool with_cold) {
+        Writer legacy;
+        legacy.put<uint32_t>(block_magic);
+        legacy.put<uint32_t>(version);
+        legacy.put<uint64_t>(static_cast<uint64_t>(end));
+        const uint32_t cells = with_cold ? static_cast<uint32_t>(cold.size() * qsa::pages_per_block) : 0u;
+        if (cells) {
+            legacy.put<uint32_t>(0);
+            legacy.put<uint32_t>(cells);
         }
-    }
-    const size_t padded = (legacy.data().size() + hot_alignment - 1) / hot_alignment * hot_alignment;
-    const auto hot_bytes = static_cast<uint32_t>(padded);
-    legacy.data().resize(padded + size_t(cells) * qsa::cell_bytes);
-    std::memcpy(legacy.data().data() + 2 * sizeof(uint32_t) + sizeof(uint64_t), &hot_bytes, sizeof(hot_bytes));
-    Array k_leg = mx::contiguous(k_raw);
-    Array v_leg = mx::contiguous(v_raw);
-    mx::eval({k_leg, v_leg});
-    auto* cell_ptr = legacy.data().data() + padded;
-    const int first_page = static_cast<int>(512 - block_tokens) / qsa::page_rows;
-    for (int i = 0; i < qsa::pages_per_block; ++i) {
-        qsa::read_cell(k_leg, v_leg, (first_page + i) * qsa::page_rows, cell_ptr);
-        cell_ptr += qsa::cell_bytes;
-    }
+        for (const auto& field : fields) {
+            legacy.put<uint8_t>(field ? 1 : 0);
+            if (!field) continue;
+            Array st = mx::contiguous(field->storage);
+            mx::eval(st);
+            const int first = field->map.rows(end - block_tokens);
+            const int last = field->map.rows(end);
+            auto shape = st.shape();
+            const int cap = shape[field->axis];
+            shape[field->axis] = last - first;
+            legacy.header(st.dtype(), shape);
+            const auto [outer, inner] = split(shape, field->axis);
+            const size_t rb = inner * st.dtype().size();
+            const auto* base_p = st.data<uint8_t>();
+            for (size_t o = 0; o < outer; ++o) {
+                legacy.bytes(base_p + (o * cap + first) * rb, (last - first) * rb);
+            }
+        }
+        if (cells) {
+            const size_t padded = (legacy.data().size() + hot_alignment - 1) / hot_alignment * hot_alignment;
+            const auto hot_bytes = static_cast<uint32_t>(padded);
+            legacy.data().resize(padded + size_t(cells) * qsa::cell_bytes);
+            std::memcpy(legacy.data().data() + 2 * sizeof(uint32_t) + sizeof(uint64_t),
+                        &hot_bytes, sizeof(hot_bytes));
+            Array k_leg = mx::contiguous(k_raw);
+            Array v_leg = mx::contiguous(v_raw);
+            mx::eval({k_leg, v_leg});
+            auto* cell_ptr = legacy.data().data() + padded;
+            const int first_page = static_cast<int>(end - block_tokens) / qsa::page_rows;
+            for (int i = 0; i < qsa::pages_per_block; ++i) {
+                qsa::read_cell(k_leg, v_leg, (first_page + i) * qsa::page_rows, cell_ptr);
+                cell_ptr += qsa::cell_bytes;
+            }
+        }
+        return std::move(legacy.data());
+    };
 
-    require(fast_bytes == legacy.data(), "fastpath block_record must match legacy serializer byte-for-byte");
-    std::printf("PASS fastpath (readable, async_eval, reserve + zero-fill-free cold cells)\n");
+    const auto legacy_512 = legacy_block(512, true);
+    require(fast_bytes == legacy_512, "fastpath block_record must match legacy serializer byte-for-byte");
+
+    // 3. Reusing one full-size 0xA5-poisoned buffer across consecutive blocks (covering pad_gap)
+    // and shrinking reuse into a hot-only record must match the independent legacy serializer.
+    std::vector<uint8_t> reused(legacy_512.size(), 0xA5);
+    for (int64_t end : {int64_t{256}, int64_t{512}}) {
+        std::fill(reused.begin(), reused.end(), uint8_t{0xA5});
+        block_record_into(fields, end, cold, reused);
+        require(reused == legacy_block(end, true),
+                "reused block_record_into must match legacy serializer byte-for-byte");
+    }
+    block_record_into(fields, 256, {}, reused);
+    require(reused == legacy_block(256, false),
+            "shrinking reused block_record_into must match legacy hot-only serializer");
+
+    std::printf("PASS fastpath (readable, async_eval, buffer reuse, zero-fill-free cold cells)\n");
 }
 
 }  // namespace snapshot_test

@@ -567,44 +567,80 @@ struct ColdExport {
     Array keys, values;
 };
 
-inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collected>>& fields, int64_t end,
-                                         std::span<const ColdExport> layers) {
-    Writer out;
-    constexpr size_t layout_offset = 2 * sizeof(uint32_t) + sizeof(uint64_t);
-    const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
+inline size_t checked_add(size_t a, size_t b) {
+    require(a <= std::numeric_limits<size_t>::max() - b, "snapshot block size overflow");
+    return a + b;
+}
 
-    // Precompute exact byte length to avoid geometric reallocations and cell-region zero-fill.
-    size_t hot_size = layout_offset + (cells ? 2 * sizeof(uint32_t) : 0);
+inline size_t checked_mul(size_t a, size_t b) {
+    require(b == 0 || a <= std::numeric_limits<size_t>::max() / b, "snapshot block size overflow");
+    return a * b;
+}
+
+inline size_t checked_align_up(size_t value, size_t alignment) {
+    const size_t rounded = checked_add(value, alignment - 1);
+    return (rounded / alignment) * alignment;
+}
+
+inline void block_record_into(const std::vector<std::optional<Collected>>& fields, int64_t end,
+                              std::span<const ColdExport> layers, std::vector<uint8_t>& out) {
+    constexpr size_t layout_offset = 2 * sizeof(uint32_t) + sizeof(uint64_t);
+    const size_t cell_count = checked_mul(layers.size(), static_cast<size_t>(qsa_paged::pages_per_block));
+    require(cell_count <= std::numeric_limits<uint32_t>::max(), "cold cell count overflow");
+    const auto cells = static_cast<uint32_t>(cell_count);
+
+    // Precompute exact byte length so the buffer grows once and writes directly through a cursor.
+    size_t hot_size = checked_add(layout_offset, cells ? 2 * sizeof(uint32_t) : 0);
     for (const auto& field : fields) {
-        hot_size += sizeof(uint8_t);
+        hot_size = checked_add(hot_size, sizeof(uint8_t));
         if (!field) {
             continue;
         }
         const auto& storage = field->storage;
         const int first = field->map.rows(end - block_tokens);
         const int last = field->map.rows(end);
+        require(last >= first, "invalid block row range");
         auto shape = storage.shape();
         shape[field->axis] = last - first;
-        hot_size += 2 * sizeof(uint8_t) + shape.size() * sizeof(int32_t);
+        const size_t header_bytes =
+            checked_add(2 * sizeof(uint8_t), checked_mul(shape.size(), sizeof(int32_t)));
+        hot_size = checked_add(hot_size, header_bytes);
         const auto [outer, inner] = split(shape, field->axis);
-        hot_size += outer * static_cast<size_t>(last - first) * inner * storage.dtype().size();
-    }
-    if (cells) {
-        const size_t padded_est = (hot_size + hot_alignment - 1) / hot_alignment * hot_alignment;
-        out.reserve(padded_est + size_t(cells) * qsa_paged::cell_bytes);
-    } else {
-        out.reserve(hot_size);
+        const size_t row_bytes = checked_mul(inner, storage.dtype().size());
+        const size_t slice_bytes = checked_mul(static_cast<size_t>(last - first), row_bytes);
+        hot_size = checked_add(hot_size, checked_mul(outer, slice_bytes));
     }
 
-    out.put<uint32_t>(block_magic);
-    out.put<uint32_t>(version);
-    out.put<uint64_t>(static_cast<uint64_t>(end));
+    size_t padded = hot_size;
+    size_t total_size = hot_size;
     if (cells) {
-        out.put<uint32_t>(0);
-        out.put<uint32_t>(cells);
+        padded = checked_align_up(hot_size, hot_alignment);
+        require(padded <= std::numeric_limits<uint32_t>::max(), "hot block is too large");
+        total_size = checked_add(padded, checked_mul(cell_count, qsa_paged::cell_bytes));
+    }
+
+    out.resize(total_size);
+    uint8_t* p = out.data();
+    auto put_val = [&](auto value) {
+        std::memcpy(p, &value, sizeof(value));
+        p += sizeof(value);
+    };
+    auto put_bytes = [&](const uint8_t* data, size_t size) {
+        if (size != 0) {
+            std::memcpy(p, data, size);
+            p += size;
+        }
+    };
+
+    put_val(block_magic);
+    put_val(version);
+    put_val(static_cast<uint64_t>(end));
+    if (cells) {
+        put_val(static_cast<uint32_t>(padded));
+        put_val(cells);
     }
     for (const auto& field : fields) {
-        out.put<uint8_t>(field ? 1 : 0);
+        put_val(static_cast<uint8_t>(field ? 1 : 0));
         if (!field) {
             continue;
         }
@@ -614,27 +650,33 @@ inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collect
         auto shape = storage.shape();
         const int capacity = shape[field->axis];
         shape[field->axis] = last - first;
-        out.header(storage.dtype(), shape);
+        put_val(dtype_code(storage.dtype()));
+        put_val(static_cast<uint8_t>(shape.size()));
+        for (const auto dim : shape) {
+            put_val(static_cast<int32_t>(dim));
+        }
         const auto [outer, inner] = split(shape, field->axis);
         const size_t row_bytes = inner * storage.dtype().size();
+        const size_t slice_bytes = static_cast<size_t>(last - first) * row_bytes;
         const auto* base = storage.data<uint8_t>();
         for (size_t o = 0; o < outer; ++o) {
-            out.bytes(base + (o * capacity + first) * row_bytes, (last - first) * row_bytes);
+            put_bytes(base + (o * static_cast<size_t>(capacity) + static_cast<size_t>(first)) * row_bytes,
+                      slice_bytes);
         }
     }
     if (cells) {
-        const auto padded = (out.data().size() + hot_alignment - 1) / hot_alignment * hot_alignment;
-        require(padded <= std::numeric_limits<uint32_t>::max(), "hot block is too large");
-        const auto hot_bytes = static_cast<uint32_t>(padded);
-        // Zero-fill only the alignment padding gap before appending cold cell planes directly.
-        out.data().resize(padded, 0);
-        std::memcpy(out.data().data() + layout_offset, &hot_bytes, sizeof(hot_bytes));
+        const size_t pad_gap = padded - static_cast<size_t>(p - out.data());
+        if (pad_gap != 0) {
+            std::memset(p, 0, pad_gap);
+            p += pad_gap;
+        }
         auto append_plane = [&](const Array& arr, int row) {
             const auto* in = arr.data<uint8_t>();
             const int in_rows = arr.shape(1);
+            constexpr size_t plane_bytes =
+                static_cast<size_t>(qsa_paged::page_rows) * qsa_paged::row_bytes;
             for (int h = 0; h < qsa_paged::heads; ++h) {
-                out.bytes(in + (size_t(h) * in_rows + row) * qsa_paged::row_bytes,
-                          qsa_paged::page_rows * qsa_paged::row_bytes);
+                put_bytes(in + (size_t(h) * in_rows + row) * qsa_paged::row_bytes, plane_bytes);
             }
         };
         for (const auto& [pool, k, v] : layers) {
@@ -656,10 +698,15 @@ inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collect
                 }
             }
         }
-        require(out.data().size() == padded + size_t(cells) * qsa_paged::cell_bytes,
-                "cold block size mismatch");
     }
-    return std::move(out.data());
+    require(static_cast<size_t>(p - out.data()) == total_size, "cold block size mismatch");
+}
+
+inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collected>>& fields, int64_t end,
+                                         std::span<const ColdExport> layers) {
+    std::vector<uint8_t> out;
+    block_record_into(fields, end, layers, out);
+    return out;
 }
 
 // Emit block records ending at `ends` and, when asked, the anchor at `length`. The sink
@@ -737,9 +784,10 @@ void export_session(S& session, int64_t length, std::span<const uint64_t> ends, 
                 layer.values = readable(layer.values);
             }
         }
+        std::vector<uint8_t> record;
+        const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
         for (const auto end : ends) {
-            const auto record = block_record(op.fields, static_cast<int64_t>(end), cold);
-            const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
+            block_record_into(op.fields, static_cast<int64_t>(end), cold, record);
             if (!sink(false, end, std::span<const uint8_t>(record), cells)) {
                 return;
             }

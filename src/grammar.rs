@@ -28,7 +28,7 @@ use std::{
     collections::HashMap,
     fmt,
     hash::Hash,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use rayon::prelude::*;
@@ -63,24 +63,35 @@ fn error(message: impl Into<String>) -> GrammarError {
 
 /// Decode a byte-level BPE token spelling (GPT-2 `bytes_to_unicode` alphabet).
 pub fn byte_level_decode(token: &str) -> Option<Vec<u8>> {
-    let mut table = [0u16; 512];
-    let mut next = 256u32;
-    for byte in 0u32..256 {
-        let printable = (33..=126).contains(&byte) || (161..=172).contains(&byte) || (174..=255).contains(&byte);
-        let code = if printable {
-            byte
-        } else {
-            next += 1;
-            next - 1
-        };
-        if (code as usize) < table.len() {
-            table[code as usize] = byte as u16 + 1;
+    static TABLE: OnceLock<[u16; 512]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [0u16; 512];
+        let mut next = 256u32;
+        for byte in 0u32..256 {
+            let printable = (33..=126).contains(&byte)
+                || (161..=172).contains(&byte)
+                || (174..=255).contains(&byte);
+            let code = if printable {
+                byte
+            } else {
+                next += 1;
+                next - 1
+            };
+            if (code as usize) < table.len() {
+                table[code as usize] = byte as u16 + 1;
+            }
         }
-    }
-    token.chars().map(|c| {
+        table
+    });
+    let mut out = Vec::with_capacity(token.len());
+    for c in token.chars() {
         let code = c as usize;
-        (code < table.len() && table[code] != 0).then(|| (table[code] - 1) as u8)
-    }).collect()
+        if code >= table.len() || table[code] == 0 {
+            return None;
+        }
+        out.push((table[code] - 1) as u8);
+    }
+    Some(out)
 }
 
 const FLAG_NO_NEWLINE: u8 = 1;
@@ -142,33 +153,63 @@ struct TrieNode {
     tokens: Vec<u32>,
 }
 
+const FAST_CLASSES: [u8; 6] = [
+    0,
+    FLAG_NO_LT,
+    FLAG_UTF8,
+    FLAG_NO_NEWLINE | FLAG_UTF8,
+    FLAG_NO_LT | FLAG_UTF8,
+    FLAG_JSON_STRING_SAFE,
+];
+
 /// Byte spellings of ordinary tokens (`None` for control/special/unused IDs) and their trie.
 pub struct Vocabulary {
     size: usize,
     bytes: Vec<Option<Box<[u8]>>>,
-    flags: Vec<u8>,
-    ordinary: Vec<u32>,
+    ordinary_count: usize,
+    special: Vec<u32>,
+    fast_masks: [(TokenMask, Vec<u32>); 6],
     trie: Vec<TrieNode>,
 }
 
 impl fmt::Debug for Vocabulary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vocabulary").field("size", &self.size).field("ordinary", &self.ordinary.len()).finish()
+        f.debug_struct("Vocabulary")
+            .field("size", &self.size)
+            .field("ordinary", &self.ordinary_count)
+            .finish()
     }
 }
 
 impl Vocabulary {
+    fn fast_class_index(class: u8) -> usize {
+        match class {
+            0 => 0,
+            FLAG_NO_LT => 1,
+            FLAG_UTF8 => 2,
+            c if c == FLAG_NO_NEWLINE | FLAG_UTF8 => 3,
+            c if c == FLAG_NO_LT | FLAG_UTF8 => 4,
+            FLAG_JSON_STRING_SAFE => 5,
+            _ => unreachable!("unknown fast token class"),
+        }
+    }
+
     pub fn new(bytes: Vec<Option<Vec<u8>>>) -> Self {
         let size = bytes.len();
         let bytes: Vec<Option<Box<[u8]>>> = bytes.into_iter()
             .map(|token| token.filter(|b| !b.is_empty()).map(Vec::into_boxed_slice))
             .collect();
         let mut trie = vec![TrieNode::default()];
-        let mut flags = vec![0u8; size];
-        let mut ordinary = Vec::new();
+        let mut ordinary_count = 0usize;
+        let mut special = Vec::new();
+        let mut fast_masks = std::array::from_fn(|_| (TokenMask::empty(size), Vec::new()));
         for (id, token) in bytes.iter().enumerate() {
-            let Some(token) = token else { continue };
-            ordinary.push(id as u32);
+            let id_u32 = id as u32;
+            let Some(token) = token else {
+                special.push(id_u32);
+                continue;
+            };
+            ordinary_count += 1;
             let mut flag = 0;
             if !token.contains(&b'\n') {
                 flag |= FLAG_NO_NEWLINE;
@@ -182,7 +223,13 @@ impl Vocabulary {
                     flag |= FLAG_JSON_STRING_SAFE;
                 }
             }
-            flags[id] = flag;
+            for (slot, &class) in fast_masks.iter_mut().zip(FAST_CLASSES.iter()) {
+                if class == 0 || flag & class == class {
+                    slot.0.set(id_u32);
+                } else {
+                    slot.1.push(id_u32);
+                }
+            }
             let mut node = 0usize;
             for &b in token.iter() {
                 node = match trie[node].children.binary_search_by_key(&b, |&(c, _)| c) {
@@ -195,9 +242,9 @@ impl Vocabulary {
                     }
                 };
             }
-            trie[node].tokens.push(id as u32);
+            trie[node].tokens.push(id_u32);
         }
-        Self { size, bytes, flags, ordinary, trie }
+        Self { size, bytes, ordinary_count, special, fast_masks, trie }
     }
 
     pub fn size(&self) -> usize {
@@ -1967,14 +2014,220 @@ impl Grammar {
         }
     }
 
+    fn step_byte_mut(&self, state: &mut GrammarState, b: u8) -> bool {
+        use GrammarState as S;
+        match state {
+            S::Reasoning | S::Inkling2Reasoning => true,
+            S::DReason { pos } => {
+                let p = *pos as usize;
+                if DSML_THINK_END[p] == b {
+                    if p + 1 == DSML_THINK_END.len() {
+                        *state = self.after_reasoning();
+                    } else {
+                        *pos = p as u8 + 1;
+                    }
+                } else {
+                    *pos = u8::from(b == b'<');
+                }
+                true
+            }
+            S::Json { stack, trailing } => {
+                if stack.is_empty() {
+                    if ws(b) && *trailing < MAX_WS {
+                        *trailing += 1;
+                        return true;
+                    }
+                    return false;
+                }
+                match self.schemas.feed(stack, b) {
+                    Fed::Ok => {
+                        *trailing = 0;
+                        true
+                    }
+                    Fed::Replay => {
+                        if ws(b) && *trailing < MAX_WS {
+                            *trailing = 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Fed::Reject => false,
+                }
+            }
+            S::Inkling2CallJson { stack, trailing } => match self.schemas.feed(stack, b) {
+                Fed::Ok => {
+                    *trailing = 0;
+                    true
+                }
+                Fed::Replay if b == b'}' => {
+                    *state = S::Inkling2CallEnd;
+                    true
+                }
+                Fed::Replay if ws(b) && *trailing < MAX_WS => {
+                    *trailing += 1;
+                    true
+                }
+                _ => false,
+            },
+            S::QStr { tool, seen, k, utf8 } => {
+                let ki = *k as usize;
+                if *utf8 == 0 && QWEN_VALUE_END[ki] == b {
+                    if ki + 1 == QWEN_VALUE_END.len() {
+                        *state = S::QParamNl { tool: *tool, seen: *seen };
+                    } else {
+                        *k = ki as u8 + 1;
+                    }
+                    return true;
+                }
+                let Some(next_utf8) = utf8_step(*utf8, b) else {
+                    return false;
+                };
+                *utf8 = next_utf8;
+                *k = u8::from(b == b'\n');
+                true
+            }
+            S::QJson { tool, seen, stack } => match self.schemas.feed(stack, b) {
+                Fed::Ok if stack.is_empty() => {
+                    *state = S::QEnd { tool: *tool, seen: *seen, pos: 0 };
+                    true
+                }
+                Fed::Ok => true,
+                Fed::Replay => {
+                    let Some(next) = self.step_byte(&S::QEnd { tool: *tool, seen: *seen, pos: 0 }, b) else {
+                        return false;
+                    };
+                    *state = next;
+                    true
+                }
+                Fed::Reject => false,
+            },
+            S::GStr { utf8, .. } => {
+                let Some(next_utf8) = utf8_step(*utf8, b) else {
+                    return false;
+                };
+                *utf8 = next_utf8;
+                true
+            }
+            S::GJson { stack, .. } => matches!(self.schemas.feed(stack, b), Fed::Ok),
+            S::DStr { tool, seen, k, utf8 } => {
+                let ernie = self
+                    .tool_mode
+                    .as_ref()
+                    .is_some_and(|(dialect, _, _)| dialect.kind == DialectKind::Ernie55);
+                let param_end = if ernie { ERNIE_PARAM_END } else { DSML_PARAM_END };
+                let ki = *k as usize;
+                if *utf8 == 0 && param_end[ki] == b {
+                    if ki + 1 == param_end.len() {
+                        *state = S::DParamNl { tool: *tool, seen: *seen };
+                    } else {
+                        *k = ki as u8 + 1;
+                    }
+                    return true;
+                }
+                let Some(next_utf8) = utf8_step(*utf8, b) else {
+                    return false;
+                };
+                *utf8 = next_utf8;
+                *k = u8::from(next_utf8 == 0 && b == b'<');
+                true
+            }
+            S::DJson { tool, seen, stack } => match self.schemas.feed(stack, b) {
+                Fed::Ok if stack.is_empty() => {
+                    *state = S::DEnd { tool: *tool, seen: *seen, pos: 0 };
+                    true
+                }
+                Fed::Ok => true,
+                Fed::Replay => {
+                    let Some(next) = self.step_byte(&S::DEnd { tool: *tool, seen: *seen, pos: 0 }, b) else {
+                        return false;
+                    };
+                    *state = next;
+                    true
+                }
+                Fed::Reject => false,
+            },
+            S::BReason { buf } => {
+                buf.push(b);
+                if buf.as_slice() == BAILING_THINK_END {
+                    *state = self.after_reasoning();
+                    return true;
+                }
+                if self.tool_mode.is_some() && buf.as_slice() == BAILING_TOOL_OPEN {
+                    *state = S::BName { buf: Vec::new() };
+                    return true;
+                }
+                if BAILING_THINK_END.starts_with(buf) || BAILING_TOOL_OPEN.starts_with(buf) {
+                    return true;
+                }
+                let mut keep = None;
+                for start in 1..buf.len() {
+                    let tail = &buf[start..];
+                    if BAILING_THINK_END.starts_with(tail) || BAILING_TOOL_OPEN.starts_with(tail) {
+                        keep = Some(start);
+                        break;
+                    }
+                }
+                match keep {
+                    Some(start) => {
+                        buf.drain(..start);
+                    }
+                    None => buf.clear(),
+                }
+                true
+            }
+            S::BStr { tool, seen, k, utf8 } => {
+                let ki = *k as usize;
+                if *utf8 == 0 && BAILING_VAL_END[ki] == b {
+                    if ki + 1 == BAILING_VAL_END.len() {
+                        *state = S::BTag { tool: *tool, seen: *seen, buf: Vec::new(), ws: 0 };
+                    } else {
+                        *k = ki as u8 + 1;
+                    }
+                    return true;
+                }
+                let Some(next_utf8) = utf8_step(*utf8, b) else {
+                    return false;
+                };
+                *utf8 = next_utf8;
+                *k = u8::from(next_utf8 == 0 && b == b'<');
+                true
+            }
+            S::BJson { tool, seen, stack } => match self.schemas.feed(stack, b) {
+                Fed::Ok if stack.is_empty() => {
+                    *state = S::BEnd { tool: *tool, seen: *seen, pos: 0 };
+                    true
+                }
+                Fed::Ok => true,
+                Fed::Replay => {
+                    let Some(next) = self.step_byte(&S::BEnd { tool: *tool, seen: *seen, pos: 0 }, b) else {
+                        return false;
+                    };
+                    *state = next;
+                    true
+                }
+                Fed::Reject => false,
+            },
+            _ => match self.step_byte(state, b) {
+                Some(next) => {
+                    *state = next;
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
     /// Advance by one generated token.
     pub fn advance(&self, state: &GrammarState, id: u32) -> Option<GrammarState> {
         if let Some(bytes) = self.vocab.token_bytes(id) {
-            let mut state = state.clone();
+            let mut next = state.clone();
             for &b in bytes {
-                state = self.step_byte(&state, b)?;
+                if !self.step_byte_mut(&mut next, b) {
+                    return None;
+                }
             }
-            Some(state)
+            Some(next)
         } else {
             self.step_special(state, id)
         }
@@ -2020,25 +2273,41 @@ impl Grammar {
 
     fn compute_mask(&self, state: &GrammarState) -> TokenMask {
         let vocab = &self.vocab;
-        let words = vocab.size.div_ceil(32);
-        let allowed: Vec<u32> = if let Some(class) = self.fast_class(state) {
-            vocab.ordinary.par_iter().copied().filter(|&id| {
-                (class == 0 || vocab.flags[id as usize] & class == class) || self.advance(state, id).is_some()
-            }).collect()
+        let mut mask = if let Some(class) = self.fast_class(state) {
+            let (base, exceptions) = &vocab.fast_masks[Vocabulary::fast_class_index(class)];
+            let mut mask = base.clone();
+            if exceptions.len() >= 2048 {
+                let extra: Vec<u32> = exceptions
+                    .par_iter()
+                    .copied()
+                    .filter(|&id| self.advance(state, id).is_some())
+                    .collect();
+                for id in extra {
+                    mask.set(id);
+                }
+            } else {
+                for &id in exceptions {
+                    if self.advance(state, id).is_some() {
+                        mask.set(id);
+                    }
+                }
+            }
+            mask
         } else {
-            vocab.trie[0].children.par_iter().flat_map_iter(|&(b, child)| {
+            let allowed: Vec<u32> = vocab.trie[0].children.par_iter().flat_map_iter(|&(b, child)| {
                 let mut out = Vec::new();
                 if let Some(next) = self.step_byte(state, b) {
                     self.walk(child, &next, &mut out);
                 }
                 out
-            }).collect()
+            }).collect();
+            let mut mask = TokenMask::empty(vocab.size);
+            for id in allowed {
+                mask.set(id);
+            }
+            mask
         };
-        let mut mask = TokenMask { words: vec![0; words] };
-        for id in allowed {
-            mask.set(id);
-        }
-        for id in (0..vocab.size as u32).filter(|&id| vocab.token_bytes(id).is_none()) {
+        for &id in &vocab.special {
             if self.step_special(state, id).is_some() {
                 mask.set(id);
             }
@@ -2355,5 +2624,197 @@ mod tests {
             };
         }
         panic!("unknown tool name should have been rejected by bailing grammar");
+    }
+
+    #[test]
+    fn fast_class_masks_and_in_place_advance_match_reference() {
+        let mut raw_tokens: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
+        for piece in [
+            "hello",
+            "\"quoted\"",
+            "a\\nb",
+            "line1\nline2",
+            "tag<open",
+            "</think>",
+            "\n</parameter>",
+            "</arg_value>",
+            "<tool_call>",
+            "{\"x\":1}",
+            "abc",
+        ] {
+            raw_tokens.push(Some(piece.as_bytes().to_vec()));
+        }
+        // Add enough exception tokens to cover the parallel exception branch (>= 2048).
+        for i in 0..2200u32 {
+            raw_tokens.push(Some(format!("\"{i}\n<\\").into_bytes()));
+        }
+        let special_start = raw_tokens.len() as u32;
+        for _ in 0..16 {
+            raw_tokens.push(None);
+        }
+        let vocab = Arc::new(Vocabulary::new(raw_tokens));
+        let eos = special_start;
+        let think_open = special_start + 1;
+        let think_close = special_start + 2;
+        let tool_open = special_start + 3;
+        let tool_close = special_start + 4;
+        let arg_key_open = special_start + 5;
+        let arg_key_close = special_start + 6;
+        let arg_val_open = special_start + 7;
+        let arg_val_close = special_start + 8;
+        let im_start = special_start + 9;
+
+        let check_state = |g: &Grammar, state: &GrammarState, label: &str| {
+            let mask = g.compute_mask(state);
+            for id in 0..vocab.size() as u32 {
+                let reference = if let Some(bytes) = vocab.token_bytes(id) {
+                    let mut cur = state.clone();
+                    let mut ok = true;
+                    for &b in bytes {
+                        match g.step_byte(&cur, b) {
+                            Some(next) => cur = next,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(cur)
+                } else {
+                    g.step_special(state, id)
+                };
+                let got = g.advance(state, id);
+                assert_eq!(got, reference, "{label}: advance mismatch on token {id}");
+                assert_eq!(
+                    mask.allows(id),
+                    reference.is_some(),
+                    "{label}: mask mismatch on token {id}"
+                );
+            }
+        };
+
+        // 1. JSON string (FLAG_JSON_STRING_SAFE) and Reasoning (class 0).
+        let json_g = Grammar::compile_with_reasoning(
+            &GrammarSpec::Json { schema: None, strict: false },
+            None,
+            vocab.clone(),
+            &[eos],
+            JsonReasoning::ThinkTags {
+                starts_in_reasoning: true,
+                open: Some(think_open),
+                close: Some(think_close),
+            },
+        )
+        .unwrap();
+        check_state(&json_g, &GrammarState::Reasoning, "Reasoning");
+        check_state(&json_g, &GrammarState::DReason { pos: 0 }, "DReason");
+        let mut json_str = json_g.after_reasoning();
+        for &b in br#"{"k":"v"# {
+            json_str = json_g.step_byte(&json_str, b).unwrap();
+        }
+        check_state(&json_g, &json_str, "JsonStr");
+
+        // 2. Qwen QStr (FLAG_NO_NEWLINE | FLAG_UTF8).
+        let tool = ToolDef::from_value(&serde_json::json!({
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"]
+            }
+        }))
+        .unwrap();
+        let qwen_ids = crate::dialect::ControlIds::resolve(
+            DialectKind::Qwen4,
+            |tok| match tok {
+                "<think>" => Some(think_open),
+                "</think>" => Some(think_close),
+                "<tool_call>" => Some(tool_open),
+                "</tool_call>" => Some(tool_close),
+                "<|im_start|>" => Some(im_start),
+                "<|im_end|>" => Some(eos),
+                _ => None,
+            },
+            &[eos],
+        )
+        .unwrap();
+        let qwen_g = Grammar::compile(
+            &GrammarSpec::ToolCalls { tools: vec![tool.clone()], parallel: true, starts_in_reasoning: true },
+            Some(&Dialect::new(DialectKind::Qwen4, qwen_ids).unwrap()),
+            vocab.clone(),
+            &[eos],
+        )
+        .unwrap();
+        check_state(&qwen_g, &GrammarState::QStr { tool: 0, seen: 1, k: 0, utf8: 0 }, "QStr");
+
+        // 3. GLM GStr (FLAG_UTF8).
+        let glm_ids = crate::dialect::ControlIds::resolve(
+            DialectKind::Glm53,
+            |tok| match tok {
+                "<think>" => Some(think_open),
+                "</think>" => Some(think_close),
+                "<tool_call>" => Some(tool_open),
+                "</tool_call>" => Some(tool_close),
+                "<arg_key>" => Some(arg_key_open),
+                "</arg_key>" => Some(arg_key_close),
+                "<arg_value>" => Some(arg_val_open),
+                "</arg_value>" => Some(arg_val_close),
+                "<|system|>" => Some(special_start + 10),
+                "<|user|>" => Some(special_start + 11),
+                "<|assistant|>" => Some(special_start + 12),
+                "<|observation|>" => Some(special_start + 13),
+                "[gMASK]" => Some(special_start + 14),
+                "<sop>" => Some(special_start + 15),
+                _ => None,
+            },
+            &[eos],
+        )
+        .unwrap();
+        let glm_g = Grammar::compile(
+            &GrammarSpec::ToolCalls { tools: vec![tool.clone()], parallel: true, starts_in_reasoning: false },
+            Some(&Dialect::new(DialectKind::Glm53, glm_ids).unwrap()),
+            vocab.clone(),
+            &[eos],
+        )
+        .unwrap();
+        check_state(&glm_g, &GrammarState::GStr { tool: 0, seen: 1, param: 0, utf8: 0 }, "GStr");
+
+        // 4. Bailing BStr (FLAG_NO_LT | FLAG_UTF8) and BReason (FLAG_NO_LT).
+        let bailing_ids = crate::dialect::ControlIds::resolve(
+            DialectKind::Bailing,
+            |tok| (tok == "<|role_end|>").then_some(eos),
+            &[eos],
+        )
+        .unwrap();
+        let bailing_g = Grammar::compile(
+            &GrammarSpec::ToolCalls { tools: vec![tool], parallel: true, starts_in_reasoning: true },
+            Some(&Dialect::new(DialectKind::Bailing, bailing_ids).unwrap()),
+            vocab.clone(),
+            &[eos],
+        )
+        .unwrap();
+        check_state(&bailing_g, &GrammarState::BReason { buf: Vec::new() }, "BReason");
+        check_state(&bailing_g, &GrammarState::BStr { tool: 0, seen: 1, k: 0, utf8: 0 }, "BStr");
+    }
+
+    #[test]
+    fn byte_level_decode_covers_all_256_bytes_and_rejects_invalid() {
+        let mut next = 256u32;
+        for byte in 0u32..256 {
+            let printable = (33..=126).contains(&byte)
+                || (161..=172).contains(&byte)
+                || (174..=255).contains(&byte);
+            let code = if printable {
+                byte
+            } else {
+                let c = next;
+                next += 1;
+                c
+            };
+            let s = char::from_u32(code).unwrap().to_string();
+            assert_eq!(byte_level_decode(&s), Some(vec![byte as u8]), "byte {byte}");
+        }
+        assert_eq!(byte_level_decode("\u{0200}"), None);
+        assert_eq!(byte_level_decode("\u{0000}"), None);
     }
 }
